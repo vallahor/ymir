@@ -12,6 +12,7 @@ const rules = @import("rules.zig");
 const Program = @import("bash.zig").Program;
 const Document = @import("../wire/document.zig").Document;
 const Index = @import("../wire/document.zig").Index;
+const languages = @import("../settings/languages.zig");
 
 pub const Kind = action.Kind;
 pub const Action = action.Action;
@@ -85,6 +86,8 @@ pub const Verdict = struct {
     layer: Layer,
     /// The text the model sees on a deny: the rule's `why`, else empty.
     why: []const u8 = "",
+    /// A floor hard lock: the name its deny text gives ("": not a hard lock).
+    lock: []const u8 = "",
 };
 
 /// A path denied to one kind, for the OS sandbox.
@@ -131,6 +134,9 @@ pub const Policy = struct {
     ask_timeout_s: u32 = ASK_TIMEOUT_S_DEFAULT,
     /// The `escalate` entries of every layer that parses, in layer order.
     escalations: []const Escalation = &.{},
+    /// The language table of the settings in force, in the policy's arena; null: the built-in
+    /// table. The inline-code policy reads the project's language from it.
+    languages: ?languages.Table = null,
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
@@ -400,7 +406,13 @@ pub fn basename(word: []const u8) []const u8 {
 }
 
 fn rule_verdict(rule: *const Rule) Verdict {
-    return .{ .decision = rule.decision, .rule = rule.text, .layer = rule.layer, .why = rule.why };
+    return .{
+        .decision = rule.decision,
+        .rule = rule.text,
+        .layer = rule.layer,
+        .why = rule.why,
+        .lock = rule.lock,
+    };
 }
 
 /// `<root>/**`; empty when the root is empty.
@@ -425,13 +437,7 @@ pub fn is_absolute(path: []const u8) bool {
 /// empty gives no glob.
 pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Error![]const FloorPath {
     var out: std.ArrayList(FloorPath) = .empty;
-    const home = trim_separator(roots.home);
     const project = trim_separator(roots.project);
-    if (home.len > 0) {
-        for ([_][]const u8{"/.ymir/**"}) |suffix| {
-            try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
-        }
-    }
     if (project.len > 0) {
         for ([_][]const u8{
             "/.ymir/settings.json",
@@ -445,7 +451,17 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             try out.append(arena, .{ .set = .ymir_state, .glob = try std.mem.concat(arena, u8, &.{ project, suffix }) });
         }
     }
-    if (home.len > 0) {
+    for ([_][]const u8{ roots.home, roots.account_home }, 0..) |root, i| {
+        const home = trim_separator(root);
+        if (home.len == 0 or
+            (i == 1 and std.mem.eql(u8, home, trim_separator(roots.home))))
+        {
+            continue;
+        }
+        try out.append(arena, .{
+            .set = .ymir_state,
+            .glob = try std.mem.concat(arena, u8, &.{ home, "/.ymir/**" }),
+        });
         for ([_][]const u8{
             "/.ssh/**",
             "/.aws/**",
@@ -455,6 +471,10 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
             "/.config/gh/hosts.yml",
             "/.ymir/credentials*",
             "/.ymir/*.env",
+            "/.ymir/env*",
+            "/.claude/.credentials.json",
+            "/.codex/auth.json",
+            "/.kube/config",
         }) |suffix| {
             try out.append(arena, .{ .set = .secrets, .glob = try std.mem.concat(arena, u8, &.{ home, suffix }) });
         }
@@ -462,7 +482,14 @@ pub fn floor_paths(arena: std.mem.Allocator, roots: Roots) std.mem.Allocator.Err
     return out.items;
 }
 
-const FloorRule = struct { decision: Decision = .deny, text: []const u8, why: []const u8 };
+/// `lock`: a hard lock; its deny text is "Blocked by a hard lock: <lock>", the text the model
+/// knows for it. The audit row keeps the floor layer and the rule.
+const FloorRule = struct {
+    decision: Decision = .deny,
+    text: []const u8,
+    why: []const u8,
+    lock: []const u8 = "",
+};
 
 /// The floor: nobody removes it, and `full` mode keeps it.
 const FLOOR = [_]FloorRule{
@@ -471,10 +498,14 @@ const FLOOR = [_]FloorRule{
     .{ .text = "file.write @secrets", .why = "credentials stay out of the agent's reach" },
     .{ .text = "secret *", .why = "credentials stay out of the agent's reach" },
     .{ .text = "signal ymir", .why = "the agent does not stop ymir itself" },
-    .{ .text = "exec sudo|doas *", .why = "no command runs as another user" },
-    .{ .text = "exec dd *", .why = "dd writes raw devices" },
-    .{ .text = "exec mkfs* *", .why = "mkfs erases a file system" },
-    .{ .text = "exec security find-*-password|dump-keychain *", .why = "the keychain stays out of the agent's reach" },
+    .{ .text = "exec sudo|doas *", .why = "no command runs as another user", .lock = "sudo" },
+    .{ .text = "exec dd *", .why = "dd writes raw devices", .lock = "dd" },
+    .{ .text = "exec mkfs* *", .why = "mkfs erases a file system", .lock = "mkfs" },
+    .{
+        .text = "exec security find-*-password|dump-keychain *",
+        .why = "the keychain stays out of the agent's reach",
+        .lock = "reads the keychain (security find-*-password)",
+    },
 };
 
 const Builder = struct {
@@ -495,6 +526,7 @@ const Builder = struct {
         for (FLOOR) |entry| {
             const target = rules.parse_target(entry.text).?;
             try builder.add(.floor, entry.decision, target, entry.why);
+            builder.rules.items[builder.rules.items.len - 1].lock = entry.lock;
         }
         builder.finish(.floor, start);
     }

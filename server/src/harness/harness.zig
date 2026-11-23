@@ -58,9 +58,11 @@ pub const Harness = struct {
         // given with a doubled or a final '/'. The shells get the root as given.
         const root = try std.fs.path.resolve(options.gpa, &.{options.root});
         errdefer options.gpa.free(root);
+        const home = try options.gpa.dupe(u8, options.home);
+        errdefer options.gpa.free(home);
         harness.* = .{
             .gpa = options.gpa,
-            .context = .{ .io = options.io, .root = root },
+            .context = .{ .io = options.io, .root = root, .home = home },
             .spill = .{ .io = options.io, .dir = options.spill_dir, .run = options.spill_run, .secrets = options.secrets },
             .search = .init(options.gpa, options.io, root),
         };
@@ -77,6 +79,7 @@ pub const Harness = struct {
         if (harness.has_bash) harness.procs.deinit();
         harness.search.deinit();
         harness.gpa.free(harness.context.root);
+        harness.gpa.free(harness.context.home);
         harness.* = undefined;
     }
 

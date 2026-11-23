@@ -84,6 +84,8 @@ pub const Context = struct {
     io: Io,
     /// The working folder: an absolute path without a trailing separator.
     root: []const u8,
+    /// The user's home, for a path that starts with `~`; "": `~` is a folder name.
+    home: []const u8 = "",
     /// The definitions and references of read's and grep's definition forms; null: the line
     /// finder's guesses. It must be safe to call from several threads.
     finder: ?finder_module.Finder = null,
@@ -158,10 +160,14 @@ fn count_arg(args: Args, name: []const u8, fallback: u32, max: u32) u32 {
     return @intCast(n);
 }
 
-/// The absolute path of a tool path: under the root when relative.
-pub fn resolve(arena: std.mem.Allocator, context: *const Context, path: []const u8) error{OutOfMemory}![]const u8 {
-    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(arena, &.{path});
-    return std.fs.path.resolve(arena, &.{ context.root, path });
+/// The absolute path of a tool path: the spaces around it trimmed, `~` the home, under the
+/// root when relative. The policy check takes the same path.
+pub fn resolve(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return @import("../platform/paths.zig").tool_path(arena, context.root, context.home, path);
 }
 
 /// The path the model reads: relative to the root when inside it.
@@ -281,7 +287,7 @@ fn page_failed(arena: std.mem.Allocator, shown_path: []const u8, err: ?Io.File.R
 pub const LoadError = Io.Dir.ReadFileAllocError;
 const StoreError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
 /// The failures of a file tool that the model reads as one line.
-pub const FileError = LoadError || StoreError || Io.Dir.OpenError;
+pub const FileError = LoadError || StoreError || Io.Dir.OpenError || Io.Dir.StatFileError;
 
 pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: FileError) error{OutOfMemory}!Result {
     return switch (err) {
@@ -298,7 +304,13 @@ pub fn file_error(arena: std.mem.Allocator, path: []const u8, err: FileError) er
 
 /// The failure of a file tool that opens `full`: "cannot VERB PATH: WORD", with the nearest
 /// folder that exists when the path does not.
-fn open_error(arena: std.mem.Allocator, context: *const Context, comptime verb: []const u8, full: []const u8, err: FileError) error{OutOfMemory}!Result {
+pub fn open_error(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    comptime verb: []const u8,
+    full: []const u8,
+    err: FileError,
+) error{OutOfMemory}!Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     const shown_path = display(context, full);
     const near = if (err == error.FileNotFound) try missing_path.hint(arena, context, full) else "";
@@ -1177,7 +1189,7 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
-    if (nav) form = .plain;
+    if (nav or (form == .model and args.boolean("list"))) form = .plain;
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
     var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignore_case") };
@@ -1410,6 +1422,28 @@ const Fixture = struct {
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 };
+
+test "harness files: a tool path is trimmed and ~ is the home" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const context: Context = .{ .io = std.testing.io, .root = "/w/proj", .home = "/u/me" };
+    const cases = [_][2][]const u8{
+        .{ " .env", "/w/proj/.env" },
+        .{ "\t/abs/p ", "/abs/p" },
+        .{ "~", "/u/me" },
+        .{ "~/k", "/u/me/k" },
+        .{ "~//k", "/u/me/k" },
+        .{ " ~/.ssh/x ", "/u/me/.ssh/x" },
+        .{ "~x", "/w/proj/~x" },
+        .{ "$HOME/a", "/w/proj/$HOME/a" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case[1], try resolve(a, &context, case[0]));
+    }
+    const no_home: Context = .{ .io = std.testing.io, .root = "/w/proj" };
+    try std.testing.expectEqualStrings("/w/proj/~/k", try resolve(a, &no_home, "~/k"));
+}
 
 test "harness files: read numbers lines, pages with offset and refuses binary files" {
     var fixture: Fixture = undefined;

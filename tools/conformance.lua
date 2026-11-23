@@ -32,12 +32,17 @@ local run_seconds_max = 180
 local filters = {}
 for i = 2, #arg do filters[#filters + 1] = arg[i] end
 
+local selected = {}
 local function wanted(name)
   if #filters == 0 then return true end
-  for _, f in ipairs(filters) do
-    if name:find(f, 1, true) then return true end
+  local keep = false
+  for i, f in ipairs(filters) do
+    if name:find(f, 1, true) then
+      selected[i] = true
+      keep = true
+    end
   end
-  return false
+  return keep
 end
 
 local function normalise(s)
@@ -98,6 +103,16 @@ for _, dir in ipairs(suites) do
       if check(dir, name) then pass = pass + 1 end
     end
   end
+end
+for i, filter in ipairs(filters) do
+  if not selected[i] then
+    io.stderr:write("conformance: no case for " .. filter .. "\n")
+    os.exit(2)
+  end
+end
+if total == 0 then
+  io.stderr:write("conformance: no case\n")
+  os.exit(2)
 end
 print(("conformance: %d of %d pass"):format(pass, total))
 os.exit(pass == total and 0 or 1)

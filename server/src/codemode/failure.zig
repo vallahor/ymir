@@ -7,7 +7,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Ast = @import("../lua/ast.zig").Ast;
+const ast_module = @import("../lua/ast.zig");
+const Ast = ast_module.Ast;
 const model_text = @import("../harness/model_text.zig");
 const prerun = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
@@ -36,7 +37,42 @@ pub const Stmt = struct {
     /// Its first line, trimmed and cut to STMT_TEXT_MAX bytes.
     head: []const u8,
     effect: Effect,
+    /// A table constructor in it holds always=true: it runs after an outcome stop too.
+    always: bool = false,
+    /// An if, while, repeat or return statement: a value it makes is read where it is made.
+    condition: bool = false,
+    /// The name its first value goes to (a local or a global, as `Binding`); none: 0.
+    binds: u32 = 0,
+    /// The names it reads, with the bodies of the script functions it calls.
+    reads: []const u32 = &.{},
 };
+
+/// A name the analysis follows: a local's VarId, or a global's NameId with GLOBAL_BIT.
+pub const GLOBAL_BIT: u32 = 1 << 31;
+
+/// The most nodes the walk of one statement visits, with the bodies of the functions it calls;
+/// past it the statement counts as one with effects.
+pub const WALK_NODES_MAX: u32 = 1 << 16;
+/// The most names one statement records as read; past it the rest are not recorded.
+pub const READS_MAX: u32 = 256;
+
+/// Global functions of the base library and of the codemode globals that only compute.
+const PURE_GLOBALS = std.StaticStringMap(void).initComptime(.{
+    .{"ipairs"},   .{"pairs"}, .{"next"},   .{"select"}, .{"type"},     .{"tostring"},
+    .{"tonumber"}, .{"error"}, .{"assert"}, .{"rawget"}, .{"rawequal"}, .{"rawlen"},
+    .{"unpack"},   .{"text"},  .{"print"},
+});
+/// Library tables whose functions only compute (table.insert and the like change a table the
+/// script holds, not the world).
+const PURE_LIBRARIES = std.StaticStringMap(void).initComptime(.{
+    .{"string"}, .{"math"}, .{"utf8"}, .{"json"}, .{"re"}, .{"table"}, .{"console"},
+});
+/// String methods (s:find(...)): they only compute.
+const STRING_METHODS = std.StaticStringMap(void).initComptime(.{
+    .{"byte"},  .{"find"},  .{"format"}, .{"gmatch"},  .{"gsub"}, .{"len"},
+    .{"lower"}, .{"match"}, .{"rep"},    .{"reverse"}, .{"sub"},  .{"upper"},
+    .{"split"}, .{"trim"},  .{"lines"},  .{"starts"},  .{"ends"},
+});
 
 /// A call that ended.
 pub const Call = struct {
@@ -66,33 +102,369 @@ pub const Failure = struct {
     edited: []const []const u8,
 };
 
-/// The top-level statements of `ast` with what their calls do: a call of a catalog tool takes
-/// the tool's effect, a helper call its kind. A call belongs to the statement whose nodes hold
-/// it; without the node counts of the parse, to the last statement that starts at or before its
-/// line.
+/// The top-level statements of `ast` with what they do when they run: the calls of the
+/// statement, of the function expressions it does not bind to a name, and of the script
+/// functions it calls or passes on. A catalog tool takes the tool's effect, a helper its kind,
+/// a pure library function none, and a callee the script does not name (a parameter, a call's
+/// value, an unknown global or method) counts as one with effects.
 pub fn statements(arena: Allocator, ast: *const Ast, catalog: catalog_module.Catalog) Allocator.Error![]const Stmt {
     if (ast.body == 0) return &.{};
+    return statements_of(arena, ast, ast.span_ids(ast.get(ast.body, .list)), catalog);
+}
+
+/// `statements` for the top-level statements `ids` of a parse that may not have ended yet.
+pub fn statements_of(
+    arena: Allocator,
+    ast: *const Ast,
+    ids: []const u32,
+    catalog: catalog_module.Catalog,
+) Allocator.Error![]const Stmt {
     const nodes = ast.nodes.slice();
     const lines = nodes.items(.line);
-    const ids = ast.span_ids(ast.get(ast.body, .list));
     const out = try arena.alloc(Stmt, ids.len);
     for (ids, out) |id, *st| st.* = .{ .line = @intCast(@max(lines[id], 0)), .head = "", .effect = .none };
+    const spans = ast.top_spans.items;
     for (out, 0..) |*st, i| {
+        // A statement's own bytes when the parse kept them; else its lines up to the next one.
+        const kept = i < spans.len and spans[i].start < spans[i].end and
+            spans[i].end <= ast.source.len;
         const next = if (i + 1 < out.len) out[i + 1].line else 0;
-        st.head = try head(arena, ast.source, st.line, next);
+        const text = if (kept)
+            try head(arena, ast.source[spans[i].start..spans[i].end], 1, 0)
+        else
+            try head(arena, ast.source, st.line, next);
+        // A streamed source grows while the run goes on: the text is a copy.
+        st.head = try arena.dupe(u8, text);
     }
-    const nodes_end = ast.top_nodes_end.items;
-    const by_node = nodes_end.len == ids.len;
-    for (nodes.items(.kind), nodes.items(.data), lines, 0..) |kind, data, line, id| {
-        if (kind != .call) continue;
-        const callee = prerun.callee_name(ast, data.lhs) orelse continue;
-        const effect = effect_of(catalog, callee);
-        if (effect == .none) continue;
-        const of_node = if (by_node) stmt_of_node(nodes_end, @intCast(id)) else null;
-        const at = of_node orelse stmt_at(out, @intCast(@max(line, 0))) orelse continue;
-        if (@backingInt(effect) > @backingInt(out[at].effect)) out[at].effect = effect;
-    }
+    var walk: Walk = try .init(arena, ast, catalog);
+    for (ids, out) |id, *st| try walk.statement(id, st);
     return out;
+}
+
+/// The effect walk of the statements of one parse.
+const Walk = struct {
+    arena: Allocator,
+    ast: *const Ast,
+    catalog: catalog_module.Catalog,
+    /// The function each local is bound to (0: none), by VarId.
+    local_fn: []u32,
+    /// The function each global is bound to (0: none), by NameId.
+    global_fn: []u32,
+    /// The function expressions bound to a name: they run only where a call names them.
+    bound: std.DynamicBitSetUnmanaged,
+    stack: std.ArrayList(Item) = .empty,
+    walked: std.ArrayList(u32) = .empty,
+    reads: std.ArrayList(u32) = .empty,
+    visits: u32 = 0,
+    effect: Effect = .none,
+
+    const Item = struct { node: u32, proto: u32 };
+
+    fn init(
+        arena: Allocator,
+        ast: *const Ast,
+        catalog: catalog_module.Catalog,
+    ) Allocator.Error!Walk {
+        var walk: Walk = .{
+            .arena = arena,
+            .ast = ast,
+            .catalog = catalog,
+            .local_fn = try arena.alloc(u32, ast.vars.items.len),
+            .global_fn = try arena.alloc(u32, ast.names.items.len),
+            .bound = try .initEmpty(arena, ast.nodes.len),
+        };
+        @memset(walk.local_fn, 0);
+        @memset(walk.global_fn, 0);
+        const kinds = ast.nodes.items(.kind);
+        for (kinds, 0..) |kind, id| switch (kind) {
+            .local_function => {
+                const node = ast.full(@intCast(id));
+                const vars = ast.span_ids(node.vars);
+                if (vars.len == 1 and vars[0] < walk.local_fn.len) {
+                    walk.local_fn[vars[0]] = @intCast(node.v);
+                }
+            },
+            .local_decl => {
+                const node = ast.full(@intCast(id));
+                const vars = ast.span_ids(node.vars);
+                for (ast.span_ids(node.list), 0..) |value_id, i| {
+                    if (i >= vars.len or kinds[value_id] != .function) continue;
+                    walk.bound.set(value_id);
+                    if (vars[i] < walk.local_fn.len) {
+                        walk.local_fn[vars[i]] = @intCast(ast.full(value_id).v);
+                    }
+                }
+            },
+            .assign => {
+                const node = ast.full(@intCast(id));
+                const targets = ast.span_ids(node.list2);
+                for (ast.span_ids(node.list), 0..) |value_id, i| {
+                    if (i >= targets.len or kinds[value_id] != .function) continue;
+                    const target = ast.full(targets[i]);
+                    const proto: u32 = @intCast(ast.full(value_id).v);
+                    switch (target.kind) {
+                        .local => if (target.v < walk.local_fn.len) {
+                            walk.bound.set(value_id);
+                            walk.local_fn[@intCast(target.v)] = proto;
+                        },
+                        .global => if (target.a == 0 and target.name < walk.global_fn.len) {
+                            walk.bound.set(value_id);
+                            walk.global_fn[target.name] = proto;
+                        },
+                        else => {},
+                    }
+                }
+            },
+            else => {},
+        };
+        return walk;
+    }
+
+    /// The effect of the top-level statement `id`, its names read and its form.
+    fn statement(walk: *Walk, id: u32, st: *Stmt) Allocator.Error!void {
+        walk.stack.clearRetainingCapacity();
+        walk.walked.clearRetainingCapacity();
+        walk.reads.clearRetainingCapacity();
+        walk.visits = 0;
+        walk.effect = .none;
+        const ast = walk.ast;
+        const node = ast.full(id);
+        switch (node.kind) {
+            .if_stmt, .while_stmt, .repeat_stmt, .return_stmt => st.condition = true,
+            .local_decl => {
+                const vars = ast.span_ids(node.vars);
+                if (vars.len > 0) st.binds = vars[0];
+            },
+            .assign => {
+                const targets = ast.span_ids(node.list2);
+                if (targets.len > 0) st.binds = binding_of(ast, targets[0]);
+            },
+            else => {},
+        }
+        st.always = holds_always(ast, id);
+        try walk.stack.append(walk.arena, .{ .node = id, .proto = ast.main });
+        while (walk.stack.pop()) |item| {
+            walk.visits += 1;
+            if (walk.visits > WALK_NODES_MAX) {
+                walk.effect = .write;
+                break;
+            }
+            try walk.visit(item);
+        }
+        st.effect = walk.effect;
+        st.reads = try walk.arena.dupe(u32, walk.reads.items);
+    }
+
+    fn visit(walk: *Walk, item: Item) Allocator.Error!void {
+        const ast = walk.ast;
+        const node = ast.full(item.node);
+        switch (node.kind) {
+            .function => if (!walk.bound.isSet(item.node)) try walk.body(@intCast(node.v)),
+            .local_function => {},
+            .local, .upvalue, .global => {
+                const name = walk.name_of(node, item.proto);
+                if (name != 0) try walk.read(name);
+                if (node.kind == .global and node.a != 0) try walk.push(node.a, item.proto);
+            },
+            .call => {
+                try walk.call(node, item.proto);
+                try walk.push(node.a, item.proto);
+                try walk.push_list(node.list, item.proto);
+            },
+            .method_call => {
+                const method = if (node.name != 0) ast.name_text(node.name) else "";
+                if (!STRING_METHODS.has(method)) walk.note(.write);
+                try walk.push(node.a, item.proto);
+                try walk.push_list(node.list, item.proto);
+            },
+            .assign => {
+                // A plain name it assigns is written, not read.
+                for (ast.span_ids(node.list2)) |target| {
+                    const kind = ast.nodes.items(.kind)[target];
+                    if (kind == .local or kind == .upvalue) continue;
+                    if (kind == .global and ast.full(target).a == 0) continue;
+                    try walk.push(target, item.proto);
+                }
+                try walk.push_list(node.list, item.proto);
+            },
+            else => {
+                for ([_]u32{ node.a, node.b, node.c, node.d }) |child| {
+                    try walk.push(child, item.proto);
+                }
+                try walk.push_list(node.list, item.proto);
+                try walk.push_list(node.list2, item.proto);
+            },
+        }
+    }
+
+    /// The effect of one call: a script function's body is walked; else its callee's class.
+    fn call(walk: *Walk, node: ast_module.Full, proto: u32) Allocator.Error!void {
+        const ast = walk.ast;
+        const args = ast.span_ids(node.list);
+        // A script function passed as a value may run in the call (table.sort(t, f), pcall(f)).
+        for (args) |arg| {
+            const passed = walk.proto_of(ast.full(arg), proto);
+            if (passed != 0) try walk.body(passed);
+        }
+        const callee = ast.full(node.a);
+        const target = walk.proto_of(callee, proto);
+        if (target != 0) return walk.body(target);
+        if (callee.kind == .global and callee.a == 0) {
+            const name = ast.name_text(callee.name);
+            if (std.mem.eql(u8, name, "pcall") or std.mem.eql(u8, name, "xpcall")) {
+                // pcall(f, ...) runs f: f's class is the call's.
+                if (args.len == 0) return;
+                const first = ast.full(args[0]);
+                if (first.kind == .function or walk.proto_of(first, proto) != 0) return;
+                return walk.note(walk.class_of(first));
+            }
+        }
+        walk.note(walk.class_of(callee));
+    }
+
+    /// The effect of calling `callee`, a node that is no script function.
+    fn class_of(walk: *const Walk, callee: ast_module.Full) Effect {
+        const ast = walk.ast;
+        switch (callee.kind) {
+            .index => {
+                if (callee.v == 0) return .write;
+                const table = ast.full(callee.a);
+                if (table.kind != .global or table.a != 0) return .write;
+                const library = ast.name_text(table.name);
+                if (std.mem.eql(u8, library, "tools")) {
+                    const key = ast.str_text(@intCast(callee.v));
+                    return effect_of(walk.catalog, .{ .name = key, .native = true });
+                }
+                if (walk.global_fn[table.name] != 0) return .write;
+                return if (PURE_LIBRARIES.has(library)) .none else .write;
+            },
+            .global => {
+                if (callee.a != 0) return .write;
+                const name = ast.name_text(callee.name);
+                if (PURE_GLOBALS.has(name)) return .none;
+                const known = std.meta.stringToEnum(Helper, name) != null or
+                    std.mem.eql(u8, name, "lsp") or std.mem.eql(u8, name, "revert");
+                if (!known) return .write;
+                return effect_of(walk.catalog, .{ .name = name, .native = false });
+            },
+            else => return .write,
+        }
+    }
+
+    /// The script function a name is bound to (0: none).
+    fn proto_of(walk: *const Walk, node: ast_module.Full, proto: u32) u32 {
+        switch (node.kind) {
+            .local => return if (node.v < walk.local_fn.len) walk.local_fn[@intCast(node.v)] else 0,
+            .upvalue => {
+                const variable = walk.upvalue_var(node, proto);
+                if (variable == 0 or variable >= walk.local_fn.len) return 0;
+                return walk.local_fn[variable];
+            },
+            .global => {
+                if (node.a != 0 or node.name >= walk.global_fn.len) return 0;
+                return walk.global_fn[node.name];
+            },
+            else => return 0,
+        }
+    }
+
+    /// The name a read of `node` reads, as a binding (0: none).
+    fn name_of(walk: *const Walk, node: ast_module.Full, proto: u32) u32 {
+        return switch (node.kind) {
+            .local => @intCast(node.v),
+            .upvalue => walk.upvalue_var(node, proto),
+            .global => if (node.a == 0) GLOBAL_BIT | node.name else 0,
+            else => 0,
+        };
+    }
+
+    fn upvalue_var(walk: *const Walk, node: ast_module.Full, proto: u32) u32 {
+        const ast = walk.ast;
+        if (proto >= ast.protos.items.len) return 0;
+        const upvals = ast.protos.items[proto].upvals;
+        if (node.v >= upvals.len) return 0;
+        return ast.upvals.items[upvals.start + @as(u32, @intCast(node.v))].variable;
+    }
+
+    /// Walks the body of the script function `proto` once per statement.
+    fn body(walk: *Walk, proto: u32) Allocator.Error!void {
+        if (proto == 0 or proto == walk.ast.main or proto >= walk.ast.protos.items.len) return;
+        for (walk.walked.items) |seen| {
+            if (seen == proto) return;
+        }
+        try walk.walked.append(walk.arena, proto);
+        try walk.push(walk.ast.protos.items[proto].body, proto);
+    }
+
+    fn push(walk: *Walk, node: u32, proto: u32) Allocator.Error!void {
+        if (node == 0) return;
+        try walk.stack.append(walk.arena, .{ .node = node, .proto = proto });
+    }
+
+    fn push_list(walk: *Walk, span: ast_module.Span, proto: u32) Allocator.Error!void {
+        for (walk.ast.span_ids(span)) |child| try walk.push(child, proto);
+    }
+
+    fn read(walk: *Walk, name: u32) Allocator.Error!void {
+        if (walk.reads.items.len >= READS_MAX) return;
+        for (walk.reads.items) |seen| {
+            if (seen == name) return;
+        }
+        try walk.reads.append(walk.arena, name);
+    }
+
+    fn note(walk: *Walk, effect: Effect) void {
+        if (@backingInt(effect) > @backingInt(walk.effect)) walk.effect = effect;
+    }
+};
+
+/// The binding an assignment target names (0: not a plain name).
+fn binding_of(ast: *const Ast, id: u32) u32 {
+    const node = ast.full(id);
+    return switch (node.kind) {
+        .local => @intCast(node.v),
+        .global => if (node.a == 0) GLOBAL_BIT | node.name else 0,
+        else => 0,
+    };
+}
+
+/// A table constructor in the statement holds `always=true` (not inside a function expression).
+fn holds_always(ast: *const Ast, id: u32) bool {
+    var stack: [256]u32 = undefined;
+    var count: usize = 1;
+    stack[0] = id;
+    var visits: u32 = 0;
+    while (count > 0 and visits < WALK_NODES_MAX) : (visits += 1) {
+        count -= 1;
+        const node = ast.full(stack[count]);
+        if (node.kind == .function or node.kind == .local_function) continue;
+        if (node.kind == .table) {
+            const keys = ast.span_ids(node.list2);
+            const values = ast.span_ids(node.list);
+            for (keys, 0..) |key, i| {
+                if (key == 0 or i >= values.len) continue;
+                const k = ast.full(key);
+                if (k.kind != .string) continue;
+                if (!std.mem.eql(u8, ast.str_text(@intCast(k.v)), "always")) continue;
+                if (ast.nodes.items(.kind)[values[i]] == .true) return true;
+            }
+        }
+        const singles = [_]u32{ node.a, node.b, node.c, node.d };
+        const lists = [_][]const u32{ ast.span_ids(node.list), ast.span_ids(node.list2) };
+        for (singles) |child| {
+            if (child != 0 and count < stack.len) {
+                stack[count] = child;
+                count += 1;
+            }
+        }
+        for (lists) |list| for (list) |child| {
+            if (child != 0 and count < stack.len) {
+                stack[count] = child;
+                count += 1;
+            }
+        };
+    }
+    return false;
 }
 
 fn effect_of(catalog: catalog_module.Catalog, callee: prerun.Callee) Effect {
@@ -106,16 +478,6 @@ fn effect_of(catalog: catalog_module.Catalog, callee: prerun.Callee) Effect {
     if (trace_module.ENTRIES.contains(helper)) return .write;
     if (READS.contains(helper)) return .read;
     return .none;
-}
-
-/// The index of the statement that holds node `id`: the first whose node count is above it.
-fn stmt_of_node(nodes_end: []const u32, id: u32) ?usize {
-    const at = std.sort.upperBound(u32, nodes_end, id, order_u32);
-    return if (at < nodes_end.len) at else null;
-}
-
-fn order_u32(id: u32, end: u32) std.math.Order {
-    return std.math.order(id, end);
 }
 
 /// The index of the last statement that starts at or before `line`.

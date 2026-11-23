@@ -2161,7 +2161,7 @@ test "runner: command/exec and command/interrupt get conflict while a turn runs"
     try testing.expect(!runner.command_runs());
 }
 
-test "runner: a shell line that the policy denies ends failed with the rule and its layer; nothing runs" {
+test "runner: a shell line that a hard lock denies ends failed with the lock text; nothing runs" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -2178,10 +2178,70 @@ test "runner: a shell line that the policy denies ends failed with the rule and 
     try testing.expect(!runner.command_runs());
     try testing.expectEqual(@as(usize, 1), count(denied, "\"type\":\"item.completed\""));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"status\":\"failed\""));
-    // The layer and the rule that denied it.
-    try testing.expectEqual(@as(usize, 1), count(denied, "\"output\":\"Blocked by the floor policy: no command runs as another user (rule \\\"deny exec sudo|doas *\\\").\""));
+    // The floor's hard lock that denied it.
+    const lock_text = "\"output\":\"Blocked by a hard lock: sudo\"";
+    try testing.expectEqual(@as(usize, 1), count(denied, lock_text));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":1,\"result\":{\"item\":\"c1767"));
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+}
+
+test "runner: a ! line with inline code is refused and audited; a !! line runs, user_bypass row" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: procs_module.Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+
+    // `!`: the agent's route, so the inline-code policy refuses it before anything starts.
+    const refused = try exec(fixture, &runner, 1, "touch made.txt; ruby -e 1");
+    defer testing.allocator.free(refused);
+    try testing.expect(!runner.command_runs());
+    try testing.expectEqual(@as(usize, 1), count(refused, "\"status\":\"failed\""));
+    const want = "\"output\":\"Blocked by the agent productivity policy: " ++
+        "recognized inline Ruby. " ++
+        "Nothing in this command ran";
+    try testing.expectEqual(@as(usize, 1), count(refused, want));
+    const made = fixture.tmp.dir.access(testing.io, "made.txt", .{});
+    try testing.expectError(error.FileNotFound, made);
+    {
+        var statement = try db.prepare("SELECT count(*) FROM policy_event " ++
+            "WHERE layer = 'inline_code' AND decision = 'deny'");
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+    }
+
+    // `!!` from a local client: no policy check, so it runs; its row is in user_bypass only.
+    try runner.handle_line(
+        \\{"jsonrpc":"2.0","id":2,"method":"command/exec","params":{"session":"s_1",
+    ++
+        \\"command":"touch bypass.txt; ruby -e 1 2>/dev/null; true","x-ymir/bypass":true,
+    ++
+        \\"author":{"id":"u_a","name":"A","via":"local"}}}
+    );
+    try wait_command(&runner);
+    const ran = try fixture.take();
+    defer testing.allocator.free(ran);
+    try testing.expectEqual(@as(usize, 0), count(ran, "Blocked by"));
+    try fixture.tmp.dir.access(testing.io, "bypass.txt", .{});
+    var bypass = try db.prepare("SELECT count(*) FROM user_bypass");
+    defer bypass.finalize();
+    try testing.expect(try bypass.step());
+    try testing.expectEqual(@as(i64, 1), bypass.column_int(0));
+    var events = try db.prepare("SELECT count(*) FROM policy_event");
+    defer events.finalize();
+    try testing.expect(try events.step());
+    try testing.expectEqual(@as(i64, 1), events.column_int(0));
 }
 
 test "runner: a shell line that the policy asks about opens a card; once runs it, deny ends it failed" {

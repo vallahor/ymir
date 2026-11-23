@@ -18,18 +18,30 @@
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
 -- `same`, `differs` with the first different byte and a window of each text, or `not run` with the reason; then the
--- counts per set. --out DIR keeps both texts of each case that is not the same. A case in EXPECTED differs on
--- purpose: it prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
+-- counts per set. --out DIR keeps both texts of each case that is not the same. An exact approved pair
+-- prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
 -- 1 when one differs or did not run, 2 on a usage error.
 
--- The cases whose texts differ by design, with the reason.
-local EXPECTED = {
-  ["vm/17"] = "codemode has no parallel helper: a call to it is an unknown name",
-  -- The reference keeps its project state in the checkout (.ymir/local) and its find lists the
-  -- hidden and ignored files a glob matches, so its list holds that state; this server keeps
-  -- the state in --state. The tree of the case gives both servers the same 4 files.
-  ["golden/find_limit"] = "the reference lists its own state folder .ymir/local in the checkout",
-}
+-- B5 removes parallel. No other result on this script has that exemption.
+local function expected_difference(id, ref, zig, vm_text, guide)
+  if id == "vm/57" and ref.is_error and zig.is_error then
+    -- B4 deletes the internal runner lookup, not the failed step or its later statements.
+    local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
+      "calls[1]{n,status,tool,arg:raw}:\n  1,ok,test_run,runners\n"
+    local new = "summary: call 1 failed (line 14): bash; 0 ok; 9 not run\n"
+    local i, j = ref.text:find(old, 1, true)
+    if i and ref.text:sub(1, i - 1) .. new .. ref.text:sub(j + 1) == zig.text then
+      return "B4: only the internal runner lookup and its call number differ"
+    end
+  end
+  if id ~= "vm/17" or ref.is_error or not zig.is_error then return nil end
+  local ref_text = "function\n[]\n" .. ("parallel requires a dense callback list\n"):rep(6) ..
+    "parallel callback must return a distinct live tool handle\n" ..
+    "cannot read a.txt: Not_Exist\nNearest folder that exists: .. It has: data/, docs/, src/."
+  if ref.text == ref_text .. guide and zig.text == vm_text .. guide then
+    return "B5: parallel is absent; the name check rejects the call before any effect"
+  end
+end
 
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
 
@@ -62,10 +74,6 @@ while arg[at] do
     at = at + 1
   end
 end
-if path.sep == "\\" then
-  print("skip all: the host does not run on Windows")
-  os.exit(0)
-end
 for _, file in ipairs({ ref, zig, fake_bin }) do
   if not fs.exists(file) then
     io.stderr:write("codemode_parity: no file " .. file .. "\n")
@@ -90,10 +98,17 @@ local ENV_PATH = "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
 -- The cases: { set, name, code }.
 local cases = {}
 local tree = {}
+-- The cases each filter selects: a filter that selects none stops the run.
+local selected = {}
 local function add(set, name, code)
   local id = set .. "/" .. name
   local keep = #filters == 0
-  for _, f in ipairs(filters) do keep = keep or id:find(f, 1, true) ~= nil end
+  for i, f in ipairs(filters) do
+    if id:find(f, 1, true) ~= nil then
+      keep = true
+      selected[i] = (selected[i] or 0) + 1
+    end
+  end
   if keep then
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     cases[#cases + 1] = { set = set, name = name, code = code }
@@ -105,19 +120,42 @@ local function lines_of(file)
   for line in text:gmatch("[^\n]+") do out[#out + 1] = line end
   return out
 end
+local vm_text, guide
 for i, line in ipairs(lines_of(GOLDEN)) do
   local v = json.decode(line)
+  if v.name == "empty" then guide = v.text:match("^%(no output%)(\n.*)$") end
   if i == 1 then tree = v.tree else add("golden", v.name, v.code) end
 end
-for i, line in ipairs(lines_of(VM_GOLDEN)) do add("vm", ("%02d"):format(i), json.decode(line).code) end
+for i, line in ipairs(lines_of(VM_GOLDEN)) do
+  local row = json.decode(line)
+  if i == 17 then vm_text = row.text end
+  add("vm", ("%02d"):format(i), row.code)
+end
+assert(vm_text and guide, "missing case 17 or the empty-result guide")
 -- The bench chunks: `{ name = "N", code = [[...]] }`; a newline right after `[[` is not part of the string.
 for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%[\n?(.-)%]%] }') do
   add("bench", name, code)
 end
+for i, f in ipairs(filters) do
+  if not selected[i] then
+    io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")
+    os.exit(2)
+  end
+end
+if #cases == 0 then
+  io.stderr:write("codemode_parity: no case\n")
+  os.exit(2)
+end
+
+if path.sep == "\\" then
+  print("blocked: the host does not run on Windows")
+  os.exit(1)
+end
 
 -- The short root: the host socket path has about 100 bytes at most. Its real path, because /tmp is a link on macOS.
-local base = ("/tmp/ycp-%d"):format(math.floor(time.now() * 1000) % 1000000000)
-assert(fs.mkdir(base))
+local temp = proc.run({ "mktemp", "-d", "/tmp/ycp.XXXXXX" }, { timeout = 10 })
+assert(temp.ok, "cannot create a private parity root: " .. tostring(temp.stderr))
+local base = assert(temp.stdout:match("^(/tmp/ycp%.%w+)%s*$"))
 local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s+$", "")
 
 local function replace_plain(text, from, to)
@@ -160,7 +198,9 @@ local function normal(text, roots)
 end
 
 local function git(home, repo, ...)
-  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "git", "-C", repo, "-c", "user.name=ymir", "-c",
+  local date = "2000-01-01T00:00:00Z"
+  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "GIT_AUTHOR_DATE=" .. date,
+    "GIT_COMMITTER_DATE=" .. date, "git", "-C", repo, "-c", "user.name=ymir", "-c",
     "user.email=ymir@example.com", "-c", "commit.gpgsign=false" }
   for _, a in ipairs({ ... }) do argv[#argv + 1] = a end
   local r = proc.run(argv, { timeout = 60 })
@@ -206,7 +246,7 @@ local function run_arm(bin, case, dir)
     assert(fs.mkdir(path.dir(file)))
     assert(fs.write(file, text))
   end
-  git(home, repo, "init", "-q")
+  git(home, repo, "init", "-q", "-b", "main")
   git(home, repo, "add", "-A")
   git(home, repo, "commit", "-q", "-m", "init")
 
@@ -318,6 +358,120 @@ local function keep(case, arm, text)
   assert(fs.write(path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, case.name, arm)), text))
 end
 
+-- The reference line ranges identify the assertions in docs/parity/provider-assertions.md.
+-- Without an explicit replacement, require the complete live reference row, including errors.
+local function case_43_rows()
+  local rows = {}
+  local function row(name, first, last, expected, source)
+    rows[#rows + 1] = {name=name, first=first, last=last, expected=expected,
+      source=source or ("live reference R%d-%d"):format(first, last)}
+  end
+  row("o1",1,2); row("o2",3,4); row("o3",5,5); row("o4",6,6)
+  row("r1",7,8); row("r2",9,10); row("r3",11,11); row("r4",12,12)
+  for i = 1, 7 do row("s" .. i, 12 + i, 12 + i) end
+  row("g1",20,25); row("g2",26,26); row("g3",27,27)
+  row("g4",28,32,nil,"live reference R28-32, with the B9:373 rename note before the value")
+  rows[#rows].note = "(took bse as base)"
+  row("g5",33,33); row("g6",34,34); row("g7",35,40)
+  row("d1",41,41); row("d2",42,42); row("q1",43,44); row("q2",45,46)
+  -- B9 supplies the validation rule. The helper field lists and their order are witnessed
+  -- independently by R47 and R61 and by the argument diagnostic at R66, respectively.
+  row("q3",47,49,"q3 false string search: unknown field zz; fields: query, q, text, in, limit, k, n",
+    "B9:375-379; search fields R47")
+  row("q4",50,50); row("q5",51,53); row("q6",54,54)
+  for i = 1, 5 do row("l" .. i, 54 + i, 54 + i) end
+  row("l6",60,60,"l6 false string lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items",
+    "B9:360-361,375-379; lessons fields R61")
+  row("l7",61,62,"l7 true string (took abuot as about)\nno lesson about x", "B9:367-374; B6:341-343")
+  row("w1",63,63); row("w2",64,64)
+  row("w3",65,65,"w3 false string lesson: unknown field zz; fields: id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified",
+    "B9:360-361,375-379; lesson fields R66")
+  row("w4",66,66); row("w5",67,67)
+  for i = 1, 7 do row("c" .. i, 67 + i, 67 + i) end
+  row("separator",75,75)
+  row("trace header",76,76,"trace[21]{line,call,outcome,effect:raw}:", "B6:331-336; 12 retained + 9 public calls")
+  -- Four process reads, four repository reads and one commit lookup through public bash.
+  -- The bad directory and unknown commit fail inside pcall. None changes a file.
+  for _, line in ipairs({15,16,17,21,22,23,25,28,29}) do
+    local outcome = (line == 23 or line == 29) and "expected fail" or "ok"
+    row("public call " .. line,77,76,("  %d,bash,%s,-"):format(line, outcome),
+      "B6:331-336; case 43 script line " .. line)
+  end
+  for i = 77, 88 do row("retained call R" .. i, i, i) end
+  row("balance",89,89); row("verification",90,90); row("guide",91,91)
+  return rows
+end
+
+-- Recognize the starts printed by the case scripts, not a prefix of an expected value.
+-- Preserve continuations, blank lines and the final byte. A missing or extra row fails.
+local function provider_rows(s)
+  local physical, rows, first = {}, {}, 1
+  for line in (s .. "\n"):gmatch("([^\n]*)\n") do
+    assert(#physical < LINES_MAX, "too many provider lines")
+    physical[#physical + 1] = line
+  end
+  local function finish(last)
+    rows[#rows + 1] = {first=first, last=last, text=table.concat(physical, "\n", first, last)}
+    first = last + 1
+  end
+  local trace = false
+  for i = 2, #physical do
+    local line = physical[i]
+    if line:match("^trace%[") then trace = true end
+    if trace or line:match("^%S+ true ") or line:match("^%S+ false ") or
+        line:match("^%[ymir guide%]") or (line == "" and (physical[i+1] or ""):match("^trace%[")) then
+      finish(i-1)
+    end
+  end
+  finish(#physical)
+  return rows
+end
+
+local function compare_rows(id, ref, zig)
+  local spec
+  if id == "vm/42" then spec = json.decode(assert(fs.read("tools/parity_vm42.json")))
+  else spec = case_43_rows() end
+  local reference, candidate = provider_rows(ref.text), provider_rows(zig.text)
+  local ok = not ref.is_error and not zig.is_error
+  print(("%s %s is_error: reference=%s candidate=%s expected=false"):format(
+    ok and "pass" or "FAIL", id, tostring(ref.is_error), tostring(zig.is_error)))
+  local r = 1
+  for i, test in ipairs(spec) do
+    local expected = test.expected
+    local aligned = true
+    if test.last >= test.first then
+      local from = reference[r]
+      aligned = from and from.first == test.first and from.last == test.last
+      if not expected and aligned then
+        expected = from.text
+        if test.note then
+          local prefix = test.name .. " true string "
+          aligned = expected:sub(1, #prefix) == prefix
+          expected = prefix .. test.note .. "\n" .. expected:sub(#prefix + 1)
+        end
+      end
+      r = r + 1
+    end
+    local actual = candidate[i] and candidate[i].text
+    local pass = aligned and expected ~= nil and actual == expected
+    print(("%s %s %s: %s"):format(pass and "pass" or "FAIL", id, test.name, test.source))
+    if not pass then
+      ok = false
+      if not aligned then print(("  reference row does not cover R%d-%d"):format(test.first, test.last)) end
+      if expected and actual then
+        local at = first_difference(expected, actual)
+        if at then print(("  byte %d: expected %q, got %q"):format(at, window(expected, at), window(actual, at))) end
+      end
+    end
+  end
+  if r ~= #reference + 1 or #candidate ~= #spec then
+    print(("FAIL %s coverage: reference %d/%d rows; candidate %d/%d rows"):format(
+      id, r - 1, #reference, #candidate, #spec))
+    ok = false
+  end
+  return ok
+end
+
 local counts = {}
 local sets = {}
 local bad = 0
@@ -343,12 +497,23 @@ for index, case in ipairs(cases) do
     if got.zig then keep(case, "zig", got.zig.text) end
   else
     local at = first_difference(got.ref.text, got.zig.text)
-    if not at and got.ref.is_error == got.zig.is_error then
+    local reason = expected_difference(id, got.ref, got.zig, vm_text, guide)
+    if id == "vm/42" or id == "vm/43" then
+      if compare_rows(id, got.ref, got.zig) then
+        count.expected = count.expected + 1
+        print("passed   " .. id .. ": every provider assertion")
+      else
+        count.differs = count.differs + 1
+        bad = bad + 1
+      end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif not at and got.ref.is_error == got.zig.is_error then
       count.same = count.same + 1
       print("same     " .. id)
-    elseif EXPECTED[id] then
+    elseif reason then
       count.expected = count.expected + 1
-      print(("expected %s: %s"):format(id, EXPECTED[id]))
+      print(("expected %s: %s"):format(id, reason))
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
     else
