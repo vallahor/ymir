@@ -334,13 +334,12 @@ pub const NESTED_BYTES_MAX: u32 = 64 * 1024;
 /// The bytes the field keeps free for its end: `],"complete":...,"omitted":N}`.
 const NESTED_TAIL_BYTES: u32 = 64;
 
-const NestedStatus = enum { ok, @"error" };
 const NestedArguments = struct { path: ?[]const u8 = null };
 const NestedDetails = struct { patch: []const u8 };
 const NestedRecord = struct {
     id: []const u8,
     name: []const u8,
-    status: NestedStatus,
+    status: tools_module.Nested.Status,
     arguments: NestedArguments,
     details: ?NestedDetails = null,
 };
