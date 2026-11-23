@@ -39,6 +39,9 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const DiffView = @import("diff_view.zig").DiffView;
+const find_file = @import("timeline_find.zig");
+const Marks = find_file.Marks;
+pub const Find = find_file.Find;
 const markdown = @import("markdown.zig");
 
 const wire = ymir_client.wire;
@@ -190,6 +193,7 @@ pub const FrameStats = struct {
 const CHECK_NONE: u32 = std.math.maxInt(u32);
 
 pub const View = struct {
+    find: Find = .{},
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
     /// The rows whose output shows; `set_open` changes it.
@@ -264,6 +268,7 @@ pub const View = struct {
     }
 
     pub fn reset(view: *View) void {
+        view.find = .{};
         view.cursor = null;
         view.unwrapped.clearRetainingCapacity();
         view.open = .empty;
@@ -1279,7 +1284,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const width = @max(1, options.width - 2 * inset);
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
-    const row_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
+    var row_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
     _ = try ymui.column_begin(ctx, @src(), .{
         .width = .grow,
         .align_x = .center,
@@ -1288,6 +1293,16 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     defer ymui.column_end(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
     ymui.box_end(ctx);
+    if (view.find.shown) {
+        try view.find.bar(timeline, ctx);
+        if (view.find.closing) {
+            try Find.close(view, ctx);
+        } else {
+            view.find.unfold(view, timeline);
+            if (row_budget == 1) return;
+            row_budget -= 1;
+        }
+    }
     // Fold against the layout the user pressed, before computing the visible range.
     if (view.last_list != .none and view.starts_valid == view.rows.items.len) {
         if (ctx.target_of(view.last_list)) |target| {
@@ -1345,12 +1360,17 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         return;
     }
     const height = @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
-    const reveal = view.reveal(count);
+    const finding = view.find.shown;
+    const force = finding and view.find.go;
+    const reveal = if (force) view.find.reveal(view, ctx, timeline) else if (finding)
+        null
+    else
+        view.reveal(count);
     var window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .tag = "timeline",
         .rows = row_budget,
         .width = .{ .fixed = width },
-        .force_reveal = view.follow_requested,
+        .force_reveal = view.follow_requested or force,
         .reveal = reveal,
         .measured = if (cells) null else .{
             .last_first = first_ending_at(view, ctx, count - 1, height),
@@ -1405,8 +1425,9 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             const last = offset == entry.count;
             const lines = view.cached.items[entry.start + start .. entry.start + offset];
             if (cells) {
-                try cell_bubble(ctx, row, lines, inset);
+                try cell_bubble(Marks.of(&view.find, row), ctx, row, lines, inset);
             } else try bubble(
+                Marks.of(&view.find, row),
                 ctx,
                 row,
                 lines,
@@ -1695,6 +1716,7 @@ fn draw_fence(
             const offset = if (view.shifted(line) and view.unwrapped.contains(key)) shift else 0;
             const visible = cut(ctx, .mono, piece, offset);
             try draw_fence_code(
+                Marks.of(&view.find, row),
                 ctx,
                 visible,
                 line.start + line.piece_start + @as(u32, @intCast(piece.len - visible.len)),
@@ -1714,6 +1736,7 @@ fn draw_fence(
 /// Emit syntax spans in source byte coordinates. A tab advances without adding a byte
 /// to the span; leading white space must not enlarge the following token's hit box.
 fn draw_fence_code(
+    marks: Marks,
     ctx: *Context,
     bytes: []const u8,
     offset: u32,
@@ -1747,7 +1770,7 @@ fn draw_fence_code(
         } else {
             const tail = bytes[at..stop];
             at += @intCast(std.mem.findScalar(u8, tail, '\t') orelse tail.len);
-            _ = try ymui.label(ctx, @src(), bytes[start..at], .{
+            try marks.label(ctx, @src(), bytes[start..at], .{
                 .key = .{ .number = start },
                 .role = .mono,
                 .code = if (inside) code_role(span.?.role) else .none,
@@ -1839,6 +1862,7 @@ fn draw_grid(
     diff: ?*DiffView,
 ) Error!u32 {
     const initial = view.line_at(first);
+    const marks = Marks.of(&view.find, row);
     const grid = view.grids.getPtr(.{ .row = row.index, .start = initial.block_start }).?;
     const columns = markdown.table_cells(part_of(initial, row)).count;
     const scale = rich_scale(ctx);
@@ -1894,14 +1918,15 @@ fn draw_grid(
             });
             try horizontal_gap(ctx, @src(), rich.TABLE_PAD_X * scale);
             if (i == first and initial.kind == .table_head) {
-                _ = try ymui.label(ctx, @src(), clip(cell), .{
+                try marks.label(ctx, @src(), clip(cell), .{
                     .role = .bold,
                     .wrap = .none,
                     .text_width = .advance,
                 });
             } else {
                 const site: LinkSite = .{ .view = view, .row = &row, .column = column };
-                try draw_inline(ctx, site, diff, clip(cell), 0, @intCast(clip(cell).len));
+                const shown = clip(cell);
+                try draw_inline(marks, ctx, site, diff, shown, 0, @intCast(shown.len));
             }
             ymui.row_end(ctx);
         }
@@ -1982,7 +2007,13 @@ fn bubble_padding(ctx: *const Context) f32 {
 }
 
 /// Keep the terminal's half-cell margins. The cell painter rounds the two edges.
-fn cell_bubble(ctx: *Context, row: RowView, lines: []const Line, inset: f32) Error!void {
+fn cell_bubble(
+    marks: Marks,
+    ctx: *Context,
+    row: RowView,
+    lines: []const Line,
+    inset: f32,
+) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .key = .{ .number = row.index },
         .width = .{ .percent = 1 },
@@ -2002,7 +2033,7 @@ fn cell_bubble(ctx: *Context, row: RowView, lines: []const Line, inset: f32) Err
             .key = .{ .number = at },
             .height = .{ .fixed = ctx.metrics.line },
         });
-        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
+        try marks.label(ctx, @src(), piece_of(part_of(line, row), line), .{ .wrap = .none });
         ymui.row_end(ctx);
     }
     ymui.column_end(ctx);
@@ -2017,6 +2048,7 @@ fn bubble_edge(ctx: *const Context, padded: bool) f32 {
 }
 
 fn bubble(
+    marks: Marks,
     ctx: *Context,
     row: RowView,
     lines: []const Line,
@@ -2049,7 +2081,7 @@ fn bubble(
             .key = .{ .number = at },
             .height = .{ .fixed = body },
         });
-        _ = try ymui.label(ctx, @src(), piece_of(part_of(line, row), line), .{
+        try marks.label(ctx, @src(), piece_of(part_of(line, row), line), .{
             .color = .strong,
             .wrap = .none,
         });
@@ -2093,6 +2125,7 @@ fn draw_line(
     offset: f32,
 ) Error!void {
     const part = part_of(line, row);
+    const marks = Marks.of(&view.find, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
     const site: LinkSite = .{ .view = view, .row = &row };
     switch (line.kind) {
@@ -2126,7 +2159,7 @@ fn draw_line(
         .user => unreachable, // A bubble holds all its visible lines.
         .quote => {
             _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
-            try draw_inline(ctx, site, diff, part, line.piece_start, line.piece_end);
+            try draw_inline(marks, ctx, site, diff, part, line.piece_start, line.piece_end);
         },
         .language => {
             try file_icon_label(ctx, @src(), line.fence_icon);
@@ -2149,12 +2182,18 @@ fn draw_line(
                 });
                 try app_file.blank(ctx, @src(), " ");
                 if (line.kind == .table_head) {
-                    _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
-                } else try draw_inline(ctx, site, diff, clip(cell), 0, @intCast(clip(cell).len));
+                    try marks.label(ctx, @src(), clip(cell), .{
+                        .role = .bold,
+                        .wrap = .none,
+                    });
+                } else {
+                    const shown = clip(cell);
+                    try draw_inline(marks, ctx, site, diff, shown, 0, @intCast(shown.len));
+                }
                 ymui.row_end(ctx);
             }
         },
-        .text => try draw_inline(ctx, site, diff, part, line.piece_start, line.piece_end),
+        .text => try draw_inline(marks, ctx, site, diff, part, line.piece_start, line.piece_end),
         .heading => {
             const heading = markdown.heading_of(part).?;
             const options: ymui.element.LabelOptions = .{
@@ -2162,7 +2201,7 @@ fn draw_line(
                 .color = .strong,
                 .wrap = .none,
             };
-            _ = try ymui.label(ctx, @src(), piece_of(heading.content, line), options);
+            try marks.label(ctx, @src(), piece_of(heading.content, line), options);
         },
         .list => {
             const item = markdown.list_item_of(part).?;
@@ -2195,6 +2234,7 @@ fn draw_line(
                 _ = try ymui.label(ctx, @src(), bullet, .{ .color = .accent, .wrap = .none });
             }
             try draw_inline_color(
+                marks,
                 ctx,
                 site,
                 diff,
@@ -2207,11 +2247,11 @@ fn draw_line(
         .code => {
             const spans = code_of(line, row);
             if (spans.len == 0) {
-                _ = try ymui.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
+                try marks.label(ctx, @src(), visible, .{ .role = .mono, .wrap = .none });
             } else {
                 const text = clip(part);
                 const skipped: u32 = @intCast(text.len - visible.len);
-                try draw_code(ctx, text, skipped, line.start, spans, .text);
+                try draw_code(marks, ctx, text, skipped, line.start, spans, .text);
             }
         },
         .failure => {
@@ -2300,10 +2340,11 @@ fn draw_line(
                     .color = .muted,
                     .wrap = .none,
                 };
-                _ = try ymui.label(ctx, @src(), visible, options);
+                try marks.label(ctx, @src(), visible, options);
             } else {
                 const text = clip(part);
                 try draw_code(
+                    marks,
                     ctx,
                     text,
                     @intCast(text.len - visible.len),
@@ -2321,7 +2362,7 @@ fn draw_line(
             } else {
                 const text = clip(part);
                 const skipped: u32 = @intCast(text.len - visible.len);
-                try draw_code(ctx, text, skipped, line.start, spans, .text);
+                try draw_code(.{}, ctx, text, skipped, line.start, spans, .text);
             }
         },
         .diff_meta => {
@@ -2347,6 +2388,7 @@ fn draw_line(
             try app_file.blank(ctx, @src(), indent_and_space(depth_of(row) + 1));
             const text = clip(part);
             try draw_code(
+                .{},
                 ctx,
                 text,
                 @intCast(text.len - visible.len),
@@ -2561,6 +2603,7 @@ const LinkSite = struct {
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
 fn draw_inline(
+    marks: Marks,
     ctx: *Context,
     site: LinkSite,
     diff: ?*DiffView,
@@ -2568,10 +2611,11 @@ fn draw_inline(
     from: u32,
     to: u32,
 ) Error!void {
-    try draw_inline_color(ctx, site, diff, bytes, from, to, .text);
+    try draw_inline_color(marks, ctx, site, diff, bytes, from, to, .text);
 }
 
 fn draw_inline_color(
+    marks: Marks,
     ctx: *Context,
     site: LinkSite,
     diff: ?*DiffView,
@@ -2604,7 +2648,7 @@ fn draw_inline_color(
         }
         const shown = bytes[shown_start..shown_end];
         if (last) {
-            _ = try ymui.label(ctx, @src(), shown, options);
+            try marks.label(ctx, @src(), shown, options);
             return;
         }
         switch (span.kind) {
@@ -2637,7 +2681,7 @@ fn draw_inline_color(
                     };
                 }
                 options.role = if (file) .ui else .mono;
-                _ = try ymui.label(
+                try marks.label(
                     ctx,
                     @src(),
                     if (file) std.fs.path.basenamePosix(shown) else shown,
@@ -2670,7 +2714,7 @@ fn draw_inline_color(
             std.mem.trimEnd(u8, shown, " ")
         else
             shown;
-        _ = try ymui.label(ctx, @src(), body, options);
+        try marks.label(ctx, @src(), body, options);
         if (body.len < shown.len) {
             _ = try ymui.box_begin(ctx, @src(), .{
                 .key = .{ .number = count },
@@ -2696,6 +2740,7 @@ fn code_of(line: Line, row: RowView) []const CodeSpan {
 /// the text whose spans are `spans`, so a line moved sideways keeps its colors. Spaces before
 /// a span go with it: a label of only spaces has no height.
 pub fn draw_code(
+    marks: Marks,
     ctx: *Context,
     text: []const u8,
     from: u32,
@@ -2722,7 +2767,7 @@ pub fn draw_code(
         };
         if (count == CODE_PARTS_MAX or index == spans.len or spans[index].start >= end) {
             // The rest of the line is one plain part.
-            _ = try ymui.label(ctx, @src(), text[position..], options);
+            try marks.label(ctx, @src(), text[position..], options);
             return;
         }
         const span = spans[index];
@@ -2730,12 +2775,12 @@ pub fn draw_code(
         const span_end = @min(span.start + span.len, end) - offset;
         const gap = text[position..span_start];
         if (std.mem.trimStart(u8, gap, " ").len > 0) {
-            _ = try ymui.label(ctx, @src(), gap, options);
+            try marks.label(ctx, @src(), gap, options);
             position = span_start;
             continue;
         }
         options.code = code_role(span.role);
-        _ = try ymui.label(ctx, @src(), text[position..span_end], options);
+        try marks.label(ctx, @src(), text[position..span_end], options);
         position = span_end;
     }
 }

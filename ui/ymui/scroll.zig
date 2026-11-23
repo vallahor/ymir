@@ -37,6 +37,20 @@ const ScrollState = struct {
     rows: u16 = 0,
 };
 
+/// Save the offset and its wheel/reveal policy as one bookmark. The next layout clamps
+/// restored offsets against the current row count and measurements as usual.
+pub const ScrollBookmark = struct {
+    state: ScrollState,
+
+    pub fn save(ctx: *Context, id: Id) Error!ScrollBookmark {
+        return .{ .state = (try ctx.state(ScrollState, id, 0, .{})).* };
+    }
+
+    pub fn restore(bookmark: ScrollBookmark, ctx: *Context, id: Id) Error!void {
+        (try ctx.state(ScrollState, id, 0, .{})).* = bookmark.state;
+    }
+};
+
 /// The whole rows of a wheel `delta` plus `remainder`; the fraction stays in `remainder`. The
 /// delta clamps to `WHEEL_ROWS_MAX`, and a NaN moves nothing.
 pub fn wheel_rows(remainder: *f32, delta: f32) i64 {
