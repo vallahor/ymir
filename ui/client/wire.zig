@@ -113,6 +113,7 @@ pub const Method = enum {
     @"queue/list",
     @"queue/cancel",
     @"queue/clear",
+    @"context/compact",
     @"command/exec",
     @"command/interrupt",
     @"request/respond",
@@ -211,6 +212,7 @@ pub const QueueEntry = struct {
     text: []const u8,
     mode: TurnMode,
     at: []const u8 = "",
+    image_count: u8 = 0,
 };
 
 /// A session id. `session/create` and `session/fork` reply with the id, or with an object
@@ -760,7 +762,7 @@ pub fn Params(comptime method: Method) type {
         .@"turn/interrupt" => TurnInterruptParams,
         .@"queue/list" => SessionParams,
         .@"queue/cancel" => QueueCancelParams,
-        .@"queue/clear" => MutateParams,
+        .@"queue/clear", .@"context/compact" => MutateParams,
         .@"command/exec" => CommandExecParams,
         .@"command/interrupt" => CommandInterruptParams,
         .@"request/respond" => RespondParams,
@@ -796,7 +798,7 @@ pub fn Result(comptime method: Method) type {
         .@"queue/list" => QueueResult,
         .@"queue/cancel" => SeqResult,
         .@"queue/clear" => QueueClearResult,
-        .@"command/exec" => ItemResult,
+        .@"command/exec", .@"context/compact" => ItemResult,
         .@"commands/list" => CommandsListResult,
         .@"model/list" => ModelListResult,
         .@"settings/read" => SettingsReadResult,

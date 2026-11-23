@@ -275,8 +275,9 @@ pub const SlashMenu = struct {
                 .fill = if (selected) .selection else if (hover) .hover else .none,
             });
             const inner = @max(0, width - 2 * pad);
-            const slash = ctx.text_size(role, "/").width;
-            const label_width = slash + ctx.text_size(role, row.label).width +
+            var name_buffer: [1 + palette_file.TEXT_BYTES_MAX]u8 = undefined;
+            const name = std.mem.print(&name_buffer, "/{s}", .{row.label}) catch unreachable;
+            const label_width = ctx.text_size(role, name).width +
                 (if (pixel) ctx.metrics.pixel_padding(2) else 0);
             const cap = if (row.detail.len > 0) inner * 0.6 else inner;
             const name_width = @min(label_width, cap);
@@ -284,8 +285,7 @@ pub const SlashMenu = struct {
                 .width = .{ .fixed = name_width },
                 .clip_x = true,
             });
-            _ = try ymui.label(ctx, @src(), "/", .{ .role = role, .wrap = .none });
-            try palette_file.draw_matched(ctx, row.label, menu.word(), .text, role);
+            try palette_file.draw_matched(ctx, name, menu.word(), .text, role);
             ymui.row_end(ctx);
             var detail_buffer: [DETAIL_BYTES_MAX]u8 = undefined;
             const gap_width: f32 = @floatFromInt(ctx.metrics.space(gap));

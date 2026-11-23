@@ -16,6 +16,7 @@ const sqlite = @import("sqlite");
 pub const schema = @import("schema.zig");
 
 pub const Db = sqlite.Db;
+pub const SqlError = sqlite.Error;
 pub const Kind = schema.Kind;
 
 pub const Mode = enum {

@@ -828,6 +828,10 @@ const Runner = struct {
                     return .{ .command = .bash };
                 }
                 if (app.composer.editing != .none) return .{};
+                if (link.is_compact(typed)) {
+                    try runner.log_sent(.compact, "{\"type\":\"compact\"}");
+                    return .{ .command = .compact };
+                }
                 const steer = app.turn_running() and app.intent.submit == .steer;
                 if (app.turn_running() and !steer) return .{};
                 return runner.log_prompt(typed, steer);
@@ -1033,7 +1037,9 @@ const Runner = struct {
                     return ymir_app.queue_link.enqueue(app, session);
                 }
                 if (asked.command == null) return;
-                if (runner.scripted_current()) |open| try runner.start_session(open);
+                if (asked.command != .compact) {
+                    if (runner.scripted_current()) |open| try runner.start_session(open);
+                }
                 if (asked.command == .bash) app.set_shell_item("headless-command");
                 app.composer.sent(false);
             },

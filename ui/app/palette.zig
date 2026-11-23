@@ -44,7 +44,7 @@ pub const ENTRIES_MAX = 512;
 /// The bytes of the names and texts of the entries.
 pub const STORE_BYTES_MAX = 256 * 1024;
 /// A longer name or text shows its start.
-const TEXT_BYTES_MAX = 160;
+pub const TEXT_BYTES_MAX = 160;
 /// The rows of a level in view.
 pub const ROWS_SHOWN = 10;
 /// The levels under the first one: a setting's level under the settings.

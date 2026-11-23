@@ -445,6 +445,8 @@ pub const QueueEntry = struct {
     text: []const u8,
     mode: TurnMode,
     at: []const u8,
+    image_count: u8 = 0,
+    pub const omit_empty = .{"image_count"};
 };
 
 pub const MailEntry = struct {

@@ -8,6 +8,9 @@ const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("../wire/protocol.zig");
 const OwnedInput = @import("OwnedInput.zig");
+const session = @import("../session/session.zig");
+const sqlite = @import("../store/sqlite.zig");
+const codec = @import("../wire/codec.zig");
 
 entries: std.ArrayList(Entry) = .empty,
 
@@ -36,6 +39,7 @@ pub const Entry = struct {
             .text = entry.prompt.input.text,
             .mode = entry.mode,
             .at = entry.at,
+            .image_count = @intCast(entry.prompt.input.images.len),
         };
     }
 };
@@ -126,6 +130,80 @@ pub fn view(
     const out = try arena.alloc(protocol.QueueEntry, queue.entries.items.len);
     for (queue.entries.items, out) |*entry, *item| item.* = entry.view();
     return out;
+}
+
+// The session queue has an integer row id. Keep the wire id with its author so a
+// restored prompt gets the same user item as the original turn/start reply.
+const SavedAuthor = struct { item: []const u8, author: protocol.Author };
+const saved_item = "json_extract(queue.author, '$.item')";
+pub const SaveError = sqlite.Error || codec.EncodeError;
+pub const LoadError = sqlite.Error || codec.DecodeError || std.mem.Allocator.Error ||
+    error{ InvalidQueue, QueueTooLarge };
+
+pub fn save(
+    entry: *const Entry,
+    arena: std.mem.Allocator,
+    db: session.Db,
+    position: i64,
+    at_ms: i64,
+) SaveError!void {
+    var encoded: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&encoded.writer, SavedAuthor{ .item = entry.id, .author = entry.author });
+    var images: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&images.writer, entry.prompt.input.images);
+    var statement = try db.prepare(
+        "INSERT INTO queue (pos, mode, author, text, images, at) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, position);
+    try statement.bind_text(2, @tagName(entry.mode));
+    try statement.bind_text(3, encoded.written());
+    try statement.bind_text(4, entry.prompt.input.text);
+    try statement.bind_text(5, images.written());
+    try statement.bind_int(6, at_ms);
+    _ = try statement.step();
+}
+
+pub fn discard(db: session.Db, id: []const u8) sqlite.Error!void {
+    var statement = try db.prepare("DELETE FROM queue WHERE " ++ saved_item ++ " = ?");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    _ = try statement.step();
+}
+
+pub fn restore(queue: *Queue, gpa: std.mem.Allocator, db: session.Db) LoadError!void {
+    assert(queue.len() == 0);
+    // A crash after the item commit but before the queue deletion must not replay it.
+    try db.exec("DELETE FROM queue WHERE EXISTS (SELECT 1 FROM item WHERE id = " ++
+        saved_item ++ ")");
+    var statement = try db.prepare("SELECT mode, author, text, images, at FROM queue " ++
+        "ORDER BY pos, id LIMIT ?");
+    defer statement.finalize();
+    try statement.bind_int(1, QUEUE_MAX + 1);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    for (0..QUEUE_MAX + 1) |_| {
+        if (!try statement.step()) return;
+        if (queue.full()) return error.QueueTooLarge;
+        const mode = std.meta.stringToEnum(protocol.TurnMode, statement.column_text(0)) orelse
+            return error.InvalidQueue;
+        const author_json = statement.column_text(1);
+        const text = statement.column_text(2);
+        const images_json = statement.column_text(3);
+        if (author_json.len + text.len + images_json.len > protocol.MESSAGE_BYTES_MAX)
+            return error.QueueTooLarge;
+        const arena = scratch.allocator();
+        const author = try codec.decode(SavedAuthor, arena, author_json, null);
+        const images = try codec.decode([]const protocol.Image, arena, images_json, null);
+        if (author.item.len == 0 or images.len > protocol.INPUT_IMAGES_MAX)
+            return error.InvalidQueue;
+        var buffer: [24]u8 = undefined;
+        const at = session.rfc3339_ms(&buffer, statement.column_int(4));
+        const input: protocol.Input = .{ .text = text, .images = images };
+        try queue.push(gpa, author.item, author.author, input, mode, at);
+        _ = scratch.reset(.retain_capacity);
+    }
+    unreachable;
 }
 
 const testing = std.testing;
