@@ -23,6 +23,8 @@ const FieldMenu = @import("field_menu.zig").Menu;
 const Source = std.lang.SourceLocation;
 const wire = @import("ymir_client").wire;
 
+pub const StatusFormat = @import("status_format_setting.zig");
+
 /// A closed set with this many values or fewer shows as a segmented control, else as a select.
 const SEGMENTED_MAX = 4;
 /// The width of a text or number field (the reference's value field).
@@ -175,6 +177,7 @@ pub const Window = struct {
         chat_rich_blocks: *bool,
         shadows: *bool,
         motion: *Motion,
+        status_format: *StatusFormat,
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -199,15 +202,24 @@ pub const Window = struct {
         defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
-        const display_dirty = !shadows.* or motion.enabled != motion.system_default;
-        const restore = try window.title_bar(ctx, palette, sizes, editing, display_dirty);
+        const pixel_settings = ctx.metrics.unit == .pixel;
+        const local_dirty = if (pixel_settings) switch (window.schema_page orelse .general) {
+            .appearance => !shadows.* or motion.enabled != motion.system_default,
+            .status_bar => status_format.value().len > 0,
+            else => false,
+        } else false;
+        const restore = try window.title_bar(ctx, palette, sizes, editing, local_dirty);
         if (!window.shown) return null;
         if (restore) {
             window.restoring = 0;
-            if (window.schema_page == .appearance and ctx.metrics.unit == .pixel) {
-                shadows.* = true;
-                motion.enabled = motion.system_default;
-            }
+            if (pixel_settings) switch (window.schema_page orelse .general) {
+                .appearance => {
+                    shadows.* = true;
+                    motion.enabled = motion.system_default;
+                },
+                .status_bar => status_format.* = .{},
+                else => {},
+            };
         }
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
@@ -288,6 +300,7 @@ pub const Window = struct {
             chat_rich_blocks,
             shadows,
             motion,
+            status_format,
         );
         return restored orelse chosen;
     }
@@ -299,7 +312,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         editing: bool,
-        display_dirty: bool,
+        local_dirty: bool,
     ) Error!bool {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_header",
@@ -327,8 +340,6 @@ pub const Window = struct {
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
         if (window.schema_page) |page| if (!editing) {
-            const local_dirty = display_dirty and page == .appearance and
-                ctx.metrics.unit == .pixel;
             const disabled = window.restoring != null or
                 (!local_dirty and !page_dirty(palette, page));
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
@@ -641,6 +652,7 @@ pub const Window = struct {
         chat_rich_blocks: *bool,
         shadows: *bool,
         motion: *Motion,
+        status_format: *StatusFormat,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -670,6 +682,10 @@ pub const Window = struct {
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
             try reduce_motion_row(ctx, motion);
+        }
+        if (page == .status_bar and ctx.metrics.unit == .pixel) {
+            try status_format.draw(ctx);
+            return null;
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),

@@ -74,7 +74,7 @@ const PLAIN_WIDTH = 24;
 
 /// Space before or after the reserved handle and its two feet.
 pub fn flank(row_width: f32, scale: f32) f32 {
-    return (row_width - (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale) / 2;
+    return (row_width - slot_width(scale)) / 2;
 }
 
 /// Widths before rounding, in the same coordinate system as the centered prompt. `trust`:
@@ -86,9 +86,27 @@ pub fn draw(
     leading: f32,
     trust: ?[]const u8,
 ) Error!Action {
+    const free = @max(0, flank(row_width, ctx.metrics.line / 20) - leading);
+    return menu.draw_at(ctx, row_width, leading, .{ .free = free, .trust = trust });
+}
+
+pub fn slot_width(scale: f32) f32 {
+    return (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
+}
+
+pub const Placement = struct { free: f32, trust: ?[]const u8 };
+
+/// Draw the handle at its measured position. `free` is the gap just before the handle.
+pub fn draw_at(
+    menu: *StatusMore,
+    ctx: *Context,
+    row_width: f32,
+    leading: f32,
+    placement: Placement,
+) Error!Action {
     const scale = ctx.metrics.line / 20;
-    const slot = (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
-    const free = @max(0, flank(row_width, scale) - leading);
+    const slot = slot_width(scale);
+    const free = placement.free;
     const center = leading + free + slot / 2;
     const tab = @abs(center - row_width / 2) < scale;
     const width = (if (tab) @as(f32, MORE_TAB_TOP) else PLAIN_WIDTH) * scale;
@@ -98,7 +116,7 @@ pub fn draw(
         .align_x = .end,
     });
     defer ymui.row_end(ctx);
-    const trusted = if (trust) |root| try draw_trust(ctx, root, free, scale) else false;
+    const trusted = if (placement.trust) |root| try draw_trust(ctx, root, free, scale) else false;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "more_slot",
         .width = .{ .fixed = slot },

@@ -870,6 +870,31 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try testing.expect(screen.app.shadows);
 }
 
+test "GUI status format: End and typing keep the field on one line" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 800 }, 1);
+    screen.app.settings_window.open_page(.status_bar);
+    try screen.settle();
+    const field = try screen.rect("settings_status_format");
+    const rows = try screen.rect("settings_rows");
+    const label = try screen.text_rect("Default", rows);
+    const click_at: ymui.metrics.Point = .{ .x = 500, .y = label.center().y };
+    const prefix = @import("status_format.zig").DEFAULT;
+    try testing.expect(screen.shows(prefix));
+    try testing.expect(field.contains(click_at));
+    try screen.renderer.click(click_at);
+    try screen.settle();
+    try screen.press(.end);
+    try screen.renderer.write_text(" abc_END");
+    try screen.settle();
+    try testing.expectEqualStrings(prefix ++ " abc_END", screen.app.status_format.value());
+    try testing.expectEqual(field.height, (try screen.rect("settings_status_format")).height);
+    try testing.expect(screen.shows(prefix ++ " abc_END"));
+    try testing.expectEqual(.none, screen.app.take_intent());
+}
+
 test "fff settings: the release buttons send only the command and render the host reply" {
     var s: Screen = undefined;
     try s.workspace();
