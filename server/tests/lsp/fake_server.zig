@@ -18,7 +18,10 @@ const BODY_BYTES_MAX: usize = 16 << 20;
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const mode: Mode = if (args.len > 1) std.meta.stringToEnum(Mode, args[1]) orelse return 2 else .serve;
+    const mode: Mode = if (args.len > 1)
+        std.meta.stringToEnum(Mode, args[1]) orelse return 2
+    else
+        .serve;
     var in_buffer: [64 * 1024]u8 = undefined;
     var in_file = std.Io.File.stdin().reader(io, &in_buffer);
     const in = &in_file.interface;
@@ -41,21 +44,33 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, method, "exit")) return 0;
         if (std.mem.eql(u8, method, "initialize")) {
             const options = params.object.get("initializationOptions") orelse .null;
-            try init_options.appendSlice(init.gpa, try std.json.Stringify.valueAlloc(arena, options, .{}));
+            try init_options.appendSlice(
+                init.gpa,
+                try std.json.Stringify.valueAlloc(arena, options, .{}),
+            );
             const pull = mode == .pull or mode == .pull_fail;
             try reply(arena, out, id.?, if (pull)
-                "{\"capabilities\":{\"definitionProvider\":true,\"diagnosticProvider\":{\"interFileDependencies\":false,\"workspaceDiagnostics\":false}},\"serverInfo\":{\"name\":\"fake\"}}"
+                "{\"capabilities\":{\"definitionProvider\":true,\"diagnosticProvider\":{\"interF" ++
+                    "ileDependencies\":false,\"workspaceDiagnostics\":false}}," ++
+                    "\"serverInfo\":{\"name\":\"fake\"}}"
             else
-                "{\"capabilities\":{\"definitionProvider\":true,\"referencesProvider\":true,\"hoverProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"fake\"}}");
+                "{\"capabilities\":{\"definitionProvider\":true,\"referencesProvider\":true," ++
+                    "\"hoverProvider\":true,\"documentSymbolProvider\":true}," ++
+                    "\"serverInfo\":{\"name\":\"fake\"}}");
             continue;
         }
-        if (std.mem.eql(u8, method, "textDocument/didOpen") or std.mem.eql(u8, method, "textDocument/didChange")) {
+        if (std.mem.eql(
+            u8,
+            method,
+            "textDocument/didOpen",
+        ) or std.mem.eql(u8, method, "textDocument/didChange")) {
             const document = params.object.get("textDocument").?;
             const uri = document.object.get("uri").?.string;
             const version = document.object.get("version").?.integer;
             if (mode == .pull) continue;
             // A log line first: the client skips notifications it does not use.
-            try send(arena, out, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"opened\"}}");
+            try send(arena, out, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\"," ++
+                "\"params\":{\"type\":3,\"message\":\"opened\"}}");
             try publish(arena, out, uri, version, try arena.print("fake warning v{d}", .{version}));
             if (mode == .settle) {
                 io.sleep(.fromMilliseconds(100), .awake) catch {};
@@ -70,7 +85,9 @@ pub fn main(init: std.process.Init) !u8 {
             .serve, .settle, .pull, .pull_fail => {},
         }
         if (std.mem.eql(u8, method, "textDocument/diagnostic") and mode == .pull) {
-            try reply(arena, out, request_id, "{\"kind\":\"full\",\"items\":[{\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}},\"severity\":1,\"message\":\"fake pull\"}]}");
+            try reply(arena, out, request_id, "{\"kind\":\"full\",\"items\":[{\"range\":{\"start" ++
+                "\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}}," ++
+                "\"severity\":1,\"message\":\"fake pull\"}]}");
             continue;
         }
         if (std.mem.eql(u8, method, "shutdown")) {
@@ -80,15 +97,39 @@ pub fn main(init: std.process.Init) !u8 {
         const document = (params.object.get("textDocument") orelse .null);
         const uri = if (document == .object) document.object.get("uri").?.string else "";
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
-            try arena.print("[{{\"targetUri\":{f},\"targetRange\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"targetSelectionRange\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}]", .{std.json.fmt(uri, .{})})
+            try arena.print("[{{\"targetUri\":{f},\"targetRange\":{{\"start\":{{\"line\":0," ++
+                "\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"targetSelectionR" ++
+                "ange\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0," ++
+                "\"character\":8}}}}}}]", .{std.json.fmt(uri, .{})})
         else if (std.mem.eql(u8, method, "textDocument/references"))
-            try arena.print("[{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}},{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":1,\"character\":7}},\"end\":{{\"line\":1,\"character\":12}}}}}}]", .{ std.json.fmt(uri, .{}), std.json.fmt(uri, .{}) })
+            try arena.print("[{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0," ++
+                "\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}},{{\"uri\":{f}," ++
+                "\"range\":{{\"start\":{{\"line\":1,\"character\":7}},\"end\":{{\"line\":1," ++
+                "\"character\":12}}}}}}]", .{ std.json.fmt(uri, .{}), std.json.fmt(uri, .{}) })
         else if (std.mem.eql(u8, method, "textDocument/hover"))
-            try arena.print("{{\"contents\":{{\"kind\":\"plaintext\",\"value\":{f}}}}}", .{std.json.fmt(try arena.print("fake hover at {d}:{d} init={s}", .{ params.object.get("position").?.object.get("line").?.integer, params.object.get("position").?.object.get("character").?.integer, init_options.items }), .{})})
+            try arena.print(
+                "{{\"contents\":{{\"kind\":\"plaintext\",\"value\":{f}}}}}",
+                .{
+                    std.json.fmt(try arena.print("fake hover at {d}:{d} init={s}", .{
+                        params.object.get("position").?.object.get("line").?.integer,
+                        params.object.get("position").?.object.get("character").?.integer,
+                        init_options.items,
+                    }), .{}),
+                },
+            )
         else if (std.mem.eql(u8, method, "textDocument/documentSymbol"))
-            "[{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":2,\"character\":1}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}},\"children\":[{\"name\":\"inner\",\"kind\":13,\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":13}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":6}}}]}]"
+            "[{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0}," ++
+                "\"end\":{\"line\":2,\"character\":1}},\"selectionRange\":{\"start\":{\"line\"" ++
+                ":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}},\"children\":[{\"na" ++
+                "me\":\"inner\",\"kind\":13,\"range\":{\"start\":{\"line\":1,\"character\":2}," ++
+                "\"end\":{\"line\":1,\"character\":13}},\"selectionRange\":{\"start\":{\"line" ++
+                "\":1,\"character\":2},\"end\":{\"line\":1,\"character\":6}}}]}]"
         else {
-            try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32601,\"message\":\"unknown method\"}}}}", .{std.json.fmt(request_id, .{})}));
+            try send(arena, out, try arena.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32601,\"message\":\"unkn" ++
+                    "own method\"}}}}",
+                .{std.json.fmt(request_id, .{})},
+            ));
             continue;
         };
         try reply(arena, out, request_id, result);
@@ -116,8 +157,20 @@ fn read_message(arena: std.mem.Allocator, in: *std.Io.Reader) !?[]const u8 {
     return body;
 }
 
-fn publish(arena: std.mem.Allocator, out: *std.Io.Writer, uri: []const u8, version: i64, message: []const u8) !void {
-    try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{f},\"version\":{d},\"diagnostics\":[{{\"range\":{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":6}}}},\"severity\":2,\"message\":{f}}}]}}}}", .{ std.json.fmt(uri, .{}), version, std.json.fmt(message, .{}) }));
+fn publish(
+    arena: std.mem.Allocator,
+    out: *std.Io.Writer,
+    uri: []const u8,
+    version: i64,
+    message: []const u8,
+) !void {
+    try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publis" ++
+        "hDiagnostics\",\"params\":{{\"uri\":{f},\"version\":{d},\"diagnostics\":[{{\"range\":" ++
+        "{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":6}}}}," ++
+        "\"severity\":2,\"message\":{f}}}]}}}}", .{ std.json.fmt(
+        uri,
+        .{},
+    ), version, std.json.fmt(message, .{}) }));
 }
 
 fn send(arena: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !void {
@@ -126,6 +179,14 @@ fn send(arena: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !void {
     try out.flush();
 }
 
-fn reply(arena: std.mem.Allocator, out: *std.Io.Writer, id: std.json.Value, result: []const u8) !void {
-    try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{s}}}", .{ std.json.fmt(id, .{}), result }));
+fn reply(
+    arena: std.mem.Allocator,
+    out: *std.Io.Writer,
+    id: std.json.Value,
+    result: []const u8,
+) !void {
+    try send(arena, out, try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"result\":{s}}}",
+        .{ std.json.fmt(id, .{}), result },
+    ));
 }

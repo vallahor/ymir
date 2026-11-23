@@ -1,6 +1,7 @@
 //! A fake `claude` for the Claude Code backend tests: stream-json user lines on stdin,
 //! stream-json lines on stdout. For each user line it prints an init line with its session id
-//! (and the model `sonnet`, except in `slow`), one text delta, the assistant message and a result. `FAKE_CLAUDE_MODE` picks the behavior:
+//! (and the model `sonnet`, except in `slow`), one text delta, the assistant message and a result.
+//! `FAKE_CLAUDE_MODE` picks the behavior:
 //! - `reply` (the default): the reply text is `fake claude: <text>`;
 //! - `args`: the reply text is the argv after the program, joined by spaces;
 //! - `settings`: the reply text is the content of the `--settings` file;
@@ -58,10 +59,18 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, kind.string, "control_request")) {
             const request_id = message.object.get("request_id").?.string;
             const subtype = message.object.get("request").?.object.get("subtype").?.string;
-            if (mode != .slow or !working or deaf or !std.mem.eql(u8, subtype, "interrupt")) continue;
+            if (mode != .slow or !working or deaf or !std.mem.eql(u8, subtype, "interrupt"))
+                continue;
             working = false;
-            try send(out, a, "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":{f}}}}}", .{std.json.fmt(request_id, .{})});
-            try send(out, a, "{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
+            try send(
+                out,
+                a,
+                "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\"," ++
+                    "\"request_id\":{f}}}}}",
+                .{std.json.fmt(request_id, .{})},
+            );
+            try send(out, a, "{{\"type\":\"result\",\"subtype\":\"error_during_execution\"," ++
+                "\"is_error\":true,\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
             continue;
         }
         if (!std.mem.eql(u8, kind.string, "user")) continue;
@@ -78,31 +87,68 @@ pub fn main(init: std.process.Init) !u8 {
                     continue;
                 }
                 working = true;
-                try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}", .{std.json.fmt(session_id, .{})});
-                try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"WORKING_1\"}}]}}}}", .{});
+                try send(
+                    out,
+                    a,
+                    "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f}}}",
+                    .{std.json.fmt(session_id, .{})},
+                );
+                try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\"," ++
+                    "\"content\":[{{\"type\":\"text\",\"text\":\"WORKING_1\"}}]}}}}", .{});
                 continue;
             },
             else => {},
         }
-        try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f},\"model\":\"sonnet\"}}", .{std.json.fmt(session_id, .{})});
+        try send(
+            out,
+            a,
+            "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f},\"model\":\"sonnet\"}}",
+            .{std.json.fmt(session_id, .{})},
+        );
         const reply = switch (mode) {
             .reply, .slow => try a.print("fake claude: {s}", .{text}),
             .args => argv_text,
-            .settings => std.Io.Dir.cwd().readFileAlloc(io, settings_path, a, .limited(LINE_BYTES_MAX)) catch "no settings file",
+            .settings => std.Io.Dir.cwd().readFileAlloc(
+                io,
+                settings_path,
+                a,
+                .limited(LINE_BYTES_MAX),
+            ) catch "no settings file",
             .tool => try ask_tool(out, in, a, text),
             .hang, .crash => unreachable,
         };
-        try send(out, a, "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{f}}}}},\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
-        try send(out, a, "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":{f}}}]}},\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
-        try send(out, a, "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{f},\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
+        try send(out, a, "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta" ++
+            "\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{f}}}}}," ++
+            "\"session_id\":{f}}}", .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) });
+        try send(
+            out,
+            a,
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type" ++
+                "\":\"text\",\"text\":{f}}}]}},\"session_id\":{f}}}",
+            .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) },
+        );
+        try send(
+            out,
+            a,
+            "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":{f}," ++
+                "\"session_id\":{f}}}",
+            .{ std.json.fmt(reply, .{}), std.json.fmt(session_id, .{}) },
+        );
     }
     return 0;
 }
 
 /// Asks `can_use_tool` for `Bash` with `command`, then waits for the control response; the
 /// reply names its behavior and, for a deny, its message.
-fn ask_tool(out: *std.Io.Writer, in: *std.Io.Reader, a: std.mem.Allocator, command: []const u8) ![]const u8 {
-    try send(out, a, "{{\"type\":\"control_request\",\"request_id\":\"req-1\",\"request\":{{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"toolu_1\",\"input\":{{\"command\":{f}}}}}}}", .{std.json.fmt(command, .{})});
+fn ask_tool(
+    out: *std.Io.Writer,
+    in: *std.Io.Reader,
+    a: std.mem.Allocator,
+    command: []const u8,
+) ![]const u8 {
+    try send(out, a, "{{\"type\":\"control_request\",\"request_id\":\"req-1\"," ++
+        "\"request\":{{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"tool_use_id\":\"t" ++
+        "oolu_1\",\"input\":{{\"command\":{f}}}}}}}", .{std.json.fmt(command, .{})});
     var lines: u32 = 0;
     while (lines < LINES_MAX) : (lines += 1) {
         const line = (try in.takeDelimiter('\n')) orelse return error.EndOfStream;
@@ -123,7 +169,12 @@ fn append_line(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = name, .data = data });
 }
 
-fn send(out: *std.Io.Writer, a: std.mem.Allocator, comptime format: []const u8, values: anytype) !void {
+fn send(
+    out: *std.Io.Writer,
+    a: std.mem.Allocator,
+    comptime format: []const u8,
+    values: anytype,
+) !void {
     const line = try a.print(format, values);
     try out.writeAll(line);
     try out.writeAll("\n");
