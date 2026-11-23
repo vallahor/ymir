@@ -56,7 +56,10 @@ test "search stop: a set flag cancels, a passed deadline times out, the time lef
     try testing.expectEqual(50, open.left_ms(50));
     flag.store(true, .release);
     try testing.expectError(error.Canceled, open.check());
-    const passed: Stop = .{ .io = testing.io, .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }) };
+    const passed: Stop = .{
+        .io = testing.io,
+        .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+    };
     try testing.expectError(error.Timeout, passed.check());
     try testing.expectEqual(1, passed.left_ms(50));
     const later = Stop.after_ms(testing.io, null, 60_000);

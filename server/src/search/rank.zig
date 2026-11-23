@@ -64,7 +64,12 @@ const Scored = struct { score: i32, index: u32 };
 
 /// The best `limit` of `paths` for `query`, best first. Equal scores: the shorter path first,
 /// then name order.
-pub fn best(arena: Allocator, query: []const u8, paths: []const []const u8, limit: u32) Allocator.Error![]const []const u8 {
+pub fn best(
+    arena: Allocator,
+    query: []const u8,
+    paths: []const []const u8,
+    limit: u32,
+) Allocator.Error![]const []const u8 {
     assert(limit >= 1);
     assert(paths.len <= PATHS_MAX);
     var scored: std.ArrayList(Scored) = try .initCapacity(arena, paths.len);
@@ -114,7 +119,13 @@ test "search rank: best keeps the limit, and ties go to the shorter path, then n
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const paths = [_][]const u8{ "docs/main.md", "src/deep/main.zig", "src/main.zig", "README.md", "src/other.zig" };
+    const paths = [_][]const u8{
+        "docs/main.md",
+        "src/deep/main.zig",
+        "src/main.zig",
+        "README.md",
+        "src/other.zig",
+    };
     const found = try best(arena, "main", &paths, 3);
     try testing.expectEqual(3, found.len);
     // Equal scores and lengths: name order.

@@ -426,17 +426,31 @@ pub fn exclude_path(arena: Allocator, io: Io, top: []const u8) Allocator.Error!?
     if (!std.mem.startsWith(u8, named, "gitdir:")) return null;
     const folder_text = std.mem.trim(u8, named["gitdir:".len..], " \t");
     if (folder_text.len == 0) return null;
-    const folder = if (std.fs.path.isAbsolute(folder_text)) folder_text else try std.fs.path.join(arena, &.{ top, folder_text });
+    const folder = if (std.fs.path.isAbsolute(folder_text)) folder_text else try std.fs.path.join(
+        arena,
+        &.{ top, folder_text },
+    );
     const common_file = try std.fs.path.join(arena, &.{ folder, "commondir" });
-    const common_text = try read_small(arena, io, common_file) orelse return try std.fs.path.join(arena, &.{ folder, "info", "exclude" });
+    const common_text = try read_small(arena, io, common_file) orelse return try std.fs.path.join(
+        arena,
+        &.{ folder, "info", "exclude" },
+    );
     const common = std.mem.trim(u8, common_text, " \t\r\n");
     if (common.len == 0) return null;
-    const common_folder = if (std.fs.path.isAbsolute(common)) common else try std.fs.path.join(arena, &.{ folder, common });
+    const common_folder = if (std.fs.path.isAbsolute(common)) common else try std.fs.path.join(
+        arena,
+        &.{ folder, common },
+    );
     return try std.fs.path.join(arena, &.{ common_folder, "info", "exclude" });
 }
 
 fn read_small(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
-    return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(GIT_LINK_BYTES_MAX)) catch |err| switch (err) {
+    return Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(GIT_LINK_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -524,13 +538,31 @@ test "ignore: a deeper file and a later line win; a negation keeps the path" {
     try tmp.dir.createDirPath(testing.io, "sub");
     try tmp.dir.createDirPath(testing.io, ".git/info");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".git/info/exclude", .data = "*.tmp\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = "*.log\n!keep.log\n*.tmp\n!top.tmp\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/.gitignore", .data = "!sub.log\nkeep.log\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = ".gitignore", .data = "*.log\n!keep.log\n*.tmp\n!top.tmp\n" },
+    );
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "sub/.gitignore", .data = "!sub.log\nkeep.log\n" },
+    );
     var ignore: Ignore = .{};
     const excluded = try ignore.exclude(arena, testing.io, top);
     try testing.expect(excluded != .none);
-    const root = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", excluded);
-    const sub = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, "sub", FILE_NAME }), "sub", root);
+    const root = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, FILE_NAME }),
+        "",
+        excluded,
+    );
+    const sub = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, "sub", FILE_NAME }),
+        "sub",
+        root,
+    );
     try testing.expect(ignore.ignored(root, "a.log", false));
     try testing.expect(!ignore.ignored(root, "keep.log", false));
     try testing.expect(!ignore.ignored(root, "top.tmp", false));
@@ -541,7 +573,13 @@ test "ignore: a deeper file and a later line win; a negation keeps the path" {
     // Negative: a path no rule names stays.
     try testing.expect(!ignore.ignored(sub, "sub/a.zig", false));
     // A missing file adds no level.
-    const missing = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, "none", FILE_NAME }), "none", root);
+    const missing = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, "none", FILE_NAME }),
+        "none",
+        root,
+    );
     try testing.expectEqual(root, missing);
 }
 
@@ -555,12 +593,22 @@ test "ignore: a worktree's .git file leads to the common folder's exclude" {
     try tmp.dir.createDirPath(testing.io, "main/.git/info");
     try tmp.dir.createDirPath(testing.io, "main/.git/worktrees/w");
     try tmp.dir.createDirPath(testing.io, "w");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/info/exclude", .data = "secret.txt\n" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main/.git/worktrees/w/commondir", .data = "../..\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main/.git/info/exclude", .data = "secret.txt\n" },
+    );
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "main/.git/worktrees/w/commondir", .data = "../..\n" },
+    );
     const gitdir = try std.mem.concat(arena, u8, &.{ "gitdir: ", top, "/main/.git/worktrees/w\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "w/.git", .data = gitdir });
     var ignore: Ignore = .{};
-    const level = try ignore.exclude(arena, testing.io, try std.fs.path.join(arena, &.{ top, "w" }));
+    const level = try ignore.exclude(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, "w" }),
+    );
     try testing.expect(level != .none);
     try testing.expect(ignore.ignored(level, "secret.txt", false));
     try testing.expect(!ignore.ignored(level, "open.txt", false));
@@ -575,7 +623,13 @@ test "ignore: the files past IGNORE_FILES_MAX are not read" {
     const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE_NAME, .data = "*.log\n" });
     var ignore: Ignore = .{ .files_read = IGNORE_FILES_MAX };
-    const level = try ignore.enter(arena, testing.io, try std.fs.path.join(arena, &.{ top, FILE_NAME }), "", .none);
+    const level = try ignore.enter(
+        arena,
+        testing.io,
+        try std.fs.path.join(arena, &.{ top, FILE_NAME }),
+        "",
+        .none,
+    );
     try testing.expectEqual(Level.none, level);
     try testing.expect(!ignore.ignored(level, "a.log", false));
     // A slot is taken before an open: at the limit there is none, and a missing file gives one
