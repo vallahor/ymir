@@ -234,12 +234,11 @@ local function exit_of(r)
   return tostring(r.error) .. (r.timed_out and " (timed out)" or "")
 end
 
--- The screen flow: ymir-tui in a pseudo terminal on the same host, driven by keys. The fake model makes the
--- same codemode call as in the one-shot run, so greet.py gets its first text back first.
+-- Drive ymir-tui on the same host in a pseudo terminal. The fake model calls read directly,
+-- so the compact tool line names the file.
 local SCREEN_MS = 10000
 local function tui_screen(vars)
   guard(project, vars, project)
-  assert(fs.write(path.join(project, "greet.py"), FILES["greet.py"]))
   local h, err = pty.spawn(clean({ "TERM=xterm-256color", tui }, vars), {
     cols = 120,
     rows = 40,
@@ -262,17 +261,15 @@ local function tui_screen(vars)
   if not wait_for("tui: /settings opens", "Settings / Model") then return h:kill() end
   h:send("\t\t\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\r")
   if not wait_for("tui: settings set access mode", "| auto |") then return h:kill() end
-  local prompt = "Change the greeting from the screen."
+  local prompt = "Read the greeting from the screen."
   h:send(prompt)
   if not wait_for("tui: the prompt accepts text", "> " .. prompt) then return h:kill() end
   h:send("\r")
   if not wait_for("tui: the chat shows the sent prompt", "You: " .. prompt) then return h:kill() end
-  wait_for("tui: the reply shows", "SMOKE-DONE")
+  wait_for("tui: the read tool line shows the file", "✓ read greet.py")
+  wait_for("tui: the assistant reply shows", "Assistant: SMOKE-DONE")
   wait_for("tui: the end of the long reply shows", "SMOKE-END")
-  wait_for("tui: the tool call has a success mark", "✓ codemode")
   wait_for("tui: the turn ends", "| idle")
-  local edited = fs.read(path.join(project, "greet.py")) or ""
-  check("tui: greet.py changed on disk", edited:find("GREETING = 'hello, smoke'", 1, true), edited)
   if env.get("YMIR_SMOKE_CAPTURE") == "1" then
     print("BEGIN TUI SCREEN\n" .. h:screen() .. "\nEND TUI SCREEN")
   end
@@ -423,6 +420,14 @@ local function body()
   check("answer: the result object", why == nil, why)
   print(("run: prompt to result %.0f ms"):format(ms))
 
+  -- Keep the same host and provider address, but give the TUI a direct read call.
+  fake:kill()
+  local read_argv = { bin, "fake-provider", "--port", digits, "--tool", "greet.py",
+    "--tool-name", "read", "--tool-arg", "path", "--text", ANSWER }
+  local read_url
+  fake, read_url = spawn_ready(clean(read_argv, vars), vars,
+    "^listening on (%S+)$", "the fake read provider")
+  assert(read_url == url, "the fake read provider changed address: " .. read_url)
   tui_screen(vars)
   gui_runs(vars)
 
