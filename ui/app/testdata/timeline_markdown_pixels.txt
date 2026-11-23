@@ -29,9 +29,9 @@ text 58,123 24x16 role=medium color=text "Fi…"
 scissor_end 0,0 0x0
 text 93,124 49x14 role=small color=accent "running"
 rectangle 14,146 136x30 color=selection radius=round tag=session_1
-text 32,153 8x16 role=ui color=focus "●"
-scissor_start 50,153 54x16
-text 50,153 40x16 role=medium color=strong "s_be…"
+text 33,154 14x14 role=ui color=focus "◇" icon=diamond
+scissor_start 58,153 46x16
+text 58,153 40x16 role=medium color=strong "s_be…"
 scissor_end 0,0 0x0
 text 114,154 28x14 role=small color=faint "idle"
 text 33,184 14x14 role=ui color=warning "△" icon=pyramid
