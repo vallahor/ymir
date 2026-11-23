@@ -44,12 +44,15 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
   -fincremental`. On macOS use `-fincremental` only for a step that emits no binary.
 - When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
   Read the first `error:` and its `note:` lines.
-- A bug or a crash near a std call: read the std code that the call reaches, then the whole
-  std module (its doc comments and its other functions), then grep the std for other uses of
-  the same function or declaration. The std uses its own API correctly: copy its pattern, and
-  compare it with yours to find the fault. Example: `Io.Reader.ending` is a `@constCast` of a
-  `const`, and `readSliceShort` writes `r.seek` through it (a fault on Linux, where the const
-  is read-only); `debug/Pdb.zig` copies `.ending_instance` into a `var` and uses that copy.
+- Read the source, do not guess. A bug, a crash or an unclear behavior near a call into the
+  std, a library or a dependency (`zig-pkg/`, the global cache, C headers and sources): read
+  the code that the call reaches, then the whole module (its doc comments and its other
+  functions), then grep that code base for other uses of the same function or declaration.
+  The library uses its own API correctly: copy its pattern, and compare it with yours to find
+  the fault. Do not try a change before you can name the cause from the source. Example:
+  `Io.Reader.ending` is a `@constCast` of a `const`, and `readSliceShort` writes `r.seek`
+  through it (a fault on Linux, where the const is read-only); `debug/Pdb.zig` copies
+  `.ending_instance` into a `var` and uses that copy.
 - Release modes: `zig build -Doptimize=ReleaseFast` (or `--release=fast`), `zig test
   -OReleaseFast`. A performance claim needs a measurement in a release mode, never in Debug.
 
