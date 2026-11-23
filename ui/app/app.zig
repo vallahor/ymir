@@ -1023,7 +1023,7 @@ pub const App = struct {
                     ctx,
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
-                if (!app.skills.shown) app.status.more.card = .none;
+                if (!app.skills.shown) app.status.more.close();
                 // A press that waited for the list's keys: the More bar or the popup takes it now.
                 if (app.status.more.card != .none and !app.palette.shown) app.more_input(ctx);
                 if (app.skills.shown and app.status.more.card == .none) {
@@ -1279,9 +1279,17 @@ pub const App = struct {
                 app.toggle_skills(ctx);
             },
             .closed => app.skills.close(),
+            .subscription => app.open_subscription_settings(ctx),
             .none => {},
             .opened, .trust => unreachable,
         }
+    }
+
+    fn open_subscription_settings(app: *App, ctx: *Context) void {
+        app.status.more.close();
+        app.skills.close();
+        app.show_settings_window(ctx, .providers);
+        if (app.settings_window.shown) app.palette.providers.open_native_subscription();
     }
 
     /// A press outside the skills popup closes it, and nothing under it takes the press. A
@@ -1326,7 +1334,7 @@ pub const App = struct {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
         app.skills.close();
-        app.status.more.card = .none;
+        app.status.more.close();
         switch (choice) {
             .insert => |index| {
                 const label = app.palette.text(app.palette.entries.items[index].name);
@@ -1671,6 +1679,7 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
+            .subscription => unreachable,
             .trust => {
                 // Hidden until the agent reports the trust again: one click, one command.
                 app.status.untrusted = false;
@@ -1686,7 +1695,10 @@ pub const App = struct {
                 if (button) |b| b.loaded else 0,
                 &app.skills,
                 &app.palette,
-            )) |choice| try app.skills_choice(ctx, choice);
+            )) |choice| switch (choice) {
+                .skill => |skill| try app.skills_choice(ctx, skill),
+                .subscription => app.open_subscription_settings(ctx),
+            };
         }
     }
 
@@ -1928,11 +1940,21 @@ pub const App = struct {
     }
 
     pub fn open_settings_window(app: *App, ctx: *Context) void {
+        app.show_settings_window(ctx, null);
+    }
+
+    fn show_settings_window(
+        app: *App,
+        ctx: *Context,
+        page: ?@import("settings_index.zig").Page,
+    ) void {
         if (app.current() == null or app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
-            app.settings_window.open();
+            if (page) |target| {
+                app.settings_window.open_page(target);
+            } else app.settings_window.open();
             if (!app.palette.loaded) app.ask(.palette_load);
             ctx.focus = .none;
         }
