@@ -617,7 +617,7 @@ pub const Composer = struct {
             });
             ymui.row_end(ctx);
         }
-        _ = try ymui.column_begin(ctx, @src(), .{
+        const card_id = try ymui.column_begin(ctx, @src(), .{
             .tag = "prompt_card",
             .width = .grow,
             .height = .grow,
@@ -646,6 +646,7 @@ pub const Composer = struct {
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
+        var drop_bytes: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined;
         const input = try composer.field_menu.draw(ctx, @src(), &buffer, options.can_find_files, .{
             .tag = "prompt",
             .embedded = true,
@@ -660,6 +661,11 @@ pub const Composer = struct {
             .undo = &composer.undo,
             .word_scope = mention_file.word_scope,
             .chips = mention_file.chip_next,
+            .drop_hook = .{
+                .target_id = card_id,
+                .scratch = &drop_bytes,
+                .format = mention_file.format_drop,
+            },
             .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
         if (pixels) ymui.column_end(ctx) else try ymui.spacer(ctx, @src(), .none);

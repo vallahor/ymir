@@ -406,6 +406,38 @@ pub const Edit = struct {
     caret: u32 = 0,
 };
 
+/// SDL supplies path text, not a file handle or a directory flag. Accept only absolute local
+/// paths that the mention grammar can represent. Do not probe the file or resolve a URI.
+pub fn format_drop(scratch: []u8, path: []const u8, text: []const u8, caret: u32) ?[]const u8 {
+    assert(caret <= text.len);
+    if (path.len == 0 or path.len > PATH_BYTES_MAX) return null;
+    const drive = path.len >= 3 and std.ascii.isAlphabetic(path[0]) and path[1] == ':' and
+        separator(path[2]);
+    const root: u32 = if (drive) 2 else if (path[0] == '/') 0 else return null;
+    if (path.len > root + 1 and separator(path[root + 1])) return null;
+    if (!path_representable(path)) return null;
+    for (path) |byte| if (std.ascii.isControl(byte)) return null;
+    // Classify the suffix, not the full name: a special icon for a basename must not hide
+    // its image suffix. A directory and a suffixless file are both just path text here.
+    const name = std.fs.path.basenameWindows(path);
+    if (std.mem.findScalarLast(u8, name, '.')) |dot| {
+        const ext = name[dot..];
+        if (ymui.command.FileIcon.from_path(ext) == .image) return null;
+        for ([_][]const u8{ ".tif", ".heif", ".jpe", ".jfif", ".svgz" }) |extra| {
+            if (std.ascii.eqlIgnoreCase(ext, extra)) return null;
+        }
+    }
+    const need_space = caret > 0 and !is_space(code_point_before(text, caret));
+    const lead: []const u8 = if (need_space) " " else "";
+    const quote: []const u8 = if (path_needs_quotes(path)) "\"" else "";
+    // End the mention even at end of text. The next key must not extend its path.
+    return std.mem.print(scratch, "{s}@{s}{s}{s} ", .{ lead, quote, path, quote }) catch null;
+}
+
+fn separator(byte: u8) bool {
+    return byte == '/' or byte == '\\';
+}
+
 /// A file row: `@path` (quoted when it needs) in place of the mention's `@` and path; the caret
 /// after it, so a `:` goes on to its declarations.
 pub fn file_edit(text: []const u8, active: Active, path: []const u8) ?Edit {
@@ -862,7 +894,8 @@ pub const Menu = struct {
         if (!menu.active or menu.dismissed) return null;
         for (menu.file_ids[0..menu.file_count], 0..) |id, offset| {
             const box = ctx.box_of(id) orelse continue;
-            if (ctx.match(event, .{ .id = id, .box = box, .layer = menu.row_layer }) == .yes) {
+            const target: ymui.context.Target = .{ .id = id, .box = box, .layer = menu.row_layer };
+            if (ctx.match(event, target, @src()) == .yes) {
                 return menu.shown_first + @as(u32, @intCast(offset));
             }
         }

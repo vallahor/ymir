@@ -280,15 +280,17 @@ fn text_input(list: *EventList, gpa: std.mem.Allocator, text: []const u8) event.
     );
 }
 
-/// A file dropped on the window: its path at the drop's point. A longer path keeps what fits.
+/// Never shorten a drop: a prefix could name a different file.
 fn drop_file(
     list: *EventList,
     gpa: std.mem.Allocator,
     drop: *const c.SDL_DropEvent,
 ) event.Error!void {
     if (drop.data == null) return;
-    const kept = paint.utf8_prefix(std.mem.span(drop.data), TEXT_BYTES_MAX);
-    const span = try list.append_text(gpa, kept);
+    var len: u32 = 0;
+    while (len <= TEXT_BYTES_MAX and drop.data[len] != 0) len += 1;
+    if (len == 0 or len > TEXT_BYTES_MAX) return;
+    const span = try list.append_text(gpa, drop.data[0..len]);
     const position: ymui.metrics.Point = .{ .x = drop.x, .y = drop.y };
     try list.append(gpa, .{ .drop = .{ .path = span, .position = position } });
 }
