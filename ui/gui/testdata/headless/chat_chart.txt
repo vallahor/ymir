@@ -16,4 +16,9 @@ expect-not "points"
 agent {"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"```chart\n{\"type\":\"line\",\"title\":\"Latency in ms\",\"series\":[{\"points\":[[0,5],[1,8],[2,6]]}]}\n```"}],"stopReason":"stop"}}
 agent {"type":"agent_end"}
 agent {"type":"agent_settled"}
+# Export PNG on the block toolbar saves the chart; the success toast offers Copy path.
+move "=Latency in ms"
+wait "Export PNG"
+click "Export PNG"
+wait "Copy path"
 quit

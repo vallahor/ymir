@@ -38,6 +38,7 @@ const rich_view = ymir_app.rich_block_view;
 const toasts = ymir_app.toasts;
 const wire = ymir_client.wire;
 const headless_run = @import("headless_run.zig");
+const rich_export = @import("rich_export.zig");
 const Startup = @import("startup.zig").Session;
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
@@ -438,14 +439,7 @@ fn close_offscreen(driver: *Driver) void {
 fn write_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8, image: Image) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
-    try write_png_file(gpa, io, file, image);
-}
-
-fn write_png_file(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, image: Image) !void {
-    var buffer: [64 << 10]u8 = undefined;
-    var file_writer = file.writer(io, &buffer);
-    try gui.png.encode(gpa, image, &file_writer.interface);
-    try file_writer.interface.flush();
+    try rich_export.write_png_file(gpa, io, file, image);
 }
 
 fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
@@ -706,114 +700,6 @@ fn app_screen(
     return 0;
 }
 
-fn export_rich_block(
-    renderer: *Renderer,
-    live_ctx: *const ymui.Context,
-    app: *App,
-    frame: *const ymui.Frame,
-    request: rich_view.ExportRequest,
-    project_folder: []const u8,
-) void {
-    var path: [toasts.PATH_BYTES_MAX]u8 = undefined;
-    const now = renderer.now_ms();
-    const session = app.current() orelse return;
-    const saved = save_rich_block(
-        renderer,
-        live_ctx,
-        request,
-        frame.bytes(request.source),
-        project_folder,
-        session,
-        &path,
-    ) catch |err| {
-        const message = switch (err) {
-            error.ExportsFull => "Cannot export PNG: all 9999 numbers are in use.",
-            else => "Cannot export the rich block as PNG.",
-        };
-        std.log.warn("PNG export failed: {t}", .{err});
-        app.toasts.push_error(message, now);
-        return;
-    };
-    app.toasts.push(.success, saved, now +| toasts.ERROR_MS);
-}
-
-fn save_rich_block(
-    renderer: *Renderer,
-    live_ctx: *const ymui.Context,
-    request: rich_view.ExportRequest,
-    source: []const u8,
-    project_folder: []const u8,
-    session: []const u8,
-    path: *[toasts.PATH_BYTES_MAX]u8,
-) ![]const u8 {
-    const gpa = renderer.gpa;
-    const io = renderer.io;
-    var image = try render_rich_block(renderer, live_ctx.options.theme, request, source);
-    defer image.deinit(gpa);
-
-    const sep = std.fs.path.sep_str;
-    const folder = try std.mem.print(path, "{s}" ++ sep ++ ".ymir" ++ sep ++ "local" ++ sep ++
-        "exports", .{project_folder});
-    const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, folder);
-    var numbers: rich_view.ExportNumbers = .{};
-    var name_buffer: [rich_view.EXPORT_NAME_BYTES_MAX]u8 = undefined;
-    for (0..rich_view.EXPORT_NUMBER_MAX) |_| {
-        const name = try numbers.next_export_name(session, &name_buffer);
-        const suffix = try std.mem.print(path[folder.len..], sep ++ "{s}", .{name});
-        const absolute = path[0 .. folder.len + suffix.len];
-        const file = cwd.createFile(io, absolute, .{ .exclusive = true }) catch |err| switch (err) {
-            error.PathAlreadyExists, error.IsDir => continue,
-            else => |rest| return rest,
-        };
-        errdefer cwd.deleteFile(io, absolute) catch |err|
-            std.log.warn("Cannot remove incomplete PNG: {t}", .{err});
-        defer file.close(io);
-        try write_png_file(gpa, io, file, image);
-        return absolute;
-    }
-    return error.ExportsFull;
-}
-
-fn render_rich_block(
-    renderer: *Renderer,
-    theme: ymui.command.Theme,
-    request: rich_view.ExportRequest,
-    source: []const u8,
-) !Image {
-    var scratch: std.heap.ArenaAllocator = .init(renderer.gpa);
-    defer scratch.deinit();
-    const parsed = ymir_app.rich_block.parse(scratch.allocator(), request.info, source);
-    if (parsed == .failed) return error.InvalidRichBlock;
-    const ctx = try ymui.Context.create(renderer.gpa, .{ .theme = theme, .reduce_motion = true });
-    defer ctx.destroy(renderer.gpa);
-    var metrics = renderer.metrics();
-    metrics.size = request.size;
-    const events: ymui.EventList = .empty;
-    const layout_frames_max = 8;
-    for (0..layout_frames_max) |_| {
-        try ymui.context.begin(ctx, .{
-            .metrics = metrics,
-            .events = &events,
-            .measure = .of(renderer),
-        });
-        _ = rich_view.draw(ctx, @src(), &parsed, .{
-            .width = request.size.width,
-            .height = request.size.height,
-            .source = source,
-            .show_toolbar = false,
-        }) catch |err| {
-            ymui.context.cancel(ctx);
-            return err;
-        };
-        const frame = try ymui.context.end(ctx);
-        if (frame.refresh == null) {
-            return renderer.capture_png(&frame, request.size, theme.rgba(.raised));
-        }
-    }
-    return error.ExportLayoutUnstable;
-}
-
 const Loop = struct {
     frames_max: ?u32,
     report: ?*gui.frame_stats.Report,
@@ -855,7 +741,12 @@ fn app_loop(
             }
             const export_request = app.view.take_rich_export();
             if (export_request) |request| {
-                export_rich_block(renderer, ctx, app, &frame, request, loop.project_folder);
+                var path: [toasts.PATH_BYTES_MAX]u8 = undefined;
+                _ = rich_export.export_block(renderer, ctx, app, &frame, request, .{
+                    .project_folder = loop.project_folder,
+                    .now_ms = renderer.now_ms(),
+                    .path = &path,
+                });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
             pending = if (app.intent != .none or export_request != null)
