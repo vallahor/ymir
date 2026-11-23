@@ -20,7 +20,7 @@ const line_finder = @import("../scout/line_finder.zig");
 
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 const Result = catalog.Result;
 const Args = files.Args;
 

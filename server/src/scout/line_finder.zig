@@ -10,7 +10,7 @@ const finder_module = @import("finder.zig");
 const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
 const Ref = finder_module.Ref;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 
 /// The most lines a definition without braces may take before its end is the line itself.
 const OPEN_LINES_MAX: u32 = 40;

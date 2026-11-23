@@ -17,7 +17,7 @@ const Def = finder_module.Def;
 const DefKind = finder_module.DefKind;
 const Ref = finder_module.Ref;
 const RefKind = finder_module.RefKind;
-const Finder = finder_module.Finder;
+const Finder = finder_module;
 const Grammar = grammars.Grammar;
 
 /// The largest file parsed; a larger one gets the line finder (tree-sitter lengths are u32).

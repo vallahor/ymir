@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const catalog_module = @import("../codemode/catalog.zig");
 const tree_module = @import("tree.zig");
-const finder_module = @import("finder.zig");
+const Finder = @import("finder.zig");
 const store_module = @import("store.zig");
 const query = @import("query.zig");
 const render = @import("render.zig");
@@ -52,7 +52,7 @@ const CHANGED_MAX: u32 = 8;
 pub const Scout = struct {
     io: std.Io,
     tree: tree_module.Tree,
-    finder: finder_module.Finder,
+    finder: Finder,
     /// The session's results; null: results get no recall id.
     store: ?*Store,
     /// The session the store checks a recall against.

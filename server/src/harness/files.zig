@@ -11,7 +11,7 @@ const cap = @import("cap.zig");
 const pike = @import("../regex/pike.zig");
 const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
-const finder_module = @import("../scout/finder.zig");
+const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const missing_path = @import("missing.zig");
 const hit_role = @import("hit_role.zig");
@@ -88,7 +88,7 @@ pub const Context = struct {
     home: []const u8 = "",
     /// The definitions and references of read's and grep's definition forms; null: the line
     /// finder's guesses. It must be safe to call from several threads.
-    finder: ?finder_module.Finder = null,
+    finder: ?Finder = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
@@ -1000,9 +1000,9 @@ const GrepFile = struct {
 /// What one grep gathers over its files.
 const GrepRun = struct {
     arena: std.mem.Allocator,
-    finder: finder_module.Finder,
+    finder: Finder,
     /// The line finder, for the files past `TREE_FILES_MAX`.
-    guesses: finder_module.Finder,
+    guesses: Finder,
     form: GrepForm,
     /// The plain lines with a context name their definitions (no expand).
     nav: bool,

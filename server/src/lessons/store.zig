@@ -20,7 +20,7 @@ const line_finder = @import("../scout/line_finder.zig");
 
 const Db = sqlite.Db;
 const Def = finder_module.Def;
-pub const Finder = finder_module.Finder;
+pub const Finder = finder_module;
 pub const Error = search.Error;
 
 pub const LIMIT_DEFAULT = 5;
