@@ -54,7 +54,10 @@ test "json5: trailing commas" {
 test "json5: unquoted keys" {
     try expect_same("{a_$1:1}", "{\"a_$1\":1}");
     try expect_same("{$b:1, _c: 2}", "{\"$b\":1,\"_c\":2}");
-    try expect_same("{null:1,true:2,false:3,NaN:4,Infinity:5}", "{\"null\":1,\"true\":2,\"false\":3,\"NaN\":4,\"Infinity\":5}");
+    try expect_same(
+        "{null:1,true:2,false:3,NaN:4,Infinity:5}",
+        "{\"null\":1,\"true\":2,\"false\":3,\"NaN\":4,\"Infinity\":5}",
+    );
 }
 
 test "json5: single-quoted strings" {
@@ -114,8 +117,14 @@ test "json5: non_finite false refuses Infinity and NaN" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const options: json5.Options = .{ .non_finite = false };
-    try testing.expectError(error.InvalidNumber, json5.parse(arena.allocator(), "[Infinity]", options, null));
-    try testing.expectError(error.InvalidNumber, json5.parse(arena.allocator(), "{a: -NaN}", options, null));
+    try testing.expectError(
+        error.InvalidNumber,
+        json5.parse(arena.allocator(), "[Infinity]", options, null),
+    );
+    try testing.expectError(
+        error.InvalidNumber,
+        json5.parse(arena.allocator(), "{a: -NaN}", options, null),
+    );
     _ = try json5.parse(arena.allocator(), "{NaN: 1.5}", options, null);
 }
 
@@ -146,7 +155,10 @@ test "json5: raw characters in strings" {
 }
 
 test "json5: white space" {
-    try expect_same("\u{a0}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}\x0b\x0c1", "1");
+    try expect_same(
+        "\u{a0}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}\x0b\x0c1",
+        "1",
+    );
     try expect_same("\u{feff}{}", "{}");
 }
 
@@ -209,7 +221,10 @@ test "json5: invalid UTF-8 is refused, with its place" {
     defer arena.deinit();
     var diagnostics: json5.Diagnostics = .{};
     // In a string.
-    try testing.expectError(error.InvalidUtf8, json5.parse(arena.allocator(), "{a:\n 'x\xff'}", .{}, &diagnostics));
+    try testing.expectError(
+        error.InvalidUtf8,
+        json5.parse(arena.allocator(), "{a:\n 'x\xff'}", .{}, &diagnostics),
+    );
     try testing.expectEqual(@as(u32, 2), diagnostics.line);
     try testing.expectEqual(@as(u32, 4), diagnostics.column);
     // In a comment, a cut sequence at the end, and an encoded surrogate half.
@@ -240,10 +255,18 @@ test "json5: README cases that read" {
     try expect_same("0x1f", "31");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expect(std.math.isPositiveInf((try json5.parse(arena.allocator(), "Infinity", .{}, null)).float));
-    try testing.expect(std.math.isNegativeInf((try json5.parse(arena.allocator(), "-Infinity", .{}, null)).float));
-    try testing.expect(std.math.isNan((try json5.parse(arena.allocator(), "NaN", .{}, null)).float));
-    try testing.expect(std.math.isNan((try json5.parse(arena.allocator(), "-NaN", .{}, null)).float));
+    try testing.expect(
+        std.math.isPositiveInf((try json5.parse(arena.allocator(), "Infinity", .{}, null)).float),
+    );
+    try testing.expect(
+        std.math.isNegativeInf((try json5.parse(arena.allocator(), "-Infinity", .{}, null)).float),
+    );
+    try testing.expect(
+        std.math.isNan((try json5.parse(arena.allocator(), "NaN", .{}, null)).float),
+    );
+    try testing.expect(
+        std.math.isNan((try json5.parse(arena.allocator(), "-NaN", .{}, null)).float),
+    );
     // One trailing comma in an object and in an array.
     try expect_same("{a: 1,}", "{\"a\":1}");
     try expect_same("[1,]", "[1]");
@@ -273,16 +296,25 @@ test "json5: the depth limit" {
     const value = try json5.parse(arena.allocator(), text[1 .. 2 * deep - 1], .{}, null);
     try testing.expectEqual(@as(usize, 1), value.array.items.len);
     var diagnostics: json5.Diagnostics = .{};
-    try testing.expectError(error.TooDeep, json5.parse(arena.allocator(), &text, .{}, &diagnostics));
+    try testing.expectError(
+        error.TooDeep,
+        json5.parse(arena.allocator(), &text, .{}, &diagnostics),
+    );
     try testing.expectEqual(@as(u32, deep), diagnostics.column);
-    try testing.expectError(error.TooDeep, json5.parse(arena.allocator(), "{a:[{}]}", .{ .depth_max = 2 }, null));
+    try testing.expectError(
+        error.TooDeep,
+        json5.parse(arena.allocator(), "{a:[{}]}", .{ .depth_max = 2 }, null),
+    );
     _ = try json5.parse(arena.allocator(), "{a:[]}", .{ .depth_max = 2 }, null);
 }
 
 test "json5: the byte limit" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectError(error.TooLarge, json5.parse(arena.allocator(), "[1,2]", .{ .bytes_max = 4 }, null));
+    try testing.expectError(
+        error.TooLarge,
+        json5.parse(arena.allocator(), "[1,2]", .{ .bytes_max = 4 }, null),
+    );
     _ = try json5.parse(arena.allocator(), "[12]", .{ .bytes_max = 4 }, null);
 }
 
@@ -291,11 +323,17 @@ test "json5: diagnostics" {
     defer arena.deinit();
     var diagnostics: json5.Diagnostics = .{};
     const text = "{\n  a: 1,\n  // c\n  'a': 2,\n}";
-    try testing.expectError(error.DuplicateKey, json5.parse(arena.allocator(), text, .{}, &diagnostics));
+    try testing.expectError(
+        error.DuplicateKey,
+        json5.parse(arena.allocator(), text, .{}, &diagnostics),
+    );
     try testing.expectEqual(@as(u32, 4), diagnostics.line);
     try testing.expectEqual(@as(u32, 3), diagnostics.column);
     try testing.expectEqualStrings("a", diagnostics.key);
-    try testing.expectError(error.ExpectedColon, json5.parse(arena.allocator(), "{a\n  b}", .{}, &diagnostics));
+    try testing.expectError(
+        error.ExpectedColon,
+        json5.parse(arena.allocator(), "{a\n  b}", .{}, &diagnostics),
+    );
     try testing.expectEqual(@as(u32, 2), diagnostics.line);
     try testing.expectEqual(@as(u32, 3), diagnostics.column);
 }
@@ -313,7 +351,12 @@ test "json5: out of memory" {
 }
 
 /// Random plain JSON text: white space, escapes, numbers of every std.json kind, nesting.
-fn random_json(random: std.Random, out: *std.ArrayList(u8), gpa: std.mem.Allocator, depth: u32) !void {
+fn random_json(
+    random: std.Random,
+    out: *std.ArrayList(u8),
+    gpa: std.mem.Allocator,
+    depth: u32,
+) !void {
     try random_space(random, out, gpa);
     const kind = random.uintLessThan(u32, if (depth == 0) 6 else 8);
     switch (kind) {
@@ -323,8 +366,18 @@ fn random_json(random: std.Random, out: *std.ArrayList(u8), gpa: std.mem.Allocat
         3 => try out.print(gpa, "{d}", .{random.int(i64)}),
         4 => {
             const numbers = [_][]const u8{
-                "0",      "-0",   "1.5",   "-2.25e-3", "3E+2",                     "0.0",
-                "1e-400", "1e30", "-1e-7", "12.5E10",  "123456789012345678901234", "-9223372036854775809",
+                "0",
+                "-0",
+                "1.5",
+                "-2.25e-3",
+                "3E+2",
+                "0.0",
+                "1e-400",
+                "1e30",
+                "-1e-7",
+                "12.5E10",
+                "123456789012345678901234",
+                "-9223372036854775809",
             };
             try out.appendSlice(gpa, numbers[random.uintLessThan(usize, numbers.len)]);
         },
@@ -360,17 +413,38 @@ fn random_json(random: std.Random, out: *std.ArrayList(u8), gpa: std.mem.Allocat
 
 fn random_space(random: std.Random, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
     const spaces = " \t\n\r";
-    for (0..random.uintLessThan(u32, 3)) |_| try out.append(gpa, spaces[random.uintLessThan(usize, spaces.len)]);
+    for (0..random.uintLessThan(u32, 3)) |_|
+        try out.append(gpa, spaces[random.uintLessThan(usize, spaces.len)]);
 }
 
 fn random_string(random: std.Random, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
     const pieces = [_][]const u8{
-        "a",   "Z",       " ",       "\\\"",    "\\\\",           "\\/",    "\\b",      "\\f",       "\\n", "\\r",
-        "\\t", "\\u0041", "\\u00e9", "\\u2028", "\\uD83D\\uDE00", "\u{e9}", "\u{4e2d}", "\u{1f600}", "'",   "//",
-        "/*",  "0x1",
+        "a",
+        "Z",
+        " ",
+        "\\\"",
+        "\\\\",
+        "\\/",
+        "\\b",
+        "\\f",
+        "\\n",
+        "\\r",
+        "\\t",
+        "\\u0041",
+        "\\u00e9",
+        "\\u2028",
+        "\\uD83D\\uDE00",
+        "\u{e9}",
+        "\u{4e2d}",
+        "\u{1f600}",
+        "'",
+        "//",
+        "/*",
+        "0x1",
     };
     try out.append(gpa, '"');
-    for (0..random.uintLessThan(u32, 6)) |_| try out.appendSlice(gpa, pieces[random.uintLessThan(usize, pieces.len)]);
+    for (0..random.uintLessThan(u32, 6)) |_|
+        try out.appendSlice(gpa, pieces[random.uintLessThan(usize, pieces.len)]);
     try out.append(gpa, '"');
 }
 

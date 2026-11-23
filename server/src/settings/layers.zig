@@ -53,7 +53,11 @@ pub fn empty_stack() Stack {
 }
 
 /// Is `text` a valid value of `setting`? Text that is not JSON is never valid.
-pub fn valid(gpa: std.mem.Allocator, setting: *const table.Setting, text: []const u8) std.mem.Allocator.Error!bool {
+pub fn valid(
+    gpa: std.mem.Allocator,
+    setting: *const table.Setting,
+    text: []const u8,
+) std.mem.Allocator.Error!bool {
     var document = Document.parse(gpa, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -117,7 +121,8 @@ fn valid_document(document: *const Document, setting: *const table.Setting) bool
             const rules = document.find(root, "rules") orelse return true;
             if (document.tag(rules) != .array) return false;
             for (0..document.len(rules)) |position| {
-                if (document.tag(document.element(rules, @intCast(position))) != .object) return false;
+                if (document.tag(document.element(rules, @intCast(position))) != .object)
+                    return false;
             }
             return true;
         },
@@ -243,9 +248,21 @@ fn valid_language_field(document: *const Document, name: []const u8, value: Inde
     const tag = document.tag(value);
     if (tag == .null) return field != .id and field != .remove;
     switch (field) {
-        .id, .lsp_id, .grammar, .comment, .icon => return tag == .string and document.string(value).len > 0,
+        .id, .lsp_id, .grammar, .comment, .icon => return tag == .string and document.string(
+            value,
+        ).len > 0,
         .remove => return tag == .true or tag == .false,
-        .files, .markers, .block, .interpreters, .tools, .test_files, .skills => return is_word_list(document, value),
+        .files,
+        .markers,
+        .block,
+        .interpreters,
+        .tools,
+        .test_files,
+        .skills,
+        => return is_word_list(
+            document,
+            value,
+        ),
         .extensions => {
             if (!is_word_list(document, value)) return false;
             for (0..document.len(value)) |position| {
@@ -263,7 +280,8 @@ fn valid_language_field(document: *const Document, name: []const u8, value: Inde
         .test_commands => {
             if (tag != .array) return false;
             for (0..document.len(value)) |position| {
-                if (!is_command(document, document.element(value, @intCast(position)))) return false;
+                if (!is_command(document, document.element(value, @intCast(position))))
+                    return false;
             }
             return true;
         },
@@ -297,7 +315,8 @@ fn is_command(document: *const Document, value: Index) bool {
         const field = std.meta.stringToEnum(enum { run, format }, entry.name) orelse return false;
         switch (field) {
             .run => {
-                if (!is_word_list(document, entry.value) or document.len(entry.value) == 0) return false;
+                if (!is_word_list(document, entry.value) or document.len(entry.value) == 0)
+                    return false;
                 has_run = true;
             },
             .format => if (document.tag(entry.value) != .string) return false,
@@ -319,7 +338,11 @@ pub const Value = struct {
 };
 
 /// The effective value of `key`. The strings are views into `stack` and the table.
-pub fn merge(gpa: std.mem.Allocator, stack: *const Stack, key: []const u8) std.mem.Allocator.Error!Value {
+pub fn merge(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+    key: []const u8,
+) std.mem.Allocator.Error!Value {
     var result: Value = .{ .key = key };
     if (table.is_removed(key)) return result;
     const setting = table.find(key);
@@ -356,7 +379,10 @@ pub fn merge_all(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.
 }
 
 /// Every table setting and every key of the stacks, once, sorted by name, removed keys left out.
-fn key_names(gpa: std.mem.Allocator, stacks: []const *const Stack) std.mem.Allocator.Error![][]const u8 {
+fn key_names(
+    gpa: std.mem.Allocator,
+    stacks: []const *const Stack,
+) std.mem.Allocator.Error![][]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer names.deinit(gpa);
     for (table.SETTINGS) |setting| try names.append(gpa, setting.name);
@@ -386,7 +412,11 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
 
 /// The keys whose effective value differs between two stacks, sorted by name: one
 /// `settings.updated` each. The names are views into the stacks and the table.
-pub fn changed_keys(gpa: std.mem.Allocator, before: *const Stack, after: *const Stack) std.mem.Allocator.Error![][]const u8 {
+pub fn changed_keys(
+    gpa: std.mem.Allocator,
+    before: *const Stack,
+    after: *const Stack,
+) std.mem.Allocator.Error![][]const u8 {
     const names = try key_names(gpa, &.{ before, after });
     defer gpa.free(names);
     var out: std.ArrayList([]const u8) = .empty;
@@ -394,7 +424,10 @@ pub fn changed_keys(gpa: std.mem.Allocator, before: *const Stack, after: *const 
     for (names) |name| {
         const old = try merge(gpa, before, name);
         const new = try merge(gpa, after, name);
-        const same = if (old.value) |a| (if (new.value) |b| std.mem.eql(u8, a, b) else false) else new.value == null;
+        const same = if (old.value) |a|
+            (if (new.value) |b| std.mem.eql(u8, a, b) else false)
+        else
+            new.value == null;
         if (!same) try out.append(gpa, name);
     }
     return out.toOwnedSlice(gpa);
@@ -411,7 +444,12 @@ pub const WriteCheck = enum {
 };
 
 /// May `layer` set `key` to `value` (compact JSON text; null removes the key)?
-pub fn write_check(gpa: std.mem.Allocator, layer: Layer, key: []const u8, value: ?[]const u8) std.mem.Allocator.Error!WriteCheck {
+pub fn write_check(
+    gpa: std.mem.Allocator,
+    layer: Layer,
+    key: []const u8,
+    value: ?[]const u8,
+) std.mem.Allocator.Error!WriteCheck {
     if (table.is_removed(key)) return .removed;
     if (table.is_own_key(key)) return .scope;
     if (layer == .default or !table.layers_of(key).contains(layer)) return .scope;
@@ -424,7 +462,12 @@ pub fn write_check(gpa: std.mem.Allocator, layer: Layer, key: []const u8, value:
 }
 
 /// The text of a refusal, as files and settings/write report it.
-pub fn write_refusal(w: *std.Io.Writer, layer: Layer, key: []const u8, check: WriteCheck) std.Io.Writer.Error!void {
+pub fn write_refusal(
+    w: *std.Io.Writer,
+    layer: Layer,
+    key: []const u8,
+    check: WriteCheck,
+) std.Io.Writer.Error!void {
     switch (check) {
         .ok => unreachable,
         .scope => {
@@ -482,7 +525,11 @@ pub fn policy_merge(stack: *const Stack) PolicyTexts {
 
 /// The grants of the project local and session layers (`secret_grants` or `policy_grants`),
 /// each once. A value that fails the check is skipped. The strings live in `arena`.
-pub fn grants_of(arena: std.mem.Allocator, stack: *const Stack, key: []const u8) std.mem.Allocator.Error![]const []const u8 {
+pub fn grants_of(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    key: []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
     const setting = table.find(key).?;
     assert(setting.kind == .paths or setting.kind == .grants);
     var out: std.ArrayList([]const u8) = .empty;
@@ -527,7 +574,12 @@ pub fn secret_grants_of(
 
 /// The tools mode of `model`: the environment value (YMIR_TOOLS) `all` or `codemode` decides
 /// first; else the model's row of the effective `tools_mode_models`; else `tools_mode`.
-pub fn tools_mode_of(gpa: std.mem.Allocator, stack: *const Stack, model: []const u8, env_value: ?[]const u8) std.mem.Allocator.Error!ToolsMode {
+pub fn tools_mode_of(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+    model: []const u8,
+    env_value: ?[]const u8,
+) std.mem.Allocator.Error!ToolsMode {
     if (env_value) |value| {
         if (std.meta.stringToEnum(ToolsMode, value)) |mode| return mode;
     }
@@ -539,7 +591,8 @@ pub fn tools_mode_of(gpa: std.mem.Allocator, stack: *const Stack, model: []const
         };
         defer document.deinit(gpa);
         // merge gives only valid rows, and their values are the mode's tags.
-        if (document.find(.root, model)) |row| return std.meta.stringToEnum(ToolsMode, document.string(row)).?;
+        if (document.find(.root, model)) |row|
+            return std.meta.stringToEnum(ToolsMode, document.string(row)).?;
     }
     const mode = try merge(gpa, stack, "tools_mode");
     // merge gives only one of the table's choices, and they are the mode's tags.
@@ -547,14 +600,24 @@ pub fn tools_mode_of(gpa: std.mem.Allocator, stack: *const Stack, model: []const
 }
 
 /// The members of `keys` in each layer of `stack`, copied into `arena`.
-pub fn keep_keys(arena: std.mem.Allocator, stack: *const Stack, keys: []const []const u8) std.mem.Allocator.Error!Stack {
+pub fn keep_keys(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+    keys: []const []const u8,
+) std.mem.Allocator.Error!Stack {
     var out = empty_stack();
     for (std.enums.values(Layer)) |layer| {
         var kept: std.ArrayList(Member) = .empty;
         for (stack.get(layer).members) |member| {
             for (keys) |key| {
                 if (!std.mem.eql(u8, member.key, key)) continue;
-                try kept.append(arena, .{ .key = try arena.dupe(u8, member.key), .value = try arena.dupe(u8, member.value) });
+                try kept.append(
+                    arena,
+                    .{ .key = try arena.dupe(
+                        u8,
+                        member.key,
+                    ), .value = try arena.dupe(u8, member.value) },
+                );
                 break;
             }
         }
@@ -564,7 +627,10 @@ pub fn keep_keys(arena: std.mem.Allocator, stack: *const Stack, keys: []const []
 }
 
 /// The `thinking` setting as the requests' level.
-pub fn thinking_level(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!ThinkingLevel {
+pub fn thinking_level(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!ThinkingLevel {
     const merged = try merge(gpa, stack, "thinking");
     // merge gives only one of the table's choices, and they are the level's tags.
     return std.meta.stringToEnum(ThinkingLevel, plain_string(merged.value.?).?).?;
@@ -590,7 +656,10 @@ pub const TestParser = struct { name: []const u8, text: []const u8, file: bool }
 /// another layer (the repository's, or one the agent writes) is skipped, so it cannot read a
 /// file past the policy into a parser's error text. A layer whose value is not valid is
 /// skipped. The strings live in `arena`.
-pub fn test_parsers(arena: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error![]const TestParser {
+pub fn test_parsers(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error![]const TestParser {
     var out: std.ArrayList(TestParser) = .empty;
     const setting = table.find("test_parsers").?;
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
@@ -612,14 +681,16 @@ pub fn test_parsers(arena: std.mem.Allocator, stack: *const Stack) std.mem.Alloc
                     break;
                 }
             }
-            if (is_string) try out.append(arena, .{ .name = entry.name, .text = source, .file = file });
+            if (is_string)
+                try out.append(arena, .{ .name = entry.name, .text = source, .file = file });
         }
     }
     return out.items;
 }
 
 fn names_lua_file(text: []const u8) bool {
-    if (!std.mem.endsWith(u8, text, ".lua") or std.mem.findScalar(u8, text, '\n') != null) return false;
+    if (!std.mem.endsWith(u8, text, ".lua") or std.mem.findScalar(u8, text, '\n') != null)
+        return false;
     return std.mem.startsWith(u8, text, "/") or std.mem.startsWith(u8, text, "~/");
 }
 
@@ -645,7 +716,11 @@ pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocato
         .on = std.meta.stringToEnum(OnOff, plain_string(risky.value.?).?).? == .on,
         .model = if (model.value) |json| plain_string(json) orelse "" else "",
         // merge gives a positive integer; one over u32 keeps the default.
-        .timeout_minutes = std.fmt.parseInt(u32, std.mem.trim(u8, timeout.value.?, &std.ascii.whitespace), 10) catch 15,
+        .timeout_minutes = std.fmt.parseInt(
+            u32,
+            std.mem.trim(u8, timeout.value.?, &std.ascii.whitespace),
+            10,
+        ) catch 15,
     };
 }
 
@@ -653,7 +728,8 @@ pub fn risk_review(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocato
 const OnOff = enum { on, off };
 
 comptime {
-    for (table.ON_OFF ++ table.OFF_ON ++ table.SANDBOX_VALUES) |text| assert(std.meta.stringToEnum(OnOff, text) != null);
+    for (table.ON_OFF ++ table.OFF_ON ++ table.SANDBOX_VALUES) |text|
+        assert(std.meta.stringToEnum(OnOff, text) != null);
 }
 
 /// The `context` setting's `at`: the fold trigger in tokens; 0: not set. The layers' objects
@@ -680,7 +756,10 @@ pub fn context_at(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator
 }
 
 /// The `codemode_preferred` setting: true unless the layer in force sets false.
-pub fn codemode_preferred(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!bool {
+pub fn codemode_preferred(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!bool {
     const merged = try merge(gpa, stack, "codemode_preferred");
     // merge gives only true or false.
     return !std.mem.eql(u8, std.mem.trim(u8, merged.value.?, &std.ascii.whitespace), "false");
@@ -688,7 +767,11 @@ pub fn codemode_preferred(gpa: std.mem.Allocator, stack: *const Stack) std.mem.A
 
 /// The `codemode_stream` setting as the stream's mode. `env_value` (YMIR_CODEMODE_STREAM)
 /// overrides it when it names a mode.
-pub fn codemode_stream(gpa: std.mem.Allocator, stack: *const Stack, env_value: ?[]const u8) std.mem.Allocator.Error!StreamMode {
+pub fn codemode_stream(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+    env_value: ?[]const u8,
+) std.mem.Allocator.Error!StreamMode {
     if (env_value) |text| {
         if (std.meta.stringToEnum(StreamMode, text)) |mode| return mode;
     }
@@ -699,11 +782,15 @@ pub fn codemode_stream(gpa: std.mem.Allocator, stack: *const Stack, env_value: ?
 
 comptime {
     assert(table.CODEMODE_STREAM_VALUES.len == std.enums.values(StreamMode).len);
-    for (table.CODEMODE_STREAM_VALUES) |text| assert(std.meta.stringToEnum(StreamMode, text) != null);
+    for (table.CODEMODE_STREAM_VALUES) |text|
+        assert(std.meta.stringToEnum(StreamMode, text) != null);
 }
 
 /// The `effort_escalate` setting as the escalation's mode.
-pub fn effort_escalate(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!EffortMode {
+pub fn effort_escalate(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!EffortMode {
     const merged = try merge(gpa, stack, "effort_escalate");
     // merge gives only one of the table's choices, and they are the mode's tags.
     return std.meta.stringToEnum(EffortMode, plain_string(merged.value.?).?).?;
@@ -711,11 +798,15 @@ pub fn effort_escalate(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allo
 
 comptime {
     assert(table.EFFORT_ESCALATE_VALUES.len == std.enums.values(EffortMode).len);
-    for (table.EFFORT_ESCALATE_VALUES) |text| assert(std.meta.stringToEnum(EffortMode, text) != null);
+    for (table.EFFORT_ESCALATE_VALUES) |text|
+        assert(std.meta.stringToEnum(EffortMode, text) != null);
 }
 
 /// The `search` setting as the order of the file search backends.
-pub fn search_order(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!SearchOrder {
+pub fn search_order(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+) std.mem.Allocator.Error!SearchOrder {
     const merged = try merge(gpa, stack, "search");
     // merge gives only one of the table's choices, and they are the order's tags.
     return std.meta.stringToEnum(SearchOrder, plain_string(merged.value.?).?).?;
@@ -793,29 +884,51 @@ pub fn shared_narrow(
             else => false,
         } else false;
         if (tree == .untrusted and !security) {
-            try ignored.append(arena, try arena.print("{s}: the working tree is not trusted", .{entry.key}));
+            try ignored.append(
+                arena,
+                try arena.print("{s}: the working tree is not trusted", .{entry.key}),
+            );
             continue;
         }
         if (key) |known| switch (known) {
             .net_allow => {
-                const kept = try hosts_accepted(arena, entry.value, tree.trusted, ignored) orelse continue;
+                const kept = try hosts_accepted(
+                    arena,
+                    entry.value,
+                    tree.trusted,
+                    ignored,
+                ) orelse continue;
                 try out.append(arena, .{ .key = entry.key, .value = kept });
                 continue;
             },
             // They belong to the user.
             .env, .secrets, .secret_grants, .policy_grants, .roots_file => {
-                try ignored.append(arena, try arena.print("{s}: {s} may not set it", .{ entry.key, file.noun() }));
+                try ignored.append(
+                    arena,
+                    try arena.print("{s}: {s} may not set it", .{ entry.key, file.noun() }),
+                );
                 continue;
             },
             .policy => {
-                try out.append(arena, .{ .key = entry.key, .value = try policy_narrow(arena, entry.value, ignored, file) });
+                try out.append(
+                    arena,
+                    .{ .key = entry.key, .value = try policy_narrow(
+                        arena,
+                        entry.value,
+                        ignored,
+                        file,
+                    ) },
+                );
                 continue;
             },
             .mode, .sandbox, .sandbox_net, .sandbox_bash, .grammar_offer => {
                 const base = try merge(arena, below, entry.key);
                 // The arm holds only narrowable keys.
                 if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
-                    try ignored.append(arena, try arena.print("{s} {s}: {s} only narrows it", .{ entry.key, entry.value, file.noun() }));
+                    try ignored.append(arena, try arena.print(
+                        "{s} {s}: {s} only narrows it",
+                        .{ entry.key, entry.value, file.noun() },
+                    ));
                     continue;
                 }
             },
@@ -836,7 +949,12 @@ fn hosts_accepted(
     ignored: *std.ArrayList([]const u8),
 ) std.mem.Allocator.Error!?[]const u8 {
     const all = accepted orelse return text;
-    const hosts = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+    const hosts = std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return text,
     };
@@ -845,7 +963,10 @@ fn hosts_accepted(
         if (listed(all, host)) {
             try kept.append(arena, host);
         } else {
-            try ignored.append(arena, try arena.print("net_allow {s}: not accepted with the workspace trust (/ymir-trust accepts it)", .{host}));
+            try ignored.append(arena, try arena.print(
+                "net_allow {s}: not accepted with the workspace trust (/ymir-trust accepts it)",
+                .{host},
+            ));
         }
     }
     if (kept.items.len == 0) return null;
@@ -878,10 +999,32 @@ fn narrowable(key: table.Key) ?Narrowable {
         .sandbox_net => .sandbox_net,
         .sandbox_bash => .sandbox_bash,
         .grammar_offer => .grammar_offer,
-        .model, .fallback, .thinking, .context, .tools_mode, .tools_mode_models, .net_allow, .policy => null,
-        .secret_grants, .policy_grants, .env, .secrets, .roots_file, .codemode_stream, .codemode_preferred => null,
+        .model,
+        .fallback,
+        .thinking,
+        .context,
+        .tools_mode,
+        .tools_mode_models,
+        .net_allow,
+        .policy,
+        => null,
+        .secret_grants,
+        .policy_grants,
+        .env,
+        .secrets,
+        .roots_file,
+        .codemode_stream,
+        .codemode_preferred,
+        => null,
         .effort_escalate => null,
-        .session_start, .claim_policy, .checks, .gate, .share_policy, .review_risky, .review_model => null,
+        .session_start,
+        .claim_policy,
+        .checks,
+        .gate,
+        .share_policy,
+        .review_risky,
+        .review_model,
+        => null,
         .review_timeout, .languages, .test_parsers, .auto_download, .search, .theme => null,
         .claude_attribution => null,
     };
@@ -909,7 +1052,12 @@ fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
 
 /// The project file's policy with only its deny and ask rules. A value that is not a valid
 /// policy stays as it is, so its layer fails closed.
-fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.ArrayList([]const u8), file: ProjectFile) std.mem.Allocator.Error![]const u8 {
+fn policy_narrow(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    ignored: *std.ArrayList([]const u8),
+    file: ProjectFile,
+) std.mem.Allocator.Error![]const u8 {
     var document = Document.parse(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return text,
@@ -918,7 +1066,13 @@ fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.Array
     for (0..document.len(.root)) |position| {
         const name = document.member(.root, @intCast(position)).name;
         if (std.meta.stringToEnum(enum { rules }, name) != null) continue;
-        try ignored.append(arena, try arena.print("policy.{s}: {s} gives only deny and ask rules", .{ name, file.noun() }));
+        try ignored.append(
+            arena,
+            try arena.print(
+                "policy.{s}: {s} gives only deny and ask rules",
+                .{ name, file.noun() },
+            ),
+        );
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -930,7 +1084,13 @@ fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.Array
     return out.written();
 }
 
-fn write_rules(document: *const Document, w: *std.Io.Writer, ignored: *std.ArrayList([]const u8), arena: std.mem.Allocator, file: ProjectFile) !void {
+fn write_rules(
+    document: *const Document,
+    w: *std.Io.Writer,
+    ignored: *std.ArrayList([]const u8),
+    arena: std.mem.Allocator,
+    file: ProjectFile,
+) !void {
     try w.writeAll("{\"rules\":[");
     var kept: u32 = 0;
     if (document.find(.root, "rules")) |rules| {
@@ -941,7 +1101,10 @@ fn write_rules(document: *const Document, w: *std.Io.Writer, ignored: *std.Array
             if (!narrow) {
                 var rule_text: std.Io.Writer.Allocating = .init(arena);
                 try document.encode(&rule_text.writer, rule);
-                try ignored.append(arena, try arena.print("policy rule {s}: {s} gives only deny and ask rules", .{ rule_text.written(), file.noun() }));
+                try ignored.append(arena, try arena.print(
+                    "policy rule {s}: {s} gives only deny and ask rules",
+                    .{ rule_text.written(), file.noun() },
+                ));
                 continue;
             }
             if (kept > 0) try w.writeByte(',');
@@ -963,8 +1126,20 @@ fn stack_of(layers: []const struct { Layer, []const Member }) Stack {
 test "settings merge: the most specific layer wins, checks after the merge" {
     const gpa = testing.allocator;
     const stack = stack_of(&.{
-        .{ .global, &.{ .{ .key = "mode", .value = "\"full\"" }, .{ .key = "sandbox", .value = "\"off\"" } } },
-        .{ .project, &.{ .{ .key = "mode", .value = "\"ask\"" }, .{ .key = "env", .value = "{\"A\":\"1\"}" } } },
+        .{
+            .global,
+            &.{
+                .{ .key = "mode", .value = "\"full\"" },
+                .{ .key = "sandbox", .value = "\"off\"" },
+            },
+        },
+        .{
+            .project,
+            &.{
+                .{ .key = "mode", .value = "\"ask\"" },
+                .{ .key = "env", .value = "{\"A\":\"1\"}" },
+            },
+        },
         .{ .session, &.{
             .{ .key = "mode", .value = "\"read-only\"" },
             .{ .key = "env", .value = "{\"B\":\"2\"}" },
@@ -1004,11 +1179,17 @@ test "settings merge: the most specific layer wins, checks after the merge" {
 test "settings merge: write checks" {
     const gpa = testing.allocator;
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "mode", "\"ask\""));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "mode", "\"lax\""));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "mode", "\"lax\""),
+    );
     try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .session, "gate", "{}"));
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "gate", "{}"));
     try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .default, "mode", "\"ask\""));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "model", "\"nope\""));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "model", "\"nope\""),
+    );
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "model", null));
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "model", "\"a/b\""));
     // A control byte, a space or a text past MODEL_BYTES_MAX is not a model.
@@ -1024,7 +1205,10 @@ test "settings merge: write checks" {
     var buffer: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
     try write_refusal(&w, .global, "mode", .bad_value);
-    try testing.expectEqualStrings("\"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"", w.buffered());
+    try testing.expectEqualStrings(
+        "\"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"",
+        w.buffered(),
+    );
     w = .fixed(&buffer);
     try write_refusal(&w, .session, "env", .scope);
     try testing.expectEqualStrings("the session layer may not set \"env\"", w.buffered());
@@ -1034,9 +1218,15 @@ test "settings merge: sandbox keys" {
     const gpa = testing.allocator;
     var stack = empty_stack();
     try testing.expectEqualStrings("\"on\"", (try merge(gpa, &stack, "sandbox")).value.?);
-    try testing.expectEqualStrings("\"allowlist\"", (try merge(gpa, &stack, "sandbox_net")).value.?);
+    try testing.expectEqualStrings(
+        "\"allowlist\"",
+        (try merge(gpa, &stack, "sandbox_net")).value.?,
+    );
     try testing.expectEqualStrings("\"all\"", (try merge(gpa, &stack, "sandbox_bash")).value.?);
-    stack.set(.global, .{ .members = &.{ .{ .key = "sandbox", .value = "\"off\"" }, .{ .key = "sandbox_bash", .value = "\"ask\"" } } });
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"off\"" },
+        .{ .key = "sandbox_bash", .value = "\"ask\"" },
+    } });
     stack.set(.project, .{ .members = &.{
         .{ .key = "sandbox", .value = "\"on\"" },
         .{ .key = "sandbox_net", .value = "\"off\"" },
@@ -1055,8 +1245,14 @@ test "settings merge: sandbox keys" {
     const bash = try merge(gpa, &stack, "sandbox_bash");
     try testing.expectEqual(Layer.project, bash.from);
     try testing.expectEqualStrings("\"read\"", bash.value.?);
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "sandbox_bash", "\"none\""));
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "sandbox_net", "\"allowlist\""));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "sandbox_bash", "\"none\""),
+    );
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .session, "sandbox_net", "\"allowlist\""),
+    );
 }
 
 test "settings merge: codemode stream" {
@@ -1069,7 +1265,10 @@ test "settings merge: codemode stream" {
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "fast"));
     stack.set(.session, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"fast\"" }} });
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "codemode_stream", "\"fast\""));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "codemode_stream", "\"fast\""),
+    );
 }
 
 test "settings merge: effort escalate is off unless a layer sets a known value" {
@@ -1084,7 +1283,10 @@ test "settings merge: effort escalate is off unless a layer sets a known value" 
     for ([_][]const u8{ "\"max\"", "true" }) |value| {
         stack.set(.session, .{ .members = &.{.{ .key = "effort_escalate", .value = value }} });
         try testing.expectEqual(EffortMode.on, try effort_escalate(gpa, &stack));
-        try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "effort_escalate", value));
+        try testing.expectEqual(
+            WriteCheck.bad_value,
+            try write_check(gpa, .session, "effort_escalate", value),
+        );
     }
 }
 
@@ -1116,7 +1318,10 @@ test "settings merge: codemode preferred" {
     try testing.expect(!try codemode_preferred(gpa, &stack));
     stack.set(.session, .{ .members = &.{.{ .key = "codemode_preferred", .value = "true" }} });
     try testing.expect(try codemode_preferred(gpa, &stack));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "codemode_preferred", "1"));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "codemode_preferred", "1"),
+    );
 }
 
 test "settings merge: tools mode" {
@@ -1130,7 +1335,10 @@ test "settings merge: tools mode" {
     try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
     try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "zai/glm-5.3", null));
     try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "p/m", "all"));
-    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "zai/glm-5.3", "codemode"));
+    try testing.expectEqual(
+        ToolsMode.codemode,
+        try tools_mode_of(gpa, &stack, "zai/glm-5.3", "codemode"),
+    );
     try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", "1"));
     stack.set(.project, .{ .members = &.{
         .{ .key = "tools_mode", .value = "\"all\"" },
@@ -1145,9 +1353,18 @@ test "settings merge: tools mode" {
     } });
     try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
     try testing.expect((try merge(gpa, &stack, "tools_mode")).refused.eql(.initOne(.session)));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "tools_mode", "\"tools\""));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "tools_mode_models", "{\"nope\":\"all\"}"));
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "tools_mode_models", "{\"p/m\":\"all\"}"));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "tools_mode", "\"tools\""),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .project, "tools_mode_models", "{\"nope\":\"all\"}"),
+    );
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .project, "tools_mode_models", "{\"p/m\":\"all\"}"),
+    );
 }
 
 test "settings merge: context at merges field by field; a bad value gives nothing" {
@@ -1178,7 +1395,10 @@ test "settings merge: thinking" {
         defer gpa.free(text);
         try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "thinking", text));
     }
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "thinking", "\"turbo\""));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "thinking", "\"turbo\""),
+    );
     try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "thinking", "3"));
     var stack = empty_stack();
     const default = try merge(gpa, &stack, "thinking");
@@ -1196,38 +1416,77 @@ test "settings merge: roots_file" {
     const gpa = testing.allocator;
     var stack = empty_stack();
     try testing.expect((try merge(gpa, &stack, "roots_file")).value == null);
-    stack.set(.global, .{ .members = &.{.{ .key = "roots_file", .value = "\"~/my-roots.json\"" }} });
-    try testing.expectEqualStrings("\"~/my-roots.json\"", (try merge(gpa, &stack, "roots_file")).value.?);
-    const absolute_path = if (paths.Os.native == .windows) "\"C:\\\\p\\\\roots.json\"" else "\"/p/roots.json\"";
+    stack.set(
+        .global,
+        .{ .members = &.{.{ .key = "roots_file", .value = "\"~/my-roots.json\"" }} },
+    );
+    try testing.expectEqualStrings(
+        "\"~/my-roots.json\"",
+        (try merge(gpa, &stack, "roots_file")).value.?,
+    );
+    const absolute_path = if (paths.Os.native == .windows)
+        "\"C:\\\\p\\\\roots.json\""
+    else
+        "\"/p/roots.json\"";
     stack.set(.project, .{ .members = &.{.{ .key = "roots_file", .value = absolute_path }} });
     stack.set(.session, .{ .members = &.{.{ .key = "roots_file", .value = absolute_path }} });
     const value = try merge(gpa, &stack, "roots_file");
     try testing.expectEqual(Layer.project, value.from);
     try testing.expect(value.refused.eql(.initOne(.session)));
-    try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .session, "roots_file", absolute_path));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "roots_file", "\"rel.json\""));
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .global, "roots_file", absolute_path));
+    try testing.expectEqual(
+        WriteCheck.scope,
+        try write_check(gpa, .session, "roots_file", absolute_path),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .project, "roots_file", "\"rel.json\""),
+    );
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .global, "roots_file", absolute_path),
+    );
 }
 
 test "settings merge: policy adds up" {
     const gpa = testing.allocator;
     var stack = empty_stack();
     try testing.expectEqual(@as(u32, 0), policy_merge(&stack).len);
-    stack.set(.global, .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} });
+    stack.set(
+        .global,
+        .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} },
+    );
     stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":\"nope\"}" }} });
     var texts = policy_merge(&stack);
     try testing.expectEqual(@as(u32, 2), texts.len);
     try testing.expectEqual(Layer.global, texts.slice()[0].from);
     try testing.expectEqualStrings("{\"rules\":\"nope\"}", texts.slice()[1].text);
-    stack.set(.project, .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"allow\":\"exec git status\"}]}" }} });
+    stack.set(
+        .project,
+        .{ .members = &.{.{
+            .key = "policy",
+            .value = "{\"rules\":[{\"allow\":\"exec git status\"}]}",
+        }} },
+    );
     texts = policy_merge(&stack);
     try testing.expectEqual(@as(u32, 3), texts.len);
     try testing.expectEqual(Layer.project, texts.slice()[1].from);
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "policy", "{\"rules\":[{\"ask\":\"exec git push *\"}]}"));
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .session, "policy", "{\"rules\":[{\"ask\":\"exec git push *\"}]}"),
+    );
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .global, "policy", "{}"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "policy", "{\"rules\":\"nope\"}"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "policy", "{\"rules\":[\"exec rm *\"]}"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "policy", "\"deny\""));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .project, "policy", "{\"rules\":\"nope\"}"),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .project, "policy", "{\"rules\":[\"exec rm *\"]}"),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .project, "policy", "\"deny\""),
+    );
 }
 
 test "settings merge: languages values" {
@@ -1240,13 +1499,31 @@ test "settings merge: languages values" {
         "{\"id\":\"a\"}",
         "[{\"id\":null}]",
     };
-    for (bad) |text| try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .project, "languages", text));
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .global, "languages", "[{\"id\":\"a\",\"remove\":true}]"));
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "languages", "[{\"id\":\"a\",\"icon\":null,\"markers\":[\"a.mod\"],\"test_commands\":[{\"run\":[\"a\",\"test\"],\"format\":\"lines\"}]}]"));
+    for (bad) |text| try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .project, "languages", text),
+    );
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .global, "languages", "[{\"id\":\"a\",\"remove\":true}]"),
+    );
+    try testing.expectEqual(WriteCheck.ok, try write_check(
+        gpa,
+        .session,
+        "languages",
+        "[{\"id\":\"a\",\"icon\":null,\"markers\":[\"a.mod\"],\"test_commands\":[{\"run\":[\"a\"" ++
+            ",\"test\"],\"format\":\"lines\"}]}]",
+    ));
     // A bad layer is skipped by the merge: the layer below gives the value.
     var stack = empty_stack();
     stack.set(.global, .{ .members = &.{.{ .key = "languages", .value = "[{\"id\":\"zq\"}]" }} });
-    stack.set(.session, .{ .members = &.{.{ .key = "languages", .value = "[{\"id\":\"x\",\"extensions\":[\"noext\"]}]" }} });
+    stack.set(
+        .session,
+        .{ .members = &.{.{
+            .key = "languages",
+            .value = "[{\"id\":\"x\",\"extensions\":[\"noext\"]}]",
+        }} },
+    );
     const value = try merge(gpa, &stack, "languages");
     try testing.expectEqual(Layer.global, value.from);
 }
@@ -1255,9 +1532,18 @@ test "settings layers: test_parsers merge by name; a null removes one; only the 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var stack = empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"a\":\"return 1\",\"b\":\"return 2\",\"f\":\"/tmp/p.lua\"}" }} });
-    stack.set(.project_shared, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"repo\":\"/tmp/p.lua\"}" }} });
-    stack.set(.project, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"a\":\"return 3\",\"b\":null,\"f\":\"/nowhere/other.lua\"}" }} });
+    stack.set(.global, .{ .members = &.{.{
+        .key = "test_parsers",
+        .value = "{\"a\":\"return 1\",\"b\":\"return 2\",\"f\":\"/tmp/p.lua\"}",
+    }} });
+    stack.set(
+        .project_shared,
+        .{ .members = &.{.{ .key = "test_parsers", .value = "{\"repo\":\"/tmp/p.lua\"}" }} },
+    );
+    stack.set(.project, .{ .members = &.{.{
+        .key = "test_parsers",
+        .value = "{\"a\":\"return 3\",\"b\":null,\"f\":\"/nowhere/other.lua\"}",
+    }} });
     stack.set(.session, .{ .members = &.{.{ .key = "test_parsers", .value = "{\"c\":\"\"}" }} });
     const got = try test_parsers(arena_state.allocator(), &stack);
     try testing.expectEqual(@as(usize, 2), got.len);
@@ -1271,42 +1557,101 @@ test "settings layers: test_parsers merge by name; a null removes one; only the 
 
 test "settings merge: test_parsers values" {
     const gpa = testing.allocator;
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "test_parsers", "{\"c\":\"\"}"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "test_parsers", "[\"x\"]"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "test_parsers", "{\"x\":1}"));
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "test_parsers", "{\"x\":\"return 1\",\"y\":null}"));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "test_parsers", "{\"c\":\"\"}"),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "test_parsers", "[\"x\"]"),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "test_parsers", "{\"x\":1}"),
+    );
+    try testing.expectEqual(
+        WriteCheck.ok,
+        try write_check(gpa, .project, "test_parsers", "{\"x\":\"return 1\",\"y\":null}"),
+    );
 }
 
 test "settings merge: net_allow and positive integers" {
     const gpa = testing.allocator;
-    try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .global, "net_allow", "[\"registry.npmjs.org\",\"*.githubusercontent.com\",\"github.com:22\",\"h:*\",\"[::1]:8080\",\"10.0.0.1\"]"));
-    const bad = [_][]const u8{ "[\"\"]", "[\"a b\"]", "[\"h:0\"]", "[\"h:70000\"]", "[\"http://h\"]", "[\"*.\"]", "\"h\"" };
-    for (bad) |text| try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "net_allow", text));
-    try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .session, "net_allow", "[\"h\"]"));
+    try testing.expectEqual(WriteCheck.ok, try write_check(
+        gpa,
+        .global,
+        "net_allow",
+        "[\"registry.npmjs.org\",\"*.githubusercontent.com\",\"github.com:22\",\"h:*\"," ++
+            "\"[::1]:8080\",\"10.0.0.1\"]",
+    ));
+    const bad = [_][]const u8{
+        "[\"\"]",
+        "[\"a b\"]",
+        "[\"h:0\"]",
+        "[\"h:70000\"]",
+        "[\"http://h\"]",
+        "[\"*.\"]",
+        "\"h\"",
+    };
+    for (bad) |text| try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "net_allow", text),
+    );
+    try testing.expectEqual(
+        WriteCheck.scope,
+        try write_check(gpa, .session, "net_allow", "[\"h\"]"),
+    );
     try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .session, "review_timeout", "30"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "review_timeout", "0"));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, "review_timeout", "1.5"));
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "review_timeout", "0"),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .session, "review_timeout", "1.5"),
+    );
 }
 
 test "settings merge: session_start" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    try testing.expectEqualStrings("\"launch_folder\"", (try merge(gpa, &stack, "session_start")).value.?);
+    try testing.expectEqualStrings(
+        "\"launch_folder\"",
+        (try merge(gpa, &stack, "session_start")).value.?,
+    );
     stack.set(.project, .{ .members = &.{.{ .key = "session_start", .value = "\"git_root\"" }} });
-    try testing.expectEqualStrings("\"git_root\"", (try merge(gpa, &stack, "session_start")).value.?);
-    try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .session, "session_start", "\"git_root\""));
-    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .global, "session_start", "\"home\""));
+    try testing.expectEqualStrings(
+        "\"git_root\"",
+        (try merge(gpa, &stack, "session_start")).value.?,
+    );
+    try testing.expectEqual(
+        WriteCheck.scope,
+        try write_check(gpa, .session, "session_start", "\"git_root\""),
+    );
+    try testing.expectEqual(
+        WriteCheck.bad_value,
+        try write_check(gpa, .global, "session_start", "\"home\""),
+    );
 }
 
 test "settings merge: removed workers_budget" {
     const gpa = testing.allocator;
     var stack = empty_stack();
     stack.set(.global, .{ .members = &.{.{ .key = "workers_budget", .value = "{\"rounds\":2}" }} });
-    stack.set(.project, .{ .members = &.{.{ .key = "workers_budget", .value = "{\"rounds\":4}" }} });
+    stack.set(
+        .project,
+        .{ .members = &.{.{ .key = "workers_budget", .value = "{\"rounds\":4}" }} },
+    );
     try testing.expect((try merge(gpa, &stack, "workers_budget")).value == null);
     for ([_]Layer{ .global, .project, .session }) |layer| {
-        try testing.expectEqual(WriteCheck.removed, try write_check(gpa, layer, "workers_budget", "{}"));
-        try testing.expectEqual(WriteCheck.removed, try write_check(gpa, layer, "workers_budget", null));
+        try testing.expectEqual(
+            WriteCheck.removed,
+            try write_check(gpa, layer, "workers_budget", "{}"),
+        );
+        try testing.expectEqual(
+            WriteCheck.removed,
+            try write_check(gpa, layer, "workers_budget", null),
+        );
     }
     const all = try merge_all(gpa, &stack);
     defer gpa.free(all);
@@ -1318,8 +1663,20 @@ test "settings merge: grants add up and changed keys" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stack = empty_stack();
-    stack.set(.project, .{ .members = &.{.{ .key = "policy_grants", .value = "[\"exec npm publish\",\"file.write /p/a\"]" }} });
-    stack.set(.session, .{ .members = &.{.{ .key = "policy_grants", .value = "[\"exec npm publish\",\"exec git push\"]" }} });
+    stack.set(
+        .project,
+        .{ .members = &.{.{
+            .key = "policy_grants",
+            .value = "[\"exec npm publish\",\"file.write /p/a\"]",
+        }} },
+    );
+    stack.set(
+        .session,
+        .{ .members = &.{.{
+            .key = "policy_grants",
+            .value = "[\"exec npm publish\",\"exec git push\"]",
+        }} },
+    );
     const grants = try grants_of(arena, &stack, "policy_grants");
     try testing.expectEqual(@as(usize, 3), grants.len);
     try testing.expectEqualStrings("exec git push", grants[2]);
@@ -1350,7 +1707,10 @@ fn stack_everywhere(members: []const Member) Stack {
 
 test "settings merge: env, secrets and roots_file only in global and project local" {
     const gpa = testing.allocator;
-    const absolute_path = if (paths.Os.native == .windows) "\"C:\\\\p\\\\roots.json\"" else "\"/p/roots.json\"";
+    const absolute_path = if (paths.Os.native == .windows)
+        "\"C:\\\\p\\\\roots.json\""
+    else
+        "\"/p/roots.json\"";
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "env", "{\"A\":\"1\"}" },
         .{ "secrets", "{\"T\":\"x\"}" },
@@ -1398,8 +1758,14 @@ test "settings merge: secret_grants add up" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const windows = paths.Os.native == .windows;
-    const project_list = if (windows) "[\"C:\\\\p\\\\a\",\"C:\\\\p\\\\b\"]" else "[\"/p/a\",\"/p/b\"]";
-    const session_list = if (windows) "[\"C:\\\\p\\\\b\",\"C:\\\\p\\\\c\"]" else "[\"/p/b\",\"/p/c\"]";
+    const project_list = if (windows)
+        "[\"C:\\\\p\\\\a\",\"C:\\\\p\\\\b\"]"
+    else
+        "[\"/p/a\",\"/p/b\"]";
+    const session_list = if (windows)
+        "[\"C:\\\\p\\\\b\",\"C:\\\\p\\\\c\"]"
+    else
+        "[\"/p/b\",\"/p/c\"]";
     var stack = empty_stack();
     stack.set(.global, .{ .members = &.{.{ .key = "secret_grants", .value = "[\"/g\"]" }} });
     stack.set(.project, .{ .members = &.{.{ .key = "secret_grants", .value = project_list }} });
@@ -1457,8 +1823,20 @@ test "settings merge: a value that fails its check is skipped and the value belo
 }
 
 /// The shared layer `members` narrowed over `below`; the ignored texts go to `ignored`.
-fn narrow_test(arena: std.mem.Allocator, members: []const Member, below: *const Stack, ignored: *std.ArrayList([]const u8)) !Values {
-    return shared_narrow(arena, .{ .members = members }, below, ignored, .{ .trusted = null }, .shared);
+fn narrow_test(
+    arena: std.mem.Allocator,
+    members: []const Member,
+    below: *const Stack,
+    ignored: *std.ArrayList([]const u8),
+) !Values {
+    return shared_narrow(
+        arena,
+        .{ .members = members },
+        below,
+        ignored,
+        .{ .trusted = null },
+        .shared,
+    );
 }
 
 test "settings shared file: drops env, secrets, both grant lists and roots_file" {
@@ -1468,11 +1846,19 @@ test "settings shared file: drops env, secrets, both grant lists and roots_file"
     const below = empty_stack();
     for ([_][]const u8{ "env", "secrets", "secret_grants", "policy_grants", "roots_file" }) |key| {
         var ignored: std.ArrayList([]const u8) = .empty;
-        const out = try narrow_test(arena, &.{ .{ .key = key, .value = "{}" }, .{ .key = "gate", .value = "{}" } }, &below, &ignored);
+        const out = try narrow_test(
+            arena,
+            &.{ .{ .key = key, .value = "{}" }, .{ .key = "gate", .value = "{}" } },
+            &below,
+            &ignored,
+        );
         try testing.expectEqual(@as(usize, 1), out.members.len);
         try testing.expectEqualStrings("gate", out.members[0].key);
         try testing.expectEqual(@as(usize, 1), ignored.items.len);
-        try testing.expectEqualStrings(try arena.print("{s}: the shared project file may not set it", .{key}), ignored.items[0]);
+        try testing.expectEqualStrings(
+            try arena.print("{s}: the shared project file may not set it", .{key}),
+            ignored.items[0],
+        );
     }
 }
 
@@ -1480,28 +1866,57 @@ test "settings shared file: mode, sandbox, sandbox_net and sandbox_bash only nar
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const cases = [_]struct { key: []const u8, below: []const u8, narrower: []const u8, wider: []const u8 }{
-        .{ .key = "mode", .below = "\"auto\"", .narrower = "\"ask\"", .wider = "\"full\"" },
-        .{ .key = "sandbox", .below = "\"off\"", .narrower = "\"on\"", .wider = "\"off\"" },
-        .{ .key = "sandbox_net", .below = "\"localhost\"", .narrower = "\"off\"", .wider = "\"allowlist\"" },
-        .{ .key = "sandbox_bash", .below = "\"read\"", .narrower = "\"ask\"", .wider = "\"all\"" },
-    };
+    const cases =
+        [_]struct { key: []const u8, below: []const u8, narrower: []const u8, wider: []const u8 }{
+            .{ .key = "mode", .below = "\"auto\"", .narrower = "\"ask\"", .wider = "\"full\"" },
+            .{ .key = "sandbox", .below = "\"off\"", .narrower = "\"on\"", .wider = "\"off\"" },
+            .{
+                .key = "sandbox_net",
+                .below = "\"localhost\"",
+                .narrower = "\"off\"",
+                .wider = "\"allowlist\"",
+            },
+            .{
+                .key = "sandbox_bash",
+                .below = "\"read\"",
+                .narrower = "\"ask\"",
+                .wider = "\"all\"",
+            },
+        };
     for (cases) |case| {
         var below = empty_stack();
         below.set(.global, .{ .members = &.{.{ .key = case.key, .value = case.below }} });
         var ignored: std.ArrayList([]const u8) = .empty;
         // The value of the layers below itself is not wider (sandbox: only "on").
-        const same = try narrow_test(arena, &.{.{ .key = case.key, .value = case.below }}, &below, &ignored);
+        const same = try narrow_test(
+            arena,
+            &.{.{ .key = case.key, .value = case.below }},
+            &below,
+            &ignored,
+        );
         const same_kept: usize = if (std.mem.eql(u8, case.key, "sandbox")) 0 else 1;
         try testing.expectEqual(same_kept, same.members.len);
         ignored.clearRetainingCapacity();
-        const narrower = try narrow_test(arena, &.{.{ .key = case.key, .value = case.narrower }}, &below, &ignored);
+        const narrower = try narrow_test(
+            arena,
+            &.{.{ .key = case.key, .value = case.narrower }},
+            &below,
+            &ignored,
+        );
         try testing.expectEqual(@as(usize, 1), narrower.members.len);
         try testing.expectEqual(@as(usize, 0), ignored.items.len);
-        const wider = try narrow_test(arena, &.{.{ .key = case.key, .value = case.wider }}, &below, &ignored);
+        const wider = try narrow_test(
+            arena,
+            &.{.{ .key = case.key, .value = case.wider }},
+            &below,
+            &ignored,
+        );
         try testing.expectEqual(@as(usize, 0), wider.members.len);
         try testing.expectEqual(@as(usize, 1), ignored.items.len);
-        try testing.expectEqualStrings(try arena.print("{s} {s}: the shared project file only narrows it", .{ case.key, case.wider }), ignored.items[0]);
+        try testing.expectEqualStrings(try arena.print(
+            "{s} {s}: the shared project file only narrows it",
+            .{ case.key, case.wider },
+        ), ignored.items[0]);
     }
 }
 
@@ -1546,8 +1961,19 @@ test "settings shared file: the policy keeps only its deny and ask rules" {
     const arena = arena_state.allocator();
     const below = empty_stack();
     var ignored: std.ArrayList([]const u8) = .empty;
-    const out = try narrow_test(arena, &.{.{ .key = "policy", .value = "{\"rules\":[{\"allow\":\"exec curl *\"},{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}" }}, &below, &ignored);
-    try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}", out.members[0].value);
+    const out = try narrow_test(arena, &.{.{
+        .key = "policy",
+        .value = "{\"rules\":[{\"allow\":\"exec curl *\"},{\"deny\":\"exec rm *\"}," ++
+            "{\"ask\":\"exec git push *\"}]}",
+    }}, &below, &ignored);
+    try testing.expectEqualStrings(
+        "{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"exec git push *\"}]}",
+        out.members[0].value,
+    );
     try testing.expectEqual(@as(usize, 1), ignored.items.len);
-    try testing.expectEqualStrings("policy rule {\"allow\":\"exec curl *\"}: the shared project file gives only deny and ask rules", ignored.items[0]);
+    try testing.expectEqualStrings(
+        "policy rule {\"allow\":\"exec curl *\"}: the shared project file gives only deny and " ++
+            "ask rules",
+        ignored.items[0],
+    );
 }
