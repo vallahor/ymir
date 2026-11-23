@@ -129,6 +129,8 @@ pub const Request = struct {
     path: []const u8,
     /// Nonempty on a workspace symbol search. The path can select a server.
     query: []const u8 = "",
+    /// An explicit server ID from settings; empty means infer.
+    server: []const u8 = "",
     /// 1-based; 0: none.
     line: u32 = 0,
     /// The name the request is about (definition, references, hover); its last part after a
@@ -342,11 +344,16 @@ pub const Client = struct {
             ),
             else => return fail(arena, "lsp: cannot read {s}: {t}", .{ request.path, err }),
         };
-        const probe = if (absolute.len == 0) search: {
-            var count: u32 = 0;
-            break :search try client.workspace_probe(arena, table, client.options.workspace, 0, &count) orelse
-                return .{ .text = "lsp: give path (no server matches the project's files)", .failed = true };
-        } else search: {
+        const probe = search: {
+            if (absolute.len == 0) {
+                const inferred = try client.infer_workspace_server(arena, table) orelse
+                    return no_workspace_server();
+                if (request.server.len == 0) break :search inferred;
+            }
+            if (request.server.len > 0) switch (try client.explicit_probe(arena, table, absolute, request.server)) {
+                .probe => |selected| break :search selected,
+                .refused => |answer| return answer,
+            };
             const config = switch (try config_module.of_path(arena, table, absolute)) {
                 .missing => |why| {
                     if (data) |source| return client.fallback(arena, request, absolute, source, why);
@@ -641,11 +648,16 @@ pub const Client = struct {
         const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
         if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
         const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
-        const probe = if (use_workspace) probe: {
-            var count: u32 = 0;
-            break :probe try client.workspace_probe(arena, table, client.options.workspace, 0, &count) orelse
-                return .{ .text = "lsp: give path (no server matches the project's files)", .failed = true };
-        } else probe: {
+        const probe = probe: {
+            if (use_workspace) {
+                const inferred = try client.infer_workspace_server(arena, table) orelse
+                    return no_workspace_server();
+                if (request.server.len == 0) break :probe inferred;
+            }
+            if (request.server.len > 0) switch (try client.explicit_probe(arena, table, absolute, request.server)) {
+                .probe => |selected| break :probe selected,
+                .refused => |answer| return answer,
+            };
             const config = switch (try config_module.of_path(arena, table, absolute)) {
                 .missing => |why| return fail(arena, "lsp: {s}", .{why}),
                 .config => |config| config,
@@ -703,6 +715,59 @@ pub const Client = struct {
     }
 
     const Probe = struct { config: config_module.Config, program: []const u8, priority: usize };
+
+    const ExplicitProbe = union(enum) {
+        probe: Probe,
+        refused: Answer,
+
+        fn refuse(message: []const u8) ExplicitProbe {
+            return .{ .refused = .{ .text = message, .failed = true } };
+        }
+    };
+
+    fn explicit_probe(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+        server: []const u8,
+    ) Allocator.Error!ExplicitProbe {
+        const config = switch (try config_module.of_server(arena, table, path, server)) {
+            .config => |config| config,
+            .disabled => return .refuse(try arena.print(
+                "lsp: server {f} is disabled in the settings (\"enabled\": true in {s} turns it on)",
+                .{ json_string(server), try client.user_checks_path(arena) },
+            )),
+            .unknown => |ids| return .refuse(try arena.print(
+                "lsp: no server {f} (servers: {s})",
+                .{ json_string(server), ids },
+            )),
+        };
+        const program = try client.find_program(arena, config) orelse return .refuse(try arena.print(
+            "lsp: server {f} is not installed ({s} not found on PATH)",
+            .{ json_string(server), config.command[0] },
+        ));
+        return .{ .probe = .{ .config = config, .program = program, .priority = 0 } };
+    }
+
+    fn user_checks_path(client: *Client, arena: Allocator) Allocator.Error![]const u8 {
+        var home: []const u8 = "";
+        for (client.options.servers.env) |entry| {
+            const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+            if (std.mem.eql(u8, key, "YMIR_CHECKS_FILE") and value.len > 0) return value;
+            if (std.mem.eql(u8, key, "HOME")) home = value;
+        }
+        return arena.print("{s}/.ymir/checks.json", .{home});
+    }
+
+    fn infer_workspace_server(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?Probe {
+        var count: u32 = 0;
+        return client.workspace_probe(arena, table, client.options.workspace, 0, &count);
+    }
+
+    fn no_workspace_server() Answer {
+        return .{ .text = "lsp: give path (no server matches the project's files)", .failed = true };
+    }
 
     fn find_program(client: *Client, arena: Allocator, config: config_module.Config) Allocator.Error!?[]const u8 {
         return config_module.find_program(arena, client.options.io, client.options.path_env, config.command[0]);
