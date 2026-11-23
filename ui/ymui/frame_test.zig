@@ -216,6 +216,32 @@ test "ymui frame: a new measure generation drops the text measures Clay keeps" {
     try std.testing.expectEqual(64, try first_text_width(second));
 }
 
+test "ymui frame: round a no-wrap label once, not once per word" {
+    const Screen = struct {
+        bytes: []const u8,
+        wrap: element.Wrap = .none,
+
+        pub fn run(s: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{});
+            _ = try element.label(ctx, @src(), s.bytes, .{ .wrap = s.wrap });
+            element.box_end(ctx);
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var m: Metrics = .pixels(.{ .width = 200, .height = 60 }, 1);
+    m.density = 2;
+    // One glyph advances 8.2 points. The half-point grid applies after the run.
+    var scaled: ScaledRenderer = .{ .t = .init(gpa, m), .factor = 1.025 };
+    defer scaled.t.deinit();
+    const single = try renderer.run_frame(ctx, &scaled, Screen{ .bytes = "a" });
+    try std.testing.expectApproxEqAbs(8.5, try first_text_width(single), 0.001);
+    const wrapped = try renderer.run_frame(ctx, &scaled, Screen{ .bytes = "a b", .wrap = .words });
+    try std.testing.expectApproxEqAbs(24.6, try first_text_width(wrapped), 0.001);
+    const words = try renderer.run_frame(ctx, &scaled, Screen{ .bytes = "a b" });
+    try std.testing.expectApproxEqAbs(25.0, try first_text_width(words), 0.001);
+}
+
 const OneButton = struct {
     clicks: *u32,
 

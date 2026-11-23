@@ -24,7 +24,7 @@ text 26,2 1x1 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 0,3 27x1 color=selection radius=round tag=session_0
 text 2,3 1x1 role=ui color=focus "△" icon=pyramid
 scissor_start 4,3 19x1
-text 4,3 14x1 role=ui color=strong "Fix the parser"
+text 4,3 14x1 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 text 0,19 1x1 role=ui color=muted "⚙" icon=oct_gear

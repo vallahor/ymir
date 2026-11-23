@@ -4,7 +4,7 @@
 #include <math.h>
 
 // Slots stay valid until the renderer closes. Slot zero means a bundled face.
-enum { point_min = 6, point_max = 160, kinds = 3,
+enum { point_min = 6, point_max = 160, kinds = 4,
        base_slots = kinds * (point_max - point_min + 1), face_limit = base_slots + 64,
        bitmap_side_max = 512, lookup_count = 4096 };
 _Static_assert(lookup_count == (1 << 12), "hash indexes use the top 12 bits");
@@ -34,6 +34,7 @@ unsigned ym_fonts_face(Faces *set, unsigned kind, unsigned points) {
         switch (kind) {
             case 1: font = [NSFont systemFontOfSize:points weight:NSFontWeightRegular]; break;
             case 2: font = [NSFont systemFontOfSize:points weight:NSFontWeightSemibold]; break;
+            case 4: font = [NSFont systemFontOfSize:points weight:NSFontWeightMedium]; break;
             default:
                 font = [NSFont monospacedSystemFontOfSize:points weight:NSFontWeightRegular];
                 break;
