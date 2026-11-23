@@ -413,14 +413,18 @@ pub const Status = struct {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
                 else => "",
             };
-            if (!std.mem.eql(u8, status.model(), name)) status.usage.source_changed();
+            if (!std.mem.eql(u8, status.model(), name)) {
+                status.usage.select(.from_model(name, !status.no_key));
+            }
             @memcpy(status.model_bytes[0..name.len], name);
             status.model_len = @intCast(name.len);
             return;
         }
         if (source_key == .@"x-ymir/state") {
             const no_key = !model_usable(value);
-            if (status.no_key != no_key) status.usage.source_changed();
+            if (status.no_key != no_key) {
+                status.usage.select(.from_model(status.model(), !no_key));
+            }
             status.no_key = no_key;
             status.take_trust(value);
             return;

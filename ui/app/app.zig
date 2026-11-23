@@ -683,6 +683,7 @@ pub const App = struct {
         if (app.find_session(id)) |index| app.selected = index;
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
+        app.status.usage.select(.quota);
         app.status.clear();
         app.settings_window.reset();
         app.palette.forget();
