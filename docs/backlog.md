@@ -3,7 +3,7 @@
 This list holds the work that the Zig ymir does not need to be usable. Each item names its size (S, M, L)
 and the decision or the default that is on file. Do these items with the Zig ymir itself.
 
-Last update: 2026-11-22.
+Last update: 2026-11-23.
 
 ## User interface
 
@@ -64,6 +64,10 @@ Last update: 2026-11-22.
   lines. A pipe shows all of them.
 - **Gate without `YMIR_FFF_LIB`** (S). The gate does not test the fff search backend.
 - **libfff copy on another volume** (S). No test covers it.
+- **Managed hash maps to the unmanaged form** (S). Managed `std.AutoHashMap` is supported in Zig 0.17.1 and
+  is not deprecated; new code uses the unmanaged form. On 2026-11-23, `git grep` finds 0 managed hash maps
+  in `server/` and `ui/`, and 76 unmanaged ones, so there is nothing to change now. If a managed map comes
+  in, change it with no behavior change, and measure the hot paths in ReleaseFast.
 - **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
 - **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
   `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold
