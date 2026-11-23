@@ -18,6 +18,8 @@ pub const Config = struct {
     language: []const u8,
     command: []const []const u8,
     markers: []const []const u8,
+    /// Folder names below the workspace that this server does not read implicitly.
+    skip: []const []const u8 = &.{},
     /// The `initializationOptions` as JSON text; "null": none.
     init_json: []const u8,
     /// The server's own diagnostics waits (`push_grace_ms`, `pull_grace_ms`); 0: the client's.
@@ -34,6 +36,7 @@ pub const Resolved = union(enum) {
 const LspField = struct {
     id: []const u8 = "",
     markers: ?[]const []const u8 = null,
+    skip: ?[]const []const u8 = null,
     command: ?[]const []const u8 = null,
     enabled: ?bool = null,
     init: ?std.json.Value = null,
@@ -158,6 +161,7 @@ pub fn of_entry(
             lsp.command = described.command;
             if (lsp.enabled == null) lsp.enabled = described.enabled;
             if (lsp.markers == null) lsp.markers = described.markers;
+            if (lsp.skip == null) lsp.skip = described.skip;
             if (lsp.init == null) lsp.init = described.init;
             if (lsp.push_grace_ms == null) lsp.push_grace_ms = described.push_grace_ms;
             if (lsp.pull_grace_ms == null) lsp.pull_grace_ms = described.pull_grace_ms;
@@ -202,6 +206,7 @@ fn make_config(
         .language = language,
         .command = argv,
         .markers = lsp.markers orelse &.{},
+        .skip = lsp.skip orelse &.{},
         .init_json = init_json,
         .push_grace_ms = lsp.push_grace_ms orelse 0,
         .pull_grace_ms = lsp.pull_grace_ms orelse 0,
@@ -255,6 +260,58 @@ pub fn of_path(
         .{std.fs.path.basename(path)},
     ) };
     return of_entry(arena, table, entry);
+}
+
+const ServerSummary = struct {
+    described: bool = false,
+    program: ?[]const u8 = null,
+    patterns: std.array_hash_map.String(void) = .empty,
+};
+
+/// The enabled server inventory: match patterns, and whether each program can be found.
+pub fn server_list(
+    arena: Allocator,
+    io: Io,
+    path_env: []const u8,
+    table: *const languages.Table,
+) Allocator.Error![]const u8 {
+    var servers: std.array_hash_map.String(ServerSummary) = .empty;
+    var order: std.ArrayList([]const u8) = .empty;
+    for (table.entries) |*entry| {
+        const lsp = try parse_lsp(arena, entry) orelse continue;
+        const id = if (lsp.id.len > 0) lsp.id else entry.id;
+        const slot = try servers.getOrPut(arena, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        const summary = slot.value_ptr;
+        const enabled = lsp.enabled orelse true;
+        if (lsp.command) |argv| {
+            if (!summary.described) {
+                summary.described = true;
+                if (enabled and argv.len > 0 and argv[0].len > 0) {
+                    summary.program = argv[0];
+                    try order.append(arena, id);
+                }
+            }
+        }
+        if (!enabled) continue;
+        for (try parse_names(arena, entry.get("extensions"))) |extension| {
+            try summary.patterns.put(arena, try arena.print("*{s}", .{extension}), {});
+        }
+        for (try parse_names(arena, entry.get("files"))) |name| {
+            try summary.patterns.put(arena, name, {});
+        }
+    }
+    var text: std.ArrayList(u8) = .empty;
+    for (order.items) |id| {
+        const summary = servers.get(id).?;
+        const installed = try find_program(arena, io, path_env, summary.program.?) != null;
+        if (text.items.len > 0) try text.appendSlice(arena, ", ");
+        try text.print(arena, "{s} ({s}){s}", .{
+            id,                                      try std.mem.join(arena, " ", summary.patterns.keys()),
+            if (installed) "" else " not installed",
+        });
+    }
+    return if (text.items.len > 0) text.items else "none";
 }
 
 /// Where `program` is: itself when it has a path separator, else the first PATH folder that

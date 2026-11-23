@@ -800,6 +800,102 @@ test "lsp tool E08: a silent server reports the method wait and is stopped" {
     try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
 }
 
+test "lsp tool E11: no matching server lists the configured inventory and suggests grep" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena), .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-alias","extensions":[".alt"],"lsp":{{"id":"ready"}}}},
+        \\  {{"id":"route-ready","extensions":[".fk"],"lsp":{{"id":"ready","command":[{f},"serve"]}}}},
+        \\  {{"id":"route-missing","files":["Marker"],"lsp":{{"id":"missing","command":["missing-e11"]}}}},
+        \\  {{"id":"route-off","extensions":[".off"],"lsp":{{"id":"off","enabled":false,"command":[{f},"serve"]}}}},
+        \\  {{"id":"go","lsp":null}},{{"id":"rust","lsp":null}},{{"id":"javascript","lsp":null}},
+        \\  {{"id":"python","lsp":null}},{{"id":"odin","lsp":null}},{{"id":"c","lsp":null}},
+        \\  {{"id":"swift","lsp":null}}]
+    , .{ fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.options.path_env = "";
+    try fixture.write("ws/sub/a.txt", "plain text\n");
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/a.txt","line":1}
+    , try arena.print(
+        "lsp: no language server for a.txt (servers: ready (*.alt *.fk), missing (Marker) not installed; " ++
+            "Settings → Code checks, {s}/.ymir/checks.json). grep pattern=<name> path=sub/a.txt finds names.",
+        .{home},
+    ));
+    try testing.expectEqual(0, fixture.servers.count());
+}
+
+test "lsp tool E17: no installed candidate reports missing and skipped servers before launch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena), .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-skipped","extensions":[".skip",".mix"],"lsp":{{"id":"skipped-a",
+        \\   "skip":["inner","sub"],"command":[{f},"serve"],"init":{{"pick":17}}}}}},
+        \\  {{"id":"route-missing-a","extensions":[".miss",".mix",".lua"],"lsp":{{"id":"missing-a",
+        \\   "command":["missing-e17-a"]}}}},
+        \\  {{"id":"route-skip-alias","extensions":[".skip",".mix"],"lsp":{{"id":"skipped-b"}}}},
+        \\  {{"id":"route-skip-owner","lsp":{{"id":"skipped-b","skip":["inner"],"command":["missing-e17-b"]}}}},
+        \\  {{"id":"route-missing-b","extensions":[".miss",".mix"],"lsp":{{"id":"missing-b",
+        \\   "command":["missing-e17-c"]}}}}]
+    , .{fake});
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.options.path_env = "";
+    try fixture.tmp.dir.createDirPath(testing.io, "ws/sub/inner");
+    try fixture.write("ws/sub/inner/a.miss", SOURCE);
+    try fixture.write("ws/sub/inner/b.skip", SOURCE);
+    try fixture.write("ws/sub/inner/c.mix", SOURCE);
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    const hint = ". Install one, or add another in {s}/.ymir/checks.json: " ++
+        "{{\"servers\": [{{\"id\": \"<name>\", \"include\": [\"*{s}\"], \"command\": [\"<program>\"]}}]}}.";
+    const missing = "missing-a (missing-e17-a not found on PATH), missing-b (missing-e17-c not found on PATH)";
+    const skipped = "skipped-a skips sub/, skipped-b skips inner/";
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/inner/a.miss","line":1}
+    , try arena.print("lsp: no language server for a.miss: " ++ missing ++ hint, .{ home, ".miss" }));
+    try testing.expectEqual(0, fixture.servers.count());
+    try fixture.expect_tool_failure(
+        \\{"action":"references","path":"sub/inner/b.skip","symbol":"alpha"}
+    , try arena.print("lsp: no language server for b.skip: " ++ skipped ++ hint, .{ home, ".skip" }));
+    try testing.expectEqual(0, fixture.servers.count());
+    const mixed = try arena.print(
+        "lsp: no language server for c.mix: " ++ missing ++ ", " ++ skipped ++ hint,
+        .{ home, ".mix" },
+    );
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"sub/inner/c.mix","query":"alpha"}
+    , mixed);
+    try testing.expectEqual(0, fixture.servers.count());
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"m.lua","symbol":"alpha"}
+    , "(no language server for m.lua: declarations found by line)\n" ++
+        "m.lua:1: local function alpha()\n      return beta(alpha)\n    end");
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"m.lua","symbol":"unmatched"}
+    , try arena.print("lsp: no language server for m.lua: missing-a (missing-e17-a not found on PATH)" ++
+        hint, .{ home, ".lua" }));
+    try testing.expectEqual(0, fixture.servers.count());
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"sub/inner/c.mix","line":1,"column":4,"server":"skipped-a"}
+    , "fake hover at 0:3 init={\"pick\":17}");
+    try testing.expectEqual(1, fixture.servers.count());
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/inner/c.mix","line":1,"column":4}
+    , mixed);
+}
+
 test "lsp tool E13-E15: explicit server selection uses the settings table" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
