@@ -5,6 +5,8 @@ key cmd+shift+e
 wait "=README.md"
 expect-indent "<Folder>" 1 "=README.md" 1 8
 click "=README.md"
+wait "=Source"
+click "=Source"
 wait "=# Title here"
 expect-indent "=Files" 1 "=README.md" 1 8
 expect-indent "=1" 1 "=# Title here" 1 10
