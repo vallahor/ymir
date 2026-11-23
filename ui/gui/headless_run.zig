@@ -478,6 +478,7 @@ const Runner = struct {
     app: *App,
     arena_state: std.heap.ArenaAllocator,
     options: Options,
+    state_dir: ?std.Io.Dir,
     /// The project folder's real path: a rich block export goes under it.
     project_root: []const u8,
     width: f32 = headless.SIZE_WIDTH,
@@ -922,8 +923,10 @@ const Runner = struct {
             runner.arena_state.allocator(),
             runner.project_root,
         );
+        const storage_changed = @import("state_store").Persistence
+            .refresh_storage(runner.io, runner.app, runner.state_dir);
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            export_request != null or image_opened or files_changed;
+            export_request != null or image_opened or files_changed or storage_changed;
         try runner.perform();
         return busy;
     }
@@ -2338,6 +2341,7 @@ pub fn run(
     }
     try app.window_themes.start(gpa, io, options.environ_map.get("HOME"));
     try persistence.restore(&app, project_root);
+    try persistence.restore_workers(io, &app);
     // The window starts with the keys in the prompt.
     app.focus = .composer;
     app.palette.skill_rows = false;
@@ -2351,6 +2355,7 @@ pub fn run(
         .app = &app,
         .arena_state = .init(gpa),
         .options = options,
+        .state_dir = persistence.directory(),
         .project_root = project_root,
     };
     defer runner.deinit();

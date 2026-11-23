@@ -13,6 +13,8 @@ const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
 const WindowThemes = @import("WindowThemes.zig");
+const WorkerProfiles = @import("WorkerProfiles.zig");
+const StoragePage = @import("StoragePage.zig");
 const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
@@ -184,6 +186,8 @@ pub const Window = struct {
         spacing: *Spacing,
         code_font: *i32,
         themes: *WindowThemes,
+        profiles: *WorkerProfiles,
+        storage_page: *StoragePage,
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -319,6 +323,8 @@ pub const Window = struct {
             spacing,
             code_font,
             themes,
+            profiles,
+            storage_page,
         );
         return restored orelse chosen;
     }
@@ -674,6 +680,8 @@ pub const Window = struct {
         spacing: *Spacing,
         code_font: *i32,
         themes: *WindowThemes,
+        profiles: *WorkerProfiles,
+        storage_page: *StoragePage,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -715,6 +723,15 @@ pub const Window = struct {
         if (page == .status_bar and ctx.metrics.unit == .pixel) {
             try status_format.draw(ctx);
             return null;
+        }
+        if (page == .storage and ctx.metrics.unit == .pixel) {
+            try storage_page.draw(ctx);
+            return null;
+        }
+        if (page == .workers and ctx.metrics.unit == .pixel) {
+            const action = try window.schema_rows(ctx, palette, status, page);
+            try profiles.draw(ctx);
+            return action;
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
@@ -869,7 +886,7 @@ pub const Window = struct {
                 },
             }
         }
-        if (!shown) {
+        if (!shown and !(page == .workers and ctx.metrics.unit == .pixel)) {
             // The reference's section of the page, with no rows under it until the server has keys.
             const heading: ?[]const u8 = switch (page) {
                 .context => "Context summary",
@@ -1082,9 +1099,16 @@ pub const Window = struct {
                 var names: [ids.len][]const u8 = undefined;
                 for (ids, &names) |id, *name| name.* = ymui.themes.preset(id).name;
                 const current: u32 = @backingInt(status.theme());
+                // This base also serves other clients, independently of the window themes.
+                var buffer: [128]u8 = undefined;
+                const caption = if (ctx.metrics.unit == .pixel)
+                    std.mem.print(&buffer, "{s} (server)", .{names[current]}) catch unreachable
+                else
+                    names[current];
                 const at = try controls.select(ctx, @src(), &window.select, &names, current, .{
                     .tag = key,
                     .width = FIELD_WIDTH,
+                    .text = caption,
                 }) orelse return null;
                 const chosen: palette_file.Chosen = .{
                     .setting = .{ .setting = entry.known, .value = @intCast(at) },

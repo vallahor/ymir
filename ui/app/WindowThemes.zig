@@ -13,7 +13,7 @@ const Rgba = ymui.command.Rgba;
 pub const FILES_MAX = 64;
 const DIR_ENTRIES_MAX = 256;
 const FILE_BYTES_MAX = 64 * 1024;
-const JSON_DEPTH_MAX = 2;
+const JSON_DEPTH_MAX = 4;
 const NAME_BYTES_MAX = 128;
 const FILENAME_BYTES_MAX = 255;
 const FILE_PREFIX = "file:";
@@ -108,7 +108,7 @@ const Diagnostic = struct {
             error.InvalidTheme => "invalid theme fields",
             error.UnknownField => "unknown theme field or color role",
             error.InvalidColor => "invalid color",
-            error.UnsupportedVersion => "only color theme version 1 is supported",
+            error.UnsupportedVersion => "only theme versions 1 and 2 are supported",
             error.OutOfMemory => unreachable,
         };
     }
@@ -325,7 +325,7 @@ fn read(
     return parse(scratch, filename, buffer[0..len], diag);
 }
 
-const Field = enum { version, name, extends, ui, code };
+const Field = enum { version, name, extends, ui, code, styles };
 const FIELDS = std.StaticStringMap(Field).initEnum();
 const UI_ROLES = std.StaticStringMap(presets.UiRole).initEnum();
 
@@ -335,7 +335,7 @@ fn parse(
     json: []const u8,
     diag: *Diagnostic,
 ) LoadError!Entry {
-    try check_depth(scratch, json);
+    const depth = try check_depth(scratch, json);
     const value = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err|
         return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidJson;
     if (value != .object) return error.InvalidTheme;
@@ -346,7 +346,9 @@ fn parse(
         return error.UnknownField;
     }
     const version = value.object.get("version") orelse return error.InvalidTheme;
-    if (version != .integer or version.integer != 1) return error.UnsupportedVersion;
+    if (version != .integer) return error.UnsupportedVersion;
+    if (version.integer != 1 and version.integer != 2) return error.UnsupportedVersion;
+    if (version.integer == 1 and depth > 2) return error.TooDeep;
     const name = value.object.get("name") orelse return error.InvalidTheme;
     if (name != .string or !valid_name(name.string)) return error.InvalidTheme;
     var entry: Entry = .{ .file = file.*, .label_len = 0, .palette = presets.classic() };
@@ -382,6 +384,11 @@ fn parse(
             entry.parts.insert(part);
         }
     }
+    if (value.object.get("styles")) |styles| {
+        if (version.integer != 2) return error.UnsupportedVersion;
+        try patch_styles(&entry.palette, styles, diag);
+        entry.parts.insert(.interface);
+    }
     if (entry.parts.count() == 0) return error.InvalidTheme;
     const label = std.mem.print(&entry.label, "{s} [{s}]", .{ name.string, file.text() }) catch
         unreachable;
@@ -389,16 +396,81 @@ fn parse(
     return entry;
 }
 
+const ButtonStyle = enum { panel_btn };
+const LookField = enum { bg, fg, border };
+const ButtonStyles = std.StaticStringMap(ButtonStyle).initEnum();
+const LookStates = std.StaticStringMap(ymui.style.State).initEnum();
+const LookFields = std.StaticStringMap(LookField).initEnum();
+const Tokens = std.StaticStringMap(ymui.command.ColorToken).initComptime(.{
+    .{ "canvas", .background },
+    .{ "accent", .accent },
+    .{ "hover", .hover },
+    .{ "text", .text },
+    .{ "border", .border },
+    .{ "border_focus", .border_focus },
+});
+
+fn patch_styles(palette: *Theme, value: std.json.Value, diag: *Diagnostic) LoadError!void {
+    if (value != .object) return error.InvalidTheme;
+    var styles = value.object.iterator();
+    while (styles.next()) |item| {
+        const name = item.key_ptr.*;
+        const style = ButtonStyles.get(name) orelse {
+            diag.name(name);
+            return error.UnknownField;
+        };
+        const native: ymui.style.StyleId = switch (style) {
+            .panel_btn => .filled,
+        };
+        const states = item.value_ptr.*;
+        if (states != .object) return error.InvalidTheme;
+        var it = states.object.iterator();
+        while (it.next()) |style_state| {
+            const word = style_state.key_ptr.*;
+            const key = LookStates.get(word) orelse {
+                diag.name(word);
+                return error.UnknownField;
+            };
+            const look = palette.styles.getPtr(native).looks.getPtr(key);
+            try patch_look(look, style_state.value_ptr.*, diag);
+        }
+    }
+}
+
+fn patch_look(look: *ymui.style.Look, value: std.json.Value, diag: *Diagnostic) LoadError!void {
+    if (value != .object) return error.InvalidTheme;
+    var fields = value.object.iterator();
+    while (fields.next()) |field| {
+        const name = field.key_ptr.*;
+        const key = LookFields.get(name) orelse {
+            diag.name(name);
+            return error.UnknownField;
+        };
+        const token = field.value_ptr.*;
+        if (token != .string) return error.InvalidColor;
+        const color = Tokens.get(token.string) orelse {
+            diag.name(token.string);
+            return error.InvalidColor;
+        };
+        switch (key) {
+            .bg => look.fill = color,
+            .fg => look.text = color,
+            .border => look.border = color,
+        }
+    }
+}
+
 fn valid_name(name: []const u8) bool {
     return name.len <= NAME_BYTES_MAX and state.theme_id_ok(name) and
         std.mem.trim(u8, name, " ").len > 0;
 }
 
-fn check_depth(scratch: Allocator, json: []const u8) LoadError!void {
+fn check_depth(scratch: Allocator, json: []const u8) LoadError!u8 {
     std.debug.assert(json.len <= FILE_BYTES_MAX);
     var scanner = std.json.Scanner.initCompleteInput(scratch, json);
     defer scanner.deinit();
     var depth: u8 = 0;
+    var deepest: u8 = 0;
     for (0..json.len + 1) |_| {
         switch (scanner.next() catch |err| {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidJson;
@@ -406,9 +478,10 @@ fn check_depth(scratch: Allocator, json: []const u8) LoadError!void {
             .object_begin, .array_begin => {
                 if (depth == JSON_DEPTH_MAX) return error.TooDeep;
                 depth += 1;
+                deepest = @max(deepest, depth);
             },
             .object_end, .array_end => depth -= 1,
-            .end_of_document => return,
+            .end_of_document => return deepest,
             else => {},
         }
     }
@@ -503,4 +576,23 @@ test "window themes: reject nested, ambiguous and non-opaque interface data" {
         \\{"version":1,"name":"Theme","ui":{"text":"#abcdef88"}}
     , &diag));
     try testing.expectEqual(null, Selection.parse("file:../test.json"));
+}
+
+test "Settings text controls: a file theme changes the framed button hover look" {
+    const testing = std.testing;
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const filename = Filename.parse("buttons.json").?;
+    var diag: Diagnostic = .{ .file = filename };
+    const entry = try parse(scratch.allocator(), &filename,
+        \\{"version":2,"name":"Buttons","styles":{"panel_btn":{"hover":{
+        \\"bg":"accent","fg":"canvas"}}}}
+    , &diag);
+    const style = entry.palette.styles.get(.filled);
+    try testing.expectEqual(.accent, style.look(.hover).fill);
+    try testing.expectEqual(.background, style.look(.hover).text);
+    try testing.expectEqual(.input, style.look(.normal).fill);
+    try testing.expectError(error.InvalidColor, parse(scratch.allocator(), &filename,
+        \\{"version":2,"name":"Buttons","styles":{"panel_btn":{"hover":{"bg":"invalid"}}}}
+    , &diag));
 }

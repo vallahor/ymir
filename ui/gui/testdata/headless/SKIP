@@ -205,7 +205,6 @@ vis_working_holds: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: right pane: no Files view: does not draw "=README.md" (line 6)
 wave1_pr_btns: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 wave1_stage_btns: right pane: a git/jj view: does not draw "<Plus>" (line 5)
-wave1_text_btns: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 wave2_diff_menus: git branches (the work folder is no git repo): does not draw "=feat" (line 17)
 wave2_menus: sidebar: the session context menu: does not draw "Mark as unread" (line 7)
 wave2_quit: needs host state: workers

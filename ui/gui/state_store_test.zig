@@ -349,3 +349,42 @@ test "GUI state save failure does not interrupt orderly shutdown reporting" {
     try testing.expectError(error.StateWriteFailed, p.save(io, gpa, &app, f.root));
     p.save_on_exit(io, gpa, &app, f.root);
 }
+
+test "Settings text controls: refresh reads new paste sizes without following links" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try Persistence.open(gpa, io, &f.env, true);
+    defer p.close(io);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const dir = p.directory().?;
+    app.storage_page.state = .requested;
+    try testing.expect(Persistence.refresh_storage(io, &app, dir));
+    try testing.expect(app.storage_page.state.ready.pastes == .missing);
+    try testing.expect(!Persistence.refresh_storage(io, &app, dir));
+    const pastes = try dir.createDirPathOpen(io, "pastes/nested", .{});
+    defer pastes.close(io);
+    try pastes.writeFile(io, .{ .sub_path = "paste.txt", .data = "four" });
+    if (@import("builtin").os.tag != .windows) {
+        try pastes.symLink(io, "paste.txt", "not-a-paste", .{});
+    }
+    app.storage_page.state = .requested;
+    try testing.expect(Persistence.refresh_storage(io, &app, dir));
+    try testing.expectEqual(4, app.storage_page.state.ready.pastes.bytes);
+}
+
+test "Settings text controls: save a changed profile in the pinned state folder" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try Persistence.open(gpa, io, &f.env, true);
+    defer p.close(io);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.restore_workers(io, &app);
+    const config = &app.worker_profiles.config;
+    const copy = try @import("ymir_app").workers.profile_copy(config, 0);
+    app.worker_profiles.changed = true;
+    p.save_on_exit(io, gpa, &app, f.root);
+    try p.restore_workers(io, &app);
+    try testing.expectEqualStrings("Balanced 2", config.profiles.items[copy].name);
+}
