@@ -106,6 +106,16 @@ fn report(app: *App, client: *const Client, action: []const u8, err: Error) Link
 
 /// Subscribes to `id` with a full snapshot and shows it; the session open before is left.
 pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    return open_session(app, client, arena, id, .existing);
+}
+
+fn open_session(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    id: []const u8,
+    kind: app_file.SessionKind,
+) Error!void {
     var before_bytes: [app_file.SESSION_ID_BYTES_MAX]u8 = undefined;
     var before_len: usize = 0;
     if (app.current()) |before| {
@@ -115,7 +125,7 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
     const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
     try app.timeline.load(arena, snapshot);
-    try app.set_current(id);
+    try app.switch_session(id, kind);
     app.set_status(id, snapshot.session.status);
     try read_session(app, client, arena, id);
     app.offer_grammars();
@@ -129,6 +139,7 @@ pub fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!
         workers = list.workers;
     }
     if (app.workers.load(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
+    app.restore_worker_order();
 }
 
 /// The model, the settings and the stats of the open session, for the status row and the
@@ -187,7 +198,7 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
     const created = try client.call(arena, .@"session/create", params);
     try app.add_session(created.session.id);
     try load_sessions(app, client, arena, project);
-    try open(app, client, arena, created.session.id);
+    try open_session(app, client, arena, created.session.id, .created);
 }
 
 /// `turn/start` with the composer's text; while a turn runs the server queues it. With no open

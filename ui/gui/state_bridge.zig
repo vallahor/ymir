@@ -1,0 +1,223 @@
+//! Only live controls replace saved fields. A session roster always comes from the wire.
+const std = @import("std");
+const screens = @import("ymir_app");
+const saved = @import("state.zig");
+const App = screens.App;
+const State = saved.State;
+const Allocator = std.mem.Allocator;
+
+fn valid_id(bytes: []const u8) bool {
+    return bytes.len != 0 and bytes.len <= screens.app.SESSION_ID_BYTES_MAX;
+}
+
+/// Call once on a new App. The App owns its copy; no parsed JSON escapes.
+pub fn restore(app: *App, state: *const State, project_root: []const u8) Allocator.Error!void {
+    std.debug.assert(app.current() == null and app.views.items.len == 0);
+    app.panels.sidebar_w = state.layout.sidebar_w;
+    app.panels.right_w = state.layout.right_w;
+    app.panels.hidden.set(.left, state.layout.sidebar_hidden);
+    app.panels.hidden.set(.right, state.layout.right_hidden);
+    for (state.open_sessions) |id| {
+        if (app.views.items.len == screens.app.SESSIONS_MAX) break;
+        if (!valid_id(id.bytes) or app.view_index(id.bytes) != null) continue;
+        try app.views.append(app.gpa, .{ .session = .of(id.bytes), .visited = true });
+    }
+    for (state.tab_orders.entries) |entry| {
+        if (entry.key.strip != .center_tabs) continue;
+        const session = entry.key.session.bytes;
+        if (!valid_id(session)) continue;
+        const index = app.view_index(session) orelse index: {
+            if (app.views.items.len == screens.app.SESSIONS_MAX) continue;
+            try app.views.append(app.gpa, .{ .session = .of(session) });
+            break :index app.views.items.len - 1;
+        };
+        const order = &app.views.items[index].order;
+        for (entry.value) |tab| {
+            if (order.items.len == app.workers.opened.len) break;
+            const id = switch (tab.id) {
+                .worker => |worker| worker.bytes,
+                .panel => continue,
+            };
+            if (valid_id(id)) try order.append(app.gpa, .{ .id = .of(id), .pinned = tab.pinned });
+        }
+    }
+    app.new_draft_key = try app.gpa.print("new:{s}", .{project_root});
+    for (state.drafts) |draft| {
+        const value = screens.markdown.clip_utf8(draft.text, screens.composer.TEXT_BYTES_MAX);
+        const room = screens.composer.DRAFTS_BYTES_MAX - value.len;
+        if (draft.key.bytes.len == 0 or draft.key.bytes.len > room) continue;
+        try app.composer.put_draft(app.gpa, draft.key.bytes, value, @intCast(@max(0, draft.caret)));
+    }
+    app.composer.arrive(app.new_draft_key);
+}
+
+/// Replace only the fields the App owns. Allocate in the save arena, leaving the
+/// original State unchanged on failure. Unrelated maps and settings keep their owner.
+pub fn capture(
+    arena: Allocator,
+    state: *State,
+    app: *const App,
+    project_root: []const u8,
+    now_ms: i64,
+) Allocator.Error!void {
+    var next = state.*;
+    next.layout.sidebar_w = app.panels.sidebar_w;
+    next.layout.right_w = app.panels.right_w;
+    next.layout.sidebar_hidden = app.panels.hidden.get(.left);
+    next.layout.right_hidden = app.panels.hidden.get(.right);
+    var sessions: std.ArrayList(saved.SessionId) = .empty;
+    var orders: std.ArrayList(saved.TabOrders.Entry) = .empty;
+    for (state.tab_orders.entries) |entry| {
+        if (entry.key.strip == .center_tabs) {
+            if (app.view_index(entry.key.session.bytes)) |i| {
+                if (app.views.items[i].visited) continue;
+            }
+        }
+        try orders.append(arena, entry);
+    }
+    for (app.views.items, 0..) |*view, i| {
+        if (!view.visited) continue;
+        const session = try arena.dupe(u8, view.session.text());
+        try sessions.append(arena, .{ .bytes = session });
+        const live = i == 0 and app.current() != null and !app.order_pending;
+        const count = if (live) app.worker_tab_count() else view.order.items.len;
+        if (count == 0) continue;
+        const tabs = try arena.alloc(saved.Tab, count);
+        for (tabs, 0..) |*tab, j| {
+            const id = if (live) app.worker_tab_id(@intCast(j)) else view.order.items[j].id.text();
+            tab.* = .{
+                .id = .{ .worker = .{ .bytes = try arena.dupe(u8, id) } },
+                .pinned = if (live)
+                    app.worker_tab_pinned(@intCast(j))
+                else
+                    view.order.items[j].pinned,
+            };
+        }
+        try orders.append(arena, .{
+            .key = .{ .strip = .center_tabs, .session = .{ .bytes = session } },
+            .value = tabs,
+        });
+    }
+    next.open_sessions = sessions.items;
+    next.tab_orders.entries = orders.items;
+    const composer = &app.composer;
+    var drafts: std.ArrayList(saved.Draft) = .empty;
+    for (composer.drafts.items) |draft| {
+        const key = composer.draft_bytes.items[draft.key.start..][0..draft.key.len];
+        const value = composer.draft_bytes.items[draft.text.start..][0..draft.text.len];
+        try capture_draft(arena, &drafts, state, key, value, draft.caret, now_ms);
+    }
+    const browsing = composer.history_cursor != null;
+    const value = if (browsing) composer.draft.items else composer.text();
+    const caret = if (browsing) composer.draft_caret else composer.caret_to orelse composer.caret;
+    const key = app.current() orelse try arena.print("new:{s}", .{project_root});
+    try capture_draft(arena, &drafts, state, key, value, caret, now_ms);
+    next.drafts = drafts.items;
+    if (next.drafts.len > screens.composer.DRAFTS_MAX) next.drafts = next.drafts[1..];
+    state.* = next;
+}
+
+fn capture_draft(
+    arena: Allocator,
+    drafts: *std.ArrayList(saved.Draft),
+    state: *const State,
+    key: []const u8,
+    value: []const u8,
+    caret: u32,
+    now_ms: i64,
+) Allocator.Error!void {
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) return;
+    const pos: i32 = @intCast(@min(caret, value.len));
+    for (state.drafts) |old| {
+        if (!std.mem.eql(u8, old.key.bytes, key)) continue;
+        if (old.caret == pos and std.mem.eql(u8, old.text, value)) return drafts.append(arena, old);
+        break;
+    }
+    try drafts.append(arena, .{
+        .key = .{ .bytes = try arena.dupe(u8, key) },
+        .text = try arena.dupe(u8, value),
+        .caret = pos,
+        .at = now_ms,
+    });
+}
+
+test "GUI state: pane widths and hidden choice reach the first frame after reopen" {
+    const ymui = @import("ymui");
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var state: State = .{};
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.panels.sidebar_w = 325;
+        app.panels.right_w = 483;
+        app.panels.toggle(.right);
+        try capture(arena, &state, &app, "/project", 1200);
+    }
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try restore(&app, &reopened, "/project");
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var frame: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 900 }, 1));
+    defer frame.deinit();
+    _ = try frame.settle(ctx, &app);
+    try std.testing.expectEqual(325, ctx.box_of(ctx.find_tag("sidebar_card").?).?.width);
+    try std.testing.expectEqual(null, ctx.find_tag("right_card"));
+    app.panels.toggle(.right);
+    _ = try frame.settle(ctx, &app);
+    try std.testing.expectEqual(483, ctx.box_of(ctx.find_tag("right_card").?).?.width);
+}
+
+test "GUI state: MRU, pinned worker order and drafts survive switches and reopen" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var state: State = .{};
+    {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        try app.set_current("s_a");
+        try app.workers.update(.{ .session = "w_b", .state = "running" });
+        try app.workers.update(.{ .session = "w_a", .state = "done" });
+        app.open_worker(1);
+        app.toggle_worker_tab_pin(0);
+        app.open_worker(0);
+        app.composer.set_text("draft a");
+        app.composer.caret = 3;
+        try app.set_current("s_b");
+        app.composer.set_text("draft b");
+        try capture(arena, &state, &app, "/project", 1500);
+    }
+    try std.testing.expectEqualStrings("s_b", state.open_sessions[0].bytes);
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try restore(&app, &reopened, "/project");
+    try std.testing.expectEqual(null, app.current());
+    try app.add_session("s_a");
+    try app.set_current("s_a");
+    try std.testing.expectEqualStrings("draft a", app.composer.text());
+    try std.testing.expectEqual(3, app.composer.caret_to.?);
+    try app.workers.update(.{ .session = "w_b", .state = "running" });
+    try app.workers.update(.{ .session = "w_a", .state = "done" });
+    app.restore_worker_order();
+    try std.testing.expectEqual(2, app.worker_tab_count());
+    try std.testing.expectEqualStrings("w_a", app.worker_tab_id(0));
+    try std.testing.expect(app.worker_tab_pinned(0));
+    try std.testing.expectEqualStrings("w_b", app.worker_tab_id(1));
+    try std.testing.expect(!app.worker_tab_pinned(1));
+    app.close_worker_tab(0);
+    try app.set_current("s_b");
+    try std.testing.expectEqualStrings("draft b", app.composer.text());
+    try std.testing.expectEqual(0, app.worker_tab_count());
+    try app.set_current("s_a");
+    try app.workers.update(.{ .session = "w_b", .state = "done" });
+    app.restore_worker_order();
+    try std.testing.expectEqual(1, app.worker_tab_count());
+    try std.testing.expectEqualStrings("w_b", app.worker_tab_id(0));
+}

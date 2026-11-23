@@ -1,0 +1,274 @@
+const std = @import("std");
+const testing = std.testing;
+const storage = @import("state_store.zig");
+const Store = storage.Store;
+const State = storage.schema.State;
+const io = testing.io;
+
+const paths = @import("state_paths");
+const App = @import("ymir_app").App;
+const gpa = testing.allocator;
+const Persistence = storage.Persistence;
+
+fn quiet_warnings() std.log.Level {
+    const previous = testing.log_level;
+    testing.log_level = .err;
+    return previous;
+}
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    env: std.process.Environ.Map,
+    root: [:0]const u8,
+
+    fn init() !Fixture {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(root);
+        var env: std.process.Environ.Map = .init(gpa);
+        errdefer env.deinit();
+        const keys = [_][]const u8{ "HOME", "USERPROFILE", "LOCALAPPDATA", "TMPDIR", "TEMP" };
+        for (keys) |key| try env.put(key, root);
+        try env.put("YMIR_STATE_DIR", root);
+        return .{ .tmp = tmp, .env = env, .root = root };
+    }
+
+    fn deinit(f: *Fixture) void {
+        gpa.free(f.root);
+        f.env.deinit();
+        f.tmp.cleanup();
+    }
+};
+
+test "GUI state Zig decision: interactive uses the server root, not SDL preferences" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.env.put("YMIR_STATE_DIR", "");
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    try testing.expect(p.store.?.db != null);
+    const db = if (paths.Os.native == .windows) "ymir/ymir.db" else ".ymir/ymir.db";
+    _ = try f.tmp.dir.statFile(io, db, .{});
+    try f.env.put("YMIR_STATE_DIR", f.root);
+    var overridden = try Persistence.open(gpa, io, &f.env, false);
+    defer overridden.close(io);
+    _ = try f.tmp.dir.statFile(io, "ymir.db", .{});
+}
+
+test "GUI state Zig decision: an unresolved root disables saving, not launch" {
+    // Windows may resolve the real user's known folders even with an empty environment.
+    if (paths.Os.native == .windows) return error.SkipZigTest;
+    const previous = quiet_warnings();
+    defer testing.log_level = previous;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var p = try Persistence.open(gpa, io, &env, false);
+    defer p.close(io);
+    try testing.expect(p.store == null);
+    try testing.expect(p.root == null);
+    try testing.expectEqual((State{}).layout, p.state.layout);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.save(io, gpa, &app, "project");
+}
+
+test "GUI state Zig decision: headless ignores the interactive override and removes its private root" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const private = blk: {
+        var p = try Persistence.open(gpa, io, &f.env, true);
+        defer p.close(io);
+        try testing.expect(p.store.?.db != null);
+        try testing.expect(std.mem.eql(u8, std.fs.path.dirname(p.temporary.?).?, f.root));
+        try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, "ymir.db", .{}));
+        break :blk try gpa.dupe(u8, p.temporary.?);
+    };
+    defer gpa.free(private);
+    try testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, private, .{}));
+}
+
+test "GUI state private temp resolver ignores a relative TMPDIR" {
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("TMPDIR", "project");
+    const base = try paths.temp_folder(gpa, .linux, &env, .{ .home = "" });
+    defer gpa.free(base);
+    try testing.expectEqualStrings("/tmp", base);
+}
+
+test "GUI state round trip through the kv state entry" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var state: State = .{};
+    state.layout.sidebar_w = 414;
+    state.layout.chat_width = .wide;
+    state.layout.rail_hidden = true;
+    {
+        var store = try Store.open(io, path);
+        defer store.close(io);
+        try store.save(io, testing.allocator, &state);
+        var row = try store.db.?.prepare("SELECT value,at FROM kv WHERE key='state'");
+        defer row.finalize();
+        try testing.expect(try row.step());
+        const decoded = try storage.schema.decode(arena, row.column_blob(0));
+        try testing.expectEqual(@as(f32, 414), decoded.layout.sidebar_w);
+        try testing.expect(row.column_int(1) > 0);
+    }
+    // The database wins even if an obsolete loose file reappears.
+    try tmp.dir.writeFile(io, .{ .sub_path = "state.json", .data = "!" });
+    var reopened = try Store.open(io, path);
+    defer reopened.close(io);
+    try testing.expectEqual(state.layout, (try reopened.load(io, arena)).layout);
+}
+
+test "GUI state imports the loose file before renaming it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const seed = "{\"version\":1,\"layout\":{\"right_w\":430}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "state.json", .data = seed });
+    var store = try Store.open(io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    defer store.close(io);
+    const state = try store.load(io, arena);
+    try testing.expectEqual(@as(f32, 430), state.layout.right_w);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "state.json", .{}));
+    const limit: std.Io.Limit = .limited(seed.len + 1);
+    const migrated = try tmp.dir.readFileAlloc(io, "state.json.migrated", arena, limit);
+    try testing.expectEqualStrings(seed, migrated);
+    try testing.expectEqual(state.layout.right_w, (try store.load(io, arena)).layout.right_w);
+}
+
+test "GUI state rejects an invalid seed without retiring it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const seed = "{\"version\":1,\"settings\":{\"notify\":\"surprise\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "state.json", .data = seed });
+    var store = try Store.open(io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    defer store.close(io);
+    try testing.expectError(error.UnknownEnum, store.load(io, arena));
+    const original = try tmp.dir.readFileAlloc(io, "state.json", arena, .limited(seed.len + 1));
+    try testing.expectEqualStrings(seed, original);
+    var row = try store.db.?.prepare("SELECT 1 FROM kv WHERE key='state'");
+    defer row.finalize();
+    try testing.expect(!try row.step());
+}
+
+test "GUI state uses a loose file without a database" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    var store: Store = .{ .dir = tmp.dir, .db = null };
+    var state: State = .{};
+    state.layout.rail_hidden = true;
+    try store.save(io, gpa, &state);
+    try testing.expect((try store.load(io, memory.allocator())).layout.rail_hidden);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "state.json.migrated", .{}));
+}
+
+test "GUI state never uses the loose file beside an unreadable existing database" {
+    const previous = quiet_warnings();
+    defer testing.log_level = previous;
+    var f = try Fixture.init();
+    defer f.deinit();
+    const dir = f.tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "ymir.db", .data = "not a database" });
+    const seed = "{\"version\":1,\"layout\":{\"right_w\":430}}";
+    try dir.writeFile(io, .{ .sub_path = "state.json", .data = seed });
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    try testing.expect(p.store == null);
+    try testing.expectEqual((State{}).layout, p.state.layout);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.save(io, gpa, &app, "project");
+    const bytes = try dir.readFileAlloc(io, "state.json", gpa, .limited(seed.len + 1));
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings(seed, bytes);
+}
+
+test "GUI state launches with defaults and preserves a row with a bad enum on exit" {
+    const previous = quiet_warnings();
+    defer testing.log_level = previous;
+    var f = try Fixture.init();
+    defer f.deinit();
+    const invalid = "{\"version\":1,\"settings\":{\"notify\":\"surprise\"}}";
+    var store = try Store.open(io, f.root);
+    defer store.close(io);
+    try store.db.?.exec("INSERT INTO kv VALUES('state','" ++ invalid ++ "',0)");
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    try testing.expect(p.store == null);
+    try testing.expectEqual((State{}).settings.notify, p.state.settings.notify);
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try p.save(io, gpa, &app, "project");
+    var row = try store.db.?.prepare("SELECT value FROM kv WHERE key='state'");
+    defer row.finalize();
+    try testing.expect(try row.step());
+    try testing.expectEqualStrings(invalid, row.column_blob(0));
+}
+
+test "GUI state keeps a committed import after failed rename and retries retirement" {
+    const previous = quiet_warnings();
+    defer testing.log_level = previous;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const dir = f.tmp.dir;
+    try dir.createDir(io, "state.json.migrated", storage.PRIVATE_DIR);
+    const seed = "{\"version\":1,\"layout\":{\"right_w\":430}}";
+    try dir.writeFile(io, .{ .sub_path = "state.json", .data = seed });
+    var store = try Store.open(io, f.root);
+    defer store.close(io);
+    try testing.expectEqual(@as(f32, 430), (try store.load(io, arena)).layout.right_w);
+    try dir.deleteDir(io, "state.json.migrated");
+    try dir.writeFile(io, .{ .sub_path = "state.json", .data = "obsolete" });
+    try testing.expectEqual(@as(f32, 430), (try store.load(io, arena)).layout.right_w);
+    try testing.expectError(error.FileNotFound, dir.statFile(io, "state.json", .{}));
+    _ = try dir.statFile(io, "state.json.migrated", .{});
+}
+
+test "GUI state loose read accepts exactly one MiB and rejects one more byte" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const max = storage.schema.MAX_BYTES;
+    const bytes = try arena.alloc(u8, max + 1);
+    @memset(bytes, ' ');
+    const seed = "{\"version\":1,\"layout\":{\"right_w\":430}}";
+    @memcpy(bytes[0..seed.len], seed);
+    var store: Store = .{ .dir = tmp.dir, .db = null };
+    try tmp.dir.writeFile(io, .{ .sub_path = "state.json", .data = bytes[0..max] });
+    try testing.expectEqual(@as(f32, 430), (try store.load(io, arena)).layout.right_w);
+    try tmp.dir.writeFile(io, .{ .sub_path = "state.json", .data = bytes });
+    try testing.expectError(error.StateTooLarge, store.load(io, arena));
+}
+
+test "GUI state save failure does not interrupt orderly shutdown reporting" {
+    const previous = quiet_warnings();
+    defer testing.log_level = previous;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var p = try Persistence.open(gpa, io, &f.env, true);
+    defer p.close(io);
+    try p.store.?.db.?.exec("DROP TABLE kv");
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try testing.expectError(error.StateWriteFailed, p.save(io, gpa, &app, f.root));
+    p.save_on_exit(io, gpa, &app, f.root);
+}

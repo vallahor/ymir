@@ -53,6 +53,8 @@ pub const Error = ymui.context.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{ TooManySessions, SessionIdTooLong };
 
+pub const SessionKind = enum { existing, created };
+
 /// The pane that takes the keys.
 pub const Pane = enum(u8) { sidebar, timeline, composer };
 
@@ -136,6 +138,10 @@ pub const App = struct {
     store: std.ArrayList(u8) = .empty,
     /// The sidebar's cursor.
     selected: u32 = 0,
+    // Most recently opened first. Unvisited entries hold restored worker orders.
+    views: std.ArrayList(@import("session_views.zig").View) = .empty,
+    order_pending: bool = false,
+    new_draft_key: []const u8 = "",
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
     current_len: u32 = 0,
     workers: @import("worker_tabs.zig").Tabs = .{},
@@ -183,6 +189,9 @@ pub const App = struct {
     }
 
     pub fn deinit(app: *App) void {
+        for (app.views.items) |*view| view.order.deinit(app.gpa);
+        app.views.deinit(app.gpa);
+        app.gpa.free(app.new_draft_key);
         app.sessions.deinit(app.gpa);
         app.store.deinit(app.gpa);
         app.timeline.deinit();
@@ -371,16 +380,56 @@ pub const App = struct {
         return std.mem.eql(u8, app.session_id(index), id);
     }
 
+    pub fn view_index(app: *const App, id: []const u8) ?usize {
+        for (app.views.items, 0..) |*view, i| {
+            if (std.mem.eql(u8, id, view.session.text())) return i;
+        }
+        return null;
+    }
+
+    /// Apply an order once, after the host (or the script) supplies the roster.
+    pub fn restore_worker_order(app: *App) void {
+        if (!app.order_pending) return;
+        app.order_pending = false;
+        for (app.views.items[0].order.items) |*tab| app.workers.restore(tab.id.text(), tab.pinned);
+    }
+
     /// Marks `id` as the open session and selects it; the timeline view starts again.
     pub fn set_current(
         app: *App,
         id: []const u8,
     ) (Allocator.Error || error{SessionIdTooLong})!void {
+        return app.switch_session(id, .existing);
+    }
+
+    pub fn switch_session(
+        app: *App,
+        id: []const u8,
+        kind: SessionKind,
+    ) (Allocator.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
-            if (app.current()) |old| try app.composer.leave(app.gpa, old);
+            const at = app.view_index(id);
+            if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
+            if (app.current()) |old| {
+                if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
+                try app.composer.leave(app.gpa, old);
+            } else if (app.new_draft_key.len != 0 and kind == .existing) {
+                try app.composer.leave(app.gpa, app.new_draft_key);
+            }
+            var view: @import("session_views.zig").View = if (at) |i|
+                app.views.orderedRemove(i)
+            else
+                .{ .session = .of(id) };
+            view.visited = true;
+            if (app.views.items.len == SESSIONS_MAX) {
+                var oldest = app.views.pop().?;
+                oldest.order.deinit(app.gpa);
+            }
+            app.views.insertAssumeCapacity(0, view);
+            app.order_pending = view.order.items.len != 0;
             app.composer.arrive(id);
             app.workers = .{};
         }
@@ -498,7 +547,7 @@ pub const App = struct {
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
-        var sizes: frame_layout.Sizes = .of(frame_metrics);
+        var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
