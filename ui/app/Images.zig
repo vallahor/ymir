@@ -247,7 +247,7 @@ pub fn payload(images: *const Images, arena: Allocator, text: []const u8) Payloa
     }
     // The reference trims ASCII space, leaving the no-break spaces in the chip intact.
     const body = std.mem.trim(u8, text, " \t\r\n");
-    return .{ .text = try images.numbered(arena, body, &scanned), .images = attached };
+    return .{ .text = try images.numbered(arena, body, &scanned, null), .images = attached };
 }
 
 fn numbered(
@@ -255,6 +255,7 @@ fn numbered(
     arena: Allocator,
     body: []const u8,
     scanned: *const Scan,
+    marks: ?[]u8,
 ) Allocator.Error![]const u8 {
     var prose: std.Io.Writer.Allocating = .init(arena);
     var from: u32 = 0;
@@ -265,6 +266,10 @@ fn numbered(
         const id = images.image_id(body[token.start..token.end]) orelse continue;
         const index = scanned.index_of(id).?;
         prose.writer.writeAll(body[copied..token.start]) catch return error.OutOfMemory;
+        if (marks) |bits| {
+            const at = prose.written().len;
+            bits[at / 8] |= @as(u8, 1) << @as(u3, @truncate(at));
+        }
         prose.writer.print("[Image #{d}]", .{index + 1}) catch return error.OutOfMemory;
         copied = token.end;
     }
@@ -273,7 +278,12 @@ fn numbered(
 }
 
 pub const Named = struct { name: []const u8, data: []const u8 };
-pub const SavedDraft = struct { text: []const u8, attachments: []const Named };
+pub const SavedDraft = struct {
+    text: []const u8,
+    attachments: []const Named,
+    /// One bit per byte. A set bit identifies an attachment, not a typed image label.
+    marks: ?[]const u8 = null,
+};
 
 /// The database stores the numbered text and the original named blobs, not transient IDs.
 pub fn pack_draft(
@@ -288,7 +298,15 @@ pub fn pack_draft(
         .name = scanned.names[index],
         .data = images.content(scanned.ids[index]),
     };
-    return .{ .text = try images.numbered(arena, text, &scanned), .attachments = attachments };
+    comptime assert(mention.TOK_PAD.len + ID_BYTES + mention.TOK_END.len >= "[Image #8]".len);
+    const marks = try arena.alloc(u8, @divCeil(text.len, 8));
+    @memset(marks, 0);
+    const numbered_text = try images.numbered(arena, text, &scanned, marks);
+    return .{
+        .text = numbered_text,
+        .attachments = attachments,
+        .marks = marks[0..@divCeil(numbered_text.len, 8)],
+    };
 }
 
 pub fn unpack_draft(
@@ -299,25 +317,50 @@ pub fn unpack_draft(
     text_bytes_max: u32,
 ) Error![]const u8 {
     if (saved.attachments.len > COUNT_MAX) return error.TooMany;
-    var result = saved.text;
-    for (saved.attachments, 1..) |attachment, index| {
-        var marker_buffer: ["[Image #8]".len]u8 = undefined;
-        const marker = std.mem.print(&marker_buffer, "[Image #{d}]", .{index}) catch unreachable;
-        const references = std.mem.count(u8, result, marker);
-        if (references == 0) continue;
-        var buffer: [mention.LABEL_BYTES_MAX + 16]u8 = undefined;
-        const chip = try images.insert(gpa, &buffer, .{
-            .text = result,
-            .caret = 0,
-            .source = attachment.name,
-            .data = attachment.data,
-        });
-        const token = chip[0 .. chip.len - 1]; // Keep the saved separators, not insert's spacer.
-        const expanded = result.len + references * (token.len -| marker.len);
-        if (expanded > text_bytes_max) return error.NoRoom;
-        result = try std.mem.replaceOwned(u8, arena, result, marker, token);
+    if (saved.text.len > text_bytes_max) return error.NoRoom;
+    if (saved.marks) |bits| {
+        if (bits.len != @divCeil(saved.text.len, 8)) return error.Unreadable;
     }
-    return result;
+    const entries_before = images.entries.len;
+    const bytes_before = images.bytes.items.len;
+    errdefer {
+        images.entries.shrinkRetainingCapacity(entries_before);
+        images.bytes.shrinkRetainingCapacity(bytes_before);
+    }
+    var buffer: [COUNT_MAX][mention.LABEL_BYTES_MAX + 16]u8 = undefined;
+    var tokens: [COUNT_MAX][]const u8 = @splat("");
+    var result: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    const prefix = "[Image #";
+    const marker_len = prefix.len + 2;
+    for (0..saved.text.len) |at| {
+        if (at < copied or marker_len > saved.text.len - at) continue;
+        if (saved.marks) |bits| {
+            if ((bits[at / 8] >> @as(u3, @truncate(at))) & 1 == 0) continue;
+        }
+        const marker = saved.text[at..][0..marker_len];
+        if (!std.mem.startsWith(u8, marker, prefix) or marker[marker_len - 1] != ']') continue;
+        const index = marker[prefix.len] -% '1';
+        if (index >= saved.attachments.len) continue;
+        if (tokens[index].len == 0) {
+            const attachment = saved.attachments[index];
+            const chip = try images.insert(gpa, &buffer[index], .{
+                .text = "",
+                .caret = 0,
+                .source = attachment.name,
+                .data = attachment.data,
+            });
+            tokens[index] = chip[0 .. chip.len - 1];
+        }
+        if (result.items.len + at - copied + tokens[index].len > text_bytes_max)
+            return error.NoRoom;
+        try result.appendSlice(arena, saved.text[copied..at]);
+        try result.appendSlice(arena, tokens[index]);
+        copied = at + marker_len;
+    }
+    if (result.items.len + saved.text.len - copied > text_bytes_max) return error.NoRoom;
+    try result.appendSlice(arena, saved.text[copied..]);
+    return result.items;
 }
 
 pub const Draft = struct { text: []const u8, caret: u32 };
