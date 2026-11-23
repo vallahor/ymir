@@ -227,7 +227,7 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     if (token == 0 or token > VIEWS_MAX) return false;
     const row = &ctx.views.rows[token - 1];
     assert(row.mode == .replay);
-    const box = Context.clay_box(row.id) orelse return true;
+    const box = ctx.clay_box(row.id) orelse return true;
     const s = &row.snapshot;
     if (ctx.commands.items.len + s.commands_len > ctx.options.commands_max) return error.CommandsFull;
     for (s.commands[0..s.commands_len]) |item| {
@@ -259,7 +259,7 @@ fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool
             if (span.len > 0 and (span.start < first.text or span.start + span.len > n.text)) return false;
         }
         out.data[i] = shift_data(data, first.text, 0);
-        if (Context.clay_box(data.id)) |target| {
+        if (ctx.clay_box(data.id)) |target| {
             out.hits[out.hits_len] = .{ .id = data.id, .box = moved(target, -box.x, -box.y) };
             out.hits_len += 1;
         }
@@ -318,7 +318,7 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
     for (ctx.views.rows) |*row| {
         if (row.mode != .build and row.mode != .compare) continue;
         row.valid = false;
-        const box = Context.clay_box(row.id) orelse continue;
+        const box = ctx.clay_box(row.id) orelse continue;
         // A culled row may have an incomplete draw list. Never retain a partial recording.
         if (box.x < 0 or box.y < 0 or box.x + box.width > ctx.metrics.size.width or
             box.y + box.height > ctx.metrics.size.height) continue;

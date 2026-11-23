@@ -29,6 +29,7 @@ pub const text_wrap = @import("text_wrap.zig");
 pub const gallery = @import("gallery.zig");
 pub const renderer = @import("renderer.zig");
 pub const cells = @import("cells.zig");
+pub const capture = @import("capture.zig");
 pub const testing = @import("testing.zig");
 pub const conformance = @import("conformance.zig");
 
@@ -63,6 +64,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("frame_test.zig");
     _ = @import("view_test.zig");
+    _ = @import("capture_test.zig");
     _ = @import("component_test.zig");
     _ = @import("text_input_test.zig");
     _ = @import("gallery_test.zig");

@@ -51,6 +51,8 @@ pub const Gallery = struct {
     row_layouts: measured_list.LayoutCache(8) = .{},
     menu_open: bool = false,
     modal_open: bool = false,
+    inspection_open: bool = false,
+    inspection_clock: ?std.Io = null,
     toast: bool = true,
     name_bytes: [64]u8 = undefined,
     name_len: u32 = 0,
@@ -71,6 +73,9 @@ pub const Gallery = struct {
     }
 
     pub fn run(gallery: *Gallery, ctx: *Context) Error!void {
+        const clock = ctx.options.zone_io;
+        if (gallery.inspection_open and clock == null) ctx.options.zone_io = gallery.inspection_clock;
+        defer ctx.options.zone_io = clock;
         _ = try component.column_begin(ctx, @src(), .{
             .tag = "gallery",
             .width = .grow,
@@ -94,6 +99,49 @@ pub const Gallery = struct {
         gallery.row_layouts.end_frame();
         component.column_end(ctx);
         try gallery.layers(ctx);
+        if (gallery.inspection_open) try gallery.inspection(ctx);
+    }
+
+    /// A small tree for capture and diff: a typed counter, named controls and a text leaf.
+    fn inspection(gallery: *Gallery, ctx: *Context) Error!void {
+        const card = try layer.layer_begin(ctx, @src(), .{
+            .layer = .modal,
+            .placement = .center,
+            .backdrop = true,
+            .card = .{
+                .semantic = .group,
+                .accessible_label = "Inspection",
+                .tag = "inspection",
+                .direction = .column,
+                .padding = .sm,
+                .fill = .raised,
+            },
+        });
+        const count = try ctx.state(u32, card, 0, 0);
+        _ = try element.label(ctx, @src(), "Element inspection", .{ .role = .h2 });
+        if (try element.button(ctx, @src(), "Increment", .{ .tag = "increment" })) {
+            count.* +|= 1;
+        }
+        var bytes: [32]u8 = undefined;
+        const value = std.mem.print(&bytes, "Count: {d}", .{count.*}) catch unreachable;
+        _ = try element.label(ctx, @src(), value, .{ .tag = "count" });
+        if (try component.toggle(ctx, @src(), "Log refresh", &ctx.options.log_refresh, .{})) {
+            ctx.refresh(@src());
+        }
+        _ = try component.toggle(ctx, @src(), "Log match refusals", &ctx.options.log_match, .{});
+        for (ctx.build_zones.rows(), 0..) |zone, i| {
+            var line: [128]u8 = undefined;
+            const src = zone.source;
+            const text = std.mem.print(&line, "{s}:{d}:{d}  {d} ns", .{
+                src.fn_name, src.line, src.column, zone.ns,
+            }) catch "Build zone";
+            _ = try element.label(ctx, @src(), text, .{ .key = .{ .number = i } });
+        }
+        if (try element.button(ctx, @src(), "Close", .{ .tag = "inspect_close" })) {
+            gallery.inspection_open = false;
+            ctx.refresh(@src());
+        }
+        layer.layer_end(ctx);
     }
 
     fn title_row(gallery: *Gallery, ctx: *Context) Error!void {
@@ -124,6 +172,12 @@ pub const Gallery = struct {
                 gallery.retained_rows = !gallery.retained_rows;
                 gallery.act(.switch_rows);
             }
+            if (try component.list_item(ctx, @src(), "Inspect", .{ .tag = "inspect" })) {
+                gallery.menu_open = false;
+                gallery.inspection_open = true;
+                // The menu is already in this layout. Drop it before the inspector settles.
+                ctx.refresh(@src());
+            }
             layer.layer_end(ctx);
         }
         if (try component.icon_button(ctx, @src(), .close, .{ .tag = "close" })) gallery.act(.close);
@@ -131,6 +185,8 @@ pub const Gallery = struct {
     }
 
     fn buttons(gallery: *Gallery, ctx: *Context) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
         _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
         if (try element.button(ctx, @src(), "Save", .{ .tag = "save" })) {
             gallery.toast = true;
@@ -164,6 +220,8 @@ pub const Gallery = struct {
     }
 
     fn items(gallery: *Gallery, ctx: *Context) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
         const window = try scroll.scroll_list_begin(ctx, @src(), items_count, .{ .tag = "items", .rows = 4 });
         for (window.first..window.end) |index| {
             var text_bytes: [16]u8 = undefined;

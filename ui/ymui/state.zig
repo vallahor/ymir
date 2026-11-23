@@ -162,6 +162,8 @@ test "ymui state: a read with another type fails" {
     const key: Key = .{ .id = @fromBackingInt(7) };
     _ = try store.get(u32, key, 1);
     try std.testing.expectError(error.TypeMismatch, store.get(i32, key, 1));
+    try std.testing.expectError(error.TypeMismatch, store.find(i32, key));
+    try std.testing.expectEqual(1, (try store.find(u32, key)).?.*);
     // Another slot of the same element is another value.
     _ = try store.get(i32, .{ .id = key.id, .slot = 1 }, 1);
 }
