@@ -14,7 +14,9 @@ const WARM_MS = 300;
 const LINES_MAX = 20;
 
 pub const Side = enum { above, below };
+pub const Appearance = enum { standard, subtle };
 pub const Request = struct {
+    appearance: Appearance,
     owner: Id,
     box: @import("metrics.zig").Rect,
     text: @import("event.zig").Span,
@@ -28,10 +30,21 @@ const State = struct {
 
 /// Call while building the control. Its text need not outlive this call.
 pub fn request(ctx: *Context, owner: Id, text: []const u8, side: Side) Error!void {
+    return request_styled(ctx, owner, text, side, .standard);
+}
+
+pub fn request_styled(
+    ctx: *Context,
+    owner: Id,
+    text: []const u8,
+    side: Side,
+    appearance: Appearance,
+) Error!void {
     if (!ctx.support_hover or text.len == 0) return;
     const target = ctx.target_of(owner) orelse return;
     if (!ctx.hovered(target)) return;
     ctx.tooltip_request = .{
+        .appearance = appearance,
         .owner = owner,
         .box = target.box,
         .text = try ctx.add_text(text),
@@ -81,7 +94,12 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     const window = ctx.metrics.size;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
     const pad: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .md, .thin));
-    const pad_y: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+    const subtle = ask.appearance == .subtle and ctx.metrics.unit == .pixel;
+    const scale = ctx.metrics.line / 20;
+    const pad_y: f32 = if (subtle)
+        @round(3 * scale)
+    else
+        @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
     const limit = @min(28 * ctx.metrics.line, window.width - 2 * gap) - 2 * pad;
     if (limit <= 0) return;
     const bytes = ctx.event_text(ask.text);
@@ -119,12 +137,18 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         .width = .{ .fixed = width },
         .padding = .xs,
         .padding_x = .md,
-        .fill = .raised,
+        .fill = if (subtle) .background else .raised,
         .border = .thin,
-        .border_color = .focus,
+        .border_color = if (subtle) .raised else .focus,
         .radius = .chip,
     };
     var decl = element.box_declaration(ctx, card);
+    if (subtle) {
+        decl.layout.padding.top = @intFromFloat(pad_y);
+        decl.layout.padding.bottom = @intFromFloat(pad_y);
+        const stroke: u16 = @intFromFloat(@max(1, @round(scale)));
+        decl.border.width = .{ .top = stroke, .bottom = stroke, .left = stroke, .right = stroke };
+    }
     decl.floating = .{
         .attach_to = .root,
         .offset = .{
@@ -137,6 +161,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     const id = try ctx.make_id(@src(), .none);
     // This float is paint only: unlike a menu it must not occlude its own owner.
     try ctx.open(id, decl, .{
+        .tag = if (subtle) try ctx.add_tag(id, "subtle_tooltip") else .empty,
         .color = card.fill,
         .border = card.border,
         .border_color = card.border_color,
@@ -147,7 +172,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         _ = try element.label(ctx, @src(), bytes[line.start..line.end], .{
             .key = .{ .number = i },
             .role = .small,
-            .color = .strong,
+            .color = if (subtle) .text else .strong,
             .wrap = .none,
         });
     }

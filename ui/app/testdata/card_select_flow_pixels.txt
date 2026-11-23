@@ -41,7 +41,7 @@ scissor_start 284,80 590x140
 text 284,80 56x16 role=ui color=faint "request"
 text 344,80 104x16 role=ui color=muted "Pick a branch"
 scissor_end 0,0 0x0
-scissor_start 260,274 638x20
+scissor_start 280,274 598x20
 scissor_end 0,0 0x0
 rectangle 260,294 638x96 color=raised radius=round tag=card
 scissor_start 264,298 576x88

@@ -56,6 +56,11 @@ const MORE_DOTS_DROP = 3;
 const MORE_TAB_OVER = 8;
 const PLAIN_WIDTH = 24;
 
+/// Space before or after the reserved handle and its two feet.
+pub fn flank(row_width: f32, scale: f32) f32 {
+    return (row_width - (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale) / 2;
+}
+
 /// Widths before rounding, in the same coordinate system as the centered prompt.
 pub fn draw(
     menu: *StatusMore,
@@ -66,7 +71,7 @@ pub fn draw(
 ) Error!Action {
     const scale = ctx.metrics.line / 20;
     const slot = (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
-    const free = @max(0, (row_width - slot) / 2 - leading);
+    const free = @max(0, flank(row_width, scale) - leading);
     const center = leading + free + slot / 2;
     const tab = @abs(center - row_width / 2) < scale;
     const width = (if (tab) @as(f32, MORE_TAB_TOP) else PLAIN_WIDTH) * scale;
@@ -77,6 +82,7 @@ pub fn draw(
     });
     defer ymui.row_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "more_slot",
         .width = .{ .fixed = slot },
         .height = .{ .fixed = ctx.metrics.line },
         .align_x = .center,
@@ -131,7 +137,7 @@ pub fn draw(
     ymui.row_end(ctx);
     ymui.box_end(ctx);
     if (!open) {
-        if (hit.hovered) try ymui.tooltip(ctx, id, "Skills, plugins", .above);
+        if (hit.hovered) try ymui.tooltip_styled(ctx, id, "Skills, plugins", .above, .subtle);
         return .none;
     }
     var options: ymui.layer.LayerOptions = .{ .placement = .above, .trap = true };
