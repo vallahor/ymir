@@ -717,6 +717,11 @@ pub const App = struct {
 
     /// The toggle of a side card; the sidebar takes the keys when it shows, and gives them to
     /// the composer when it hides.
+    pub fn show_image(app: *App) void {
+        app.composer.image_preview.shown = true;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+    }
+
     fn toggle_side(app: *App, side: frame_layout.Side) void {
         app.panels.toggle(side);
         if (side == .right and app.current() != null) app.diff_pending = app.panels.shown(.right);
@@ -804,7 +809,10 @@ pub const App = struct {
         }
         const field_available = !worker_view and !app.panel_maxed and card_row == null and
             !grammars_shown and !app.palette.shown and !app.skills.shown;
-        if (app.composer.field_menu.take_input(ctx, field_available)) app.focus = .composer;
+        const image_menu = app.composer.image_preview.take_input(ctx, field_available);
+        if (app.composer.field_menu.take_input(ctx, field_available and !image_menu)) {
+            app.focus = .composer;
+        }
         // A modal popup that opens in this frame has no box in the last layout, so no occluder
         // keeps the frame's presses from the panes under it. The presses before the first key
         // go first (a press gives a pane the keys); the later ones wait for the keys, because a
@@ -829,6 +837,8 @@ pub const App = struct {
             if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
         } else if (grammars_shown) {
             if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
+        } else if (image_menu) {
+            // The chip menu takes the frame input when it draws.
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
@@ -1001,7 +1011,10 @@ pub const App = struct {
             const zone = ctx.zone_begin(@src());
             defer ctx.zone_end(zone);
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
-            const pane_action = switch (app.diff.surface) {
+            const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
+                try app.composer.image_preview.draw(ctx, cards.right);
+                break :image .none;
+            } else switch (app.diff.surface) {
                 .diff => diff: {
                     app.files.owner = null;
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
@@ -1288,15 +1301,26 @@ pub const App = struct {
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
-        const steer = try pending.draw(ctx, @src(), session, .remote, steers, steer_lines, .none);
+        const images = &app.composer.images;
+        const preview = &app.composer.image_preview;
+        const steer = try pending.draw(
+            ctx, @src(), session, .remote, steers, steer_lines, .none, images, preview,
+        );
         if (steer) |action| app.ask(.{ .queue_action = action });
         if (local) |q| {
             const editing: queue_file.Key = switch (app.composer.editing) {
                 .none => .none,
                 .queue, .steer => |key| key,
             };
-            if (try q.draw(ctx, @src(), session, .local, rows, queue_lines, editing)) |action|
-                app.ask(.{ .queue_action = action });
+            const action = try q.draw(
+                ctx, @src(), session, .local, rows, queue_lines, editing, images, preview,
+            );
+            if (action) |picked| {
+                if (picked.kind == .cancel_edit) {
+                    app.composer.end_edit();
+                    ctx.refresh(@src());
+                } else app.ask(.{ .queue_action = picked });
+            }
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
@@ -1360,6 +1384,7 @@ pub const App = struct {
             ctx.metrics.unit == .pixel;
         if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
+            .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
             .focused = !app.view.find.shown and app.focus == .composer and
                 !app.status.more.focused(ctx) and app.status.more.card == .none and
@@ -1381,6 +1406,7 @@ pub const App = struct {
                 if (!app.palette.loaded) app.ask(.palette_load);
                 ctx.refresh(@src());
             },
+            .pick_files => app.composer.pick_files = true,
             .send => app.ask(.{ .submit = .queue }),
             .steer => app.ask(.{ .submit = .steer }),
             .stop => app.ask(.interrupt),
@@ -1842,6 +1868,16 @@ pub const App = struct {
                 ctx.handle(event, @src());
                 app.open_command_palette(ctx);
                 return;
+            }
+            if (key.action == .press and key.code == .codepoint and key.codepoint == 'n') {
+                var mods = key.mods;
+                mods.shift = false;
+                if (key.mods.shift and mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.ask(.create);
+                    app.focus = .composer;
+                    continue;
+                }
             }
             const pane = app.focus;
             // A keyboard-focused breadcrumb takes Enter before the sidebar or timeline.
