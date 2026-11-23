@@ -120,6 +120,7 @@ pub const LabelOptions = struct {
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
     text_width: command.TextWidth = .label,
+    ink_anchor: command.InkAnchor = .none,
     opacity: u8 = 255,
     shine: ?command.Sweep = null,
     icon: command.Icon = .none,
@@ -307,6 +308,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .mods = options.mods,
         // Only a complete, unwrapped label can round its final advance.
         .text_width = if (options.wrap == .none) options.text_width else .advance,
+        .ink_anchor = options.ink_anchor,
         .color = options.color,
         .code = options.code,
         .text_opacity = options.opacity,

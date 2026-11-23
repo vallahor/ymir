@@ -64,6 +64,8 @@ pub const Options = struct {
     /// Log drag transitions at their caller, under the ymui_drag scope.
     log_drag: bool = false,
     view_compare: bool = false,
+    /// Use ink alignment for single-line fields and validation icons.
+    form_ink_alignment: bool = false,
     log_match: bool = false,
     /// Supply a clock to time explicit build zones by call site.
     zone_io: ?std.Io = null,
@@ -1381,6 +1383,21 @@ fn image_data(
     return .{ .color = rgba(render.background_color) };
 }
 
+fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
+    if (ctx.metrics.unit == .cell) return null;
+    switch (data.ink_anchor) {
+        .none => return null,
+        .input => |id| {
+            const field = ctx.box_of(id) orelse return null;
+            return .{ .offset_y = field.y - box.y, .height = field.height };
+        },
+        .adjacent_text => |anchor| {
+            const text = ctx.box_of(anchor.id) orelse return null;
+            return .{ .offset_y = text.y - box.y, .height = anchor.line_height };
+        },
+    }
+}
+
 fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const index = decode(source.user_data);
     const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
@@ -1423,6 +1440,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             break :painted .{ .text = .{
                 .text = ctx.span_of(render.text.string_contents),
                 .color = color,
+                .ink_slot = ink_slot(ctx, data, box),
             } };
         },
         .image => .{ .image = image_data(ctx, render.image, &box) },

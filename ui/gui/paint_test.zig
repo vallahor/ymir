@@ -608,6 +608,124 @@ test "gui paint: each role draws one marked glyph on its measured cap baseline" 
     }
 }
 
+const FormsMeasure = struct {
+    fonts: *const font.Fonts,
+    scale: paint.Scale,
+
+    pub fn measure_text(
+        m: *FormsMeasure,
+        role: ymui.metrics.TextRole,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
+        return paint.measure(m.fonts, role, bytes, m.scale);
+    }
+
+    pub fn measure_label(
+        m: *FormsMeasure,
+        kind: ymui.metrics.LabelType,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
+        return paint.measure_label(m.fonts, kind, bytes, m.scale);
+    }
+};
+
+const FormsPart = enum { placeholder, value, status, icon };
+
+fn form_command(frame: Frame, part: FormsPart) !Command {
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const data = frame.user_data(&command) orelse continue;
+        if (part == .icon) {
+            if (data.icon == .circle_alert) return command;
+            continue;
+        }
+        const label = switch (part) {
+            .placeholder => "name@example.com",
+            .value => "name",
+            .status => "Enter a work email address.",
+            .icon => unreachable,
+        };
+        if (std.mem.eql(u8, label, frame.bytes(command.kind.text.text))) return command;
+    }
+    return error.MissingFormsText;
+}
+
+fn form_targets(
+    fixture: *Fixture,
+    frame: Frame,
+    command: Command,
+    scale: paint.Scale,
+    targets: *Recorder,
+) !void {
+    var one = frame;
+    one.commands = &.{command};
+    try paint.paint(&one, targets, fixture.resources(), scale, CLEAR);
+}
+
+fn quad_middle(quad: PixelRect) f32 {
+    return @as(f32, @floatFromInt(quad.y)) + @as(f32, @floatFromInt(quad.height)) / 2;
+}
+
+fn expect_forms_ink(text_part: FormsPart) !void {
+    const logical: ymui.metrics.Size = .{ .width = 1280, .height = 800 };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try ymui.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var kit: ymui.GalleryKit = .{ .page = .forms };
+        if (text_part == .value) {
+            @memcpy(kit.forms_email[0..4], "name");
+            kit.forms_email_len = 4;
+        }
+        var measure: FormsMeasure = .{
+            .fonts = &fixture.fonts,
+            .scale = .{ .logical = logical, .density = density },
+        };
+        const pixels = ymui.Metrics.pixels(logical, 1).with_density(density);
+        const events: ymui.EventList = .empty;
+        try ymui.context.begin(ctx, .{
+            .metrics = pixels,
+            .events = &events,
+            .measure = .of(&measure),
+        });
+        try kit.run(ctx);
+        const frame = try ymui.context.end(ctx);
+        var glyphs: Recorder = .init();
+        defer glyphs.deinit();
+        const caption = try form_command(frame, text_part);
+        try form_targets(&fixture, frame, caption, measure.scale, &glyphs);
+        if (text_part == .status) {
+            var icon: Recorder = .init();
+            defer icon.deinit();
+            try form_targets(&fixture, frame, try form_command(frame, .icon), measure.scale, &icon);
+            try std.testing.expectEqual(1, icon.targets.items.len);
+            try std.testing.expect(glyphs.targets.items.len >= 2);
+            // The glyph quads of E and n sample the cap and x-height bands, not descenders.
+            const cap = quad_middle(glyphs.targets.items[0]);
+            const lower = quad_middle(glyphs.targets.items[1]);
+            const middle = quad_middle(icon.targets.items[0]);
+            try std.testing.expectApproxEqAbs((cap + lower) / 2, middle, 0.5);
+        } else {
+            const id = ctx.find_tag("forms_email") orelse return error.MissingField;
+            const box = ctx.box_of(id) orelse return error.MissingField;
+            try std.testing.expect(glyphs.targets.items.len > 0);
+            // The first n has neither an ascender nor a descender.
+            const middle = quad_middle(glyphs.targets.items[0]);
+            try std.testing.expectApproxEqAbs(box.center().y * density, middle, 0.5);
+        }
+    }
+}
+
+test "gui paint: Forms email ink shares the field center at both densities" {
+    try expect_forms_ink(.placeholder);
+    try expect_forms_ink(.value);
+}
+
+test "gui paint: Forms error icon ink shares the adjacent text middle at both densities" {
+    try expect_forms_ink(.status);
+}
+
 test "gui paint: Diff label uses its declared icon size inside a larger box" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
