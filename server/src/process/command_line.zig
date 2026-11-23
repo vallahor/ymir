@@ -6,7 +6,11 @@
 const std = @import("std");
 
 /// Appends one argument so that the C runtime reads it back unchanged.
-pub fn append_argument(gpa: std.mem.Allocator, out: *std.ArrayList(u8), argument: []const u8) error{OutOfMemory}!void {
+pub fn append_argument(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    argument: []const u8,
+) error{OutOfMemory}!void {
     if (argument.len > 0 and std.mem.findAny(u8, argument, " \t\n\x0b\"") == null) {
         try out.appendSlice(gpa, argument);
         return;

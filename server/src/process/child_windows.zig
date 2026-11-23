@@ -75,7 +75,11 @@ fn is_file(arena: std.mem.Allocator, path: []const u8) bool {
 }
 
 /// Tries `base` as given when it has an extension, then with each PATHEXT extension.
-fn with_extensions(arena: std.mem.Allocator, base: []const u8, pathext: []const u8) error{OutOfMemory}!?[]const u8 {
+fn with_extensions(
+    arena: std.mem.Allocator,
+    base: []const u8,
+    pathext: []const u8,
+) error{OutOfMemory}!?[]const u8 {
     if (std.fs.path.extension(base).len > 0 and is_file(arena, base)) return base;
     var extensions = std.mem.splitScalar(u8, pathext, ';');
     var count: u32 = 0;
@@ -90,7 +94,11 @@ fn with_extensions(arena: std.mem.Allocator, base: []const u8, pathext: []const 
 
 /// The program path from the server's own search of PATH and PATHEXT. The current folder is
 /// never searched (CreateProcessW would search it first).
-fn resolve(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) error{ OutOfMemory, NotFound }![]const u8 {
+fn resolve(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    env: []const []const u8,
+) error{ OutOfMemory, NotFound }![]const u8 {
     const pathext = env_value(env, "PATHEXT") orelse PATHEXT_DEFAULT;
     if (std.mem.findAny(u8, name, "\\/:") != null) {
         return (try with_extensions(arena, name, pathext)) orelse error.NotFound;
@@ -108,7 +116,10 @@ fn resolve(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) 
 }
 
 /// "NAME=value\0...\0\0" in UTF-16.
-fn environment_block(arena: std.mem.Allocator, env: []const []const u8) error{ OutOfMemory, InvalidWtf8 }![:0]u16 {
+fn environment_block(
+    arena: std.mem.Allocator,
+    env: []const []const u8,
+) error{ OutOfMemory, InvalidWtf8 }![:0]u16 {
     var block: std.ArrayList(u16) = .empty;
     for (env) |entry| {
         const wide = try std.unicode.wtf8ToWtf16LeAllocZ(arena, entry);
@@ -126,23 +137,35 @@ const Prepared = struct {
     cwd: ?[:0]u16,
 };
 
-fn prepare(arena: std.mem.Allocator, options: Options) union(enum) { ok: Prepared, failed: StartFailure } {
+fn prepare(
+    arena: std.mem.Allocator,
+    options: Options,
+) union(enum) { ok: Prepared, failed: StartFailure } {
     for (options.argv) |argument| {
-        if (std.mem.findScalar(u8, argument, 0) != null) return .{ .failed = .{ .reason = .bad_argument, .code = 0 } };
+        if (std.mem.findScalar(u8, argument, 0) != null)
+            return .{ .failed = .{ .reason = .bad_argument, .code = 0 } };
     }
-    const program = resolve(arena, options.argv[0], options.env) catch |err| return .{ .failed = switch (err) {
+    const program = resolve(
+        arena,
+        options.argv[0],
+        options.env,
+    ) catch |err| return .{ .failed = switch (err) {
         error.NotFound => failure_from_code(win32.ERROR_FILE_NOT_FOUND),
         error.OutOfMemory => system_failure(),
     } };
     var application: []const u8 = program;
     var line: []const u8 = undefined;
-    const argv = arena.alloc([]const u8, options.argv.len) catch return .{ .failed = system_failure() };
+    const argv = arena.alloc(
+        []const u8,
+        options.argv.len,
+    ) catch return .{ .failed = system_failure() };
     @memcpy(argv, options.argv);
     argv[0] = program;
     if (command_line.is_batch_file(program)) {
         // cmd.exe has its own quoting: refuse any argument it could read as syntax.
         for (options.argv[1..]) |argument| {
-            if (!command_line.batch_argument_is_safe(argument)) return .{ .failed = .{ .reason = .bad_argument, .code = 0 } };
+            if (!command_line.batch_argument_is_safe(argument))
+                return .{ .failed = .{ .reason = .bad_argument, .code = 0 } };
         }
         application = env_value(options.env, "ComSpec") orelse CMD_DEFAULT;
         const inner = command_line.build(arena, argv) catch return .{ .failed = system_failure() };
@@ -152,10 +175,20 @@ fn prepare(arena: std.mem.Allocator, options: Options) union(enum) { ok: Prepare
         line = command_line.build(arena, argv) catch return .{ .failed = system_failure() };
     }
     const prepared: Prepared = .{
-        .application = std.unicode.wtf8ToWtf16LeAllocZ(arena, application) catch return .{ .failed = system_failure() },
-        .command = std.unicode.wtf8ToWtf16LeAllocZ(arena, line) catch return .{ .failed = system_failure() },
-        .environment = environment_block(arena, options.env) catch return .{ .failed = system_failure() },
-        .cwd = if (options.cwd) |dir| (std.unicode.wtf8ToWtf16LeAllocZ(arena, dir) catch return .{ .failed = system_failure() }) else null,
+        .application = std.unicode.wtf8ToWtf16LeAllocZ(
+            arena,
+            application,
+        ) catch return .{ .failed = system_failure() },
+        .command = std.unicode.wtf8ToWtf16LeAllocZ(
+            arena,
+            line,
+        ) catch return .{ .failed = system_failure() },
+        .environment = environment_block(
+            arena,
+            options.env,
+        ) catch return .{ .failed = system_failure() },
+        .cwd = if (options.cwd) |dir| (std.unicode.wtf8ToWtf16LeAllocZ(arena, dir) catch
+            return .{ .failed = system_failure() }) else null,
     };
     return .{ .ok = prepared };
 }
@@ -165,7 +198,10 @@ fn prepare(arena: std.mem.Allocator, options: Options) union(enum) { ok: Prepare
 fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
-    const name = arena.print("\\\\.\\pipe\\ymir-child-{d}-{d}-{d}", .{ own_pid, number, part }) catch |err| switch (err) {
+    const name = arena.print(
+        "\\\\.\\pipe\\ymir-child-{d}-{d}-{d}",
+        .{ own_pid, number, part },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
@@ -173,8 +209,10 @@ fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     };
     const server = win32.CreateNamedPipeW(
         wide,
-        win32.PIPE_ACCESS_INBOUND | win32.FILE_FLAG_OVERLAPPED | win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
-        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_WAIT | win32.PIPE_REJECT_REMOTE_CLIENTS,
+        win32.PIPE_ACCESS_INBOUND | win32.FILE_FLAG_OVERLAPPED |
+            win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
+        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_WAIT |
+            win32.PIPE_REJECT_REMOTE_CLIENTS,
         1,
         0,
         PIPE_BUFFER,
@@ -182,8 +220,20 @@ fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
         null,
     );
     if (server == win32.INVALID_HANDLE_VALUE) return null;
-    var inherit: win32.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = 1 };
-    const client = win32.CreateFileW(wide, win32.GENERIC_WRITE, 0, &inherit, win32.OPEN_EXISTING, 0, null);
+    var inherit: win32.SECURITY_ATTRIBUTES = .{
+        .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = 1,
+    };
+    const client = win32.CreateFileW(
+        wide,
+        win32.GENERIC_WRITE,
+        0,
+        &inherit,
+        win32.OPEN_EXISTING,
+        0,
+        null,
+    );
     if (client == win32.INVALID_HANDLE_VALUE) {
         _ = win32.CloseHandle(server);
         return null;
@@ -199,7 +249,10 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
     std.debug.assert(bytes.len <= child_module.STDIN_MAX);
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
-    const name = arena.print("\\\\.\\pipe\\ymir-child-{d}-{d}-in", .{ own_pid, number }) catch |err| switch (err) {
+    const name = arena.print(
+        "\\\\.\\pipe\\ymir-child-{d}-{d}-in",
+        .{ own_pid, number },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
@@ -208,7 +261,8 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
     const server = win32.CreateNamedPipeW(
         wide,
         win32.PIPE_ACCESS_OUTBOUND | win32.FILE_FLAG_FIRST_PIPE_INSTANCE,
-        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_NOWAIT | win32.PIPE_REJECT_REMOTE_CLIENTS,
+        win32.PIPE_TYPE_BYTE | win32.PIPE_READMODE_BYTE | win32.PIPE_NOWAIT |
+            win32.PIPE_REJECT_REMOTE_CLIENTS,
         1,
         child_module.STDIN_MAX,
         0,
@@ -217,11 +271,25 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
     );
     if (server == win32.INVALID_HANDLE_VALUE) return null;
     defer _ = win32.CloseHandle(server);
-    var inherit: win32.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = 1 };
-    const client = win32.CreateFileW(wide, win32.GENERIC_READ, 0, &inherit, win32.OPEN_EXISTING, 0, null);
+    var inherit: win32.SECURITY_ATTRIBUTES = .{
+        .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = 1,
+    };
+    const client = win32.CreateFileW(
+        wide,
+        win32.GENERIC_READ,
+        0,
+        &inherit,
+        win32.OPEN_EXISTING,
+        0,
+        null,
+    );
     if (client == win32.INVALID_HANDLE_VALUE) return null;
     var written: win32.DWORD = 0;
-    if (win32.WriteFile(server, bytes.ptr, @intCast(bytes.len), &written, null) == 0 or written != bytes.len) {
+    if (win32.WriteFile(server, bytes.ptr, @intCast(bytes.len), &written, null) == 0 or
+        written != bytes.len)
+    {
         _ = win32.CloseHandle(client);
         return null;
     }
@@ -242,11 +310,26 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     const buffers = child.gpa.create([2][READ_CHUNK]u8) catch return system_failure();
     child.os.buffers = buffers;
 
-    var inherit: win32.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = null, .bInheritHandle = 1 };
-    const nul = win32.CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral("NUL"), win32.GENERIC_READ, win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE, &inherit, win32.OPEN_EXISTING, 0, null);
+    var inherit: win32.SECURITY_ATTRIBUTES = .{
+        .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = null,
+        .bInheritHandle = 1,
+    };
+    const nul = win32.CreateFileW(
+        std.unicode.utf8ToUtf16LeStringLiteral("NUL"),
+        win32.GENERIC_READ,
+        win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE,
+        &inherit,
+        win32.OPEN_EXISTING,
+        0,
+        null,
+    );
     if (nul == win32.INVALID_HANDLE_VALUE) return last_failure();
     defer _ = win32.CloseHandle(nul);
-    const input = if (options.stdin.len > 0) (input_pipe(arena, options.stdin) orelse return last_failure()) else nul;
+    const input = if (options.stdin.len > 0)
+        (input_pipe(arena, options.stdin) orelse return last_failure())
+    else
+        nul;
     defer if (input != nul) {
         _ = win32.CloseHandle(input);
     };
@@ -262,9 +345,18 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     var list_size: usize = 0;
     _ = win32.InitializeProcThreadAttributeList(null, 1, 0, &list_size);
     const list_memory = arena.alignedAlloc(u8, .of(usize), list_size) catch return system_failure();
-    if (win32.InitializeProcThreadAttributeList(list_memory.ptr, 1, 0, &list_size) == 0) return last_failure();
+    if (win32.InitializeProcThreadAttributeList(list_memory.ptr, 1, 0, &list_size) == 0)
+        return last_failure();
     defer win32.DeleteProcThreadAttributeList(list_memory.ptr);
-    if (win32.UpdateProcThreadAttribute(list_memory.ptr, 0, win32.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles, @sizeOf(@TypeOf(handles)), null, null) == 0) {
+    if (win32.UpdateProcThreadAttribute(
+        list_memory.ptr,
+        0,
+        win32.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        &handles,
+        @sizeOf(@TypeOf(handles)),
+        null,
+        null,
+    ) == 0) {
         return last_failure();
     }
 
@@ -330,7 +422,8 @@ fn make_job(child: *Child, process: win32.HANDLE, bounds: child_module.Limits) ?
         win32.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if (bounds.cpu_seconds != 0) {
         // 100 ns units.
-        limits.BasicLimitInformation.PerJobUserTimeLimit = @as(i64, bounds.cpu_seconds) * 10_000_000;
+        limits.BasicLimitInformation.PerJobUserTimeLimit = @as(i64, bounds.cpu_seconds) *
+            10_000_000;
         limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_JOB_TIME;
     }
     if (bounds.processes != 0) {
@@ -338,10 +431,18 @@ fn make_job(child: *Child, process: win32.HANDLE, bounds: child_module.Limits) ?
         limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
     }
     if (bounds.memory_bytes != 0) {
-        limits.JobMemoryLimit = std.math.cast(usize, bounds.memory_bytes) orelse std.math.maxInt(usize);
+        limits.JobMemoryLimit = std.math.cast(
+            usize,
+            bounds.memory_bytes,
+        ) orelse std.math.maxInt(usize);
         limits.BasicLimitInformation.LimitFlags |= win32.JOB_OBJECT_LIMIT_JOB_MEMORY;
     }
-    if (win32.SetInformationJobObject(job, win32.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, &limits, @sizeOf(win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
+    if (win32.SetInformationJobObject(
+        job,
+        win32.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+        &limits,
+        @sizeOf(win32.JOBOBJECT_EXTENDED_LIMIT_INFORMATION),
+    ) == 0) {
         return last_failure();
     }
     if (win32.AssignProcessToJobObject(job, process) == 0) return last_failure();
@@ -354,7 +455,10 @@ fn register(child: *Child) !void {
     try child.loop.associate(child.os.pipes[1].?, base + child_module.PART_STDERR);
     issue_read(child, 0);
     issue_read(child, 1);
-    child.os.watch = try child.loop.watch_process(child.os.process.?, base + child_module.PART_EXIT);
+    child.os.watch = try child.loop.watch_process(
+        child.os.process.?,
+        base + child_module.PART_EXIT,
+    );
 }
 
 fn capture_of(child: *Child, index: usize) *Capture {
