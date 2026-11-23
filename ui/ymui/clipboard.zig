@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const buttons = @import("buttons.zig");
+const Icon = @import("command.zig").Icon;
 const context = @import("context.zig");
 const element = @import("element.zig");
 const Key = @import("id.zig").Key;
@@ -16,6 +17,8 @@ pub const Options = struct {
     disabled: bool = false,
     tab_index: u16 = 0,
     size: metrics.ControlSize = .compact,
+    /// Show the label beside the icon, instead of using it only for the tooltip.
+    show_label: bool = false,
     label: []const u8 = "Copy",
     copied_label: []const u8 = "Copied",
 };
@@ -32,14 +35,26 @@ pub fn copy_button(
     const deadline = try ctx.state(u64, id, FEEDBACK_SLOT, 0);
     const copied = ctx.now_ms < deadline.*;
     const label = if (copied) options.copied_label else options.label;
-    const fired = try buttons.icon_only(ctx, @src(), if (copied) .check else .copy, .{
-        .tag = options.tag,
-        .size = options.size,
-        .accessible_label = label,
-        .tooltip_text = label,
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
-    });
+    const icon: Icon = if (copied) .check else .copy;
+    const button_src = @src();
+    const fired = if (options.show_label and label.len != 0)
+        try buttons.button(ctx, button_src, label, .{
+            .tag = options.tag,
+            .size = options.size,
+            .variant = .subtle,
+            .icon = icon,
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        })
+    else
+        try buttons.icon_only(ctx, button_src, icon, .{
+            .tag = options.tag,
+            .size = options.size,
+            .accessible_label = label,
+            .tooltip_text = label,
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        });
     if (fired) {
         try ctx.copy(value);
         deadline.* = ctx.now_ms +| FEEDBACK_MS;
