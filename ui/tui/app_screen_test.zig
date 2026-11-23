@@ -713,6 +713,11 @@ test "tui app: a folder the host refuses gives notices and the app goes on; a mi
     // The home folder is no project: each refused call is one notice line, not an end.
     var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const home = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    // A .git of its own makes the home its own project root, also when the fixture lies in a
+    // git worktree: the host then sees the home itself and refuses it.
+    var git_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const git = try std.mem.print(&git_buffer, "{s}/.git", .{home});
+    try std.Io.Dir.cwd().createDirPath(io, git);
     var refused: Side = .{};
     try refused.start(&fixture, home);
     defer refused.stop();
