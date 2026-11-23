@@ -184,6 +184,9 @@ fields_page: @import("Wave7Fields.zig") = .{},
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
+    const prior_alignment = ctx.options.form_ink_alignment;
+    ctx.options.form_ink_alignment = true;
+    defer ctx.options.form_ink_alignment = prior_alignment;
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
     _ = try component.column_begin(ctx, @src(), .{
         .tag = "gallery_kit",
