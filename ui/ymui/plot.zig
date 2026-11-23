@@ -18,18 +18,21 @@ pub const Span = struct {
     }
 };
 
-/// Time values are UTC Unix seconds. Category values are zero-based indices; their
-/// centers cover the range, with half a band on either end. Inverse values are fractional.
+/// Time values are UTC Unix seconds. Category and point values are zero-based indices.
+/// Categories leave half a band at each end; points span both endpoints.
+/// Inverse values are fractional.
 pub const Scale = union(enum) {
     linear: Span,
     log: Span,
     time: Span,
     category: []const []const u8,
+    point: []const []const u8,
 
     pub fn domain(scale: Scale) Error!Span {
         const span: Span = switch (scale) {
             .linear, .log, .time => |span| span,
             .category => |labels| .{ .start = -0.5, .end = number(labels.len) - 0.5 },
+            .point => |labels| .{ .start = 0, .end = number(labels.len -| 1) },
         };
         if (!span.finite()) return error.InvalidDomain;
         if (scale == .log and @min(span.start, span.end) <= 0) return error.InvalidDomain;
@@ -84,14 +87,14 @@ pub const Scale = union(enum) {
             .linear => nice_ticks(low, high, wanted),
             .log => log_ticks(low, high, wanted),
             .time => time_ticks(low, high, wanted),
-            .category => |labels| category_ticks(labels.len, wanted),
+            .category, .point => |labels| category_ticks(labels.len, wanted),
         };
     }
 
     pub fn label(scale: Scale, tick: f64, unit: TimeUnit, buffer: []u8) Error![]const u8 {
         if (!std.math.isFinite(tick)) return error.InvalidValue;
         return switch (scale) {
-            .category => |labels| blk: {
+            .category, .point => |labels| blk: {
                 if (tick < 0 or tick >= number(labels.len)) return error.InvalidValue;
                 if (@trunc(tick) != tick) return error.InvalidValue;
                 const bytes = labels[@intFromFloat(tick)];
@@ -104,6 +107,26 @@ pub const Scale = union(enum) {
         };
     }
 };
+
+pub const CategoryIndex = enum(u32) { _ };
+
+/// Map known category indices to a repeating set of outputs, such as a palette.
+/// Category labels are not keys; callers resolve them at the data boundary.
+pub fn Ordinal(comptime Output: type) type {
+    return struct {
+        const Self = @This();
+        category_count: u32,
+        outputs: []const Output,
+        unknown: ?Output = null,
+
+        pub fn map(scale: Self, index: ?CategoryIndex) ?Output {
+            const position = @backingInt(index orelse return scale.unknown);
+            if (position >= scale.category_count) return scale.unknown;
+            if (scale.outputs.len == 0) return null;
+            return scale.outputs[position % scale.outputs.len];
+        }
+    };
+}
 
 pub const TimeUnit = enum { second, minute, hour, day, week, month, year };
 
@@ -595,12 +618,16 @@ fn measure_axis(ctx: *const Context, axis: ?Axis, max_width: f32) Error!TickLabe
     const ticks = try active.scale.ticks(active.ticks);
     for (ticks.slice()) |tick| {
         var label: TickLabel = .{ .part = @floatCast(try active.scale.unit_part(tick)) };
-        const bytes = switch (active.scale) {
-            .category => |names| names[@intFromFloat(tick)],
-            else => try active.scale.label(tick, ticks.unit, &label.bytes),
+        const names = switch (active.scale) {
+            .category, .point => |names| names,
+            else => null,
         };
+        const bytes = if (names) |text|
+            text[@intFromFloat(tick)]
+        else
+            try active.scale.label(tick, ticks.unit, &label.bytes);
         const fit = fit_text(ctx, .small, bytes, max_width);
-        if (active.scale == .category) @memcpy(label.bytes[0..fit.len], fit);
+        if (names != null) @memcpy(label.bytes[0..fit.len], fit);
         label.len = @intCast(fit.len);
         label.width = ctx.text_size(.small, fit).width;
         result.width = @max(result.width, label.width);
