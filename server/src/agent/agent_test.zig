@@ -2949,15 +2949,59 @@ fn expect_eager_literal(
     actual: []const u8,
     input: []const u8,
     literal: []const u8,
+    signature: []const u8,
+    label: []const u8,
+    line: u32,
 ) !void {
     const record = try eager_record(arena, actual, input);
     const count = record.object.get("source_bytes") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(i64, @intCast(literal.len)), count.integer);
     try testing.expectEqualStrings(literal, record.bytes);
     const source = record.object.get("source") orelse return error.TestUnexpectedResult;
+    const expected = .{
+        .path = "body.zig",
+        .name = "body",
+        .kind = "function",
+        .first = 1,
+        .last = line,
+        .line = line,
+        .signature = signature,
+        .label = label,
+        .depth = 0,
+    };
+    const expected_item = try std.json.Stringify.valueAlloc(arena, expected, .{});
+    try expect_mention_metadata(arena, expected_item, source);
+    const expected_frame = try arena.print("{{\"mention\":\"@body.zig:body@\"," ++
+        "\"status\":\"resolved\",\"source\":{f},\"source_bytes\":{d}}}", .{
+        std.json.fmt(source, .{}), literal.len,
+    });
+    try testing.expectEqualStrings(expected_frame, record.line);
+}
+
+fn expect_mention_metadata(
+    arena: std.mem.Allocator,
+    expected_item: []const u8,
+    source: std.json.Value,
+) !void {
+    try testing.expect(source == .object);
+    try testing.expectEqual(1, source.object.count());
     const items = source.object.get("items") orelse return error.TestUnexpectedResult;
+    try testing.expect(items == .array);
     try testing.expectEqual(1, items.array.items.len);
-    try testing.expect(!items.array.items[0].object.contains("text"));
+    const actual = items.array.items[0];
+    try testing.expect(actual == .object);
+    const expected = try std.json.parseFromSliceLeaky(std.json.Value, arena, expected_item, .{});
+    try testing.expectEqual(expected.object.count(), actual.object.count());
+    var fields = expected.object.iterator();
+    while (fields.next()) |entry| {
+        const value = actual.object.get(entry.key_ptr.*) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(std.meta.activeTag(entry.value_ptr.*), std.meta.activeTag(value));
+        switch (entry.value_ptr.*) {
+            .integer => |integer| try testing.expectEqual(integer, value.integer),
+            .string => |string| try testing.expectEqualStrings(string, value.string),
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 fn expect_eager_page(
@@ -2973,18 +3017,20 @@ fn expect_eager_page(
     const record = try eager_record(arena, actual, input);
     try testing.expectEqualStrings("", record.bytes);
     const source = record.object.get("source") orelse return error.TestUnexpectedResult;
-    const items = source.object.get("items") orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(1, items.array.items.len);
-    const location = items.array.items[0].object;
-    try testing.expectEqualStrings("body.zig", location.get("path").?.string);
-    try testing.expectEqual(1, location.get("first").?.integer);
-    try testing.expectEqual(@as(i64, lines), location.get("last").?.integer);
-    try testing.expectEqual(@as(i64, lines), location.get("line_count").?.integer);
-    try testing.expectEqual(@as(i64, @intCast(captured)), location.get("captured_bytes").?.integer);
-    if (complete) {
-        try testing.expectEqual(@as(i64, @intCast(captured)), location.get("body_bytes").?.integer);
-    } else try testing.expect(!location.contains("body_bytes"));
-    try testing.expect(!location.contains("text"));
+    const expected_item = try std.json.Stringify.valueAlloc(arena, .{
+        .path = "body.zig",
+        .name = "body",
+        .kind = "function",
+        .signature = "fn body() void",
+        .line = 1,
+        .first = 1,
+        .last = lines,
+        .qualified_name = "body",
+        .line_count = lines,
+        .captured_bytes = captured,
+        .body_bytes = if (complete) captured else null,
+    }, .{ .emit_null_optional_fields = false });
+    try expect_mention_metadata(arena, expected_item, source);
     // The snapshot metadata is separate from the pinned record and paging text.
     const expected = try arena.print("{{\"mention\":{f},\"status\":\"failed\",\"error\":{f}," ++
         "\"source\":{f},\"plan\":{f},\"call\":{{\"name\":\"read\",\"args\":{{\"path\":" ++
@@ -3009,10 +3055,10 @@ test "agent core: eager mention literal source and admission reach the provider"
     try workspace.init(arena);
     defer workspace.deinit();
     const token = "@body.zig:body@";
-    const body = "fn body() void { /* δ 漢 */ }";
+    const body = "/// The body.\npub fn body() void { /* δ 漢 */ }";
     try workspace.put("body.zig", body ++ "\n");
     const actual = try eager_prompt(arena, token, &workspace.tool_log, "read ");
-    try expect_eager_literal(arena, actual, token, "body.zig:1-1\n" ++ body ++ "\n");
+    try expect_eager_literal(arena, actual, token, "body.zig:1-2\n" ++ body ++ "\n", "pub fn body() void", "pub fn body", 2);
 
     const cases = [_]struct { bytes: usize, why: []const u8 }{
         .{ .bytes = 16 << 10, .why = "automatic inclusion limit: selected body exceeds 200 " ++
@@ -3059,7 +3105,7 @@ test "agent core: eager mention prompt body budget reaches the provider" {
         const size = end + 1 + literal.len;
         try testing.expect(size <= remaining.len);
         const record = try std.mem.concat(arena, u8, &.{ token, EAGER_HEADER, remaining[0..size] });
-        try expect_eager_literal(arena, record, token, literal);
+        try expect_eager_literal(arena, record, token, literal, "fn body() void", "fn body", 1);
         remaining = remaining[size..];
     }
     const page = try std.mem.concat(arena, u8, &.{ token, EAGER_HEADER, remaining });

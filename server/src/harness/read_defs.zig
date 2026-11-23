@@ -65,6 +65,8 @@ pub const Entry = struct {
     source: u32 = 0,
     /// The comment lines right above `first` that document it.
     doc: u32 = 0,
+    signature: []const u8 = "",
+    label: []const u8 = "",
 };
 
 /// One file with its lines and definitions.
@@ -83,6 +85,9 @@ const Item = struct {
     kind: DefKind,
     first: u32,
     last: u32,
+    line: ?u32 = null,
+    signature: ?[]const u8 = null,
+    label: ?[]const u8 = null,
     parent: ?[]const u8 = null,
     depth: u32,
     text: ?[]const u8 = null,
@@ -99,6 +104,22 @@ fn item_of(entry: Entry, text: ?[]const u8) Item {
         .depth = entry.depth,
         .text = text,
     };
+}
+
+fn eager_item_of(entry: Entry, text: ?[]const u8) Item {
+    var item = item_of(entry, text);
+    item.line = entry.first;
+    item.first = eager_first(entry);
+    item.signature = entry.signature;
+    if (entry.label.len > 0) item.label = entry.label;
+    if (text) |body| {
+        if (body.len == 0) item.text = null;
+    }
+    return item;
+}
+
+fn eager_first(entry: Entry) u32 {
+    return entry.first - @min(entry.doc, entry.first -| 1);
 }
 
 fn items_of(arena: Allocator, entries: []const Entry) Allocator.Error![]const Item {
@@ -157,6 +178,8 @@ fn entries_of(
             .depth = depth,
             .source = source,
             .doc = d.doc,
+            .signature = d.signature,
+            .label = d.label,
         };
         if (depth < DEPTH_MAX) {
             stack[depth] = @intCast(index);
@@ -173,8 +196,9 @@ fn source_of(
     shown: []const u8,
     data: []const u8,
     index: u32,
+    eager: bool,
 ) Allocator.Error!?Source {
-    const defs = (try finder.defs(arena, full, data)) orelse return null;
+    const defs = (if (eager) try finder.defs_with_metadata(arena, full, data) else try finder.defs(arena, full, data)) orelse return null;
     return .{
         .shown = shown,
         .lines = try line_finder.split_lines(arena, data),
@@ -412,7 +436,7 @@ fn read_form(
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
-    const source = (try source_of(arena, finder, full, shown, data, 0)) orelse
+    const source = (try source_of(arena, finder, full, shown, data, 0, source_left != null)) orelse
         return files.fail(
             arena,
             "{s}: no definitions are known for this kind of file; read it without symbol, " ++
@@ -764,6 +788,7 @@ fn name_search(
             shown,
             data,
             @intCast(sources.items.len),
+            source_left != null,
         )) orelse continue;
         try sources.append(arena, source);
         try all.appendSlice(arena, source.entries);
@@ -1081,29 +1106,27 @@ fn answer_json(
         const entry = pick.entry;
         const source = sources[entry.source];
         const end: u32 = @intCast(@min(entry.last, source.lines.len));
-        const lines = if (entry.first >= 1 and entry.first <= end)
-            source.lines[entry.first - 1 .. end]
-        else
-            &.{};
-        const first = items.items.len == 0;
-        const capture = if (eager) eager_capture(lines, first) else lines.len;
+        const first = if (eager) eager_first(entry) else entry.first;
+        const lines = if (first >= 1 and first <= end) source.lines[first - 1 .. end] else &.{};
+        const first_capture = items.items.len == 0;
+        const capture = if (eager) eager_capture(lines, first_capture) else lines.len;
         const bytes = if (eager) raw_body_bytes(lines[0..capture]) else body_bytes(source, entry);
-        if ((!first and used + bytes > files.READ_TEXT_MAX) or (eager and more.items.len > 0)) {
-            try more.append(arena, item_of(entry, null));
+        if ((!first_capture and used + bytes > files.READ_TEXT_MAX) or (eager and more.items.len > 0)) {
+            try more.append(arena, if (eager) eager_item_of(entry, null) else item_of(entry, null));
             continue;
         }
         used += bytes;
         const text = try std.mem.join(arena, "\n", lines[0..capture]);
-        try items.append(arena, item_of(entry, text));
+        try items.append(arena, if (eager) eager_item_of(entry, text) else item_of(entry, text));
     }
     const Named = struct { name: []const u8, items: []const Item };
     const ambiguous = try arena.alloc(Named, many.len);
     for (many, ambiguous) |miss, *named|
-        named.* = .{ .name = miss.name, .items = try picked(arena, all, miss.near) };
+        named.* = .{ .name = miss.name, .items = try picked(arena, all, miss.near, eager) };
     const Nearest = struct { name: []const u8, nearest: []const Item };
     const absent = try arena.alloc(Nearest, missing.len);
     for (missing, absent) |miss, *named|
-        named.* = .{ .name = miss.name, .nearest = try picked(arena, all, miss.near) };
+        named.* = .{ .name = miss.name, .nearest = try picked(arena, all, miss.near, eager) };
     const details = try to_json(arena, .{
         .items = items.items,
         .more = if (more.items.len > 0) more.items else null,
@@ -1137,9 +1160,12 @@ fn eager_capture(lines: []const []const u8, first: bool) usize {
     return lines.len;
 }
 
-fn picked(arena: Allocator, all: []const Entry, at: []const u32) Allocator.Error![]const Item {
+fn picked(arena: Allocator, all: []const Entry, at: []const u32, eager: bool) Allocator.Error![]const Item {
     const items = try arena.alloc(Item, at.len);
-    for (at, items) |index, *item| item.* = item_of(all[index], null);
+    for (at, items) |index, *item| item.* = if (eager)
+        eager_item_of(all[index], null)
+    else
+        item_of(all[index], null);
     return items;
 }
 
