@@ -15,11 +15,18 @@ pub const CHOICES_MAX = 8;
 pub const ANSWER_BYTES_MAX = 128;
 pub const NO_CHOICE = std.math.maxInt(u32);
 
+pub const AnswerValue = union(enum) { choice: ?u32, text: []const u8 };
+
+/// Return a display message to block Next or Finish, or null to accept the draft.
+/// The widget calls this after processing input. Do not retain the supplied text slice.
+pub const Validate = *const fn (AnswerValue) ?[]const u8;
+
 pub const Question = struct {
     prompt: []const u8,
     input: union(enum) { choice: []const []const u8, text },
     required: bool = true,
     allow_skip: bool = false,
+    validate: ?Validate = null,
 };
 
 pub const Answer = struct {
@@ -96,8 +103,11 @@ pub fn questionnaire(
     _ = try element.label(ctx, @src(), question.prompt, .{ .role = .bold });
     const key: Key = .{ .number = state.current };
     const input = try draw_answer(ctx, key, question, answer, options);
-    const valid = !question.required or input.answered;
-    if (!valid) _ = try element.label(ctx, @src(), "Answer required", .{ .color = .muted });
+    const missing = question.required and !input.answered;
+    const message = if (missing) null else validation_message(question, answer);
+    if (missing) _ = try element.label(ctx, @src(), "Answer required", .{ .color = .muted });
+    if (message) |failure| _ = try element.label(ctx, @src(), failure, .{ .color = .danger });
+    const valid = !missing and message == null;
     const last = state.current + 1 == questions.len;
     const action = try draw_actions(ctx, state.current, last, valid, question.allow_skip, options);
     switch (action) {
@@ -113,6 +123,14 @@ pub fn questionnaire(
     }
     ctx.refresh(src);
     return .{ .changed = true, .submitted = state.complete };
+}
+
+fn validation_message(question: Question, answer: *const Answer) ?[]const u8 {
+    const validate = question.validate orelse return null;
+    return validate(switch (question.input) {
+        .choice => |choices| .{ .choice = if (answer.choice < choices.len) answer.choice else null },
+        .text => .{ .text = answer.text() },
+    });
 }
 
 const AnswerInput = struct { answered: bool, changed: bool, enter: bool = false };

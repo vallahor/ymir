@@ -97,3 +97,61 @@ test "ymui wave7 carousel: layout, page dots, bounds, looping and axis keys" {
         try equal(Id.none, ctx.focus);
     }
 }
+
+test "ymui wave8 carousel: swipes capture, respect the axis and slide into place" {
+    const run_frame = @import("renderer.zig").run_frame;
+    for (FRAMES) |frame| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var driver: Testing = .init(gpa, frame);
+        defer driver.deinit();
+        var screen: Screen = .{};
+        screen.options.swipe = true;
+        screen.options.transition_ms = 80;
+        screen.options.viewport_tag = "viewport";
+        _ = try driver.settle(ctx, &screen);
+        const view = ctx.box_of(ctx.find_tag("viewport").?).?;
+        const start = view.center();
+        try drag_swipe(&driver, start, .{ .x = start.x, .y = start.y + 4 * frame.line });
+        _ = try driver.settle(ctx, &screen);
+        try equal(0, screen.page);
+
+        const end: metrics.Point = .{ .x = -view.width, .y = start.y };
+        try driver.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+        try driver.push(.{ .motion = .{ .position = .{
+            .x = start.x - 2 * frame.line,
+            .y = start.y,
+        } } });
+        _ = try run_frame(ctx, &driver, &screen);
+        try equal(ctx.find_tag("viewport").?, ctx.capture);
+        try driver.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+        _ = try run_frame(ctx, &driver, &screen);
+        try equal(2, screen.page);
+        try equal(Id.none, ctx.capture);
+        const entering = ctx.box_of(ctx.find_tag("Gamma").?).?;
+        if (frame.unit == .pixel) try expect(entering.x > view.x);
+        _ = try driver.settle(ctx, &screen);
+        try equal(view.x, ctx.box_of(ctx.find_tag("Gamma").?).?.x);
+
+        ctx.reduce_motion = true;
+        screen.options.orientation = .vertical;
+        _ = try driver.settle(ctx, &screen);
+        const vertical = ctx.box_of(ctx.find_tag("viewport").?).?;
+        const first: metrics.Point = .{ .x = vertical.center().x, .y = vertical.y + vertical.height - 0.1 };
+        try drag_swipe(&driver, first, .{ .x = first.x, .y = vertical.y });
+        _ = try run_frame(ctx, &driver, &screen);
+        try equal(4, screen.page);
+        try equal(vertical.y, ctx.box_of(ctx.find_tag("Epsilon").?).?.y);
+        screen.options.disabled = true;
+        try drag_swipe(&driver, start, .{ .x = start.x, .y = start.y - 3 * frame.line });
+        _ = try driver.settle(ctx, &screen);
+        try equal(4, screen.page);
+    }
+}
+
+fn drag_swipe(driver: *Testing, start: metrics.Point, end: metrics.Point) !void {
+    try driver.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try driver.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+}
+
+const metrics = @import("metrics.zig");
