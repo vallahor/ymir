@@ -273,8 +273,8 @@ fn focus_role_of(agent: WorkerAgent) Focus.Role {
     };
 }
 
-/// The focus state of a worker: the paths its task names, then its resume text's, and the
-/// anchor of the latest. A first prompt's anchor is its plan step when it has one.
+/// The focus state of a worker: the paths its brief and supervisor resume name, and the
+/// anchor of the latest task. Scheduler notices do not replace the brief or plan step.
 fn worker_focus(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -285,7 +285,7 @@ fn worker_focus(
     var state: Focus = .init(gpa, focus_role_of(run_row.agent), now_ms);
     errdefer state.deinit();
     try state.brief(run_row.task);
-    if (run_row.resume_text.len > 0) {
+    if (run_row.resume_task and run_row.resume_text.len > 0) {
         try state.brief(run_row.resume_text);
         try state.set_anchor(try Focus.anchor_of(arena, run_row.resume_text, null));
     } else {
@@ -857,6 +857,38 @@ pub fn run(
         .context = shells,
         .running_fn = jobs_running,
     };
+    // Models joins the native task before this source and its focus state are freed.
+    // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
+    // lesson a failure matches (the project's lessons, when its project.db is open) and, with
+    // coordination, the status changes of the agent's workers; a worker's focus note.
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = if (loads.notes) launch else "" },
+        .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated)
+            coordination.db
+        else
+            null, root),
+    };
+    defer note_sources.deinit();
+    if (coordinated) note_sources.workers = .init(
+        gpa,
+        system_clock.clock(),
+        coordination.db,
+        coordination.planner_db,
+        coordination.coordinator.caller.id,
+    );
+    if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
+        const state = try worker_focus(gpa, arena, run_row, if (coordinated)
+            coordination.planner_db
+        else
+            null, system_clock.clock().wall_ms());
+        note_sources.focus = .{
+            .state = state,
+            .clock = system_clock.clock(),
+            .io = io,
+            .cwd = launch,
+            .notes = loads.notes,
+        };
+    };
     const bench_files: telemetry.Files = .of_env(init.environ_map);
     // The models read the provider keys of the shell and of ymir's env file.
     var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
@@ -895,43 +927,13 @@ pub fn run(
     models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
+    models.fold_plugins = &plugins;
     models.keys = &keys;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
+    models.fold_policy = &gate;
     models.set_gate(gate.agent_gate());
-    // The project's own hints join the results (`.ymir/notes.json` of the launch folder), the
-    // lesson a failure matches (the project's lessons, when its project.db is open) and, with
-    // coordination, the status changes of the agent's workers; a worker's focus note.
-    var note_sources: NoteSources = .{
-        .project_hints = .{ .io = io, .root = if (loads.notes) launch else "" },
-        .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated)
-            coordination.db
-        else
-            null, root),
-    };
-    defer note_sources.deinit();
-    if (coordinated) note_sources.workers = .init(
-        gpa,
-        system_clock.clock(),
-        coordination.db,
-        coordination.planner_db,
-        coordination.coordinator.caller.id,
-    );
-    if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
-        const state = try worker_focus(gpa, arena, run_row, if (coordinated)
-            coordination.planner_db
-        else
-            null, system_clock.clock().wall_ms());
-        note_sources.focus = .{
-            .state = state,
-            .clock = system_clock.clock(),
-            .io = io,
-            .cwd = launch,
-            .notes = loads.notes,
-        };
-    };
     models.notes = note_sources.sources();
-    if (coordinated) models.fold_block = coordination.fold_block();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
@@ -1793,8 +1795,8 @@ const Models = struct {
     notes: notes_module.Sources = .none,
     /// The turn loop's hooks: file undo.
     hooks: tools_module.Hooks = .none,
-    /// The backlog block of a fold note; null: no coordination.
-    fold_block: ?@import("../agent/fold.zig").BlockSource = null,
+    fold_policy: ?*PolicyGate = null,
+    fold_plugins: ?*plugin.Host = null,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
     registry: ?*const plugin.Registry = null,
@@ -2043,7 +2045,12 @@ const Models = struct {
             models.native.log = models.log;
             models.native.notes = models.notes;
             models.native.hooks = models.hooks;
-            models.native.fold_block = models.fold_block;
+            models.native.fold_policy = models.fold_policy;
+            models.native.fold_plugins = models.fold_plugins;
+            if (models.catalog) |catalog| {
+                models.native.fold_scout_store = &catalog.recalls;
+                models.native.fold_trees = &catalog.trees;
+            }
             // No memory for the block: the agent runs without it.
             models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn(
                 "runner: the tooling block is left out: {t}",
@@ -2087,8 +2094,8 @@ const Models = struct {
         return from(context).current().payload(arena);
     }
 
-    fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).current().notice(text);
+    fn vt_notice(context: *anyopaque, value: agent_module.Notice) error{OutOfMemory}!void {
+        return from(context).current().send_notice(value);
     }
 
     fn from(context: *anyopaque) *Models {
@@ -3853,11 +3860,20 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
         .agent = .reviewer,
         .task = "Fix src/a.zig.",
         .resume_text = "Now also lib/b.zig.",
+        .resume_task = true,
     }, null, 0);
     defer resumed.deinit();
     try testing.expectEqual(Focus.Role.reviewer, resumed.role);
     try testing.expectEqualStrings("Now also lib/b.zig.", resumed.anchor);
     try testing.expectEqual(2, resumed.tokens.items.len);
+    var woken = try worker_focus(testing.allocator, arena, .{
+        .id = "yw_1",
+        .task = "Fix src/a.zig.",
+        .resume_text = "[ymir wake] a message came",
+    }, null, 0);
+    defer woken.deinit();
+    try testing.expectEqualStrings("Fix src/a.zig.", woken.anchor);
+    try testing.expectEqual(1, woken.tokens.items.len);
     try testing.expectEqual(
         Focus.Role.off,
         focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent),

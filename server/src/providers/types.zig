@@ -31,6 +31,10 @@ pub const ToolResult = struct {
     call_id: []const u8,
     parts: []const ResultPart,
     is_error: bool = false,
+    /// Nested codemode calls, for a fold after a restart. Not sent to the provider.
+    script_calls: u32 = 0,
+    /// The script's file calls that ran, as tool-call blocks. Not sent to the provider.
+    file_calls: []const Block = &.{},
 };
 
 pub const Thinking = struct {
@@ -40,13 +44,26 @@ pub const Thinking = struct {
     signature: []const u8 = "",
 };
 
+pub const SkillProvenance = struct {
+    action: Action,
+    name: []const u8,
+
+    pub const Action = enum { load, again };
+};
+
 pub const Block = union(enum) {
     text: []const u8,
+    /// The wire sees ordinary text; the transcript and fold also keep its origin.
+    skill_text: struct { text: []const u8, provenance: SkillProvenance },
     thinking: Thinking,
     redacted_thinking: []const u8,
     tool_call: ToolCall,
     tool_result: ToolResult,
     image: Image,
+
+    pub fn wire_text(block: Block) Block {
+        return if (block == .skill_text) .{ .text = block.skill_text.text } else block;
+    }
 };
 
 pub const Message = struct {

@@ -70,6 +70,7 @@ pub fn segments(arena: Allocator, request: *const types.Request) error{OutOfMemo
         var result = false;
         for (message.blocks) |block| switch (block) {
             .text => |text| bytes += text.len,
+            .skill_text => |skill| bytes += skill.text.len,
             .thinking => |thinking| bytes += thinking.text.len,
             .redacted_thinking => |data| bytes += data.len,
             .tool_call => |call| bytes += call.name.len + call.args_json.len,

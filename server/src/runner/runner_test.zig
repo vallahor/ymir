@@ -2146,9 +2146,9 @@ const ListAgent = struct {
         .notice = notice,
     };
 
-    fn notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn notice(context: *anyopaque, value: agent_seam.Notice) error{OutOfMemory}!void {
         const notices = of(context).notices orelse return;
-        try notices.appendSlice(testing.allocator, text);
+        try notices.appendSlice(testing.allocator, value.text);
     }
 
     fn of(context: *anyopaque) *ListAgent {

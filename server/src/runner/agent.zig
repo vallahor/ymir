@@ -13,6 +13,11 @@ const assert = std.debug.assert;
 const settings_layers = @import("../settings/layers.zig");
 const payload_module = @import("../agent/payload.zig");
 
+pub const Notice = struct {
+    text: []const u8,
+    skill: ?@import("../providers/types.zig").SkillProvenance = null,
+};
+
 pub const Output = union(enum) {
     /// An agent message starts.
     message_start,
@@ -43,6 +48,14 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// A fold completed during the turn. The summary is valid until the next call.
+    compaction: Compaction,
+};
+
+pub const Compaction = struct {
+    summary: []const u8,
+    tokens_before: i64,
+    tokens_after: i64,
 };
 
 pub const ToolStart = struct {
@@ -256,7 +269,7 @@ pub const Agent = struct {
             .Allocator) error{OutOfMemory}![]const u8 = null,
         /// A hidden text for the model's next request (a skill's text): no turn and no user
         /// item. Null: the agent sends no requests, so it drops the text.
-        notice: ?*const fn (context: *anyopaque, text: []const u8) error{OutOfMemory}!void = null,
+        notice: ?*const fn (context: *anyopaque, value: Notice) error{OutOfMemory}!void = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -327,8 +340,12 @@ pub const Agent = struct {
     }
 
     pub fn notice(agent: Agent, text: []const u8) error{OutOfMemory}!void {
+        return agent.send_notice(.{ .text = text });
+    }
+
+    pub fn send_notice(agent: Agent, value: Notice) error{OutOfMemory}!void {
         const notice_fn = agent.vtable.notice orelse return;
-        return notice_fn(agent.context, text);
+        return notice_fn(agent.context, value);
     }
 };
 

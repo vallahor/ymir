@@ -1,0 +1,22 @@
+Write a handoff note for the agent that continues this work once the conversation above leaves its context. That agent sees only this note and the newest messages, and it has the same tools.
+
+Use these sections in this order; leave out one that would be empty:
+
+## Goal
+What the user wants, in their words, and the current task.
+## Constraints
+Rules, corrections and preferences of the user that still hold.
+## Done
+Finished work: edits and decisions.
+## Checks
+One line per check or test run: the command, its result with counts, and "stale" if a file it covers was edited after it. Then the checks the task still needs.
+## In progress
+What was under way when the conversation stopped, and the exact next step. Name a check as the next step only if it has not passed at the current state.
+## Open problems
+Failures not solved yet, with the exact error text.
+## Files
+At most 15 files that matter, with line ranges when known.
+## Facts to keep
+Names, ids, commands, results and decisions the next agent would otherwise have to find again.
+
+Write short bullets. Copy paths, identifiers, commands and error messages exactly. Record the state of the work (uncommitted, committed, pushed, merged). Do not describe this note or how it was made.

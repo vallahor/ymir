@@ -27,7 +27,6 @@ const oracle_seed = @import("oracle_seed.zig");
 const lesson_calls = @import("../lessons/calls.zig");
 const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
-const fold = @import("../agent/fold.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const agent_module = @import("agent.zig");
@@ -1820,27 +1819,6 @@ fn backlog_result(
     ) };
 }
 
-/// The backlog block of a fold note, read on the agent's thread as the tools are.
-pub fn fold_block(coordination: *Coordination) fold.BlockSource {
-    return .{ .context = coordination, .block = backlog_block };
-}
-
-fn backlog_block(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
-    const coordination: *Coordination = @ptrCast(@alignCast(context));
-    if (coordination.backlog_project.len == 0) return "";
-    return backlog.block_lines(
-        coordination.planner_db,
-        arena,
-        coordination.backlog_project,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            std.log.warn("fold: the backlog block is left out: {t}", .{err});
-            return "";
-        },
-    };
-}
-
 /// state null: no run has that id or name.
 /// `held`: the run is done and its end notice waits for its risk review.
 const RunState = struct { id: []const u8, state: ?run_module.State, text: []const u8, held: bool =
@@ -3025,7 +3003,4 @@ test "runner coordination: backlog{} adds, marks done or blocked; an answer or a
         "{\"id\":1,\"done\":\"a\",\"blocked\":\"b\"}",
         &stop,
     )).failed);
-    // The fold block reads the same rows.
-    const block = try Coordination.backlog_block(&coordination, arena);
-    try testing.expectEqualStrings("#1 open question: Use SQLite?", block);
 }

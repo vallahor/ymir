@@ -14,7 +14,7 @@ pub const Kind = enum { provider, tool, context, command, limit };
 pub const Wire = enum { anthropic, responses, openai, custom };
 pub const Framing = Framer.Framing;
 pub const ProviderHook = enum { response };
-pub const ContextHook = enum { before_request, fold };
+pub const ContextHook = enum { before_request, before_fold, after_fold };
 /// A provider's credential strategy instead of `key_env`; the tags are the descriptor's words.
 /// `claude-subscription`: the user's Claude login (`CLAUDE_CODE_OAUTH_TOKEN`, else the Claude
 /// Code login). Only the provider `claude-subscription` on the Anthropic wire with
@@ -181,7 +181,7 @@ fn FieldsOf(comptime kind: Kind) type {
             override,
         },
         .tool => enum { kind, id, description, input_schema, service_version, base, key_env },
-        .context => enum { kind, id, hook },
+        .context => enum { kind, id },
         .command => enum { kind, id, description },
         .limit => enum { kind, id, description },
     };
@@ -270,16 +270,8 @@ fn fields_of(
             return .{ .descriptor = .{ .tool = tool } };
         },
         .context => {
-            const hook_value = object.get("hook") orelse return one_refused(
-                arena,
-                "context {s}: hook is missing",
-                .{id},
-            );
-            const hook = enum_field(ContextHook, hook_value) orelse return one_refused(
-                arena,
-                "context {s}: hook is not \"before_request\" or \"fold\"",
-                .{id},
-            );
+            const hook = std.meta.stringToEnum(ContextHook, id) orelse
+                return one_refused(arena, "context {s}: unknown context hook", .{id});
             return .{ .descriptor = .{ .context = .{ .id = id, .hook = hook } } };
         },
         .command => return .{ .descriptor = .{ .command = .{ .id = id, .description = text_field(
@@ -446,7 +438,7 @@ test "plugin descriptor: every kind registers" {
     const parsed = try parse_batch(arena_state.allocator(),
         \\[{"kind":"provider","id":"custom-wire","wire":"custom","provider_api":1,"framing":"ndjson","base":"http://127.0.0.1:1/x","models":[{"id":"m","name":"M","window":1000}]},
         \\ {"kind":"tool","id":"echo","description":"Echo","input_schema":"{\"type\":\"object\"}"},
-        \\ {"kind":"context","id":"note","hook":"before_request"},
+        \\ {"kind":"context","id":"before_request"},
         \\ {"kind":"command","id":"status"},
         \\ {"kind":"limit","id":"spend"}]
     );

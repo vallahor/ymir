@@ -286,8 +286,11 @@ pub const BackendAgent = struct {
         return from(context).current().payload(arena);
     }
 
-    fn forward_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).current().notice(text);
+    fn forward_notice(
+        context: *anyopaque,
+        value: agent_module.Notice,
+    ) error{OutOfMemory}!void {
+        return from(context).current().send_notice(value);
     }
 
     /// The runner gives the model at the start of each turn: the route settles first.

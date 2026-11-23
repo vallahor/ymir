@@ -166,6 +166,7 @@ pub const SessionCatalog = struct {
         errdefer session.root_dir.close(io);
         session.disk = .{ .io = io, .root = session.root_dir };
         session.recalls = .init(gpa, tag[0..RecallStore.TAG_BYTES].*);
+        session.recalls.root = inputs.root;
         errdefer session.recalls.deinit();
         try session.servers.start(.{
             .gpa = gpa,

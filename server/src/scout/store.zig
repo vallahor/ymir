@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 
 gpa: Allocator,
 tag: [TAG_BYTES]u8,
+/// Resolved checkout root for records submitted by the session tool.
+root: []const u8 = "",
 serial: u32 = 0,
 slots: [RESULTS_MAX]Slot,
 
@@ -18,6 +20,8 @@ slots: [RESULTS_MAX]Slot,
 pub const RESULTS_MAX: u32 = 16;
 /// How long a stored result can be recalled.
 pub const TTL_MS: i64 = 2 * 60 * 60 * 1000;
+pub const REGISTRY_TTL_MS: i64 = 15 * 60 * 1000;
+pub const RECIPE_BYTES_MAX: u32 = 8192;
 /// The letters of a store's tag.
 pub const TAG_BYTES: u32 = 2;
 /// The cited files a result tracks for freshness.
@@ -31,7 +35,14 @@ pub const File = struct {
     version: u64,
 };
 
+pub const Investigation = struct {
+    id: []const u8,
+    recipe_json: []const u8,
+};
+
 pub const Record = struct {
+    root: []const u8 = "",
+    investigation: ?Investigation = null,
     short: []const u8 = "",
     session: []const u8 = "",
     scope: []const u8 = "",
@@ -94,7 +105,13 @@ pub fn put(
     record: Record,
     now_ms: i64,
 ) Allocator.Error!?[]const u8 {
-    if (record.text.len == 0 or record.files.len > FILES_MAX) return null;
+    if (record.investigation) |entry| {
+        if (entry.id.len == 0 or entry.id.len > LABEL_BYTES_MAX) return null;
+        if (entry.recipe_json.len == 0 or entry.recipe_json.len > RECIPE_BYTES_MAX) return null;
+    } else if (record.text.len == 0) return null;
+    if (record.files.len > FILES_MAX) return null;
+    const root = if (record.root.len == 0) store.root else record.root;
+    if (root.len > LABEL_BYTES_MAX) return null;
     if (record.session.len > LABEL_BYTES_MAX or record.scope.len > LABEL_BYTES_MAX) return null;
     for (record.files) |f| if (f.path.len > LABEL_BYTES_MAX) return null;
     store.expire(now_ms);
@@ -113,6 +130,11 @@ pub fn put(
     const roots = try memory.alloc([]const u8, record.roots.len);
     for (record.roots, roots) |from, *to| to.* = try memory.dupe(u8, from);
     slot.record = .{
+        .root = try memory.dupe(u8, root),
+        .investigation = if (record.investigation) |entry| .{
+            .id = try memory.dupe(u8, entry.id),
+            .recipe_json = try memory.dupe(u8, entry.recipe_json),
+        } else null,
         .short = try memory.print("s{d}-{s}", .{ store.serial, &store.tag }),
         .session = try memory.dupe(u8, record.session),
         .scope = try memory.dupe(u8, record.scope),
@@ -135,7 +157,8 @@ pub fn get(
 ) Allocator.Error!Got {
     store.expire(now_ms);
     for (&store.slots) |*slot| {
-        if (!slot.used or !std.mem.eql(u8, slot.record.short, short)) continue;
+        if (!slot.used or slot.record.text.len == 0) continue;
+        if (!std.mem.eql(u8, slot.record.short, short)) continue;
         if (!std.mem.eql(u8, slot.record.session, session)) return .{ .why = .foreign };
         const r = slot.record;
         const files = try arena.alloc(File, r.files.len);
@@ -147,6 +170,7 @@ pub fn get(
         for (r.roots, roots) |from, *to| to.* = try arena.dupe(u8, from);
         return .{
             .record = .{
+                .root = try arena.dupe(u8, r.root),
                 .short = try arena.dupe(u8, r.short),
                 .session = try arena.dupe(u8, r.session),
                 .scope = try arena.dupe(u8, r.scope),
@@ -162,9 +186,51 @@ pub fn get(
     return .{ .why = .unknown };
 }
 
+pub const Recovery = struct {
+    serial: u32,
+    short: []const u8,
+    scope: []const u8,
+    investigation: ?Investigation,
+};
+
+pub const RecoveryIterator = struct {
+    index: u32 = 0,
+
+    /// Borrow metadata in slot order. The caller must not mutate the store during iteration.
+    pub fn next(
+        it: *RecoveryIterator,
+        store: *const Store,
+        session: []const u8,
+        root: []const u8,
+        now_ms: i64,
+    ) ?Recovery {
+        while (it.index < RESULTS_MAX) {
+            const slot = &store.slots[it.index];
+            it.index += 1;
+            if (!slot.used) continue;
+            const record = &slot.record;
+            if (!std.mem.eql(u8, session, record.session)) continue;
+            if (!std.mem.eql(u8, root, record.root)) continue;
+            const age_ms = now_ms - record.at_ms;
+            const investigation = if (age_ms < REGISTRY_TTL_MS) record.investigation else null;
+            const live = age_ms < TTL_MS and record.text.len > 0;
+            if (!live and investigation == null) continue;
+            return .{
+                .serial = slot.serial,
+                .short = if (live) record.short else "",
+                .scope = record.scope,
+                .investigation = investigation,
+            };
+        }
+        return null;
+    }
+};
+
 fn expire(store: *Store, now_ms: i64) void {
     for (&store.slots) |*slot| {
-        if (slot.used and now_ms - slot.record.at_ms >= TTL_MS) slot.used = false;
+        if (!slot.used) continue;
+        const ttl_ms = if (slot.record.text.len == 0) REGISTRY_TTL_MS else TTL_MS;
+        if (now_ms - slot.record.at_ms >= ttl_ms) slot.used = false;
     }
 }
 

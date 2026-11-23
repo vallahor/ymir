@@ -65,6 +65,7 @@ const VTABLE: notes.Sources.VTable = .{
     .live_children = live_children,
     .status = status,
     .focus = focus_note,
+    .fold_anchor = fold_anchor,
 };
 
 pub fn deinit(note_sources: *NoteSources) void {
@@ -105,6 +106,11 @@ fn live_children(context: *anyopaque) u32 {
         std.log.warn("notes: the workers were not counted: {t}", .{err});
         return 0;
     };
+}
+
+fn fold_anchor(context: *anyopaque) []const u8 {
+    const focus = if (from(context).focus) |*focus| focus else return "";
+    return focus.state.anchor;
 }
 
 fn focus_note(

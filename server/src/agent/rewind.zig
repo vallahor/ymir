@@ -178,6 +178,7 @@ pub fn notice(
     for (messages) |message| for (message.blocks) |block| {
         chars += switch (block) {
             .text => |text| text.len,
+            .skill_text => |skill| skill.text.len,
             .thinking => |thinking| thinking.text.len,
             .redacted_thinking, .image => 0,
             .tool_call => |tool_call| tool_call.args_json.len,

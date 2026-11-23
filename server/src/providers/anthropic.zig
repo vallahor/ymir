@@ -93,6 +93,7 @@ const Turn = struct { user: bool, first: u32, count: u32 };
 fn sent(role: types.Role, block: Block) bool {
     return switch (block) {
         .text => |text| text.len > 0,
+        .skill_text => |skill| skill.text.len > 0,
         .image => role == .user,
         .tool_result => role == .user,
         .tool_call => role == .assistant,
@@ -294,7 +295,8 @@ fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
 
 /// One content block; `cache` goes before its closing brace.
 fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
-    switch (block) {
+    switch (block.wire_text()) {
+        .skill_text => unreachable,
         .text => |text| {
             try w.writeAll("{\"type\":\"text\",\"text\":");
             try codec.write_string(w, text);

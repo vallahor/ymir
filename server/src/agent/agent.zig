@@ -30,6 +30,14 @@ const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const Clock = @import("../clock.zig").Clock;
 const History = @import("history.zig");
 const fold = @import("fold.zig");
+const fold_file = @import("fold_file.zig");
+const fold_scout = @import("fold_scout.zig");
+const fold_outline = @import("fold_outline.zig");
+const fold_regions = @import("fold_regions.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
+const PolicyGate = @import("../policy/gate.zig");
+const PluginHost = @import("../plugin/host.zig");
+const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
@@ -64,7 +72,7 @@ clock: Clock,
 config: Config,
 tools: Tools = .none,
 hooks: Hooks = .none,
-/// The notes after a batch that need the project, the lessons or the workers.
+/// The notes and live task anchor. Their owner must outlive the native task.
 notes: notes_module.Sources = .none,
 gate: seam.Gate = .none,
 wake: seam.Wake = .none,
@@ -128,8 +136,12 @@ tooling: tooling_module.Block = .{},
 /// Gives the tooling block again at a request, at most every `tooling_module.RECHECK_NS`.
 tooling_source: ?tooling_module.Source = null,
 tooling_checked_ns: u64 = 0,
-/// The backlog block of a fold note; null: none.
-fold_block: ?fold.BlockSource = null,
+/// The session's live scout records; the tools and the fold use these on the same thread.
+fold_scout_store: ?*const ScoutStore = null,
+/// The session's syntax finder, with the grammars available in this checkout.
+fold_trees: ?*TreeFinder = null,
+fold_policy: ?*PolicyGate = null,
+fold_plugins: ?*PluginHost = null,
 /// The last fold's id (0: none).
 fold_id: u64 = 0,
 folds: u32 = 0,
@@ -137,14 +149,11 @@ folds: u32 = 0,
 run_stats: telemetry.RunStats = .{},
 /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
 emit_ns: std.atomic.Value(u64) = .init(0),
-/// The nested calls of each codemode result by call id (keys owned by `gpa`), at most
-/// fold.CALLS_KEPT_MAX: the fold's codemode digest reads them.
-script_calls: fold.Calls = .empty,
 
 // Shared with the task thread: under `mutex`.
 mutex: std.Io.Mutex = .init,
 queue: std.ArrayList(Item) = .empty,
-steers: std.ArrayList([]u8) = .empty,
+steers: std.ArrayList(seam.Notice) = .empty,
 totals: seam.Stats = .{},
 /// The breakdown of the last request (`x-ymir/payload`); its texts live in `payload_arena`.
 payload: payload_module.Last = .{},
@@ -175,8 +184,6 @@ pub const STEERS_MAX: u32 = 64;
 pub const QUEUE_MAX: u32 = 65_536;
 /// The context window when the model does not say.
 pub const WINDOW_DEFAULT: u64 = 200_000;
-/// The model's answer to a summary call has at most this many tokens.
-pub const SUMMARY_OUTPUT_MAX: u32 = 8192;
 /// A result whose secret masking ran out of memory: its text is not shown.
 pub const MASK_OUT_OF_MEMORY = "the result is not shown: its secret masking ran out of memory";
 
@@ -274,6 +281,7 @@ const Kind = enum {
     failure,
     done,
     notice,
+    compaction,
 };
 
 /// One queued output; its texts are owned by the agent's allocator.
@@ -286,6 +294,7 @@ const Item = struct {
     e: []u8 = &.{},
     flag: bool = false,
     audit: i64 = 0,
+    tokens_after: i64 = 0,
 
     fn free(item: *Item, gpa: Allocator) void {
         gpa.free(item.a);
@@ -337,6 +346,11 @@ const Item = struct {
             .failure => .{ .failure = item.a },
             .done => .done,
             .notice => .{ .notice = item.a },
+            .compaction => .{ .compaction = .{
+                .summary = item.a,
+                .tokens_before = item.audit,
+                .tokens_after = item.tokens_after,
+            } },
         };
     }
 };
@@ -480,9 +494,6 @@ pub fn deinit(native: *Native) void {
     native.guide.deinit();
     native.rewind.deinit(native.gpa);
     native.history.deinit();
-    var keys = native.script_calls.keyIterator();
-    while (keys.next()) |key| native.gpa.free(key.*);
-    native.script_calls.deinit(native.gpa);
     native.message_rows.deinit(native.gpa);
     native.policy_sent.deinit(native.gpa);
     native.policy_known.deinit(native.gpa);
@@ -507,8 +518,8 @@ const vtable: seam.Agent.VTable = .{
     .notice = vt_notice,
 };
 
-fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-    return from(context).notice(text);
+fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
+    return from(context).add_steer(value);
 }
 
 fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -583,7 +594,7 @@ fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
 fn vt_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
     const native = from(context);
     assert(native.running);
-    try native.add_steer(text);
+    try native.add_steer(.{ .text = text });
     native.steered.store(true, .release);
 }
 
@@ -817,6 +828,7 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
     native.saved_blocks = if (messages.len > 0) @intCast(
         messages[messages.len - 1].blocks.len,
     ) else 0;
+    native.history.has_fold = loader.note != null;
     native.history_loaded = true;
 }
 
@@ -904,26 +916,23 @@ fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
     return messages[index - 1];
 }
 
-/// A mid-session change for the model (a setting, a policy change): it goes into the next
-/// request as a text after the pin, never into the cached head.
-pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {
-    try native.add_steer(text);
-}
-
-fn add_steer(native: *Native, text: []const u8) error{OutOfMemory}!void {
-    const copy = try native.gpa.dupe(u8, text);
-    errdefer native.gpa.free(copy);
+fn add_steer(native: *Native, value: seam.Notice) error{OutOfMemory}!void {
     native.lock();
     defer native.unlock();
-    if (native.steers.items.len >= STEERS_MAX) {
-        native.gpa.free(copy);
-        return;
-    }
-    try native.steers.append(native.gpa, copy);
+    if (native.steers.items.len >= STEERS_MAX) return;
+    const text = try native.gpa.dupe(u8, value.text);
+    errdefer native.gpa.free(text);
+    var skill = value.skill;
+    if (skill) |*origin| origin.name = try native.gpa.dupe(u8, origin.name);
+    errdefer if (skill) |origin| native.gpa.free(origin.name);
+    try native.steers.append(native.gpa, .{ .text = text, .skill = skill });
 }
 
 fn clear_steers(native: *Native) void {
-    for (native.steers.items) |text| native.gpa.free(text);
+    for (native.steers.items) |value| {
+        native.gpa.free(value.text);
+        if (value.skill) |origin| native.gpa.free(origin.name);
+    }
     native.steers.clearRetainingCapacity();
     native.steered.store(false, .release);
 }
@@ -984,11 +993,15 @@ fn run_task(native: *Native) void {
                 native.clock.monotonic_ns(),
             );
             turned catch |err| {
-                if (!native.stopped()) native.push_text(.failure, switch (err) {
-                    error.OutOfMemory => "the agent ran out of memory",
-                    error.HistoryFull => "the history is full: fold or start a new session",
-                    error.QueueFull => "the agent's output queue is full",
-                }) catch |push_err| switch (push_err) {
+                if (err != error.FoldFailed and !native.stopped()) native.push_text(
+                    .failure,
+                    switch (err) {
+                        error.OutOfMemory => "the agent ran out of memory",
+                        error.HistoryFull => "the history is full: fold or start a new session",
+                        error.QueueFull => "the agent's output queue is full",
+                        error.FoldFailed => unreachable,
+                    },
+                ) catch |push_err| switch (push_err) {
                     error.OutOfMemory, error.QueueFull => std.log.warn(
                         "agent: the turn failure was not queued: {t}",
                         .{push_err},
@@ -1010,7 +1023,7 @@ fn run_task(native: *Native) void {
     }
 }
 
-const TurnError = error{ OutOfMemory, HistoryFull, QueueFull };
+const TurnError = error{ OutOfMemory, HistoryFull, QueueFull, FoldFailed };
 
 fn turn(native: *Native) TurnError!void {
     var step: u32 = 0;
@@ -1040,17 +1053,27 @@ fn turn(native: *Native) TurnError!void {
 fn take_steers(native: *Native) TurnError!void {
     native.lock();
     defer native.unlock();
-    for (native.steers.items) |text| try native.append_user_text(text);
+    for (native.steers.items) |value| {
+        const block: types.Block = if (value.skill) |origin|
+            .{ .skill_text = .{ .text = value.text, .provenance = origin } }
+        else
+            .{ .text = value.text };
+        try native.append_user_block(block);
+    }
     native.clear_steers();
 }
 
-/// One more text in the last user message, or a new user message after an answer.
 fn append_user_text(native: *Native, text: []const u8) TurnError!void {
+    try native.append_user_block(.{ .text = text });
+}
+
+/// One more block in the last user message, or a new user message after an answer.
+fn append_user_block(native: *Native, block: types.Block) TurnError!void {
     const messages = native.history.items();
     if (messages.len > 0 and messages[messages.len - 1].role == .user) {
-        try native.history.add_to_last(text);
+        try native.history.add_to_last(block);
     } else {
-        try native.history.append_text(.user, text);
+        try native.history.append(.{ .role = .user, .blocks = &.{block} });
     }
 }
 
@@ -1372,52 +1395,108 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
 
 // Folds
 
-/// When the last context passed the trigger: one summary call over the span before the
-/// newest step, then the history is the `[ymir summary]` note and that step.
 fn fold_if_due(native: *Native) TurnError!void {
+    var memory: std.heap.ArenaAllocator = .init(native.gpa);
+    defer memory.deinit();
+    var failure: ?[]const u8 = null;
+    const result = try native.fold_run(memory.allocator(), &failure);
+    if (failure) |text| {
+        try native.push_text(.failure, text);
+        return error.FoldFailed;
+    }
+    const changed = result orelse return;
+    var item = try Item.copy(native.gpa, .compaction, &.{changed.summary});
+    errdefer item.free(native.gpa);
+    item.audit = changed.tokens_before;
+    item.tokens_after = changed.tokens_after;
+    try native.push(item);
+}
+
+/// One summary call over the old span, then the history is the note and the kept steps.
+fn fold_run(
+    native: *Native,
+    arena: Allocator,
+    failure: *?[]const u8,
+) Allocator.Error!?seam.Compaction {
     const at = native.fold_at.load(.acquire);
-    if (!fold.due(native.context_tokens, native.config.window, at)) return;
     const messages = native.history.items();
+    const from_index: usize = @intFromBool(native.history.has_fold);
+    if (!fold.due(native.context_tokens, native.config.window, at)) return null;
     const keep = fold.keep_from(messages);
-    if (keep == 0) return;
+    if (keep <= from_index) return null;
     // The note row names the first row of the kept messages: each needs its row first.
     try native.save(false);
-    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // The previous note's codemode digest leaves the summary input; its items fill the free
-    // slots of the new digest.
+    const tokens_before = fold.tokens(messages);
     var span = messages[0..keep];
-    var prev: fold.Digest = .{};
-    if (span[0].blocks.len == 1 and span[0].blocks[0] == .text and std.mem.startsWith(
-        u8,
-        span[0].blocks[0].text,
-        fold.NOTE_PREFIX,
-    )) {
-        const cut = try fold.codemode_cut(arena, span[0].blocks[0].text);
-        prev = cut.prev;
-        const copy = try arena.dupe(types.Message, span);
-        const first = try arena.alloc(types.Block, 1);
-        first[0] = .{ .text = try fold.backlog_cut(arena, cut.rest) };
-        copy[0] = .{ .role = span[0].role, .blocks = first };
-        span = copy;
+    var previous: []const u8 = "";
+    if (native.history.has_fold) {
+        const blocks = span[0].blocks;
+        if (blocks.len > 0 and blocks[0] == .text) previous = blocks[0].text;
+        span = span[1..];
     }
-    const digest = try fold.codemode_digest(arena, span, &native.script_calls, prev);
-    var rendered: Writer.Allocating = .init(arena);
-    fold.render(&rendered.writer, span, true) catch return error.OutOfMemory;
-    var span_text = rendered.written();
-    if (span_text.len > fold.RENDER_BYTES_MAX)
-        span_text = span_text[span_text.len - fold.RENDER_BYTES_MAX ..];
-    const ask = try std.mem.concat(arena, u8, &.{ span_text, "\n\n", fold.SUMMARY_PROMPT });
-    const pin = try native.prefix(arena);
+    assert(span.len != 0);
+    const before = try native.fold_hook(arena, .before_fold, "");
+    if (before.is_error) {
+        failure.* = before.text;
+        return null;
+    }
+    const clean_previous = try fold.skill_lines_cut(arena, previous);
+    const scout = if (native.fold_scout_store) |store| try fold_scout.recovery(arena, store, .{
+        .session = native.config.session,
+        .root = store.root,
+        .now_ms = std.Io.Timestamp.now(native.io, .awake).toMilliseconds(),
+        .run = span,
+        .kept = messages[keep..],
+        .previous = clean_previous,
+    }) else "";
+    const no_scout = try fold_scout.cut(arena, clean_previous);
+    const previous_files = try fold_regions.regions_cut(arena, no_scout);
+    const no_outline = (try fold_outline.outline_cut(arena, previous_files)).rest;
+    const prior = try fold.codemode_cut(arena, no_outline);
+    var built_in_trees: TreeFinder = .{ .io = native.io };
+    defer built_in_trees.deinit();
+    const trees = native.fold_trees orelse &built_in_trees;
+    const cwd = native.config.parts.cwd;
+    native.config.secrets_refresh.run();
+    const access: ?fold_file.Access = if (native.fold_policy) |gate|
+        .{ .gate = gate, .secrets = native.config.secrets }
+    else
+        null;
+    const regions = if (access) |files| fold_regions.regions_with(
+        trees,
+        arena,
+        cwd,
+        span,
+        files,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => {
+            native.io.recancel();
+            return null;
+        },
+    } else "";
+    const outline = if (access) |files| fold_outline.outline_with(
+        trees,
+        arena,
+        cwd,
+        span,
+        previous_files,
+        files,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => {
+            native.io.recancel();
+            return null;
+        },
+    } else "";
+    const digest = try fold.codemode_digest(arena, span, prior.prev);
+    const ask = try fold.request_text(arena, span, prior.rest, before.text);
     const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
     const sent: types.Request = .{
         .model = native.config.model,
-        .system = try native.system_of(arena, pin),
+        .system = .{ .head = fold.SUMMARY_SYSTEM },
         .messages = &one,
-        .max_output = SUMMARY_OUTPUT_MAX,
         .thinking = .off,
-        .cache_key = native.config.session,
     };
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
     const outcome = transport.call(
@@ -1438,34 +1517,42 @@ fn fold_if_due(native: *Native) TurnError!void {
         native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
         native.run_stats.summary_output += usage.output;
     }
-    const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
-    // A failed summary keeps the history: the next request tries again.
-    if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
-    native.fold_id = fold.fold_id(rendered.written());
-    // A block that the summary wrote anyway goes; the digest built here goes last.
-    const kept = try fold.backlog_cut(
-        arena,
-        (try fold.codemode_cut(arena, collect.text.items)).rest,
-    );
-    const backlog_lines = if (native.fold_block) |source| try source.block(
-        source.context,
-        arena,
-    ) else "";
-    const backlog_block = if (backlog_lines.len > 0) try std.mem.concat(
-        arena,
-        u8,
-        &.{ "\n\n", fold.BACKLOG_HEAD, "\n", backlog_lines },
-    ) else "";
-    const note = try std.mem.concat(
-        arena,
-        u8,
-        &.{ fold.NOTE_PREFIX, kept, backlog_block, if (digest.len > 0) "\n\n" else "", digest },
-    );
-    // The folded calls leave the history: their counts are in the digest now.
-    for (span) |message| for (message.blocks) |block| {
-        if (block != .tool_call) continue;
-        if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
+    if (native.stopped()) return null;
+    const ok = if (outcome) |result| status: {
+        if (result.cancelled) return null;
+        break :status !result.failed;
+    } else |err| switch (err) {
+        error.Canceled => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false,
     };
+    const response = std.mem.trim(u8, collect.text.items, " \t\r\n\x0b\x0c");
+    const body = if (ok and collect.failure == null and response.len != 0) response else fallback: {
+        const rules = try fold.rule_summary(arena, span);
+        if (prior.rest.len == 0) break :fallback rules;
+        break :fallback try std.mem.concat(arena, u8, &.{ prior.rest, "\n\n", rules });
+    };
+    const no_regions = try fold_regions.regions_cut(arena, try fold.skill_lines_cut(arena, body));
+    const no_recovery = try fold_scout.cut(arena, no_regions);
+    const kept = (try fold_outline.outline_cut(arena, no_recovery)).rest;
+    const sources = native.notes;
+    const anchored = try fold.note_text(arena, .{
+        .body = (try fold.codemode_cut(arena, kept)).rest,
+        .anchor = sources.vtable.fold_anchor(sources.context),
+        .scout = scout,
+        .outline = (try secret_mask.replace(arena, outline, native.config.secrets)).text,
+        .digest = digest,
+        .regions = (try secret_mask.replace(arena, regions, native.config.secrets)).text,
+        .before = before.text,
+    });
+    const after = try native.fold_hook(arena, .after_fold, anchored);
+    if (after.is_error) {
+        failure.* = after.text;
+        return null;
+    }
+    if (native.stopped()) return null;
+    const note = if (after.text.len == 0) anchored else try std.mem.concat(arena, u8, &.{ anchored, "\n\n", after.text });
+    native.fold_id = try fold.span_id(arena, span);
     try native.history.fold(note, keep);
     native.tools.folded();
     native.rewind.folded();
@@ -1474,6 +1561,35 @@ fn fold_if_due(native: *Native) TurnError!void {
     native.run_stats.folds += 1;
     native.rewritten = true;
     native.context_tokens = 0;
+    return .{
+        .summary = note,
+        .tokens_before = tokens_before,
+        .tokens_after = fold.tokens(native.history.items()),
+    };
+}
+
+fn fold_hook(
+    native: *Native,
+    arena: Allocator,
+    phase: PluginHost.FoldPhase,
+    note: []const u8,
+) Allocator.Error!@import("../plugin/invoke.zig").Outcome {
+    const empty: @import("../plugin/invoke.zig").Outcome = .{ .is_error = false, .text = "" };
+    const host = native.fold_plugins orelse return empty;
+    if (!host.has_fold_hook(phase)) return empty;
+    const messages = native.history.items();
+    const text = try fold.hook_text(arena, messages);
+    var start = text.len -| PluginHost.CONTEXT_BYTES_MAX;
+    while (start < text.len and text[start] & 0xc0 == 0x80) start += 1;
+    const input = try std.json.Stringify.valueAlloc(arena, .{
+        .hook = @tagName(phase),
+        .model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, native.config.model }),
+        .message_count = messages.len,
+        .fold_count = native.folds,
+        .note = note,
+        .conversation = text[start..],
+    }, .{});
+    return host.fold_context(arena, phase, input);
 }
 
 // Tool batches
@@ -1560,15 +1676,6 @@ fn run_batch(native: *Native) TurnError!void {
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    for (slots[0..count_calls]) |slot| {
-        if (slot.result.nested.len == 0 or native.script_calls.contains(slot.call.id)) continue;
-        if (native.script_calls.count() >= fold.CALLS_KEPT_MAX) break;
-        try native.script_calls.ensureUnusedCapacity(native.gpa, 1);
-        native.script_calls.putAssumeCapacityNoClobber(
-            try native.gpa.dupe(u8, slot.call.id),
-            @intCast(slot.result.nested.len),
-        );
-    }
     var guide_calls: [CALLS_MAX]Guide.Call = undefined;
     for (slots[0..count_calls], 0..) |slot, index| {
         const nested = try arena.alloc(Guide.Call, slot.result.nested.len);
@@ -1652,10 +1759,32 @@ fn run_batch(native: *Native) TurnError!void {
             .call_id = slot.call.id,
             .parts = parts,
             .is_error = slot.result.is_error,
+            .script_calls = @intCast(slot.result.nested.len),
+            .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
     }
     try native.history.append(.{ .role = .user, .blocks = blocks });
     try native.rewind_after();
+}
+
+fn script_file_calls(
+    arena: Allocator,
+    calls: []const tools_module.Nested,
+    secrets: ?*secret_mask.Known,
+) Allocator.Error![]const types.Block {
+    var blocks: std.ArrayList(types.Block) = .empty;
+    for (calls) |call| {
+        if (call.refused) continue;
+        const kind = std.meta.stringToEnum(fold_file.Use.Kind, call.name) orelse continue;
+        const args = try secret_mask.mask_json(arena, call.args_json, secrets);
+        if (args.count != 0) continue;
+        try blocks.append(arena, .{ .tool_call = .{
+            .id = "",
+            .name = @tagName(kind),
+            .args_json = args.text,
+        } });
+    }
+    return blocks.items;
 }
 
 /// After a batch's results: a rewind drops the messages since the checkpoint and puts its
@@ -1692,12 +1821,6 @@ fn rewind_after(native: *Native) TurnError!void {
             const said = try rewind_module.notice(arena, dropped);
             const dropped_count = dropped.len;
             const kept_blocks = messages[at - 1].blocks.len;
-            for (dropped) |message| for (message.blocks) |block| {
-                if (block != .tool_call) continue;
-                if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(
-                    entry.key,
-                );
-            };
             // `messages` and `dropped` point into the old arena: no use after this.
             try native.history.truncate(at);
             if (native.log.append_fn != null) {
