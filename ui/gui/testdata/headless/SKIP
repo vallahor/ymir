@@ -1,7 +1,7 @@
 # Scripts the checker skips: `NAME: reason`. A named script runs even when listed here.
 # A gap of this GUI against the reference scripts is not a bug: each line names the missing part.
 real_approval: the fake provider has no --rules (the model's write call)
-real_open: the composer has no model picker (=m ▾)
+real_open: the model chip and New Session shortcut await a real-host check
 real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
@@ -54,7 +54,6 @@ diff_show_file: right pane: the Changes view (git): does not draw "plan.md" (lin
 diff_source: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
 diff_toolbar: right pane: the Changes view (git): does not draw "a_big.txt" (line 6)
 dismiss_workers: needs host state: workers
-draft_image_deleted: composer: no image attachments from a drop (dot.png, line 14)
 edit_counts: the Show Work toggle: does not draw "Show Work" (line 16)
 error_line: does not draw "retry 1/10: 502 · upstream/network reset" (line 10)
 files_chip: right pane: no file view: does not draw "=main.txt" (line 11)
@@ -82,8 +81,6 @@ grammars_notice: needs host state: grammars
 held_continue: UnknownEventType agent (line 7)
 host_stale: toasts: no older-host notice: does not draw "The session host runs an older build of Ymir" (line 9)
 human_agent_cards: needs host state: planner
-image_panel_composer: composer: no image attachments from a drop (dot.png, line 7)
-image_token: composer: no image attachments from a drop (dot.png, line 8)
 images: timeline: the tool-group row (N tools): does not draw "1 tools" (line 5)
 input_history_user_only: does not draw "[ymir wake] human steering" (line 14)
 jj_conflict: a git/jj view: stays skipped
@@ -146,7 +143,6 @@ pr_error: the reference start screen (Main, the project header and Settings): do
 pr_list: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 pr_list_keys: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 pr_none: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-provider_groups: menus: the palette has no model action (Actions, line 9)
 providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 qa2_bg_events: timeline: no ask_user card (=Block, line 20)
 qa2_narrow: sidebar: no search field: does not draw "Search" (line 7)
@@ -156,7 +152,6 @@ qa_commands: the Working-for status: does not draw "Working for" (line 6)
 qa_dialog_tall: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 qa_steppers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 queue_compacting: does not draw "Compacting context" (line 10)
-queue_images: composer: no image attachments from a drop (line 17)
 queue_images_btw: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 queue_images_sessions: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 queue_keep: needs host state: queue
@@ -219,7 +214,6 @@ themes_matrix: Settings: does not draw "<Oct_Gear>" (line 13)
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
 themes_workers: needs host state: workers
 thinking: does not draw "0 tools" (line 12)
-thinking_picker: menus: the palette has no model action (Actions, line 11)
 timeline_find: does not draw "Find in conversation" (line 16)
 toasts: does not draw "Copy" (line 5)
 tool_output: drawn 1 times, want none (line 16)

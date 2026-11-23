@@ -109,13 +109,15 @@ pub fn capture(
     for (composer.drafts.items) |draft| {
         const key = composer.draft_bytes.items[draft.key.start..][0..draft.key.len];
         const value = composer.draft_bytes.items[draft.text.start..][0..draft.text.len];
-        try capture_draft(arena, &drafts, state, key, value, draft.caret, now_ms);
+        const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = draft.caret });
+        try capture_draft(arena, &drafts, state, key, stored.text, stored.caret, now_ms);
     }
     const browsing = composer.history_cursor != null;
     const value = if (browsing) composer.draft.items else composer.text();
     const caret = if (browsing) composer.draft_caret else composer.caret_to orelse composer.caret;
     const key = app.current() orelse try arena.print("new:{s}", .{project_root});
-    try capture_draft(arena, &drafts, state, key, value, caret, now_ms);
+    const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = caret });
+    try capture_draft(arena, &drafts, state, key, stored.text, stored.caret, now_ms);
     next.drafts = drafts.items;
     if (next.drafts.len > screens.composer.DRAFTS_MAX) next.drafts = next.drafts[1..];
     state.* = next;

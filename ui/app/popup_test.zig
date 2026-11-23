@@ -1536,7 +1536,7 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const no_key_state = try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{});
     app.status.set_setting(.{ .key = "x-ymir/state", .value = no_key_state });
     try screen.settle();
-    const model = "\"anthropic/x ▾\"";
+    const model = "\"x ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), model) != null);
     const mark = "color=warning \"no key\" tag=status_no_key";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), mark) != null);
@@ -1546,7 +1546,7 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const runs_state = try std.json.parseFromSliceLeaky(wire.Value, arena, runs, .{});
     app.status.set_setting(.{ .key = "x-ymir/state", .value = runs_state });
     try screen.settle();
-    const default_model = "\"claude-code/default ▾\"";
+    const default_model = "\"default ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 }

@@ -132,7 +132,7 @@ pub fn draw(
         const mode = status.access_label();
         var access_buffer: [64]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-        const name = status.model();
+        const name = status.model_chip_name();
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         const model = if (name.len == 0)
             ""
@@ -203,7 +203,7 @@ fn control(
 ) Error!?ymui.event.Modifiers {
     const id = try control_id(ctx, which);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
-    // Attach and mic have a hover surface, but no click action yet. Do not take the press.
+    // Show a hover surface even when the control is disabled.
     const hovered = switch (which) {
         .attach, .mic => if (ctx.target_of(id)) |target| ctx.hovered(target) else false,
         else => hit.hovered,

@@ -918,7 +918,11 @@ fn keys(
                     },
                 }
                 const value = hook.format(
-                    hook.context, drop.source, ctx.event_text(drop.path), buffer.text(), start,
+                    hook.context,
+                    drop.source,
+                    ctx.event_text(drop.path),
+                    buffer.text(),
+                    start,
                 ) orelse continue;
                 if (value.len > buffer.bytes.len - buffer.len + end - start) continue;
                 record(ctx, buffer, edit, options, .step, true);
