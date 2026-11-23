@@ -997,7 +997,8 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
                 try testing.expectApproxEqAbs(14 * scale, cmd.box.height, 0.01);
                 try testing.expectApproxEqAbs(hit.center().x, cmd.box.center().x, 0.01);
                 try testing.expectApproxEqAbs(hit.center().y + drop, cmd.box.center().y, 0.01);
-                try testing.expectEqual(if (hot) .text else .muted, data.color);
+                const color: @TypeOf(data.color) = if (hot) .text else .muted;
+                try testing.expectEqual(color, data.color);
                 dots += 1;
             } else if (std.mem.eql(u8, frame.bytes(label.text), "Skills, plugins")) {
                 try testing.expect(cmd.box.y + cmd.box.height < hit.y);
@@ -1041,6 +1042,22 @@ fn more_pixels(scale: f32) !void {
     try screen.settle();
     screen.t.clock_ms += 501;
     try more_record(&screen, scale, true, true, true);
+}
+
+test "status More: the fresh composer has a centered handle and no session skills" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    screen.app.deinit();
+    screen.app = .init(gpa);
+    screen.app.palette.skill_rows = false;
+    screen.app.focus = .composer;
+    try screen.settle();
+    try testing.expectEqual(null, screen.app.current());
+    try more_record(&screen, 1, false, false, false);
+    try open_more(&screen);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
 
 test "status More: idle, hot, open and crowded pixel records at s1" {
