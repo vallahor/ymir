@@ -43,6 +43,8 @@ pub const Series = struct {
     /// An empty x slice uses zero-based indices.
     x: []const f64 = &.{},
     y: []const f64,
+    /// Null is an unknown key when the chart has an ordinal color scale.
+    category: ?plot.CategoryIndex = null,
 };
 
 pub const Histogram = struct {
@@ -124,6 +126,8 @@ pub const Options = struct {
     y_label: []const u8 = "",
     axes: bool = true,
     legend: LegendMode = .auto,
+    /// Styles line, area, bar, scatter, sparkline, and radar series and their legend.
+    series_colors: ?plot.Ordinal(ColorToken) = null,
     disabled: bool = false,
     tab_index: u16 = 0,
     smooth: bool = false,
@@ -501,10 +505,14 @@ fn prepare_drawing(
     var y: plot.Scale = options.y_scale orelse .{ .linear = bounds.y };
     if (horizontal) std.mem.swap(plot.Scale, &x, &y);
     var count: u8 = 0;
+    const colors = switch (view.kind) {
+        .line, .area, .bar, .scatter, .sparkline, .radar => options.series_colors,
+        .pie, .donut, .histogram, .heatmap, .candlestick, .sankey => null,
+    };
     if (legend and !inline_plot) {
         for (view.series, 0..) |series, s| {
             if (series.name.len == 0 or series.y.len == 0) continue;
-            entries[count] = .{ .name = series.name, .color = palette[s] };
+            entries[count] = .{ .name = series.name, .color = series_color(series, s, colors) };
             count += 1;
         }
     }
@@ -601,6 +609,14 @@ fn draw_marks(
     if (cursor) |point| try crosshair(canvas, area, point);
 }
 
+fn series_color(series: Series, index: usize, scale: ?plot.Ordinal(ColorToken)) ColorToken {
+    std.debug.assert(index < SERIES_MAX);
+    if (scale) |colors| {
+        if (colors.map(series.category)) |color| return color;
+    }
+    return palette[index];
+}
+
 const Mark = struct { point: Point, base: Point, index: u16 };
 
 fn draw_series(
@@ -647,7 +663,7 @@ fn draw_series(
             };
         }
         const selected = decimate(marks, mapping, budget);
-        const color = palette[s];
+        const color = series_color(series, s, options.series_colors);
         switch (view.kind) {
             .line, .sparkline => try draw_line(canvas, selected, color, smooth, radius),
             .area => try draw_area(canvas, selected, color, options.area_alpha, radius),
@@ -1119,9 +1135,10 @@ fn draw_radar(canvas: Canvas, area: Rect, radar: Radar, options: Options) DrawEr
                 .point = @intCast(i),
             }, options.axes);
         }
+        const color = series_color(series, index, options.series_colors);
         try canvas.polygon(vertices[0..series.y.len], .{
-            .fill = palette[index],
-            .stroke = palette[index],
+            .fill = color,
+            .stroke = color,
             .stroke_width = plot.stroke_width(canvas.ctx),
             .alpha = options.area_alpha,
         });

@@ -737,9 +737,18 @@ const PLOT_EXAMPLES = [_]ChartExample{
         .title = "Category bands",
         .x_scale = .{ .category = &.{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" } },
     } },
-    .{ .data = .{ .line = &.{.{ .y = &.{ 2, 5, 3, 7 } }} }, .options = .{
-        .title = "Category points",
+    .{ .data = .{ .line = &.{
+        .{ .name = "Coast", .y = &.{ 2, 5, 3, 7 }, .category = @fromBackingInt(0) },
+        .{ .name = "Hills", .y = &.{ 3, 3, 6, 4 }, .category = @fromBackingInt(1) },
+        .{ .name = "Other", .y = &.{ 1, 3, 4, 6 } },
+    } }, .options = .{
+        .title = "Category points and colors",
         .x_scale = .{ .point = &.{ "Spring", "Summer", "Autumn", "Winter" } },
+        .series_colors = .{
+            .category_count = 2,
+            .outputs = &.{ .success, .warning },
+            .unknown = .muted,
+        },
     } },
     .{ .data = .{ .line = &.{
         .{ .name = "North region", .y = &.{ 1, 2, 4 } },
