@@ -176,6 +176,8 @@ pub const ImageId = command.ImageId;
 pub const toolbar = @import("toolbar.zig");
 pub const toolbar_begin = toolbar.toolbar_begin;
 pub const toolbar_end = toolbar.toolbar_end;
+pub const diffs = @import("diff.zig");
+pub const diff = diffs.diff;
 
 pub const lists = @import("list.zig");
 pub const list_begin = lists.list_begin;
@@ -248,4 +250,5 @@ test {
     _ = @import("sidebar_test.zig");
     _ = @import("status_bar_test.zig");
     _ = @import("title_bar_test.zig");
+    _ = @import("diff_test.zig");
 }
