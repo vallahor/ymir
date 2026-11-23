@@ -251,6 +251,27 @@ test "scout query: occurrences hide test files and hidden folders, and name the 
     try testing.expectEqual(@as(usize, 0), named.result.packet.queries.items[0].tests.items.len);
 }
 
+test "scout query: a literal hit in a doc comment names the declaration below it" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const out = try run(state.allocator(), &.{.{ .path = "main.go", .data =
+        \\package main
+        \\
+        \\// parse_args reads the flags.
+        \\func parse_args() int { return 0 }
+    }},
+        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"parse_args"}]}
+    , .{});
+    const query_result = out.result.packet.queries.items[0];
+    try testing.expectEqual(@as(u32, 2), query_result.hits);
+    try testing.expect(std.mem.find(
+        u8,
+        out.text,
+        "    3,parse_args,// parse_args reads the flags.\n" ++
+            "    4,,func parse_args() int { return 0 }\n",
+    ) != null);
+}
+
 test "scout query: a body from occurrences takes the enclosing definitions of the hits" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
