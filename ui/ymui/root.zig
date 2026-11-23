@@ -219,6 +219,16 @@ pub const ratings = @import("rating.zig");
 pub const rating = ratings.rating;
 pub const steppers = @import("stepper.zig");
 pub const stepper = steppers.stepper;
+pub const carousels = @import("carousel.zig");
+pub const carousel_begin = carousels.carousel_begin;
+pub const carousel_end = carousels.carousel_end;
+pub const grid_layout = @import("grid_layout.zig");
+pub const grid_begin = grid_layout.grid_begin;
+pub const grid_end = grid_layout.grid_end;
+pub const tile_begin = grid_layout.tile_begin;
+pub const tile_end = grid_layout.tile_end;
+pub const questionnaires = @import("questionnaire.zig");
+pub const questionnaire = questionnaires.questionnaire;
 
 test {
     std.testing.refAllDecls(@This());
@@ -237,6 +247,9 @@ test {
     _ = @import("pagination_test.zig");
     _ = @import("rating_test.zig");
     _ = @import("stepper_test.zig");
+    _ = @import("carousel_test.zig");
+    _ = @import("grid_layout_test.zig");
+    _ = @import("questionnaire_test.zig");
     _ = @import("popup_drag_test.zig");
     _ = @import("themes_test.zig");
     _ = @import("checkbox_test.zig");

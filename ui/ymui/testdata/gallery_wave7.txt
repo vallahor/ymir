@@ -1,2 +1,3 @@
 editing|Code editor|Tags input|Design|Review
 navigation|People and navigation|Workspace|Release|Publish|★
+arrangement|Carousel|Tile grid|Notes|Layout feedback

@@ -43,6 +43,7 @@ pub const Page = enum(u8) {
     panels,
     editing,
     navigation,
+    arrangement,
 };
 
 page: Page = .none,
@@ -169,6 +170,7 @@ panels_restore: bool = false,
 
 editing_page: @import("Wave7Editing.zig") = .{},
 navigation_page: @import("Wave7Navigation.zig") = .{},
+arrangement_page: @import("Wave7Arrangement.zig") = .{},
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -220,6 +222,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .panels => try kit.panels_page(ctx),
         .editing => try kit.editing_page.draw(ctx),
         .navigation => try kit.navigation_page.draw(ctx),
+        .arrangement => try kit.arrangement_page.draw(ctx),
     }
     component.column_end(ctx);
 }
