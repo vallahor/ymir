@@ -405,8 +405,12 @@ const Recorder = struct {
         try recorder.head("overlay_end", item);
         try recorder.writer.writeByte('\n');
     }
-    pub fn custom(recorder: *Recorder, _: *const Frame, item: *const Command, _: anytype) Error!void {
-        try recorder.head("custom", item);
+    pub fn custom(recorder: *Recorder, _: *const Frame, item: *const Command, effect: @FieldType(Command.Kind, "custom")) Error!void {
+        try recorder.head(switch (effect) {
+            .color => "custom",
+            .shimmer => "shimmer",
+            .popup_shadow => "popup_shadow",
+        }, item);
         try recorder.writer.writeByte('\n');
     }
 };

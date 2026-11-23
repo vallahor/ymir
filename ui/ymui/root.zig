@@ -17,6 +17,7 @@ pub const element = @import("element.zig");
 pub const style = @import("style.zig");
 pub const themes = @import("themes.zig");
 pub const focus = @import("focus.zig");
+pub const drag = @import("drag.zig");
 pub const layer = @import("layer.zig");
 pub const animation = @import("animation.zig");
 pub const component = @import("component.zig");
@@ -64,5 +65,6 @@ test {
     _ = @import("component_test.zig");
     _ = @import("text_input_test.zig");
     _ = @import("gallery_test.zig");
+    _ = @import("popup_drag_test.zig");
     _ = @import("themes_test.zig");
 }

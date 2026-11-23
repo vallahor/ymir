@@ -8,6 +8,7 @@
 //! its straight parts from fills.
 
 const std = @import("std");
+const popup_shadow = @import("popup_shadow.zig");
 const ymui = @import("ymui");
 const font = @import("font.zig");
 
@@ -586,7 +587,18 @@ pub fn Painter(comptime Backend: type) type {
         /// draw as they are, as in the TUI.
         pub fn overlay_start(_: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {}
         pub fn overlay_end(_: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {}
-        pub fn custom(_: *P, _: *const Frame, _: *const Command, _: anytype) Error!void {}
+        pub fn custom(
+            p: *P,
+            frame: *const Frame,
+            item: *const Command,
+            effect: @FieldType(Command.Kind, "custom"),
+        ) Error!void {
+            switch (effect) {
+                .color => {}, // Clay can emit a custom color with no drawing operation.
+                .shimmer => |shine| try shine.draw(p, frame, item),
+                .popup_shadow => |shadow| try popup_shadow.paint(p, frame, item, shadow),
+            }
+        }
     };
 }
 
