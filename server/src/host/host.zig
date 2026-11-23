@@ -192,6 +192,7 @@ pub const Config = struct {
     /// Real paths; a project there is refused (`project.check_root`).
     home: []const u8 = "",
     state_root: []const u8 = "",
+    settings_file: []const u8 = "",
     /// The client author's name (USER).
     user: []const u8 = "local",
     /// Event bytes queued for one client before it resyncs.
@@ -1416,6 +1417,46 @@ test "host: the working folder is the real path of a folder below the root; .. a
     );
 }
 
+/// An unset, unreadable or invalid preference leaves the runner's own default in use.
+fn default_driver(gpa: std.mem.Allocator, io: std.Io, file: []const u8) ?Backend {
+    if (file.len == 0) return null;
+    const settings = @import("../settings/files.zig");
+    const layers = @import("../settings/layers.zig");
+    var storage: std.heap.ArenaAllocator = .init(gpa);
+    defer storage.deinit();
+    const read = settings.read_layer(storage.allocator(), io, .cwd(), file) catch |err| {
+        std.log.warn("Cannot read the default session driver: {t}", .{err});
+        return null;
+    };
+    const text = layers.plain_string(read.values.get("driver") orelse return null) orelse
+        return null;
+    return switch (std.meta.stringToEnum(Backend, text) orelse return null) {
+        .ymir, .@"claude-code" => |backend| backend,
+        .fake => null,
+    };
+}
+
+test "host: the default driver comes from the global settings file for each create" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try temp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = "{}" });
+    const file = try temp.dir.realPathFileAlloc(io, "settings.json", gpa);
+    defer gpa.free(file);
+    try std.testing.expectEqual(null, default_driver(gpa, io, file));
+    try temp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{ driver: 'claude-code' }",
+    });
+    try std.testing.expectEqual(.@"claude-code", default_driver(gpa, io, file).?);
+    try temp.dir.writeFile(io, .{
+        .sub_path = "settings.json",
+        .data = "{ driver: 'fake' }",
+    });
+    try std.testing.expectEqual(null, default_driver(gpa, io, file));
+}
+
 /// session/create {project | root, backend, title}: a new session id; its runner starts now and
 /// makes session.db. A title that is not empty goes to the index row and to the runner as a
 /// session/update. The settings param is not applied here.
@@ -1440,6 +1481,7 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
             h.projects.items.len == 1)) continue;
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
+        if (backend == null) backend = default_driver(h.gpa, h.io, h.config.settings_file);
         const slot = runners.runner_for(
             h,
             @intCast(index),

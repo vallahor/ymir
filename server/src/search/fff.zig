@@ -286,6 +286,14 @@ pub fn candidates(arena: Allocator, io: Io, places: Places) error{OutOfMemory}![
 /// The library of the installed version that `<folder>/current` names; null: none, or a
 /// version name that is not one path part.
 fn installed_path(arena: Allocator, io: Io, folder: []const u8) error{OutOfMemory}!?[]const u8 {
+    const marker = try read_marker(arena, io, folder);
+    if (marker.current.len == 0) return null;
+    return try std.fs.path.join(arena, &.{ folder, marker.current, LIBRARY_NAME });
+}
+
+pub const Marker = struct { current: []const u8 = "", previous: []const u8 = "" };
+
+pub fn read_marker(arena: Allocator, io: Io, folder: []const u8) Allocator.Error!Marker {
     const current_path = try std.fs.path.join(arena, &.{ folder, "current" });
     const data = Io.Dir.cwd().readFileAlloc(
         io,
@@ -294,18 +302,26 @@ fn installed_path(arena: Allocator, io: Io, folder: []const u8) error{OutOfMemor
         .limited(CURRENT_BYTES_MAX),
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => return .{},
     };
-    const first = std.mem.trim(u8, std.mem.sliceTo(data, '\n'), " \t\r");
-    if (!version_name(first)) return null;
-    return try std.fs.path.join(arena, &.{ folder, first, LIBRARY_NAME });
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, data, " \t\r\n"), '\n');
+    const current = std.mem.trim(u8, lines.next() orelse "", " \t\r");
+    const previous = std.mem.trim(u8, lines.next() orelse "", " \t\r");
+    if (!version_name(current)) return .{};
+    return .{ .current = current, .previous = if (version_name(previous)) previous else "" };
 }
 
-/// A version folder name: not empty, no separator, not a dot name.
-fn version_name(text: []const u8) bool {
-    if (text.len == 0 or text.len > 64) return false;
+pub const VERSION_BYTES_MAX = 64;
+
+/// A version folder name: one path component on every system.
+pub fn version_name(text: []const u8) bool {
+    if (text.len == 0 or text.len > VERSION_BYTES_MAX) return false;
     if (text[0] == '.') return false;
-    return std.mem.findAny(u8, text, "/\\:") == null;
+    for (text) |byte| switch (byte) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.', '+' => {},
+        else => return false,
+    };
+    return !std.mem.endsWith(u8, text, ".");
 }
 
 pub const Loaded = struct { library: Library, path: []const u8 };

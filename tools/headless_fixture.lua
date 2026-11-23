@@ -226,6 +226,14 @@ function builders.sidebar_dots(fx)
   session(fx, "ccc", "2026-01-04T10:00:00.000Z", { "user", "scratch one" })
 end
 
+-- Keep the owner in the second sidebar row, where the menu scripts right-click it.
+function builders.worker_menu(fx)
+  session(fx, "aaa", "2026-01-01T10:00:00.000Z", { "user", "alpha one" })
+  session(fx, "aab", "2026-01-02T10:00:00.000Z", { "user", "alpha two" })
+  event(fx.sessions[1], "worker.updated", nil, nil, nil,
+    { session = "yw_menu_1", state = "running" })
+end
+
 -- Projects projA (alpha one, two) and projB (beta one); the launch folder has no session.
 function builders.sidebar_menus(fx)
   for _, dir in ipairs({ "projA", "projB" }) do mkdir(fx, dir) end
@@ -332,6 +340,17 @@ function builders.mention_nav(fx)
   write(fx, "launch/other.lua", "function same_target() end\n")
 end
 
+-- Give the script enough text to use the large-paste path, regardless of where it runs.
+function builders.large_paste(fx, script)
+  local folder = path.join(path.dir(path.dir(arg[0])), "ui/gui/testdata/headless")
+  local source = assert(fs.read(path.join(folder, script .. ".txt")))
+  local file = source:match("\npaste file (src/[%w_]+%.[%w]+)%s")
+  if not file then die("no paste file in " .. script) end
+  local lines = {}
+  for line = 1, 240 do lines[line] = ("Paste fixture line %03d.\n"):format(line) end
+  write(fx, path.join("launch", file), table.concat(lines))
+end
+
 -- Three sessions in an order other than their creation, one titled, for fixture_sessions.txt:
 -- the newest is listed first, and a title event names a session.
 function builders.fixture_sessions(fx)
@@ -342,11 +361,63 @@ function builders.fixture_sessions(fx)
     { "user", "a middle prompt", "title", "The titled middle" })
 end
 
+-- The server's model lists, read from its sources so that the fixture shows the real catalogs:
+-- Claude Code's models (runner/claude.zig MODELS) and the Claude subscription's
+-- (providers/descriptor.zig CATALOG).
+local REPO = path.dir(path.dir(arg[0]))
+
+local function source_of(relative)
+  local text = fs.read(path.join(REPO, relative))
+  if not text then die("cannot read " .. relative) end
+  return text
+end
+
+local function claude_code_models()
+  local text = source_of("server/src/runner/claude.zig")
+  local provider = text:match('pub const PROVIDER = "([^"]+)";')
+  local block = text:match("pub const MODELS = %[_%]agent_module%.Model{(.-)\n};")
+  if not provider or not block then die("no MODELS in claude.zig") end
+  local models = {}
+  for id, name in block:gmatch('%.id = "([^"]+)",%s*%.name = "([^"]+)"') do
+    models[#models + 1] = { provider = provider, id = id, name = name }
+  end
+  if #models == 0 then die("no models in claude.zig MODELS") end
+  return models
+end
+
+local function subscription_models()
+  local text = source_of("server/src/providers/descriptor.zig")
+  local models = {}
+  local listed = 'listed%("claude%-subscription", "([^"]+)", "([^"]+)", ([%d_]+)%)'
+  for id, name, window in text:gmatch(listed) do
+    models[#models + 1] = { provider = "claude-subscription", id = id, name = name,
+      context_window = math.tointeger(tonumber((window:gsub("_", "")))) }
+  end
+  if #models == 0 then die("no claude-subscription models in descriptor.zig CATALOG") end
+  return models
+end
+
+-- A cold Claude Code launch session (`--backends`, ui/gui/headless_run.zig Backends): it lists
+-- Claude Code's and the subscription's models; a subscription pick moves it to the native agent,
+-- whose fake transport opens with "Fake Model" and lists the subscription's models.
+function builders.claude_subscription(fx)
+  local subscription = subscription_models()
+  local fake = { provider = "fake", id = "Fake Model", name = "Fake Model" }
+  local native = { fake }
+  for _, model in ipairs(subscription) do native[#native + 1] = model end
+  local file = path.join(fx.base, "backends.json")
+  local ok, err = fs.write(file, json.encode({ claude_code = claude_code_models(),
+    subscription = subscription, native = native, native_model = fake }))
+  if not ok then die(tostring(err)) end
+  fx.args[#fx.args + 1] = "--backends"
+  fx.args[#fx.args + 1] = file
+end
+
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
-    "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave",
-    "menu_covers" },
+    "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
+  worker_menu = { "menu_covers", "dismiss_workers" },
   sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
   btw = { "btw", "btw_mode", "oracle", "tabs_follow", "queue_images_btw",
@@ -358,7 +429,9 @@ local USES = {
   rail_long = { "rail_long" },
   sidebar_fold_height = { "sidebar_fold_height" },
   mention_nav = { "mention_nav" },
+  large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
+  claude_subscription = { "claude_subscription_models" },
 }
 
 local builder_of = {}
@@ -382,7 +455,7 @@ local function build(script, base)
   assert(fs.mkdir(fx.home))
   assert(fs.mkdir(fx.tmp))
   mkdir(fx, "launch")
-  builders[builder](fx)
+  builders[builder](fx, script)
   local sessions = {}
   for _, s in ipairs(fx.sessions) do sessions[#sessions + 1] = s end
   table.sort(sessions, function(a, b)

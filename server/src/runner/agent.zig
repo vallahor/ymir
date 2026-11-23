@@ -231,6 +231,26 @@ pub const TrustSink = struct {
     }
 };
 
+/// Where the runner moves a claude-code session to ymir's agent: before the session's first
+/// turn, when the user picks a Claude subscription model. `none`: the session cannot move (a
+/// worker run or an oracle).
+pub const BackendSink = struct {
+    context: ?*anyopaque = null,
+    to_ymir_fn: ?*const fn (context: ?*anyopaque) void = null,
+
+    pub const none: BackendSink = .{};
+
+    pub fn can_move(sink: BackendSink) bool {
+        return sink.to_ymir_fn != null;
+    }
+
+    /// The session's turns run on ymir's agent from now on; the idle claude child ends.
+    pub fn to_ymir(sink: BackendSink) void {
+        const to_ymir_fn = sink.to_ymir_fn.?;
+        to_ymir_fn(sink.context);
+    }
+};
+
 /// A tool call as the model makes it.
 pub const ToolCall = struct {
     id: []const u8,

@@ -25,13 +25,22 @@ pub const View = struct {
     session: Id,
     visited: bool = false,
     order: std.ArrayList(Tab) = .empty,
+    dismissed: @import("worker_tabs.zig").Dismissals = .{},
+
+    pub fn deinit(view: *View, gpa: Allocator) void {
+        view.order.deinit(gpa);
+        view.dismissed.deinit(gpa);
+    }
 
     pub fn keep(view: *View, gpa: Allocator, tabs: *const Tabs) Allocator.Error!void {
         try view.order.ensureTotalCapacity(gpa, tabs.open_count);
         view.order.clearRetainingCapacity();
         for (0..tabs.open_count) |i| {
             const id = tabs.session_id(tabs.index_at(@intCast(i)));
-            view.order.appendAssumeCapacity(.{ .id = .of(id), .pinned = tabs.pinned[i] });
+            view.order.appendAssumeCapacity(.{
+                .id = .of(id),
+                .pinned = tabs.is_pinned(@intCast(i)),
+            });
         }
     }
 };

@@ -1456,7 +1456,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         }
     }
     const message_count = view.line_count();
-    const running = timeline.turn_status == .running;
+    const running = timeline.busy();
     if (running != (view.working_since_ms != null)) view.invalidate_offset(message_count);
     if (running) {
         if (view.working_since_ms == null) view.working_since_ms = ctx.now_ms;
@@ -1668,8 +1668,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         const since = view.working_since_ms.?;
         const elapsed = ctx.now_ms -| since;
         var buffer: [64]u8 = undefined;
-        const caption = std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch
-            unreachable;
+        const caption = if (timeline.running_compactions > 0)
+            "Compacting context"
+        else
+            std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch unreachable;
         if (cells) {
             _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
         } else {

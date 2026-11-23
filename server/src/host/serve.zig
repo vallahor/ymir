@@ -249,6 +249,7 @@ pub fn run(
         .build = @import("build_options").build_id,
         .home = home_real,
         .state_root = state_real,
+        .settings_file = layout.settings_file,
         .user = init.environ_map.get("USER") orelse "local",
         .out_limit = out_limit,
         .idle_exit_ns = idle_ns,

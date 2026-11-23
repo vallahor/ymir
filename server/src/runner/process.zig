@@ -1151,6 +1151,8 @@ pub fn run(
             if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "",
             worker_run != null,
         ),
+        // A worker run and an oracle keep the backend of their source.
+        .backend_sink = if (prompt_role == .main) backend_agent.backend_sink() else .none,
         .home = folders.home,
         .limit = if (worker_run == null) limit_route.hook() else null,
         .shells = session_tools.harness.shells(),
