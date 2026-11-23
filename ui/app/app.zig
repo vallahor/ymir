@@ -848,11 +848,13 @@ pub const App = struct {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
         if (app.diff.launcher != .closed) {
-            const tag = if (app.diff.launcher == .center) "center_plus" else "surf_plus";
-            app.launcher_button = if (app.diff.launcher == .worker)
-                app.diff.worker_menu_owner
-            else
-                ctx.find_tag(tag) orelse .none;
+            app.launcher_button = switch (app.diff.launcher) {
+                .center => ctx.find_tag("center_plus") orelse .none,
+                .right => ctx.find_tag("surf_plus") orelse .none,
+                .worker => app.diff.worker_menu_owner,
+                .session => app.launcher_button,
+                .closed => unreachable,
+            };
             app.launcher_menu = ctx.find_tag("view_menu") orelse .none;
             if (app.launcher_menu == .none) app.diff.launcher = .closed;
         }
@@ -1315,7 +1317,10 @@ pub const App = struct {
             switch (event.data) {
                 .key => |key| {
                     if (!key.mods.is_none()) continue;
-                    if (app.diff.launcher == .worker and key.code != .escape) continue;
+                    switch (app.diff.launcher) {
+                        .worker, .session => if (key.code != .escape) continue,
+                        else => {},
+                    }
                     ctx.handle(event, @src());
                     if (key.action != .press) continue;
                     if (key.code == .enter or (key.code == .codepoint and key.codepoint == 'd')) {
