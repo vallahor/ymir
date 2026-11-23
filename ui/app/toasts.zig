@@ -222,7 +222,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                 .radius = .round,
                 .align_y = .center,
             };
-        _ = try ymui.box_begin(ctx, @src(), card);
+        const card_id = try ymui.box_begin(ctx, @src(), card);
         try ymui.toast_card.message(ctx, @src(), toast.text());
         const button_text: ?[]const u8 = switch (toast.kind) {
             .failure => if (toast.copied) "Copied" else "Copy",
@@ -241,13 +241,13 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                 }
             }
         }
-        // The close's own box holds its tooltip, as the reference's "Dismiss".
-        const close = try ymui.row_begin(ctx, @src(), .{ .height = .grow });
-        if (try ymui.toast_card.button(ctx, @src(), .close, "toast_x")) {
+        // The close takes the reference's "Dismiss" tooltip on its own id: a box around it
+        // would change the layout of the card.
+        const close_src = @src();
+        if (try ymui.toast_card.button(ctx, close_src, .close, "toast_x")) {
             removed = at;
         }
-        ymui.row_end(ctx);
-        try ymui.tooltip(ctx, close, "Dismiss", .above);
+        try ymui.tooltip(ctx, ymui.id.make(card_id, close_src, .none), "Dismiss", .above);
         ymui.box_end(ctx);
     }
     ymui.layer_end(ctx);
