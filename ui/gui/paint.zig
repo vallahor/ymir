@@ -110,7 +110,8 @@ pub fn utf8_prefix(text: []const u8, bytes_max: usize) []const u8 {
 }
 
 /// The text measure in logical pixels: one line of the role's font at the physical size, and
-/// the role's leading. Keep the fractional pen for adjacent styled spans.
+/// the role's leading. The measure cache stores the pen, not a snapped label width. A whole
+/// label snaps once in Context; wrapping, kerning and adjacent styled spans need raw advances.
 pub fn measure(fonts: *const font.Fonts, role: TextRole, text: []const u8, scale: Scale) Size {
     return measure_label(fonts, .{ .role = role }, text, scale);
 }
@@ -452,8 +453,7 @@ pub fn Painter(comptime Backend: type) type {
         }
 
         /// The text starts at the box's left edge and its line sits in the middle of the box.
-        /// A bold mark on a role whose face is not bold draws twice, one physical pixel apart,
-        /// so the measure (by the role) stays right.
+        /// Weight comes from the measured role face. Never widen ink by repeating a glyph.
         pub fn text(
             p: *P,
             frame: *const Frame,
@@ -463,8 +463,6 @@ pub fn Painter(comptime Backend: type) type {
             const data = frame.user_data(command);
             const role: TextRole = if (data) |item| item.role else .ui;
             const fonts = p.resources.fonts;
-            const bold_mark = if (data) |item| item.mods.bold else false;
-            const twice = bold_mark and fonts.roles.get(role).face != .sans_bold;
             const bytes = frame.bytes(payload.text);
             if (bytes.len == 0 or payload.color.a == 0) return;
             if (data) |item| if (item.icon != .none) {
@@ -530,12 +528,6 @@ pub fn Painter(comptime Backend: type) type {
                     .height = entry.area.height,
                 };
                 try p.backend.image(entry.area, target, payload.color);
-                if (twice) try p.backend.image(entry.area, .{
-                    .x = target.x + 1,
-                    .y = target.y,
-                    .width = target.width,
-                    .height = target.height,
-                }, payload.color);
             }
             if (data) |item| {
                 const box = pixel_rect(command.box, p.scale.density);

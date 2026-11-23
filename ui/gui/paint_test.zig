@@ -166,8 +166,7 @@ test "gui paint: each command kind at density 2, in the frame's order" {
     defer recorder.deinit();
     recorder.images = false;
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
-    // The texts are images, counted here: "hi", the bold-marked "b" twice (one pixel apart)
-    // and the close icon (not its fallback text).
+    // Each letter, including the bold-marked one, draws once. The icon replaces its text.
     try std.testing.expectEqualStrings(
         \\fill 2,4 20x10 #ff0000ff
         \\fill 0,0 20x4 #ffffffff
@@ -181,11 +180,7 @@ test "gui paint: each command kind at density 2, in the frame's order" {
         \\fill 10,10 2x20 #ff0000ff
         \\
     , recorder.written());
-    try std.testing.expectEqual(5, recorder.image_count);
-    const bold = recorder.targets.items[2];
-    const bold_again = recorder.targets.items[3];
-    try std.testing.expectEqual(bold.x + 1, bold_again.x);
-    try std.testing.expectEqual(bold.y, bold_again.y);
+    try std.testing.expectEqual(4, recorder.image_count);
 }
 
 test "gui paint: a two-device-pixel bar uses its field font inside the full IME slot" {
@@ -572,6 +567,40 @@ test "gui paint: each glyph starts where the measure of the text before it ends"
     // Kerned pairs, a symbol shape and tofu boxes.
     try expect_parity(1, .ui, "AVA To Wave ⌕ ◐ ⠋ \u{e000}日");
     try expect_parity(2, .bold, "AVA To Wave");
+}
+
+test "gui paint: each role draws one marked glyph on its measured cap baseline" {
+    const box: ymui.metrics.Rect = .{ .x = 2, .y = 4.25, .width = 30, .height = 27.5 };
+    var f: Fixture = try .init();
+    defer f.deinit();
+    for (std.enums.values(ymui.metrics.TextRole)) |role| {
+        for ([_]f32{ 1, 2 }) |d| {
+            const sized = f.fonts.sized(role, d);
+            const expected_face: font.Face = switch (role) {
+                .bold, .h1, .h2, .h3 => .sans_bold,
+                .ui, .small => .sans,
+                .medium => .sans_medium,
+                .mono => .mono,
+            };
+            try std.testing.expectEqual(expected_face, sized.face);
+            const frame: Frame = .{
+                .metrics = .pixels(.{ .width = 80, .height = 60 }, 1),
+                .commands = &.{.{ .box = box, .data = @fromBackingInt(0), .kind = .{
+                    .text = .{ .text = .{ .start = 0, .len = 1 }, .color = WHITE },
+                } }},
+                .data = &.{.{ .role = role, .mods = .{ .bold = true } }},
+                .text = "H",
+            };
+            var r: Recorder = .init();
+            defer r.deinit();
+            try paint.paint(&frame, &r, f.resources(), scale_of(d), CLEAR);
+            try std.testing.expectEqual(1, r.image_count);
+            const glyph = f.fonts.glyph(sized.face, 'H');
+            const image = f.atlas.glyph_at(&f.fonts, glyph, sized.pixels, font.GlyphPen.at(box.x * d));
+            const baseline = @floor(box.y * d + (box.height * d + sized.cap) / 2 + 0.01);
+            try std.testing.expectEqual(@as(i32, @intFromFloat(baseline)), r.targets.items[0].y - image.entry.offset_y);
+        }
+    }
 }
 
 test "gui paint: Diff label uses its declared icon size inside a larger box" {
