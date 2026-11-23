@@ -3,6 +3,10 @@
 //! a "no key" mark when the agent cannot run it), the security mode, the context tokens and the
 //! cost.
 
+test {
+    _ = @import("status_cost_test.zig");
+}
+
 const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
@@ -212,7 +216,7 @@ pub const Status = struct {
     output: i64 = 0,
     /// No live quota window is sent by the host yet.
     weekly_percent: ?u8 = null,
-    cost: f64 = 0,
+    cost: ?f64 = null,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
     /// The kind of front end: it gives the themes it lists and its default theme.
@@ -294,13 +298,21 @@ pub const Status = struct {
         status.output = stats.output;
         status.context_tokens = stats.context_tokens;
         status.context_window = stats.context_window;
-        status.cost = stats.cost;
+        // A zero subtotal does not price calls the agent could not account for.
+        const priced = if (stats.cost_accounting) |account| account.unknown == 0 else false;
+        status.cost = known_cost(stats.cost, priced);
     }
 
     pub fn update_stats(status: *Status, stats: wire.StatsUpdatedData) void {
         status.context_tokens = stats.context_tokens;
         status.context_window = stats.context_window;
-        status.cost = stats.cost;
+        status.cost = known_cost(stats.cost, true);
+    }
+
+    fn known_cost(cost: ?f64, zero_known: bool) ?f64 {
+        const amount = cost orelse return null;
+        if (amount > 0 or (amount == 0 and zero_known)) return amount;
+        return null;
     }
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
@@ -359,9 +371,9 @@ pub const Status = struct {
             part.key = .{ .number = @intCast(index) };
             _ = try ymui.label(ctx, @src(), w.buffered(), part);
         }
-        if (status.cost > 0) {
+        if (status.cost) |amount| {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
-            const cost = std.mem.print(&buffer, "${d:.2}", .{status.cost}) catch "$?";
+            const cost = std.mem.print(&buffer, "${d:.2}", .{amount}) catch "$?";
             _ = try ymui.label(ctx, @src(), cost, small);
         }
         _ = try ymui.label(ctx, @src(), "…", small);
