@@ -459,7 +459,10 @@ pub const App = struct {
 
     /// Admit the destination before subscribing. Otherwise a full parked store could leave
     /// the open session with pending steers but nowhere to recover their text on exit.
-    pub fn reserve_session(app: *App, id: []const u8) (queue_file.Error || error{SessionIdTooLong})!void {
+    pub fn reserve_session(
+        app: *App,
+        id: []const u8,
+    ) (queue_file.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         const protect = app.pending.count != 0 or app.shell_item_len != 0;
         _ = try app.queues.reserve(app.gpa, id, if (protect) app.current() else null);
@@ -1127,7 +1130,10 @@ pub const App = struct {
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
         const steers = try app.pending.prepare(app.gpa, ctx, center.width);
-        const restore = if (local) |q| q.recovered.items.len != 0 or q.hold.kind != .none else false;
+        const restore = if (local) |q|
+            q.recovered.items.len != 0 or q.hold.kind != .none
+        else
+            false;
         const room = center.timeline_lines -| center.flow_lines;
         const available = room / 2;
         const recover_lines: u16 = @intFromBool(restore and available > 0);
@@ -1154,26 +1160,41 @@ pub const App = struct {
                 if (q.hold.kind != .none) {
                     const hint = switch (q.hold.kind) {
                         .gap => "Queue history incomplete. Review last known text before sending",
-                        .clear => "Clear unconfirmed. Unseen rows may be missing. Review last known text",
+                        .clear => "Clear unconfirmed. Unseen rows may be missing. " ++
+                            "Review last known text",
                         .cancel => "Withdrawal unconfirmed. Check host history; recover saved text",
                         .send => "Delivery unconfirmed. Check host history; recover saved text",
                         .none => unreachable,
                     };
-                    if (try queue_file.keyed_control(ctx, @src(), .{ .text = session }, hint, "queue_review")) {
+                    const key: ymui.id.Key = .{ .text = session };
+                    if (try queue_file.keyed_control(ctx, @src(), key, hint, "queue_review")) {
                         if (app.composer.editing == .none) {
                             app.composer.restore(&q.hold.bytes, &q.hold.continuing);
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
                         ctx.refresh(@src());
                     }
-                } else if (try queue_file.keyed_control(ctx, @src(), .{ .text = session }, "Restore more text", "queue_restore")) {
-                    if (app.composer.editing == .none) app.composer.restore(&q.recovered, &q.continuation);
+                } else if (try queue_file.keyed_control(
+                    ctx,
+                    @src(),
+                    .{ .text = session },
+                    "Restore more text",
+                    "queue_restore",
+                )) {
+                    if (app.composer.editing == .none) {
+                        app.composer.restore(&q.recovered, &q.continuation);
+                    }
                     ctx.refresh(@src());
                 }
             }
-            if (q.due and !q.needs_snapshot and q.hold.kind == .none and !app.turn_running() and q.count != 0 and popup == .none and
-                app.composer.editing == .none and !app.command_running())
-                app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
+            if (q.due and !q.needs_snapshot and q.hold.kind == .none and !app.turn_running() and
+                q.count != 0 and popup == .none and app.composer.editing == .none and
+                !app.command_running())
+                app.ask(.{ .queue_action = .{
+                    .source = .local,
+                    .key = q.keys[0],
+                    .kind = .send,
+                } });
         }
         if (pixels) {
             ymui.column_end(ctx);
@@ -1260,7 +1281,11 @@ pub const App = struct {
                 mods.shift = false;
                 if (!mods.is_command()) continue;
                 if (std.mem.trim(u8, app.composer.text(), " \t\r\n").len != 0) continue;
-                app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
+                app.ask(.{ .queue_action = .{
+                    .source = .local,
+                    .key = q.keys[0],
+                    .kind = .send,
+                } });
             } else continue;
             ctx.handle(event, @src());
             ctx.refresh(@src());

@@ -52,7 +52,7 @@ pub const Menu = struct {
                     } else {
                         if (mouse.button != .right or menu.field == .none) continue;
                         const target = ctx.target_of(menu.field) orelse continue;
-                        if (ctx.match(event, target) != .yes) continue;
+                        if (ctx.match(event, target, @src()) != .yes) continue;
                         ctx.focus = menu.field;
                         menu.open = true;
                         ctx.handle(event, @src());

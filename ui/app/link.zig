@@ -108,7 +108,11 @@ pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u
 fn report(app: *App, client: *const Client, action: []const u8, err: Error) LinkError!void {
     switch (err) {
         error.Closed, error.NotConnected => |lost| return lost,
-        error.QueueSessionsFull => app.composer.set_notice(.failure, "All queue slots are in use. Open a queued session and recover or remove its rows.", .{}),
+        error.QueueSessionsFull => app.composer.set_notice(
+            .failure,
+            "All queue slots are in use. Open a queued session and recover or remove its rows.",
+            .{},
+        ),
         error.Remote => {
             const remote = &client.last_error;
             const method = if (remote.method) |called| @tagName(called) else action;
@@ -684,7 +688,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     const before = app.timeline.revision;
     const change = try app.timeline.apply(scratch, event);
-    if (change == .applied and (event.type == .@"item.started" or event.type == .@"item.completed")) {
+    const item_event = event.type == .@"item.started" or event.type == .@"item.completed";
+    if (change == .applied and item_event) {
         if (event.item) |item| app.pending.delivered(item);
     }
     if (change == .applied and event.type == .@"turn.completed") {
@@ -759,7 +764,8 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     switch (event.type) {
         .@"queue.updated" => {
             if ((event.seq orelse return .ignored) < slot.pending.floor_seq) return .ignored;
-            const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse return .ignored;
+            const rows = decode([]const wire.QueueEntry, scratch, event.data) orelse
+                return .ignored;
             try slot.pending.load(app.gpa, rows);
             q.awaiting_steer = false;
         },
@@ -768,14 +774,19 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
         .@"item.started", .@"item.completed" => {
             const item = event.item orelse return .ignored;
             slot.pending.delivered(item);
-            if (event.type == .@"item.completed" and std.mem.eql(u8, slot.shell[0..slot.shell_len], item))
-                q.due = true;
+            const shell = slot.shell[0..slot.shell_len];
+            if (event.type == .@"item.completed" and std.mem.eql(u8, shell, item)) q.due = true;
         },
         .@"status.updated" => {
-            const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse return .ignored;
+            const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse
+                return .ignored;
             if (status.busy or status.@"x-ymir/exit" == null) return .ignored;
             queue_link.recover_parked(app.gpa, q, &slot.pending) catch |err| {
-                app.composer.set_notice(.failure, "Recovery held in {s}: {t}", .{ event.session, err });
+                app.composer.set_notice(
+                    .failure,
+                    "Recovery held in {s}: {t}",
+                    .{ event.session, err },
+                );
             };
         },
         .resync => {
@@ -825,7 +836,8 @@ pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !v
         const active = if (app.current()) |id| std.mem.eql(u8, slot.session(), id) else false;
         const pending = if (active) app.pending.count else slot.pending.count;
         const q = &slot.queue;
-        if (slot.watching or pending != 0 or q.awaiting_steer or q.count != 0 or q.hold.kind != .none) {
+        const busy = q.awaiting_steer or q.count != 0 or q.hold.kind != .none;
+        if (slot.watching or pending != 0 or busy) {
             q.needs_snapshot = true;
             q.due = false;
             if (active) slot.last_seq = app.timeline.last_seq;

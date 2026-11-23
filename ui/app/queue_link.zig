@@ -48,7 +48,9 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     const index = q.find(key) orelse return;
     try q.replace(app.gpa, index, app.composer.text());
     app.composer.end_edit();
-    if (editor == .steer and app.turn_running()) try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
+    if (editor == .steer and app.turn_running()) {
+        try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
+    }
 }
 
 fn send(
@@ -137,7 +139,9 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
     if (mode == .queue and started.queued) {
         _ = q.push(body);
         app.composer.sent(true);
-        try take_raced_prompt(app, client, arena, app.current().?, &app.pending, q, q.count - 1, started.item);
+        const last = q.count - 1;
+        const session = app.current().?;
+        try take_raced_prompt(app, client, arena, session, &app.pending, q, last, started.item);
     } else {
         if (mode == .steer and started.queued) q.awaiting_steer = true;
         app.composer.sent(started.queued);

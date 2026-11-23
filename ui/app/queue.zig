@@ -12,7 +12,8 @@ pub const Source = enum { local, remote };
 pub const Action = struct { source: Source, key: Key, kind: enum { remove, send, back, edit } };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 const Span = struct { at: u32, len: u32 };
-pub const Error = Allocator.Error || error{ InvalidQueue, QueueTooLarge, QueueSessionsFull, CheckDelivery };
+pub const Error = Allocator.Error ||
+    error{ InvalidQueue, QueueTooLarge, QueueSessionsFull, CheckDelivery };
 
 /// When a mutation reply is lost the host may already have applied it. Keep the known
 /// text outside the runnable list until the user checks the session. Never retry on timeout.
@@ -390,11 +391,17 @@ pub const Sessions = struct {
         return s.reserve(gpa, id, null);
     }
 
-    pub fn reserve(s: *Sessions, gpa: Allocator, id: []const u8, protect: ?[]const u8) Error!*Queue {
+    pub fn reserve(
+        s: *Sessions,
+        gpa: Allocator,
+        id: []const u8,
+        protect: ?[]const u8,
+    ) Error!*Queue {
         if (s.find(id)) |q| return q;
         const slot = for (s.slots.items) |*slot| {
             if (protect) |owner| if (std.mem.eql(u8, owner, slot.session())) continue;
-            if (!slot.watching and !slot.queue.awaiting_steer and slot.pending.count == 0 and slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
+            if (!slot.watching and !slot.queue.awaiting_steer and slot.pending.count == 0 and
+                slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
                 slot.queue.hold.kind == .none)
             {
                 slot.queue.reset();

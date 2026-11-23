@@ -46,7 +46,9 @@ pub fn restore(app: *App, state: *const State, project_root: []const u8) Allocat
         const value = screens.markdown.clip_utf8(draft.text, screens.composer.TEXT_BYTES_MAX);
         const room = screens.composer.DRAFTS_BYTES_MAX - value.len;
         if (draft.key.bytes.len == 0 or draft.key.bytes.len > room) continue;
-        try app.composer.put_draft(app.gpa, draft.key.bytes, value, @intCast(@max(0, draft.caret)));
+        const caret: u32 = @intCast(@max(0, draft.caret));
+        // A stored draft has no typed prefix: a leading "!" stays prompt text, not a shell line.
+        try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret, 0);
     }
     app.composer.arrive(app.new_draft_key);
 }
