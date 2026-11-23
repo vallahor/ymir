@@ -48,14 +48,39 @@ const Fixture = struct {
         errdefer fixture.arena_state.deinit();
         const arena = fixture.arena_state.allocator();
         try fixture.tmp.dir.createDirPath(io, "ws/sub");
-        for ([_][]const u8{ "ws/a.fk", "ws/c.fkc", "ws/h.fkh", "ws/s.fks", "ws/p.fkp", "ws/f.fkf", "ws/m.lua", "ws/sub/b.fk" }) |name| {
+        for ([_][]const u8{
+            "ws/a.fk",
+            "ws/c.fkc",
+            "ws/h.fkh",
+            "ws/s.fks",
+            "ws/p.fkp",
+            "ws/f.fkf",
+            "ws/m.lua",
+            "ws/sub/b.fk",
+        }) |name| {
             try fixture.tmp.dir.writeFile(io, .{ .sub_path = name, .data = SOURCE });
         }
-        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/m.lua", .data = "local function alpha()\n  return beta(alpha)\nend\n" });
+        try fixture.tmp.dir.writeFile(
+            io,
+            .{
+                .sub_path = "ws/m.lua",
+                .data = "local function alpha()\n  return beta(alpha)\nend\n",
+            },
+        );
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/sub/fake.json", .data = "{}" });
-        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/z.zig", .data = "fn alpha() void {\n    _ = alpha;\n}\n" });
-        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "ws/h.py", .data = "def alpha():\n    return alpha\n" });
-        const base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        try fixture.tmp.dir.writeFile(
+            io,
+            .{ .sub_path = "ws/z.zig", .data = "fn alpha() void {\n    _ = alpha;\n}\n" },
+        );
+        try fixture.tmp.dir.writeFile(
+            io,
+            .{ .sub_path = "ws/h.py", .data = "def alpha():\n    return alpha\n" },
+        );
+        const base = try paths.real_path(
+            arena,
+            io,
+            try fixture.tmp.dir.realPathFileAlloc(io, ".", arena),
+        );
         fixture.workspace = try std.fs.path.join(arena, &.{ base, "ws" });
         // The build gives a path relative to the build root; the servers start in the workspace.
         const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(io, FAKE_LSP, arena), .{});
@@ -117,8 +142,17 @@ test "lsp client: initialize sends the table's init options; the root comes from
     try expect_contains(answer.text, "fake hover at 0:3 init={\"probe\":7}");
     const arena = fixture.arena_state.allocator();
     const nested = try std.fs.path.join(arena, &.{ fixture.workspace, "sub/b.fk" });
-    const root = try client_module.root_of(arena, testing.io, fixture.workspace, nested, &.{"fake.json"});
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ fixture.workspace, "sub" }), root);
+    const root = try client_module.root_of(
+        arena,
+        testing.io,
+        fixture.workspace,
+        nested,
+        &.{"fake.json"},
+    );
+    try testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ fixture.workspace, "sub" }),
+        root,
+    );
     // A file under another root gets its own server.
     _ = try fixture.ask(.{ .kind = .hover, .path = "sub/b.fk", .symbol = "alpha" });
     try testing.expectEqual(@as(u32, 2), fixture.servers.count());
@@ -129,7 +163,9 @@ test "lsp client: definition, references, hover, symbols and diagnostics" {
     var fixture: Fixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
-    const definition = try fixture.ask(.{ .kind = .definition, .path = "a.fk", .line = 2, .symbol = "alpha" });
+    const definition = try fixture.ask(
+        .{ .kind = .definition, .path = "a.fk", .line = 2, .symbol = "alpha" },
+    );
     try expect_contains(definition.text, "a.fk:1:4: fn alpha() {");
     const references = try fixture.ask(.{ .kind = .references, .path = "a.fk", .symbol = "alpha" });
     try testing.expectEqual(@as(usize, 2), references.items.len);
@@ -171,7 +207,14 @@ test "lsp client: a server that does not answer in time is stopped" {
 }
 
 test "lsp client: the timeouts and diagnostics waits of the doc, and no idle timer" {
-    const options: client_module.Options = .{ .gpa = testing.allocator, .io = testing.io, .clock = undefined, .servers = undefined, .workspace = "/", .path_env = "" };
+    const options: client_module.Options = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = undefined,
+        .servers = undefined,
+        .workspace = "/",
+        .path_env = "",
+    };
     try testing.expectEqual(60 * std.time.ns_per_s, options.init_ns);
     try testing.expectEqual(20 * std.time.ns_per_s, options.request_ns);
     try testing.expectEqual(3 * std.time.ns_per_s, options.push_ns);
@@ -224,11 +267,21 @@ const EmptyCatalog = struct {
         return &.{};
     }
 
-    fn start(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!catalog_module.CallId {
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
         return error.UnknownTool;
     }
 
-    fn wait(_: *anyopaque, _: catalog_module.CallId, _: std.mem.Allocator) error{OutOfMemory}!catalog_module.Result {
+    fn wait(
+        _: *anyopaque,
+        _: catalog_module.CallId,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}!catalog_module.Result {
         unreachable;
     }
 };
@@ -240,16 +293,21 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
     defer fixture.deinit();
     var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
     var empty: EmptyCatalog = .{};
-    var lsp_catalog = try tool_module.LspCatalog.init(testing.allocator, empty.catalog(), &lsp_tool);
+    var lsp_catalog = try tool_module.LspCatalog.init(
+        testing.allocator,
+        empty.catalog(),
+        &lsp_tool,
+    );
     defer lsp_catalog.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, fixture.arena_state.allocator(), lsp_catalog.catalog(),
-        \\local r = lsp{action="references", path="a.fk", symbol="alpha"}
-        \\text(r.source .. " " .. #r.items .. " " .. r.items[2].line .. ":" .. r.items[2].column)
-        \\text(tools.lsp{action="symbols", path="a.fk"})
-        \\local ok, err = pcall(lsp, {action="rename", path="a.fk"})
-        \\text(tostring(ok) .. " " .. tostring(err))
-    , .{ .stop = &stop });
+    const result =
+        try codemode.run(testing.allocator, fixture.arena_state.allocator(), lsp_catalog.catalog(),
+            \\local r = lsp{action="references", path="a.fk", symbol="alpha"}
+            \\text(r.source .. " " .. #r.items .. " " .. r.items[2].line .. ":" .. r.items[2].column)
+            \\text(tools.lsp{action="symbols", path="a.fk"})
+            \\local ok, err = pcall(lsp, {action="rename", path="a.fk"})
+            \\text(tostring(ok) .. " " .. tostring(err))
+        , .{ .stop = &stop });
     try testing.expect(!result.failed);
     try expect_contains(result.text, "server 2 2:8\n");
     try expect_contains(result.text, "a.fk:1: function alpha lines 1-3");
@@ -267,20 +325,38 @@ test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spen
     var disk: DiskTree = .{ .io = testing.io, .root = root };
     var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
-    var scout: scout_tool.Scout = .{ .io = testing.io, .tree = disk.tree(), .finder = finder_state.finder(), .store = null, .session = "", .semantic = lsp_tool.semantic() };
+    var scout: scout_tool.Scout = .{
+        .io = testing.io,
+        .tree = disk.tree(),
+        .finder = finder_state.finder(),
+        .store = null,
+        .session = "",
+        .semantic = lsp_tool.semantic(),
+    };
     const arena = fixture.arena_state.allocator();
     // Confirmed rows: no LSP account line, and no text Odin does not have.
     const semantic = try scout.call(arena,
         \\{"path":"z.zig","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
     try testing.expect(std.mem.find(u8, semantic.text, "[LSP ") == null);
-    try testing.expect(std.mem.find(u8, semantic.text, "References from the language server.") == null);
-    try testing.expect(std.mem.find(u8, semantic.text, "semantic; references the language server resolved") == null);
+    try testing.expect(
+        std.mem.find(u8, semantic.text, "References from the language server.") == null,
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            semantic.text,
+            "semantic; references the language server resolved",
+        ) == null,
+    );
     // No server: the row `[LSP <path>: <status>; <detail>; <recovery>]`, and syntax answers.
     const syntax = try scout.call(arena,
         \\{"path":"m.lua","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(syntax.text, "  [LSP m.lua: unavailable; the language server lua-missing is not installed (ymir-no-such-language-server is not on PATH); read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} after checking Settings → Code checks]\n");
+    try expect_contains(syntax.text, "  [LSP m.lua: unavailable; the language server " ++
+        "lua-missing is not installed (ymir-no-such-language-server is not on PATH); " ++
+        "read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} " ++
+        "after checking Settings → Code checks]\n");
     try expect_contains(syntax.text, "  Uses of function alpha");
     // A server that does not answer: 1 s, then `timeout`.
     const clock = fixture.system.clock();
