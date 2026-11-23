@@ -1037,6 +1037,63 @@ test "Settings text controls: duplicate the selected profile and stack narrow ch
     try testing.expect(first.y + first.height <= second.y);
 }
 
+fn expect_button_insets(
+    screen: *Screen,
+    tag: []const u8,
+    text: []const u8,
+    inset: f32,
+) !void {
+    const frame = &screen.renderer.frame_metrics;
+    const box = try screen.rect(tag);
+    const label = try screen.text_rect(text, box);
+    const measured = screen.renderer.measure_text(.ui, text);
+    const width = frame.text_width(measured.width);
+    const density = frame.density;
+    const epsilon = 0.01;
+    try testing.expectApproxEqAbs(width + 2 * inset, box.width, epsilon);
+    try testing.expectApproxEqAbs(inset * density, (label.x - box.x) * density, epsilon);
+    const right = (box.x + box.width) - (label.x + label.width);
+    try testing.expectApproxEqAbs(inset * density, right * density, epsilon);
+    const id = screen.ctx.find_tag(tag) orelse return error.TagNotFound;
+    const hit = screen.ctx.target_of(id) orelse return error.TagNotFound;
+    try testing.expectEqual(box, hit.box);
+    for (screen.ctx.commands.items) |command| {
+        if (command.kind != .rectangle or command.data == .none) continue;
+        const data = screen.ctx.data.items[@backingInt(command.data)];
+        if (data.id != id) continue;
+        try testing.expectEqual(hit.box, command.box);
+        return;
+    }
+    return error.ButtonFillNotDrawn;
+}
+
+test "Settings text controls: button widths and painted side insets at both densities" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    for ([_]f32{ 1, 2 }) |density| {
+        const wide = ymui.Metrics.pixels(.{ .width = 1400, .height = 1000 }, 1);
+        screen.renderer.frame_metrics = wide.with_density(density);
+        screen.app.settings_window.open_page(.storage);
+        try screen.settle();
+        try screen.renderer.move_to(screen.ctx, "storage_refresh");
+        try screen.settle();
+        try expect_button_insets(&screen, "storage_refresh", "Refresh sizes", 12);
+        screen.app.settings_window.open_page(.workers);
+        try screen.settle();
+        try expect_button_insets(&screen, "worker_profile_duplicate", "Duplicate", 12);
+        const narrow = ymui.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);
+        screen.renderer.frame_metrics = narrow.with_density(density);
+        try screen.settle();
+        try screen.renderer.move_to(screen.ctx, "worker_profile_1");
+        try screen.settle();
+        try expect_button_insets(&screen, "worker_profile_1", "Save Claude", 10);
+        try screen.renderer.move_to(screen.ctx, "worker_profile_3");
+        try screen.settle();
+        try expect_button_insets(&screen, "worker_profile_3", "Fast", 10);
+    }
+}
+
 test "Settings text controls: Storage requests new sizes when Refresh sizes fires" {
     var s: Screen = undefined;
     try s.init();

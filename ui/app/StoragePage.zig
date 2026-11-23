@@ -30,7 +30,7 @@ pub fn draw(page: *StoragePage, ctx: *ymui.Context) ymui.context.Error!void {
         "Text saved for use in prompts.",
         if (sizes) |found| found.pastes else null,
     );
-    if (try ymui.button(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
+    if (try controls.text_button(ctx, @src(), "Refresh sizes", .{ .tag = "storage_refresh" })) {
         page.state = .requested;
         ctx.refresh(@src());
     }

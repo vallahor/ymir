@@ -28,8 +28,9 @@ pub fn draw(profiles: *WorkerProfiles, ctx: *ymui.Context) Error!void {
     try controls.section_header(ctx, @src(), "Worker profiles", .{});
     try profiles.pills(ctx, narrow);
     const selected = @backingInt(profiles.selected);
-    if (try ymui.buttons.button(ctx, @src(), "Duplicate", .{
+    if (try controls.text_button(ctx, @src(), "Duplicate", .{
         .tag = "worker_profile_duplicate",
+        .style = .filled,
         .disabled = config.profiles.items.len == model.PROFILES_MAX,
     })) {
         const next = try model.profile_copy(config, selected);
@@ -53,11 +54,11 @@ fn pills(profiles: *WorkerProfiles, ctx: *ymui.Context, narrow: bool) Error!void
         const index: Index = @fromBackingInt(@as(u8, @intCast(at)));
         var buffer: [32]u8 = undefined;
         const tag = std.mem.print(&buffer, "worker_profile_{d}", .{at}) catch unreachable;
-        if (try ymui.buttons.button(ctx, @src(), profile.name, .{
+        if (try controls.text_button(ctx, @src(), profile.name, .{
             .key = .{ .number = at },
             .tag = tag,
-            .variant = .subtle,
-            .full_width = narrow,
+            .kind = .profile,
+            .size = if (narrow) .medium else .default,
             .on = profiles.selected == index,
         })) {
             profiles.selected = index;
