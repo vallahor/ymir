@@ -37,7 +37,7 @@ const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
 const secret_mask = @import("secret_mask.zig");
 const rewind = @import("rewind.zig");
-const file_undo = @import("file_undo.zig");
+const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 
 const Native = native_module.Native;
@@ -1173,7 +1173,11 @@ const WritingTools = struct {
 const WRITING_BASH = one_call("c1", "bash", "{\\\"command\\\":\\\"printf two > f.txt; printf new > made.txt; rm gone.txt\\\"}");
 
 /// A work tree with f.txt and gone.txt, and its file undo. No git: the test skips.
-fn start_undo(tmp: *testing.TmpDir, arena: std.mem.Allocator, env: *const std.process.Environ.Map) !file_undo.Undo {
+fn start_undo(
+    tmp: *testing.TmpDir,
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+) !Undo {
     const version = std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
     testing.allocator.free(version.stdout);
     testing.allocator.free(version.stderr);
@@ -1183,7 +1187,14 @@ fn start_undo(tmp: *testing.TmpDir, arena: std.mem.Allocator, env: *const std.pr
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "gone.txt", .data = "gone\n" });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     var file_system: paths.FileSystemProbe = .{ .io = testing.io };
-    return file_undo.Undo.init(testing.allocator, testing.io, .{ .worker = false, .oracle = false, .cwd = root, .home = null, .snapshots = null }, file_system.probe(), "s_test", env);
+    return Undo.init(
+        testing.allocator,
+        testing.io,
+        .{ .worker = false, .oracle = false, .cwd = root, .home = null, .snapshots = null },
+        file_system.probe(),
+        "s_test",
+        env,
+    );
 }
 
 fn read_or_none(dir: std.Io.Dir, arena: std.mem.Allocator, name: []const u8) []const u8 {

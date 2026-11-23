@@ -3282,14 +3282,14 @@ fn entry_count(path: []const u8) !u32 {
 
 // File undo: `files/history`, `files/undo` and `/ymir-undo`.
 
-const file_undo = @import("../agent/file_undo.zig");
+const Undo = @import("../agent/file_undo.zig");
 const paths_module = @import("../platform/paths.zig");
 
 /// A runner whose session takes snapshots of the fixture's folder, a repository of its own.
 const UndoSetup = struct {
     env: std.process.Environ.Map,
     file_system: paths_module.FileSystemProbe = .{ .io = testing.io },
-    undo: file_undo.Undo,
+    undo: Undo,
     runner: Runner,
 
     /// Null: no git; the test is skipped.
@@ -3301,7 +3301,13 @@ const UndoSetup = struct {
         setup.env = try testing.environ.createMap(testing.allocator);
         errdefer setup.env.deinit();
         setup.file_system = .{ .io = testing.io };
-        const agent: file_undo.Agent = .{ .worker = false, .oracle = false, .cwd = fixture.root, .home = null, .snapshots = null };
+        const agent: Undo.Agent = .{
+            .worker = false,
+            .oracle = false,
+            .cwd = fixture.root,
+            .home = null,
+            .snapshots = null,
+        };
         setup.undo = try .init(testing.allocator, testing.io, agent, setup.file_system.probe(), "s_1", &setup.env);
         errdefer setup.undo.deinit();
         var options = fixture.options(fixture.root, null);

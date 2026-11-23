@@ -63,7 +63,7 @@ const symbols_module = @import("symbols.zig");
 const grammar_jobs = @import("grammar_jobs.zig");
 const grammars = @import("../syntax/grammars.zig");
 const installer = @import("../syntax/installer.zig");
-const file_undo = @import("../agent/file_undo.zig");
+const Undo = @import("../agent/file_undo.zig");
 const highlight = @import("../syntax/highlight.zig");
 const guard_module = @import("../sandbox/guard.zig");
 
@@ -259,7 +259,7 @@ pub const Options = struct {
     gate: agent_module.Gate = .none,
     /// The agent's file undo (`files/history`, `files/undo`); it outlives the runner. Null:
     /// the session takes no snapshots.
-    undo: ?*file_undo.Undo = null,
+    undo: ?*Undo = null,
     /// The backends of `x-ymir/files/find`; null: the walk alone.
     search: ?*backends.Searcher = null,
     /// Colours the code of the items; null: no item gets highlights.
@@ -454,7 +454,7 @@ pub const Runner = struct {
     limit: ?limit_module.Hook,
     shells: ?*procs_module.Procs,
     gate: agent_module.Gate,
-    undo: ?*file_undo.Undo,
+    undo: ?*Undo,
     search: ?*backends.Searcher,
     highlighter: ?*highlight.Highlighter,
     /// When the streaming agent message is highlighted again.
@@ -3063,17 +3063,21 @@ pub const Runner = struct {
         try runner.reply(message.id, protocol.FilesHistoryResult{ .on = true, .entries = out });
     }
 
-    /// `files/undo`: the newest turn's files go back (see `file_undo.Undo.undo_files`).
+    /// `files/undo`: the newest turn's files go back (see `Undo.undo_files`).
     fn files_undo(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
         const params = try runner.params_of(protocol.FilesUndoParams, arena, message) orelse return;
         if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
-        const request: file_undo.Request = .{ .redo = params.redo, .force = params.force, .files = params.files };
+        const request: Undo.Request = .{
+            .redo = params.redo,
+            .force = params.force,
+            .files = params.files,
+        };
         return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
     }
 
     /// `/ymir-undo [force] [redo] [FILE...]`: `files/undo` with the reply of a `turn/start`.
     fn undo_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, words: []const u8) !void {
-        var request: file_undo.Request = .{};
+        var request: Undo.Request = .{};
         var names: std.ArrayList([]const u8) = .empty;
         var tokens = std.mem.tokenizeAny(u8, words, " \t\r\n");
         while (tokens.next()) |word| {
@@ -3094,13 +3098,23 @@ pub const Runner = struct {
 
     /// Runs an undo between turns; its report goes to the log as a note. An error restores
     /// nothing.
-    fn run_undo(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, request: file_undo.Request, reply_as: UndoReply, author: protocol.Author) !void {
+    fn run_undo(
+        runner: *Runner,
+        arena: std.mem.Allocator,
+        id: codec.Raw,
+        request: Undo.Request,
+        reply_as: UndoReply,
+        author: protocol.Author,
+    ) !void {
         if (runner.busy() or runner.user_command != null) {
             var rpc_error = errors.rpc_error(.conflict, "a turn is running; undo after it ends");
             rpc_error.data.?.reason = .busy;
             return runner.reply_error(id, rpc_error);
         }
-        const outcome: file_undo.Outcome = if (runner.undo) |undo| try undo.undo_files(arena, request) else .off;
+        const outcome: Undo.Outcome = if (runner.undo) |undo| try undo.undo_files(
+            arena,
+            request,
+        ) else .off;
         const done = switch (outcome) {
             .done => |done| done,
             .off => {

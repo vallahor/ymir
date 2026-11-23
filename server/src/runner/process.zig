@@ -49,7 +49,7 @@ const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
 const backends = @import("../search/backends.zig");
 const tools_module = @import("../agent/tools.zig");
-const file_undo = @import("../agent/file_undo.zig");
+const Undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
@@ -643,7 +643,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // File undo: the main session's snapshots on the turn loop's hooks. It outlives the agent,
     // whose task thread calls the hooks.
     const file_system: paths.FileSystemProbe = .{ .io = io };
-    var undo: file_undo.Undo = try .init(gpa, io, .{
+    var undo: Undo = try .init(gpa, io, .{
         .worker = worker_run != null,
         .oracle = worker_run == null and oracle_source_of(arena, root, session_id) != null,
         .cwd = launch,
