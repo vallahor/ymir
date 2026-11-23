@@ -213,14 +213,22 @@ pub fn segmented(
         }
     }
     const frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
-    try element.styled_open(ctx, id, frame, .{ .tag = options.tag, .semantic = .segmented, .accessible_label = options.accessible_label });
+    try element.styled_open(ctx, id, frame, .{
+        .tag = options.tag,
+        .semantic = .segmented,
+        .accessible_label = options.accessible_label,
+    });
     for (options_text, 0..) |text, index| {
         const option_id = try ctx.make_id(src, .{ .number = index });
         const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
         if (option_hit.clicked) selected.* = @intCast(index);
         const chosen = selected.* == index;
         const look = element.resolve(ctx, .segment, .xs, option_hit.states(chosen, options.disabled));
-        try element.styled_open(ctx, option_id, look, .{ .padding = .xs, .semantic = .choice, .accessible_label = text });
+        try element.styled_open(ctx, option_id, look, .{
+            .padding = .xs,
+            .semantic = .choice,
+            .accessible_label = text,
+        });
         _ = try element.label(ctx, src, text, .{ .color = look.text(), .wrap = .none });
         ctx.close();
     }

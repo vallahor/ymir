@@ -561,8 +561,14 @@ fn view_launcher(
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
-fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32, width: f32) Error!bool {
-    const before = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
+fn draw_toolbar(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    pane_width: f32,
+    width: f32,
+) Error!bool {
+    const before: [5]bool = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "diff_toolbar",
         .width = .grow,
@@ -577,7 +583,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32, w
         .clip_x = true,
     });
     const totals = view.totals();
-    const key = view_key.hash(.{
+    const key = view_key.hash(.{ .toolbar = .{
         .width = width,
         .narrow = pane_width <= sizes.narrow,
         .head = view.head(),
@@ -586,7 +592,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32, w
         .added = totals.add,
         .deleted = totals.del,
         .controls = before,
-    });
+    } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the
@@ -641,7 +647,7 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32, w
         return false;
     }
     ymui.row_end(ctx);
-    const after = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
+    const after: [5]bool = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
     return !std.meta.eql(before, after);
 }
 

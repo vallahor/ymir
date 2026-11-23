@@ -74,7 +74,9 @@ pub const Gallery = struct {
 
     pub fn run(gallery: *Gallery, ctx: *Context) Error!void {
         const clock = ctx.options.zone_io;
-        if (gallery.inspection_open and clock == null) ctx.options.zone_io = gallery.inspection_clock;
+        if (gallery.inspection_open and clock == null) {
+            ctx.options.zone_io = gallery.inspection_clock;
+        }
         defer ctx.options.zone_io = clock;
         _ = try component.column_begin(ctx, @src(), .{
             .tag = "gallery",
@@ -248,18 +250,25 @@ pub const Gallery = struct {
             .tag = "retained_rows",
             .rows = lines,
             // In expanded mode the last pair takes three lines; its predecessor takes two.
-            .measured = .{ .last_first = count - @as(u32, if (gallery.compact) lines else 2), .reveal_first = 0 },
+            .measured = .{
+                .last_first = count - @as(u32, if (gallery.compact) lines else 2),
+                .reveal_first = 0,
+            },
         });
         defer scroll.scroll_list_end(ctx);
-        const model: RowModel = .{ .view_id = scroll_window.id, .line = ctx.metrics.line, .compact = gallery.compact };
+        var model: RowModel = .{
+            .view_id = scroll_window.id,
+            .line = ctx.metrics.line,
+            .compact = gallery.compact,
+        };
         const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
         var heights: [lines]f32 = undefined;
-        const window = measured_list.visible(&gallery.row_layouts, .{
+        const window = gallery.row_layouts.visible(.{
             .first = scroll_window.first,
             .count = count,
             .height = lines * model.line,
             .width = @max(0, ctx.metrics.size.width - 2 * padding),
-        }, &heights, model) catch |err| switch (err) {
+        }, &heights, &model.rows) catch |err| switch (err) {
             // Each row takes at least one of four lines and the cache has eight slots.
             error.CacheFull, error.WindowFull => unreachable,
             // An invalid viewport cannot show rows.
@@ -271,13 +280,17 @@ pub const Gallery = struct {
                 .width = .grow,
                 .height = .{ .fixed = height },
             });
-            if (try view.begin(ctx, @src(), model.key(@intCast(index)).generation)) {
+            if (try view.begin(ctx, @src(), model.generation(@intCast(index)))) {
                 defer view.end(ctx);
                 var bytes: [32]u8 = undefined;
-                const title = std.mem.print(&bytes, "Retained row {d}", .{index + 1}) catch unreachable;
+                const title = std.mem.print(&bytes, "Retained row {d}", .{index + 1}) catch
+                    unreachable;
                 _ = try element.label(ctx, @src(), title, .{ .wrap = .none });
                 if (model.detail(@intCast(index))) {
-                    _ = try element.label(ctx, @src(), "Row detail", .{ .color = .muted, .wrap = .none });
+                    _ = try element.label(ctx, @src(), "Row detail", .{
+                        .color = .muted,
+                        .wrap = .none,
+                    });
                 }
             }
             component.column_end(ctx);
@@ -322,6 +335,7 @@ pub const Gallery = struct {
 };
 
 const RowModel = struct {
+    rows: measured_list.Model = .{ .key = key, .measure = measure },
     view_id: @import("id.zig").Id,
     line: f32,
     compact: bool,
@@ -330,12 +344,18 @@ const RowModel = struct {
         return !model.compact and row % 2 == 1;
     }
 
-    pub fn key(model: RowModel, row: u32) measured_list.RowKey {
+    fn generation(model: RowModel, row: u32) u64 {
         const line_bits: u32 = @bitCast(model.line);
-        return .{ .view_id = model.view_id, .row_id = row, .generation = (@as(u64, line_bits) << 1) | @intFromBool(model.detail(row)) };
+        return (@as(u64, line_bits) << 1) | @intFromBool(model.detail(row));
     }
 
-    pub fn measure(model: RowModel, row: u32, _: f32) f32 {
+    fn key(rows: *measured_list.Model, row: u32) measured_list.RowKey {
+        const model: *RowModel = @fieldParentPtr("rows", rows);
+        return .{ .view_id = model.view_id, .row_id = row, .generation = model.generation(row) };
+    }
+
+    fn measure(rows: *measured_list.Model, row: u32, _: f32) f32 {
+        const model: *RowModel = @fieldParentPtr("rows", rows);
         return if (model.detail(row)) 2 * model.line else model.line;
     }
 };

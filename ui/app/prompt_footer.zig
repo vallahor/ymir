@@ -89,7 +89,7 @@ pub fn draw(
     var action: Action = .none;
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
-    const key = view_key.hash(.{
+    const key = view_key.hash(.{ .composer = .{
         .width = width,
         .model = status.model(),
         .mode = status.current[status_file.MODE_SETTING],
@@ -97,7 +97,7 @@ pub fn draw(
         .thinking = @as([]const u8, level orelse ""),
         .running = running,
         .has_text = has_text,
-    });
+    } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         _ = try control(ctx, .attach, .paperclip, "", d, false);

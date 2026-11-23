@@ -519,7 +519,12 @@ pub const Context = struct {
 
     /// Whether `event` goes to `target` (G2). The holder of the capture gets every pointer
     /// event but the wheel, also outside its box.
-    pub fn match(ctx: *const Context, event: *const Event, target: Target, src: SourceLocation) Match {
+    pub fn match(
+        ctx: *const Context,
+        event: *const Event,
+        target: Target,
+        src: SourceLocation,
+    ) Match {
         const reason = ctx.match_event(event, target);
         if (ctx.options.log_match and reason != .yes) {
             log.info("{s}:{d}:{d}: {t} refused by {x}: {t}", .{
@@ -725,7 +730,12 @@ pub const Context = struct {
     /// Asks for one more frame after this one (G5).
     pub fn refresh(ctx: *Context, src: SourceLocation) void {
         ctx.views.mark_live();
-        if (ctx.options.log_refresh) refresh_log.info("frame {d} refresh from {s}:{d}:{d}", .{ ctx.frame_index, src.file, src.line, src.column });
+        if (ctx.options.log_refresh) refresh_log.info("frame {d} refresh from {s}:{d}:{d}", .{
+            ctx.frame_index,
+            src.file,
+            src.line,
+            src.column,
+        });
         if (ctx.refresh_source == null) ctx.refresh_source = src;
     }
 

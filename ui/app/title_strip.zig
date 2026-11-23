@@ -40,13 +40,13 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
         .height = .{ .fixed = sizes.title },
         .align_y = .center,
     });
-    const key = view_key.hash(.{
+    const key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .session = crumbs.session,
         .open = crumbs.session_open,
         .left = panels.shown(.left),
         .right = panels.shown(.right),
-    });
+    } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         try space(ctx, @src(), sizes.title_pad_left);
@@ -61,7 +61,11 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
             // The session's menu comes with the breadcrumb menus.
             _ = try icon_box(ctx, @src(), .more, sizes.chip, false, "session_menu");
         }
-        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow, .align_y = .center });
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_y = .center,
+        });
         try ymui.spacer(ctx, @src(), .none);
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "panel_pair",
@@ -72,7 +76,8 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
             .radius = if (ctx.metrics.unit == .pixel) .group else .round,
             .align_y = .center,
         });
-        if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, panels.shown(.left), "toggle_side")) {
+        const left_shown = panels.shown(.left);
+        if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, left_shown, "toggle_side")) {
             toggled = .left;
         }
         const right_shown = panels.shown(.right);
