@@ -63,6 +63,7 @@ const PROBE_ENTRIES_MAX: u32 = 2048;
 const PROBE_DEPTH_MAX: u32 = 2;
 const PREFERENCES_MAX: u32 = 1024;
 const WORKSPACE_SYMBOL_METHOD = "workspace/symbol";
+const FALLBACK_PATH_BYTES_MAX: u32 = 512;
 const FOLDER_ENTRIES_MAX: u32 = 2048;
 const SymbolView = enum { document, folder_member, symbol_home };
 /// Hover text kept.
@@ -176,6 +177,8 @@ pub const Answer = struct {
     outcome: Outcome = .answered,
     /// Unavailable: why no server answers, in a few words.
     reason: []const u8 = "",
+    /// The file to suggest for syntax-only navigation, on eligible server failures only.
+    fallback_path: []const u8 = "",
 };
 
 pub const Options = struct {
@@ -382,6 +385,10 @@ pub const Client = struct {
                 .failed = true,
                 .outcome = .startup,
                 .reason = if (request.kind == .diagnostics) notes.reason else "",
+                .fallback_path = if (request.kind != .diagnostics and !notes.timed_out)
+                    try client.fallback_file(arena, absolute)
+                else
+                    "",
             };
         };
         const position = if (is_positional(request.kind) and data != null)
@@ -461,6 +468,7 @@ pub const Client = struct {
             next.line = home.line;
             next.column = 0;
             var answer = try client.ask_file(arena, table, next, home.path, .symbol_home, navigation_deadline);
+            answer.fallback_path = "";
             const from = if (request.path.len == 0) "found by name" else try arena.print("not in {s}", .{request.path});
             answer.text = try arena.print("({s} is in {s}:{d}, {s})\n{s}", .{
                 request.symbol, path, home.line, from, answer.text,
@@ -967,7 +975,11 @@ pub const Client = struct {
         return absolute;
     }
 
-    const StartupNotes = struct { text: std.ArrayList(u8) = .empty, reason: []const u8 = "" };
+    const StartupNotes = struct {
+        text: std.ArrayList(u8) = .empty,
+        reason: []const u8 = "",
+        timed_out: bool = false,
+    };
 
     /// The session of (server, root), started and initialized when there is none. Null: it
     /// did not start; `notes` says why. A server that ended since the last call adds a line.
@@ -1033,6 +1045,7 @@ pub const Client = struct {
         const initialized = client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |broken_err| {
+                notes.timed_out = broken_outcome(broken_err) == .timeout;
                 const line = try client.broken(arena, index, broken_err, "initialize", client.options.init_ns);
                 if (try request_failure(arena, broken_err, "initialize", client.options.init_ns)) |cause|
                     notes.reason = try arena.print("{s} did not start: {s}", .{ config.server, cause });
@@ -1047,6 +1060,7 @@ pub const Client = struct {
                 notes.reason = try arena.print("{s} did not start: initialize: {s}", .{ config.server, message });
             },
             .input_closed, .notify_failed => {
+                if (initialized == .notify_failed) notes.timed_out = initialized.notify_failed;
                 client.drop(index);
                 notes.reason = if (initialized == .input_closed)
                     "the server ended (cannot send initialized notification)"
@@ -1058,7 +1072,12 @@ pub const Client = struct {
         return null;
     }
 
-    const Initialize = union(enum) { accepted, rejected: []const u8, input_closed, notify_failed };
+    const Initialize = union(enum) {
+        accepted,
+        rejected: []const u8,
+        input_closed,
+        notify_failed: bool,
+    };
 
     fn initialize(
         client: *Client,
@@ -1093,7 +1112,7 @@ pub const Client = struct {
         client.notify(arena, index, "initialized", "{}", deadline) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Closed => .input_closed,
-            else => .notify_failed,
+            else => |broken_err| .{ .notify_failed = broken_outcome(broken_err) == .timeout },
         };
         return .accepted;
     }
@@ -1136,17 +1155,10 @@ pub const Client = struct {
                     .{json_string(uri)},
                 );
                 const method = METHODS.get(.symbols);
-                const reply = try client.call_reply(
-                    arena,
-                    index,
-                    method,
-                    params,
-                    navigation_deadline,
-                    client.options.request_ns,
-                );
+                const reply = try client.navigation_reply(arena, index, method, params, absolute, navigation_deadline);
                 return switch (reply) {
                     .result => |value| rows.symbols(shown, request.path, value, view),
-                    .rejected => |message| rpc_rejected(arena, method, message),
+                    .failure => |answer| answer,
                 };
             },
             .definition, .references, .hover => {
@@ -1161,17 +1173,10 @@ pub const Client = struct {
                     .{ json_string(uri), position.line, position.character, context },
                 );
                 const method = METHODS.get(request.kind);
-                const reply = try client.call_reply(
-                    arena,
-                    index,
-                    method,
-                    params,
-                    navigation_deadline,
-                    client.options.request_ns,
-                );
+                const reply = try client.navigation_reply(arena, index, method, params, absolute, navigation_deadline);
                 const result = switch (reply) {
                     .result => |value| value,
-                    .rejected => |message| return rpc_rejected(arena, method, message),
+                    .failure => |answer| return answer,
                 };
                 if (request.kind == .hover) {
                     return client.hover_answer(arena, index, .{
@@ -1185,6 +1190,53 @@ pub const Client = struct {
                 return rows.navigation(result, request, config.server, position.line, index, navigation_deadline);
             },
         }
+    }
+
+    const NavigationReply = union(enum) { result: JsonValue, failure: Answer };
+
+    fn navigation_reply(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        absolute: []const u8,
+        deadline: u64,
+    ) Allocator.Error!NavigationReply {
+        const wait_ns = client.options.request_ns;
+        const reply = client.call_reply(arena, index, method, params, deadline, wait_ns) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |broken_err| {
+                const line = try client.broken(arena, index, broken_err, method, wait_ns);
+                const outcome = broken_outcome(broken_err);
+                return .{ .failure = .{
+                    .text = line,
+                    .failed = true,
+                    .outcome = outcome,
+                    .fallback_path = if (outcome == .failed) try client.fallback_file(arena, absolute) else "",
+                } };
+            },
+        };
+        switch (reply) {
+            .result => |value| return .{ .result = value },
+            .rejected => |message| {
+                var answer = try rpc_rejected(arena, method, message);
+                answer.fallback_path = try client.fallback_file(arena, absolute);
+                return .{ .failure = answer };
+            },
+        }
+    }
+
+    fn fallback_file(client: *const Client, arena: Allocator, absolute: []const u8) Allocator.Error![]const u8 {
+        if (absolute.len == 0) return "";
+        const io = client.options.io;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, absolute, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+        if (real.len > FALLBACK_PATH_BYTES_MAX) return "";
+        const info = Io.Dir.cwd().statFile(io, real, .{}) catch return "";
+        return if (info.kind == .file) real else "";
     }
 
     fn sync_failed(

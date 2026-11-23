@@ -93,7 +93,15 @@ pub const LspTool = struct {
             .column = args.column,
             .server = args.server,
         });
-        if (answer.failed) return failure(answer.text);
+        if (answer.failed) {
+            var result = failure(answer.text);
+            if (answer.fallback_path.len > 0) result.nav = try arena.print(
+                "Syntax-only fallback: tools.read{{path={f},outline=true}} (bounded to this file). " ++
+                    "This is not semantic references or passing diagnostics.",
+                .{std.json.fmt(answer.fallback_path, .{})},
+            );
+            return result;
+        }
         const details = if (structured) try std.json.Stringify.valueAlloc(arena, .{
             .text = answer.text,
             .source = @tagName(answer.source),
@@ -225,6 +233,7 @@ pub const LspCatalog = struct {
                 failure("interrupted")
             else
                 try lsp_catalog.tool.call(slot.memory.allocator(), args_json, structured);
+            if (stop.load(.acquire)) slot.result.nav = "";
             slot.used = true;
             return @fromBackingInt(LSP_BIT | @as(u32, @intCast(index)));
         }
@@ -244,6 +253,7 @@ pub const LspCatalog = struct {
             .text = try arena.dupe(u8, slot.result.text),
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
+            .nav = try arena.dupe(u8, slot.result.nav),
         };
     }
 };
