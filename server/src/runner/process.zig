@@ -5732,6 +5732,29 @@ test "runner process: coordination refuses invalid close, worker and wait fields
     try std.testing.expect(!output.failed);
 }
 
+test "runner process: worker filters give the reason for an invalid tree or state" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local function refused(helper, args, want)
+        \\  local ok, line = pcall(helper, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\local tree = 'tree is me (runs you command) or all (your whole session tree)'
+        \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
+        \\refused(workers, {tree='other', state='todo'}, 'worker find: ' .. tree)
+        \\refused(workers, {state='todo'}, 'worker find: ' .. state)
+        \\refused(worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
+        \\local rows, text = workers{tree='', state=''}
+        \\local default_rows, default_text = workers{}
+        \\assert(#rows == #default_rows and text == default_text)
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
+}
+
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

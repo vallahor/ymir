@@ -203,7 +203,7 @@ fn helper_call(
         ),
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
-        .workers => coordination.worker_facts(arena, .workers, args_json),
+        .workers => coordination.worker_facts(arena, .workers, .find, args_json),
         .brief_of, .worker_activity => coordination.worker_look(arena, helper, args_json),
         .done => coordination.done(arena, args_json),
         .decide => coordination.decide(arena, args_json),
@@ -1651,11 +1651,20 @@ fn worker_facts(
     coordination: *Coordination,
     arena: Allocator,
     helper: helpers_module.Helper,
+    action: housekeeping.Action,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    const args = parse_args(housekeeping.Args, arena, args_json) catch |err|
+    const input = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
-    const action = if (helper == .worker) args.action orelse unreachable else .find;
+    const decoded = housekeeping.decode_args(arena, input) catch |err|
+        return bad_args(arena, helper, err);
+    const args = switch (decoded) {
+        .args => |args| args,
+        .refused => |reason| return .{
+            .text = try arena.print("worker {t}: {s}", .{ action, reason }),
+            .failed = true,
+        },
+    };
     return housekeeping.inspect(arena, .{
         .db = coordination.db,
         .io = coordination.io,
@@ -1681,7 +1690,7 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
-    if (args.action != null) return coordination.worker_facts(arena, .worker, args_json);
+    if (args.action) |action| return coordination.worker_facts(arena, .worker, action, args_json);
     const id = if (args.id == .string) args.id.string else "";
     if (args.steer) |body| return coordination.steer_worker(arena, id, body);
     if (id.len == 0) return .{
