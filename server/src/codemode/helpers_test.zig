@@ -1654,6 +1654,24 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
     });
 }
 
+test "codemode helpers: workers help matches the reference" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return signature('workers')",
+        .{ .stop = &stop },
+    );
+    const reference = @embedFile("testdata/workers_help.txt");
+    const expected = try std.mem.replaceOwned(u8, arena, reference, "\n", "");
+    try testing.expectEqualStrings(expected, result.text);
+}
+
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
     const names = [_][]const u8{
         "wait",
@@ -1671,6 +1689,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "transcript",
         "claim",
         "worker",
+        "workers",
         "done",
         "decide",
         "decisions",

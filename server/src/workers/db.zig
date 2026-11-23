@@ -327,6 +327,38 @@ fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) error{OutOfMem
 /// most `limit`, and marks them read and delivered in the same transaction. Replies to the
 /// recipient's own open calls stay unread: `reply_wait` takes them.
 pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, .all);
+}
+
+pub const STEER_PREFIX = "[ymir steer from ";
+const STEER_SQL = "urgent = 1 AND call = 0 AND instr(text, '" ++ STEER_PREFIX ++ "') = 1";
+const MailSelection = enum { all, steer };
+
+/// Waits leave these rows unread. The agent takes them at its next request boundary.
+pub fn steer_pending(db: Db, recipient: []const u8) Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM mail WHERE recipient = ?1 AND read = 0 AND " ++
+        "reply_to = 0 AND " ++ STEER_SQL ++ " LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, recipient);
+    return statement.step();
+}
+
+pub fn steer_take(
+    db: Db,
+    gpa: std.mem.Allocator,
+    recipient: []const u8,
+    limit: u32,
+) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, .steer);
+}
+
+fn take_mail(
+    db: Db,
+    gpa: std.mem.Allocator,
+    recipient: []const u8,
+    limit: u32,
+    comptime selection: MailSelection,
+) Error![]Mail {
     const max = @min(limit, ROWS_MAX);
     try db.begin_immediate();
     var committed = false;
@@ -339,7 +371,10 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
     {
         var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient " ++
             "= ?1 AND read = 0 AND reply_to = 0 AND " ++ WAKE_SQL ++
-            " = 0 ORDER BY urgent DESC, id LIMIT ?2");
+            " = 0" ++ (switch (selection) {
+            .all => "",
+            .steer => " AND " ++ STEER_SQL,
+        }) ++ " ORDER BY urgent DESC, id LIMIT ?2");
         defer statement.finalize();
         try statement.bind_text(1, recipient);
         try statement.bind_int(2, max);

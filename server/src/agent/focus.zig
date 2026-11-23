@@ -356,6 +356,18 @@ pub fn brief(focus: *Focus, text: []const u8) Allocator.Error!void {
     }
 }
 
+/// A new task has its own paths and drift counters, but keeps this run's scratch folders.
+pub fn rebrief(focus: *Focus, task: []const u8, now_ms: i64) Allocator.Error!void {
+    var next: Focus = .init(focus.gpa, focus.role, now_ms);
+    errdefer next.deinit();
+    try next.set_anchor(task[0 .. std.mem.findScalar(u8, task, '\n') orelse task.len]);
+    try next.brief(task);
+    next.own_tmp = focus.own_tmp;
+    focus.own_tmp = .empty;
+    focus.deinit();
+    focus.* = next;
+}
+
 /// The note of a batch: "" when no signal crossed a level, the last note is less than
 /// NOTE_GAP rounds ago or the role is off. `always`: path prefixes the project keeps on
 /// every task; `cwd` the run's folder.

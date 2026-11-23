@@ -30,6 +30,7 @@ const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
+const housekeeping = @import("../workers/housekeeping.zig");
 const agent_module = @import("agent.zig");
 
 gpa: Allocator,
@@ -197,6 +198,7 @@ fn helper_call(
         ),
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
+        .workers => coordination.worker_facts(arena, .workers, args_json),
         .done => coordination.done(arena, args_json),
         .decide => coordination.decide(arena, args_json),
         .decisions => coordination.decisions(arena, args_json),
@@ -861,6 +863,16 @@ fn review(
     } });
 }
 
+const STEER_NOTE = "A steer message came during this wait. End this script now: " ++
+    "the message joins your conversation at your next step.";
+
+fn steer_pending(coordination: *Coordination) db_module.Error!bool {
+    if (coordination.agent) |agent| {
+        if (agent.steer_pending()) return true;
+    }
+    return db_module.steer_pending(coordination.db, coordination.coordinator.caller.id);
+}
+
 const WAIT_DEFAULT_MS = helpers_module.WAIT_DEFAULT_MS;
 /// The longest one bell wait of wait{}: then the rows are read again.
 const WAIT_SLICE_MS: i64 = 500;
@@ -884,6 +896,8 @@ fn wait_helper(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WaitArgs, arena, args_json) catch |err|
         return bad_args(arena, .wait, err);
+    if (coordination.steer_pending() catch |err| return failed(arena, "wait", err))
+        return .{ .text = STEER_NOTE, .failed = true };
     const seconds = args.seconds orelse args.timeout;
     const wait_ms: i64 = if (seconds) |s|
         @intFromFloat(@max(0, @min(s, 24 * 3600)) * 1000)
@@ -919,6 +933,7 @@ fn wait_helper(
             wait_ms
         else
             0, &notice, stop) catch |err| return failed(arena, "wait", err);
+        if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
         const known = ended.state orelse return .{
             .text = try arena.print("worker: no worker {s}", .{id}),
             .failed = true,
@@ -1015,9 +1030,39 @@ fn runs_of(
     };
 }
 
-const WorkerArgs = struct { id: []const u8 = "", cancel: bool = false, model: ?[]const u8 =
-    null,
-    effort: ?[]const u8 = null, brief: bool = false };
+const WorkerArgs = struct {
+    id: []const u8 = "",
+    cancel: bool = false,
+    model: ?[]const u8 = null,
+    effort: ?[]const u8 = null,
+    brief: bool = false,
+    steer: ?[]const u8 = null,
+    action: ?housekeeping.Action = null,
+};
+
+fn worker_facts(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const args = parse_args(housekeeping.Args, arena, args_json) catch |err|
+        return bad_args(arena, helper, err);
+    const action = if (helper == .worker) args.action orelse unreachable else .find;
+    return housekeeping.inspect(arena, .{
+        .db = coordination.db,
+        .io = coordination.io,
+        .caller = coordination.coordinator.caller,
+        .root = coordination.root,
+        .now = coordination.clock.wall_ms(),
+    }, action, args) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{
+            .text = try arena.print("worker {t} failed: {t}", .{ action, err }),
+            .failed = true,
+        },
+    };
+}
 
 /// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
@@ -1029,6 +1074,8 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
+    if (args.action != null) return coordination.worker_facts(arena, .worker, args_json);
+    if (args.steer) |body| return coordination.steer_worker(arena, args.id, body);
     if (args.id.len == 0) return .{
         .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}",
         .failed = true,
@@ -1157,6 +1204,67 @@ fn worker(
         .{ .id = found.id, .state = state, .text = text },
         .{},
     ) };
+}
+
+fn steer_worker(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    body: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return .{ .text = "worker steer: which worker (id)?", .failed = true };
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0)
+        return .{ .text = "worker steer: the text is empty", .failed = true };
+    return coordination.send_steer(arena, id, body) catch |err| failed(arena, "worker", err);
+}
+
+fn send_steer(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    body: []const u8,
+) db_module.Error!catalog_module.Result {
+    const db = coordination.db;
+    const caller = coordination.coordinator.caller;
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var statement = try db.prepare("SELECT id, parent, state, supervisor FROM run " ++
+        "WHERE id = ?1 " ++
+        "OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, caller.id);
+    if (!try statement.step()) return refused(arena, "no worker {q}", .{id});
+    const target = try arena.dupe(u8, statement.column_text(0));
+    const state = std.meta.stringToEnum(run_module.State, statement.column_text(2)) orelse
+        return error.BadRow;
+    const parent = std.mem.eql(u8, caller.id, statement.column_text(1));
+    const supervisor = caller.role == .main and
+        caller.session.len > 0 and std.mem.eql(u8, caller.session, statement.column_text(3));
+    if (!parent and !supervisor) return refused(
+        arena,
+        "{s} may not steer {s}: only its parent or the supervisor of its tree",
+        .{ caller.id, target },
+    );
+    if (state.terminal()) return refused(
+        arena,
+        "{s} has ended: worker action=resume id={s} text=... continues it with its context",
+        .{ target, target },
+    );
+    statement.reset();
+    const result = try arena.print("Done: steer {s}.", .{target});
+    _ = try db_module.mail_send(db, .{
+        .sender = caller.id,
+        .recipient = target,
+        .text = try arena.print(db_module.STEER_PREFIX ++ "{s}]\n{s}", .{ caller.id, body }),
+        .urgent = true,
+    }, coordination.clock.wall_ms());
+    try db.commit();
+    committed = true;
+    coordination.ring_of(target);
+    coordination.ring_of(requests.SCHEDULER_BELL);
+    return .{ .text = result };
 }
 
 /// Run `id` has the caller as its parent.
@@ -1959,8 +2067,13 @@ fn backlog_result(
 
 /// state null: no run has that id or name.
 /// `held`: the run is done and its end notice waits for its risk review.
-const RunState = struct { id: []const u8, state: ?run_module.State, text: []const u8, held: bool =
-    false };
+const RunState = struct {
+    id: []const u8,
+    state: ?run_module.State,
+    text: []const u8,
+    held: bool = false,
+    steered: bool = false,
+};
 
 /// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
 /// end; mail for the caller sets `notice` and ends the wait. A stop ends it too. A done
@@ -1976,7 +2089,9 @@ fn wait_run(
 ) !RunState {
     const deadline = coordination.clock.wall_ms() + wait_ms;
     while (true) {
-        const found = try coordination.run_state(arena, name);
+        var found = try coordination.run_state(arena, name);
+        found.steered = try coordination.steer_pending();
+        if (found.steered) return found;
         const state = found.state orelse return found;
         if (state.terminal() and !found.held) return found;
         const unread = try db_module.mail_unread(
@@ -2063,6 +2178,7 @@ fn wait_mail(
     const gpa = coordination.gpa;
     const deadline = coordination.clock.wall_ms() + wait_ms;
     while (true) {
+        if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
         var mail: ?db_module.Mail = null;
         if (call != 0) {
             mail = try db_module.reply_take(coordination.db, gpa, call);
@@ -2265,6 +2381,167 @@ fn own_pid() i64 {
         .windows => std.os.windows.GetCurrentProcessId(),
         else => std.c.getpid(),
     };
+}
+
+test "workers filters and bulk cleanup dry run keep rows, branches and files" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const wit = @import("../workers/risk_review.zig");
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    const merged = try std.fs.path.join(arena, &.{ root, "yw_merge" });
+    _ = (try wit.git(arena, io, root, &.{
+        "worktree", "add", "-q", "-b", "ymir/yw_merge", merged, "main",
+    })) orelse return error.GitFailed;
+    for ([_][]const u8{ "ymir/yw_orphan", "ymir/yw_old_session", "ymir/yw_live_session" }) |name| {
+        _ = (try wit.git(arena, io, root, &.{ "branch", name, "main" })) orelse
+            return error.GitFailed;
+    }
+    var clock: clock_module.FakeClock = .{ .wall = 3_600_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const db = coordination.db;
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_source",
+        .parent = "sup:s_1",
+        .name = "editor",
+        .task = "edit proof",
+        .state = .done,
+        .plan = 4,
+        .step = 2,
+        .created_ms = 1,
+        .ended_ms = 60_000,
+        .wt_path = tree,
+        .wt_branch = "ymir/w",
+        .wt_base = "main",
+        .cwd = root,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_merge",
+        .parent = "yw_source",
+        .state = .done,
+        .plan = 4,
+        .step = 1,
+        .wt_path = merged,
+        .wt_branch = "ymir/yw_merge",
+        .wt_base = "main",
+        .cwd = root,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_live",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_gone",
+        .parent = "sup:s_1",
+        .state = .failed,
+        .wt_branch = "ymir/yw_gone",
+        .cwd = root,
+    }, "s_1", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_old_session",
+        .name = "private",
+        .parent = "sup:s_old",
+        .state = .done,
+        .wt_branch = "ymir/yw_old_session",
+        .cwd = root,
+    }, "s_old", null);
+    try db_module.run_put(db, gpa, &.{
+        .id = "yw_live_session",
+        .parent = "sup:s_live",
+        .state = .done,
+        .wt_branch = "ymir/yw_live_session",
+        .cwd = root,
+    }, "s_live", null);
+    try db_module.bell_put(db, 1, "sup:s_live", own_pid());
+    const script =
+        \\local function one(f, id)
+        \\  local rows, text = workers(f)
+        \\  assert(#rows == 1 and rows[1].id == id and type(text) == 'string')
+        \\  return rows[1]
+        \\end
+        \\one({ids={'editor'}}, 'yw_source')
+        \\one({state='live'}, 'yw_live')
+        \\one({match='edit proof'}, 'yw_source')
+        \\one({plan=4, step=2}, 'yw_source')
+        \\one({merged=true}, 'yw_merge')
+        \\one({has_worktree=false, has_branch=false, state='failed'}, 'yw_gone')
+        \\local dirt = one({has_branch=true, has_worktree=true, merged=false}, 'yw_source')
+        \\assert(dirt.dirty == 'source' and dirt.ahead == 2)
+        \\local text = tools.worker{action='find', id='yw_source'}
+        \\assert(string.find(text, 'yw_source (editor) · done', 1, true))
+        \\assert(outcome().runs[1].id == 'yw_source')
+        \\one({older_than=59}, 'yw_source')
+        \\assert(#workers{older_than=59.1} == 0)
+        \\assert(one({orphans=true, id='yw_orphan'}, 'yw_orphan').orphan == 'branch')
+        \\assert(one({orphans=true, id='yw_gone'}, 'yw_gone').orphan == 'row')
+        \\local old = one({leftovers=true, id='yw_old_session'}, 'yw_old_session')
+        \\assert(old.name == nil and old.subject == nil and old.head == nil)
+        \\assert(#workers{leftovers=true, id='yw_live_session'} == 0)
+        \\assert(#workers{tree='all', state='ended'} == 3)
+        \\local ok, mismatch = pcall(tools.worker, {
+        \\  action='delete', plan=4, dry=true, expect=2,
+        \\})
+        \\assert(not ok)
+        \\assert(string.find(mismatch, 'expect=2, but 1 would go: nothing deleted.', 1, true))
+        \\local notice = tools.worker{action='delete', plan=4, dry=true, expect=1}
+        \\assert(string.find(notice, 'dry run: 1 would go.', 1, true))
+        \\assert(string.find(notice, '→ delete', 1, true))
+        \\assert(string.find(notice, '→ refused: its worktree has uncommitted', 1, true))
+        \\local actions = {}
+        \\for _, row in ipairs(outcome().runs) do actions[row.id] = row.action end
+        \\assert(actions.yw_merge == 'delete' and actions.yw_source == 'refused')
+        \\return 'worker rows verified'
+    ;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const test_catalog: catalog_module.Catalog = .{
+        .context = &stop,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    };
+    const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
+    const got = try codemode.run(gpa, arena, test_catalog, script, options);
+    try testing.expectEqualStrings("worker rows verified", got.text);
+
+    coordination.coordinator.caller = .{
+        .id = "yw_source",
+        .session = "s_1",
+        .cwd = root,
+        .role = .worker,
+    };
+    const scoped = try codemode.run(gpa, arena, test_catalog,
+        \\local rows = workers{}
+        \\assert(#rows == 1 and rows[1].id == 'yw_merge')
+        \\assert(#workers{tree='all'} == 4)
+        \\local text = tools.worker{action='delete', tree='all', id='yw_gone', dry=true, expect=0}
+        \\assert(string.find(text, '→ refused: outside your tree:', 1, true))
+        \\return 'worker scope verified'
+    , options);
+    try testing.expectEqualStrings("worker scope verified", scoped.text);
+
+    const dirty = try tmp.dir.readFileAlloc(io, "repo/wt/readme.md", arena, .limited(32));
+    try testing.expectEqualStrings("b\n", dirty);
+    const kept = try tmp.dir.readFileAlloc(io, "repo/yw_merge/readme.md", arena, .limited(32));
+    try testing.expectEqualStrings("a\n", kept);
+    for ([_][]const u8{ "refs/heads/ymir/w", "refs/heads/ymir/yw_merge" }) |ref| {
+        try testing.expect(try wit.git(arena, io, root, &.{ "show-ref", "--verify", ref }) != null);
+    }
+    var row = try db.prepare("SELECT count(*) FROM run WHERE json_extract(data,'$.cleanup')=''");
+    defer row.finalize();
+    try testing.expect(try row.step());
+    try testing.expectEqual(6, row.column_int(0));
 }
 
 const testing = std.testing;
@@ -2611,6 +2888,86 @@ test "runner coordination: start details with an unknown member still read" {
         "{\"run\":\"yw_1\",\"later\":true}",
     )).?;
     try testing.expectEqualStrings("yw_1", started.run);
+}
+
+const SteerWaitClock = struct {
+    sender: *Coordination,
+    reads: u32 = 0,
+    sent: bool = false,
+
+    fn clock(probe: *SteerWaitClock) clock_module.Clock {
+        return .{ .context = probe, .vtable = &.{ .monotonic_ns = monotonic, .wall_ms = wall } };
+    }
+
+    fn monotonic(_: *anyopaque) u64 {
+        return 0;
+    }
+
+    fn wall(context: *anyopaque) i64 {
+        const probe: *SteerWaitClock = @ptrCast(@alignCast(context));
+        probe.reads += 1;
+        // The second read is after the first pass found neither a steer nor a reason to end.
+        if (probe.reads == 2) {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const result = probe.sender.steer_worker(
+                arena.allocator(),
+                "yw_wait",
+                "Change the task",
+            ) catch return 9000;
+            probe.sent = !result.failed;
+        }
+        return if (probe.reads > 2) 9000 else 1;
+    }
+};
+
+test "steer during wait leaves the message for the worker input" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var sender: Coordination = undefined;
+    try sender.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer sender.deinit();
+    try db_module.run_put(sender.db, gpa, &.{
+        .id = "yw_wait",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(sender.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_wait",
+        .state = .running,
+    }, "s_1", null);
+    var receiver: Coordination = sender;
+    receiver.coordinator.caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p" };
+    try db_module.bell_put(sender.db, sender.bell.port(), "yw_wait", own_pid());
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const waits = [_][]const u8{
+        "{\"ids\":[\"yw_child\"],\"seconds\":1}",
+        "{\"mail\":true,\"seconds\":1}",
+    };
+    for (waits) |args| {
+        var probe: SteerWaitClock = .{ .sender = &sender };
+        receiver.clock = probe.clock();
+        const result = try receiver.wait_helper(arena.allocator(), args, &stop);
+        try testing.expect(probe.sent);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(
+            "A steer message came during this wait. End this script now: " ++
+                "the message joins your conversation at your next step.",
+            result.text,
+        );
+        const input = try db_module.steer_take(receiver.db, gpa, "yw_wait", 64);
+        defer db_module.Mail.free_all(gpa, input);
+        try testing.expectEqual(1, input.len);
+        try testing.expectEqualStrings("[ymir steer from sup:s_1]\nChange the task", input[0].text);
+    }
 }
 
 test "runner coordination: a stop ends wait{} at once" {

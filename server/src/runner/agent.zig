@@ -379,6 +379,8 @@ pub const Agent = struct {
         prompt: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void,
         /// Adds input after the last message. False: keep it queued in the runner.
         steer: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool,
+        /// A user steer is queued for the next model request.
+        steer_pending: ?*const fn (context: *anyopaque) bool = null,
         /// Stops the running turn; false: no turn runs.
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
@@ -424,6 +426,11 @@ pub const Agent = struct {
 
     pub fn steer(agent: Agent, input: protocol.Input) error{OutOfMemory}!bool {
         return agent.vtable.steer(agent.context, input);
+    }
+
+    pub fn steer_pending(agent: Agent) bool {
+        const pending = agent.vtable.steer_pending orelse return false;
+        return pending(agent.context);
     }
 
     pub fn abort(agent: Agent) bool {

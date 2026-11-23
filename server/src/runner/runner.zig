@@ -48,6 +48,7 @@ const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
+const Continuation = @import("continuation.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
@@ -183,6 +184,7 @@ command_stop: std.atomic.Value(bool) = .init(false),
 /// The client and the model share one session's skill selection and payload.
 skills: ?*@import("skill_session.zig") = null,
 coordinator: ?*@import("../workers/tools.zig") = null,
+continuation: Continuation = .{},
 /// The agent's totals at the last usage report.
 calls_seen: agent_module.Stats = .{},
 /// The model calls of the last usage report, and the reports so far (a worker runner sends
@@ -280,6 +282,7 @@ const SWITCHES_STATUS_KEY = "switches";
 /// A `turn/start` text that starts with this and is not a command of the runner is a client's
 /// own command for its agent (as `/ymir-workers {…}`): no prompt. The reply has item "".
 const CLIENT_COMMAND = "/ymir-";
+const RUN_COMMAND = "/ymir-run";
 /// `/ymir-undo [force] [redo] [FILE...]` as a `turn/start` text is served as `files/undo`.
 /// The reply has item "".
 const UNDO_COMMAND = "/ymir-undo";
@@ -1392,6 +1395,10 @@ fn publish_queue(runner: *Runner, arena: std.mem.Allocator) !i64 {
 fn publish_notice_item(runner: *Runner, text: []const u8) !void {
     var id_buffer: [ID_BYTES]u8 = undefined;
     const id = runner.new_id(&id_buffer, "u");
+    try runner.publish_notice_input(id, text);
+}
+
+fn publish_notice_input(runner: *Runner, id: []const u8, text: []const u8) !void {
     var time_buffer: [24]u8 = undefined;
     const Item = protocol.ItemOf(protocol.UserMessageData);
     const item: Item = .{
@@ -1738,6 +1745,19 @@ fn begin_turn(
     mode: protocol.TurnMode,
     author: protocol.Author,
 ) !void {
+    try runner.begin_prompt(user_id, input, mode, author, .user);
+}
+
+const PromptSource = enum { user, continuation };
+
+fn begin_prompt(
+    runner: *Runner,
+    user_id: []const u8,
+    input: protocol.Input,
+    mode: protocol.TurnMode,
+    author: protocol.Author,
+    source: PromptSource,
+) !void {
     assert(!runner.busy());
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
@@ -1762,7 +1782,13 @@ fn begin_turn(
     runner.turn_from = runner.agent.stats();
     try runner.publish_busy();
     _ = try runner.publish_queue(arena_state.allocator());
-    try runner.publish_user_item(user_id, input, mode, author);
+    switch (source) {
+        .user => try runner.publish_user_item(user_id, input, mode, author),
+        .continuation => {
+            try runner.publish_notice_input(user_id, input.text);
+            return runner.agent.prompt(input);
+        },
+    }
     if (runner.command_context.items.len == 0) return runner.agent.prompt(input);
     // The model sees the user's shell lines first; the user item keeps the user's text.
     defer runner.command_context.clearRetainingCapacity();
@@ -1792,6 +1818,11 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     @memcpy(turn, runner.turn.items);
     runner.turn.clearRetainingCapacity();
     runner.last_status = status;
+    switch (status) {
+        .failed => runner.continuation.invalidate(.Provider_Error),
+        .interrupted => runner.continuation.invalidate(.Stop),
+        else => {},
+    }
     _ = try runner.publish(
         .@"turn.completed",
         turn,
@@ -1802,7 +1833,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     );
     try runner.publish_busy();
     if (!drain) return;
-    var entry = runner.queue.take(null) orelse return;
+    var entry = runner.queue.take(null) orelse return runner.continuation_poll();
     defer entry.deinit(runner.gpa);
     // begin_turn publishes the queue without the entry.
     try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
@@ -2772,6 +2803,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"files/history" => runner.files_history(arena, message),
         .@"files/undo" => runner.files_undo(arena, message, caller),
         .@"x-ymir/payload" => runner.payload(arena, message),
+        .@"x-ymir/continuation" => runner.continuation_rpc(arena, message, caller),
         .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
         .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
         .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
@@ -3168,6 +3200,26 @@ fn turn_start(
 ) !void {
     const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
     const input = params.input;
+    const text = std.mem.trim(u8, input.text, " \t\r\n");
+    if (std.mem.eql(u8, text, RUN_COMMAND) or std.mem.startsWith(u8, text, RUN_COMMAND ++ " ")) {
+        if (input.images.len != 0) {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "/ymir-run takes no images and no queue row",
+            );
+        }
+        const raw = std.mem.trim(u8, text[RUN_COMMAND.len..], " \t\r\n");
+        _ = try runner.continuation_control(arena, caller, if (raw.len == 0)
+            "{\"action\":\"status\",\"generation\":0}"
+        else
+            raw);
+        return runner.reply(message.id, protocol.TurnStartResult{
+            .item = "",
+            .queued = false,
+            .seq = runner.writer.last_seq,
+        });
+    }
     if (try input_problem(arena, input)) |why|
         return runner.reply_kind(message.id, .invalid_params, why);
     // Local commands do not consume attachments. An attached input is a model prompt.
@@ -3214,6 +3266,7 @@ fn turn_start(
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
+    runner.continuation.invalidate(.User_Input);
     const mode = params.mode orelse .steer;
     if (was_busy) {
         var time_buffer: [24]u8 = undefined;
@@ -3234,6 +3287,87 @@ fn turn_start(
         .queued = was_busy,
         .seq = runner.writer.last_seq,
     });
+}
+
+/// The same user control is available to a client without a slash-command parser.
+fn continuation_rpc(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
+    const params = try runner.params_of(protocol.XParams, arena, message) orelse return;
+    const result = try runner.continuation_control(arena, caller, params.value.json);
+    var json: std.Io.Writer.Allocating = .init(arena);
+    try codec.encode(&json.writer, result);
+    return runner.reply(message.id, protocol.XResult{ .value = .{ .json = json.written() } });
+}
+
+fn continuation_control(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    caller: Caller,
+    raw: []const u8,
+) !Continuation.Result {
+    const refusal: ?Continuation.Cause = refused: {
+        if (!caller.drives() or agent_author(caller.author)) break :refused .Foreign_Plan;
+        const request = try Continuation.Request.parse(arena, raw) orelse
+            break :refused .Invalid_Request;
+        const busy_now = runner.busy() or runner.user_command != null or
+            runner.queue.len() != 0 or runner.ask_request.items.len != 0 or
+            runner.approval_request.items.len != 0;
+        const owner = if (runner.oracle_source.len == 0) runner.coordinator else null;
+        break :refused try runner.continuation.control(arena, request, owner, busy_now);
+    };
+    const result = try runner.continuation.result(arena, refusal);
+    try runner.publish_continuation(arena, result);
+    if (refusal == null) try runner.continuation_poll();
+    return result;
+}
+
+fn publish_continuation(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    report: Continuation.Result,
+) !void {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const id = runner.new_id(&id_buffer, "i");
+    var time_buffer: [24]u8 = undefined;
+    const Item = protocol.ItemOf(protocol.NoticeData);
+    const item: Item = .{
+        .id = id,
+        .turn = runner.turn.items,
+        .kind = .notice,
+        .status = .completed,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .level = if (report.accepted) .info else .warning,
+            .text = try report.notice(arena),
+        },
+    };
+    _ = try runner.publish(.@"item.completed", runner.turn_or_null(), id, null, item, item);
+}
+
+/// Called at turn end and by the idle owner when a worker may have made progress.
+pub fn continuation_poll(runner: *Runner) !void {
+    if (!runner.continuation.live() or runner.busy() or runner.user_command != null) return;
+    if (runner.queue.len() != 0) return;
+    const owner = runner.coordinator orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const before = runner.continuation.state;
+    if (runner.approval_request.items.len != 0 or runner.ask_request.items.len != 0) {
+        runner.continuation.invalidate(.Pending_Ask);
+    } else if (try runner.continuation.advance(arena, owner)) |text| {
+        var id_buffer: [ID_BYTES]u8 = undefined;
+        const id = runner.new_id(&id_buffer, "u");
+        errdefer runner.continuation.invalidate(.Provider_Error);
+        return runner.begin_prompt(id, .{ .text = text }, .steer, LOCAL_AUTHOR, .continuation);
+    }
+    if (before != runner.continuation.state) {
+        try runner.publish_continuation(arena, try runner.continuation.result(arena, null));
+    }
 }
 
 /// `/ymir-mode WORD`: a session settings write of `mode`, idle or busy; no turn and no
@@ -4065,7 +4199,20 @@ fn turn_interrupt(
         if (try input_problem(arena, then.?)) |why|
             return runner.reply_kind(message.id, .invalid_params, why);
     }
+    if (has_then) {
+        const text = std.mem.trim(u8, then.?.text, " \t\r\n");
+        if (std.mem.eql(u8, text, RUN_COMMAND) or
+            std.mem.startsWith(u8, text, RUN_COMMAND ++ " "))
+        {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "/ymir-run takes no images and no queue row",
+            );
+        }
+    }
     if (!runner.busy() or !runner.agent.abort()) {
+        if (runner.continuation.live()) runner.continuation.invalidate(.Stop);
         return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
     }
     try runner.cancel_approval();
@@ -4392,6 +4539,7 @@ fn queue_cancel(
         );
     }
     runner.queue.remove(runner.gpa, index);
+    runner.continuation.invalidate(.Queue_Edit);
     const seq = try runner.publish_queue(arena);
     try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
 }
@@ -4412,6 +4560,7 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
             .at = try arena.dupe(u8, entry.at),
         };
     }
+    if (runner.queue.len() > 0) runner.continuation.invalidate(.Queue_Edit);
     while (runner.queue.len() > 0) runner.queue.remove(runner.gpa, runner.queue.len() - 1);
     const seq = try runner.publish_queue(arena);
     try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });

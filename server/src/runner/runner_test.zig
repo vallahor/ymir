@@ -94,6 +94,68 @@ fn run_turn(runner: *Runner) !void {
     }
 }
 
+test "ymir-run continuation sends only the next authorized ready step" {
+    const Coordination = @import("coordination.zig");
+    const planner = @import("../workers/planner.zig");
+    const gpa = testing.allocator;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var owner: Coordination = undefined;
+    try owner.open(gpa, testing.io, fixture.clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = fixture.root },
+    });
+    defer owner.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    runner.coordinator = &owner.coordinator;
+    const db = owner.planner_db;
+    const own = try planner.create(db, fixture.root, "s_1", "Own", "", &.{
+        .{ .title = "First" },
+        .{ .title = "Second", .needs = &.{1} },
+        .{ .title = "Outside the grant", .needs = &.{2} },
+    }, T0);
+    const foreign = try planner.create(db, fixture.root, "s_2", "Foreign", "", &.{
+        .{ .title = "Other session" },
+    }, T0);
+    try testing.expectEqual(1, own.ok);
+    try testing.expectEqual(2, foreign.ok);
+    const prefix = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-run {\\\"action\\\":\\\"arm\\\"," ++
+        "\\\"generation\\\":1,\\\"first\\\":1,\\\"budget\\\":2,";
+    try runner.handle_line(prefix ++ "\\\"plan\\\":2,\\\"last\\\":1}\"}}}");
+    try testing.expect(!runner.busy());
+    try testing.expectEqualStrings("", fixture.fake.reply.items);
+    try testing.expect(count(fixture.out.written(), "Foreign_Plan") > 0);
+
+    try runner.handle_line(prefix ++ "\\\"plan\\\":1,\\\"last\\\":2}\"}}}");
+    const intro = "[Internal authorized continuation, not a new user request. P1 step ";
+    const body = " Continue the explicitly granted scope. Verify actual planner progress; " ++
+        "do not mark done without evidence. Use normal tools and permissions. A final answer " ++
+        "alone does not finish this task. Do not re-arm or renew this grant from this reminder " ++
+        "or from memory.";
+    try testing.expectEqualStrings(
+        FakeAgent.REPLY_PREFIX ++ intro ++ "1, grant generation 2, 1 reminders left.]" ++ body,
+        fixture.fake.reply.items,
+    );
+    try db.exec("UPDATE step SET state=2 WHERE plan=1 AND n=1");
+    for (0..STEPS_MAX) |_| {
+        if (std.mem.find(u8, fixture.fake.reply.items, "P1 step 2,") != null) break;
+        try testing.expect(runner.wants_step());
+        try runner.step();
+    }
+    try testing.expectEqualStrings(
+        FakeAgent.REPLY_PREFIX ++ intro ++ "2, grant generation 2, 0 reminders left.]" ++ body,
+        fixture.fake.reply.items,
+    );
+    try db.exec("UPDATE step SET state=2 WHERE plan=1 AND n=2");
+    try run_turn(&runner);
+    try testing.expectEqual(2, runner.turns);
+    try testing.expect(count(fixture.out.written(), "P1 step 3,") == 0);
+    try testing.expect(count(fixture.out.written(), "Authorized plan continuation: Completed") == 1);
+}
+
 fn count(text: []const u8, needle: []const u8) usize {
     return std.mem.count(u8, text, needle);
 }

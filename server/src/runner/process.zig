@@ -1291,6 +1291,10 @@ pub fn run(
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
+        runner.continuation_poll() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => std.log.warn("continuation: planner check failed: {t}", .{err}),
+        };
         out.flush() catch return 1;
     }
     return 0;
@@ -2374,6 +2378,7 @@ const Models = struct {
     const vtable: agent_module.Agent.VTable = .{
         .prompt = vt_prompt,
         .steer = vt_steer,
+        .steer_pending = vt_steer_pending,
         .abort = vt_abort,
         .next = vt_next,
         .answer = vt_answer,
@@ -2417,6 +2422,10 @@ const Models = struct {
 
     fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
         return from(context).current().steer(input);
+    }
+
+    fn vt_steer_pending(context: *anyopaque) bool {
+        return from(context).current().steer_pending();
     }
 
     fn vt_abort(context: *anyopaque) bool {
