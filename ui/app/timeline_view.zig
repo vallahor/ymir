@@ -1370,7 +1370,15 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         var buffer: [64]u8 = undefined;
         const caption = std.mem.print(&buffer, "Working for {d}s", .{elapsed / 1000}) catch
             unreachable;
-        _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+        if (cells) {
+            _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+        } else {
+            const step = ymui.anim_step(ctx, @src());
+            _ = try ymui.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+            try working_dot(ctx, step);
+            try shimmer_label(ctx, caption, step);
+            ymui.row_end(ctx);
+        }
         ctx.wake_at(ctx.now_ms +| (1000 - elapsed % 1000), @src());
     }
     if (window.end < count) {
@@ -2092,7 +2100,7 @@ fn draw_line(
                     .codemode => "Script",
                     .other => clip(row.title),
                 };
-                _ = try ymui.label(ctx, @src(), caption, .{ .color = .muted, .wrap = .none });
+                try shimmer_label(ctx, caption, if (active and ctx.metrics.unit == .pixel) ymui.anim_step(ctx, @src()) else null);
                 const file = verb == .read or verb == .edit or verb == .write;
                 const subject = first_line(row.subject);
                 if (subject.len > 0) {
@@ -2199,6 +2207,43 @@ fn draw_line(
             _ = try ymui.label(ctx, @src(), shown, options);
         },
     }
+}
+
+const SWEEP_MS: u32 = 2000;
+
+fn phase(step: u64) f32 {
+    return @as(f32, @floatFromInt(step % SWEEP_MS)) / SWEEP_MS;
+}
+
+fn shimmer_label(ctx: *Context, caption: []const u8, step: ?u64) Error!void {
+    _ = try ymui.label(ctx, @src(), caption, .{
+        .color = .muted,
+        .wrap = .none,
+        .shine = if (step) |sample| .{ .width = 72 * rich_scale(ctx), .phase = phase(sample) } else null,
+    });
+}
+
+fn working_dot(ctx: *Context, step: ?u64) Error!void {
+    const scale = rich_scale(ctx);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .{ .fixed = 24 * scale },
+        .align_x = .center,
+        .align_y = .center,
+    });
+    const id = try ctx.make_id(@src(), .none);
+    var accent = ctx.options.theme.rgba(.accent);
+    if (step) |sample| {
+        const wave = (1 + @cos(2 * std.math.pi * phase(sample))) / 2;
+        accent.a = @intFromFloat(@as(f32, @floatFromInt(accent.a)) * (0.35 + 0.65 * wave));
+    }
+    try ymui.element.styled_open(ctx, id, .{
+        .look = .{ .fill = .accent },
+        .radius = .round,
+        .border = .none,
+        .fill_override = accent,
+    }, .{ .tag = "working_dot", .width = .{ .fixed = 6 * scale }, .height = .{ .fixed = 6 * scale } });
+    ymui.box_end(ctx);
+    ymui.row_end(ctx);
 }
 
 /// The 16-point glyph is centered in a 24-point lane; the normal row gap supplies four more.
@@ -2314,12 +2359,7 @@ fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to
                     if (pixels) ymui.row_end(ctx);
                     if (pixels) if (diff) |changes| if (ctx.target_of(chip)) |target| {
                         if (ymui.element.clicked(ctx, @src(), target)) {
-                            for (0..changes.count) |i| {
-                                if (std.mem.eql(u8, changes.path(@intCast(i)), shown)) {
-                                    changes.files[i].open = true;
-                                }
-                            }
-                            ctx.refresh(@src());
+                            try changes.reveal_file(ctx, chip, shown);
                         }
                     };
                 }

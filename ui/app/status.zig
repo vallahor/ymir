@@ -33,6 +33,17 @@ const SPINNER = [_][]const u8{
     "⠏",
 };
 
+fn spinner_glyph(step_ms: ?u64) []const u8 {
+    const ms = step_ms orelse return SPINNER[0];
+    return SPINNER[@intCast((ms / SPIN_MS) % SPINNER.len)];
+}
+
+test "status: spinner respects reduced motion and wraps at one turn" {
+    try testing.expectEqualStrings(SPINNER[0], spinner_glyph(null));
+    try testing.expectEqualStrings(SPINNER[1], spinner_glyph(SPIN_MS));
+    try testing.expectEqualStrings(SPINNER[0], spinner_glyph(SPIN_MS * SPINNER.len));
+}
+
 /// A value's JSON type on the wire.
 pub const ValueType = enum(u8) { string, boolean };
 
@@ -321,14 +332,13 @@ pub const Status = struct {
             .clip_x = true,
         });
         if (running and status.terminal_focused) {
-            const glyph = SPINNER[@intCast((ctx.now_ms / SPIN_MS) % SPINNER.len)];
+            const glyph = spinner_glyph(ymui.animation.step_at(ctx, @src(), SPIN_MS));
             const spinner: ymui.element.LabelOptions = .{
                 .tag = "spinner",
                 .color = .accent,
                 .wrap = .none,
             };
             _ = try ymui.label(ctx, @src(), glyph, spinner);
-            ctx.wake_at((ctx.now_ms / SPIN_MS + 1) * SPIN_MS, @src());
         }
         if (status.no_key) {
             const options: ymui.element.LabelOptions = .{
