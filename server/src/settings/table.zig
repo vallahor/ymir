@@ -160,6 +160,8 @@ pub const THEME_VALUES = [_][]const u8{
     "tokyo_night_day",
     "gruvbox_dark",
     "gruvbox_light",
+    "ayu_dark",
+    "ayu_light",
 };
 
 /// Keys that no layer may set any more: they are not merged and a write of them is refused.

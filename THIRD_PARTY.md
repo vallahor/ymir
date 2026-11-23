@@ -53,6 +53,7 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | GitHub palette (the Dark Default and Light Default colors in `ui/ymui/themes.zig`) | https://github.com/projekt0n/github-nvim-theme/blob/c106c9472154d6b2c74b74565616b877ae8ed31d/lua/github-theme/palette/github_dark_default.lua and `github_light_default.lua` | ymir-tui, ymir (the GUI) | MIT | `licenses/github-nvim-theme-LICENSE` |
 | Tokyo Night palette (the Night, Storm and Day colors in `ui/ymui/themes.zig`) | https://github.com/folke/tokyonight.nvim/blob/cdc07ac78467a233fd62c493de29a17e0cf2b2b6/extras/lua/tokyonight_night.lua, `tokyonight_storm.lua` and `tokyonight_day.lua` | ymir-tui, ymir (the GUI) | Apache-2.0 (the repository has no NOTICE file) | `licenses/tokyonight-nvim-LICENSE` |
 | Gruvbox palette (the dark and light colors in `ui/ymui/themes.zig`) | https://github.com/gruvbox-community/gruvbox/blob/180ad85971343df68be3422a5630fa84e45a9ab2/colors/gruvbox.vim | ymir-tui, ymir (the GUI) | MIT | `licenses/gruvbox-LICENSE` |
+| Ayu palette (Dark and Light, Zed Industries) | [gpui-kit data from Zed](https://github.com/zed-industries/zed/tree/e62dd2a0e584154886ff86cc1e9e3e060558b977/assets/themes/ayu) | ymir-tui, ymir (the GUI) | MIT | `licenses/ayu-LICENSE` |
 
 A release has ymir-server and ymir-tui (ymir-server only on Windows). `tools/release.lua --gui` also ships ymir,
 the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Source Code Pro into the release's

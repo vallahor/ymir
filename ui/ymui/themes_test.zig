@@ -289,3 +289,46 @@ test "themes: mix rounds to the nearest" {
     try testing.expectEqual(white, themes.mix(black, white, 100));
     try testing.expectEqual(black, themes.mix(black, white, 0));
 }
+
+fn expect_gpui_preset(id: themes.ThemeId, name: []const u8, tone: themes.Tone) !void {
+    const chosen = themes.preset(id);
+    try testing.expectEqualStrings(name, chosen.name);
+    try testing.expectEqual(tone, chosen.tone);
+    try testing.expectEqual(command.ColorSource.rgb, chosen.source);
+    try testing.expect(themes.listed(id, .window));
+    try testing.expect(themes.listed(id, .terminal));
+    try testing.expectEqual(id, themes.parse(themes.id_name(id)) orelse return error.MissingId);
+    for (std.enums.values(ColorToken)) |token| {
+        errdefer std.debug.print("UI role {t}\n", .{token});
+        const alpha = chosen.colors.get(token).a;
+        switch (token) {
+            .none, .clear, .pane_border => try testing.expectEqual(0, alpha),
+            .scrim => try testing.expect(alpha > 0),
+            else => try testing.expectEqual(0xff, alpha),
+        }
+    }
+    for (std.enums.values(CodeRole)) |role| {
+        errdefer std.debug.print("Code role {t}\n", .{role});
+        try testing.expectEqual(if (role == .none) @as(u8, 0) else 0xff, chosen.code.get(role).a);
+    }
+    for ([_]ColorToken{ .background, .surface, .raised, .input, .bubble, .code }) |token| {
+        errdefer std.debug.print("Surface {t}\n", .{token});
+        const fill = chosen.colors.get(token);
+        try testing.expect(contrast(chosen.colors.get(.text), fill) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(chosen.colors.get(.faint_text), fill) >= TEXT_CONTRAST_MIN);
+        try testing.expect(contrast(chosen.colors.get(.muted), fill) >= DIM_CONTRAST_MIN);
+    }
+    for ([_]ColorToken{ .hover, .focus }) |token| {
+        const selection = chosen.colors.get(.selection);
+        const other = chosen.colors.get(token);
+        try testing.expect(channel_difference(selection, other) >= FILL_CHANNEL_DIFFERENCE_MIN);
+    }
+}
+
+test "ymui themes: Ayu Dark has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.ayu_dark, "Ayu Dark", .dark);
+}
+
+test "ymui themes: Ayu Light has readable text, complete roles and a setting id" {
+    try expect_gpui_preset(.ayu_light, "Ayu Light", .light);
+}
