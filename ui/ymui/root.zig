@@ -172,6 +172,7 @@ pub const input_group = input_groups.input_group;
 pub const search_input = input_groups.search_input;
 pub const Form = @import("form.zig");
 pub const form_begin = Form.form_begin;
+pub const ImageId = command.ImageId;
 
 test {
     std.testing.refAllDecls(@This());

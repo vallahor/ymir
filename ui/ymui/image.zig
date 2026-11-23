@@ -1,4 +1,4 @@
-//! An image viewport. Until the render command has a source handle, show alt text.
+//! Fit an image in a viewport. Keep the alt text available when pixels cannot draw.
 const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
@@ -6,13 +6,14 @@ const command = @import("command.zig");
 const metrics = @import("metrics.zig");
 const Key = @import("id.zig").Key;
 
-pub const ImageId = enum(u32) { _ };
-pub const Fit = enum { contain, cover, stretch };
+pub const ImageId = command.ImageId;
+pub const Fit = enum { contain, cover, fill, none };
 
 pub const ImageOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     source: ?ImageId = null,
+    /// Source dimensions for aspect ratio and natural size. If absent, use the viewport size.
     source_size: ?metrics.Size = null,
     fit: Fit = .contain,
     alt: []const u8 = "",
@@ -27,7 +28,7 @@ pub const Placement = struct {
     /// The destination in viewport-local coordinates.
     box: metrics.Rect,
     /// The portion of the source to draw, with coordinates between 0 and 1.
-    uv: metrics.Rect = .{ .x = 0, .y = 0, .width = 1, .height = 1 },
+    uv: metrics.Rect = command.FULL_UV,
 };
 
 /// Fit the source at the center. A cover crop does not paint outside the viewport.
@@ -42,7 +43,17 @@ pub fn placement(view: metrics.Size, source: metrics.Size, fit: Fit) ?Placement 
     const scale_x = @as(f64, view.width) / source.width;
     const scale_y = @as(f64, view.height) / source.height;
     switch (fit) {
-        .stretch => {},
+        .fill => {},
+        .none => {
+            result.box.width = @min(view.width, source.width);
+            result.box.height = @min(view.height, source.height);
+            result.box.x = (view.width - result.box.width) / 2;
+            result.box.y = (view.height - result.box.height) / 2;
+            result.uv.width = result.box.width / source.width;
+            result.uv.height = result.box.height / source.height;
+            result.uv.x = (1 - result.uv.width) / 2;
+            result.uv.y = (1 - result.uv.height) / 2;
+        },
         .contain => {
             const scale = @min(scale_x, scale_y);
             result.box.width = @floatCast(source.width * scale);
@@ -66,8 +77,8 @@ fn valid_size(size: metrics.Size) bool {
         std.math.isFinite(size.height) and size.height > 0;
 }
 
-/// Draw the loading placeholder or alt-text fallback. Return the fitted box if the caller
-/// supplied source dimensions and a handle; the current renderer cannot draw that handle.
+/// Draw a source by handle, or a placeholder while loading. The returned placement is local
+/// to the viewport. A renderer that cannot resolve the handle displays the alt text.
 pub fn image(
     ctx: *context.Context,
     src: std.lang.SourceLocation,
@@ -83,6 +94,13 @@ pub fn image(
         options.alt
     else
         "Image unavailable";
+    const color: command.ColorToken = if (options.disabled) .faint else .muted;
+    if (!options.loading) if (options.source) |source| {
+        if (placement(size, options.source_size orelse size, options.fit)) |fit| {
+            try open_source(ctx, src, options, source, size, fit, caption, color);
+            return fit;
+        }
+    };
     _ = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,
@@ -99,13 +117,52 @@ pub fn image(
         .gap = .sm,
     });
     defer element.box_end(ctx);
-    const color: command.ColorToken = if (options.disabled) .faint else .muted;
     if (ctx.metrics.unit == .pixel) _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .color = color,
         .wrap = .none,
     });
     _ = try element.label(ctx, @src(), caption, .{ .color = color, .wrap = .none });
-    if (options.loading or options.source == null) return null;
-    return placement(size, options.source_size orelse return null, options.fit);
+    return null;
+}
+
+fn open_source(
+    ctx: *context.Context,
+    src: std.lang.SourceLocation,
+    options: ImageOptions,
+    source: ImageId,
+    size: metrics.Size,
+    fit: Placement,
+    caption: []const u8,
+    color: command.ColorToken,
+) context.Error!void {
+    const id = try ctx.make_id(src, options.key);
+    const tag = try ctx.add_tag(id, options.tag);
+    const label = try ctx.add_text(caption);
+    const theme = &ctx.options.theme;
+    const declaration = element.box_declaration(ctx, .{
+        .width = .{ .fixed = size.width },
+        .height = .{ .fixed = size.height },
+    });
+    try ctx.open(id, declaration, .{
+        .semantic = .image,
+        .tag = tag,
+        .label = label,
+        .color = .surface,
+        .image = .{
+            .box = fit.box,
+            .payload = .{
+                .source = source,
+                .uv = fit.uv,
+                .color = theme.rgba(.surface),
+                .fallback = .{
+                    .text = label,
+                    .text_size = ctx.text_size(.ui, caption),
+                    .text_color = theme.rgba(color),
+                    .radius = ctx.metrics.radius(.card),
+                },
+            },
+        },
+    });
+    ctx.close();
 }

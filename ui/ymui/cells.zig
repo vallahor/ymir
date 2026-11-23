@@ -26,6 +26,18 @@ pub fn round_edges(rect: metrics.Rect) CellRect {
     return .{ .x = left, .y = top, .width = right - left, .height = bottom - top };
 }
 
+/// Center the caption on a single cell row. Long captions start at the left and clip.
+pub fn image_caption_box(view: metrics.Rect, size: metrics.Size) metrics.Rect {
+    const rect = round_edges(view);
+    const width: i32 = @intFromFloat(@round(@min(size.width, view.width)));
+    return .{
+        .x = @floatFromInt(rect.x + @divFloor(@max(0, rect.width - width), 2)),
+        .y = @floatFromInt(rect.y + @divFloor(@max(0, rect.height - 1), 2)),
+        .width = @floatFromInt(width),
+        .height = 1,
+    };
+}
+
 pub const Corners = struct {
     top_left: u21,
     top_right: u21,
