@@ -472,6 +472,8 @@ fn write_setting(
         .project => "for the project",
         .global => "for every project",
     };
+    // A null value removes the key at its layer: the layers below count again.
+    if (value == .null) return app.composer.set_notice(.info, "{s}: reset {s}", .{ key, place });
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
 }
 
