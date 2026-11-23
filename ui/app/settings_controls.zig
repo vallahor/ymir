@@ -1,7 +1,7 @@
 //! The controls of a Settings page, built from ymui primitives: the centered page column (it
-//! scrolls), a section header, the card row (title, wrapped description, control, reset) and a
-//! select field with its list. The names and options follow the settings row of the ymui kit,
-//! so a later move to the kit is a rename.
+//! scrolls), a section header, the card row (title, wrapped description, control, reset), a
+//! segmented choice and a select field with its list. The names and options follow the
+//! settings row of the ymui kit, so a later move to the kit is a rename.
 
 const std = @import("std");
 const ymui = @import("ymui");
@@ -14,7 +14,7 @@ const BoxOptions = ymui.element.BoxOptions;
 const Source = std.lang.SourceLocation;
 const assert = std.debug.assert;
 
-/// The glyph of a row's reset. The reference draws rotate_ccw; ymui gets that icon later.
+/// The glyph of a row's reset, as the reference draws it.
 pub const RESET_ICON: ymui.command.Icon = .rotate_ccw;
 pub const RESET_TIP = "Reset to default";
 pub const PAGE_WIDTH_MAX: f32 = 720;
@@ -201,17 +201,29 @@ fn control_src() Source {
 pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error!Row {
     const id = try ctx.make_id(src, options.key);
     const control = ymui.id.make(id, control_src(), .none);
-    const row_width = if (ctx.box_of(id)) |box| box.width else px(ctx, PAGE_WIDTH_MAX, 80);
-    // The choice reads the last layout: a new width needs one more frame to settle.
-    const measured_width = try ctx.state(f32, id, 0, 0);
-    if (measured_width.* != row_width) {
-        measured_width.* = row_width;
-        ctx.refresh(@src());
-    }
+    const row_box = ctx.box_of(id);
+    const row_width = if (row_box) |box| box.width else px(ctx, PAGE_WIDTH_MAX, 80);
     const measured = options.control_width orelse
         if (ctx.box_of(control)) |box| box.width else 0;
+    // The choice reads the last layout: a new width needs one more frame to settle.
+    for ([_]f32{ row_width, measured }, 0..) |width, slot| {
+        const last = try ctx.state(f32, id, @intCast(slot), 0);
+        if (last.* != width) {
+            last.* = width;
+            ctx.refresh(@src());
+        }
+    }
     const room = px(ctx, CONTROL_GAP + TEXT_WIDTH_MIN, 20);
     const stacked = options.title.len > 0 and measured + room > row_width;
+    const gap = px(ctx, if (stacked) STACK_GAP else CONTROL_GAP, if (stacked) 0 else 2);
+    // A whole width for the text beside the control: Clay compresses a grow column that its
+    // text overfills only to within its epsilon (0.01), and that fraction moves the control off
+    // the cell grid, where a press on its first cell misses it.
+    // 0: no limit (the kit's `width_max`).
+    const text_width: f32 = if (row_box != null and !stacked and measured > 0)
+        @max(1, @floor(row_width - measured - gap))
+    else
+        0;
     try open_exact(ctx, id, .{
         .tag = options.tag,
         .direction = if (stacked) .column else .row,
@@ -224,12 +236,16 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
     }, .{
         .top = px_u16(ctx, 10, 0),
         .bottom = px_u16(ctx, 10, 1),
-        .gap = px_u16(ctx, if (stacked) STACK_GAP else CONTROL_GAP, if (stacked) 0 else 2),
+        .gap = @intFromFloat(gap),
     });
     var reset = false;
     if (options.title.len > 0) {
         const text_id = try ctx.make_id(@src(), .none);
-        try open_exact(ctx, text_id, .{ .direction = .column, .width = .grow }, .{
+        try open_exact(ctx, text_id, .{
+            .direction = .column,
+            .width = .grow,
+            .width_max = text_width,
+        }, .{
             .gap = px_u16(ctx, 3, 0),
         });
         const line_id = try ctx.make_id(@src(), .none);
@@ -504,4 +520,78 @@ fn list(
         ymui.box_end(ctx);
     }
     return picked;
+}
+
+pub const SegmentedOptions = ymui.component.SegmentedOptions;
+
+/// One choice of a few options in a frame, as `ymui.segmented`, but the frame takes no clicks:
+/// the frame reads its events first and its box holds every option, so a frame that took the
+/// press would hold the capture and no option would see its click. True when `selected` changed.
+pub fn segmented(
+    ctx: *Context,
+    src: Source,
+    options_text: []const []const u8,
+    selected: *u32,
+    options: SegmentedOptions,
+) Error!bool {
+    assert(options_text.len > 0);
+    assert(selected.* < options_text.len);
+    const element = ymui.element;
+    const count: u32 = @intCast(options_text.len);
+    const id = try ctx.make_id(src, options.key);
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+        .click = false,
+    });
+    const before = selected.*;
+    if (hit.focused) {
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            const key = switch (event.data) {
+                .key => |key| key,
+                else => continue,
+            };
+            if (!key.mods.is_none()) continue;
+            switch (key.code) {
+                .left => selected.* = if (selected.* == 0) 0 else selected.* - 1,
+                .right => selected.* = @min(selected.* + 1, count - 1),
+                else => continue,
+            }
+            ctx.handle(event, src);
+        }
+    }
+    const pixel = ctx.metrics.unit == .pixel;
+    const frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
+    try element.styled_open(ctx, id, frame, .{
+        .height = if (pixel) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
+        .padding = if (pixel) .xs else .none,
+        .overlay_border = pixel,
+        .tag = options.tag,
+        .semantic = .segmented,
+        .accessible_label = options.accessible_label,
+    });
+    for (options_text, 0..) |text, index| {
+        const option_id = try ctx.make_id(src, .{ .number = index });
+        const option_hit = try element.interact(ctx, src, option_id, .{
+            .tab = null,
+            .disabled = options.disabled,
+        });
+        if (option_hit.clicked) selected.* = @intCast(index);
+        const chosen = selected.* == index;
+        const option_states = option_hit.states(chosen, options.disabled);
+        const look = element.resolve(ctx, .segment, .xs, option_states);
+        try element.styled_open(ctx, option_id, look, .{
+            .padding = if (pixel) .none else .xs,
+            .padding_x = if (pixel) .row_gap else null,
+            .height = if (pixel) .grow else .fit,
+            .align_y = .center,
+            .semantic = .choice,
+            .accessible_label = text,
+        });
+        _ = try element.label(ctx, src, text, .{ .color = look.text(), .wrap = .none });
+        ctx.close();
+    }
+    ctx.close();
+    return selected.* != before;
 }
