@@ -383,7 +383,9 @@ pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, s
     var look = style.resolve(states);
     const border = style.border_kind(&ctx.metrics, padding, states);
     // A one-line terminal control has no cells for a ring; use its focus fill instead.
-    if (ctx.metrics.unit == .cell and states.focus and border == .none) look.fill = .hover;
+    // A selected control keeps its selection fill.
+    const cell_ring = ctx.metrics.unit == .cell and states.focus and border == .none;
+    if (cell_ring and !states.on) look.fill = .hover;
     return .{
         .states = states,
         .look = look,

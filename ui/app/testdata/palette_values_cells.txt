@@ -64,7 +64,7 @@ text 28,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 popup_shadow 13,0 74x7 z=20
-rectangle 13,0 74x7 z=20 color=raised radius=round tag=palette
+rectangle 13,0 74x7 z=20 color=surface radius=card tag=palette
 text 14,1 17x1 z=20 role=ui color=accent "Settings › search" tag=palette_path
 text 33,1 1x1 z=20 role=ui color=focus "▏"
 scissor_start 14,2 72x1 z=20
@@ -81,4 +81,4 @@ text 14,4 1x0 z=20 role=ui color=accent " "
 text 16,4 7x1 z=20 role=ui color=text "builtin"
 scissor_end 0,0 0x0
 text 14,5 45x1 z=20 role=ui color=faint "type to filter · ↑↓ · Enter choose · Esc back"
-border 13,0 74x7 color=border kind=thin radius=round width=1,1,1,1 tag=palette
+border 13,0 74x7 color=border_focus kind=thin radius=card width=1,1,1,1 tag=palette

@@ -65,7 +65,7 @@ text 28,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 popup_shadow 29,8 70x7 z=10
-rectangle 29,8 70x7 z=10 color=raised radius=round tag=menu
+rectangle 29,8 70x7 z=10 color=surface radius=card tag=menu
 scissor_start 30,9 68x1 z=10
 rectangle 30,9 68x1 z=10 color=selection radius=round tag=menu_selected
 scissor_start 30,9 8x1 z=10
@@ -102,5 +102,5 @@ text 31,13 14x1 z=10 role=mono color=text "skill:zig-lang"
 scissor_end 0,0 0x0
 text 46,13 28x1 z=10 role=small color=faint "Zig 0.17.1 core for any task" tag=menu_detail
 scissor_end 0,0 0x0
-border 29,8 70x7 color=border kind=thin radius=round width=1,1,1,1 tag=menu
+border 29,8 70x7 color=border_focus kind=thin radius=card width=1,1,1,1 tag=menu
 caret 31,16 1x1 shape=bar
