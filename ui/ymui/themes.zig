@@ -43,6 +43,8 @@ pub const ThemeId = enum(u8) {
     tokyo_night_day,
     gruvbox_dark,
     gruvbox_light,
+    ayu_dark,
+    ayu_light,
 };
 
 /// A dark theme has light text on a dark canvas; a light theme the reverse.
@@ -120,6 +122,8 @@ pub const PRESETS: std.EnumArray(ThemeId, Preset) = presets: {
         .tokyo_night_day = tokyo_night(TOKYO_NIGHT_DAY, "Tokyo Night Day", .light),
         .gruvbox_dark = gruvbox(GRUVBOX_DARK, "Gruvbox Dark", .dark),
         .gruvbox_light = gruvbox(GRUVBOX_LIGHT, "Gruvbox Light", .light),
+        .ayu_dark = ayu.DARK,
+        .ayu_light = ayu.LIGHT,
     });
 };
 
@@ -1652,3 +1656,5 @@ fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
 comptime {
     std.debug.assert(@typeInfo(ThemeId).@"enum".field_names.len <= std.math.maxInt(u8));
 }
+
+const ayu = @import("themes/ayu.zig");
