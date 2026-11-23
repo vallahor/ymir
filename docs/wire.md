@@ -519,13 +519,15 @@ local dir = path.join(".zig-cache", "wire_md")
 fs.remove_tree(dir)
 
 -- 1. The host prints `ready unix:PATH` when the socket listens; the timeout stops it.
--- A Unix socket path has about 100 bytes at most, so the socket folder is in the temp folder.
-local sockets = path.join(env.get("TMPDIR") or "/tmp", ("ymir-wire-%d"):format(math.floor(time.now() * 1000)))
+-- A Unix socket path has about 100 bytes at most. Use a short private fixture path.
+local fixture = assert(safe_root.new())
+local sockets = path.join(fixture, "s")
 local host = proc.run({ bin, "--host", "--listen", "unix:" .. sockets,
   "--state", path.join(dir, "state") }, { timeout = 2 })
 local socket = host.stdout:match("^ready unix:(%S+)\n")
-assert(socket and fs.exists(socket), host.stdout .. host.stderr)
-assert(fs.remove_tree(sockets))
+local exists = socket and fs.exists(socket)
+assert(fs.remove_tree(fixture))
+assert(exists, host.stdout .. host.stderr)
 
 -- 2. The same JSON lines, sent to one runner.
 local root = path.join(fs.cwd(), dir, "project")

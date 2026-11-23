@@ -763,7 +763,7 @@ The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 
 since the base and no uncommitted file has no changes: a pass needs no checks, the line says
 `no changes; no checks needed`, and no risk review runs. Tests:
 `server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
-`server/src/runner/coordination.zig` "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice".
+`server/src/runner/coordination.zig` "runner coordination: done{} gives git facts and red-green evidence to the model".
 
 **Worktrees.** A run that asks for a worktree gets `<root>/.ymir/local/worktrees/<id>` on the branch `ymir/<id>`.
 `git worktree add` runs on a pool thread (`server/src/workers/prep.zig:Prep`): the run stays queued and holds no
