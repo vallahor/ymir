@@ -806,6 +806,8 @@ test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients"
         defer screen.deinit();
         const app = &screen.app;
         const t = &screen.t;
+        // FIELD_EDGE is the field edge of this theme; the default is Targino.
+        app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
         try testing.expect(screen.ctx.find_tag("shell_exclude") == null);
         try t.press_key(.f6, .{});
         try screen.settle();
