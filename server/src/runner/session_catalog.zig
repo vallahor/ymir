@@ -1651,6 +1651,13 @@ test "session catalog: the codemode description of a worker with no report equal
     );
 }
 
+test "session catalog: a reviewer's codemode description equals the worker testdata" {
+    try expect_described(
+        .{ .form = prompt.Role.reviewer.form(), .tree_sitter = true, .report = true },
+        @embedFile("../codemode/testdata/description_worker.txt"),
+    );
+}
+
 test "session catalog: the codemode description of the oracle form equals the testdata" {
     try expect_described(
         .{ .form = .oracle, .tree_sitter = true },
