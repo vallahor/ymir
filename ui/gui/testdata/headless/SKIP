@@ -128,7 +128,6 @@ panel_btn_style: right pane: the Changes view (git): does not draw "a_big.txt" (
 panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
 panel_keep_worker: needs host state: workers
 panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
-panel_toggle: sidebar: no search field: does not draw "Search" (line 14)
 paste_replace: paste file src/main.odin: FileNotFound (line 7)
 perf_resize: timeline: the find bar (cmd+f): does not draw "ZE059Z" (line 19)
 plan_none: does not draw "This project has no open plan" (line 8)
@@ -173,7 +172,6 @@ settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_thinking: Settings: does not draw "<Oct_Gear>" (line 6)
 settings_tools_mode: settings: no settings gear (<Oct_Gear>, line 8)
-side_search_btns: does not draw "<Eye>" (line 5)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
 sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (line 4)
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
