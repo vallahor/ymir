@@ -89,6 +89,9 @@ pub const Persistence = struct {
 
     pub fn restore(p: *const Persistence, app: *App, project: []const u8) Allocator.Error!void {
         try storage.bridge.restore(app, &p.state, project);
+        if (p.root != null and p.store == null) {
+            app.composer.set_notice(.failure, "Storage unavailable; state not saved.", .{});
+        }
     }
 
     pub fn save(

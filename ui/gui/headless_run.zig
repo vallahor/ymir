@@ -1767,6 +1767,6 @@ pub fn run(
         try out.flush();
         if (runner.quit) break;
     }
-    try persistence.save(io, gpa, &app, project_root);
+    persistence.save_on_exit(io, gpa, &app, project_root);
     return 0;
 }

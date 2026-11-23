@@ -122,6 +122,11 @@ test "GUI state leaves older and newer server databases unchanged" {
         try testing.expect(p.store == null);
         var app: App = .init(gpa);
         defer app.deinit();
+        try p.restore(&app, home.home);
+        try testing.expectEqualStrings(
+            "Storage unavailable; state not saved.",
+            app.composer.notice(),
+        );
         try p.save(io, gpa, &app, home.home);
         const after = try dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
         defer gpa.free(after);

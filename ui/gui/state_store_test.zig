@@ -264,7 +264,7 @@ test "GUI state save failure does not interrupt orderly shutdown reporting" {
     defer testing.log_level = previous;
     var f = try Fixture.init();
     defer f.deinit();
-    var p = try Persistence.open(gpa, io, &f.env, false);
+    var p = try Persistence.open(gpa, io, &f.env, true);
     defer p.close(io);
     try p.store.?.db.?.exec("DROP TABLE kv");
     var app: App = .init(gpa);
