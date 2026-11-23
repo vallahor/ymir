@@ -185,6 +185,42 @@ test "runner: host worker note: the host's worker.updated note is stored and goe
     try testing.expectEqual(@as(i64, 1), runner.last_seq());
 }
 
+test "session/stats batch: a receiver sees a ready turn completion before the reply" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":" ++
+        "{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    for (0..STEPS_MAX) |_| {
+        try testing.expect(runner.wants_step());
+        try runner.step();
+        if (count(fixture.out.written(), "\"type\":\"item.completed\"") == 2) break;
+    } else return error.NoAnswer;
+    try testing.expect(runner.busy());
+    fixture.out.clearRetainingCapacity();
+
+    // The input and the ready turn end reach the runner in the same pass. Treat its
+    // output as one read: the one-shot receiver stops at the matching reply.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/stats\"," ++
+        "\"params\":{\"session\":\"s_1\"}}");
+    try run_turn(&runner);
+    try testing.expectEqual(1, count(fixture.out.written(), "\"type\":\"turn.completed\""));
+    var lines = std.mem.tokenizeScalar(u8, fixture.out.written(), '\n');
+    var completions: u32 = 0;
+    var reply_seen = false;
+    while (lines.next()) |line| {
+        if (count(line, "\"id\":2,\"result\":") > 0) {
+            reply_seen = true;
+            break;
+        }
+        if (count(line, "\"type\":\"turn.completed\"") > 0) completions += 1;
+    }
+    try testing.expect(reply_seen);
+    try testing.expectEqual(1, completions);
+    try testing.expect(!runner.busy());
+}
+
 test "runner: ready line, one fake turn, seq goes on after a reopen" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
