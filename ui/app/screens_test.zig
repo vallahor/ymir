@@ -1587,6 +1587,44 @@ test "app right pane: refresh requests the open session diff once" {
     try testing.expect(ctx.find_tag("diff_list") != null);
 }
 
+test "app right pane: an untrusted tree reads no diff until one Trust click" {
+    var app: App = undefined;
+    try diff_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const state_text = "{\"workspaceTrust\":{\"root\":\"/work/p\",\"trusted\":false}}";
+    const state = try std.json.parseFromSliceLeaky(
+        wire.Value,
+        arena_state.allocator(),
+        state_text,
+        .{},
+    );
+    app.status.set_setting(.{ .key = "x-ymir/state", .value = state });
+    try testing.expectEqualStrings("/work/p", app.status.trust_root());
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("status_trust") != null);
+    // Refresh asks for the diff; it waits for the trust, so no vcs/diff error shows.
+    try t.click_tag(ctx, "refresh");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try testing.expect(app.diff_pending);
+    // One click sends the trust command and hides the button until the agent reports again.
+    try t.click_tag(ctx, "status_trust");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.trust, app.take_intent());
+    try testing.expect(ctx.find_tag("status_trust") == null);
+    try testing.expectEqual(app_file.Intent.load_diff, app.take_intent());
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    // A trusted state keeps the button hidden; a state without the trust changes nothing.
+    app.status.set_setting(.{ .key = "x-ymir/state", .value = .{ .object = .empty } });
+    try testing.expect(!app.status.untrusted);
+}
+
 const ToastScreen = union(enum) {
     app: *App,
     gallery: *ymui.gallery.Gallery,

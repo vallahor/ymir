@@ -67,12 +67,12 @@ text 90,19 10x1 role=ui color=strong "Skills (1)"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 popup_shadow 29,10 71x5 z=10
-rectangle 29,10 71x5 z=10 color=raised radius=round tag=skills
+rectangle 29,10 71x5 z=10 color=surface radius=card tag=skills
 text 30,11 4x1 z=10 role=ui color=text "lint"
 rectangle 30,12 34x1 z=10 color=selection radius=round tag=skills_available_selected
 text 30,12 23x1 z=10 role=ui color=strong "Available skills (1)  ›"
 text 30,13 14x1 z=10 role=ui color=text "Manage skills…"
 rectangle 65,11 34x1 z=10 color=selection radius=round tag=skill_selected
 text 65,11 3x1 z=10 role=ui color=strong "pdf"
-border 29,10 71x5 color=border kind=thin radius=round width=1,1,1,1 tag=skills
+border 29,10 71x5 color=border_focus kind=thin radius=card width=1,1,1,1 tag=skills
 caret 36,16 1x1 shape=bar

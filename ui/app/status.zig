@@ -20,6 +20,8 @@ const assert = std.debug.assert;
 
 /// A longer model name shows its start.
 pub const MODEL_BYTES_MAX = 128;
+/// A longer root of an untrusted working tree shows its start.
+pub const TRUST_ROOT_BYTES_MAX = 512;
 /// The bytes of one text of the row.
 const PART_BYTES_MAX = 64;
 /// One spinner glyph per SPIN_MS.
@@ -222,6 +224,11 @@ pub const Status = struct {
     model_len: u8 = 0,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
     no_key: bool = false,
+    /// The session's working tree is not trusted: `x-ymir/state` gives `workspaceTrust` with
+    /// `"trusted": false`. Its files do not reach the agent, and its Git diff is not read.
+    untrusted: bool = false,
+    trust_root_bytes: [TRUST_ROOT_BYTES_MAX]u8 = undefined,
+    trust_root_len: u16 = 0,
     /// The value in force of each of SETTINGS, as an index in its values; null: unknown.
     current: [SETTINGS.len]?u8 = @splat(null),
     thinking_scope: ?wire.SettingLayer = null,
@@ -279,6 +286,33 @@ pub const Status = struct {
         return status.model_bytes[0..status.model_len];
     }
 
+    /// The root of the untrusted working tree; empty when the agent did not name it.
+    pub fn trust_root(status: *const Status) []const u8 {
+        return status.trust_root_bytes[0..status.trust_root_len];
+    }
+
+    /// The `workspaceTrust` of an `x-ymir/state` value. A state without it changes nothing.
+    fn take_trust(status: *Status, state: wire.Value) void {
+        const fields = switch (state) {
+            .object => |object| object,
+            else => return,
+        };
+        const trust = switch (fields.get("workspaceTrust") orelse return) {
+            .object => |object| object,
+            else => return,
+        };
+        status.untrusted = switch (trust.get("trusted") orelse return) {
+            .bool => |trusted| !trusted,
+            else => return,
+        };
+        const root = switch (trust.get("root") orelse .null) {
+            .string => |text| markdown.clip_utf8(text, TRUST_ROOT_BYTES_MAX),
+            else => "",
+        };
+        @memcpy(status.trust_root_bytes[0..root.len], root);
+        status.trust_root_len = @intCast(root.len);
+    }
+
     /// The value in force of the setting at `index`, or null.
     pub fn value_name(status: *const Status, index: u8) ?[]const u8 {
         const value = status.current[index] orelse return null;
@@ -301,6 +335,7 @@ pub const Status = struct {
         }
         if (std.mem.eql(u8, key, "x-ymir/state")) {
             status.no_key = !model_usable(value);
+            status.take_trust(value);
             return;
         }
         const index = setting_index(key) orelse return;
@@ -331,7 +366,8 @@ pub const Status = struct {
     }
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
-    /// "Skills (N)" button at the right end. Both entries use the same session catalog.
+    /// terminal's "Skills (N)" button at the right end; the window reaches the skills through
+    /// the More bar. Both entries use the same session catalog.
     pub fn draw(
         status: *Status,
         ctx: *Context,
@@ -403,11 +439,6 @@ pub const Status = struct {
             totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
             count += 1;
         }
-        var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
-        const skills_text = if (skills) |button|
-            std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills"
-        else
-            "";
         var percent_buffer: [4]u8 = undefined;
         const percent_text = if (status.weekly_percent) |percent|
             std.mem.print(&percent_buffer, "{d}%", .{percent}) catch unreachable
@@ -418,9 +449,6 @@ pub const Status = struct {
         if (more_skills != null) {
             const room = StatusMore.flank(width, line / 20);
             var right: f32 = 2 * gap; // the grow spacer and the next field
-            if (skills != null) {
-                right += ctx.text_size(.small, skills_text).width + 12 * line / 20 + gap;
-            }
             if (status.weekly_percent != null) {
                 right += ctx.text_size(.small, "wk").width + 24 * line / 20 +
                     ctx.text_size(.small, percent_text).width + 3 * gap;
@@ -442,7 +470,8 @@ pub const Status = struct {
         for (0..count + 1) |i| {
             if (i == insert_at) {
                 if (more_skills != null) {
-                    action = try status.more.draw(ctx, width, leading);
+                    const trust = if (status.untrusted) status.trust_root() else null;
+                    action = try status.more.draw(ctx, width, leading, trust);
                 } else {
                     status.more = .{};
                     if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
@@ -455,15 +484,16 @@ pub const Status = struct {
             leading += widths[i];
         }
         try ymui.spacer(ctx, @src(), .none);
-        if (skills) |button| {
-            if (pixels) {
-                if (try skills_control(ctx, skills_text, button.open)) action = .skills;
-            } else if (try ymui.button(ctx, @src(), skills_text, .{
+        if (skills) |button| if (!pixels) {
+            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
+            const skills_text =
+                std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills";
+            if (try ymui.button(ctx, @src(), skills_text, .{
                 .tag = "status_skills",
                 .style = .subtle,
                 .on = button.open,
             })) action = .skills;
-        }
+        };
         if (status.weekly_percent) |percent| {
             const meter_width = if (pixels) 24 * line / 20 else line * 3;
             const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
@@ -499,33 +529,6 @@ pub const Status = struct {
         return action;
     }
 };
-
-/// The Skills chip belongs to the status baseline, not to the larger toolbar controls.
-fn skills_control(ctx: *Context, label: []const u8, on: bool) Error!bool {
-    const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "status_skills",
-        .semantic = .button,
-        .accessible_label = label,
-        .states = hit.states(on, false),
-        .padding_x = .toolbar_pad,
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_y = .center,
-        .fill = if (on) .selection else if (hit.hovered) .hover else .none,
-        .border = if (hit.ring) .thin else .none,
-        .border_color = .focus,
-        .overlay_border = true,
-        .radius = .inner,
-    });
-    defer ymui.box_end(ctx);
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = if (hit.hovered or on) .strong else .faint_text,
-        .wrap = .none,
-    });
-    return hit.fired();
-}
 
 /// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.
 fn model_usable(state: wire.Value) bool {
