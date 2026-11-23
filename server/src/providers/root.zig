@@ -9,6 +9,7 @@ pub const anthropic = @import("anthropic.zig");
 pub const chat = @import("chat.zig");
 pub const responses = @import("responses.zig");
 pub const adapter = @import("adapter.zig");
+pub const recover = @import("recover.zig");
 pub const transport = @import("transport.zig");
 pub const fake = @import("fake.zig");
 pub const cli = @import("cli.zig");
@@ -24,6 +25,7 @@ test {
         chat,
         responses,
         adapter,
+        recover,
         transport,
         fake,
     }) |module| {

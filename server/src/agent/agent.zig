@@ -6,9 +6,8 @@
 //! a queue under a mutex; the runner pulls it with `next` and the agent's `Wake` tells the runner
 //! when new output came. `next` never blocks: an empty queue gives `pending`.
 //!
-//! Recovery: `transport.call` sends a failed call again up to `transport.PROVIDER_RETRY_MAX` times.
-//! A
-//! cancel sets the call's abort and the tools' stop flag, waits for the thread, and leaves a
+//! Recovery: the transport retries eligible failures. It reports whether it used its budget.
+//! A cancel sets the call's abort and the tools' stop flag, waits for the thread, and leaves a
 //! valid history: a call that never ran gets "cancelled before it started", a call that ran
 //! gets its own result (a stopped call ends with "interrupted").
 //!

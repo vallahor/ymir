@@ -101,12 +101,19 @@ pub const Reply = union(enum) {
     recorded: []const u8,
     /// The frames before the connection closes without the final HTTP chunk.
     disconnect: []const u8,
-    /// A failure: the status and its body.
-    status: struct { code: u16, body: []const u8 },
+    /// A failure: the status, its body and its headers (`retry-after`, a usage window).
+    status: struct {
+        code: u16,
+        body: []const u8,
+        headers: []const std.http.Header = &.{},
+    },
     /// No answer: the server reads the request, sets `hanging` and reads until the client
     /// closes the connection (a blocked read on the client, for cancel tests).
     hang,
 };
+
+/// The most headers of a failure reply.
+pub const STATUS_HEADERS_MAX: u32 = 7;
 
 /// The most bytes of a request body that the server reads.
 pub const REQUEST_BYTES_MAX: u32 = 64 * 1024 * 1024;
@@ -382,9 +389,13 @@ pub const Server = struct {
     ) ConnectionError!void {
         switch (reply) {
             .status => |status| {
+                assert(status.headers.len <= STATUS_HEADERS_MAX);
+                var headers: [STATUS_HEADERS_MAX + 1]std.http.Header = undefined;
+                headers[0] = .{ .name = "content-type", .value = "application/json" };
+                @memcpy(headers[1..][0..status.headers.len], status.headers);
                 try request.respond(status.body, .{
                     .status = @fromBackingInt(@intCast(status.code)),
-                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    .extra_headers = headers[0 .. status.headers.len + 1],
                 });
             },
             .hang => {
