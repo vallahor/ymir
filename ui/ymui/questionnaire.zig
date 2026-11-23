@@ -128,7 +128,9 @@ pub fn questionnaire(
 fn validation_message(question: Question, answer: *const Answer) ?[]const u8 {
     const validate = question.validate orelse return null;
     return validate(switch (question.input) {
-        .choice => |choices| .{ .choice = if (answer.choice < choices.len) answer.choice else null },
+        .choice => |choices| .{
+            .choice = if (answer.choice < choices.len) answer.choice else null,
+        },
         .text => .{ .text = answer.text() },
     });
 }
