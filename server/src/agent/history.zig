@@ -2,6 +2,8 @@
 //! one arena. A fold replaces the arena with a new one that holds the summary note and the
 //! messages kept after it, so the memory of folded messages goes back at once.
 
+const History = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
@@ -9,118 +11,123 @@ const types = @import("../providers/types.zig");
 const Message = types.Message;
 const Block = types.Block;
 
+gpa: std.mem.Allocator,
+arena: std.heap.ArenaAllocator,
+messages: std.ArrayList(Message) = .empty,
+
 /// The most messages the history holds; a fold runs long before this.
 pub const MESSAGES_MAX: u32 = 100_000;
 /// The result text of a call that the cancel stopped before it ran.
 pub const NOT_STARTED = "cancelled before it started";
 
-pub const History = struct {
-    gpa: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
-    messages: std.ArrayList(Message) = .empty,
+pub fn init(gpa: std.mem.Allocator) History {
+    return .{ .gpa = gpa, .arena = .init(gpa) };
+}
 
-    pub fn init(gpa: std.mem.Allocator) History {
-        return .{ .gpa = gpa, .arena = .init(gpa) };
-    }
+pub fn deinit(history: *History) void {
+    history.messages.deinit(history.gpa);
+    history.arena.deinit();
+    history.* = undefined;
+}
 
-    pub fn deinit(history: *History) void {
-        history.messages.deinit(history.gpa);
-        history.arena.deinit();
-        history.* = undefined;
-    }
+pub fn items(history: *const History) []const Message {
+    return history.messages.items;
+}
 
-    pub fn items(history: *const History) []const Message {
-        return history.messages.items;
-    }
+/// Appends a deep copy of `message`.
+pub fn append(history: *History, message: Message) error{ OutOfMemory, HistoryFull }!void {
+    if (history.messages.items.len >= MESSAGES_MAX) return error.HistoryFull;
+    const copy = try clone_message(history.arena.allocator(), message);
+    try history.messages.append(history.gpa, copy);
+}
 
-    /// Appends a deep copy of `message`.
-    pub fn append(history: *History, message: Message) error{ OutOfMemory, HistoryFull }!void {
-        if (history.messages.items.len >= MESSAGES_MAX) return error.HistoryFull;
-        const copy = try clone_message(history.arena.allocator(), message);
-        try history.messages.append(history.gpa, copy);
-    }
+pub fn append_text(history: *History, role: types.Role, text: []const u8) error{
+    OutOfMemory,
+    HistoryFull,
+}!void {
+    const blocks = [_]Block{.{ .text = text }};
+    try history.append(.{ .role = role, .blocks = &blocks });
+}
 
-    pub fn append_text(history: *History, role: types.Role, text: []const u8) error{ OutOfMemory, HistoryFull }!void {
-        const blocks = [_]Block{.{ .text = text }};
-        try history.append(.{ .role = role, .blocks = &blocks });
-    }
+/// Adds `text` as one more text block of the last message (a user message).
+pub fn add_to_last(history: *History, text: []const u8) error{OutOfMemory}!void {
+    assert(history.messages.items.len > 0);
+    const arena = history.arena.allocator();
+    const last = &history.messages.items[history.messages.items.len - 1];
+    const blocks = try arena.alloc(Block, last.blocks.len + 1);
+    @memcpy(blocks[0..last.blocks.len], last.blocks);
+    blocks[last.blocks.len] = .{ .text = try arena.dupe(u8, text) };
+    last.blocks = blocks;
+}
 
-    /// Adds `text` as one more text block of the last message (a user message).
-    pub fn add_to_last(history: *History, text: []const u8) error{OutOfMemory}!void {
-        assert(history.messages.items.len > 0);
-        const arena = history.arena.allocator();
-        const last = &history.messages.items[history.messages.items.len - 1];
-        const blocks = try arena.alloc(Block, last.blocks.len + 1);
-        @memcpy(blocks[0..last.blocks.len], last.blocks);
-        blocks[last.blocks.len] = .{ .text = try arena.dupe(u8, text) };
-        last.blocks = blocks;
-    }
+/// The history becomes `note` as one user message and the messages from `keep_from` on.
+pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMemory}!void {
+    assert(keep_from <= history.messages.items.len);
+    var next: std.heap.ArenaAllocator = .init(history.gpa);
+    errdefer next.deinit();
+    const arena = next.allocator();
+    const kept = history.messages.items[keep_from..];
+    var list: std.ArrayList(Message) = .empty;
+    errdefer list.deinit(history.gpa);
+    try list.ensureTotalCapacity(history.gpa, kept.len + 1);
+    const note_blocks = try arena.alloc(Block, 1);
+    note_blocks[0] = .{ .text = try arena.dupe(u8, note) };
+    list.appendAssumeCapacity(.{ .role = .user, .blocks = note_blocks });
+    for (kept) |message| list.appendAssumeCapacity(try clone_message(arena, message));
+    history.messages.deinit(history.gpa);
+    history.arena.deinit();
+    history.messages = list;
+    history.arena = next;
+}
 
-    /// The history becomes `note` as one user message and the messages from `keep_from` on.
-    pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMemory}!void {
-        assert(keep_from <= history.messages.items.len);
-        var next: std.heap.ArenaAllocator = .init(history.gpa);
-        errdefer next.deinit();
-        const arena = next.allocator();
-        const kept = history.messages.items[keep_from..];
-        var list: std.ArrayList(Message) = .empty;
-        errdefer list.deinit(history.gpa);
-        try list.ensureTotalCapacity(history.gpa, kept.len + 1);
-        const note_blocks = try arena.alloc(Block, 1);
-        note_blocks[0] = .{ .text = try arena.dupe(u8, note) };
-        list.appendAssumeCapacity(.{ .role = .user, .blocks = note_blocks });
-        for (kept) |message| list.appendAssumeCapacity(try clone_message(arena, message));
-        history.messages.deinit(history.gpa);
-        history.arena.deinit();
-        history.messages = list;
-        history.arena = next;
-    }
+/// The messages from `from` on leave the history (a rewind). As with a fold, the kept
+/// messages move to a new arena, so the memory of the others goes back at once.
+pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
+    assert(from <= history.messages.items.len);
+    var next: std.heap.ArenaAllocator = .init(history.gpa);
+    errdefer next.deinit();
+    var list: std.ArrayList(Message) = .empty;
+    errdefer list.deinit(history.gpa);
+    try list.ensureTotalCapacity(history.gpa, from);
+    for (history.messages.items[0..from]) |message| list.appendAssumeCapacity(
+        try clone_message(next.allocator(), message),
+    );
+    history.messages.deinit(history.gpa);
+    history.arena.deinit();
+    history.messages = list;
+    history.arena = next;
+}
 
-    /// The messages from `from` on leave the history (a rewind). As with a fold, the kept
-    /// messages move to a new arena, so the memory of the others goes back at once.
-    pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
-        assert(from <= history.messages.items.len);
-        var next: std.heap.ArenaAllocator = .init(history.gpa);
-        errdefer next.deinit();
-        var list: std.ArrayList(Message) = .empty;
-        errdefer list.deinit(history.gpa);
-        try list.ensureTotalCapacity(history.gpa, from);
-        for (history.messages.items[0..from]) |message| list.appendAssumeCapacity(try clone_message(next.allocator(), message));
-        history.messages.deinit(history.gpa);
-        history.arena.deinit();
-        history.messages = list;
-        history.arena = next;
+/// The ids of the last assistant message's tool calls that have no result yet.
+pub fn open_calls(history: *const History, out: [][]const u8) [][]const u8 {
+    const messages = history.messages.items;
+    if (messages.len == 0) return out[0..0];
+    const last = messages[messages.len - 1];
+    if (last.role != .assistant) return out[0..0];
+    var count: usize = 0;
+    for (last.blocks) |block| {
+        if (block != .tool_call or count == out.len) continue;
+        out[count] = block.tool_call.id;
+        count += 1;
     }
+    return out[0..count];
+}
 
-    /// The ids of the last assistant message's tool calls that have no result yet.
-    pub fn open_calls(history: *const History, out: [][]const u8) [][]const u8 {
-        const messages = history.messages.items;
-        if (messages.len == 0) return out[0..0];
-        const last = messages[messages.len - 1];
-        if (last.role != .assistant) return out[0..0];
-        var count: usize = 0;
-        for (last.blocks) |block| {
-            if (block != .tool_call or count == out.len) continue;
-            out[count] = block.tool_call.id;
-            count += 1;
-        }
-        return out[0..count];
+/// Every tool call of the last assistant message gets a result: the calls that never ran
+/// get "cancelled before it started", so the next request is valid.
+pub fn close_open_calls(history: *History) error{ OutOfMemory, HistoryFull }!void {
+    var ids_buffer: [CALLS_MAX][]const u8 = undefined;
+    const ids = history.open_calls(&ids_buffer);
+    if (ids.len == 0) return;
+    var blocks_buffer: [CALLS_MAX]Block = undefined;
+    const part = [_]types.ResultPart{.{ .text = NOT_STARTED }};
+    for (ids, 0..) |id, index| {
+        blocks_buffer[index] = .{
+            .tool_result = .{ .call_id = id, .parts = &part, .is_error = true },
+        };
     }
-
-    /// Every tool call of the last assistant message gets a result: the calls that never ran
-    /// get "cancelled before it started", so the next request is valid.
-    pub fn close_open_calls(history: *History) error{ OutOfMemory, HistoryFull }!void {
-        var ids_buffer: [CALLS_MAX][]const u8 = undefined;
-        const ids = history.open_calls(&ids_buffer);
-        if (ids.len == 0) return;
-        var blocks_buffer: [CALLS_MAX]Block = undefined;
-        const part = [_]types.ResultPart{.{ .text = NOT_STARTED }};
-        for (ids, 0..) |id, index| {
-            blocks_buffer[index] = .{ .tool_result = .{ .call_id = id, .parts = &part, .is_error = true } };
-        }
-        try history.append(.{ .role = .user, .blocks = blocks_buffer[0..ids.len] });
-    }
-};
+    try history.append(.{ .role = .user, .blocks = blocks_buffer[0..ids.len] });
+}
 
 /// The most tool calls of one answer.
 pub const CALLS_MAX: u32 = 64;

@@ -25,7 +25,7 @@ const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const Clock = @import("../clock.zig").Clock;
-const history_module = @import("history.zig");
+const History = @import("history.zig");
 const fold = @import("fold.zig");
 const prompt = @import("prompt.zig");
 const tools_module = @import("tools.zig");
@@ -47,7 +47,6 @@ const explore = @import("../harness/explore.zig");
 const rewind_module = @import("rewind.zig");
 const telemetry = @import("../telemetry.zig");
 
-const History = history_module.History;
 const Tools = tools_module.Tools;
 const Hooks = tools_module.Hooks;
 const CALLS_MAX = tools_module.CALLS_MAX;
@@ -742,7 +741,7 @@ pub const Native = struct {
             },
         };
         const loaded = try loader.finish();
-        if (loaded.messages.len > history_module.MESSAGES_MAX) return error.TooLarge;
+        if (loaded.messages.len > History.MESSAGES_MAX) return error.TooLarge;
         errdefer {
             native.history.deinit();
             native.history = .init(native.gpa);
@@ -1302,7 +1301,7 @@ pub const Native = struct {
     const Slot = struct {
         call: tools_module.Call,
         lane: tools_module.Lane = .read,
-        result: tools_module.Result = .{ .text = history_module.NOT_STARTED, .is_error = true },
+        result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
         allowed: bool = false,
         /// The gate refused the call: for the guide it ran nothing.
         refused: bool = false,
@@ -1677,7 +1676,7 @@ pub const Native = struct {
         };
         for (order) |index| {
             const slot = &slots[index];
-            if (slot.allowed or !std.mem.eql(u8, slot.result.text, history_module.NOT_STARTED)) try native.push_tool_end(slot);
+            if (slot.allowed or !std.mem.eql(u8, slot.result.text, History.NOT_STARTED)) try native.push_tool_end(slot);
         }
     }
 

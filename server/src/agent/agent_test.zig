@@ -28,7 +28,7 @@ const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const FakeClock = @import("../clock.zig").FakeClock;
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
-const history_module = @import("history.zig");
+const History = @import("history.zig");
 const prompt = @import("prompt.zig");
 const transcript = @import("transcript.zig");
 const ymir_db = @import("../store/ymir_db.zig");
@@ -875,7 +875,7 @@ test "agent core: a cancel ends the turn; the running call ends interrupted, the
     try testing.expect(!agent.abort());
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings(tools_module.INTERRUPTED, results[0].tool_result.parts[0].text);
-    try testing.expectEqualStrings(history_module.NOT_STARTED, results[1].tool_result.parts[0].text);
+    try testing.expectEqualStrings(History.NOT_STARTED, results[1].tool_result.parts[0].text);
     try testing.expect(results[1].tool_result.is_error);
     try h.finish();
 }
