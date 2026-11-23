@@ -678,7 +678,8 @@ local function body()
           local launch, why_not = build_fixture(job, next_index, vars, work)
           ready, why, work = launch ~= nil, why_not, launch or work
           if ready and (job.name == "files_tree" or job.name == "themes_diff" or
-            job.name == "files_chip" or job.name == "files_view" or job.name == "wave1_files_btns")
+            job.name == "files_chip" or job.name == "files_inset" or
+            job.name == "files_view" or job.name == "wave1_files_btns")
           then
             ready, why = pcall(function() extra = fixture_files_host(launch, work, vars) end)
           end

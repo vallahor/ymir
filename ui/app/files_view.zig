@@ -217,11 +217,12 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
 pub fn draw(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
-    _ = try ymui.column_begin(ctx, @src(), .{
+    const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "files_view",
         .width = .grow,
         .height = .grow,
-        .padding = .sm,
+        .padding = .md,
+        .padding_y = .sm,
         .gap = .xs,
         .clip_x = true,
         .clip_y = true,
@@ -242,7 +243,7 @@ pub fn draw(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
         .ready => |count| {
             if (count == 0) {
                 _ = try ymui.label(ctx, @src(), "No project files found", .{});
-            } else try files.draw_tree(ctx, options);
+            } else try files.draw_tree(ctx, pane, options);
         },
     }
 }
@@ -253,8 +254,8 @@ pub const Options = struct {
     composer: ymui.Id,
 };
 
-fn draw_tree(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
+fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options) Error!void {
+    const controls = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
     const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
     if (typed.changed) ctx.refresh(@src());
     const refresh = try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
@@ -279,9 +280,10 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
     }
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
     const row_max = if (ctx.metrics.unit == .cell) 1 else height;
-    const area = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    defer ymui.column_end(ctx);
-    const room = if (ctx.box_of(area)) |box| box.height else ctx.metrics.size.height;
+    // Use the pane, not the old list: a short result must not cap the next one.
+    const pane_height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
+    const filter_height = if (ctx.box_of(controls)) |box| box.height else ctx.metrics.line * 2;
+    const room = pane_height - filter_height - 2 * ctx.metrics.gap(.sm) - ctx.metrics.gap(.xs);
     const rows: u16 = @intFromFloat(@max(1, @min(Tree.NODES_MAX, @floor(room / row_max))));
     const selected = if (files.selected) |id| std.mem.findScalar(Tree.Id, visible, id) else null;
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(visible.len), .{
@@ -688,13 +690,20 @@ fn draw_line(
     }, .{
         .width = .grow,
         .height = .{ .fixed = pitch },
-        .padding = .xs,
-        .gap = .md,
+        .padding_y = .xs,
     });
     defer ymui.row_end(ctx);
+    const advance = @max(1, ctx.text_advance(.mono, " "));
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = advance + 1 } });
+    ymui.box_end(ctx);
+    const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance },
+    });
     var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
     _ = try ymui.label(ctx, @src(), label, .{ .role = .mono, .color = .muted, .wrap = .none });
+    ymui.row_end(ctx);
     _ = try ymui.label(ctx, @src(), @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX), .{
         .role = .mono,
         .wrap = .none,

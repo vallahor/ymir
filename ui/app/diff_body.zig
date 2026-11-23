@@ -42,7 +42,7 @@ pub const Geometry = struct {
             .number_pad = if (pixel) 8 * scale else 0,
             .separator = if (pixel) 2 * scale else 1,
             .text_pad = if (pixel) 8 * scale else 1,
-            .number_lead = if (pixel) 8 * scale else 0,
+            .number_lead = if (pixel) @max(8 * scale, advance + 1 - 3 * scale) else 0,
         };
     }
 

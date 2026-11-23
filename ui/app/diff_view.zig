@@ -376,6 +376,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
             .height = .grow,
             .align_x = .center,
             .align_y = .center,
+            .padding_x = .md,
             .gap = .sm,
         });
         const icon: Icon = .file_diff;
@@ -429,7 +430,8 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.
         .radius = .round,
         .align_y = .center,
     });
-    try space(ctx, @src(), sizes.tab_pad);
+    const inset = @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1);
+    try space(ctx, @src(), inset);
 }
 
 const TabAction = enum { none, select, close, pin };
@@ -1129,7 +1131,8 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
         .tag = "files_tree",
         .width = .{ .fixed = sizes.tree },
         .height = .grow,
-        .padding = .sm,
+        .padding = .md,
+        .padding_y = .sm,
         .border = .thin,
         .border_sides = .{ .right = false, .top = false, .bottom = false },
         .clip_x = true,

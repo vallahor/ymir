@@ -499,7 +499,7 @@ local USES = {
   themes_custom = { "themes_custom" },
   themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
-  files_tree = { "files_chip", "files_tree", "files_view", "wave1_files_btns" },
+  files_tree = { "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns" },
 }
 
 local builder_of = {}
