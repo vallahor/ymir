@@ -535,6 +535,7 @@ pub const App = struct {
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
         if (app.find_session(id)) |index| app.selected = index;
+        if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
         app.status.clear();
         app.settings_window = .{};
@@ -781,19 +782,21 @@ pub const App = struct {
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
+            const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
+                try timeline_view.Find.keys(&app.view, ctx, &app.focus);
             if (app.skills.shown) {
                 if (app.skills.take_keys(
                     ctx,
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
-            } else if (app.focus == .composer) {
+            } else if (!finding and app.focus == .composer) {
                 if (app.composer.editing == .none) {
                     try app.menu_keys(ctx);
                     try app.mention_keys(ctx);
                 }
                 if (!app.menu.active and !app.mention.active) app.queue_keys(ctx);
             }
-            try app.take_keys(ctx);
+            if (!finding) try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
             if (app.palette.shown) {
                 if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
@@ -1141,6 +1144,9 @@ pub const App = struct {
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
         const timeline_lines = room - steer_lines - queue_lines - recover_lines;
+        const finding = app.view.find.shown;
+        if (finding and (popup == .card or popup == .palette or popup == .skills or
+            (popup == .grammars and !above))) try timeline_view.Find.close(&app.view, ctx);
         if (timeline_lines > 0) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
@@ -1196,6 +1202,7 @@ pub const App = struct {
                     .kind = .send,
                 } });
         }
+        if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
         if (pixels) {
             ymui.column_end(ctx);
             if (center.status_lines > 0) try app.draw_status(ctx);
@@ -1218,7 +1225,8 @@ pub const App = struct {
         if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .can_find_files = app.current() != null,
-            .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
+            .focused = !app.view.find.shown and app.focus == .composer and
+                (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
             .height = center.prompt_height,
             .visible_lines = center.visible_lines,

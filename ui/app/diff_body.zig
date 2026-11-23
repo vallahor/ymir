@@ -204,7 +204,7 @@ fn code(
 ) Error!void {
     if (bytes.len == 0) return;
     _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .fill = fill });
-    try timeline_view.draw_code(ctx, bytes, 0, at, spans, .text);
+    try timeline_view.draw_code(.{}, ctx, bytes, 0, at, spans, .text);
     ymui.row_end(ctx);
 }
 

@@ -1,0 +1,259 @@
+const std = @import("std");
+const ymui = @import("ymui");
+const timeline = @import("ymir_client").timeline;
+const search = @import("timeline_find_index.zig");
+const markdown = @import("markdown.zig");
+const Pane = @import("app.zig").Pane;
+test {
+    _ = @import("timeline_find_test.zig");
+}
+const View = @import("timeline_view.zig").View;
+const Context = ymui.Context;
+const Error = ymui.context.Error;
+
+/// Borrow one row's matches during drawing. All positions refer to the original row body,
+/// including when a match crosses a wrap or Markdown divides it into styled runs.
+pub const Marks = struct {
+    hits: []const search.Hit = &.{},
+    current: ?u32 = null,
+    body: []const u8 = "",
+
+    fn before_row(row: u32, hit: search.Hit) bool {
+        return hit.row.get().? < row;
+    }
+
+    pub fn of(find: *const Find, item: timeline.RowView) Marks {
+        if (!find.shown or find.index.count == 0) return .{};
+        const hits = find.index.hits[0..find.index.count];
+        const first = std.sort.partitionPoint(search.Hit, hits, item.index, before_row);
+        const last = std.sort.partitionPoint(search.Hit, hits, item.index + 1, before_row);
+        const current = @backingInt(find.index.current);
+        return .{
+            .body = item.body,
+            .hits = hits[first..last],
+            .current = if (current >= first and current < last) current - first else null,
+        };
+    }
+
+    fn before_text(offset: usize, hit: search.Hit) bool {
+        return hit.end <= offset;
+    }
+
+    pub fn label(
+        marks: Marks,
+        ctx: *Context,
+        src: std.lang.SourceLocation,
+        bytes: []const u8,
+        options: ymui.element.LabelOptions,
+    ) Error!void {
+        if (marks.hits.len == 0 or bytes.len == 0) {
+            _ = try ymui.label(ctx, src, bytes, options);
+            return;
+        }
+        const base = bytes.ptr - marks.body.ptr;
+        const first = std.sort.partitionPoint(search.Hit, marks.hits, base, before_text);
+        if (first == marks.hits.len or marks.hits[first].start >= base + bytes.len) {
+            _ = try ymui.label(ctx, src, bytes, options);
+            return;
+        }
+        _ = try ymui.row_begin(ctx, src, .{ .key = options.key });
+        defer ymui.row_end(ctx);
+        var at: usize = 0;
+        for (marks.hits[first..], first..) |hit, i| {
+            if (hit.start >= base + bytes.len) break;
+            const lo = hit.start -| base;
+            const hi = @min(bytes.len, hit.end - base);
+            var style = options;
+            style.key = .{ .number = i };
+            if (at < lo) _ = try ymui.label(ctx, @src(), bytes[at..lo], style);
+            const active = marks.current == i;
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .key = .{ .number = i },
+                .fill = if (active) .text_selection else .selection,
+            });
+            _ = try ymui.label(ctx, @src(), bytes[lo..hi], style);
+            ymui.row_end(ctx);
+            at = hi;
+        }
+        if (at < bytes.len) _ = try ymui.label(ctx, @src(), bytes[at..], options);
+    }
+};
+
+pub const Find = struct {
+    shown: bool = false,
+    closing: bool = false,
+    query: [search.QUERY_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+    index: search.Index = .{},
+    distance: i32 = 0,
+    go: bool = false,
+    saved_focus: ymui.Id = .none,
+    saved_pane: Pane = .composer,
+    saved_scroll: ?ymui.scroll.ScrollBookmark = null,
+    saved_list: ymui.Id = .none,
+    saved_shift: u32 = 0,
+    saved_fraction: f32 = 0,
+    opened_row: timeline.RowIndex = .none,
+    opened_group: timeline.RowIndex = .none,
+
+    pub fn keys(view: *View, ctx: *Context, pane: *Pane) Error!bool {
+        const find = &view.find;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.code == .codepoint and key.codepoint == 'f' and key.mods.is_command()) {
+                ctx.handle(event, @src());
+                if (!find.shown and key.action == .press) {
+                    find.* = .{
+                        .shown = true,
+                        .saved_focus = ctx.focus,
+                        .saved_pane = pane.*,
+                        .saved_list = view.last_list,
+                        .saved_shift = view.shift,
+                        .saved_fraction = view.shift_remainder,
+                        .saved_scroll = if (view.last_list == .none) null else try ymui.scroll.ScrollBookmark.save(
+                            ctx,
+                            view.last_list,
+                        ),
+                    };
+                    pane.* = .timeline;
+                }
+                continue;
+            }
+            if (!find.shown) continue;
+            switch (key.code) {
+                .escape => if (key.mods.is_none()) {
+                    find.closing = true;
+                } else continue,
+                .enter => if (key.mods.is_none()) {
+                    find.distance += 1;
+                } else if (key.mods.eql(.{ .shift = true })) {
+                    find.distance -= 1;
+                } else continue,
+                else => continue,
+            }
+            ctx.handle(event, @src());
+        }
+        return find.shown;
+    }
+
+    fn refold(find: *Find, view: *View) void {
+        if (find.opened_row.get()) |row| view.set_open(row, false);
+        if (find.opened_group.get()) |group| {
+            view.groups_open.unset(group);
+            view.starts_valid = @min(view.starts_valid, group);
+        }
+        find.opened_row = .none;
+        find.opened_group = .none;
+    }
+
+    pub fn close(view: *View, ctx: *Context) Error!void {
+        const find = &view.find;
+        find.refold(view);
+        if (find.saved_scroll) |bookmark| try bookmark.restore(ctx, find.saved_list);
+        view.shift = find.saved_shift;
+        view.shift_remainder = find.saved_fraction;
+        ctx.focus = find.saved_focus;
+        find.shown = false;
+        find.closing = false;
+        ctx.refresh(@src());
+    }
+
+    pub fn bar(find: *Find, model: *const timeline.Timeline, ctx: *Context) Error!void {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "timeline_find",
+            .width = .grow,
+            .height = .{ .fixed = ctx.metrics.line },
+            .align_y = .center,
+            .gap = .sm,
+            .fill = .raised,
+        });
+        defer ymui.row_end(ctx);
+        _ = try ymui.label(ctx, @src(), "Find", .{ .color = .muted, .wrap = .none });
+        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
+        const edited = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+            .tag = "find_query",
+            .embedded = true,
+            .height = .grow,
+            .focus = true,
+        });
+        find.len = buffer.len;
+        if (edited.changed) {
+            find.index.revision = null;
+            find.index.current = .first;
+        }
+        const changed = find.index.sync(model, buffer.text());
+        const empty = find.index.count == 0;
+        if (try ymui.button(ctx, @src(), "↑", .{ .tag = "find_previous", .disabled = empty })) {
+            find.distance -= 1;
+        }
+        if (try ymui.button(ctx, @src(), "↓", .{ .tag = "find_next", .disabled = empty })) {
+            find.distance += 1;
+        }
+        find.go = find.go or edited.changed or changed or find.distance != 0;
+        find.index.step(find.distance);
+        find.distance = 0;
+        var bytes: [32]u8 = undefined; // Two u32 counts and their separators.
+        const count = std.mem.print(&bytes, "{d}/{d}{s}", .{
+            @backingInt(find.index.current) + 1,
+            find.index.count,
+            if (find.index.capped) "+" else "",
+        }) catch unreachable;
+        const label = if (find.len == 0) "" else if (empty) "No results" else count;
+        _ = try ymui.label(ctx, @src(), label, .{ .tag = "find_count", .wrap = .none });
+        if (try ymui.button(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
+    }
+
+    pub fn unfold(find: *Find, view: *View, model: *const timeline.Timeline) void {
+        if (!find.go) return;
+        const hit = find.index.selected();
+        if (hit == null or find.opened_row != hit.?.row) find.refold(view);
+        const row = (hit orelse return).row.get().?;
+        switch (model.row(row).kind) {
+            .command, .tool_call => if (!view.open.isSet(row)) {
+                view.set_open(row, true);
+                find.opened_row = .of(row);
+            },
+            else => {},
+        }
+    }
+
+    /// Resolve the source span after wrapping. A new group may only be known after layout.
+    pub fn reveal(find: *Find, view: *View, ctx: *Context, model: *const timeline.Timeline) ?u32 {
+        const hit = find.index.selected() orelse return null;
+        const row = hit.row.get().?;
+        if (view.rows.items[row].group.get()) |head| {
+            if (!view.groups_open.isSet(head)) {
+                if (find.go) {
+                    view.groups_open.set(head);
+                    view.starts_valid = @min(view.starts_valid, head);
+                    find.opened_group = .of(head);
+                    ctx.refresh(@src());
+                }
+                return null;
+            }
+        }
+        const item = model.row(row);
+        const header: u32 = @intFromBool(view.rows.items[row].group.get() == row);
+        for (view.row_lines(row), 0..) |line, i| {
+            const bytes = switch (line.kind) {
+                .user, .text, .quote, .code, .list, .heading, .output, .table_head, .table_body => item.body[line.start..][0..line.len],
+                else => continue,
+            };
+            const part = switch (line.kind) {
+                .heading => markdown.heading_of(bytes).?.content,
+                .list => markdown.list_item_of(bytes).?.content,
+                else => bytes,
+            };
+            const base = part.ptr - item.body.ptr;
+            const start = base + line.piece_start;
+            const end = base + (if (line.piece_end > 0) line.piece_end else part.len);
+            if (start < hit.end and end > hit.start) {
+                find.go = false;
+                const at = view.line_starts.items[row] +| header +| @as(u32, @intCast(i));
+                return if (at < view.line_count()) at else null;
+            }
+        }
+        return null;
+    }
+};

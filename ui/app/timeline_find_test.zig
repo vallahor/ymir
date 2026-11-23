@@ -1,0 +1,253 @@
+//! Exercise the public App frame and its normal input route in both renderer metrics.
+const std = @import("std");
+const ymui = @import("ymui");
+const client = @import("ymir_client");
+const app_file = @import("app.zig");
+const Index = @import("timeline_find_index.zig");
+const t = std.testing;
+const Testing = ymui.testing.Testing;
+const cells: ymui.Metrics = .cells(110, 20);
+const pixels: ymui.Metrics = .pixels(.{ .width = 1040, .height = 560 }, 1);
+fn repeat(comptime text: []const u8, comptime count: u32) [text.len * count]u8 {
+    var bytes: [text.len * count]u8 = undefined;
+    for (0..count) |i| @memcpy(bytes[i * text.len ..][0..text.len], text);
+    return bytes;
+}
+
+const items =
+    \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"One one"}},
+    \\{"id":"a","kind":"agent_message","status":"running","data":{"text":"**O**ne [link](secret)"}},
+    \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"read","output":"
+++ repeat("line\\n", 45) ++ "ONE at end\"}}";
+const prefix =
+    \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+;
+const Screen = struct {
+    app: app_file.App,
+    ctx: *ymui.Context,
+    renderer: Testing,
+
+    fn init(s: *Screen, metrics: ymui.Metrics, json: []const u8) !void {
+        s.app = .init(t.allocator);
+        errdefer s.app.deinit();
+        try s.app.set_current("s");
+        s.app.focus = .composer;
+        try s.load(json);
+        s.ctx = try ymui.Context.create(t.allocator, .{});
+        errdefer s.ctx.destroy(t.allocator);
+        s.renderer = .init(t.allocator, metrics);
+        errdefer s.renderer.deinit();
+        try s.frame();
+    }
+
+    fn load(s: *Screen, json: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const model = try std.json.parseFromSliceLeaky(
+            client.wire.Snapshot,
+            arena.allocator(),
+            json,
+            options,
+        );
+        try s.app.timeline.load(arena.allocator(), model);
+    }
+
+    fn frame(s: *Screen) !void {
+        _ = try s.renderer.settle(s.ctx, &s.app);
+    }
+
+    fn deinit(s: *Screen) void {
+        s.renderer.deinit();
+        s.ctx.destroy(t.allocator);
+        s.app.deinit();
+    }
+
+    fn open(s: *Screen, query: []const u8) !void {
+        try s.renderer.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = 'f',
+            .mods = .{ .super = true },
+        } });
+        try s.renderer.write_text(query);
+        try s.frame();
+    }
+
+    fn see(s: *Screen, text: []const u8) !void {
+        try t.expect(std.mem.find(u8, s.renderer.recorded(), text) != null);
+    }
+
+    fn click(s: *Screen, tag: []const u8) !void {
+        try s.renderer.click_tag(s.ctx, tag);
+        try s.frame();
+    }
+};
+
+test "timeline find: Cmd F directs typed text to the query and leaves the shell regions" {
+    for ([_]ymui.Metrics{ cells, pixels }) |metrics| {
+        var s: Screen = undefined;
+        try s.init(metrics, prefix ++ items ++ "]}");
+        defer s.deinit();
+        try s.renderer.write_text("draft");
+        try s.frame();
+        const prompt = s.ctx.box_of(s.ctx.find_tag("prompt").?).?;
+        try s.open("One");
+        try t.expectEqual(s.ctx.find_tag("find_query").?, s.ctx.focus);
+        try t.expectEqualStrings("draft", s.app.composer.text());
+        const bar = s.ctx.box_of(s.ctx.find_tag("timeline_find").?).?;
+        const list = s.ctx.box_of(s.ctx.find_tag("timeline").?).?;
+        try t.expect(bar.height > 0 and list.height > 0);
+        try t.expect(bar.y < list.y);
+        try t.expectEqual(prompt, s.ctx.box_of(s.ctx.find_tag("prompt").?).?);
+        try s.see("tag=prompt_card");
+        try s.see("tag=send");
+        try s.see("1/4");
+    }
+}
+
+test "timeline find: message and tool hits track streamed replacement without hidden markup" {
+    var s: Screen = undefined;
+    try s.init(cells, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try s.open("one");
+    try s.see("1/4");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const event = try std.json.parseFromSliceLeaky(client.wire.Event, arena.allocator(),
+        \\{"session":"s","type":"item.delta","data":{"item":"a","field":"text","offset":0,
+        \\"text":"one ONE"}}
+    , .{ .ignore_unknown_fields = true });
+    try t.expectEqual(.applied, try s.app.timeline.apply(arena.allocator(), event));
+    try s.frame();
+    try s.see("1/5");
+}
+
+test "timeline find: repeated occurrences have separate active and secondary tints" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try s.open("one");
+    try s.see("color=text_selection radius=none");
+    try s.see("color=selection radius=none");
+    const record = s.renderer.recorded();
+    const first = std.mem.find(u8, record, "color=text_selection radius=none").?;
+    var active = std.mem.splitScalar(u8, record[first..], '\n');
+    _ = active.next();
+    try t.expect(std.mem.endsWith(u8, active.next().?, "\"One\""));
+    try s.click("find_next");
+    try s.see("2/4");
+    const next = s.renderer.recorded();
+    const other = std.mem.find(u8, next, "color=text_selection radius=none").?;
+    active = std.mem.splitScalar(u8, next[other..], '\n');
+    _ = active.next();
+    try t.expect(std.mem.endsWith(u8, active.next().?, "\"one\""));
+}
+
+test "timeline find: reveal opens the work group and scrolls to the matched output line" {
+    var s: Screen = undefined;
+    try s.init(pixels, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try t.expect(std.mem.find(u8, s.renderer.recorded(), "at end") == null);
+    try s.open("ONE at end");
+    try s.see("1/1");
+    try s.see("role=mono color=muted \"ONE at end\"");
+    try t.expect(s.app.view.last_first > 20);
+    try s.click("find_close");
+    try t.expect(!s.app.view.open.isSet(2));
+    try t.expect(!s.app.view.groups_open.isSet(2));
+}
+
+test "timeline find: no result disables movement and the count distinguishes truncation" {
+    var s: Screen = undefined;
+    const repeated =
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"[link](secret)
+    ++ repeat(" q", Index.HITS_MAX + 1) ++ "\"}}";
+    try s.init(cells, prefix ++ repeated ++ "]}");
+    defer s.deinit();
+    try s.open("secret");
+    try s.see("No results");
+    try s.click("find_next");
+    try s.see("No results");
+    try s.click("find_close");
+    try s.open("q");
+    try s.see("1/256+");
+}
+
+test "timeline find: Shift Enter and Previous step backward and wrap" {
+    var s: Screen = undefined;
+    try s.init(cells, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try s.open("one");
+    try s.renderer.press_key(.enter, .{ .shift = true });
+    try s.frame();
+    try s.see("4/4");
+    try s.see("role=mono color=muted \"ONE\"");
+    try s.click("find_previous");
+    try s.see("3/4");
+}
+
+test "timeline find: Next and Enter advance without sending the draft" {
+    var s: Screen = undefined;
+    try s.init(cells, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try s.open("one");
+    try s.renderer.press_key(.enter, .{});
+    try s.frame();
+    try s.see("2/4");
+    try s.click("find_next");
+    try s.see("3/4");
+    try t.expectEqual(app_file.Intent.none, s.app.take_intent());
+}
+
+test "timeline find: Escape restores focus selection and wheel position; close clamps lost rows" {
+    var s: Screen = undefined;
+    const lines =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"first\n
+    ++ repeat("middle\\n", 45) ++ "last\"}}";
+    try s.init(cells, prefix ++ lines ++ "]}");
+    defer s.deinit();
+    try s.renderer.write_text("preserve");
+    try s.renderer.press_key(.left, .{ .shift = true });
+    try s.frame();
+    const focus = s.ctx.focus;
+    try s.renderer.push(.{ .wheel = .{
+        .position = try Testing.center_of(s.ctx, "timeline"),
+        .delta = .{ .x = 0, .y = -5 },
+    } });
+    try s.frame();
+    const before = s.app.view.last_first;
+    try t.expect(before > 0);
+    try s.open("first");
+    try t.expectEqual(0, s.app.view.last_first);
+    try s.renderer.press_key(.escape, .{});
+    try s.frame();
+    try t.expectEqual(focus, s.ctx.focus);
+    try t.expectEqual(before, s.app.view.last_first);
+    try t.expect(s.ctx.find_tag("timeline_find") == null);
+    try s.renderer.write_text("!");
+    try s.frame();
+    try t.expectEqualStrings("preserv!", s.app.composer.text());
+    try s.open("last");
+    try s.load(prefix ++ items ++ "]}");
+    try s.frame();
+    try s.see("No results");
+    try s.click("find_close");
+    try t.expectEqual(0, s.app.view.last_first);
+    try t.expectEqual(focus, s.ctx.focus);
+}
+
+test "timeline find: a session switch forgets hits and cannot reopen the old output" {
+    var s: Screen = undefined;
+    try s.init(cells, prefix ++ items ++ "]}");
+    defer s.deinit();
+    try s.open("at end");
+    try s.see("1/1");
+    try s.app.set_current("new");
+    try s.load(prefix ++ "]}");
+    try s.frame();
+    try t.expect(s.ctx.find_tag("timeline_find") == null);
+    try s.open("at end");
+    try s.see("No results");
+    try t.expectEqual(0, s.app.view.line_count());
+    try t.expectEqualStrings("", s.app.composer.text());
+}
