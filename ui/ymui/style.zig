@@ -32,6 +32,8 @@ pub const Look = struct {
     fill: ColorToken = .none,
     text: ColorToken = .none,
     border: ColorToken = .none,
+    fill_opacity: u8 = 255,
+    text_opacity: u8 = 255,
 
     /// `look` with the set tokens of `over`.
     pub fn with(look: Look, over: Look) Look {
@@ -39,6 +41,8 @@ pub const Look = struct {
             .fill = if (over.fill == .none) look.fill else over.fill,
             .text = if (over.text == .none) look.text else over.text,
             .border = if (over.border == .none) look.border else over.border,
+            .fill_opacity = if (over.fill == .none) look.fill_opacity else over.fill_opacity,
+            .text_opacity = if (over.text == .none) look.text_opacity else over.text_opacity,
         };
     }
 };
@@ -105,7 +109,7 @@ pub const StyleId = enum(u8) {
     segment,
     /// A text field.
     input,
-    /// A destructive action: the danger fill.
+    /// A destructive action: a tint with danger ink.
     danger,
     /// An action in the text: accent text, no fill.
     link,
@@ -241,11 +245,19 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     },
     .danger = .{
         .looks = looks(.{
-            .normal = .{ .fill = .danger, .text = .strong },
-            .hover = .{ .border = .strong },
-            .active = .{ .fill = .selection },
-            .focus = .{ .border = .strong },
-            .disabled = .{ .fill = .off, .text = .faint },
+            // The reference uses 20%, 30% and 40% danger tints with danger ink.
+            .normal = .{ .fill = .danger, .text = .danger, .fill_opacity = 51 },
+            .hover = .{ .fill = .danger, .fill_opacity = 77 },
+            .active = .{ .fill = .danger, .fill_opacity = 102 },
+            .on = .{ .fill = .danger, .fill_opacity = 102 },
+            .focus = .{ .border = .focus },
+            // The disabled fill uses 15% of the normal tint; muted ink has 50% opacity.
+            .disabled = .{
+                .fill = .danger,
+                .fill_opacity = 8,
+                .text = .muted,
+                .text_opacity = 128,
+            },
         }),
         .radius = .round,
     },
