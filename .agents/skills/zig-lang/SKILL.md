@@ -33,8 +33,27 @@ read the std source, not memory (`std_dir` in `zig env`). The examples are compi
 - [build-test.md](references/build-test.md): when you write or change `build.zig`, add C
   sources or a library artifact, need more of the test API (fuzz, files, failures), or
   manage the build cache (clean builds, worktree cleanup).
+- [std-patterns.md](references/std-patterns.md): when you make a file, a type or a public API.
 - [tiger-style.md](references/tiger-style.md): the full TigerStyle text; read a section only
   when a rule in style-safety.md needs the reasoning behind it.
+
+## Write Zig the way the std does
+
+Each line has its std citations, its use and its pitfall in std-patterns.md, by section.
+
+- **A file with one main type is that type**: `const T = @This();`, top-level fields, and
+  `const T = @import("T.zig");` at the use. Never a `pub const T = struct { ... }` wrapper in
+  the file: every use then reads `mod.T`. A file with no fields is a namespace (sections 1
+  and 2, `checks/Source.zig`).
+- Name the type in its methods (`r: *Reader`); `const Self = @This();` only in a struct that
+  a generic function returns (sections 3, 4). Make values with decl literals (`.empty`,
+  `.init`, `.fixed(&buffer)`); a container takes the allocator per call (sections 5, 6).
+- An interface is a pointer with a vtable (`std.mem.Allocator`), or a field that the
+  implementation embeds and never copies (`std.Io.Reader`): section 7, style-safety.md section 5.
+- Optional arguments are a last `options: Options` parameter with defaults (`.{}`). `init`
+  returns the value; `deinit` ends with `self.* = undefined;`. An iterator is a struct with
+  `next() ?T` (sections 8 to 10; idiom 1, idiom 2). Sections 11 to 15: typed index enums, a
+  named error set per public function, target switches on `builtin`, tests, doc comments.
 
 ## Workflow
 
@@ -208,9 +227,6 @@ review commands are in performance-memory.md section 3.
   limit that proves the fit. State the rounding: `@divExact`, `@divFloor`, `@divTrunc`, `@divCeil`.
 - Names: no abbreviations; `gpa` or `arena`, not `allocator`; follow the case convention of
   the project. At most 100 columns; comments say why (style-safety.md section 6).
-- A file with one main type is that type: top-level fields and `const T = @This();`, never a
-  `pub const T = struct { ... }` wrapper inside it (style-safety.md section 6,
-  `checks/Source.zig`). An own interface with a vtable: style-safety.md section 5.
 - Project rule: no `anytype` parameter in a new API (the exception: style-safety.md section 5).
 
 ### Memory and allocators

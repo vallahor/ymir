@@ -177,7 +177,7 @@ because a problem found in design costs less than the same problem found in prod
 - The set is open, the type must be erased, or the call crosses the C ABI: a vtable. Use a
   vtable only then. It has two forms: a context pointer and a `*const VTable`, as
   `std.mem.Allocator` and `std.Io` do; or an interface struct that the implementation has as
-  a field, as `std.Io.Reader` and `std.Io.Writer` do.
+  a field, as `std.Io.Reader` and `std.Io.Writer` do (the std lines: std-patterns.md section 7).
 
 Project rule, not a restriction of Zig: do not use `anytype` parameters in new APIs. The
 signature then states no contract, and a wrong argument fails inside the body. Take a
@@ -225,13 +225,10 @@ implementations share state that the common path uses, such as a buffer:
   `byte`, a user-perceived character is a `grapheme`. The reader looks for the std name.
 - Order: the important part first. In a struct: fields, then types, then methods.
 - A file is a struct. When a file holds one main type, the file is that type:
-  `const Source = @This();` at the top, then imports, top-level fields, nested types, decl
-  literals (`.empty`, `init`) and methods. The user imports it as
-  `const Source = @import("Source.zig");` and writes `var source: Source = .empty;`
-  (`checks/Source.zig`, interface 1). Do not wrap the type in
-  `pub const Source = struct { ... }` inside the file: every use then reads `source.Source`,
-  and the whole body takes one more indent. Keep a plain namespace file (several types and
-  free functions, no fields) as it is. Zig names a file with top-level fields in `TitleCase`
+  `const Source = @This();`, top-level fields, and `const Source = @import("Source.zig");` at
+  the use; never a `pub const Source = struct { ... }` wrapper inside the file. The order in
+  the file, the namespace case and the std citations are in std-patterns.md sections 1 and 2
+  (`checks/Source.zig`, interface 1). Zig names a file with top-level fields in `TitleCase`
   (`Source.zig`); follow the file-name rule of the project.
 - Comments say why, in full sentences. A test starts with its goal and its method. A number
   that was measured once gets a comment with the method and the machine.
