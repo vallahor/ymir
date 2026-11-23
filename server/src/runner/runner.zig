@@ -721,12 +721,12 @@ fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenErr
 
 /// Takes the writer lock first: a second writer must never read MAX(seq) (lesson 275).
 fn open_writer(gpa: std.mem.Allocator, io: std.Io, db_path: [:0]const u8, options: Options, now_ms: i64) OpenError!session.Writer {
-    const tries_max = options.lock_wait_ms / LOCK_RETRY_MS + 1;
-    var tries: u32 = 0;
-    while (true) : (tries += 1) {
-        return session.Writer.open(gpa, io, db_path, options.session, now_ms) catch |err| switch (err) {
+    const tries_max = @divFloor(options.lock_wait_ms, LOCK_RETRY_MS) + 1;
+    for (0..tries_max) |attempt| {
+        const writer = session.Writer.open(gpa, io, db_path, options.session, now_ms);
+        return writer catch |err| switch (err) {
             error.Busy => {
-                if (tries + 1 >= tries_max) return error.Busy;
+                if (attempt + 1 == tries_max) break;
                 io.sleep(.fromMilliseconds(LOCK_RETRY_MS), .awake) catch return error.Busy;
                 continue;
             },
@@ -735,6 +735,7 @@ fn open_writer(gpa: std.mem.Allocator, io: std.Io, db_path: [:0]const u8, option
             error.OutOfMemory => error.OutOfMemory,
         };
     }
+    return error.Busy;
 }
 
 fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{OutOfMemory}![]u8 {

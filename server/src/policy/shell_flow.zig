@@ -351,10 +351,8 @@ pub const Plan = struct {
                 },
             }
         }
-        while (true) {
-            try graph.finish(arena, &stack[depth]);
-            if (depth == 0) break;
-            depth -= 1;
+        for (0..depth + 1) |index_from_top| {
+            try graph.finish(arena, &stack[depth - index_from_top]);
         }
         const seen = try graph.reachable(arena);
         const owned = try arena.alloc(bool, text.len);

@@ -185,6 +185,7 @@ pub fn take_done(self: *Pool, out: []Token) []Token {
 fn run_tasks(self: *Pool, first: Job) void {
     const capacity: u32 = @intCast(self.jobs.len);
     var job = first;
+    // New submissions can extend this drain until the queue is next empty.
     while (true) {
         job.run(job.context);
 
