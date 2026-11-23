@@ -155,7 +155,7 @@ pub const Gallery = struct {
         _ = try element.label(ctx, @src(), "Gallery", .{ .role = .h2, .wrap = .none });
         try component.spacer(ctx, @src(), .none);
         _ = try element.box_begin(ctx, @src(), .{});
-        if (try component.icon_button(ctx, @src(), .menu, .{ .tag = "menu", .on = gallery.menu_open })) {
+        if (try component.icon_button(ctx, @src(), .menu, .{ .tag = "menu", .on = gallery.menu_open, .tip = "Menu" })) {
             gallery.menu_open = !gallery.menu_open;
             gallery.act(.open_menu);
         }
@@ -199,21 +199,14 @@ pub const Gallery = struct {
     fn buttons(gallery: *Gallery, ctx: *Context) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
-        _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
-        if (try element.button(ctx, @src(), "Save", .{ .tag = "save", .medium = true })) {
+        _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+        if (try element.button(ctx, @src(), "Save", .{ .tag = "save", .style = .filled })) {
             gallery.toast = true;
             gallery.act(.save);
         }
-        if (try element.button(ctx, @src(), "Cancel", .{
-            .tag = "cancel",
-            .style = .subtle,
-            .medium = true,
-        })) gallery.act(.cancel);
-        var off = false;
-        _ = try component.toggle(ctx, @src(), "Off", &off, .{ .tag = "off", .disabled = true });
-        if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add", .side = 28 })) {
-            gallery.act(.add);
-        }
+        if (try element.button(ctx, @src(), "Cancel", .{ .tag = "cancel", .style = .subtle })) gallery.act(.cancel);
+        _ = try element.button(ctx, @src(), "Off", .{ .tag = "off", .style = .filled, .disabled = true });
+        if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add" })) gallery.act(.add);
         component.row_end(ctx);
     }
 

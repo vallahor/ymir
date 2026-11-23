@@ -448,13 +448,26 @@ pub fn styled_open(ctx: *Context, id: Id, resolved: Resolved, options: BoxOption
     try box_open_fill(ctx, id, with_style, resolved.fill_override);
 }
 
+pub const ButtonSize = enum(u8) {
+    medium = 28,
+    large = 32,
+    default = 22,
+    compact = 18,
+
+    pub fn height(size: ButtonSize, frame: *const Metrics) Sizing {
+        if (frame.unit == .cell) return .fit;
+        const points: f32 = @floatFromInt(@backingInt(size));
+        return .{ .fixed = points * frame.line / 20 };
+    }
+};
+
 pub const ButtonOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
-    style: StyleId = .filled,
-    /// Use a 28 px control with room on both sides of the measured label.
-    medium: bool = false,
+    style: StyleId = .subtle,
+    size: ButtonSize = .medium,
+    icon: command.Icon = .none,
     /// The chosen look (a pressed toolbar button).
     on: bool = false,
     disabled: bool = false,
@@ -468,17 +481,27 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const states = hit.states(options.on, options.disabled);
     const resolved = try resolve_hover(ctx, src, id, options.style, states);
-    const medium = options.medium and ctx.metrics.unit == .pixel;
+    const pixel = ctx.metrics.unit == .pixel;
     try styled_open(ctx, id, resolved, .{
-        .padding = if (medium) .none else .xs,
-        .padding_x = if (medium) .lg else null,
-        .height = if (medium) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
-        .overlay_border = medium,
+        .padding = if (pixel) .none else .xs,
+        .padding_x = if (pixel) .lg else null,
+        .height = options.size.height(&ctx.metrics),
+        .align_x = .center,
         .align_y = .center,
+        .overlay_border = true,
+        .gap = .toolbar_pad,
         .tag = options.tag,
         .semantic = .button,
         .accessible_label = text,
     });
+    if (options.icon != .none) {
+        _ = try label(ctx, @src(), options.icon.glyph(), .{
+            .color = resolved.text(),
+            .icon = options.icon,
+            .icon_size = .medium,
+            .wrap = .none,
+        });
+    }
     _ = try label(ctx, src, text, .{
         .role = options.role,
         .color = resolved.text(),
