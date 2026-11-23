@@ -387,8 +387,10 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// A border without a paired fill keeps square corners. The horizontal strips own
-        /// the corners even on a box narrower than its borders, so no pixel blends twice.
+        /// A border without a paired fill. One width on every side with a radius follows the
+        /// box's corners: ring quarters there, and fills between them. Sides of more than one
+        /// width keep square corners: the horizontal strips own the corners even on a box
+        /// narrower than its borders, so no pixel blends twice.
         pub fn border(
             p: *P,
             frame: *const Frame,
@@ -405,6 +407,34 @@ pub fn Painter(comptime Backend: type) type {
             const bottom = @min(box.height - top, band(w.bottom, d, physical));
             const left = @min(box.width, band(w.left, d, physical));
             const right = @min(box.width - left, band(w.right, d, physical));
+            const radius = corner_pixels(payload.radius, box, d);
+            if (radius > 0 and top > 0 and top == bottom and top == left and top == right) {
+                const line: u16 = @intCast(@min(top, radius));
+                const mask = p.resources.atlas.ring(radius, line);
+                try p.upload();
+                try p.corners(box, mask.area, radius, payload.color, false);
+                const r: i32 = radius;
+                const sides = [_]PixelRect{
+                    .{ .x = box.x + r, .y = box.y, .width = box.width - 2 * r, .height = top },
+                    .{
+                        .x = box.x + r,
+                        .y = box.y + box.height - top,
+                        .width = box.width - 2 * r,
+                        .height = top,
+                    },
+                    .{ .x = box.x, .y = box.y + r, .width = left, .height = box.height - 2 * r },
+                    .{
+                        .x = box.x + box.width - left,
+                        .y = box.y + r,
+                        .width = left,
+                        .height = box.height - 2 * r,
+                    },
+                };
+                for (sides) |side| {
+                    if (!side.is_empty()) try p.backend.fill(side, payload.color);
+                }
+                return;
+            }
             const middle = box.height - top - bottom;
             const strips = [_]PixelRect{
                 .{ .x = box.x, .y = box.y, .width = box.width, .height = top },
