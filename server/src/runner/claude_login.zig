@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 const Document = @import("../wire/document.zig");
 const WriterLock = @import("../session/lock.zig").WriterLock;
 const transport = @import("../providers/transport.zig");
+const Login = @import("../agent/login.zig");
 const adapter = @import("../providers/adapter.zig");
 const safe_root = @import("safe_root");
 
@@ -148,9 +149,9 @@ pub fn init(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map)
     };
 }
 
-/// The login of the transport's calls. The caller gives it only where no token of the user's
+/// The login of the agent's requests. The caller gives it only where no token of the user's
 /// own (`TOKEN_ENV`) is set.
-pub fn login(claude: *ClaudeLogin) transport.Login {
+pub fn login(claude: *ClaudeLogin) Login {
     return .{ .context = claude, .prepare_fn = prepare, .renew_fn = renew };
 }
 
@@ -159,12 +160,13 @@ fn prepare(
     link: transport.Link,
     current: adapter.Credential,
     buffer: []u8,
-) transport.Login.Prepared {
+    note: Login.Note,
+) Login.Prepared {
     _ = link;
     const claude: *ClaudeLogin = @ptrCast(@alignCast(context));
     var arena: std.heap.ArenaAllocator = .init(claude.gpa);
     defer arena.deinit();
-    const found = claude.credential(arena.allocator()) catch |err| switch (err) {
+    const found = claude.credential(arena.allocator(), note) catch |err| switch (err) {
         error.OutOfMemory => return .{ .credential = current, .failure = "out of memory" },
     };
     switch (found) {
@@ -184,37 +186,42 @@ fn renew(
     link: transport.Link,
     rejected: adapter.Credential,
     buffer: []u8,
+    note: Login.Note,
 ) ?adapter.Credential {
     _ = link;
     _ = rejected;
     const claude: *ClaudeLogin = @ptrCast(@alignCast(context));
-    note(REFUSED_NOTE);
+    note.send(REFUSED_NOTE);
     if (!claude.renew_login(true)) {
-        note(RENEW_FAILED);
+        note.send(RENEW_FAILED);
         return null;
     }
     var arena: std.heap.ArenaAllocator = .init(claude.gpa);
     defer arena.deinit();
-    const found = claude.credential(arena.allocator()) catch |err| switch (err) {
+    const found = claude.credential(arena.allocator(), note) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     switch (found) {
         .token => |token| return copy(buffer, token),
         .failure => |failure| {
-            note(failure.text());
+            note.send(failure.text());
             return null;
         },
     }
 }
 
-/// The login's token; an expired login is renewed once first.
-pub fn credential(claude: *ClaudeLogin, scratch: Allocator) Allocator.Error!Read {
+/// The login's token; an expired login is renewed once first, with a note for the user.
+pub fn credential(
+    claude: *ClaudeLogin,
+    scratch: Allocator,
+    note: Login.Note,
+) Allocator.Error!Read {
     const first = try claude.read(scratch);
     switch (first) {
         .token => return first,
         .failure => |failure| if (failure != .expired) return first,
     }
-    note(EXPIRED_NOTE);
+    note.send(EXPIRED_NOTE);
     if (!claude.renew_login(false)) return first;
     return claude.read(scratch);
 }
@@ -237,7 +244,7 @@ fn valid(claude: *ClaudeLogin) bool {
 /// `refused`: the provider refused a token that had not expired yet. Blocks for seconds.
 pub fn renew_login(claude: *ClaudeLogin, refused: bool) bool {
     if (!claude.account_effect_allowed) {
-        note(Failure.test_harness.text());
+        log_refusal(Failure.test_harness.text());
         return false;
     }
     const io = claude.io;
@@ -448,7 +455,8 @@ fn copy(buffer: []u8, secret: []const u8) ?adapter.Credential {
     return .{ .secret = buffer[0..secret.len] };
 }
 
-fn note(text: []const u8) void {
+/// A test build's refusal of an account effect: for the log only.
+fn log_refusal(text: []const u8) void {
     std.log.warn("{s}", .{text});
 }
 
@@ -469,7 +477,7 @@ test "safe-root: a marked runner refuses both Claude account credential effects"
     try env.put(safe_root.HARNESS_ENV, "not-a-pid");
     var claude: ClaudeLogin = .init(testing.allocator, testing.io, &env);
     claude.source.secret_read = unexpected_secret;
-    const credential_found = try claude.credential(testing.allocator);
+    const credential_found = try claude.credential(testing.allocator, .none);
     try testing.expectEqual(Failure.test_harness, credential_found.failure);
     try testing.expect(!claude.renew_login(true));
     try testing.expectEqual(0, claude.renew_at_ms.load(.acquire));
@@ -678,7 +686,7 @@ test "claude login: an expired login runs claude -p in the temp folder, then rea
     _ = try credentials_in(arena, base, "config", PAST);
     var fake = try fake_run(arena, base, FUTURE, 0);
     var claude = fake_login(base, &fake);
-    const found = try claude.credential(arena);
+    const found = try claude.credential(arena, .none);
     try testing.expectEqualStrings("file-token", found.token);
     // The arguments, then the working folder: the temp folder.
     try testing.expectEqual(@as(u32, 1), fake.runs);
@@ -728,11 +736,11 @@ test "claude login: a failed run is a failed renewal; a missing login fails befo
     const login_value = claude.login();
     var buffer: [adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
     const link: transport.Link = undefined;
-    const prepared = login_value.prepare_fn(login_value.context, link, .{}, &buffer);
+    const prepared = login_value.prepare(link, .{}, &buffer, .none);
     try testing.expectEqualStrings(Failure.unavailable.text(), prepared.failure.?);
     // Refused, and the run fails: no credential.
     _ = try credentials_in(arena, base, "config", FUTURE);
-    try testing.expect(login_value.renew_fn(login_value.context, link, .{}, &buffer) == null);
+    try testing.expect(login_value.renew(link, .{}, &buffer, .none) == null);
     try testing.expectEqual(@as(u32, 1), fake.runs);
 }
 

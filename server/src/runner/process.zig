@@ -1469,7 +1469,7 @@ fn login_of(
     claude_login: ?*ClaudeLogin,
     entries: []const plugin.Registry.Entry,
     config: ModelConfig,
-) ?@import("../providers/transport.zig").Login {
+) ?Native.Login {
     const descriptor = config.descriptor;
     if (std.mem.eql(u8, descriptor.id, ChatgptLogin.PROVIDER)) {
         // An overriding plugin uses its own credential, not the built-in login.
@@ -1536,7 +1536,7 @@ const WorkerModelControl = struct {
                 const descriptor = try arena.create(descriptor_module.Descriptor);
                 descriptor.* = stored.descriptor;
                 control.model = try arena.dupe(u8, model);
-                native.config.transport.login = login_of(
+                native.config.login = login_of(
                     control.chatgpt,
                     control.claude_login,
                     entries,
@@ -2435,7 +2435,7 @@ const Models = struct {
             models.native_ready = true;
         }
         models.native.config.window = config.window;
-        models.native.config.transport.login = login_of(models.chatgpt, models.claude_login, entries, config);
+        models.native.config.login = login_of(models.chatgpt, models.claude_login, entries, config);
         models.native.config.fallback = fallback;
         models.native.config.prewalk = prewalk;
         models.put_tools_mode(tools_mode);

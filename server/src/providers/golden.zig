@@ -1226,7 +1226,6 @@ test "providers transport: a refused user key sends one request and asks for no 
     const target = descriptor.find("anthropic").?;
     const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
     try testing.expectEqual(@as(u32, 1), result.requests);
-    try testing.expect(!result.outcome.renewed);
     const end = result.outcome.end.?;
     try testing.expectEqual(types.FailClass.auth, end.class);
     try testing.expect(!end.exhausted);
@@ -1261,95 +1260,46 @@ test "providers transport: a login provider with no credential strategy is not s
     }
 }
 
-const Renewer = struct {
-    calls: u32 = 0,
-    /// The prepare step renews: the call gets no second renewal.
-    prepare_renews: bool = false,
-    /// The prepare step finds no credential.
-    prepare_failure: ?[]const u8 = null,
-    prepared: u32 = 0,
-
-    fn login(renewer: *Renewer) transport.Login {
-        return .{ .context = renewer, .prepare_fn = prepare, .renew_fn = renew };
-    }
-
-    fn prepare(
-        context: *anyopaque,
-        _: transport.Link,
-        current: adapter.Credential,
-        _: []u8,
-    ) transport.Login.Prepared {
-        const renewer: *Renewer = @ptrCast(@alignCast(context));
-        renewer.prepared += 1;
-        return .{
-            .credential = current,
-            .renewed = renewer.prepare_renews,
-            .failure = renewer.prepare_failure,
-        };
-    }
-
-    fn renew(
-        context: *anyopaque,
-        _: transport.Link,
-        _: adapter.Credential,
-        _: []u8,
-    ) ?adapter.Credential {
-        const renewer: *Renewer = @ptrCast(@alignCast(context));
-        renewer.calls += 1;
-        return .{ .secret = "fresh-token" };
-    }
-};
-
-test "providers transport: a 401 on a login renews once and sends the same body" {
+test "providers transport: a refused login ends at once so its caller renews it" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    var renewer: Renewer = .{};
-    const replies = [_]fake.Reply{
-        .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" } },
-        .{ .recorded = STREAMS[7].bytes },
-    };
     var pace: Pace = .{};
+    const replies = [_]fake.Reply{ REFUSED, .{ .recorded = STREAMS[7].bytes } };
     const result = try call_fake(
-        &replies,
+        replies[0..1],
         descriptor.find("openai-chatgpt").?,
         &collector,
-        pace.options(.{ .login = renewer.login() }),
+        pace.options(.{ .renewal = .ready }),
         0,
     );
-    try testing.expectEqual(@as(u32, 1), renewer.prepared);
-    try testing.expectEqual(@as(u32, 1), renewer.calls);
-    try testing.expect(result.outcome.renewed);
-    try testing.expect(result.bodies_equal);
-    try testing.expectEqual(@as(u32, 2), result.requests);
-    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
-    try testing.expectEqualStrings(
-        "retry_start 1/2 2000ms auth \"HTTP 401: token expired\"\n" ++ STREAMS[7].events ++
-            "retry_end ok 1 auth\n",
-        collector.out.written(),
-    );
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expectEqual(@as(usize, 0), pace.waited().len);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.auth, end.class);
+    try testing.expect(!end.exhausted);
+    try testing.expectEqual(@as(usize, 0), count_of(collector.out.written(), "retry_"));
 }
 
 const REFUSED: fake.Reply = .{
     .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
 };
 
-test "providers transport: refusals after the renewal end at AUTH_RETRIES with one renewal" {
+test "providers transport: refusals after the renewal end at AUTH_RETRIES" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    var renewer: Renewer = .{};
     var pace: Pace = .{};
     const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
     const result = try call_fake(
         &replies,
         descriptor.find("openai-chatgpt").?,
         &collector,
-        pace.options(.{ .login = renewer.login() }),
+        pace.options(.{ .renewal = .spent }),
         0,
     );
-    try testing.expectEqual(@as(u32, 1), renewer.calls);
     try testing.expectEqual(@as(u32, 3), result.requests);
+    try testing.expect(result.bodies_equal);
     try testing.expectEqualSlices(u32, &.{ 2000, 4000 }, pace.waited());
     const end = result.outcome.end.?;
     try testing.expectEqual(types.FailClass.auth, end.class);
@@ -1358,43 +1308,6 @@ test "providers transport: refusals after the renewal end at AUTH_RETRIES with o
     try testing.expect(std.mem.endsWith(u8, collector.out.written(), "retry_end failed 2 auth " ++
         "\"HTTP 401: token expired\"\nerror auth \"HTTP 401: token expired " ++
         "[auth: refused after a login refresh and 2 retries]\"\n"));
-}
-
-test "providers transport: a login that renewed before the request gets no second renewal" {
-    const gpa = testing.allocator;
-    var collector: Collector = .{ .out = .init(gpa) };
-    defer collector.out.deinit();
-    var renewer: Renewer = .{ .prepare_renews = true };
-    var pace: Pace = .{};
-    const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
-    const result = try call_fake(
-        &replies,
-        descriptor.find("openai-chatgpt").?,
-        &collector,
-        pace.options(.{ .login = renewer.login() }),
-        0,
-    );
-    try testing.expectEqual(@as(u32, 0), renewer.calls);
-    try testing.expect(!result.outcome.renewed);
-    try testing.expectEqual(@as(u32, 3), result.outcome.attempts);
-    try testing.expectEqual(types.FailClass.auth, result.outcome.end.?.class);
-}
-
-test "providers transport: a login without a credential fails the call before a send" {
-    const gpa = testing.allocator;
-    var collector: Collector = .{ .out = .init(gpa) };
-    defer collector.out.deinit();
-    var renewer: Renewer = .{ .prepare_failure = "No Claude subscription login found" };
-    const result = try call_fake(&.{}, descriptor.find("claude-subscription").?, &collector, .{
-        .login = renewer.login(),
-    }, 0);
-    try testing.expectEqual(@as(u32, 0), result.outcome.attempts);
-    try testing.expect(result.outcome.failed);
-    try testing.expectEqual(@as(u32, 0), renewer.calls);
-    try testing.expectEqualStrings(
-        "error permanent \"No Claude subscription login found\"\n",
-        collector.out.written(),
-    );
 }
 
 test "providers transport: the abort flag stops the stream with one stop and no event after it" {

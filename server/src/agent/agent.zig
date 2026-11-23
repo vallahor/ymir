@@ -25,6 +25,7 @@ const seam = @import("../runner/agent.zig");
 const types = @import("../providers/types.zig");
 const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
+pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
 const protocol = @import("../wire/protocol.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
@@ -259,7 +260,7 @@ pub const ModelRoute = struct {
     credential: adapter.Credential = .{},
     model: []const u8,
     thinking: ?thinking_module.Level = null,
-    login: ?transport.Login = null,
+    login: ?Login = null,
 };
 
 pub const ModelPick = struct {
@@ -297,6 +298,8 @@ pub const Config = struct {
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
+    /// The host-managed login of the model; null: the credential is sent as it is.
+    login: ?Login = null,
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
     /// Prices a call whose provider reports no cost (ymir.db's model_price).
@@ -327,6 +330,7 @@ const Kind = enum {
     failure,
     done,
     notice,
+    warning,
     compaction,
     retry_start,
     retry_end,
@@ -416,6 +420,7 @@ const Item = struct {
             .retry_start => .{ .retry_start = item.retry.start },
             .retry_end => .{ .retry_end = item.retry.end },
             .notice => .{ .notice = item.a },
+            .warning => .{ .warning = item.a },
             .compaction => .{ .compaction = .{
                 .summary = item.a,
                 .tokens_before = item.audit,
@@ -1797,11 +1802,101 @@ fn request_of(
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
     var out = native.config.transport;
     out.mode = mode;
-    if (native.active_route) |route| {
-        out.base_url = null;
-        out.login = route.login;
-    }
+    if (native.active_route != null) out.base_url = null;
     return out;
+}
+
+/// The login of the next request: the active route's, else the model's.
+fn login_now(native: *const Native) ?Login {
+    if (native.active_route) |route| return route.login;
+    return native.config.login;
+}
+
+/// A login note during a turn: a warning for the user, as the reference's `note` notifies the
+/// app. A keepwarm ping runs outside a turn: its notes go to the log.
+fn login_note(native: *Native, mode: transport.Mode) Login.Note {
+    return switch (mode) {
+        .ping => .{ .note_fn = log_note },
+        .normal, .probe => .{ .context = native, .note_fn = push_note },
+    };
+}
+
+fn push_note(context: ?*anyopaque, text: []const u8) void {
+    const native: *Native = @ptrCast(@alignCast(context.?));
+    native.push_text(.warning, text) catch |err| {
+        std.log.warn("agent: login note lost ({t}): {s}", .{ err, text });
+    };
+}
+
+fn log_note(_: ?*anyopaque, text: []const u8) void {
+    std.log.info("{s}", .{text});
+}
+
+/// One provider call with the request's login, as the reference's request loop does it
+/// (`oauth_prepare`, `oauth_recover`): the login gives the credential before the send, and a
+/// refusal renews it once and sends the same body again at once. A login that renewed before
+/// the send gets no second renewal; after a renewal (or a failed one) the transport retries a
+/// refusal. A login with no credential fails the call before a send.
+fn call_with_login(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    mode: transport.Mode,
+) transport.Error!transport.Outcome {
+    var call_options = native.options(mode);
+    const login = native.login_now() orelse
+        return native.call_once(sent, collect, native.config.credential, call_options);
+    const link: transport.Link = .{
+        .client = &native.client,
+        .detached = &native.detached,
+        .lookups = &native.lookups,
+    };
+    const note = native.login_note(mode);
+    // One buffer for the prepared secret, one for the renewed one: the renewal reads the
+    // refused secret while it writes the new one.
+    var buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    const prepared = login.prepare(link, native.config.credential, &buffers[0], note);
+    if (prepared.failure) |text| {
+        collect.failure = try collect.arena.dupe(u8, text);
+        return .{ .failed = true, .end = .{ .class = .permanent } };
+    }
+    var credential = prepared.credential;
+    call_options.renewal = if (prepared.renewed) .spent else .ready;
+    const first = try native.call_once(sent, collect, credential, call_options);
+    if (call_options.renewal == .spent) return first;
+    const end = first.end orelse return first;
+    if (end.class != .auth or native.stopped()) return first;
+    if (login.renew(link, credential, &buffers[1], note)) |fresh| credential = fresh;
+    // A refusal comes before any frame: the next attempt starts clean.
+    collect.end_attempt() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.QueueFull => collect.queue_full = true,
+    };
+    call_options.renewal = .spent;
+    var again = try native.call_once(sent, collect, credential, call_options);
+    again.attempts += first.attempts;
+    return again;
+}
+
+fn call_once(
+    native: *Native,
+    sent: *const types.Request,
+    collect: *Collect,
+    credential: adapter.Credential,
+    call_options: transport.Options,
+) transport.Error!transport.Outcome {
+    return transport.call(
+        &native.client,
+        &native.detached,
+        &native.lookups,
+        native.gpa,
+        sent,
+        native.config.descriptor,
+        credential,
+        &native.abort_call,
+        collect.sink(),
+        call_options,
+    );
 }
 
 /// One model request of the turn, and its `call_stats` line.
@@ -1857,18 +1952,7 @@ fn request_answer(
     var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
     call.emit_at_send = native.emit_ns.load(.monotonic);
     const called_ns = native.clock.monotonic_ns();
-    const outcome = transport.call(
-        &native.client,
-        &native.detached,
-        &native.lookups,
-        native.gpa,
-        &sent,
-        native.config.descriptor,
-        native.config.credential,
-        &native.abort_call,
-        collect.sink(),
-        native.options(.normal),
-    );
+    const outcome = native.call_with_login(&sent, &collect, .normal);
     call.emit_at_end = native.emit_ns.load(.monotonic);
     if (outcome) |result| {
         call.send_ns = called_ns + result.body_ns;
@@ -2211,18 +2295,7 @@ fn fold_run(
         .thinking = .off,
     };
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = transport.call(
-        &native.client,
-        &native.detached,
-        &native.lookups,
-        native.gpa,
-        &sent,
-        native.config.descriptor,
-        native.config.credential,
-        &native.abort_call,
-        collect.sink(),
-        native.options(.normal),
-    );
+    const outcome = native.call_with_login(&sent, &collect, .normal);
     if (collect.oom) return error.OutOfMemory;
     _ = native.count(collect.usage);
     if (collect.usage) |usage| {
@@ -2993,18 +3066,7 @@ fn ping(native: *Native) void {
     const pin = &(native.pin orelse return);
     const sent = native.request_of(arena, pin, null) catch return;
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = transport.call(
-        &native.client,
-        &native.detached,
-        &native.lookups,
-        native.gpa,
-        &sent,
-        native.config.descriptor,
-        native.config.credential,
-        &native.abort_call,
-        collect.sink(),
-        native.options(.ping),
-    );
+    const outcome = native.call_with_login(&sent, &collect, .ping);
     const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
     const usage = collect.usage orelse types.Usage{};
     _ = native.count(collect.usage);
