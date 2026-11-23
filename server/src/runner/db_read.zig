@@ -200,6 +200,8 @@ const PROJECT_RULES: []const Rule = &.{
     .{ .name = "mail", .predicate = "sender" ++ IN_TREE ++ " OR recipient" ++ IN_TREE },
     .{ .name = "lesson" },
     .{ .name = "setting" },
+    .{ .name = "kv", .predicate = "instr(key,'yw_')=0 OR EXISTS (" ++
+        "SELECT 1 FROM temp.ymir_scope s WHERE substr(s.id,1,3)='yw_' AND instr(key,s.id)>0)" },
 };
 const PLANNER_RULES: []const Rule = &.{
     .{ .name = "plan", .predicate = "id" ++ IN_PLAN },
@@ -673,6 +675,8 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
         \\ ('yw_2', 's_2', '', 'foreign answer', 'hidden credential');
         \\CREATE TABLE event(run TEXT, text TEXT);
         \\INSERT INTO event VALUES ('yw_1', 'own event'), ('yw_2', 'foreign event');
+        \\CREATE TABLE kv(key TEXT, value TEXT);
+        \\INSERT INTO kv VALUES ('bus','ok'), ('read:yw_1','own'), ('read:yw_2','other');
         \\CREATE TABLE vault(secret TEXT);
         \\INSERT INTO vault VALUES ('hidden vault');
     );
@@ -704,6 +708,10 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     , &stop);
     try testing.expectEqualStrings("total\n1\n(1 row)", summary.text);
     try testing.expect(std.mem.find(u8, summary.details_json, "\"total\":1") != null);
+    const keys = try db(place, testing.io, arena,
+        \\{"sql":"SELECT key FROM kv ORDER BY key"}
+    , &stop);
+    try testing.expectEqualStrings("key\nbus\nread:yw_1\n(2 rows)", keys.text);
     const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop);
     try testing.expect(foreign.failed);
     try testing.expect(std.mem.find(u8, foreign.text, "not of your session tree") != null);

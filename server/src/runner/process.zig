@@ -4353,6 +4353,36 @@ test "runner process: store and load share values across scripts in only one ses
     try testing.expectEqualStrings("nil", separate.text);
 }
 
+test "runner process: streamed outcome stop skips the next write and runs cleanup" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const script =
+        \\local r = tools.read({path='missing.txt'}, {structured=true})
+        \\tools.write{path='skipped.txt', content='bad'}
+        \\tools.write{path='restored.txt', content='ok', always=true}
+        \\print(type(pick({items={}, always=true}, 'path')))
+    ;
+    const stopped = try rig.run(script);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{stopped.text});
+    try testing.expect(stopped.failed);
+    try testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        testing.io,
+        "root/skipped.txt",
+        .{},
+    ));
+    const restored = try rig.tmp.dir.readFileAlloc(
+        testing.io,
+        "root/restored.txt",
+        rig.arena_state.allocator(),
+        .limited(16),
+    );
+    try testing.expectEqualStrings("ok", restored);
+    try testing.expect(std.mem.find(u8, stopped.text, "table") != null);
+}
+
 /// The trace a coordination script's result ends with: `count` rows, `rows` one per line.
 fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
     return std.fmt.comptimePrint("\n\ntrace[{d}]{{line,call,outcome,effect:raw}}:\n{s}\nnet: no " ++

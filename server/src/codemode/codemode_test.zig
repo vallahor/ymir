@@ -1035,6 +1035,32 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
+test "codemode agent tool: a fold keeps stored values but drops the kept run" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const arena = r.arena.allocator();
+    const saved = tools.run(arena, .{
+        .id = "store-one",
+        .name = "codemode",
+        .args_json = "{\"code\":\"store('sample', 7)\"}",
+    }, &r.stop);
+    try testing.expect(!saved.is_error);
+    tools.folded();
+    const kept = tools.run(arena, .{
+        .id = "load-two",
+        .name = "codemode",
+        .args_json = "{\"code\":\"return load('sample')\"}",
+    }, &r.stop);
+    try testing.expectEqualStrings("7", kept.text);
+}
+
 test "codemode: each run of bytes that are not UTF-8 becomes one U+FFFD in the text, the print lines and the return" {
     var r: Run = .init();
     defer r.deinit();
