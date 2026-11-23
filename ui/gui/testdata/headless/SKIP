@@ -258,7 +258,6 @@ workers_cleanup_pending: needs host state: workers
 workers_cleanup_resolve: needs host state: workers
 workers_near: needs host state: workers
 wrap_lines: the tool-group row (N tools): does not draw "1 tools" (line 40)
-ymir_sizes: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 ymir_tool_rows: the tool-group row (N tools): does not draw "1 tools" (line 9)
 ymir_worker_model: needs host state: workers
 ymir_workers: needs host state: workers
