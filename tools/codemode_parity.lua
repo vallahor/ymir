@@ -13,7 +13,9 @@
 -- `fake_provider` next to REF): a rule makes its first answer one codemode call with the case's code, and its log
 -- keeps each request body. The client connects to the host's socket, creates a session on the repository and starts
 -- one turn. The provider text of the call is the tool message of the request after the call; is_error is the state
--- of the tool item on the wire. No real model and no network beyond 127.0.0.1.
+-- of the tool item on the wire. No real model and no network beyond 127.0.0.1. The harness set adds helper calls
+-- through the harness; a harness case with several codes runs one codemode call per turn in the same session, and
+-- its text holds each call's result after a line with the call number and the call's is_error.
 --
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
@@ -136,6 +138,13 @@ assert(vm_text and guide, "missing case 17 or the empty-result guide")
 for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%[\n?(.-)%]%] }') do
   add("bench", name, code)
 end
+add("harness", "read", 'text(tools.read{path="src/a.go"})')
+add("harness", "read_unknown_field", 'text(tools.read{path="src/a.go", bogus=1})')
+add("harness", "query_runs", 'local r = query{from="runs"}\ntext(r.text)\ntext(tostring(r.count))')
+add("harness", "query_where", 'local r = query{from="runs", where={state="running"}, select={"id","state"}, limit=5}\n' ..
+  'text(r.text)\ntext(tostring(r.count))')
+add("harness", "store_load", { 'store("parity", {n = 7, s = "seven"})\ntext("stored")',
+  'local v = load("parity")\ntext(type(v))\ntext(tostring(v and v.n) .. " " .. tostring(v and v.s))' })
 for i, f in ipairs(filters) do
   if not selected[i] then
     io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")
@@ -153,9 +162,9 @@ if path.sep == "\\" then
 end
 
 -- The short root: the host socket path has about 100 bytes at most. Its real path, because /tmp is a link on macOS.
-local temp = proc.run({ "mktemp", "-d", "/tmp/ycp.XXXXXX" }, { timeout = 10 })
+local temp = proc.run({ "/usr/bin/mktemp", "-d", "/tmp/yh.XXXXXXXX" }, { timeout = 10 })
 assert(temp.ok, "cannot create a private parity root: " .. tostring(temp.stderr))
-local base = assert(temp.stdout:match("^(/tmp/ycp%.%w+)%s*$"))
+local base = assert(temp.stdout:match("^(/tmp/yh%.%w+)%s*$"))
 local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s+$", "")
 
 local function replace_plain(text, from, to)
@@ -218,8 +227,8 @@ local function content_text(content)
   return table.concat(parts)
 end
 
--- The provider text of the codemode call: the tool message of the last logged request that has one.
-local function provider_text(log)
+-- The provider texts of the codemode calls: the tool messages, in order, of the last logged request that has one.
+local function provider_texts(log)
   local data = fs.read(log)
   if not data then return nil, "the fake provider logged no request" end
   local found
@@ -227,14 +236,21 @@ local function provider_text(log)
     if line:find('"role":"tool"', 1, true) then
       local ok, body = pcall(json.decode, line)
       if ok and type(body) == "table" and type(body.messages) == "table" then
+        local texts = {}
         for _, m in ipairs(body.messages) do
-          if type(m) == "table" and m.role == "tool" then found = content_text(m.content) end
+          if type(m) == "table" and m.role == "tool" then texts[#texts + 1] = content_text(m.content) end
         end
+        if #texts > 0 then found = texts end
       end
     end
   end
   if not found then return nil, "no request holds the tool result" end
   return found
+end
+
+-- The user text of call `i`: the fake provider's rule for that call matches it and no other call's text.
+local function mark(i)
+  return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
 -- One case on one binary in `dir`: { text, is_error } or nil and why it did not run.
@@ -252,7 +268,12 @@ local function run_arm(bin, case, dir)
 
   local rules = path.join(dir, "rules.tsv")
   local log = path.join(dir, "provider.log")
-  assert(fs.write(rules, ("user\t%s\tcodemode\t%s\n"):format(PROMPT, json.encode({ language = "lua", code = case.code }))))
+  local codes = type(case.code) == "table" and case.code or { case.code }
+  local rule_lines = {}
+  for i, code in ipairs(codes) do
+    rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(mark(i), json.encode({ language = "lua", code = code }))
+  end
+  assert(fs.write(rules, table.concat(rule_lines)))
   local handles = {}
   local conn
   local function stop()
@@ -267,6 +288,7 @@ local function run_arm(bin, case, dir)
     if not fake:wait_for("/v1", READY_MS) then return nil, "the fake provider did not start: " .. fake:screen() end
     local url = fake:screen():match("http://127%.0%.0%.1:%d+/v1")
     local host = assert(proc.spawn({ "env", "-i", ENV_PATH, "HOME=" .. home, "TMPDIR=" .. tmp .. "/",
+      "YMIR_STATE_DIR=" .. state,
       "YMIR_PROVIDER_FAKE_URL=" .. url, "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
       bin, "--host", "--listen", "unix:" .. path.join(dir, "l"), "--state", state }, { cwd = home }))
     handles[#handles + 1] = host
@@ -277,10 +299,15 @@ local function run_arm(bin, case, dir)
     local id = 0
     local events = {}
     local asked
+    local turns, done = 0, nil
     local function take(line)
       local m = json.decode(line)
       if m.method == "event" then
         events[#events + 1] = m.params
+        if m.params.type == "turn.completed" then
+          turns = turns + 1
+          done = m.params
+        end
       elseif m.method and m.id ~= nil then
         asked = asked or m.method
       end
@@ -305,33 +332,48 @@ local function run_arm(bin, case, dir)
     local created = call("session/create", { root = repo })
     local session = type(created.session) == "table" and created.session.id or created.session
     call("session/subscribe", { session = session, after_seq = 0 })
-    call("turn/start", { session = session, input = { text = PROMPT } })
-    local done
-    local deadline = time.now() + TURN_MS / 1000
-    for _, e in ipairs(events) do
-      if e.type == "turn.completed" then done = e end
-    end
-    for _ = 1, LINES_MAX do
-      if done then break end
-      local left = math.floor((deadline - time.now()) * 1000)
-      if left <= 0 then break end
-      local line = conn:recv(math.min(left, RECV_MS))
-      if line then
-        local m = take(line)
-        if m.method == "event" and m.params.type == "turn.completed" then done = m.params end
+    for n = 1, #codes do
+      call("turn/start", { session = session, input = { text = mark(n) } })
+      local deadline = time.now() + TURN_MS / 1000
+      for _ = 1, LINES_MAX do
+        if turns >= n then break end
+        local left = math.floor((deadline - time.now()) * 1000)
+        if left <= 0 then break end
+        local line = conn:recv(math.min(left, RECV_MS))
+        if line then take(line) end
+      end
+      if turns < n then
+        return nil, ("no turn.completed for call %d in %d s%s"):format(n, TURN_MS // 1000,
+          asked and (" (the server asked " .. asked .. ")") or "")
       end
     end
-    if not done then
-      return nil, ("no turn.completed in %d s%s"):format(TURN_MS // 1000, asked and (" (the server asked " .. asked .. ")") or "")
-    end
-    local item
+    -- The codemode items in order; an item that completes again replaces its earlier state.
+    local items, slot = {}, {}
     for _, e in ipairs(events) do
-      if e.type == "item.completed" and e.data.kind == "tool_call" and e.data.data.tool == "codemode" then item = e.data end
+      if e.type == "item.completed" and e.data.kind == "tool_call" and e.data.data.tool == "codemode" then
+        local key = e.data.id
+        if key == nil or not slot[key] then
+          items[#items + 1] = e.data
+          if key ~= nil then slot[key] = #items end
+        else
+          items[slot[key]] = e.data
+        end
+      end
     end
-    if not item then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
-    local text, missing = provider_text(log)
-    if not text then return nil, missing end
-    local is_error = item.status == "failed" or type(item.data.error) == "string"
+    if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
+    local texts, missing = provider_texts(log)
+    if not texts then return nil, missing end
+    if #texts ~= #items or #items ~= #codes then
+      return nil, ("%d codes, %d codemode items, %d tool results"):format(#codes, #items, #texts)
+    end
+    local parts, is_error = {}, false
+    for k, item in ipairs(items) do
+      is_error = item.status == "failed" or type(item.data.error) == "string"
+      if #codes > 1 then parts[#parts + 1] = ("--- call %d is_error=%s ---\n"):format(k, tostring(is_error)) end
+      parts[#parts + 1] = texts[k]
+      if #codes > 1 then parts[#parts + 1] = "\n" end
+    end
+    local text = table.concat(parts)
     return { text = normal(text, { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) }), is_error = is_error }
   end)
   stop()
