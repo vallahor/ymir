@@ -1456,13 +1456,9 @@ fn publish_compaction(runner: *Runner, compaction: agent_module.Compaction) !voi
     _ = try runner.publish(.@"item.completed", turn, id, null, item, item);
 }
 
-fn publish_user_item(
-    runner: *Runner,
-    id: []const u8,
-    input: protocol.Input,
-    mode: protocol.TurnMode,
-    author: protocol.Author,
-) !void {
+fn publish_user_item(runner: *Runner, user: agent_module.UserItem) !void {
+    const id = user.id;
+    const author = user.author;
     var time_buffer: [24]u8 = undefined;
     const Item = protocol.ItemOf(protocol.UserMessageData);
     const item: Item = .{
@@ -1473,10 +1469,11 @@ fn publish_user_item(
         .status = .completed,
         .at = runner.now_text(&time_buffer),
         .data = .{
-            .text = input.text,
-            .images = input.images,
-            .mode = mode,
+            .text = user.input.text,
+            .images = user.input.images,
+            .mode = user.mode,
             .client = USER_CLIENT,
+            .@"x-ymir/mention-original-bytes" = user.mention_original_bytes,
         },
     };
     _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
@@ -1715,14 +1712,25 @@ fn begin_turn(
     runner.turn_from = runner.agent.stats();
     try runner.publish_busy();
     _ = try runner.publish_queue(arena_state.allocator());
-    try runner.publish_user_item(user_id, input, mode, author);
-    if (runner.command_context.items.len == 0) return runner.agent.prompt(input);
+    const user: agent_module.UserItem = .{
+        .id = user_id,
+        .input = input,
+        .mode = mode,
+        .author = author,
+    };
+    const model_prefix = runner.command_context.items;
     // The model sees the user's shell lines first; the user item keeps the user's text.
     defer runner.command_context.clearRetainingCapacity();
+    if (try runner.agent.submit(user, .prompt, model_prefix)) |accepted| {
+        assert(accepted);
+        return;
+    }
+    try runner.publish_user_item(user);
+    if (model_prefix.len == 0) return runner.agent.prompt(input);
     const text = try std.mem.concat(
         arena_state.allocator(),
         u8,
-        &.{ runner.command_context.items, input.text },
+        &.{ model_prefix, input.text },
     );
     try runner.agent.prompt(.{ .text = text, .images = input.images });
 }
@@ -1775,12 +1783,18 @@ pub fn step(runner: *Runner) !void {
     if (runner.message_id.items.len == 0) {
         if (runner.queue.first(.steer)) |index| {
             const entry = &runner.queue.entries.items[index];
-            const input = entry.prompt.input;
+            const user: agent_module.UserItem = .{
+                .id = entry.id,
+                .input = entry.prompt.input,
+                .mode = entry.mode,
+                .author = entry.author,
+            };
             // A turn can finish before its final output reaches the runner.
-            if (try runner.agent.steer(input)) {
+            const tracked = try runner.agent.submit(user, .steer, "");
+            if (tracked orelse try runner.agent.steer(user.input)) {
                 var accepted = runner.queue.entries.orderedRemove(index);
                 defer accepted.deinit(runner.gpa);
-                try runner.publish_user_item(accepted.id, input, accepted.mode, accepted.author);
+                if (tracked == null) try runner.publish_user_item(user);
                 var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
                 defer arena_state.deinit();
                 _ = try runner.publish_queue(arena_state.allocator());
@@ -1790,6 +1804,7 @@ pub fn step(runner: *Runner) !void {
     }
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
     switch (output) {
+        .user_item => |user| try runner.publish_user_item(user),
         .message_start => {
             var id_buffer: [ID_BYTES]u8 = undefined;
             try runner.message_id.appendSlice(runner.gpa, runner.new_id(&id_buffer, "a"));

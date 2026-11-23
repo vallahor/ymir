@@ -2198,6 +2198,7 @@ const Models = struct {
     const vtable: agent_module.Agent.VTable = .{
         .prompt = vt_prompt,
         .steer = vt_steer,
+        .submit = vt_submit,
         .abort = vt_abort,
         .next = vt_next,
         .answer = vt_answer,
@@ -2237,6 +2238,15 @@ const Models = struct {
 
     fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
         return from(context).current().prompt(input);
+    }
+
+    fn vt_submit(
+        context: *anyopaque,
+        item: agent_module.UserItem,
+        delivery: agent_module.Delivery,
+        model_prefix: []const u8,
+    ) std.mem.Allocator.Error!?bool {
+        return from(context).current().submit(item, delivery, model_prefix);
     }
 
     fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {

@@ -116,6 +116,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             in_delta = false;
         }
         switch (output) {
+            .user_item => return error.TestUnexpectedResult,
             .pending => {
                 waited += 1;
                 try testing.io.sleep(.fromMilliseconds(1), .awake);
@@ -1623,6 +1624,206 @@ test "agent core: an eager mention reaches the provider expanded; a refused read
     }
 }
 
+const mention = @import("mention.zig");
+const MENTION_PROMPT = "  Plan @a.zig:first \n";
+const MENTION_STEER = "  café @a.zig:first@ @a.zig:later @blocked.zig:secret@ @a.zig:$@ \n";
+const MENTION_DENIED = "Blocked by the test probe.";
+
+// Read the actual chat request from the fake provider, not the prompt or history builder.
+fn last_user_text(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const messages = value.object.get("messages").?.array.items;
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        const message = messages[index].object;
+        if (std.mem.eql(u8, message.get("role").?.string, "user")) {
+            return message.get("content").?.string;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expect_mention_data(data: std.json.ObjectMap, text: []const u8, original: []const u8) !void {
+    const boundary = data.get("x-ymir/mention-original-bytes") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, @intCast(original.len)), boundary.integer);
+    try testing.expectEqualStrings(text, data.get("text").?.string);
+}
+
+fn expect_mention_items(
+    arena: std.mem.Allocator,
+    live: []const u8,
+    snapshot: []const u8,
+    texts: [2][]const u8,
+) !void {
+    const originals = [2][]const u8{ MENTION_PROMPT, MENTION_STEER };
+    var count: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, live, '\n');
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params") orelse continue;
+        const tag = params.object.get("type") orelse continue;
+        if (!std.mem.eql(u8, tag.string, "item.started") and
+            !std.mem.eql(u8, tag.string, "item.completed")) continue;
+        const item = params.object.get("data").?.object;
+        if (!std.mem.eql(u8, item.get("kind").?.string, "user_message")) continue;
+        try testing.expect(count < 4);
+        try expect_mention_data(item.get("data").?.object, texts[count / 2], originals[count / 2]);
+        count += 1;
+    }
+    try testing.expectEqual(4, count);
+
+    const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, snapshot, .{});
+    count = 0;
+    for (saved.object.get("items").?.array.items) |value| {
+        const item = value.object;
+        if (!std.mem.eql(u8, item.get("kind").?.string, "user_message")) continue;
+        try testing.expect(count < texts.len);
+        try expect_mention_data(item.get("data").?.object, texts[count], originals[count]);
+        count += 1;
+    }
+    try testing.expectEqual(texts.len, count);
+}
+
+fn expect_provider_envelope(arena: std.mem.Allocator, text: []const u8) !void {
+    const envelope = try mention.mention_envelope(arena, text, MENTION_STEER.len);
+    try testing.expectEqualStrings(MENTION_STEER, envelope.original);
+    try testing.expectEqual(4, envelope.records.len);
+    const statuses = [_]mention.ExpansionStatus{ .resolved, .deferred, .failed, .invalid };
+    const names = [_][]const u8{
+        "@a.zig:first@", "@a.zig:later", "@blocked.zig:secret@", "@a.zig:$@",
+    };
+    for (envelope.records, statuses, names) |record, status, name| {
+        try testing.expectEqual(status, record.status);
+        const span = record.mention.?;
+        try testing.expectEqualStrings(name, envelope.original[span.start..span.end]);
+    }
+    const denied = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        envelope.records[2].raw,
+        .{},
+    );
+    try testing.expectEqualStrings(MENTION_DENIED, denied.object.get("error").?.string);
+    try testing.expect(denied.object.get("source") == null);
+    const invalid = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        envelope.records[3].raw,
+        .{},
+    );
+    try testing.expectEqualStrings(
+        "Lookup failed: incomplete or invalid symbol mention; original prompt retained. " ++
+            "Source not supplied.",
+        invalid.object.get("error").?.string,
+    );
+    try testing.expect(invalid.object.get("source") == null);
+    try testing.expectEqual(1, std.mem.count(u8, text, "FIRST_BODY"));
+}
+
+fn step_mention_turn(runner: *Runner) !void {
+    if (runner.waits_for_agent()) {
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        runner.agent_woke();
+    }
+    try runner.step();
+}
+
+// A steer is raw while queued. Its next request, live events and saved item carry the suffix.
+test "agent core: a mention envelope reaches the next request and the session user item" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.find(u8, call.args, "blocked.zig") != null) {
+                return .{ .deny = MENTION_DENIED };
+            }
+            return .allow;
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "one" } },
+        .{ .script = .{ .text = "two" } },
+    };
+    const read_json =
+        \\{"items":[{"path":"a.zig","name":"first","kind":"function","first":1,"last":1,
+    ++ "\"text\":\"fn first() void {} // FIRST_BODY\"}]}";
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var tools: TestTools = .{ .text = read_json };
+    defer tools.runs.deinit(gpa);
+    h.native.tools = tools.tools();
+    h.native.gate = .{ .check_fn = Gate.check };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+            .root = root,
+            .session = "s_test",
+            .launch_folder = root,
+            .settings_files = .{},
+            .agent = h.native.agent(),
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        const request = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":";
+        const start = ",\"params\":{\"session\":\"s_test\",\"input\":{\"text\":";
+        const initial = try std.json.Stringify.valueAlloc(arena, MENTION_PROMPT, .{});
+        const initial_parts = [_][]const u8{ request, "1", start, initial, "}}}" };
+        const initial_line = try std.mem.concat(arena, u8, &initial_parts);
+        try runner.handle_line(initial_line);
+        var steps: u32 = 0;
+        while (steps < 10_000 and runner.message_id.items.len == 0) : (steps += 1) {
+            try step_mention_turn(&runner);
+        }
+        try testing.expect(runner.message_id.items.len > 0);
+        const steer = try std.json.Stringify.valueAlloc(arena, MENTION_STEER, .{});
+        const before = out.written().len;
+        const steer_line = try std.mem.concat(arena, u8, &.{ request, "2", start, steer, "}}}" });
+        try runner.handle_line(steer_line);
+        const queued = out.written()[before..];
+        try testing.expect(std.mem.find(u8, queued, steer) != null);
+        try testing.expect(std.mem.find(u8, queued, "Ymir mention expansion") == null);
+        while (steps < 10_000 and runner.busy()) : (steps += 1) try step_mention_turn(&runner);
+        try testing.expect(!runner.busy());
+    }
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "blocked.zig") == null);
+    for (bodies) |body| {
+        try testing.expect(std.mem.find(u8, body, "ymirMentionOriginalBytes") == null);
+        try testing.expect(std.mem.find(u8, body, "x-ymir/mention-original-bytes") == null);
+    }
+    try testing.expectEqualStrings("read ", tools.runs.items);
+    const first = try last_user_text(arena, bodies[0]);
+    const next = try last_user_text(arena, bodies[1]);
+    const initial = try mention.mention_envelope(arena, first, MENTION_PROMPT.len);
+    try testing.expectEqualStrings(MENTION_PROMPT, initial.original);
+    try testing.expectEqual(1, initial.records.len);
+    try testing.expectEqual(.deferred, initial.records[0].status);
+    try expect_provider_envelope(arena, next);
+
+    const db_path = try session.db_path(arena, root, "s_test");
+    var snapshot = try session.read_subscribe(gpa, .{
+        .db_path = db_path,
+        .session = "s_test",
+        .project_id = "",
+        .runner_ready = true,
+    });
+    defer snapshot.deinit(gpa);
+    try testing.expectEqual(session.Failure.none, snapshot.failure);
+    try expect_mention_items(arena, out.written(), snapshot.snapshot, .{ first, next });
+}
+
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "a" } },
@@ -2321,6 +2522,7 @@ test "image input: the runner sends prompt, steer and queue images and stores th
     try testing.expectEqual(2, std.mem.count(u8, before_queue, url));
     try testing.expectEqual(3, std.mem.count(u8, bodies[bodies.len - 1], url));
     try testing.expectEqual(6, std.mem.count(u8, out.written(), images));
+    try testing.expect(std.mem.find(u8, out.written(), "x-ymir/mention-original-bytes") == null);
 
     const db_path = try session.db_path(gpa, root, "s_test");
     defer gpa.free(db_path);

@@ -19,7 +19,19 @@ pub const Notice = struct {
     skill: ?@import("../providers/types.zig").SkillProvenance = null,
 };
 
+pub const UserItem = struct {
+    id: []const u8,
+    author: protocol.Author,
+    mode: protocol.TurnMode,
+    input: protocol.Input,
+    mention_original_bytes: i64 = 0,
+};
+
+pub const Delivery = enum { prompt, steer };
+
 pub const Output = union(enum) {
+    /// The user input as taken into history. Valid until the next call.
+    user_item: UserItem,
     /// An agent message starts.
     message_start,
     /// Text to append to the open message; valid until the next call.
@@ -245,6 +257,14 @@ pub const Agent = struct {
         prompt: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void,
         /// Adds input after the last message. False: keep it queued in the runner.
         steer: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool,
+        /// Delivers a user item. Null: use prompt/steer and publish the raw item instead.
+        /// False: the steer stays queued. True: the agent emits the user item when taken.
+        submit: ?*const fn (
+            context: *anyopaque,
+            item: UserItem,
+            delivery: Delivery,
+            model_prefix: []const u8,
+        ) error{OutOfMemory}!?bool = null,
         /// Stops the running turn; false: no turn runs.
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
@@ -290,6 +310,16 @@ pub const Agent = struct {
 
     pub fn steer(agent: Agent, input: protocol.Input) error{OutOfMemory}!bool {
         return agent.vtable.steer(agent.context, input);
+    }
+
+    pub fn submit(
+        agent: Agent,
+        item: UserItem,
+        delivery: Delivery,
+        model_prefix: []const u8,
+    ) error{OutOfMemory}!?bool {
+        const function = agent.vtable.submit orelse return null;
+        return function(agent.context, item, delivery, model_prefix);
     }
 
     pub fn abort(agent: Agent) bool {
