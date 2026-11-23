@@ -437,7 +437,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     .decisions = .{
         .fields = &.{ "query", "limit", "id", "offset" },
-        .usage = "decisions{query?, limit?}",
+        .usage = "decisions{query?, limit?} or decisions{id, offset?}",
         .returns = "the user's earlier answers as text",
     },
     .ask_user = .{
