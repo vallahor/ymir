@@ -16,7 +16,7 @@ calendar_range: ?calendar.DateRange = .{
     .end = .{ .year = 2026, .month = 12, .day = 4 },
 },
 trip: ?calendar.DateRange = null,
-appointment: ?calendar.Date = null,
+appointment: ?calendar.Date = NOVEMBER,
 start: time_field.Time = .{ .hour = 14, .minute = 30 },
 
 pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
@@ -29,6 +29,7 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
     _ = try picker.date_picker(ctx, @src(), &page.appointment, .{
         .tag = "wave7_date_picker",
         .placeholder = "Appointment date",
+        .format = .day_first,
         .cleanable = true,
         .calendar = .{ .initial_date = NOVEMBER },
     });
@@ -43,7 +44,9 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
         .format = .hour_12,
         .seconds = true,
     });
-    _ = try element.label(ctx, @src(), "Calendar · pick a start and end date", .{ .color = .muted });
+    _ = try element.label(ctx, @src(), "Calendar · pick a start and end date", .{
+        .color = .muted,
+    });
     view.tag = "wave7_calendar";
     _ = try calendar.calendar_range(ctx, @src(), &page.calendar_range, view);
 }

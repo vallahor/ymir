@@ -192,3 +192,23 @@ test "ymui wave8 date picker: multi-month range commits only after both picks" {
     try probe.key(.delete);
     try expect_equal(null, probe.range);
 }
+
+test "ymui wave8 date picker: display formats apply to a day and to both range endpoints" {
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.date = .{ .year = 2024, .month = 2, .day = 29 };
+        try probe.settle();
+        try expect(probe.has("2024-02-29"));
+        probe.options.format = .month_first;
+        try probe.settle();
+        try expect(probe.has("02/29/2024"));
+        try expect(!probe.has("2024-02-29"));
+        probe.range_mode = true;
+        probe.range = .{ .start = probe.date.?, .end = .{ .year = 2024, .month = 3, .day = 6 } };
+        probe.options.format = .day_first;
+        try probe.settle();
+        try expect(probe.has("29/02/2024 - 06/03/2024"));
+        try expect_equal(0, probe.changes);
+    }
+}

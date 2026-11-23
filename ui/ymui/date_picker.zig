@@ -12,6 +12,8 @@ const Error = context.Error;
 const Date = calendar_file.Date;
 const DateRange = calendar_file.DateRange;
 
+pub const DateFormat = enum { iso, month_first, day_first };
+
 pub const DatePickerOptions = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
@@ -20,6 +22,7 @@ pub const DatePickerOptions = struct {
     tab_index: u16 = 0,
     size: metrics.ControlSize = .medium,
     placeholder: []const u8 = "Pick a date",
+    format: DateFormat = .iso,
     /// Delete or Backspace clears the value when the trigger has focus.
     cleanable: bool = false,
     side: popover.Side = .below,
@@ -77,8 +80,12 @@ fn picker(
         }
     }
     var bytes: [RANGE_BYTES]u8 = undefined;
-    const text = if (value.*) |selected| display(Value, selected, &bytes) else null;
-    try draw_trigger(ctx, hit, state.open, text, Value == DateRange, &options);
+    const text = if (value.*) |selected|
+        display(Value, selected, options.format, &bytes)
+    else
+        null;
+    const sample = width_sample(Value == DateRange, options.format);
+    try draw_trigger(ctx, hit, state.open, text, sample, &options);
 
     const grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
@@ -133,16 +140,40 @@ fn try_clear(ctx: *Context, src: std.lang.SourceLocation) bool {
 
 const RANGE_BYTES = 23;
 
-fn display(comptime Value: type, value: Value, bytes: *[RANGE_BYTES]u8) ?[]const u8 {
+fn display(
+    comptime Value: type,
+    value: Value,
+    format: DateFormat,
+    bytes: *[RANGE_BYTES]u8,
+) ?[]const u8 {
     if (!value.valid()) return null;
     if (Value == Date) {
-        bytes[0..10].* = value.iso_text();
+        bytes[0..10].* = date_text(value, format);
         return bytes[0..10];
     }
-    bytes[0..10].* = value.start.iso_text();
+    bytes[0..10].* = date_text(value.start, format);
     bytes[10..13].* = " - ".*;
-    bytes[13..23].* = value.end.iso_text();
+    bytes[13..23].* = date_text(value.end, format);
     return bytes;
+}
+
+fn date_text(date: Date, format: DateFormat) [10]u8 {
+    if (format == .iso) return date.iso_text();
+    const first = if (format == .day_first) date.day else date.month;
+    const second = if (format == .day_first) date.month else date.day;
+    var bytes: [10]u8 = undefined;
+    // A valid date fits in ten bytes.
+    _ = std.mem.print(&bytes, "{d:0>2}/{d:0>2}/{d:0>4}", .{
+        first, second, date.year,
+    }) catch unreachable;
+    return bytes;
+}
+
+fn width_sample(range: bool, format: DateFormat) []const u8 {
+    return switch (format) {
+        .iso => if (range) "0000-00-00 - 0000-00-00" else "0000-00-00",
+        .day_first, .month_first => if (range) "00/00/0000 - 00/00/0000" else "00/00/0000",
+    };
 }
 
 fn draw_trigger(
@@ -150,12 +181,11 @@ fn draw_trigger(
     hit: element.Interaction,
     open: bool,
     value: ?[]const u8,
-    range: bool,
+    sample: []const u8,
     options: *const DatePickerOptions,
 ) Error!void {
     const text = value orelse options.placeholder;
     const placeholder_width = ctx.text_advance(.mono, options.placeholder);
-    const sample = if (range) "0000-00-00 - 0000-00-00" else "0000-00-00";
     const date_width = ctx.text_advance(.mono, sample);
     const states = hit.states(open, options.disabled);
     const look = element.resolve(ctx, .input, .none, states);
