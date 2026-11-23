@@ -314,6 +314,7 @@ pub const UserData = struct {
     radius: metrics.Radius = .none,
     join: BottomJoin = .none,
     popup_shadow: bool = false,
+    composer_hill: ?ComposerHill = null,
     /// A run keeps its full hit box and line height while its surface sits inside the line.
     paint_inset_y: f32 = 0,
     /// Align the surface to logical points without moving its text or hit target.
@@ -341,6 +342,9 @@ pub const Sides = struct {
     bottom: u16 = 0,
 };
 
+/// The face box centers the hill; it spans the circle top to the composer top.
+pub const ComposerHill = struct { scale: f32, hot: bool };
+
 /// The renderer composites this effect before the card fill.
 pub const PopupShadow = struct { color: Rgba, radius: f32, blur: f32, offset_y: f32 };
 
@@ -366,7 +370,12 @@ pub const Command = struct {
         scissor_end,
         overlay_start: struct { color: Rgba },
         overlay_end,
-        custom: union(enum) { color: Rgba, shimmer: Shimmer, popup_shadow: PopupShadow },
+        custom: union(enum) {
+            color: Rgba,
+            shimmer: Shimmer,
+            popup_shadow: PopupShadow,
+            composer_hill: ComposerHill,
+        },
     };
 };
 

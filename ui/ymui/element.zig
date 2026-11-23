@@ -91,6 +91,7 @@ pub const BoxOptions = struct {
     square_bottom: bool = false,
     snap_fill_origin: bool = false,
     join: command.BottomJoin = .none,
+    composer_hill: ?command.ComposerHill = null,
     align_x: Align = .start,
     align_y: Align = .start,
     clip_x: bool = false,
@@ -232,6 +233,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .border = options.border,
         .radius = options.radius,
         .join = options.join,
+        .composer_hill = options.composer_hill,
         .snap_fill_origin = options.snap_fill_origin,
         .tag = tag,
     });

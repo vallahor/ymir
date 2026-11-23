@@ -445,6 +445,7 @@ const Recorder = struct {
             .color => "custom",
             .shimmer => "shimmer",
             .popup_shadow => "popup_shadow",
+            .composer_hill => "composer_hill",
         }, item);
         try recorder.writer.writeByte('\n');
     }

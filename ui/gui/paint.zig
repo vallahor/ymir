@@ -227,6 +227,23 @@ pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
     return @intCast(@max(0, fit));
 }
 
+/// One signed distance, so the translucent circle and its flared feet never blend twice.
+/// x is relative to the center; y is relative to the circle top and the composer top.
+fn hill_coverage(x: f32, y_top: f32, y_base: f32, scale: f32) f32 {
+    const radius = 13 * scale;
+    const k = 12 * scale;
+    const cy = y_top - radius;
+    const circle = @sqrt(x * x + cy * cy) - radius;
+    const qx = @abs(x) - (radius + k);
+    const qy = @abs(y_base + scale / 2) - scale / 2;
+    const dx = @max(qx, 0);
+    const dy = @max(qy, 0);
+    const hairline = @min(@max(qx, qy), 0) + @sqrt(dx * dx + dy * dy);
+    const h = @max(k - @abs(circle - hairline), 0) / k;
+    const distance = @min(circle, hairline) - h * h * k / 4;
+    return std.math.clamp(0.5 - distance, 0, 1);
+}
+
 /// The dispatch target of `paint`: one handler per command kind.
 pub fn Painter(comptime Backend: type) type {
     return struct {
@@ -571,6 +588,54 @@ pub fn Painter(comptime Backend: type) type {
             try p.backend.fill(rect, payload.color);
         }
 
+        fn composer_hill(p: *P, box: Rect, hill: ymui.command.ComposerHill) Error!void {
+            if (box.height <= 0) return;
+            assert(hill.scale > 0);
+            const density = p.scale.density;
+            const center = box.x + box.width / 2;
+            const reach = 37 * hill.scale; // Radius plus two smoothing lengths.
+            const headroom = 12 * hill.scale;
+            var clip = pixel_rect(.{
+                .x = center - reach,
+                .y = box.y - headroom,
+                .width = 2 * reach,
+                .height = box.height + headroom,
+            }, density);
+            clip = clip.intersect(pixel_rect(.{
+                .width = p.scale.logical.width,
+                .height = p.scale.logical.height,
+            }, density));
+            if (p.depth > 0) clip = clip.intersect(p.clips[p.depth - 1]);
+            if (clip.is_empty()) return;
+
+            // Emit disjoint runs of equal coverage through the normal fill and replay paths.
+            const alpha: f32 = if (hill.hot) 12 else 6;
+            const right = clip.x + clip.width;
+            var y = clip.y;
+            while (y < clip.y + clip.height) : (y += 1) {
+                const py = @as(f32, @floatFromInt(y)) + 0.5;
+                const y_top = py - box.y * density;
+                const y_base = py - (box.y + box.height) * density;
+                var first = clip.x;
+                var ink: u8 = 0;
+                var x = first;
+                while (x <= right) : (x += 1) {
+                    const px = @as(f32, @floatFromInt(x)) + 0.5 - center * density;
+                    const next: u8 = if (x == right) 0 else @intFromFloat(@round(alpha *
+                        hill_coverage(px, y_top, y_base, hill.scale * density)));
+                    if (next == ink) continue;
+                    if (ink != 0) try p.backend.fill(.{
+                        .x = first,
+                        .y = y,
+                        .width = x - first,
+                        .height = 1,
+                    }, .{ .r = 255, .g = 255, .b = 255, .a = ink });
+                    ink = next;
+                    first = x;
+                }
+            }
+        }
+
         pub fn frame_scissor(p: *P) void {
             if (@hasDecl(Backend, "frame_scissor")) p.backend.frame_scissor();
         }
@@ -609,6 +674,7 @@ pub fn Painter(comptime Backend: type) type {
             var storage: ymui.command.PaintBands = undefined;
             const bands = switch (effect) {
                 .color => return, // Clay can emit a custom color with no drawing operation.
+                .composer_hill => |hill| return p.composer_hill(item.box, hill),
                 .shimmer => |shine| shine.bands(item.box, &storage),
                 .popup_shadow => |shadow| popup_shadow.bands(item.box, shadow, &storage),
             };

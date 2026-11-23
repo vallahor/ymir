@@ -441,6 +441,8 @@ pub const Context = struct {
         const index = try ctx.add_data(with_data);
         var element = declaration;
         element.user_data = encode(index);
+        // Clay emits the custom face before its children. Carry the index, not a data pointer.
+        if (data.composer_hill != null) element.custom.custom_data = element.user_data;
         const clay_id = id.clay_id();
         clay.Clay__OpenElementWithId(.{ .id = clay_id.id, .base_id = clay_id.id });
         clay.Clay__ConfigureOpenElementPtr(&element);
@@ -1202,7 +1204,10 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         .scissor_end => .scissor_end,
         .overlay_color_start => .{ .overlay_start = .{ .color = rgba(render.overlay_color.color) } },
         .overlay_color_end => .overlay_end,
-        .custom => .{ .custom = .{ .color = rgba(render.custom.background_color) } },
+        .custom => .{ .custom = if (data.composer_hill) |hill|
+            .{ .composer_hill = hill }
+        else
+            .{ .color = rgba(render.custom.background_color) } },
     };
     var box = source.bounding_box;
     if (kind == .rectangle and data.snap_fill_origin) {
