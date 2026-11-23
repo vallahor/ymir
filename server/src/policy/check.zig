@@ -12,7 +12,7 @@ const bash = @import("bash.zig");
 const inline_code = @import("inline_code.zig");
 const audit = @import("audit.zig");
 const rules = @import("rules.zig");
-const Document = @import("../wire/document.zig").Document;
+const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
 

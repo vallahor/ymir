@@ -10,7 +10,7 @@ const stream = @import("stream.zig");
 const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const responses = @import("responses.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 
 const Descriptor = descriptor_mod.Descriptor;
 const Request = types.Request;
@@ -123,7 +123,7 @@ pub fn account_of(arena: std.mem.Allocator, token: []const u8) std.mem.Allocator
     decoder.decode(bytes, trimmed) catch |err| switch (err) {
         error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return "",
     };
-    var doc = document.Document.parse(arena, bytes) catch |err| switch (err) {
+    var doc = Document.parse(arena, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return "",
     };
@@ -223,7 +223,7 @@ pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.ErrorClass 
 pub fn message_of(arena: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error![]const u8 {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
     const fallback = trimmed[0..@min(trimmed.len, MESSAGE_BYTES_MAX)];
-    var doc = document.Document.parse(arena, trimmed) catch |err| switch (err) {
+    var doc = Document.parse(arena, trimmed) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fallback,
     };

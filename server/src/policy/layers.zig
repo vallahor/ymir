@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const action = @import("action.zig");
 const rules = @import("rules.zig");
 const Program = @import("bash.zig").Program;
-const Document = @import("../wire/document.zig").Document;
+const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const languages = @import("../settings/languages.zig");
 

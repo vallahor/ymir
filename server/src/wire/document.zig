@@ -6,10 +6,16 @@
 //! node). Strings and member names are unescaped once into `bytes`. Object members keep their
 //! text order, so encoding a parsed document keeps the member byte order.
 
+const Document = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const scan = @import("scan.zig");
 const codec = @import("codec.zig");
+
+nodes: std.MultiArrayList(Node).Slice,
+extra: []const u32,
+bytes: []const u8,
 
 pub const Tag = enum(u8) { null, false, true, integer, float, string, array, object };
 
@@ -33,157 +39,151 @@ pub const Member = struct {
     value: Index,
 };
 
-pub const Document = struct {
-    nodes: std.MultiArrayList(Node).Slice,
-    extra: []const u32,
-    bytes: []const u8,
+/// Parses `text`, one JSON value with optional whitespace around it.
+pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Document {
+    if (text.len > std.math.maxInt(u32) / 4) return error.DocumentTooLarge;
+    var builder: Builder = .{ .gpa = gpa, .text = text };
+    defer builder.scratch.deinit(gpa);
+    errdefer builder.nodes.deinit(gpa);
+    errdefer builder.extra.deinit(gpa);
+    errdefer builder.bytes.deinit(gpa);
+    // Unescaped text is never longer than its escaped form.
+    try builder.bytes.ensureTotalCapacity(gpa, text.len);
+    try builder.run();
+    const extra = try builder.extra.toOwnedSlice(gpa);
+    errdefer gpa.free(extra);
+    const bytes = try builder.bytes.toOwnedSlice(gpa);
+    return .{ .nodes = builder.nodes.toOwnedSlice(), .extra = extra, .bytes = bytes };
+}
 
-    /// Parses `text`, one JSON value with optional whitespace around it.
-    pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Document {
-        if (text.len > std.math.maxInt(u32) / 4) return error.DocumentTooLarge;
-        var builder: Builder = .{ .gpa = gpa, .text = text };
-        defer builder.scratch.deinit(gpa);
-        errdefer builder.nodes.deinit(gpa);
-        errdefer builder.extra.deinit(gpa);
-        errdefer builder.bytes.deinit(gpa);
-        // Unescaped text is never longer than its escaped form.
-        try builder.bytes.ensureTotalCapacity(gpa, text.len);
-        try builder.run();
-        const extra = try builder.extra.toOwnedSlice(gpa);
-        errdefer gpa.free(extra);
-        const bytes = try builder.bytes.toOwnedSlice(gpa);
-        return .{ .nodes = builder.nodes.toOwnedSlice(), .extra = extra, .bytes = bytes };
+pub fn deinit(document: *Document, gpa: std.mem.Allocator) void {
+    document.nodes.deinit(gpa);
+    gpa.free(document.extra);
+    gpa.free(document.bytes);
+    document.* = undefined;
+}
+
+pub fn tag(document: *const Document, index: Index) Tag {
+    return document.nodes.items(.tag)[@backingInt(index)];
+}
+
+fn word(document: *const Document, index: Index) u64 {
+    const at = @backingInt(index);
+    return @as(u64, document.nodes.items(.b)[at]) << 32 | document.nodes.items(.a)[at];
+}
+
+pub fn integer(document: *const Document, index: Index) i64 {
+    assert(document.tag(index) == .integer);
+    return @bitCast(document.word(index));
+}
+
+/// The value of an integer or a float as f64.
+pub fn number(document: *const Document, index: Index) f64 {
+    return switch (document.tag(index)) {
+        .integer => @floatFromInt(document.integer(index)),
+        .float => @bitCast(document.word(index)),
+        else => unreachable,
+    };
+}
+
+pub fn string(document: *const Document, index: Index) []const u8 {
+    assert(document.tag(index) == .string);
+    const at = @backingInt(index);
+    const offset = document.nodes.items(.a)[at];
+    return document.bytes[offset..][0..document.nodes.items(.b)[at]];
+}
+
+/// The element count of an array or the member count of an object.
+pub fn len(document: *const Document, index: Index) u32 {
+    const kind = document.tag(index);
+    assert(kind == .array or kind == .object);
+    return document.nodes.items(.b)[@backingInt(index)];
+}
+
+pub fn element(document: *const Document, index: Index, position: u32) Index {
+    assert(document.tag(index) == .array);
+    assert(position < document.len(index));
+    const start = document.nodes.items(.a)[@backingInt(index)];
+    return @fromBackingInt(document.extra[start + position]);
+}
+
+pub fn member(document: *const Document, index: Index, position: u32) Member {
+    assert(document.tag(index) == .object);
+    assert(position < document.len(index));
+    const start = document.nodes.items(.a)[@backingInt(index)] + position * 3;
+    const offset = document.extra[start];
+    return .{
+        .name = document.bytes[offset..][0..document.extra[start + 1]],
+        .value = @fromBackingInt(document.extra[start + 2]),
+    };
+}
+
+/// The value of the last member named `name`.
+pub fn find(document: *const Document, index: Index, name: []const u8) ?Index {
+    var position = document.len(index);
+    while (position > 0) {
+        position -= 1;
+        const entry = document.member(index, position);
+        if (std.mem.eql(u8, entry.name, name)) return entry.value;
     }
+    return null;
+}
 
-    pub fn deinit(document: *Document, gpa: std.mem.Allocator) void {
-        document.nodes.deinit(gpa);
-        gpa.free(document.extra);
-        gpa.free(document.bytes);
-        document.* = undefined;
+/// Writes the value at `index` as compact JSON, members in their stored order.
+pub fn encode(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!void {
+    const Frame = struct { node: Index, next: u32 };
+    var stack: [scan.DEPTH_MAX]Frame = undefined;
+    var depth: u32 = 0;
+    if (try document.write_open(w, index)) {
+        stack[0] = .{ .node = index, .next = 0 };
+        depth = 1;
     }
-
-    pub fn tag(document: *const Document, index: Index) Tag {
-        return document.nodes.items(.tag)[@backingInt(index)];
-    }
-
-    fn word(document: *const Document, index: Index) u64 {
-        const at = @backingInt(index);
-        return @as(u64, document.nodes.items(.b)[at]) << 32 | document.nodes.items(.a)[at];
-    }
-
-    pub fn integer(document: *const Document, index: Index) i64 {
-        assert(document.tag(index) == .integer);
-        return @bitCast(document.word(index));
-    }
-
-    /// The value of an integer or a float as f64.
-    pub fn number(document: *const Document, index: Index) f64 {
-        return switch (document.tag(index)) {
-            .integer => @floatFromInt(document.integer(index)),
-            .float => @bitCast(document.word(index)),
-            else => unreachable,
-        };
-    }
-
-    pub fn string(document: *const Document, index: Index) []const u8 {
-        assert(document.tag(index) == .string);
-        const at = @backingInt(index);
-        const offset = document.nodes.items(.a)[at];
-        return document.bytes[offset..][0..document.nodes.items(.b)[at]];
-    }
-
-    /// The element count of an array or the member count of an object.
-    pub fn len(document: *const Document, index: Index) u32 {
-        const kind = document.tag(index);
-        assert(kind == .array or kind == .object);
-        return document.nodes.items(.b)[@backingInt(index)];
-    }
-
-    pub fn element(document: *const Document, index: Index, position: u32) Index {
-        assert(document.tag(index) == .array);
-        assert(position < document.len(index));
-        const start = document.nodes.items(.a)[@backingInt(index)];
-        return @fromBackingInt(document.extra[start + position]);
-    }
-
-    pub fn member(document: *const Document, index: Index, position: u32) Member {
-        assert(document.tag(index) == .object);
-        assert(position < document.len(index));
-        const start = document.nodes.items(.a)[@backingInt(index)] + position * 3;
-        const offset = document.extra[start];
-        return .{
-            .name = document.bytes[offset..][0..document.extra[start + 1]],
-            .value = @fromBackingInt(document.extra[start + 2]),
-        };
-    }
-
-    /// The value of the last member named `name`.
-    pub fn find(document: *const Document, index: Index, name: []const u8) ?Index {
-        var position = document.len(index);
-        while (position > 0) {
-            position -= 1;
-            const entry = document.member(index, position);
-            if (std.mem.eql(u8, entry.name, name)) return entry.value;
+    // Each pass writes one child or closes one container; the node count bounds the loop.
+    var pass: usize = 0;
+    while (depth > 0 and pass <= document.nodes.len * 2) : (pass += 1) {
+        const frame = &stack[depth - 1];
+        const object = document.tag(frame.node) == .object;
+        if (frame.next == document.len(frame.node)) {
+            try w.writeByte(if (object) '}' else ']');
+            depth -= 1;
+            continue;
         }
-        return null;
-    }
-
-    /// Writes the value at `index` as compact JSON, members in their stored order.
-    pub fn encode(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!void {
-        const Frame = struct { node: Index, next: u32 };
-        var stack: [scan.DEPTH_MAX]Frame = undefined;
-        var depth: u32 = 0;
-        if (try document.write_open(w, index)) {
-            stack[0] = .{ .node = index, .next = 0 };
-            depth = 1;
-        }
-        // Each pass writes one child or closes one container; the node count bounds the loop.
-        var pass: usize = 0;
-        while (depth > 0 and pass <= document.nodes.len * 2) : (pass += 1) {
-            const frame = &stack[depth - 1];
-            const object = document.tag(frame.node) == .object;
-            if (frame.next == document.len(frame.node)) {
-                try w.writeByte(if (object) '}' else ']');
-                depth -= 1;
-                continue;
-            }
-            if (frame.next > 0) try w.writeByte(',');
-            var child: Index = undefined;
-            if (object) {
-                const entry = document.member(frame.node, frame.next);
-                try codec.write_string(w, entry.name);
-                try w.writeByte(':');
-                child = entry.value;
-            } else child = document.element(frame.node, frame.next);
-            frame.next += 1;
-            if (try document.write_open(w, child)) {
-                if (depth == scan.DEPTH_MAX) return error.TooDeep;
-                stack[depth] = .{ .node = child, .next = 0 };
-                depth += 1;
-            }
+        if (frame.next > 0) try w.writeByte(',');
+        var child: Index = undefined;
+        if (object) {
+            const entry = document.member(frame.node, frame.next);
+            try codec.write_string(w, entry.name);
+            try w.writeByte(':');
+            child = entry.value;
+        } else child = document.element(frame.node, frame.next);
+        frame.next += 1;
+        if (try document.write_open(w, child)) {
+            if (depth == scan.DEPTH_MAX) return error.TooDeep;
+            stack[depth] = .{ .node = child, .next = 0 };
+            depth += 1;
         }
     }
+}
 
-    /// Writes a scalar or an empty container whole, or the opening of a container with
-    /// children; true for the latter.
-    fn write_open(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!bool {
-        switch (document.tag(index)) {
-            .null => try w.writeAll("null"),
-            .false => try w.writeAll("false"),
-            .true => try w.writeAll("true"),
-            .integer => try w.print("{d}", .{document.integer(index)}),
-            .float => try codec.write_float(w, document.number(index)),
-            .string => try codec.write_string(w, document.string(index)),
-            .array, .object => |kind| {
-                const count = document.len(index);
-                try w.writeByte(if (kind == .object) '{' else '[');
-                if (count > 0) return true;
-                try w.writeByte(if (kind == .object) '}' else ']');
-            },
-        }
-        return false;
+/// Writes a scalar or an empty container whole, or the opening of a container with
+/// children; true for the latter.
+fn write_open(document: *const Document, w: *std.Io.Writer, index: Index) codec.EncodeError!bool {
+    switch (document.tag(index)) {
+        .null => try w.writeAll("null"),
+        .false => try w.writeAll("false"),
+        .true => try w.writeAll("true"),
+        .integer => try w.print("{d}", .{document.integer(index)}),
+        .float => try codec.write_float(w, document.number(index)),
+        .string => try codec.write_string(w, document.string(index)),
+        .array, .object => |kind| {
+            const count = document.len(index);
+            try w.writeByte(if (kind == .object) '{' else '[');
+            if (count > 0) return true;
+            try w.writeByte(if (kind == .object) '}' else ']');
+        },
     }
-};
+    return false;
+}
 
 const Builder = struct {
     gpa: std.mem.Allocator,

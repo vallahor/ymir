@@ -5,7 +5,7 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const stream = @import("stream.zig");
 const codec = @import("../wire/codec.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 
 const Request = types.Request;
 const Block = types.Block;
@@ -311,12 +311,12 @@ fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
 pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.Allocator.Error!?[]const u8 {
     const text = std.mem.trim(u8, schema, " \t\r\n");
     if (text.len < 2 or text[0] != '{') return null;
-    var doc = document.Document.parse(scratch, text) catch |err| switch (err) {
+    var doc = Document.parse(scratch, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
     defer doc.deinit(scratch);
-    const root: document.Index = .root;
+    const root: Document.Index = .root;
     if (schema_type(&doc, root) != .object) return null;
     if (!keys_ok(&doc, root, true)) return null;
     const required = stream.get(&doc, root, "required");
@@ -346,7 +346,7 @@ pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.All
 /// The JSON Schema types that strict mode reads; null for another type or none.
 const SchemaType = enum { string, integer, number, boolean, array, object };
 
-fn schema_type(doc: *const document.Document, node: document.Index) ?SchemaType {
+fn schema_type(doc: *const Document, node: Document.Index) ?SchemaType {
     return std.meta.stringToEnum(SchemaType, stream.string(doc, stream.get(doc, node, "type")));
 }
 
@@ -357,7 +357,7 @@ fn scalar(kind: ?SchemaType) bool {
     };
 }
 
-fn listed(doc: *const document.Document, list: ?document.Index, name: []const u8) bool {
+fn listed(doc: *const Document, list: ?Document.Index, name: []const u8) bool {
     const index = list orelse return false;
     if (doc.tag(index) != .array) return false;
     for (0..doc.len(index)) |position| {
@@ -386,7 +386,7 @@ const SCHEMA_KEYS = std.StaticStringMap(SchemaKey).initComptime(.{
 });
 
 /// A schema node that strict mode takes: no refused keyword, nested objects only at the root.
-fn keys_ok(doc: *const document.Document, node: document.Index, root: bool) bool {
+fn keys_ok(doc: *const Document, node: Document.Index, root: bool) bool {
     for (0..doc.len(node)) |position| {
         const entry = doc.member(node, @intCast(position));
         switch (SCHEMA_KEYS.get(entry.name) orelse continue) {
@@ -416,14 +416,14 @@ const BlockType = enum { tool_use, thinking, redacted_thinking };
 const DeltaType = enum { text_delta, thinking_delta, signature_delta, input_json_delta };
 
 /// The `type` member of a node as one of the enum's tags; null for another text.
-fn type_of(comptime T: type, doc: *const document.Document, node: ?document.Index) ?T {
+fn type_of(comptime T: type, doc: *const Document, node: ?Document.Index) ?T {
     return std.meta.stringToEnum(T, stream.string(doc, stream.get(doc, node, "type")));
 }
 
 /// One SSE frame's data into events.
 pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     const doc = (try state.parse(frame)) orelse return;
-    const root: document.Index = .root;
+    const root: Document.Index = .root;
     switch (type_of(EventType, &doc, root) orelse return) {
         .message_start => {
             const usage = stream.get(&doc, stream.get(&doc, root, "message"), "usage");
@@ -477,8 +477,8 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
 }
 
 /// The usage and the stop reason of a `message_delta` event.
-fn message_delta(state: *stream.State, doc: *const document.Document) stream.Error!void {
-    const root: document.Index = .root;
+fn message_delta(state: *stream.State, doc: *const Document) stream.Error!void {
+    const root: Document.Index = .root;
     const usage = stream.get(doc, root, "usage");
     if (stream.integer(doc, stream.get(doc, usage, "output_tokens"))) |_| {
         state.usage.output = stream.count(doc, stream.get(doc, usage, "output_tokens"));
@@ -516,7 +516,7 @@ fn class_of_kind(kind: []const u8) types.ErrorClass {
 }
 
 /// The usage of `message_start`: `input_tokens` is already the uncached part.
-pub fn usage_of(doc: *const document.Document, usage: ?document.Index) types.Usage {
+pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     var out: types.Usage = .{};
     out.input = stream.count(doc, stream.get(doc, usage, "input_tokens"));
     out.output = stream.count(doc, stream.get(doc, usage, "output_tokens"));

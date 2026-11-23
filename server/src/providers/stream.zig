@@ -6,7 +6,7 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const document = @import("../wire/document.zig");
 
-const Document = document.Document;
+const Document = document;
 pub const Index = document.Index;
 const Event = types.Event;
 

@@ -10,7 +10,7 @@ const assert = std.debug.assert;
 const table = @import("table.zig");
 const layers = @import("layers.zig");
 const document_module = @import("../wire/document.zig");
-const Document = document_module.Document;
+const Document = document_module;
 const Index = document_module.Index;
 
 const Layer = table.Layer;

@@ -6,7 +6,7 @@ const types = @import("types.zig");
 const stream = @import("stream.zig");
 const descriptor_mod = @import("descriptor.zig");
 const codec = @import("../wire/codec.zig");
-const document = @import("../wire/document.zig");
+const Document = @import("../wire/document.zig");
 const members = @import("../wire/members.zig");
 
 const Request = types.Request;
@@ -86,7 +86,7 @@ fn write_data_url(w: *Writer, image: types.Image) Writer.Error!void {
 
 /// Whether the signature is the provider's reasoning item (an object of type `reasoning`).
 fn reasoning_item(scratch: std.mem.Allocator, signature: []const u8) std.mem.Allocator.Error!bool {
-    var doc = document.Document.parse(scratch, signature) catch |err| switch (err) {
+    var doc = Document.parse(scratch, signature) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -203,7 +203,7 @@ const ItemKind = enum { reasoning, function_call };
 /// One SSE frame's data into events. A stream needs a terminal event.
 pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     const doc = (try state.parse(frame)) orelse return;
-    const root: document.Index = .root;
+    const root: Document.Index = .root;
     if (doc.tag(root) != .object) return;
     const kind = std.meta.stringToEnum(EventKind, stream.string(&doc, stream.get(&doc, root, "type"))) orelse return;
     switch (kind) {
@@ -294,7 +294,12 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
 }
 
 /// A function item carries the call's identity; the arguments alone do not.
-fn tool_item(state: *stream.State, doc: *const document.Document, item: ?document.Index, final: bool) stream.Error!void {
+fn tool_item(
+    state: *stream.State,
+    doc: *const Document,
+    item: ?Document.Index,
+    final: bool,
+) stream.Error!void {
     const index = stream.small_index(doc, stream.get(doc, .root, "output_index")) orelse return;
     const id = stream.string(doc, stream.get(doc, item, "call_id"));
     const name = stream.string(doc, stream.get(doc, item, "name"));
@@ -312,7 +317,7 @@ fn tool_item(state: *stream.State, doc: *const document.Document, item: ?documen
 }
 
 /// `response.completed` usage: `input_tokens` includes the cached part, so it is subtracted.
-pub fn usage_of(doc: *const document.Document, usage: ?document.Index) types.Usage {
+pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     var out: types.Usage = .{};
     const cached = stream.get(doc, stream.get(doc, usage, "input_tokens_details"), "cached_tokens");
     out.cache_read = stream.count(doc, cached);
