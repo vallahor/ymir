@@ -8,8 +8,8 @@
 -- script runs as `GUI --headless SCRIPT` with a clean environment (`env -i`), a private HOME and
 -- state folder under a short root in /tmp, its own working folder (shots go there), a timeout and
 -- a low priority (`nice`), at most JOBS_MAX at once. The run makes its root (it must not exist
--- yet) and deletes only a root it made. YMIR_HEADLESS_ROOT=DIR names the root; else the run
--- picks a new /tmp/yhc-N.
+-- yet) and deletes only its validated root. Real mode requires mktemp in /tmp and refuses
+-- YMIR_HEADLESS_ROOT. A fixture run can name a new direct child of /tmp with that variable.
 --
 -- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
 -- a reason.
@@ -118,33 +118,101 @@ local function real_args(file)
   return args
 end
 
-local PATH = env.get("PATH") or "/usr/bin:/bin"
--- The run's root: nil until the run made it. Only a root the run made is deleted.
-local root = nil
-local ROOT_TRIES_MAX = 16
+local PATH = REAL and "/usr/bin:/bin" or env.get("PATH") or "/usr/bin:/bin"
+local TEMPLATE = "/tmp/yh.XXXXXXXX"
+-- Set root only after exclusive creation and the first ownership check.
+local root, root_id, temp, uid, system
 
--- Makes the run's private root. `mkdir` without -p fails when the folder exists, so two runs
--- never share a root and a folder made by another never becomes this run's root.
+local function line_of(r)
+  assert(r.ok and not r.truncated, "missing or incomplete output: " .. tostring(r.stderr))
+  return assert(r.stdout:match("^([^\r\n]+)\n$"), "expected one output line")
+end
+
+local function physical(dir)
+  return line_of(proc.run({ "/bin/pwd", "-P" }, { cwd = dir, timeout = 10 }))
+end
+
+local function outside_checkout(dir)
+  for _ = 1, PATH_PARTS_MAX do
+    assert(dir:lower() ~= "/users/vallahor/projects", "refuse project subtree: " .. dir)
+    -- Listing must succeed; a stat error is not evidence that no .git entry exists.
+    for _, name in ipairs(assert(fs.list(dir))) do
+      assert(name:lower() ~= ".git", "refuse checkout ancestor: " .. dir)
+    end
+    if dir == "/" then return end
+    dir = path.dir(dir)
+  end
+  error("too many root ancestors")
+end
+
+local function system_line(argv)
+  local clean = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin" }
+  for _, a in ipairs(argv) do clean[#clean + 1] = a end
+  return line_of(proc.run(clean, { timeout = 10 }))
+end
+
+local function private_id(dir)
+  assert(path.dir(dir) == temp and physical(dir) == dir, "refuse root escape: " .. dir)
+  outside_checkout(dir)
+  local stat = system == "Darwin" and { "/usr/bin/stat", "-f", "%d:%i:%u:%Lp", dir }
+    or { "/usr/bin/stat", "-c", "%d:%i:%u:%a", dir }
+  local id = system_line(stat)
+  local owner, mode = id:match("^%d+:%d+:(%d+):(%d+)$")
+  assert(owner == uid and mode == "700", "refuse non-private headless root: " .. dir)
+  return id
+end
+
+local function check_root()
+  assert(private_id(root) == root_id, "refuse changed headless root: " .. root)
+end
+
 local function make_root()
   local wanted = env.get("YMIR_HEADLESS_ROOT")
-  if wanted and wanted ~= "" then
-    local r = proc.run({ "mkdir", "-m", "700", absolute(wanted) }, { timeout = 10 })
-    if not r.ok then
-      error("the root " .. wanted .. " exists or cannot be made: " .. tostring(r.stderr))
-    end
-    root = absolute(wanted)
-    return
+  if REAL and wanted ~= nil then
+    error("refuse YMIR_HEADLESS_ROOT in real mode: " .. wanted .. "; unset it to use mktemp")
   end
-  math.randomseed(math.floor(time.now() * 1000000) % 1000000007, math.floor(time.clock() * 1000000))
-  for _ = 1, ROOT_TRIES_MAX do
-    local candidate = ("/tmp/yhc-%d"):format(math.random(1, 999999999))
-    local r = proc.run({ "mkdir", "-m", "700", candidate }, { timeout = 10 })
-    if r.ok then
-      root = candidate
-      return
-    end
+  local scratch = env.get("YMIR_SCRATCH")
+  if REAL then
+    outside_checkout(fs.cwd())
+    if scratch then outside_checkout(physical(scratch)) end
   end
-  error(("no new root in /tmp after %d tries"):format(ROOT_TRIES_MAX))
+  temp = physical("/tmp")
+  assert(temp == "/tmp" or temp == "/private/tmp", "refuse redirected /tmp: " .. temp)
+  outside_checkout(temp)
+  local name
+  if wanted ~= nil then
+    -- A fixture override can name a new direct child only, not a symlink or an existing tree.
+    name = wanted:match("^/tmp/([%w_.-]+)$") or wanted:match("^/private/tmp/([%w_.-]+)$")
+    assert(name and name ~= "." and name ~= ".." and physical(path.dir(wanted)) == temp,
+      "refuse YMIR_HEADLESS_ROOT: " .. wanted)
+    local r = proc.run({ "/bin/mkdir", "-m", "700", path.join(temp, name) }, { timeout = 10 })
+    assert(r.ok, "refuse existing or unavailable root: " .. wanted)
+  else
+    local made = line_of(proc.run({ "/usr/bin/mktemp", "-d", TEMPLATE }, { timeout = 10 }))
+    name = assert(made:match("^/tmp/(yh%.%w%w%w%w%w%w%w%w)$"), "unexpected mktemp path")
+  end
+  local made = path.join(temp, name)
+  uid = system_line({ "/usr/bin/id", "-u" })
+  system = system_line({ "/usr/bin/uname", "-s" })
+  root_id = private_id(made)
+  root = made
+  if REAL then print("private root: " .. root) end
+end
+
+-- A symlink under a lexical prefix is not containment. Require the exact physical directory.
+local function checked_dir(dir)
+  assert(dir:sub(1, #root + 1) == root .. "/" and physical(dir) == dir,
+    "refuse path escape: " .. dir)
+  return dir
+end
+
+local function child_dir(parent, name)
+  if parent == root then check_root() else checked_dir(parent) end
+  assert(name:match("^[%w_-]+$"), "invalid directory name")
+  local dir = path.join(parent, name)
+  local r = proc.run({ "/bin/mkdir", "-m", "700", dir }, { timeout = 10 })
+  assert(r.ok, "refuse existing or unavailable directory: " .. dir)
+  return checked_dir(dir)
 end
 
 -- The suite name of a script given by name or path: its path under FOLDER without `.txt`
@@ -162,7 +230,8 @@ end
 
 -- A clean environment: only these variables.
 local function clean(argv, vars)
-  local out = { "env", "-i", "PATH=" .. PATH }
+  local out = { "/usr/bin/env", "-i", "PATH=" .. PATH }
+  if REAL then out[#out + 1] = "GIT_CONFIG_NOSYSTEM=1" end
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
     "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
@@ -194,13 +263,10 @@ end
 
 -- One script's private root: HOME, state, TMPDIR and the working folder.
 local function vars_of(index)
-  local base = path.join(root, tostring(index))
-  local vars = { HOME = path.join(base, "home"), YMIR_STATE_DIR = path.join(base, "state"),
-    TMPDIR = path.join(base, "tmp") .. "/" }
-  for _, dir in ipairs({ vars.HOME, vars.YMIR_STATE_DIR, vars.TMPDIR, path.join(base, "work") }) do
-    assert(fs.mkdir(dir))
-  end
-  return vars, path.join(base, "work")
+  local base = child_dir(root, tostring(index))
+  local vars = { HOME = child_dir(base, "home"), YMIR_STATE_DIR = child_dir(base, "state"),
+    TMPDIR = child_dir(base, "tmp") .. "/" }
+  return vars, child_dir(base, "work")
 end
 
 -- The scripts that have a fixture builder.
@@ -209,7 +275,9 @@ local function fixture_names()
     io.stderr:write("headless: no ymir-server at " .. SERVER .. " (the fixture builders)\n")
     os.exit(2)
   end
-  local r = proc.run({ SERVER, "script", FIXTURES, "--list" }, { timeout = FIXTURE_TIMEOUT_S })
+  local vars, work = vars_of(0)
+  local r = proc.run(clean({ SERVER, "script", FIXTURES, "--list" }, vars),
+    { timeout = FIXTURE_TIMEOUT_S, cwd = work })
   if not r.ok then
     io.stderr:write("headless: " .. FIXTURES .. " --list: " .. tostring(r.error) .. "\n"
       .. tostring(r.stderr))
@@ -224,15 +292,15 @@ end
 -- builder's arguments. Nil and why when the builder failed.
 local function build_fixture(job, index, vars)
   local base = path.join(root, tostring(index))
-  local r = proc.run({ SERVER, "script", FIXTURES, job.name, base },
-    { timeout = FIXTURE_TIMEOUT_S, env = { HOME = vars.HOME } })
+  local r = proc.run(clean({ SERVER, "script", FIXTURES, job.name, checked_dir(base) }, vars),
+    { timeout = FIXTURE_TIMEOUT_S, cwd = base })
   if not r.ok then
     return nil, "fixture: " .. tostring(r.error) .. "\n" .. tail_of({}, r.stderr)
   end
   job.fixture = path.join(base, "fixture.jsonl")
   job.fixture_args = {}
   for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
-  job.project = path.join(base, "launch")
+  job.project = checked_dir(path.join(base, "launch"))
   return job.project
 end
 
@@ -326,32 +394,53 @@ local function continue_setup(vars, work, project, other)
   launch(project, { "--continue" }, 'expect "=new cobalt sample"\n', 0)
 end
 
+-- The host takes the closest .git entry. Git must identify this exact directory as its
+-- working tree, and the marker itself must be a local directory, not a worktree pointer.
+local function real_project(base, name, vars)
+  local project = child_dir(base, name)
+  local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+    { cwd = project, timeout = 10 })
+  assert(init.ok, "git init: " .. tostring(init.stderr))
+  checked_dir(path.join(project, ".git"))
+  local identity = line_of(proc.run(clean({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars),
+    { cwd = project, timeout = 10 }))
+  assert(identity == project, "refuse project identity: " .. identity .. " != " .. project)
+  print("private project: " .. identity)
+  return project
+end
+
 -- The real host and the fake provider for one script; they stop with the script.
 local function real_setup(job, index)
   local vars, work = vars_of(index)
-  local project = path.join(root, tostring(index), "proj")
-  assert(fs.mkdir(project))
+  local base = path.dir(work)
+  local project = real_project(base, "proj", vars)
+  local other
+  if job.name == "real_continue" then other = real_project(base, "other", vars) end
+  local listen = child_dir(child_dir(vars.YMIR_STATE_DIR, "run"), "host")
   local argv = { SERVER, "fake-provider" }
   for _, a in ipairs(job.real) do argv[#argv + 1] = a end
   local fake, url =
     spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
+  local digits = url:match("^http://127%.0%.0%.1:(%d+)/v1$")
+  local port = digits and #digits <= 5 and tonumber(digits)
+  assert(port and port >= 1 and port <= 65535, "refuse invalid loopback fake provider URL")
   vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL = url, "m", "fake/m"
+  print("private provider: " .. url .. " model=fake/m")
   vars.YMIR_HEADLESS_REAL = "1"
   local host_argv = { SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }
-  local other
-  if job.name == "real_continue" then
-    other = path.join(root, tostring(index), "other")
-    assert(fs.mkdir(other))
+  if other then
     host_argv[#host_argv + 1] = "--project"
     host_argv[#host_argv + 1] = other
   end
-  local host = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
+  local host, socket = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
+  assert(socket == path.join(listen, "server.sock"), "refuse unexpected host socket: " .. socket)
   if other then continue_setup(vars, work, project, other) end
   job.project = project
   return vars, work, { fake, host }
 end
 
 local function body()
+  make_root() -- No nested script, including a fixture builder, runs before the guard.
   local skips = read_skips()
   local names = {}
   local named = #arg > 1
@@ -360,7 +449,7 @@ local function body()
   else
     names = all_scripts()
   end
-  local fixtures = fixture_names()
+  local fixtures = REAL and {} or fixture_names()
   local queue = {}
   for _, name in ipairs(names) do
     local short, file = suite_name(name)
@@ -381,7 +470,6 @@ local function body()
       end
     end
   end
-  make_root()
   local jobs_max = REAL and 1 or JOBS_MAX
   local running = {}
   local next_index = 1
@@ -428,6 +516,9 @@ if not ok then
   print("FAIL setup: " .. tostring(err))
 end
 for _, h in ipairs(handles) do h:kill() end
-if root then fs.remove_tree(root) end
+if root then
+  check_root() -- Refuse a replacement even at the same physical path.
+  assert(fs.remove_tree(root))
+end
 print(("headless: %d passed, %d failed, %d skipped"):format(passed, failed, skipped))
 os.exit(failed == 0 and 0 or 1)

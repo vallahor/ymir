@@ -1,11 +1,12 @@
 -- The smoke run: ymir in a project that is not ymir's own, as a new user starts it.
 --
---   ymir-server script tools/smoke.lua BIN [TUI [GUI]]
+--   YMIR_SMOKE_ROOT=$(/usr/bin/mktemp -d /tmp/yh.XXXXXXXX) \
+--     ymir-server script tools/smoke.lua BIN [TUI [GUI]]
 --
 -- BIN is the ymir-server binary under test; TUI is the ymir-tui binary and GUI the ymir binary (default: next to
 -- BIN; `zig build gui -Dgui` installs ymir, the default install does not: with no ymir the GUI checks skip). The
--- script makes a throwaway project under a short private root in /tmp: not git, no .ymir, no AGENTS.md, a few Python
--- files. It
+-- script requires a fresh private directory and makes a separate Git project in it. The project
+-- starts with Python files, no .ymir and no AGENTS.md. The script
 -- starts `BIN fake-provider` and a host with a private HOME and state folder, and drives one-shot runs of
 -- `TUI -p` against them. Nothing of the user's ~/.ymir is read or written: the host and the client start with a
 -- clean environment (`env -i`), so no YMIR_* variable of the caller reaches them.
@@ -20,7 +21,7 @@
 -- screen equal the goldens in ui/gui/testdata (run the script from the repository root), and the ymui conformance
 -- script on the real renderer gives the cell trace. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
 -- and a summary. Exit 0 when no check failed, 1 when one failed, 2 on a usage error. The root, the host and the
--- fake provider go away also when a check fails.
+-- fake provider go away also when a check fails. The caller keeps the empty YMIR_SMOKE_ROOT.
 
 local bin, tui, gui = arg[1], arg[2], arg[3]
 if not bin then
@@ -62,16 +63,9 @@ if path.sep == "\\" then
   summary()
   os.exit(0)
 end
-if not fs.exists(tui) then
-  io.stderr:write("smoke: no ymir-tui at " .. tui .. "\n")
-  os.exit(2)
-end
-
--- A short root: the host socket path has about 100 bytes at most.
-local root = ("/tmp/ysm-%d"):format(math.floor(time.now() * 1000) % 1000000000)
-local home = path.join(root, "home")
-local state = path.join(root, "state")
-local project = path.join(root, "proj")
+local root, home, state, project
+local container, container_id, root_id, uid, system
+local PATH = "/usr/bin:/bin"
 
 -- The project: a small Python program.
 local FILES = {
@@ -94,13 +88,90 @@ local ANSWER = "SMOKE-DONE " .. string.rep("the reply is long, so the timeline w
 
 -- A clean environment for a program: only these variables.
 local function clean(argv, vars)
-  local out = { "env", "-i", "PATH=" .. (env.get("PATH") or "/usr/bin:/bin") }
+  local out = { "/usr/bin/env", "-i", "PATH=" .. PATH, "GIT_CONFIG_NOSYSTEM=1" }
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL", "YMIR_PROVIDER_FAKE_MODELS",
     "YMIR_MODEL", "YMIR_TOOLS", "SDL_VIDEODRIVER" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
   return out
+end
+
+-- A failed lookup must not turn into an empty path or a missed checkout marker.
+local function line_of(argv, dir, vars)
+  local r = proc.run(clean(argv, vars or {}), { cwd = dir, timeout = 10 })
+  assert(r.ok and not r.truncated, "cannot verify path: " .. tostring(r.stderr))
+  return assert(r.stdout:match("^([^\r\n]+)\n$"), "expected one output line")
+end
+
+local function physical(dir)
+  return line_of({ "/bin/pwd", "-P" }, dir)
+end
+
+local function outside_checkout(dir)
+  for _ = 1, 256 do
+    assert(dir:lower() ~= "/users/vallahor/projects", "refuse project subtree: " .. dir)
+    for _, name in ipairs(assert(fs.list(dir))) do
+      assert(name:lower() ~= ".git", "refuse checkout ancestor: " .. dir)
+    end
+    if dir == "/" then return end
+    dir = path.dir(dir)
+  end
+  error("too many root ancestors")
+end
+
+-- Keep the device and inode as well as the physical name. Never remove a replacement tree.
+local function private_id(dir)
+  assert(physical(dir) == dir, "refuse redirected directory: " .. dir)
+  local stat = system == "Darwin" and { "/usr/bin/stat", "-f", "%d:%i:%u:%Lp", dir }
+    or { "/usr/bin/stat", "-c", "%d:%i:%u:%a", dir }
+  local id = line_of(stat)
+  local owner, mode = id:match("^%d+:%d+:(%d+):(%d+)$")
+  assert(owner == uid and mode == "700", "refuse non-private directory: " .. dir)
+  return id
+end
+
+local function verify_owned()
+  outside_checkout(root)
+  assert(private_id(container) == container_id, "refuse changed YMIR_SMOKE_ROOT")
+  assert(private_id(root) == root_id, "refuse changed smoke directory")
+end
+
+local function mkdir(dir)
+  local r = proc.run(clean({ "/bin/mkdir", "-m", "700", dir }, {}), { timeout = 10 })
+  assert(r.ok and physical(dir) == dir, "refuse existing or redirected directory: " .. dir)
+  return dir
+end
+
+local function claim_root()
+  local wanted = assert(env.get("YMIR_SMOKE_ROOT"), "YMIR_SMOKE_ROOT is required")
+  local name = wanted:match("^/tmp/(yh%.%w%w%w%w%w%w%w%w)$")
+    or wanted:match("^/private/tmp/(yh%.%w%w%w%w%w%w%w%w)$")
+  assert(name, "refuse YMIR_SMOKE_ROOT: " .. wanted)
+  outside_checkout(physical("."))
+  local temp = physical("/tmp")
+  assert(temp == "/tmp" or temp == "/private/tmp", "refuse redirected /tmp")
+  container = path.join(temp, name)
+  assert(physical(wanted) == container, "refuse redirected YMIR_SMOKE_ROOT")
+  outside_checkout(container)
+  local scratch = env.get("YMIR_SCRATCH")
+  if scratch then
+    assert(scratch ~= "", "empty YMIR_SCRATCH")
+    local dir = physical(scratch):lower()
+    local here = container:lower()
+    assert(dir ~= "/" and here ~= dir and here:sub(1, #dir + 1) ~= dir .. "/",
+      "refuse YMIR_SMOKE_ROOT under YMIR_SCRATCH")
+  end
+  uid = line_of({ "/usr/bin/id", "-u" })
+  system = line_of({ "/usr/bin/uname", "-s" })
+  container_id = private_id(container)
+  assert(#assert(fs.list(container)) == 0, "refuse nonempty YMIR_SMOKE_ROOT")
+  assert(fs.exists(tui), "no ymir-tui at " .. tui)
+  -- Only this exclusive child is ours. The input itself is never a cleanup target.
+  root = mkdir(path.join(container, "smoke"))
+  root_id = private_id(root)
+  verify_owned()
+  print("private smoke root: " .. root)
 end
 
 local handles = {}
@@ -154,8 +225,8 @@ local function tui_screen(vars)
     cols = 120,
     rows = 40,
     cwd = project,
-    env = { HOME = vars.HOME, TMPDIR = vars.TMPDIR, YMIR_STATE_DIR = state, PATH = env.get("PATH") or "/usr/bin:/bin",
-      TERM = "xterm-256color" },
+    env = { HOME = vars.HOME, TMPDIR = vars.TMPDIR, YMIR_STATE_DIR = state, PATH = PATH,
+      GIT_CONFIG_NOSYSTEM = "1", TERM = "xterm-256color" },
   })
   if not h then return check("tui: starts in a pseudo terminal", false, err) end
   local function shot() return "\n" .. h:screen() end
@@ -281,26 +352,42 @@ local function gui_runs(vars)
 end
 
 local function body()
-  for _, dir in ipairs({ home, state, project, path.join(root, "tmp") }) do assert(fs.mkdir(dir)) end
+  claim_root()
+  home = mkdir(path.join(root, "home"))
+  state = mkdir(path.join(root, "state"))
+  project = mkdir(path.join(root, "proj"))
+  local vars = { HOME = home, TMPDIR = mkdir(path.join(root, "tmp")), YMIR_STATE_DIR = state }
+  local git = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+    { cwd = project, timeout = 10 })
+  assert(git.ok, "git init: " .. tostring(git.stderr))
+  local marker = path.join(project, ".git")
+  assert(physical(marker) == marker, "refuse redirected Git directory")
+  local identity = line_of({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, project, vars)
+  assert(identity == project, "refuse project identity: " .. identity)
+  print("private smoke project: " .. identity)
   for name, text in pairs(FILES) do assert(fs.write(path.join(project, name), text)) end
   local entries = assert(fs.list(project))
   local marks = {}
-  for _, name in ipairs({ ".git", ".ymir", "AGENTS.md" }) do
+  for _, name in ipairs({ ".ymir", "AGENTS.md" }) do
     if fs.exists(path.join(project, name)) then marks[#marks + 1] = name end
   end
-  check("project: not git, no .ymir, no AGENTS.md", #marks == 0, "found " .. table.concat(marks, " "))
+  check("project: private Git repo, no .ymir, no AGENTS.md", #marks == 0, table.concat(marks, " "))
 
-  local vars = { HOME = home, TMPDIR = path.join(root, "tmp"), YMIR_STATE_DIR = state }
   local usage = tui_run(vars, { "-p" })
   check("usage: -p without a prompt exits 2", usage.exit == 2, "exit " .. exit_of(usage))
 
   local fake, url = spawn_ready(clean({ bin, "fake-provider", "--tool", MODEL_SCRIPT, "--tool-name", "codemode",
     "--tool-arg", "code", "--text", ANSWER }, vars), "^listening on (%S+)$", "the fake provider")
+  local digits = url:match("^http://127%.0%.0%.1:(%d+)/v1$")
+  local port = digits and #digits <= 5 and tonumber(digits)
+  assert(port and port >= 1 and port <= 65535, "refuse invalid loopback fake provider URL")
+  print("private smoke provider: " .. url .. " model=fake/m")
   vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS = url, "m"
   vars.YMIR_MODEL, vars.YMIR_TOOLS = "fake/m", "all"
   local _, socket = spawn_ready(clean({ bin, "--host", "--state", state, "--project", project }, vars),
     "^ready unix:(%S+)$", "the host")
-  check("host: listens where ymir-tui looks", socket:find(path.join(state, "run", "host"), 1, true), socket)
+  assert(socket == path.join(state, "run", "host", "server.sock"), "refuse host socket: " .. socket)
+  check("host: listens where ymir-tui looks", true)
 
   local prompt = "Read greet.py, change the greeting, run a command and answer."
   local started = time.clock()
@@ -362,6 +449,9 @@ end
 local ok, err = pcall(body)
 if not ok then check("setup", false, err) end
 for _, h in ipairs(handles) do h:kill() end
-fs.remove_tree(root)
+if root_id then
+  verify_owned()
+  assert(fs.remove_tree(root))
+end
 summary()
 os.exit(failed == 0 and 0 or 1)
