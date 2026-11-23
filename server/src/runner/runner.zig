@@ -266,7 +266,7 @@ pub const Options = struct {
     highlighter: ?*highlight.Highlighter = null,
     /// The grammar store of the session's tools (`x-ymir/grammars/*`); it outlives the runner.
     /// Null: no grammar counts as installed and `x-ymir/grammars/install` is unsupported.
-    grammars: ?*installer.Store = null,
+    grammars: ?*installer = null,
     /// The global state folder: an oracle's seed file goes in its `oracle` folder. Empty: no
     /// seed file, so a main session asks for no oracle.
     state_root: []const u8 = "",
@@ -501,7 +501,7 @@ pub const Runner = struct {
     finds: ?*finds_module.Finds = null,
     /// How an ended find wakes the loop (set by the process); none: the loop polls.
     find_wake: agent_module.Wake = .none,
-    grammar_store: ?*installer.Store = null,
+    grammar_store: ?*installer = null,
     /// The grammar census and installs, made at the first need; null: none yet.
     grammar_jobs: ?*grammar_jobs.Jobs = null,
 

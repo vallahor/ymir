@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
-const installer = @import("installer.zig");
+const Store = @import("installer.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const Stop = @import("../search/stop.zig");
@@ -72,7 +72,7 @@ pub const TreeFinder = struct {
     io: Io,
     line: line_finder.LineFinder = .{},
     /// Downloaded and user grammars; null: the built-ins only.
-    store: ?*installer.Store = null,
+    store: ?*Store = null,
     mutex: Io.Mutex = .init,
     compiled: [QUERIES_MAX]Compiled = undefined,
     compiled_count: u32 = 0,

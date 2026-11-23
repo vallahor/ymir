@@ -15,7 +15,7 @@ const language_of = @import("../scout/line_finder.zig").language_of;
 const grammars = @import("../syntax/grammars.zig");
 const languages = @import("../settings/languages.zig");
 const lsp_config = @import("../lsp/config.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const description = @import("description.zig");
 
 /// Listed files read at most.
@@ -104,7 +104,7 @@ pub const SystemProbe = struct {
     scratch: std.heap.ArenaAllocator,
     /// The grammar store: its user grammars cover their types too. Null: the built-in and
     /// pinned grammars only.
-    store: ?*installer.Store = null,
+    store: ?*Store = null,
 
     pub fn init(gpa: Allocator, io: Io, table: *const languages.Table, path_env: []const u8) SystemProbe {
         return .{ .io = io, .table = table, .path_env = path_env, .scratch = .init(gpa) };

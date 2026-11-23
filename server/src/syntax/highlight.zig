@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
-const installer = @import("installer.zig");
+const Store = @import("installer.zig");
 const protocol = @import("../wire/protocol.zig");
 const pike = @import("../regex/pike.zig");
 
@@ -138,12 +138,12 @@ pub const Highlighter = struct {
     io: Io,
     arena: std.heap.ArenaAllocator,
     /// Downloaded and user grammars already in the store; null: the built-ins only.
-    store: ?*installer.Store = null,
+    store: ?*Store = null,
     mutex: Io.Mutex = .init,
     compiled: [QUERIES_MAX]Compiled = undefined,
     compiled_count: u32 = 0,
 
-    pub fn init(gpa: Allocator, io: Io, store: ?*installer.Store) Highlighter {
+    pub fn init(gpa: Allocator, io: Io, store: ?*Store) Highlighter {
         return .{ .io = io, .arena = .init(gpa), .store = store };
     }
 

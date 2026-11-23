@@ -26,7 +26,7 @@ const description = @import("../codemode/description.zig");
 const InstallTools = @import("../syntax/install_tools.zig").InstallTools;
 const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
 const scout_tool = @import("../scout/tool.zig");
 const scout_store = @import("../scout/store.zig");
@@ -100,7 +100,7 @@ pub const SessionCatalog = struct {
     io: Io,
     harness: *Harness,
     install: InstallTools,
-    store: installer.Store,
+    store: Store,
     trees: TreeFinder,
     root_dir: Io.Dir,
     disk: DiskTree,

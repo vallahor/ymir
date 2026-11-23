@@ -10,7 +10,7 @@ const Searcher = @import("../search/backends.zig");
 const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 const symbols = @import("symbols.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
 
 /// The most finds that run at once; one more is refused as overloaded.
@@ -72,7 +72,7 @@ pub const Finds = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         searcher: ?*Searcher,
-        store: ?*installer.Store,
+        store: ?*Store,
         root: []const u8,
     ) error{OutOfMemory}!*Finds {
         assert(root.len > 0);

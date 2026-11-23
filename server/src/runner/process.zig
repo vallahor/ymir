@@ -63,7 +63,7 @@ const prices = @import("../spend/prices.zig");
 const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig").AgentTool;
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const plugin = @import("../plugin/root.zig");
@@ -1266,7 +1266,7 @@ fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provide
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
 /// first, then puts both in force. The agent sends the new block as a notice.
 /// The Install notice: each pinned grammar a tool found missing since the last pass, once.
-fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *installer.Store) !void {
+fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *Store) !void {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     for (try grammars.take_missing(scratch.allocator())) |missing| {
@@ -1328,7 +1328,7 @@ const PolicyFeed = struct {
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
     claude: ?*claude_module.ClaudeAgent = null,
     /// The grammar store: it gets the new `auto_download`.
-    grammars: ?*installer.Store = null,
+    grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
     /// grep's and find's backends: they get the new `search` order.

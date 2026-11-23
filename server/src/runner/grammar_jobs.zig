@@ -7,7 +7,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const grammars = @import("../syntax/grammars.zig");
-const installer = @import("../syntax/installer.zig");
+const Store = @import("../syntax/installer.zig");
 const census_module = @import("../syntax/census.zig");
 const harness_files = @import("../harness/files.zig");
 const Searcher = @import("../search/backends.zig");
@@ -33,7 +33,7 @@ pub const Jobs = struct {
     io: std.Io,
     searcher: ?*Searcher,
     /// Null: every pinned grammar counts as missing and nothing installs.
-    store: ?*installer.Store,
+    store: ?*Store,
     /// The project folder; owned.
     root: []const u8,
     wake: Wake,
@@ -63,7 +63,7 @@ pub const Jobs = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         searcher: ?*Searcher,
-        store: ?*installer.Store,
+        store: ?*Store,
         root: []const u8,
         wake: Wake,
     ) error{OutOfMemory}!*Jobs {
