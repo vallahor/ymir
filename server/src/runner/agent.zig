@@ -219,7 +219,8 @@ pub const RewindCatalog = struct {
         stop: *const std.atomic.Value(bool),
     };
     const Pending = struct { name: rewind_module.Name, args: []const u8 };
-    const OWNER_BIT: u32 = 1 << 31;
+    // Bits 26 through 31 belong to the session catalog layers below this one.
+    const OWNER_BIT: u32 = 1 << 25;
     const OWNER_ID: catalog_module.CallId = @fromBackingInt(OWNER_BIT);
     const TOOLS = build: {
         var entries: [rewind_module.SCHEMAS.len]catalog_module.Tool = undefined;
