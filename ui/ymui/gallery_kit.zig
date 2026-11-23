@@ -1102,6 +1102,16 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         defer popover.hover_card_end(ctx);
         _ = try element.label(ctx, @src(), "Move onto the card to keep it open.", .{});
     }
+    const tooltip = @import("tooltip.zig");
+    const shortcut_anchor = try element.label(ctx, @src(), "Hover for a shortcut", .{
+        .tag = "overlay_shortcut_anchor",
+        .color = .accent,
+        .wrap = .none,
+    });
+    const apple = @import("builtin").os.tag == .macos;
+    try tooltip.request_with(ctx, shortcut_anchor, "Copy selection", .{
+        .shortcut = .{ .codepoint = 'c', .mods = .{ .super = apple, .ctrl = !apple } },
+    });
 }
 
 fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
