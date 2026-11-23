@@ -15,6 +15,7 @@ const Scheduler = @import("scheduler.zig");
 const cleanup = @import("cleanup.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const red_green = @import("red_green.zig");
 
 const Run = run_module.Run;
 const Db = db_module.Db;
@@ -66,6 +67,7 @@ pub const Request = struct {
     review: []const u8 = "",
     /// report: the git facts of the sender's checkout; null: none were read.
     git: ?git_facts.GitFacts = null,
+    red_green: ?red_green.Report = null,
     /// model: the new provider/id and effort; absent fields leave the run's picks alone.
     model: []const u8 = "",
     thinking: ?ThinkingLevel = null,
@@ -264,6 +266,10 @@ fn handle(
                 .status = status,
                 .review = request.review,
                 .git = git,
+                .red_green = if (request.red_green) |report|
+                    try std.json.Stringify.valueAlloc(arena, report, .{})
+                else
+                    "",
             } });
             return .{ .ok = true, .id = sender };
         },

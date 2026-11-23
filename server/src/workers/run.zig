@@ -696,6 +696,8 @@ pub const Run = struct {
     /// The git facts of the checkout at the current report (`git_facts.GitFacts` as JSON);
     /// empty: none.
     report_git: []const u8 = "",
+    /// The current report line and red-green evidence (`red_green.Report` as JSON).
+    report_red_green: []const u8 = "",
 
     const INFO = @typeInfo(Run).@"struct";
 

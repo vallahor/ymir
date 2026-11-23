@@ -30,6 +30,8 @@ const ask_card_module = @import("ask_card.zig");
 const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
+const red_green = @import("../workers/red_green.zig");
+const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const agent_module = @import("agent.zig");
 
@@ -56,6 +58,7 @@ risk: risk_review.Settings = .{},
 /// The worker's agent: with `review_model` unset, its model and the models it lists pick
 /// the reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
 agent: ?agent_module.Agent = null,
+red_green_runtime: ?red_green_run.Runtime = null,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -162,7 +165,7 @@ pub fn catalog(
 
 /// The codemode coordination helpers (claim{}, ...) of this caller.
 pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
-    return .{ .context = coordination, .call = helper_call };
+    return .{ .context = coordination, .call = helper_call, .test_record = record_test };
 }
 
 fn helper_call(
@@ -199,7 +202,7 @@ fn helper_call(
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
         .workers => coordination.worker_facts(arena, .workers, args_json),
-        .done => coordination.done(arena, args_json),
+        .done => coordination.done(arena, args_json, stop),
         .decide => coordination.decide(arena, args_json),
         .decisions => coordination.decisions(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
@@ -1352,7 +1355,7 @@ const DoneArgs = struct { status: []const u8 = "", summary: []const u8 = "", tex
     "",
     checks: ?std.json.Value = null, issues: ?std.json.Value =
         null,
-    not_checked: ?std.json.Value = null };
+    not_checked: ?std.json.Value = null, red_green: ?std.json.Value = null };
 const ResultCheck = struct { cmd: []const u8, exit: i64 };
 
 /// done{status, summary, checks?, issues?, not_checked?}: a worker run's result. The
@@ -1363,6 +1366,7 @@ fn done(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     switch (coordination.coordinator.caller.role) {
         .main, .oracle => return .{
@@ -1419,6 +1423,10 @@ fn done(
             .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
         }
     }
+    const named = switch (try red_green.names(arena, args.red_green, RESULT_LIST_MAX)) {
+        .tests => |tests| tests,
+        .why => |why| return refused(arena, "{s} Form: {s}", .{ why, REPORT_FORM }),
+    };
     const git = try coordination.git_read(arena);
     const no_changes = if (git) |facts| facts.no_changes() else false;
     if (status == .pass) {
@@ -1437,13 +1445,15 @@ fn done(
                 check.exit,
             });
     }
-    const line = try result_line(arena, status, summary, checks.items, lists[0].len, git);
+    const evidence = try coordination.report_evidence(arena, named, stop);
+    const line = try result_line(arena, status, summary, checks.items, lists[0].len, git, evidence);
     const risk = if (no_changes) "" else try coordination.risk_classify(arena, line, summary);
     const reply = request(coordination, arena, .{
         .kind = .report,
         .status = status,
         .review = risk,
         .git = git,
+        .red_green = if (evidence.len > 0) .{ .line = line, .evidence = evidence } else null,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refused(
@@ -1466,7 +1476,93 @@ fn done(
         .git = git,
         .line = line,
         .text = line,
+        .red_green = evidence,
     }, .{}) };
+}
+
+fn record_test(
+    context: *anyopaque,
+    arena: Allocator,
+    report: red_green.Record,
+) Allocator.Error!void {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const caller = coordination.coordinator.caller;
+    if (caller.role == .main or caller.role == .oracle) return;
+    const checkout = try coordination.evidence_checkout(arena);
+    var record = report;
+    record.state = try red_green.tree_state(arena, coordination.io, checkout.path);
+    red_green.save(coordination.db, arena, caller.id, coordination.clock.wall_ms(), record) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.log.warn("workers: test evidence was not saved: {t}", .{err}),
+    };
+}
+
+const EvidenceCheckout = struct { path: []const u8, base: []const u8 = "" };
+
+fn evidence_checkout(coordination: *Coordination, arena: Allocator) Allocator.Error!EvidenceCheckout {
+    const caller = coordination.coordinator.caller;
+    return checkout_read(coordination.db, arena, caller.id, caller.cwd) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .path = caller.cwd },
+    };
+}
+
+fn checkout_read(db: db_module.Db, arena: Allocator, id: []const u8, cwd: []const u8) !EvidenceCheckout {
+    var row = try db.prepare("SELECT json_extract(data, '$.wt_path'), " ++
+        "json_extract(data, '$.wt_base') FROM run WHERE id = ?1");
+    defer row.finalize();
+    try row.bind_text(1, id);
+    if (!try row.step()) return .{ .path = cwd };
+    const path = row.column_text(0);
+    return .{
+        .path = if (path.len == 0) cwd else try arena.dupe(u8, path),
+        .base = try arena.dupe(u8, row.column_text(1)),
+    };
+}
+
+fn report_evidence(
+    coordination: *Coordination,
+    arena: Allocator,
+    named: []const red_green.Named,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error![]const red_green.Evidence {
+    if (named.len == 0) return &.{};
+    const io = coordination.io;
+    const records = red_green.read(coordination.db, arena, coordination.coordinator.caller.id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &.{},
+    };
+    const checkout = try coordination.evidence_checkout(arena);
+    const now = try red_green.tree_state(arena, io, checkout.path);
+    const started = std.Io.Timestamp.now(io, .awake);
+    const evidence = try arena.alloc(red_green.Evidence, named.len);
+    var runs: u32 = 0;
+    for (named, evidence) |test_name, *item| switch (try red_green.history(arena, records, test_name, now)) {
+        .verified => |detail| item.* = .{ .@"test" = test_name.@"test", .verdict = .verified, .how = .history, .detail = detail },
+        .missing => |history| {
+            const result: red_green_run.Result = if (runs >= red_green.RUN_MAX) .{
+                .detail = "at most 3 tests are run per report{}",
+            } else run: {
+                runs += 1;
+                break :run try red_green_run.verify(arena, io, coordination.red_green_runtime, .{
+                    .cwd = checkout.path,
+                    .base = checkout.base,
+                    .test_name = test_name,
+                    .records = records,
+                    .now = now,
+                    .started = started,
+                    .stop = stop,
+                });
+            };
+            item.* = .{
+                .@"test" = test_name.@"test",
+                .verdict = result.verdict,
+                .how = .base_run,
+                .detail = try std.mem.concat(arena, u8, &.{ history, "; ", result.detail }),
+            };
+        },
+    };
+    return evidence;
 }
 
 /// The pending risk review of a worker's done{} as JSON; empty: none (the setting is off,
@@ -1744,6 +1840,7 @@ fn result_line(
     checks: []const ResultCheck,
     issues: usize,
     git: ?git_facts.GitFacts,
+    evidence: []const red_green.Evidence,
 ) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -1770,6 +1867,7 @@ fn result_line(
     ) catch return error.OutOfMemory;
     const dirty = if (git) |facts| facts.dirty orelse 0 else 0;
     if (dirty > 0) w.writeAll(" · uncommitted") catch return error.OutOfMemory;
+    red_green.write_result_line(w, evidence) catch return error.OutOfMemory;
     if (status == .blocked and summary.len > 0) {
         var first = summary[0 .. std.mem.findScalar(u8, summary, '\n') orelse summary.len];
         if (first.len > 120) {
@@ -2799,7 +2897,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     try testing.expectEqual(.worker_start, stored.thinking_from);
 }
 
-test "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice" {
+test "runner coordination: done{} gives git facts and red-green evidence to the model" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -2841,6 +2939,7 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
         try run.set(gpa, "parent", "sup:s_1");
         try run.set(gpa, "task", "work");
         try run.set(gpa, "wt_path", tree);
+        try run.set(gpa, "wt_base", "main");
         break :draft run;
     };
     const c = try host.scheduler.start(draft);
@@ -2888,21 +2987,185 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
     const kept = try std.json.parseFromSliceLeaky(git_facts.GitFacts, arena, run.report_git, .{});
     try testing.expectEqual(2, kept.ahead.?);
     try testing.expectEqual(1, kept.dirty.?);
-    const sql = "SELECT json_extract(data, '$.report_git') FROM run WHERE id = 'yw_c'";
-    var statement = try host.db.prepare(sql);
-    defer statement.finalize();
-    try testing.expect(try statement.step());
-    try testing.expectEqualStrings(run.report_git, statement.column_text(0));
+    {
+        const sql = "SELECT json_extract(data, '$.report_git') FROM run WHERE id = 'yw_c'";
+        var statement = try host.db.prepare(sql);
+        defer statement.finalize();
+        try testing.expect(try statement.step());
+        try testing.expectEqualStrings(run.report_git, statement.column_text(0));
+    }
 
-    // The end notice to the parent names them.
+    var shell: ReportHarness = undefined;
+    var provider_catalog: ReportCatalog = undefined;
+    try test_report_catalog(&coordination, arena, &tmp, tree, &shell, &provider_catalog);
+    defer shell.deinit();
+    defer provider_catalog.deinit();
+    const provider_tool = &provider_catalog.codemode;
+    const history = try test_record_runs(provider_tool, arena, &tmp, tree, &stop);
+    const invalid = try call_codemode(provider_tool, arena, &stop,
+        \\done{status="issues",red_green={4}}
+    );
+    try testing.expect(invalid.is_error);
+    try testing.expect(std.mem.find(u8, invalid.text,
+        \\report{}: red_green holds test names, as red_green={"pkg.test_name"} (or {name="test", package="pkg"}). Form:
+    ++ " " ++ REPORT_FORM) != null);
+
+    const before_trees = (try risk_review.git(arena, io, tree, &.{ "worktree", "list", "--porcelain" })) orelse
+        return error.GitFailed;
+    host.stop.store(false, .release);
+    const report_thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    const report = filed: {
+        defer {
+            host.stop.store(true, .release);
+            report_thread.join();
+        }
+        break :filed try call_codemode(provider_tool, arena, &stop,
+            \\done{status="issues", red_green={"pkg.regression", {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
+        );
+    };
+    errdefer std.debug.print("report receiver: {s}\n", .{report.text});
+    try testing.expect(!report.is_error);
+    const want = try arena.print("issues · {s} · no checks · uncommitted · red_green: 2 verified, 2 not_red_at_base, 1 could_not_run", .{history.head});
+    try expect_result_line(report.text, try arena.print("report filed: {s}", .{want}));
+
+    const after_trees = (try risk_review.git(arena, io, tree, &.{ "worktree", "list", "--porcelain" })) orelse
+        return error.GitFailed;
+    try testing.expectEqualStrings(before_trees, after_trees);
+
     try host.scheduler.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "all done" } } });
-    const mails = try db_module.mail_take(host.db, gpa, "sup:s_1", 10);
-    defer db_module.Mail.free_all(gpa, mails);
-    try testing.expectEqual(1, mails.len);
-    const git_line = "\nGit: branch ymir/w · head {s} · 2 ahead, 0 behind main · " ++
-        "1 uncommitted file";
-    const want = try arena.print(git_line, .{short});
-    try testing.expect(std.mem.find(u8, mails[0].text, want) != null);
+    var supervisor: Coordination = undefined;
+    try supervisor.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = tree, .policy = "", .role = .main },
+    });
+    defer supervisor.deinit();
+    provider_tool.coordination = supervisor.helpers();
+    const mail = try call_codemode(provider_tool, arena, &stop,
+        \\text(wait{mail=true,seconds=1})
+    );
+    try testing.expect(!mail.is_error);
+    const want_notice = try arena.print(
+        \\Git: branch ymir/w · head {s} · 3 ahead, 0 behind main · 2 uncommitted files
+        \\Result: {s}
+        \\Red-green: pkg.regression: verified (history: red at {s} (uncommitted edits), green at {s} (uncommitted edits); the code changed since)
+        \\Red-green: pkg.recorded: not_red_at_base (base_run: a red run recorded, no green run after an edit; passes at base {s} with the head's 1 test file(s): it proves nothing)
+        \\Red-green: pkg.new: verified (base_run: no red run recorded; fails at base {s} (pkg.new); passes at head {s})
+        \\Red-green: pkg.other: not_red_at_base (base_run: no red run recorded; passes at base {s} with the head's 1 test file(s): it proves nothing)
+        \\Red-green: pkg.limit: could_not_run (base_run: no red run recorded; at most 3 tests are run per report{{}})
+    , .{ history.head, want, history.head, history.head, history.base, history.base, history.head, history.base });
+    if (std.mem.find(u8, mail.text, want_notice) == null) {
+        std.debug.print("missing notice:\n{s}\nresult:\n{s}\n", .{ want_notice, mail.text });
+        return error.MissingResultLine;
+    }
+}
+
+const ReportHarness = @import("../harness/harness.zig");
+const ReportTool = @import("../codemode/agent_tool.zig");
+const ReportCatalog = @import("session_catalog.zig").SessionCatalog;
+
+fn call_codemode(tool: *ReportTool, arena: Allocator, stop: *const std.atomic.Value(bool), code: []const u8) !@import("../agent/tools.zig").Result {
+    return tool.tools().run(arena, .{
+        .id = "test-call",
+        .name = "codemode",
+        .args_json = try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{}),
+    }, stop);
+}
+
+fn expect_result_line(text: []const u8, want: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.eql(u8, line, want)) return;
+    std.debug.print("missing line: {s}\nresult:\n{s}\n", .{ want, text });
+    return error.MissingResultLine;
+}
+
+fn test_report_catalog(
+    coordination: *Coordination,
+    arena: Allocator,
+    tmp: *testing.TmpDir,
+    tree: []const u8,
+    harness: *ReportHarness,
+    session_catalog: *ReportCatalog,
+) !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const spill = try std.fs.path.join(arena, &.{ home, "spill" });
+    const guard: @import("../sandbox/guard.zig").Guard = .{ .kind = .passthrough, .available = false };
+    const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin", try arena.print("HOME={s}", .{home}) });
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = coordination.clock,
+        .guard = guard,
+        .profiles = &.{null},
+        .root = tree,
+        .home = home,
+        .env = env,
+        .spill_dir = spill,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    errdefer harness.deinit();
+    harness.checks = .{ .io = io, .runners = &.{.{
+        .id = "tests",
+        .run = &.{ "bash", "tests/check", "{names}" },
+        .format = "tap",
+    }} };
+    const mcp_set = try arena.create(@import("../mcp/tools.zig").Set);
+    mcp_set.* = try .build(arena, @import("../harness/agent_tools.zig").of(harness), &.{});
+    try session_catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = coordination.clock,
+        .harness = harness,
+        .mcp_set = mcp_set,
+        .gate = .none,
+        .root = tree,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
+        .env = env,
+        .path_env = "/usr/bin:/bin",
+        .guard = guard,
+        .profile = null,
+        .session = "s_c",
+        .coordination = coordination,
+        .stream_mode = .off,
+        .checks = harness.checks,
+    });
+}
+
+fn test_record_runs(tool: *ReportTool, arena: Allocator, tmp: *testing.TmpDir, tree: []const u8, stop: *const std.atomic.Value(bool)) !struct { head: []const u8, base: []const u8 } {
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "repo/wt/tests");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/tests/check", .data =
+        \\case "$1" in
+        \\    pkg.regression) test "$(cat two.txt)" = fixed ;;
+        \\    pkg.recorded) test ! -f two.txt ;;
+        \\    pkg.new) test -f two.txt ;;
+        \\    *) true ;;
+        \\esac
+        \\rc=$?
+        \\if test "$rc" = 0; then printf 'ok 1 - %s\n' "$1"; else printf 'not ok 1 - %s\n' "$1"; fi
+        \\exit "$rc"
+    });
+    if (try risk_review.git(arena, io, tree, &.{ "add", "tests/check" }) == null) return error.GitFailed;
+    if (try risk_review.git(arena, io, tree, &.{ "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add test" }) == null) return error.GitFailed;
+    const head = std.mem.trim(u8, (try risk_review.git(arena, io, tree, &.{ "rev-parse", "HEAD" })) orelse return error.GitFailed, "\n");
+    const base = std.mem.trim(u8, (try risk_review.git(arena, io, tree, &.{ "rev-parse", "main" })) orelse return error.GitFailed, "\n");
+    const red_calls = try call_codemode(tool, arena, stop,
+        \\text(tests{names={"pkg.regression"}}.ok)
+        \\text(tests{names={"pkg.recorded"}}.ok)
+    );
+    try testing.expect(!red_calls.is_error);
+    try expect_result_line(red_calls.text, "false");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/two.txt", .data = "fixed\n" });
+    const green_call = try call_codemode(tool, arena, stop,
+        \\text(tests{names={"pkg.regression"}}.ok)
+    );
+    try testing.expect(!green_call.is_error);
+    try expect_result_line(green_call.text, "true");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/readme.md", .data = "edit since green\n" });
+    return .{ .head = git_facts.short(head), .base = git_facts.short(base) };
 }
 
 test "runner coordination: msg details with an unknown member still read" {

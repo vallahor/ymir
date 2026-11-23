@@ -60,6 +60,8 @@ const WORKSPACE_SYMBOLS_MAX: u32 = 50;
 const PROBE_ENTRIES_MAX: u32 = 2048;
 const PROBE_DEPTH_MAX: u32 = 2;
 const WORKSPACE_SYMBOL_METHOD = "workspace/symbol";
+const FOLDER_ENTRIES_MAX: u32 = 2048;
+const SymbolView = enum { document, folder_member };
 /// Hover text kept.
 const HOVER_BYTES_MAX: u32 = 8 * 1024;
 /// Documents one server has open at most; the oldest is closed past it.
@@ -112,11 +114,11 @@ const SYMBOL_KINDS = [_][]const u8{
     "object",
     "key",
     "null",
-    "enum_member",
+    "enum member",
     "struct",
     "event",
     "operator",
-    "type_parameter",
+    "type parameter",
 };
 /// LSP DiagnosticSeverity 1..4 by name.
 const SEVERITIES = [_][]const u8{ "error", "warning", "information", "hint" };
@@ -265,6 +267,28 @@ pub const Client = struct {
             arena,
             request.path,
         ) orelse return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
+        const io = client.options.io;
+        const stat = Io.Dir.cwd().statFile(io, absolute, .{}) catch null;
+        if (stat) |info| {
+            if (info.kind == .directory) {
+                if (request.kind == .symbols) return client.folder_outline(arena, table, absolute);
+                return .{ .text = try arena.print(
+                    "lsp: {s} is a folder: give a file (symbols takes a folder: the outline of its files)",
+                    .{request.path},
+                ), .failed = true };
+            }
+        }
+        return client.ask_file(arena, table, request, absolute, .document);
+    }
+
+    fn ask_file(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        absolute: []const u8,
+        view: SymbolView,
+    ) Allocator.Error!Answer {
         const data = Io.Dir.cwd().readFileAlloc(
             client.options.io,
             absolute,
@@ -272,6 +296,7 @@ pub const Client = struct {
             .limited(FILE_BYTES_MAX),
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => return client.no_file(arena, absolute),
             error.StreamTooLong => return fail(
                 arena,
                 "lsp: {s} is over {d} bytes",
@@ -326,6 +351,7 @@ pub const Client = struct {
             request,
             absolute,
             data,
+            view,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Closed, error.Timeout, error.BadMessage => |broken_err| {
@@ -343,6 +369,101 @@ pub const Client = struct {
         return answer;
     }
 
+    fn no_file(client: *Client, arena: Allocator, absolute: []const u8) Allocator.Error!Answer {
+        return .{ .text = try arena.print(
+            "lsp: no file {s}. Do not guess paths: symbols path=<folder> outlines a folder, " ++
+                "symbols query=<name> searches the project.",
+            .{client.shown_path(absolute)},
+        ), .failed = true };
+    }
+
+    fn folder_outline(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        folder: []const u8,
+    ) Allocator.Error!Answer {
+        const shown = client.shown_path(folder);
+        const io = client.options.io;
+        const dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch
+            return unreadable_folder(arena, shown);
+        defer dir.close(io);
+        const Entry = struct {
+            name: []const u8,
+            is_folder: bool,
+
+            fn less(_: void, a: @This(), b: @This()) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        };
+        var entries: std.ArrayList(Entry) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(client.options.gpa);
+        defer scratch.deinit();
+        var iterator = dir.iterate();
+        for (0..FOLDER_ENTRIES_MAX) |_| {
+            const entry = (iterator.next(io) catch return unreadable_folder(arena, shown)) orelse break;
+            switch (entry.kind) {
+                .directory => if (std.mem.startsWith(u8, entry.name, ".")) continue,
+                .file => {},
+                else => continue,
+            }
+            try entries.append(arena, .{
+                .name = try arena.dupe(u8, entry.name),
+                .is_folder = entry.kind == .directory,
+            });
+        }
+        std.mem.sort(Entry, entries.items, {}, Entry.less);
+        var out: std.ArrayList(u8) = .empty;
+        var items: std.ArrayList(Item) = .empty;
+        var subfolders: std.ArrayList([]const u8) = .empty;
+        var files: u32 = 0;
+        var cut = false;
+        for (entries.items) |entry| {
+            if (entry.is_folder) {
+                try subfolders.append(arena, entry.name);
+                continue;
+            }
+            _ = scratch.reset(.retain_capacity);
+            const file_arena = scratch.allocator();
+            const absolute = try std.fs.path.join(file_arena, &.{ folder, entry.name });
+            const answer = try client.ask_file(file_arena, table, .{
+                .kind = .symbols,
+                .path = client.shown_path(absolute),
+            }, absolute, .folder_member);
+            if (answer.failed or answer.source != .server) continue;
+            files += 1;
+            const count = @min(answer.items.len, ROWS_MAX - items.items.len);
+            for (answer.items[0..count]) |item| {
+                try write_item(arena, &out, item);
+                try items.append(arena, .{
+                    .path = try arena.dupe(u8, item.path),
+                    .line = item.line,
+                    .text = try arena.dupe(u8, item.text),
+                });
+            }
+            if (answer.truncated or count < answer.items.len) {
+                cut = true;
+                try out.appendSlice(arena, "… (more: ask for one file)\n");
+            }
+        }
+        if (subfolders.items.len > 0) {
+            const names = try std.mem.join(arena, ", ", subfolders.items);
+            try out.print(arena, "(subfolders: {s})\n", .{names});
+        } else if (files == 0) {
+            try out.print(arena, "No source files with a language server in {s}.", .{shown});
+        }
+        return .{
+            .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+            .items = items.items,
+            .source = .server,
+            .truncated = cut,
+        };
+    }
+
+    fn unreadable_folder(arena: Allocator, shown: []const u8) Allocator.Error!Answer {
+        return .{ .text = try arena.print("lsp: cannot read the folder {s}", .{shown}), .failed = true };
+    }
+
     fn ask_workspace(
         client: *Client,
         arena: Allocator,
@@ -352,6 +473,7 @@ pub const Client = struct {
         const absolute = try client.resolve(arena, request.path) orelse
             return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
         const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
+        if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
         const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
         const probe = if (use_workspace) probe: {
             var count: u32 = 0;
@@ -583,6 +705,7 @@ pub const Client = struct {
         request: Request,
         absolute: []const u8,
         data: []const u8,
+        view: SymbolView,
     ) (Allocator.Error || Broken)!Answer {
         const deadline = client.options.clock.monotonic_ns() +| capped(
             client.options.request_ns,
@@ -613,7 +736,7 @@ pub const Client = struct {
                     params,
                     deadline,
                 );
-                try rows.symbols(shown, result);
+                return rows.symbols(shown, request.path, result, view);
             },
             .definition, .references, .hover => {
                 const position = position_of(
@@ -822,8 +945,11 @@ pub const Client = struct {
     /// The workspace-relative path when inside, else the absolute one.
     fn shown_path(client: *Client, absolute: []const u8) []const u8 {
         const workspace = client.options.workspace;
-        if (absolute.len > workspace.len and inside(absolute, workspace))
-            return absolute[workspace.len + 1 ..];
+        if (inside(absolute, workspace)) {
+            if (absolute.len == workspace.len) return ".";
+            const separator: usize = if (std.fs.path.isSep(workspace[workspace.len - 1])) 0 else 1;
+            return absolute[workspace.len + separator ..];
+        }
         return absolute;
     }
 
@@ -1051,6 +1177,10 @@ pub const Client = struct {
         why: []const u8,
     ) Allocator.Error!Answer {
         const shown = client.shown_path(absolute);
+        if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
+            if (try outline_fallback(arena, request, absolute, shown, data, why)) |answer|
+                return answer;
+        }
         const finder = client.options.fallback orelse return .{ .text = try arena.print(
             "lsp: {s}; no definition finder answers.\n",
             .{why},
@@ -1496,10 +1626,9 @@ const Rows = struct {
         const workspace = rows.client.options.workspace;
         const list: []const JsonValue = if (result == .array) result.array.items else &.{};
         for (list) |symbol| {
-            const location = field(symbol, "location") orelse continue;
-            const uri = field(location, "uri") orelse continue;
-            if (uri != .string) continue;
-            const decoded = try path_of(arena, uri.string);
+            const location = field(symbol, "location") orelse .null;
+            const uri = field(location, "uri") orelse .null;
+            const decoded = if (uri == .string) try path_of(arena, uri.string) else null;
             if (decoded == null or !std.fs.path.isAbsolute(decoded.?)) {
                 outside += 1;
                 continue;
@@ -1520,7 +1649,7 @@ const Rows = struct {
                 .path = path,
                 .line = line,
                 .rank = WorkspaceHit.rank_of(last_part(name.string), query),
-                .kind = if (kind > 0 and kind <= SYMBOL_KINDS.len) SYMBOL_KINDS[kind - 1] else "?",
+                .kind = symbol_kind_name(kind),
             });
         }
         if (hits.items.len == 0) return .{
@@ -1542,6 +1671,10 @@ const Rows = struct {
             if (text.len > 0) try out.print(arena, ": {s}", .{text});
             try out.append(arena, '\n');
         }
+        if (shown < hits.items.len)
+            try out.print(arena, "… {d} more (a longer query narrows them)\n", .{hits.items.len - shown});
+        if (outside > 0)
+            try out.print(arena, "({d} outside the project left out)\n", .{outside});
         return .{
             .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
             .items = rows.items.items,
@@ -1551,11 +1684,19 @@ const Rows = struct {
     }
 
     /// DocumentSymbol[] (nested, walked with a bounded stack) or SymbolInformation[].
-    fn symbols(rows: *Rows, path: []const u8, result: JsonValue) Allocator.Error!void {
-        if (result != .array) return;
+    fn symbols(
+        rows: *Rows,
+        path: []const u8,
+        requested_path: []const u8,
+        result: JsonValue,
+        view: SymbolView,
+    ) Allocator.Error!Answer {
+        const arena = rows.arena;
+        var out: std.ArrayList(u8) = .empty;
         const Frame = struct { list: []const JsonValue, next: usize, depth: u32 };
         var stack: std.ArrayList(Frame) = .empty;
-        try stack.append(rows.arena, .{ .list = result.array.items, .next = 0, .depth = 0 });
+        if (result == .array)
+            try stack.append(arena, .{ .list = result.array.items, .next = 0, .depth = 0 });
         while (stack.items.len > 0) {
             const top = &stack.items[stack.items.len - 1];
             if (top.next >= top.list.len) {
@@ -1567,23 +1708,29 @@ const Rows = struct {
             const depth = top.depth;
             const name = field(symbol, "name") orelse continue;
             if (name != .string) continue;
-            const kind = integer_of(field(symbol, "kind")) orelse 0;
-            const kind_name = if (kind >= 1 and kind <= SYMBOL_KINDS.len)
-                SYMBOL_KINDS[kind - 1]
-            else
-                "symbol";
-            const range = field(symbol, "range") orelse if (field(symbol, "location")) |location|
-                field(location, "range")
-            else
-                null;
-            const start = start_of(range) orelse continue;
-            const last = (end_line_of(range) orelse start.line) + 1;
-            const indent = try rows.arena.alloc(u8, depth * 2);
-            @memset(indent, ' ');
-            try rows.add(.{ .path = path, .line = start.line + 1, .text = try rows.arena.print(
-                "{s}{s} {s} lines {d}-{d}",
-                .{ indent, kind_name, name.string, start.line + 1, last },
-            ) });
+            if (rows.items.items.len >= ROWS_MAX) {
+                rows.cut = true;
+                break;
+            }
+            const kind = symbol_kind_name(integer_of(field(symbol, "kind")) orelse 0);
+            const full = field(symbol, "range");
+            const range = field(symbol, "selectionRange") orelse full orelse
+                if (field(symbol, "location")) |location| field(location, "range") else null;
+            const start = field(range orelse continue, "start") orelse continue;
+            const line = (integer_of(field(start, "line")) orelse continue) +| 1;
+            const last = (end_line_of(full) orelse 0) +| 1;
+            const text = switch (view) {
+                .folder_member => text: {
+                    assert(rows.files.items.len == 1);
+                    const source = source_line(rows.files.items[0].line_at(line));
+                    break :text if (source.len > 0) source else try arena.print("{s} ({s})", .{ name.string, kind });
+                },
+                .document => try outline_row(arena, depth, name.string, kind, line, last),
+            };
+            try rows.add(.{ .path = path, .line = line, .text = text });
+            if (view == .folder_member) continue;
+            try out.appendSlice(arena, text);
+            try out.append(arena, '\n');
             const children = field(symbol, "children") orelse continue;
             if (children != .array or children.array.items.len == 0) continue;
             if (depth + 1 >= SYMBOL_DEPTH_MAX) {
@@ -1595,6 +1742,14 @@ const Rows = struct {
                 .{ .list = children.array.items, .next = 0, .depth = depth + 1 },
             );
         }
+        if (view == .document and rows.items.items.len == 0)
+            try out.print(arena, "No symbols in {s}.", .{requested_path});
+        return .{
+            .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+            .source = .server,
+            .items = rows.items.items,
+            .truncated = rows.cut,
+        };
     }
 
     /// The diagnostics of one file, errors first then by line, DIAGNOSTICS_MAX at most.
@@ -1705,6 +1860,77 @@ const WorkspaceHit = struct {
         return @backingInt(a.rank) < @backingInt(b.rank);
     }
 };
+
+fn symbol_kind_name(kind: u32) []const u8 {
+    return if (kind > 0 and kind <= SYMBOL_KINDS.len) SYMBOL_KINDS[kind - 1] else "?";
+}
+
+fn outline_fallback(
+    arena: Allocator,
+    request: Request,
+    absolute: []const u8,
+    shown: []const u8,
+    data: []const u8,
+    why: []const u8,
+) Allocator.Error!?Answer {
+    const syntax = line_finder.syntax_of(absolute) orelse return null;
+    const definitions = try line_finder.defs(arena, syntax, data);
+    const lines = try line_finder.split_lines(arena, data);
+    const name = last_part(request.symbol);
+    var out: std.ArrayList(u8) = .empty;
+    var items: std.ArrayList(Item) = .empty;
+    var cut = false;
+    for (definitions) |definition| {
+        const raw = lines[definition.first - 1];
+        switch (request.kind) {
+            .symbols => {
+                if (definition.kind != .method and raw.len > 0 and
+                    (raw[0] == ' ' or raw[0] == '\t')) continue;
+            },
+            .definition => if (!std.mem.eql(u8, last_part(definition.name), name)) continue,
+            else => unreachable,
+        }
+        if (items.items.len == ROWS_MAX) {
+            cut = true;
+            try out.appendSlice(arena, "… (more: grep the name)\n");
+            break;
+        }
+        const text = switch (request.kind) {
+            .symbols => try outline_row(arena, 0, definition.name, @tagName(definition.kind), definition.first, definition.last),
+            .definition => std.mem.trim(u8, raw, &std.ascii.whitespace),
+            else => unreachable,
+        };
+        try items.append(arena, .{ .path = shown, .line = definition.first, .text = text });
+        if (request.kind == .definition) {
+            try out.print(arena, "{s}:{d}: {s}\n", .{ shown, definition.first, text });
+            try write_body(arena, &out, lines, shown, definition.first, definition.last, SHARED_BODY_LINES_MAX);
+        } else {
+            try out.appendSlice(arena, text);
+            try out.append(arena, '\n');
+        }
+    }
+    if (items.items.len == 0) return null;
+    return .{
+        .text = try arena.print("(no language server for {s}: declarations found by line)\n{s}", .{
+            std.fs.path.basename(absolute), std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+        }),
+        .items = items.items,
+        .truncated = cut,
+        .source = .finder,
+        .outcome = .unavailable,
+        .reason = why,
+    };
+}
+
+fn outline_row(arena: Allocator, depth: u32, name: []const u8, kind: []const u8, line: u32, last: u32) Allocator.Error![]const u8 {
+    assert(depth < SYMBOL_DEPTH_MAX);
+    const spaces: [SYMBOL_DEPTH_MAX * 2]u8 = @splat(' ');
+    const indent = spaces[0 .. depth * 2];
+    return if (last > line)
+        arena.print("{s}{s} ({s}) :{d}-{d}", .{ indent, name, kind, line, last })
+    else
+        arena.print("{s}{s} ({s}) :{d}", .{ indent, name, kind, line });
+}
 
 fn source_line(raw: []const u8) []const u8 {
     const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
