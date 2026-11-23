@@ -14,6 +14,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const sidebar = @import("sidebar.zig");
+const session_jump = @import("session_jump.zig");
 const tabs = @import("tabs.zig");
 const timeline_view = @import("timeline_view.zig");
 const markdown = @import("markdown.zig");
@@ -692,7 +693,7 @@ pub const App = struct {
             app.popup_style == .modal and !app.modal_shown;
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
-            if (app.focus == .sidebar) try app.take_keys(ctx);
+            try app.take_keys(ctx);
         } else if (card_row) |row| {
             const view = app.timeline.row(row);
             if (app.card.take_keys(ctx, view)) |answer| app.ask(.{ .respond = answer });
@@ -1402,6 +1403,17 @@ pub const App = struct {
                     continue;
                 }
             }
+            if (session_jump.binding(key)) |jump| {
+                ctx.handle(event, @src());
+                if (app.intent != .none) continue;
+                const index = jump.target(app) orelse continue;
+                if (app.is_current(index)) continue;
+                app.ask(.{ .open = index });
+                app.focus = .composer;
+                continue;
+            }
+            // A worker accepts session jumps, not keys for Main's draft or timeline.
+            if (app.active_worker_tab() != null and pane != .sidebar) continue;
             const key_command = command_of(key, pane) orelse continue;
             ctx.handle(event, @src());
             switch (key_command) {
