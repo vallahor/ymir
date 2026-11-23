@@ -386,7 +386,8 @@ pub fn segmented(
         const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
         if (option_hit.clicked) selected.* = @intCast(index);
         const chosen = selected.* == index;
-        const look = element.resolve(ctx, .segment, .xs, option_hit.states(chosen, options.disabled));
+        const option_states = option_hit.states(chosen, options.disabled);
+        const look = element.resolve(ctx, .segment, .xs, option_states);
         try element.styled_open(ctx, option_id, look, .{
             .padding = if (pixel) .none else .xs,
             .padding_x = if (pixel) .row_gap else null,

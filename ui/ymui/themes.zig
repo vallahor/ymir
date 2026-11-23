@@ -197,26 +197,53 @@ fn with_alpha(color: Rgba, alpha: u8) Rgba {
     return result;
 }
 
+/// The colors that a theme family names. A null role takes a color made from the others.
+const BaseColors = struct {
+    none: Rgba,
+    background: Rgba,
+    surface: Rgba,
+    raised: Rgba,
+    border: Rgba,
+    text: Rgba,
+    muted: Rgba,
+    accent: Rgba,
+    focus: Rgba,
+    danger: Rgba,
+    success: Rgba,
+    warning: Rgba,
+    selection: Rgba,
+    text_selection: Rgba,
+    diff_add: Rgba,
+    diff_remove: Rgba,
+    hover: Rgba,
+    strong: Rgba,
+    faint: Rgba,
+    scrim: Rgba,
+    input: ?Rgba = null,
+    border_focus: ?Rgba = null,
+    faint_text: ?Rgba = null,
+};
+
 /// Fill the chrome roles from each family's palette once, not for each drawn element.
-fn semantic_colors(base: anytype) Colors {
+fn semantic_colors(base: BaseColors) Colors {
     @setEvalBranchQuota(10_000);
     const terminal = base.surface.a != 255;
     var colors: Colors = undefined;
     inline for (std.enums.values(ColorToken)) |token| {
-        const name = @tagName(token);
-        const color: Rgba = if (@hasField(@TypeOf(base), name))
-            @field(base, name)
-        else switch (token) {
+        const color: Rgba = switch (token) {
             .pane_border, .clear => .{},
-            .input => base.surface,
-            .faint_text => if (terminal) base.text else base.muted,
-            .border_focus => if (terminal) ANSI_16[7] else mix(base.border, base.text, 15),
+            .input => base.input orelse base.surface,
+            .faint_text => base.faint_text orelse if (terminal) base.text else base.muted,
+            .border_focus => base.border_focus orelse if (terminal)
+                ANSI_16[7]
+            else
+                mix(base.border, base.text, 15),
             .bubble => if (terminal) base.surface else mix(base.surface, base.text, 6),
             .code => if (terminal) base.surface else mix(base.surface, base.text, 4),
             .tab_hover => if (terminal) base.hover else mix(base.surface, base.text, 3),
             .off => if (terminal) base.faint else mix(base.surface, base.text, 56),
             .splitter => if (terminal) base.border else mix(base.surface, base.text, 28),
-            else => @compileError("missing color: " ++ name),
+            else => @field(base, @tagName(token)),
         };
         colors.set(token, color);
     }

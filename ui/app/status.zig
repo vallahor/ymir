@@ -474,13 +474,21 @@ pub const Status = struct {
                 .fill = .border,
                 .radius = .round,
             });
+            const fraction = @as(f32, @floatFromInt(percent)) / 100;
             _ = try ymui.box_begin(ctx, @src(), .{
                 .width = if (pixels) .{ .fixed = if (percent > 0)
-                    @min(meter_width, @max(height, meter_width * @as(f32, @floatFromInt(percent)) / 100))
+                    @min(meter_width, @max(height, meter_width * fraction))
                 else
-                    0 } else .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
+                    0 } else .{ .percent = fraction },
                 .height = .grow,
-                .fill = if (!pixels) .accent else if (percent < 70) .muted else if (percent < 90) .warning else .danger,
+                .fill = if (!pixels)
+                    .accent
+                else if (percent < 70)
+                    .muted
+                else if (percent < 90)
+                    .warning
+                else
+                    .danger,
                 .radius = .round,
             });
             ymui.box_end(ctx);

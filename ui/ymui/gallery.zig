@@ -96,7 +96,9 @@ pub const Gallery = struct {
         if (gallery.drag_demo) try gallery.drag_section(ctx);
         _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 36));
         if (try component.toggle(ctx, @src(), "Wrap lines", &gallery.wrap, .{ .tag = "wrap" })) gallery.act(.wrap);
-        if (try component.checkbox(ctx, @src(), "Compact", &gallery.compact, .{ .tag = "compact" })) gallery.act(.compact);
+        if (try component.checkbox(ctx, @src(), "Compact", &gallery.compact, .{
+            .tag = "compact",
+        })) gallery.act(.compact);
         component.row_end(ctx);
         if (try component.segmented(ctx, @src(), &modes, &gallery.mode, .{ .tag = "mode" })) gallery.act(.mode);
         try gallery.inputs(ctx);
@@ -188,7 +190,9 @@ pub const Gallery = struct {
                 gallery.modal_open = true;
                 gallery.act(.open_modal);
             }
-            if (try component.menu_item(ctx, @src(), "Drag and drop", "", .{ .tag = "show_drag" })) {
+            if (try component.menu_item(ctx, @src(), "Drag and drop", "", .{
+                .tag = "show_drag",
+            })) {
                 gallery.menu_open = false;
                 gallery.drag_demo = !gallery.drag_demo;
             }
@@ -219,8 +223,13 @@ pub const Gallery = struct {
             gallery.toast = true;
             gallery.act(.save);
         }
-        if (try element.button(ctx, @src(), "Cancel", .{ .tag = "cancel", .style = .subtle })) gallery.act(.cancel);
-        _ = try element.button(ctx, @src(), "Off", .{ .tag = "off", .style = .filled, .disabled = true });
+        if (try element.button(ctx, @src(), "Cancel", .{ .tag = "cancel", .style = .subtle }))
+            gallery.act(.cancel);
+        _ = try element.button(ctx, @src(), "Off", .{
+            .tag = "off",
+            .style = .filled,
+            .disabled = true,
+        });
         if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add" })) gallery.act(.add);
         component.row_end(ctx);
     }
@@ -256,7 +265,10 @@ pub const Gallery = struct {
 
     fn inputs(gallery: *Gallery, ctx: *Context) Error!void {
         var name: TextBuffer = .{ .bytes = &gallery.name_bytes, .len = gallery.name_len };
-        const typed = try text_input.text_input(ctx, @src(), &name, .{ .tag = "name", .placeholder = "Name" });
+        const typed = try text_input.text_input(ctx, @src(), &name, .{
+            .tag = "name",
+            .placeholder = "Name",
+        });
         gallery.name_len = name.len;
         if (typed.changed) gallery.act(.name);
         if (typed.submitted) gallery.act(.submit);
@@ -374,7 +386,8 @@ pub const Gallery = struct {
                 },
             });
             if (pixel) {
-                _ = try element.box_begin(ctx, @src(), toast_card.pixels(ctx, .none, .border_focus));
+                const saved_card = toast_card.pixels(ctx, .none, .border_focus);
+                _ = try element.box_begin(ctx, @src(), saved_card);
                 try toast_card.message(ctx, @src(), "Saved");
             } else {
                 _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });

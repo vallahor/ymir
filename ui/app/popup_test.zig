@@ -985,12 +985,14 @@ test "status More: the menu follows its opener and leaves status and prompt regi
         if (cmd.kind == .rectangle and baseline.contains(cmd.box.center()) and
             cmd.box.width == 24 and cmd.box.height == 4)
         {
-            try testing.expectEqual(screen.ctx.options.theme.rgba(.border), cmd.kind.rectangle.color);
+            const border = screen.ctx.options.theme.rgba(.border);
+            try testing.expectEqual(border, cmd.kind.rectangle.color);
             break;
         }
     } else return error.MissingWeeklyMeter;
     const row = screen.ctx.box_of(screen.app.status.row_id).?;
-    const x = std.math.clamp(opener.center().x - menu.width / 2, row.x, @max(row.x, row.x + row.width - menu.width));
+    const x_max = @max(row.x, row.x + row.width - menu.width);
+    const x = std.math.clamp(opener.center().x - menu.width / 2, row.x, x_max);
     try testing.expectApproxEqAbs(x, menu.x, 0.01);
     try testing.expectEqual(opener.y - 4, menu.y + menu.height);
     const tags = [_][]const u8{ "timeline", "status", "status_more", "status_skills", "prompt" };
@@ -1187,7 +1189,8 @@ fn more_composition(width: f32, density: f32) !void {
             const end = timeline.y + timeline.height;
             // The recorder supplies centered font boxes; a fractional line must not become
             // a second gap at the bottom of the timeline.
-            try testing.expectApproxEqAbs(prompt.y - cmd.box.y - cmd.box.height, cmd.box.y - end, 0.01);
+            const below = prompt.y - cmd.box.y - cmd.box.height;
+            try testing.expectApproxEqAbs(below, cmd.box.y - end, 0.01);
         }
         try testing.expect(cmd.box.x + cmd.box.width <= hit.x - 12 or
             cmd.box.x >= hit.x + hit.width + 12);
@@ -1220,7 +1223,11 @@ fn more_composition(width: f32, density: f32) !void {
         if (cmd.kind == .custom and cmd.kind.custom == .popup_shadow and
             std.meta.eql(cmd.box, bar)) break;
     } else return error.MissingBarShadow;
-    for ([_][]const u8{ "status_more_plugins", "status_more_payload", "status_more_profiler" }) |tag| {
+    for ([_][]const u8{
+        "status_more_plugins",
+        "status_more_payload",
+        "status_more_profiler",
+    }) |tag| {
         try screen.t.click_tag(ctx, tag);
         try screen.settle();
         try testing.expect(ctx.find_tag("status_more_menu") != null);
