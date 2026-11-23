@@ -358,6 +358,27 @@ fn expect_email_error_center(
     return error.LabelNotFound;
 }
 
+test "ymui gallery structure: split pane titles have the card inset" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var structure: ChatGallery = .{ .page = .structure };
+        _ = try setup.settle(ctx, &structure);
+        const first = try tagged_box(ctx, "structure_first_pane");
+        const second = try tagged_box(ctx, "structure_second_pane");
+        const divider = try tagged_box(ctx, "structure_divider");
+        const first_title = try label_box(ctx, "First pane");
+        const second_title = try label_box(ctx, "Second pane");
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(inset, first_title.x - first.x);
+        try std.testing.expectEqual(inset, second_title.x - second.x);
+        try std.testing.expectEqual(inset, second_title.x - (divider.x + divider.width));
+    }
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;

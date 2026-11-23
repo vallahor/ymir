@@ -1601,14 +1601,22 @@ fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
     const panes = try structure_split.split_begin(ctx, @src(), &kit.structure_ratio, .{
         .tag = "structure_split",
         .divider_tag = "structure_divider",
+        .first_tag = "structure_first_pane",
+        .second_tag = "structure_second_pane",
         .height = .{ .fixed = 4 * line },
         .first_min = 2 * line,
         .second_min = 2 * line,
     });
-    _ = try element.label(ctx, @src(), "First pane", .{});
+    try structure_pane_title(ctx, "First pane");
     try structure_split.split_next(ctx, panes);
-    _ = try element.label(ctx, @src(), "Second pane", .{});
+    try structure_pane_title(ctx, "Second pane");
     structure_split.split_end(ctx);
+}
+
+fn structure_pane_title(ctx: *Context, title: []const u8) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .padding_left = .md });
+    defer ctx.close();
+    _ = try element.label(ctx, @src(), title, .{});
 }
 
 fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
