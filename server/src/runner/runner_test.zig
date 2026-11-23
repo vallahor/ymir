@@ -17,7 +17,7 @@ const highlight = @import("../syntax/highlight.zig");
 const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
-const procs_module = @import("../harness/procs.zig");
+const Procs = @import("../harness/procs.zig");
 const backends = @import("../search/backends.zig");
 const test_options = @import("test_options");
 
@@ -2016,7 +2016,7 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try procs.start(.{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -2048,7 +2048,11 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
 }
 
 /// Shells for user shell lines in the fixture's root, with no warm shell.
-fn start_shells(fixture: *Fixture, procs: *procs_module.Procs, system: *@import("../clock.zig").SystemClock) !void {
+fn start_shells(
+    fixture: *Fixture,
+    procs: *Procs,
+    system: *@import("../clock.zig").SystemClock,
+) !void {
     try procs.start(.{
         .gpa = testing.allocator,
         .io = testing.io,
@@ -2064,7 +2068,7 @@ fn start_shells(fixture: *Fixture, procs: *procs_module.Procs, system: *@import(
 }
 
 /// A runner with shells and `gate` as its policy check.
-fn shell_runner(fixture: *Fixture, procs: *procs_module.Procs, gate: *policy_gate.PolicyGate) !Runner {
+fn shell_runner(fixture: *Fixture, procs: *Procs, gate: *policy_gate.PolicyGate) !Runner {
     var options = fixture.options(fixture.root, null);
     options.shells = procs;
     options.gate = gate.user_gate();
@@ -2103,7 +2107,7 @@ test "runner: a shell line runs in the working folder and streams its output; a 
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2137,7 +2141,7 @@ test "runner: command/exec and command/interrupt get conflict while a turn runs"
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .ask);
@@ -2166,7 +2170,7 @@ test "runner: a shell line that a hard lock denies ends failed with the lock tex
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2190,7 +2194,7 @@ test "runner: a ! line with inline code is refused and audited; a !! line runs, 
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2249,7 +2253,7 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .ask);
@@ -2288,7 +2292,7 @@ test "runner: command/interrupt ends a running shell line as interrupted" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2315,7 +2319,7 @@ test "runner: a shell line's output keeps the bash tool's cap" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2341,7 +2345,7 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .ask);
@@ -2436,7 +2440,7 @@ test "runner: the local bypass audit row is committed before shell submission" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2478,7 +2482,7 @@ test "runner: a !! shell line whose user_bypass row is not written is refused wi
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2502,7 +2506,7 @@ test "runner: a !! shell line's command is redacted in its user_bypass row" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2522,7 +2526,7 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .ask);
@@ -2577,7 +2581,7 @@ test "runner: the next turn's prompt has each ended shell line first, but not on
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2611,7 +2615,7 @@ test "runner: excluded shell commands stay in history but not in the provider re
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .ask);
@@ -2748,7 +2752,7 @@ test "runner: a !! shell line from a shared client gets forbidden; nothing runs"
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);
@@ -2769,7 +2773,7 @@ test "runner: a !! shell line with no author gets forbidden; nothing runs" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var system: @import("../clock.zig").SystemClock = .init(testing.io);
-    var procs: procs_module.Procs = undefined;
+    var procs: Procs = undefined;
     try start_shells(fixture, &procs, &system);
     defer procs.deinit();
     var gate = try mode_gate(fixture, .full);

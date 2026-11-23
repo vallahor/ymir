@@ -10,8 +10,7 @@ const catalog = @import("catalog.zig");
 const files = @import("files.zig");
 const bash = @import("bash.zig");
 const outcome = @import("outcome.zig");
-const procs_module = @import("procs.zig");
-const Procs = procs_module.Procs;
+const Procs = @import("procs.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
 const checks_config = @import("../codemode/checks_config.zig");
@@ -54,7 +53,7 @@ const Call = struct {
 
 /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
 /// until `deinit`.
-pub fn init(harness: *Harness, options: procs_module.Options) error{ SystemResources, OutOfMemory }!void {
+pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, OutOfMemory }!void {
     // The file tools show paths relative to the root in its clean form, also when it was
     // given with a doubled or a final '/'. The shells get the root as given.
     const root = try std.fs.path.resolve(options.gpa, &.{options.root});
@@ -149,8 +148,18 @@ fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, fail
 }
 
 /// Runs one check, test or gate command (07: in the sandbox, like every shell).
-pub fn check(harness: *Harness, arena: std.mem.Allocator, command: []const u8, timeout_s: u32, parser: outcome.Parser, stop: *const std.atomic.Value(bool)) (procs_module.RequestError || error{OutOfMemory})!outcome.Outcome {
-    const procs = harness.shells() orelse return .{ .state = .not_started, .report = "not started: " ++ bash.NO_BASH };
+pub fn check(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    command: []const u8,
+    timeout_s: u32,
+    parser: outcome.Parser,
+    stop: *const std.atomic.Value(bool),
+) (Procs.RequestError || error{OutOfMemory})!outcome.Outcome {
+    const procs = harness.shells() orelse return .{
+        .state = .not_started,
+        .report = "not started: " ++ bash.NO_BASH,
+    };
     return bash.check(arena, procs, command, timeout_s, parser, stop);
 }
 

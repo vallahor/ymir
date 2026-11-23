@@ -13,6 +13,8 @@
 //! A command keeps stderr apart from stdout (`Streams.split`) or in the same output, in write
 //! order (`Streams.merged`). On POSIX the shell also reports the folder the command ended in.
 
+const Procs = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -36,6 +38,41 @@ const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+
+gpa: std.mem.Allocator,
+io: Io,
+clock: Clock,
+guard: Guard,
+profiles: []const ?Profile,
+/// Points into the harness that owns both; the harness does not move (it is allocated
+/// once) and outlives this thread.
+proxy: ?*Proxy,
+root: []const u8,
+/// Read by the process thread only; `set_env` hands a new one through `env_next`.
+env: []const []const u8,
+/// The environment of the next shells, set under `mutex`; null: no change waits.
+env_next: ?[]const []const u8 = null,
+/// The environments `set_env` made; they live until `deinit` (changes are rare).
+env_memory: std.heap.ArenaAllocator,
+spill_dir: []const u8,
+spill_run: u64,
+spill_number: u64 = 0,
+secrets: ?*secret_mask.Known,
+bash: []const u8,
+accepted: Capabilities,
+self_exe: []const u8,
+warm: bool,
+sandbox: ?SandboxSwitch,
+warm_failures: u32 = 0,
+job_counter: u32 = 0,
+
+loop: Loop = undefined,
+thread: ?std.Thread = null,
+ready: Io.Event = .unset,
+start_failed: bool = false,
+quit: std.atomic.Value(bool) = .init(false),
+mutex: Io.Mutex = .init,
+slots: [SLOTS_MAX]Slot = @splat(.{}),
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
@@ -323,9 +360,9 @@ fn timer_or_null(timer: error{ WrongThread, OutOfMemory, TooManyTimers }!TimerId
 
 /// Keeps the last TAIL_MAX bytes (at most twice that is stored before a shift).
 fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8) void {
-    const take = bytes[bytes.len -| TAIL_MAX..];
-    if (tail.items.len + take.len > 2 * TAIL_MAX) {
-        const drop = tail.items.len + take.len - TAIL_MAX;
+    const suffix = bytes[bytes.len -| TAIL_MAX..];
+    if (tail.items.len + suffix.len > 2 * TAIL_MAX) {
+        const drop = tail.items.len + suffix.len - TAIL_MAX;
         if (drop >= tail.items.len) {
             tail.clearRetainingCapacity();
         } else {
@@ -335,7 +372,7 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
         }
     }
     // With no memory the tail keeps the bytes it has.
-    tail.appendSlice(gpa, take) catch |err| switch (err) {
+    tail.appendSlice(gpa, suffix) catch |err| switch (err) {
         error.OutOfMemory => {},
     };
 }
@@ -519,777 +556,793 @@ pub const SandboxSwitch = struct {
     }
 };
 
-pub const Procs = struct {
-    gpa: std.mem.Allocator,
-    io: Io,
-    clock: Clock,
-    guard: Guard,
-    profiles: []const ?Profile,
-    /// Points into the harness that owns both; the harness does not move (it is allocated
-    /// once) and outlives this thread.
-    proxy: ?*Proxy,
-    root: []const u8,
-    /// Read by the process thread only; `set_env` hands a new one through `env_next`.
-    env: []const []const u8,
-    /// The environment of the next shells, set under `mutex`; null: no change waits.
-    env_next: ?[]const []const u8 = null,
-    /// The environments `set_env` made; they live until `deinit` (changes are rare).
-    env_memory: std.heap.ArenaAllocator,
-    spill_dir: []const u8,
-    spill_run: u64,
-    spill_number: u64 = 0,
-    secrets: ?*secret_mask.Known,
-    bash: []const u8,
-    accepted: Capabilities,
-    self_exe: []const u8,
-    warm: bool,
-    sandbox: ?SandboxSwitch,
-    warm_failures: u32 = 0,
-    job_counter: u32 = 0,
-
-    loop: Loop = undefined,
-    thread: ?std.Thread = null,
-    ready: Io.Event = .unset,
-    start_failed: bool = false,
-    quit: std.atomic.Value(bool) = .init(false),
-    mutex: Io.Mutex = .init,
-    slots: [SLOTS_MAX]Slot = @splat(.{}),
-
-    /// Starts the process thread. `procs` must not move until `deinit`.
-    pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemory }!void {
-        assert(options.profiles.len > 0 and options.profiles.len <= PROFILES_MAX);
-        procs.* = .{
-            .gpa = options.gpa,
-            .io = options.io,
-            .clock = options.clock,
-            .guard = options.guard,
-            .profiles = options.profiles,
-            .proxy = options.proxy,
-            .root = options.root,
-            .env = options.env,
-            .env_memory = .init(options.gpa),
-            .spill_dir = options.spill_dir,
-            .spill_run = options.spill_run,
-            .secrets = options.secrets,
-            .bash = options.bash,
-            .accepted = options.accepted,
-            .self_exe = options.self_exe,
-            .warm = options.warm and !IS_WINDOWS,
-            .sandbox = options.sandbox,
-        };
-        procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.SystemResources,
-        };
-        procs.ready.waitUncancelable(procs.io);
-        if (procs.start_failed) {
-            procs.thread.?.join();
-            procs.thread = null;
-            return error.SystemResources;
-        }
+/// Starts the process thread. `procs` must not move until `deinit`.
+pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemory }!void {
+    assert(options.profiles.len > 0 and options.profiles.len <= PROFILES_MAX);
+    procs.* = .{
+        .gpa = options.gpa,
+        .io = options.io,
+        .clock = options.clock,
+        .guard = options.guard,
+        .profiles = options.profiles,
+        .proxy = options.proxy,
+        .root = options.root,
+        .env = options.env,
+        .env_memory = .init(options.gpa),
+        .spill_dir = options.spill_dir,
+        .spill_run = options.spill_run,
+        .secrets = options.secrets,
+        .bash = options.bash,
+        .accepted = options.accepted,
+        .self_exe = options.self_exe,
+        .warm = options.warm and !IS_WINDOWS,
+        .sandbox = options.sandbox,
+    };
+    procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SystemResources,
+    };
+    procs.ready.waitUncancelable(procs.io);
+    if (procs.start_failed) {
+        procs.thread.?.join();
+        procs.thread = null;
+        return error.SystemResources;
     }
+}
 
-    /// Ends every shell and job and stops the thread. No call may be open.
-    pub fn deinit(procs: *Procs) void {
-        if (procs.thread) |thread| {
-            procs.quit.store(true, .release);
-            procs.wake();
-            thread.join();
-        }
-        for (&procs.slots) |*slot| slot.command.deinit(procs.gpa);
-        procs.env_memory.deinit();
-        procs.* = undefined;
-    }
-
-    fn wake(procs: *Procs) void {
-        // A full queue already holds a wake: the thread scans every slot on each wake.
-        procs.loop.post(TOKEN_WAKE) catch |err| switch (err) {
-            error.QueueFull => {},
-        };
-    }
-
-    // Callers ---------------------------------------------------------------------------------
-
-    /// The value of `name` that the next shells get; null: not set.
-    pub fn env_get(procs: *Procs, name: []const u8) ?[]const u8 {
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        return env_value(procs.env_next orelse procs.env, name);
-    }
-
-    /// Changes the environment of the shells that start next (a running command keeps its own).
-    pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!void {
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        const memory = procs.env_memory.allocator();
-        var list: std.ArrayList([]const u8) = .empty;
-        entries: for (procs.env_next orelse procs.env) |entry| {
-            const name = entry[0 .. std.mem.findScalar(u8, entry, '=') orelse entry.len];
-            for (changes) |change| {
-                if (std.mem.eql(u8, change.name, name)) continue :entries;
-            }
-            try list.append(memory, entry);
-        }
-        for (changes) |change| {
-            const value = change.value orelse continue;
-            try list.append(memory, try std.fmt.allocPrint(memory, "{s}={s}", .{ change.name, value }));
-        }
-        procs.env_next = list.items;
+/// Ends every shell and job and stops the thread. No call may be open.
+pub fn deinit(procs: *Procs) void {
+    if (procs.thread) |thread| {
+        procs.quit.store(true, .release);
         procs.wake();
+        thread.join();
     }
+    for (&procs.slots) |*slot| slot.command.deinit(procs.gpa);
+    procs.env_memory.deinit();
+    procs.* = undefined;
+}
 
-    /// Hands a command to the thread. A warm shell of the request's profile takes it when one
-    /// waits.
-    pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemory})!SlotId {
-        if (request.command.len > COMMAND_MAX) return error.CommandTooLong;
-        if (std.mem.findScalar(u8, request.command, 0) != null) return error.BadCommand;
-        assert(request.profile < procs.profiles.len);
-        // The switch is read before the lock: it can read the settings files.
-        const plain = request.plain or (if (procs.sandbox) |switch_| !switch_.on() else false);
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        if (request.job) {
-            var jobs: u32 = 0;
-            for (procs.slots) |slot| {
-                if (slot.job and slot.phase != .free) jobs += 1;
-            }
-            if (jobs >= JOBS_MAX) return error.TooManyJobs;
+fn wake(procs: *Procs) void {
+    // A full queue already holds a wake: the thread scans every slot on each wake.
+    procs.loop.post(TOKEN_WAKE) catch |err| switch (err) {
+        error.QueueFull => {},
+    };
+}
+
+// Callers ---------------------------------------------------------------------------------
+
+/// The value of `name` that the next shells get; null: not set.
+pub fn env_get(procs: *Procs, name: []const u8) ?[]const u8 {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    return env_value(procs.env_next orelse procs.env, name);
+}
+
+/// Changes the environment of the shells that start next (a running command keeps its own).
+pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!void {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    const memory = procs.env_memory.allocator();
+    var list: std.ArrayList([]const u8) = .empty;
+    entries: for (procs.env_next orelse procs.env) |entry| {
+        const name = entry[0 .. std.mem.findScalar(u8, entry, '=') orelse entry.len];
+        for (changes) |change| {
+            if (std.mem.eql(u8, change.name, name)) continue :entries;
         }
-        var chosen: ?usize = null;
-        // A warm shell has the old environment while a new one waits.
+        try list.append(memory, entry);
+    }
+    for (changes) |change| {
+        const value = change.value orelse continue;
+        try list.append(memory, try std.fmt.allocPrint(memory, "{s}={s}", .{ change.name, value }));
+    }
+    procs.env_next = list.items;
+    procs.wake();
+}
+
+/// Hands a command to the thread. A warm shell of the request's profile takes it when one
+/// waits.
+pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemory})!SlotId {
+    if (request.command.len > COMMAND_MAX) return error.CommandTooLong;
+    if (std.mem.findScalar(u8, request.command, 0) != null) return error.BadCommand;
+    assert(request.profile < procs.profiles.len);
+    // The switch is read before the lock: it can read the settings files.
+    const plain = request.plain or (if (procs.sandbox) |switch_| !switch_.on() else false);
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    if (request.job) {
+        var jobs: u32 = 0;
+        for (procs.slots) |slot| {
+            if (slot.job and slot.phase != .free) jobs += 1;
+        }
+        if (jobs >= JOBS_MAX) return error.TooManyJobs;
+    }
+    var chosen: ?usize = null;
+    // A warm shell has the old environment while a new one waits.
+    for (procs.slots, 0..) |slot, index| {
+        if (plain) break;
+        if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
+            chosen = index;
+            break;
+        }
+    }
+    const warm = chosen != null;
+    if (chosen == null) {
         for (procs.slots, 0..) |slot, index| {
-            if (plain) break;
-            if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
+            if (slot.phase == .free) {
                 chosen = index;
                 break;
             }
         }
-        const warm = chosen != null;
-        if (chosen == null) {
-            for (procs.slots, 0..) |slot, index| {
-                if (slot.phase == .free) {
-                    chosen = index;
-                    break;
-                }
-            }
-        }
-        const index = chosen orelse return error.Busy;
-        const slot = &procs.slots[index];
-        slot.command.clearRetainingCapacity();
-        try slot.command.appendSlice(procs.gpa, request.command);
-        slot.profile = request.profile;
-        slot.timeout_ns = request.timeout_ns;
-        slot.job = request.job;
-        if (request.job) assert(request.streams == .merged);
-        slot.streams = request.streams;
-        slot.plain = plain;
-        slot.cancel = .none;
-        slot.done.reset();
-        if (request.job) {
-            procs.job_counter += 1;
-            slot.job_number = procs.job_counter;
-        } else slot.job_number = 0;
-        slot.phase = if (warm) .command_pending else .start_pending;
-        procs.wake();
-        return @fromBackingInt(@intCast(index));
     }
+    const index = chosen orelse return error.Busy;
+    const slot = &procs.slots[index];
+    slot.command.clearRetainingCapacity();
+    try slot.command.appendSlice(procs.gpa, request.command);
+    slot.profile = request.profile;
+    slot.timeout_ns = request.timeout_ns;
+    slot.job = request.job;
+    if (request.job) assert(request.streams == .merged);
+    slot.streams = request.streams;
+    slot.plain = plain;
+    slot.cancel = .none;
+    slot.done.reset();
+    if (request.job) {
+        procs.job_counter += 1;
+        slot.job_number = procs.job_counter;
+    } else slot.job_number = 0;
+    slot.phase = if (warm) .command_pending else .start_pending;
+    procs.wake();
+    return @fromBackingInt(@intCast(index));
+}
 
-    /// Waits until the command ended. A `stop` that turns true cancels it (interrupted) when
-    /// `cancel_on_stop`, else ends the wait; `timeout_ns` ends the wait, not the command. With
-    /// no `timeout_ns` the wait lasts at most WAIT_NS_MAX, then asks a kill and gives up.
-    /// True: it ended.
-    pub fn wait(procs: *Procs, id: SlotId, stop: *const std.atomic.Value(bool), timeout_ns: ?u64, cancel_on_stop: bool) bool {
-        const slot = &procs.slots[@backingInt(id)];
-        const deadline = procs.clock.monotonic_ns() +| @min(timeout_ns orelse WAIT_NS_MAX, WAIT_NS_MAX);
-        var asked = false;
-        while (true) {
-            // Each poll ends with the checks below: the end, a stop, the deadline.
-            slot.done.waitTimeout(procs.io, .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout, error.Canceled => {},
-            };
-            if (slot.done.isSet()) return true;
-            if (!asked and stop.load(.acquire)) {
-                if (!cancel_on_stop) return false;
-                asked = true;
-                procs.cancel(id, .interrupt);
-            }
-            if (procs.clock.monotonic_ns() >= deadline) {
-                if (timeout_ns == null) procs.cancel(id, .kill);
-                return false;
-            }
+/// Waits until the command ended. A `stop` that turns true cancels it (interrupted) when
+/// `cancel_on_stop`, else ends the wait; `timeout_ns` ends the wait, not the command. With
+/// no `timeout_ns` the wait lasts at most WAIT_NS_MAX, then asks a kill and gives up.
+/// True: it ended.
+pub fn wait(
+    procs: *Procs,
+    id: SlotId,
+    stop: *const std.atomic.Value(bool),
+    timeout_ns: ?u64,
+    cancel_on_stop: bool,
+) bool {
+    const slot = &procs.slots[@backingInt(id)];
+    const deadline = procs.clock.monotonic_ns() +| @min(timeout_ns orelse WAIT_NS_MAX, WAIT_NS_MAX);
+    var asked = false;
+    while (true) {
+        // Each poll ends with the checks below: the end, a stop, the deadline.
+        slot.done.waitTimeout(
+            procs.io,
+            .{ .duration = .{ .raw = .fromMilliseconds(POLL_MS), .clock = .awake } },
+        ) catch |err| switch (err) {
+            error.Timeout, error.Canceled => {},
+        };
+        if (slot.done.isSet()) return true;
+        if (!asked and stop.load(.acquire)) {
+            if (!cancel_on_stop) return false;
+            asked = true;
+            procs.cancel(id, .interrupt);
+        }
+        if (procs.clock.monotonic_ns() >= deadline) {
+            if (timeout_ns == null) procs.cancel(id, .kill);
+            return false;
         }
     }
+}
 
-    /// Asks the thread to end the command (`.interrupt` or `.kill`).
-    pub fn cancel(procs: *Procs, id: SlotId, why: outcome.Stop) void {
-        assert(why != .none);
-        const slot = &procs.slots[@backingInt(id)];
-        procs.mutex.lockUncancelable(procs.io);
-        if (slot.cancel == .none) slot.cancel = why;
+/// Asks the thread to end the command (`.interrupt` or `.kill`).
+pub fn cancel(procs: *Procs, id: SlotId, why: outcome.Stop) void {
+    assert(why != .none);
+    const slot = &procs.slots[@backingInt(id)];
+    procs.mutex.lockUncancelable(procs.io);
+    if (slot.cancel == .none) slot.cancel = why;
+    procs.mutex.unlock(procs.io);
+    procs.wake();
+}
+
+/// The result of an ended command; the slot goes back to the thread. Call once, after
+/// `wait` returned true.
+pub fn take(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemory}!Finished {
+    const slot = &procs.slots[@backingInt(id)];
+    assert(slot.done.isSet());
+    procs.mutex.lockUncancelable(procs.io);
+    defer {
+        slot.phase = .releasing;
         procs.mutex.unlock(procs.io);
         procs.wake();
     }
+    assert(slot.phase == .ended);
+    const output = &slot.output;
+    const out = try output.stream(arena);
+    return .{
+        .end = slot.end_of(),
+        .stop = slot.stop,
+        .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
+        .missing = slot.missing,
+        .output = out.output,
+        .head = out.head,
+        .total = out.total,
+        .newlines = out.newlines,
+        .cut = out.cut,
+        .err = try slot.err_output.stream(arena),
+        .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
+        .cwd = if (slot.cwd_over) "" else try arena.dupe(u8, slot.cwd.items),
+        .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
+    };
+}
 
-    /// The result of an ended command; the slot goes back to the thread. Call once, after
-    /// `wait` returned true.
-    pub fn take(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemory}!Finished {
-        const slot = &procs.slots[@backingInt(id)];
-        assert(slot.done.isSet());
-        procs.mutex.lockUncancelable(procs.io);
-        defer {
-            slot.phase = .releasing;
-            procs.mutex.unlock(procs.io);
-            procs.wake();
+/// A background job runs now.
+pub fn jobs_running(procs: *Procs) bool {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    for (procs.slots) |slot| {
+        if (!slot.job) continue;
+        switch (slot.phase) {
+            .start_pending, .command_pending, .running => return true,
+            .free, .warming, .warm, .ended, .releasing => {},
         }
-        assert(slot.phase == .ended);
-        const output = &slot.output;
-        const out = try output.stream(arena);
-        return .{
-            .end = slot.end_of(),
-            .stop = slot.stop,
-            .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
-            .missing = slot.missing,
-            .output = out.output,
-            .head = out.head,
-            .total = out.total,
-            .newlines = out.newlines,
-            .cut = out.cut,
-            .err = try slot.err_output.stream(arena),
-            .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
-            .cwd = if (slot.cwd_over) "" else try arena.dupe(u8, slot.cwd.items),
-            .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
-        };
     }
+    return false;
+}
 
-    /// A background job runs now.
-    pub fn jobs_running(procs: *Procs) bool {
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        for (procs.slots) |slot| {
-            if (!slot.job) continue;
-            switch (slot.phase) {
-                .start_pending, .command_pending, .running => return true,
-                .free, .warming, .warm, .ended, .releasing => {},
-            }
+/// The slot of a job by its number, or null.
+pub fn find_job(procs: *Procs, number: u32) ?SlotId {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    for (procs.slots, 0..) |slot, index| {
+        if (slot.job and slot.job_number == number and
+            slot.phase != .free and slot.phase != .releasing)
+        {
+            return @fromBackingInt(@intCast(index));
         }
-        return false;
     }
+    return null;
+}
 
-    /// The slot of a job by its number, or null.
-    pub fn find_job(procs: *Procs, number: u32) ?SlotId {
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        for (procs.slots, 0..) |slot, index| {
-            if (slot.job and slot.job_number == number and slot.phase != .free and slot.phase != .releasing) return @fromBackingInt(@intCast(index));
+/// The numbers of the jobs that a call can still read, in slot order.
+pub fn job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    var count: usize = 0;
+    for (procs.slots) |slot| {
+        if (slot.job and slot.phase != .free and slot.phase != .releasing) {
+            out[count] = slot.job_number;
+            count += 1;
         }
-        return null;
     }
+    return out[0..count];
+}
 
-    /// The numbers of the jobs that a call can still read, in slot order.
-    pub fn job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        var count: usize = 0;
-        for (procs.slots) |slot| {
-            if (slot.job and slot.phase != .free and slot.phase != .releasing) {
-                out[count] = slot.job_number;
-                count += 1;
-            }
-        }
-        return out[0..count];
+pub fn job_number(procs: *Procs, id: SlotId) u32 {
+    return procs.slots[@backingInt(id)].job_number;
+}
+
+/// A job's output so far.
+pub fn peek(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemory}!Peek {
+    const slot = &procs.slots[@backingInt(id)];
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    const output = &slot.output;
+    const now = procs.clock.monotonic_ns();
+    const until = if (slot.phase == .ended) slot.ended_ns else now;
+    return .{
+        .running = slot.phase != .ended,
+        .tail = try arena.dupe(u8, output.tail.items[output.tail.items.len -| TAIL_MAX..]),
+        .head = try arena.dupe(u8, output.head.items),
+        .total = output.total,
+        .newlines = output.newlines,
+        .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
+        .ms = (until -| slot.started_ns) / std.time.ns_per_ms,
+        .end = if (slot.phase == .ended) slot.end_of() else null,
+        .stop = slot.stop,
+        .machine = output.machine,
+    };
+}
+
+/// The number of warm shells waiting, for tests and the status.
+pub fn warm_count(procs: *Procs) u32 {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    var count: u32 = 0;
+    for (procs.slots) |slot| {
+        if (slot.phase == .warm) count += 1;
     }
+    return count;
+}
 
-    pub fn job_number(procs: *Procs, id: SlotId) u32 {
-        return procs.slots[@backingInt(id)].job_number;
-    }
+// The thread -----------------------------------------------------------------------------
 
-    /// A job's output so far.
-    pub fn peek(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemory}!Peek {
-        const slot = &procs.slots[@backingInt(id)];
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        const output = &slot.output;
-        const now = procs.clock.monotonic_ns();
-        const until = if (slot.phase == .ended) slot.ended_ns else now;
-        return .{
-            .running = slot.phase != .ended,
-            .tail = try arena.dupe(u8, output.tail.items[output.tail.items.len -| TAIL_MAX..]),
-            .head = try arena.dupe(u8, output.head.items),
-            .total = output.total,
-            .newlines = output.newlines,
-            .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
-            .ms = (until -| slot.started_ns) / std.time.ns_per_ms,
-            .end = if (slot.phase == .ended) slot.end_of() else null,
-            .stop = slot.stop,
-            .machine = output.machine,
-        };
-    }
-
-    /// The number of warm shells waiting, for tests and the status.
-    pub fn warm_count(procs: *Procs) u32 {
-        procs.mutex.lockUncancelable(procs.io);
-        defer procs.mutex.unlock(procs.io);
-        var count: u32 = 0;
-        for (procs.slots) |slot| {
-            if (slot.phase == .warm) count += 1;
-        }
-        return count;
-    }
-
-    // The thread -----------------------------------------------------------------------------
-
-    fn thread_main(procs: *Procs) void {
-        procs.loop = Loop.init(procs.gpa, procs.io, procs.clock, .{ .post_max = 64 }) catch {
-            procs.start_failed = true;
-            procs.ready.set(procs.io);
-            return;
-        };
+fn thread_main(procs: *Procs) void {
+    procs.loop = Loop.init(procs.gpa, procs.io, procs.clock, .{ .post_max = 64 }) catch {
+        procs.start_failed = true;
         procs.ready.set(procs.io);
-        var events: [32]Event = undefined;
+        return;
+    };
+    procs.ready.set(procs.io);
+    var events: [32]Event = undefined;
+    procs.service();
+    while (!procs.quit.load(.acquire)) {
+        const ready = procs.loop.wait(&events, null) catch |err| switch (err) {
+            error.WrongThread => unreachable,
+            error.SystemResources => {
+                procs.fail_all();
+                break;
+            },
+        };
+        for (ready) |ev| procs.dispatch(ev);
         procs.service();
-        while (!procs.quit.load(.acquire)) {
-            const ready = procs.loop.wait(&events, null) catch |err| switch (err) {
-                error.WrongThread => unreachable,
-                error.SystemResources => {
-                    procs.fail_all();
-                    break;
-                },
-            };
-            for (ready) |ev| procs.dispatch(ev);
-            procs.service();
-        }
-        for (0..SLOTS_MAX) |index| procs.release(index);
-        // A caller still waiting would never wake: release its wait (the contract says none).
-        for (&procs.slots) |*slot| slot.done.set(procs.io);
-        procs.loop.deinit();
     }
+    for (0..SLOTS_MAX) |index| procs.release(index);
+    // A caller still waiting would never wake: release its wait (the contract says none).
+    for (&procs.slots) |*slot| slot.done.set(procs.io);
+    procs.loop.deinit();
+}
 
-    /// The loop failed: every open command ends as not started or killed.
-    fn fail_all(procs: *Procs) void {
-        for (&procs.slots, 0..) |*slot, index| {
-            if (slot.phase == .running or slot.phase == .start_pending or slot.phase == .command_pending) {
-                if (slot.child_live) slot.child.kill();
-                slot.stop = .kill;
-                procs.finish(index);
-            }
+/// The loop failed: every open command ends as not started or killed.
+fn fail_all(procs: *Procs) void {
+    for (&procs.slots, 0..) |*slot, index| {
+        if (slot.phase == .running or slot.phase == .start_pending or
+            slot.phase == .command_pending)
+        {
+            if (slot.child_live) slot.child.kill();
+            slot.stop = .kill;
+            procs.finish(index);
         }
     }
+}
 
-    fn token(index: usize, part: Token) Token {
-        return @as(Token, @intCast(index)) * PARTS + part;
-    }
+fn token(index: usize, part: Token) Token {
+    return @as(Token, @intCast(index)) * PARTS + part;
+}
 
-    fn dispatch(procs: *Procs, ev: Event) void {
-        if (ev.token == TOKEN_WAKE) return;
-        const index: usize = @intCast(ev.token / PARTS);
-        const part = ev.token % PARTS;
-        if (index >= SLOTS_MAX) return;
-        const slot = &procs.slots[index];
-        if (part < process.child.TOKEN_SPAN) {
-            if (slot.child_live and slot.child.owns(ev.token)) slot.child.handle(ev);
-            if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
-                procs.cancel_timer(index);
-                slot.draining = true;
-                slot.timer = timer_or_null(procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)));
-                if (slot.timer == null) procs.close_channels(index);
-            }
-        } else if (part >= PART_CHANNEL and part < PART_CHANNEL + std.enums.values(Channel).len) {
-            procs.read_channel(index, @fromBackingInt(@as(u8, @intCast(part - PART_CHANNEL))));
-        } else if (part == PART_TIMER) {
-            slot.timer = null;
-            if (slot.draining) {
-                procs.close_channels(index);
-            } else if (slot.phase == .running and slot.child_live and slot.child.end == null) {
-                slot.stop = .timeout;
-                slot.child.cancel(GRACE_NS);
-            }
+fn dispatch(procs: *Procs, ev: Event) void {
+    if (ev.token == TOKEN_WAKE) return;
+    const index: usize = @intCast(ev.token / PARTS);
+    const part = ev.token % PARTS;
+    if (index >= SLOTS_MAX) return;
+    const slot = &procs.slots[index];
+    if (part < process.child.TOKEN_SPAN) {
+        if (slot.child_live and slot.child.owns(ev.token)) slot.child.handle(ev);
+        if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
+            procs.cancel_timer(index);
+            slot.draining = true;
+            slot.timer = timer_or_null(procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)));
+            if (slot.timer == null) procs.close_channels(index);
         }
-        procs.check_end(index);
-    }
-
-    /// Acts on what callers asked: starts, sends, cancels, releases, and keeps warm shells.
-    fn service(procs: *Procs) void {
-        var starts: [SLOTS_MAX]bool = @splat(false);
-        var sends: [SLOTS_MAX]bool = @splat(false);
-        var cancels: [SLOTS_MAX]outcome.Stop = @splat(.none);
-        var releases: [SLOTS_MAX]bool = @splat(false);
-        procs.mutex.lockUncancelable(procs.io);
-        if (procs.env_next) |next| {
-            procs.env = next;
-            procs.env_next = null;
-            // The warm shells have the old environment: they go, and refill starts new ones.
-            for (&procs.slots) |*slot| {
-                if (slot.phase == .warm) slot.phase = .releasing;
-            }
-        }
-        for (&procs.slots, 0..) |*slot, index| {
-            switch (slot.phase) {
-                .start_pending => {
-                    slot.phase = .running;
-                    starts[index] = true;
-                },
-                .command_pending => {
-                    slot.phase = .running;
-                    sends[index] = true;
-                },
-                .running => {
-                    if (slot.cancel != .none and slot.stop == .none) cancels[index] = slot.cancel;
-                },
-                .releasing => releases[index] = true,
-                else => {},
-            }
-        }
-        procs.mutex.unlock(procs.io);
-        for (0..SLOTS_MAX) |index| {
-            if (releases[index]) {
-                procs.release(index);
-                procs.set_phase(index, .free);
-            }
-            if (starts[index]) {
-                procs.start_shell(index);
-                procs.send_command(index);
-            }
-            if (sends[index]) procs.send_command(index);
-            if (cancels[index] != .none) {
-                const slot = &procs.slots[index];
-                slot.stop = cancels[index];
-                if (slot.child_live and slot.child.end == null) slot.child.cancel(GRACE_NS);
-            }
-            procs.check_end(index);
-        }
-        procs.refill();
-    }
-
-    fn set_phase(procs: *Procs, index: usize, phase: Phase) void {
-        procs.mutex.lockUncancelable(procs.io);
-        procs.slots[index].phase = phase;
-        procs.mutex.unlock(procs.io);
-    }
-
-    /// Starts a warm shell for each profile that has none, while half the slots stay free.
-    fn refill(procs: *Procs) void {
-        if (!procs.warm or procs.warm_failures >= WARM_FAILURES_MAX or procs.quit.load(.acquire)) return;
-        for (0..procs.profiles.len) |profile| {
-            const chosen = blk: {
-                procs.mutex.lockUncancelable(procs.io);
-                defer procs.mutex.unlock(procs.io);
-                var free: u32 = 0;
-                var first_free: ?usize = null;
-                for (procs.slots, 0..) |slot, index| {
-                    if ((slot.phase == .warm or slot.phase == .warming) and slot.profile == profile) break :blk null;
-                    if (slot.phase == .free) {
-                        free += 1;
-                        if (first_free == null) first_free = index;
-                    }
-                }
-                if (free <= SLOTS_MAX / 2) break :blk null;
-                const index = first_free.?;
-                procs.slots[index].phase = .warming;
-                procs.slots[index].profile = @intCast(profile);
-                procs.slots[index].job = false;
-                procs.slots[index].cancel = .none;
-                break :blk index;
-            };
-            const index = chosen orelse continue;
-            procs.start_shell(index);
-            const slot = &procs.slots[index];
-            if (slot.child_live and slot.child.end == null) {
-                procs.warm_failures = 0;
-                procs.set_phase(index, .warm);
-            } else {
-                procs.warm_failures += 1;
-                procs.release(index);
-                procs.set_phase(index, .free);
-            }
-        }
-    }
-
-    /// Starts the shell of a slot. On POSIX it waits on its socket for the command; on Windows
-    /// the command is in its argv. A start that fails leaves `child.end` set (or `missing`).
-    fn start_shell(procs: *Procs, index: usize) void {
-        const slot = &procs.slots[index];
-        assert(!slot.child_live);
-        slot.output = .{};
-        slot.err_output = .{};
-        slot.cwd.clearRetainingCapacity();
-        slot.cwd_over = false;
-        slot.stop = .none;
-        slot.missing = .empty;
-        slot.draining = false;
-        slot.failed = null;
-        slot.started_ns = procs.clock.monotonic_ns();
-        var arena_state: std.heap.ArenaAllocator = .init(procs.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
-        var profile_copy: Profile = undefined;
-        var profile: ?*const Profile = null;
-        const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
-        if (base_profile) |base| {
-            profile_copy = base;
-            if (procs.proxy) |proxy| {
-                if (base.net.mode == .allowlist and base.net.http_port != 0) {
-                    if (proxy.add_token(procs.io)) |added| {
-                        slot.proxy_shell = added.shell;
-                        slot.proxy_token = added.token;
-                        profile_copy.net.token = &slot.proxy_token;
-                    } else |_| {
-                        // No token: the proxy refuses this shell, so its network stays closed.
-                        profile_copy.net.token = "";
-                    }
-                }
-            }
-            profile = &profile_copy;
-        }
-
-        if (IS_WINDOWS) {
-            procs.start_windows(index, arena, profile);
-        } else {
-            procs.start_posix(index, arena, profile);
-        }
-    }
-
-    fn start_windows(procs: *Procs, index: usize, arena: std.mem.Allocator, profile: ?*const Profile) void {
-        const slot = &procs.slots[index];
-        const env = windows_env(arena, procs.env) catch {
-            slot.fail_start(.system_resources);
-            return;
-        };
-        const options: process.child.Options = .{
-            .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", slot.command.items },
-            .env = env,
-            .cwd = procs.root,
-            .capture_max = CAPTURE_MAX,
-        };
-        procs.spawn(index, arena, profile, options);
-    }
-
-    fn start_posix(procs: *Procs, index: usize, arena: std.mem.Allocator, profile: ?*const Profile) void {
-        const slot = &procs.slots[index];
-        const pair = socket_pair() orelse {
-            slot.fail_start(.system_resources);
-            return;
-        };
-        const err_pipe = fd_module.pipe_cloexec() catch {
-            fd_module.close_pair(pair);
-            slot.fail_start(.system_resources);
-            return;
-        };
-        const cwd_pipe = fd_module.pipe_cloexec() catch {
-            fd_module.close_pair(pair);
-            fd_module.close_pair(err_pipe);
-            slot.fail_start(.system_resources);
-            return;
-        };
-        const options: process.child.Options = .{
-            // $0 stays the bash path (bash's own messages start with it); $1 is the root.
-            .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", WARM_SCRIPT, procs.bash, procs.root },
-            .env = procs.env,
-            .cwd = procs.root,
-            .stdio = .{ .in_out = pair[1], .err = err_pipe[1], .fd3 = cwd_pipe[1] },
-        };
-        procs.spawn(index, arena, profile, options);
-        fd_module.close(pair[1]);
-        fd_module.close(err_pipe[1]);
-        fd_module.close(cwd_pipe[1]);
-        const ends = std.EnumArray(Channel, Fd).init(.{ .socket = pair[0], .err = err_pipe[0], .cwd = cwd_pipe[0] });
-        const started = slot.child_live and slot.child.end == null;
-        for (std.enums.values(Channel)) |channel| {
-            const fd = ends.get(channel);
-            if (started and slot.child.end == null) {
-                if (fd_module.set_nonblock(fd)) |_| {
-                    if (procs.loop.watch_fd(fd, .{ .read = true }, token(index, PART_CHANNEL + @backingInt(channel)))) |_| {
-                        slot.fds.set(channel, fd);
-                        continue;
-                    } else |_| {}
-                } else |_| {}
-                // A channel the loop cannot watch: the shell cannot run a command.
-                slot.child.kill();
-            }
-            fd_module.close(fd);
-        }
-    }
-
-    fn spawn(procs: *Procs, index: usize, arena: std.mem.Allocator, profile: ?*const Profile, options: process.child.Options) void {
-        const slot = &procs.slots[index];
-        var missing: Capabilities = .empty;
-        const prepared = guard_module.prepare(arena, &procs.guard, .{
-            .profile = profile,
-            .options = options,
-            .accepted = procs.accepted,
-            .self_exe = procs.self_exe,
-        }, &missing) catch |err| switch (err) {
-            error.CapabilityMissing => {
-                slot.missing = missing;
-                slot.fail_start(.access_denied);
-                return;
-            },
-            error.OutOfMemory => {
-                slot.fail_start(.system_resources);
-                return;
-            },
-        };
-        slot.child.start(procs.gpa, &procs.loop, prepared, token(index, 0));
-        slot.child_live = true;
-    }
-
-    /// Sends the slot's command to its warm shell and arms the time limit. A warm shell that
-    /// died while it waited is replaced by a fresh one first.
-    fn send_command(procs: *Procs, index: usize) void {
-        const slot = &procs.slots[index];
-        if (!IS_WINDOWS) {
-            var attempt: u32 = 0;
-            while (true) : (attempt += 1) {
-                if (slot.failed != null) return;
-                const socket = slot.fds.get(.socket);
-                if (slot.child_live and slot.child.end == null and socket >= 0) {
-                    slot.started_ns = procs.clock.monotonic_ns();
-                    if (send_all(socket, &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" })) break;
-                }
-                if (attempt == 1) {
-                    // A fresh shell refused the command too: it ends with its own end.
-                    if (slot.child_live) slot.child.kill();
-                    return;
-                }
-                // The warm shell is gone: start a fresh one for the command.
-                procs.release(index);
-                procs.start_shell(index);
-            }
-        }
-        // A job's whole output goes to a file from its start: its status read names that file.
-        // This thread reads the output only after this call, so the file gets every byte.
-        if (slot.job and slot.failed == null) {
-            procs.mutex.lockUncancelable(procs.io);
-            if (!slot.output.has_spill()) slot.output.open_spill(procs);
-            procs.mutex.unlock(procs.io);
-        }
-        if (slot.timeout_ns > 0 and slot.child_live and slot.child.end == null) {
-            slot.timer = timer_or_null(procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)));
-        }
-    }
-
-    fn read_channel(procs: *Procs, index: usize, channel: Channel) void {
-        if (IS_WINDOWS) return;
-        const slot = &procs.slots[index];
-        const fd = slot.fds.get(channel);
-        if (fd < 0) return;
-        var buffer: [READ_CHUNK]u8 = undefined;
-        var reads: u32 = 0;
-        while (reads < 64) : (reads += 1) {
-            const n = std.c.read(fd, &buffer, buffer.len);
-            if (n > 0) {
-                procs.mutex.lockUncancelable(procs.io);
-                slot.keep(procs, channel, buffer[0..@intCast(n)]);
-                procs.mutex.unlock(procs.io);
-                continue;
-            }
-            if (n < 0) {
-                switch (std.c.errno(n)) {
-                    .AGAIN => return,
-                    .INTR => continue,
-                    else => {},
-                }
-            }
-            procs.close_channel(index, channel);
-            return;
-        }
-    }
-
-    fn close_channel(procs: *Procs, index: usize, channel: Channel) void {
-        if (IS_WINDOWS) return;
-        const slot = &procs.slots[index];
-        const fd = slot.fds.get(channel);
-        if (fd < 0) return;
-        procs.loop.unwatch_fd(fd) catch unreachable;
-        fd_module.close(fd);
-        slot.fds.set(channel, -1);
-    }
-
-    fn close_channels(procs: *Procs, index: usize) void {
-        for (std.enums.values(Channel)) |channel| procs.close_channel(index, channel);
-    }
-
-    fn cancel_timer(procs: *Procs, index: usize) void {
-        const slot = &procs.slots[index];
-        if (slot.timer) |timer| _ = procs.loop.timer_cancel(timer) catch unreachable;
+    } else if (part >= PART_CHANNEL and part < PART_CHANNEL + std.enums.values(Channel).len) {
+        procs.read_channel(index, @fromBackingInt(@as(u8, @intCast(part - PART_CHANNEL))));
+    } else if (part == PART_TIMER) {
         slot.timer = null;
+        if (slot.draining) {
+            procs.close_channels(index);
+        } else if (slot.phase == .running and slot.child_live and slot.child.end == null) {
+            slot.stop = .timeout;
+            slot.child.cancel(GRACE_NS);
+        }
     }
+    procs.check_end(index);
+}
 
-    /// Ends a running slot when its program and its output are both done; frees a warm shell
-    /// that died.
-    fn check_end(procs: *Procs, index: usize) void {
-        const slot = &procs.slots[index];
-        const phase = blk: {
-            procs.mutex.lockUncancelable(procs.io);
-            defer procs.mutex.unlock(procs.io);
-            break :blk slot.phase;
-        };
-        switch (phase) {
-            .warm => {
-                if (slot.child_live and slot.child.end != null) {
-                    procs.release(index);
-                    procs.set_phase(index, .free);
-                }
+/// Acts on what callers asked: starts, sends, cancels, releases, and keeps warm shells.
+fn service(procs: *Procs) void {
+    var starts: [SLOTS_MAX]bool = @splat(false);
+    var sends: [SLOTS_MAX]bool = @splat(false);
+    var cancels: [SLOTS_MAX]outcome.Stop = @splat(.none);
+    var releases: [SLOTS_MAX]bool = @splat(false);
+    procs.mutex.lockUncancelable(procs.io);
+    if (procs.env_next) |next| {
+        procs.env = next;
+        procs.env_next = null;
+        // The warm shells have the old environment: they go, and refill starts new ones.
+        for (&procs.slots) |*slot| {
+            if (slot.phase == .warm) slot.phase = .releasing;
+        }
+    }
+    for (&procs.slots, 0..) |*slot, index| {
+        switch (slot.phase) {
+            .start_pending => {
+                slot.phase = .running;
+                starts[index] = true;
+            },
+            .command_pending => {
+                slot.phase = .running;
+                sends[index] = true;
             },
             .running => {
-                if (slot.failed == null) {
-                    if (!slot.child_live) return;
-                    if (slot.child.end == null) return;
-                    if (IS_WINDOWS) {
-                        if (!slot.child.done()) return;
-                    } else if (slot.has_channels()) return;
-                }
-                procs.finish(index);
+                if (slot.cancel != .none and slot.stop == .none) cancels[index] = slot.cancel;
             },
+            .releasing => releases[index] = true,
             else => {},
         }
     }
+    procs.mutex.unlock(procs.io);
+    for (0..SLOTS_MAX) |index| {
+        if (releases[index]) {
+            procs.release(index);
+            procs.set_phase(index, .free);
+        }
+        if (starts[index]) {
+            procs.start_shell(index);
+            procs.send_command(index);
+        }
+        if (sends[index]) procs.send_command(index);
+        if (cancels[index] != .none) {
+            const slot = &procs.slots[index];
+            slot.stop = cancels[index];
+            if (slot.child_live and slot.child.end == null) slot.child.cancel(GRACE_NS);
+        }
+        procs.check_end(index);
+    }
+    procs.refill();
+}
 
-    fn finish(procs: *Procs, index: usize) void {
+fn set_phase(procs: *Procs, index: usize, phase: Phase) void {
+    procs.mutex.lockUncancelable(procs.io);
+    procs.slots[index].phase = phase;
+    procs.mutex.unlock(procs.io);
+}
+
+/// Starts a warm shell for each profile that has none, while half the slots stay free.
+fn refill(procs: *Procs) void {
+    if (!procs.warm or procs.warm_failures >= WARM_FAILURES_MAX or procs.quit.load(
+        .acquire,
+    )) return;
+    for (0..procs.profiles.len) |profile| {
+        const chosen = blk: {
+            procs.mutex.lockUncancelable(procs.io);
+            defer procs.mutex.unlock(procs.io);
+            var free: u32 = 0;
+            var first_free: ?usize = null;
+            for (procs.slots, 0..) |slot, index| {
+                if ((slot.phase == .warm or slot.phase == .warming) and slot.profile == profile)
+                    break :blk null;
+                if (slot.phase == .free) {
+                    free += 1;
+                    if (first_free == null) first_free = index;
+                }
+            }
+            if (free <= SLOTS_MAX / 2) break :blk null;
+            const index = first_free.?;
+            procs.slots[index].phase = .warming;
+            procs.slots[index].profile = @intCast(profile);
+            procs.slots[index].job = false;
+            procs.slots[index].cancel = .none;
+            break :blk index;
+        };
+        const index = chosen orelse continue;
+        procs.start_shell(index);
         const slot = &procs.slots[index];
-        procs.cancel_timer(index);
-        procs.close_channels(index);
+        if (slot.child_live and slot.child.end == null) {
+            procs.warm_failures = 0;
+            procs.set_phase(index, .warm);
+        } else {
+            procs.warm_failures += 1;
+            procs.release(index);
+            procs.set_phase(index, .free);
+        }
+    }
+}
+
+/// Starts the shell of a slot. On POSIX it waits on its socket for the command; on Windows
+/// the command is in its argv. A start that fails leaves `child.end` set (or `missing`).
+fn start_shell(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    assert(!slot.child_live);
+    slot.output = .{};
+    slot.err_output = .{};
+    slot.cwd.clearRetainingCapacity();
+    slot.cwd_over = false;
+    slot.stop = .none;
+    slot.missing = .empty;
+    slot.draining = false;
+    slot.failed = null;
+    slot.started_ns = procs.clock.monotonic_ns();
+    var arena_state: std.heap.ArenaAllocator = .init(procs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var profile_copy: Profile = undefined;
+    var profile: ?*const Profile = null;
+    const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
+    if (base_profile) |base| {
+        profile_copy = base;
+        if (procs.proxy) |proxy| {
+            if (base.net.mode == .allowlist and base.net.http_port != 0) {
+                if (proxy.add_token(procs.io)) |added| {
+                    slot.proxy_shell = added.shell;
+                    slot.proxy_token = added.token;
+                    profile_copy.net.token = &slot.proxy_token;
+                } else |_| {
+                    // No token: the proxy refuses this shell, so its network stays closed.
+                    profile_copy.net.token = "";
+                }
+            }
+        }
+        profile = &profile_copy;
+    }
+
+    if (IS_WINDOWS) {
+        procs.start_windows(index, arena, profile);
+    } else {
+        procs.start_posix(index, arena, profile);
+    }
+}
+
+fn start_windows(
+    procs: *Procs,
+    index: usize,
+    arena: std.mem.Allocator,
+    profile: ?*const Profile,
+) void {
+    const slot = &procs.slots[index];
+    const env = windows_env(arena, procs.env) catch {
+        slot.fail_start(.system_resources);
+        return;
+    };
+    const options: process.child.Options = .{
+        .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", slot.command.items },
+        .env = env,
+        .cwd = procs.root,
+        .capture_max = CAPTURE_MAX,
+    };
+    procs.spawn(index, arena, profile, options);
+}
+
+fn start_posix(
+    procs: *Procs,
+    index: usize,
+    arena: std.mem.Allocator,
+    profile: ?*const Profile,
+) void {
+    const slot = &procs.slots[index];
+    const pair = socket_pair() orelse {
+        slot.fail_start(.system_resources);
+        return;
+    };
+    const err_pipe = fd_module.pipe_cloexec() catch {
+        fd_module.close_pair(pair);
+        slot.fail_start(.system_resources);
+        return;
+    };
+    const cwd_pipe = fd_module.pipe_cloexec() catch {
+        fd_module.close_pair(pair);
+        fd_module.close_pair(err_pipe);
+        slot.fail_start(.system_resources);
+        return;
+    };
+    const options: process.child.Options = .{
+        // $0 stays the bash path (bash's own messages start with it); $1 is the root.
+        .argv = &.{
+            procs.bash,
+            "--noprofile",
+            "--norc",
+            "-c",
+            WARM_SCRIPT,
+            procs.bash,
+            procs.root,
+        },
+        .env = procs.env,
+        .cwd = procs.root,
+        .stdio = .{ .in_out = pair[1], .err = err_pipe[1], .fd3 = cwd_pipe[1] },
+    };
+    procs.spawn(index, arena, profile, options);
+    fd_module.close(pair[1]);
+    fd_module.close(err_pipe[1]);
+    fd_module.close(cwd_pipe[1]);
+    const ends = std.EnumArray(Channel, Fd).init(
+        .{ .socket = pair[0], .err = err_pipe[0], .cwd = cwd_pipe[0] },
+    );
+    const started = slot.child_live and slot.child.end == null;
+    for (std.enums.values(Channel)) |channel| {
+        const fd = ends.get(channel);
+        if (started and slot.child.end == null) {
+            if (fd_module.set_nonblock(fd)) |_| {
+                if (procs.loop.watch_fd(
+                    fd,
+                    .{ .read = true },
+                    token(index, PART_CHANNEL + @backingInt(channel)),
+                )) |_| {
+                    slot.fds.set(channel, fd);
+                    continue;
+                } else |_| {}
+            } else |_| {}
+            // A channel the loop cannot watch: the shell cannot run a command.
+            slot.child.kill();
+        }
+        fd_module.close(fd);
+    }
+}
+
+fn spawn(
+    procs: *Procs,
+    index: usize,
+    arena: std.mem.Allocator,
+    profile: ?*const Profile,
+    options: process.child.Options,
+) void {
+    const slot = &procs.slots[index];
+    var missing: Capabilities = .empty;
+    const prepared = guard_module.prepare(arena, &procs.guard, .{
+        .profile = profile,
+        .options = options,
+        .accepted = procs.accepted,
+        .self_exe = procs.self_exe,
+    }, &missing) catch |err| switch (err) {
+        error.CapabilityMissing => {
+            slot.missing = missing;
+            slot.fail_start(.access_denied);
+            return;
+        },
+        error.OutOfMemory => {
+            slot.fail_start(.system_resources);
+            return;
+        },
+    };
+    slot.child.start(procs.gpa, &procs.loop, prepared, token(index, 0));
+    slot.child_live = true;
+}
+
+/// Sends the slot's command to its warm shell and arms the time limit. A warm shell that
+/// died while it waited is replaced by a fresh one first.
+fn send_command(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    if (!IS_WINDOWS) {
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            if (slot.failed != null) return;
+            const socket = slot.fds.get(.socket);
+            if (slot.child_live and slot.child.end == null and socket >= 0) {
+                slot.started_ns = procs.clock.monotonic_ns();
+                if (send_all(
+                    socket,
+                    &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" },
+                )) break;
+            }
+            if (attempt == 1) {
+                // A fresh shell refused the command too: it ends with its own end.
+                if (slot.child_live) slot.child.kill();
+                return;
+            }
+            // The warm shell is gone: start a fresh one for the command.
+            procs.release(index);
+            procs.start_shell(index);
+        }
+    }
+    // A job's whole output goes to a file from its start: its status read names that file.
+    // This thread reads the output only after this call, so the file gets every byte.
+    if (slot.job and slot.failed == null) {
         procs.mutex.lockUncancelable(procs.io);
-        if (IS_WINDOWS and slot.child_live) {
-            slot.output.append(procs, slot.child.stdout.data.items);
-            slot.output.total += slot.child.stdout.total - slot.child.stdout.data.items.len;
-            const err = switch (slot.streams) {
-                .merged => &slot.output,
-                .split => &slot.err_output,
-            };
-            err.append(procs, slot.child.stderr.data.items);
-            err.total += slot.child.stderr.total - slot.child.stderr.data.items.len;
-        }
-        if (slot.streams == .split) slot.output.join(&slot.err_output, procs);
-        slot.output.finish(procs);
-        slot.err_output.finish(procs);
-        slot.ended_ns = procs.clock.monotonic_ns();
-        slot.phase = .ended;
+        if (!slot.output.has_spill()) slot.output.open_spill(procs);
         procs.mutex.unlock(procs.io);
-        slot.done.set(procs.io);
     }
+    if (slot.timeout_ns > 0 and slot.child_live and slot.child.end == null) {
+        slot.timer = timer_or_null(
+            procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)),
+        );
+    }
+}
 
-    /// Frees what the slot holds; its phase is the caller's.
-    fn release(procs: *Procs, index: usize) void {
-        const slot = &procs.slots[index];
-        procs.cancel_timer(index);
-        procs.close_channels(index);
-        if (slot.child_live) {
-            slot.child.deinit();
-            slot.child_live = false;
+fn read_channel(procs: *Procs, index: usize, channel: Channel) void {
+    if (IS_WINDOWS) return;
+    const slot = &procs.slots[index];
+    const fd = slot.fds.get(channel);
+    if (fd < 0) return;
+    var buffer: [READ_CHUNK]u8 = undefined;
+    var reads: u32 = 0;
+    while (reads < 64) : (reads += 1) {
+        const n = std.c.read(fd, &buffer, buffer.len);
+        if (n > 0) {
+            procs.mutex.lockUncancelable(procs.io);
+            slot.keep(procs, channel, buffer[0..@intCast(n)]);
+            procs.mutex.unlock(procs.io);
+            continue;
         }
-        slot.output.deinit(procs.gpa, procs.io);
-        slot.err_output.deinit(procs.gpa, procs.io);
-        slot.cwd.deinit(procs.gpa);
-        slot.cwd = .empty;
-        if (slot.proxy_shell) |shell| {
-            if (procs.proxy) |proxy| proxy.remove_token(procs.io, shell);
-            slot.proxy_shell = null;
+        if (n < 0) {
+            switch (std.c.errno(n)) {
+                .AGAIN => return,
+                .INTR => continue,
+                else => {},
+            }
         }
-        slot.failed = null;
-        slot.draining = false;
+        procs.close_channel(index, channel);
+        return;
     }
-};
+}
+
+fn close_channel(procs: *Procs, index: usize, channel: Channel) void {
+    if (IS_WINDOWS) return;
+    const slot = &procs.slots[index];
+    const fd = slot.fds.get(channel);
+    if (fd < 0) return;
+    procs.loop.unwatch_fd(fd) catch unreachable;
+    fd_module.close(fd);
+    slot.fds.set(channel, -1);
+}
+
+fn close_channels(procs: *Procs, index: usize) void {
+    for (std.enums.values(Channel)) |channel| procs.close_channel(index, channel);
+}
+
+fn cancel_timer(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    if (slot.timer) |timer| _ = procs.loop.timer_cancel(timer) catch unreachable;
+    slot.timer = null;
+}
+
+/// Ends a running slot when its program and its output are both done; frees a warm shell
+/// that died.
+fn check_end(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    const phase = blk: {
+        procs.mutex.lockUncancelable(procs.io);
+        defer procs.mutex.unlock(procs.io);
+        break :blk slot.phase;
+    };
+    switch (phase) {
+        .warm => {
+            if (slot.child_live and slot.child.end != null) {
+                procs.release(index);
+                procs.set_phase(index, .free);
+            }
+        },
+        .running => {
+            if (slot.failed == null) {
+                if (!slot.child_live) return;
+                if (slot.child.end == null) return;
+                if (IS_WINDOWS) {
+                    if (!slot.child.done()) return;
+                } else if (slot.has_channels()) return;
+            }
+            procs.finish(index);
+        },
+        else => {},
+    }
+}
+
+fn finish(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    procs.cancel_timer(index);
+    procs.close_channels(index);
+    procs.mutex.lockUncancelable(procs.io);
+    if (IS_WINDOWS and slot.child_live) {
+        slot.output.append(procs, slot.child.stdout.data.items);
+        slot.output.total += slot.child.stdout.total - slot.child.stdout.data.items.len;
+        const err = switch (slot.streams) {
+            .merged => &slot.output,
+            .split => &slot.err_output,
+        };
+        err.append(procs, slot.child.stderr.data.items);
+        err.total += slot.child.stderr.total - slot.child.stderr.data.items.len;
+    }
+    if (slot.streams == .split) slot.output.join(&slot.err_output, procs);
+    slot.output.finish(procs);
+    slot.err_output.finish(procs);
+    slot.ended_ns = procs.clock.monotonic_ns();
+    slot.phase = .ended;
+    procs.mutex.unlock(procs.io);
+    slot.done.set(procs.io);
+}
+
+/// Frees what the slot holds; its phase is the caller's.
+fn release(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    procs.cancel_timer(index);
+    procs.close_channels(index);
+    if (slot.child_live) {
+        slot.child.deinit();
+        slot.child_live = false;
+    }
+    slot.output.deinit(procs.gpa, procs.io);
+    slot.err_output.deinit(procs.gpa, procs.io);
+    slot.cwd.deinit(procs.gpa);
+    slot.cwd = .empty;
+    if (slot.proxy_shell) |shell| {
+        if (procs.proxy) |proxy| proxy.remove_token(procs.io, shell);
+        slot.proxy_shell = null;
+    }
+    slot.failed = null;
+    slot.draining = false;
+}
 
 fn send_all(socket: Fd, parts: []const []const u8) bool {
     if (IS_WINDOWS) return false;

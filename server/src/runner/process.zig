@@ -340,7 +340,7 @@ const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.D
 
 /// The file undo's job check: a background job of the session's shells runs now.
 fn jobs_running(context: *anyopaque) bool {
-    const shells: *@import("../harness/procs.zig").Procs = @ptrCast(@alignCast(context));
+    const shells: *@import("../harness/procs.zig") = @ptrCast(@alignCast(context));
     return shells.jobs_running();
 }
 

@@ -10,8 +10,7 @@ const model_text = @import("model_text.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const Spill = @import("spill.zig").Spill;
-const procs_module = @import("procs.zig");
-const Procs = procs_module.Procs;
+const Procs = @import("procs.zig");
 
 const Result = catalog.Result;
 const Args = files.Args;
@@ -22,7 +21,7 @@ pub const TIMEOUT_S_MAX: u32 = 3600;
 pub const WAIT_S_MAX: u32 = 600;
 comptime {
     // A command's own time limit ends it before a wait with no limit gives up.
-    assert(@as(u64, TIMEOUT_S_MAX) * std.time.ns_per_s < procs_module.WAIT_NS_MAX);
+    assert(@as(u64, TIMEOUT_S_MAX) * std.time.ns_per_s < Procs.WAIT_NS_MAX);
 }
 /// A kill waits this long for the job's end.
 const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
@@ -84,12 +83,12 @@ fn preview_of(arena: std.mem.Allocator, spill: *Spill, kind: []const u8, parts: 
     return .{ .text = try std.mem.concat(arena, u8, &.{ head.text, kept.note, tail.text }), .cut = true };
 }
 
-fn parts_of(finished: procs_module.Finished) cap.Parts {
+fn parts_of(finished: Procs.Finished) cap.Parts {
     if (!finished.cut) return .of_text(finished.output);
     return .{ .head = finished.head, .tail = finished.output, .total = finished.total, .newlines = finished.newlines };
 }
 
-fn stream_parts(stream: procs_module.Stream) cap.Parts {
+fn stream_parts(stream: Procs.Stream) cap.Parts {
     if (!stream.cut) return .of_text(stream.output);
     return .{ .head = stream.head, .tail = stream.output, .total = stream.total, .newlines = stream.newlines };
 }
@@ -136,7 +135,12 @@ fn stream_text(arena: std.mem.Allocator, parts: cap.Parts, max: u64, lines_max: 
 /// over the tool cap are cut: each stream keeps its share (`share`) of the bytes and of the
 /// lines, and the cut notes name the spill file with both streams. A spill file the process
 /// thread did not write (both under HEAD_MAX, too many lines) is written here.
-fn preview_split(arena: std.mem.Allocator, spill: *Spill, kind: []const u8, finished: procs_module.Finished) error{OutOfMemory}!Preview {
+fn preview_split(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+) error{OutOfMemory}!Preview {
     const out = parts_of(finished);
     const err = stream_parts(finished.err);
     if (err.total == 0) return preview_of(arena, spill, kind, out, finished.spill);
@@ -174,7 +178,17 @@ fn ended_in(cwd: []const u8, base: []const u8) ?[]const u8 {
 
 /// One ended command as a result: the preview, then a cut note, then the end when it is not
 /// a plain success.
-fn ended(arena: std.mem.Allocator, spill: *Spill, kind: []const u8, finished: procs_module.Finished, timeout_s: u32, stop_reason: []const u8, job: ?u32, structured: bool, base: []const u8) error{OutOfMemory}!Result {
+fn ended(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+    timeout_s: u32,
+    stop_reason: []const u8,
+    job: ?u32,
+    structured: bool,
+    base: []const u8,
+) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) {
         return files.fail(arena, "the sandbox cannot start this command: it lacks {d} capabilities the profile needs", .{finished.missing.count()});
@@ -243,7 +257,7 @@ fn unknown_job(arena: std.mem.Allocator, shells: *Procs, args: Args) error{OutOf
         try std.fmt.allocPrint(arena, "{d}", .{n})
     else
         "";
-    var numbers: [procs_module.SLOTS_MAX]u32 = undefined;
+    var numbers: [Procs.SLOTS_MAX]u32 = undefined;
     var known: std.Io.Writer.Allocating = .init(arena);
     for (shells.job_numbers(&numbers), 0..) |n, i| {
         const comma = if (i > 0) ", " else "";
@@ -285,8 +299,16 @@ pub fn run(arena: std.mem.Allocator, procs: ?*Procs, spill: *Spill, args: Args, 
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Busy => files.fail(arena, "bash is busy: too many shells and jobs run", .{}),
-        error.TooManyJobs => files.fail(arena, "too many background jobs: at most {d}; end one with job=ID, kill=true", .{procs_module.JOBS_MAX}),
-        error.CommandTooLong => files.fail(arena, "the command is longer than {d} bytes", .{procs_module.COMMAND_MAX}),
+        error.TooManyJobs => files.fail(
+            arena,
+            "too many background jobs: at most {d}; end one with job=ID, kill=true",
+            .{Procs.JOBS_MAX},
+        ),
+        error.CommandTooLong => files.fail(
+            arena,
+            "the command is longer than {d} bytes",
+            .{Procs.COMMAND_MAX},
+        ),
         error.BadCommand => files.fail(arena, "the command has a NUL byte", .{}),
     };
     if (background) {
@@ -311,7 +333,13 @@ pub const UserEnd = struct {
 /// The end of a user's shell line that ran `timeout_s` at most. A cut text that the process
 /// thread did not spill goes to a `user` spill file. `base`: the session's folder, for the
 /// folder the line ended in.
-pub fn user_end(arena: std.mem.Allocator, spill: *Spill, finished: procs_module.Finished, timeout_s: u32, base: []const u8) error{OutOfMemory}!UserEnd {
+pub fn user_end(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    finished: Procs.Finished,
+    timeout_s: u32,
+    base: []const u8,
+) error{OutOfMemory}!UserEnd {
     const result = try ended(arena, spill, "user", finished, timeout_s, "", null, false, base);
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
@@ -357,7 +385,13 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
 /// exit (-1 while it runs or when it ended with no exit code), ms, spill (the file) and killed
 /// (timeout or cancelled, when the job was ended), and no output: a reader reads the file. ms is
 /// the time since its start (to its end once it ended).
-fn status(arena: std.mem.Allocator, shells: *Procs, id: procs_module.SlotId, number: u32, structured: bool) error{OutOfMemory}!Result {
+fn status(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    id: Procs.SlotId,
+    number: u32,
+    structured: bool,
+) error{OutOfMemory}!Result {
     const peek = try shells.peek(id, arena);
     var state: ?outcome.State = null;
     var exit: ?u32 = null;
@@ -420,7 +454,14 @@ fn write_time(writer: *std.Io.Writer, ms: u64) std.Io.Writer.Error!void {
 }
 
 /// Runs one check, test or gate command and gives its outcome. `stop` interrupts it.
-pub fn check(arena: std.mem.Allocator, shells: *Procs, command: []const u8, timeout_s: u32, parser: outcome.Parser, stop: *const std.atomic.Value(bool)) (procs_module.RequestError || error{OutOfMemory})!outcome.Outcome {
+pub fn check(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    command: []const u8,
+    timeout_s: u32,
+    parser: outcome.Parser,
+    stop: *const std.atomic.Value(bool),
+) (Procs.RequestError || error{OutOfMemory})!outcome.Outcome {
     assert(timeout_s > 0);
     const limit_s = @min(timeout_s, TIMEOUT_S_MAX);
     const id = try shells.submit(.{ .command = command, .timeout_ns = @as(u64, limit_s) * std.time.ns_per_s });
@@ -440,7 +481,15 @@ pub fn check(arena: std.mem.Allocator, shells: *Procs, command: []const u8, time
 
 /// Runs checks in order into `outcomes`; after one that timed out or was interrupted, the
 /// rest are not launched.
-pub fn check_all(arena: std.mem.Allocator, shells: *Procs, commands: []const []const u8, timeout_s: u32, parser: outcome.Parser, stop: *const std.atomic.Value(bool), outcomes: []outcome.Outcome) (procs_module.RequestError || error{OutOfMemory})!void {
+pub fn check_all(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    commands: []const []const u8,
+    timeout_s: u32,
+    parser: outcome.Parser,
+    stop: *const std.atomic.Value(bool),
+    outcomes: []outcome.Outcome,
+) (Procs.RequestError || error{OutOfMemory})!void {
     assert(outcomes.len == commands.len);
     var stopped: ?outcome.State = null;
     for (commands, outcomes) |command, *result| {
@@ -498,7 +547,7 @@ test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused s
     try testing.expectEqual(Share{ .out = 0, .err = 1000 }, share(0, 2000, 1000));
 }
 
-fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) procs_module.Finished {
+fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) Procs.Finished {
     return .{
         .end = .{ .exited = 1 },
         .stop = .none,

@@ -7,8 +7,7 @@ const builtin = @import("builtin");
 const metric = @import("../metric.zig");
 const testing = std.testing;
 const Io = std.Io;
-const procs_module = @import("procs.zig");
-const Procs = procs_module.Procs;
+const Procs = @import("procs.zig");
 const guard = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const Profile = profile_module.Profile;
@@ -75,7 +74,7 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn run(fixture: *Fixture, request: procs_module.Request) !procs_module.Finished {
+    fn run(fixture: *Fixture, request: Procs.Request) !Procs.Finished {
         const id = try fixture.procs.submit(request);
         try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
         return fixture.procs.take(id, fixture.arena_state.allocator());
@@ -103,7 +102,7 @@ test "harness procs: output, exit code and the warm shell" {
     try fixture.wait_warm(1);
     const first = try fixture.run(.{ .command = "echo out; echo err >&2; pwd; exit 3" });
     try testing.expectEqual(@as(u32, 3), first.end.exited);
-    try testing.expectEqual(procs_module.Stop.none, first.stop);
+    try testing.expectEqual(Procs.Stop.none, first.stop);
     const expected = try std.fmt.allocPrint(fixture.arena_state.allocator(), "out\nerr\n{s}\n", .{fixture.root});
     try testing.expectEqualStrings(expected, first.output);
     try testing.expect(!first.cut);
@@ -184,7 +183,7 @@ test "harness procs: a time limit, an interrupt and a missing program" {
     defer fixture.deinit();
 
     const timed = try fixture.run(.{ .command = "echo before; sleep 30", .timeout_ns = 200 * std.time.ns_per_ms });
-    try testing.expectEqual(procs_module.Stop.timeout, timed.stop);
+    try testing.expectEqual(Procs.Stop.timeout, timed.stop);
     try testing.expect(timed.end == .signaled);
     try testing.expectEqualStrings("before\n", timed.output);
 
@@ -192,7 +191,7 @@ test "harness procs: a time limit, an interrupt and a missing program" {
     const id = try fixture.procs.submit(.{ .command = "sleep 30" });
     try testing.expect(fixture.procs.wait(id, &stop, WAIT_NS, true));
     const interrupted = try fixture.procs.take(id, fixture.arena_state.allocator());
-    try testing.expectEqual(procs_module.Stop.interrupt, interrupted.stop);
+    try testing.expectEqual(Procs.Stop.interrupt, interrupted.stop);
 
     const missing = try fixture.run(.{ .command = "no-such-program-ymir" });
     try testing.expectEqual(@as(u32, 127), missing.end.exited);
@@ -223,17 +222,17 @@ test "harness procs: a wait with no limit gives up at WAIT_NS_MAX and kills the 
 
     const id = try fixture.procs.submit(.{ .command = "sleep 30" });
     // One nanosecond short of the ceiling the wait goes on; at it, the wait gives up.
-    const setter = try std.Thread.spawn(.{}, advance_later, .{ &fake, procs_module.WAIT_NS_MAX - 1 });
+    const setter = try std.Thread.spawn(.{}, advance_later, .{ &fake, Procs.WAIT_NS_MAX - 1 });
     const early = fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false);
     setter.join();
     try testing.expect(!early);
-    const ceiling = try std.Thread.spawn(.{}, advance_later, .{ &fake, procs_module.WAIT_NS_MAX });
+    const ceiling = try std.Thread.spawn(.{}, advance_later, .{ &fake, Procs.WAIT_NS_MAX });
     try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, null, true));
     ceiling.join();
     // The ceiling asked a kill: the command ends (the fake clock no longer moves).
     try testing.expect(fixture.procs.wait(id, &fixture.no_stop, null, true));
     const killed = try fixture.procs.take(id, fixture.arena_state.allocator());
-    try testing.expectEqual(procs_module.Stop.kill, killed.stop);
+    try testing.expectEqual(Procs.Stop.kill, killed.stop);
 }
 
 test "harness procs: a long output goes to a spill file with its tail in memory" {
@@ -247,7 +246,7 @@ test "harness procs: a long output goes to a spill file with its tail in memory"
     const result = try fixture.run(.{ .command = std.fmt.comptimePrint("seq 1 {d}", .{lines}) });
     try testing.expect(result.end.success());
     try testing.expect(result.cut);
-    try testing.expect(result.total > procs_module.HEAD_MAX);
+    try testing.expect(result.total > Procs.HEAD_MAX);
     try testing.expect(std.mem.endsWith(u8, result.output, "39999\n40000\n"));
     try testing.expect(result.spill.len > 0);
     const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, result.spill, testing.allocator, .limited(1 << 20));
@@ -333,16 +332,16 @@ test "harness procs: split streams past HEAD_MAX are cut; the spill file holds s
     const both = try fixture.run(.{ .command = "seq 1 30000; seq 50001 80000 >&2", .streams = .split });
     try testing.expect(both.cut);
     try testing.expect(both.err.cut);
-    try testing.expect(both.total > procs_module.HEAD_MAX);
-    try testing.expect(both.err.total > procs_module.HEAD_MAX);
-    try testing.expectEqual(@as(usize, procs_module.HEAD_MAX), both.head.len);
-    try testing.expectEqual(@as(usize, procs_module.HEAD_MAX), both.err.head.len);
+    try testing.expect(both.total > Procs.HEAD_MAX);
+    try testing.expect(both.err.total > Procs.HEAD_MAX);
+    try testing.expectEqual(@as(usize, Procs.HEAD_MAX), both.head.len);
+    try testing.expectEqual(@as(usize, Procs.HEAD_MAX), both.err.head.len);
     try testing.expect(std.mem.startsWith(u8, both.head, "1\n2\n"));
     try testing.expect(std.mem.endsWith(u8, both.output, "29999\n30000\n"));
     try testing.expect(std.mem.startsWith(u8, both.err.head, "50001\n"));
     try testing.expect(std.mem.endsWith(u8, both.err.output, "79999\n80000\n"));
-    try testing.expect(both.output.len <= procs_module.TAIL_MAX);
-    try testing.expect(both.err.output.len <= procs_module.TAIL_MAX);
+    try testing.expect(both.output.len <= Procs.TAIL_MAX);
+    try testing.expect(both.err.output.len <= Procs.TAIL_MAX);
     try testing.expect(both.spill.len > 0);
     const spilled = try Io.Dir.cwd().readFileAlloc(testing.io, both.spill, testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(spilled);
@@ -417,7 +416,7 @@ test "harness procs: a background job runs in its own group and can be ended" {
     const id = try fixture.procs.submit(.{ .command = command, .job = true });
     const number = fixture.procs.job_number(id);
     try testing.expect(number > 0);
-    try testing.expectEqual(@as(?procs_module.SlotId, id), fixture.procs.find_job(number));
+    try testing.expectEqual(@as(?Procs.SlotId, id), fixture.procs.find_job(number));
     try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false));
     const peek = try fixture.procs.peek(id, arena);
     try testing.expect(peek.running);
@@ -431,9 +430,9 @@ test "harness procs: a background job runs in its own group and can be ended" {
     fixture.procs.cancel(id, .kill);
     try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, false));
     const ended = try fixture.procs.take(id, arena);
-    try testing.expectEqual(procs_module.Stop.kill, ended.stop);
+    try testing.expectEqual(Procs.Stop.kill, ended.stop);
     try testing.expect(ended.end == .signaled);
-    try testing.expectEqual(@as(?procs_module.SlotId, null), fixture.procs.find_job(number));
+    try testing.expectEqual(@as(?Procs.SlotId, null), fixture.procs.find_job(number));
 }
 
 /// Serves `count` HTTP requests with `ok`.

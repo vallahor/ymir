@@ -51,7 +51,7 @@ const oracle_seed = @import("oracle_seed.zig");
 const skills_module = @import("skills.zig");
 const trust_module = @import("../settings/trust.zig");
 const checks_config = @import("../codemode/checks_config.zig");
-const procs_module = @import("../harness/procs.zig");
+const Procs = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
@@ -253,7 +253,7 @@ pub const Options = struct {
     limit: ?limit_module.Hook = null,
     /// The session's shells: x-ymir/start's `env` goes to the next ones, and the user's shell
     /// lines (`command/exec`) run there. Null: nowhere, and `command/exec` is unsupported.
-    shells: ?*procs_module.Procs = null,
+    shells: ?*Procs = null,
     /// The policy check of the user's shell lines, the one of the agent's bash; none: each
     /// line runs.
     gate: agent_module.Gate = .none,
@@ -452,7 +452,7 @@ pub const Runner = struct {
     last_text: std.ArrayList(u8) = .empty,
     plugins: ?*plugin_host.Host,
     limit: ?limit_module.Hook,
-    shells: ?*procs_module.Procs,
+    shells: ?*Procs,
     gate: agent_module.Gate,
     undo: ?*Undo,
     search: ?*backends.Searcher,
@@ -539,7 +539,7 @@ pub const Runner = struct {
         /// The id of its `user_bypass` row; 0: none.
         bypass_row: i64 = 0,
         /// The running command; null while its card waits.
-        slot: ?procs_module.SlotId = null,
+        slot: ?Procs.SlotId = null,
         /// The output bytes that went out as `item.delta`.
         sent: u64 = 0,
 
@@ -3957,8 +3957,8 @@ pub const Runner = struct {
 
     /// Sets x-ymir/start's `env` in the shells: a string sets a name, null unsets it. A name
     /// that may hold a credential is not the client's to set; a name the host set stays.
-    fn start_env(arena: std.mem.Allocator, shells: *procs_module.Procs, env: std.json.ObjectMap) !void {
-        var changes: std.ArrayList(procs_module.EnvChange) = .empty;
+    fn start_env(arena: std.mem.Allocator, shells: *Procs, env: std.json.ObjectMap) !void {
+        var changes: std.ArrayList(Procs.EnvChange) = .empty;
         var entries = env.iterator();
         while (entries.next()) |entry| {
             const name = entry.key_ptr.*;
