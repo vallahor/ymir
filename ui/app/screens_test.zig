@@ -1712,6 +1712,8 @@ test "app toasts: the card keeps text and the dismiss target inside both pixel s
         var app: App = undefined;
         try fixed_app(&app);
         defer app.deinit();
+        // The record compares with the colors of this theme; the default is Targino.
+        app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
         app.toasts.observe_disk(15 << 30);
         const note = "Only 15.0 GB left on the disk";
         try expect_toast_record(.{ .app = &app }, density, "toast_x", "center_card", note);
