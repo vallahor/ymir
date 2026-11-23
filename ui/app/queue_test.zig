@@ -433,6 +433,11 @@ test "queue controls: return only an acknowledged pending steer to local follow-
     try s.init();
     defer s.deinit();
     try s.pending();
+    try s.view.move_to(s.ctx, "steer_back");
+    try s.frame();
+    s.view.clock_ms += 500;
+    try s.frame();
+    try t.expect(s.visible("it waits in the queue for the run to end"));
     try s.reply(0, REFUSED);
     try s.click("steer_back");
     try t.expectEqual(1, s.app.pending.count);
@@ -621,6 +626,69 @@ test "queue controls: the reopened shell owner advances only after its command c
         &.{"session/unsubscribe"},
         &.{ "turn/start", "s_1", "after command" },
     });
+}
+
+test "queue controls: compaction holds the queue after a completed turn" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    _ = try s.event(END);
+    _ = try s.event(
+        \\{"session":"s_1","seq":10,"type":"item.started","item":"fold",
+        \\"data":{"id":"fold","kind":"compaction","status":"running","data":{"summary":""}}}
+    );
+    try s.enqueue("after the fold");
+    try t.expect(s.visible("Compacting context"));
+    try t.expectEqual(1, s.app.local_queue().?.count);
+    _ = try s.event(
+        \\{"session":"s_1","seq":11,"type":"item.completed","item":"fold",
+        \\"data":{"id":"fold","kind":"compaction","status":"completed","data":{"summary":"Done"}}}
+    );
+    try s.reply(0, "\"result\":{\"item\":\"u\",\"queued\":false,\"seq\":12}");
+    try s.dispatch();
+    try t.expect(!s.visible("Compacting context"));
+    try t.expectEqual(0, s.app.local_queue().?.count);
+    try s.requests(&.{&.{ "turn/start", "s_1", "after the fold" }});
+}
+
+test "queue controls: only a newly completed human prompt can take a matching draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const snapshot =
+        \\{"session":{"id":"s_1","status":"running","last_seq":1},"snapshot_seq":1,
+        \\"turn":{"id":"t_1","status":"running"},"items":[
+        \\{"id":"old","kind":"user_message","status":"completed",
+        \\"data":{"text":"same prompt"}}]}
+    ;
+    const arena = s.arena.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, snapshot, .{});
+    s.app.composer.set_text("same prompt");
+    try s.app.load_current(arena, "s_1", &parsed, .existing);
+    _ = try s.event(
+        \\{"session":"s_1","seq":2,"type":"item.completed","item":"old",
+        \\"data":{"id":"old","kind":"user_message","status":"completed",
+        \\"data":{"text":"same prompt"}}}
+    );
+    try t.expectEqualStrings("same prompt", s.app.composer.text());
+    _ = try s.event(
+        \\{"session":"s_1","seq":3,"type":"item.completed","item":"automatic",
+        \\"data":{"id":"automatic","kind":"user_message","status":"completed",
+        \\"data":{"text":"same prompt","x-ymir/notice":true}}}
+    );
+    try t.expectEqualStrings("same prompt", s.app.composer.text());
+    _ = try s.event(
+        \\{"session":"s_1","seq":4,"type":"item.completed","item":"different",
+        \\"data":{"id":"different","kind":"user_message","status":"completed",
+        \\"data":{"text":"different prompt"}}}
+    );
+    try t.expectEqualStrings("same prompt", s.app.composer.text());
+    _ = try s.event(
+        \\{"session":"s_1","seq":5,"type":"item.completed","item":"accepted",
+        \\"data":{"id":"accepted","kind":"user_message","status":"completed",
+        \\"data":{"text":"same prompt"}}}
+    );
+    try t.expectEqualStrings("", s.app.composer.text());
 }
 
 test "queue controls: a recovery continuation does not insert a paragraph inside a prompt" {

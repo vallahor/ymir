@@ -6,6 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
+const settings_fff = @import("settings_fff.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
@@ -42,10 +43,6 @@ const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: eve
 /// The keys of the Models rows that have no schema entry of their own, after the row keys.
 const PROJECT_MODEL_KEY = 0x100;
 const REOPEN_KEY = 0x101;
-const FFF_KEY = 0x102;
-const FFF_TITLE = "fff library";
-const FFF_NOTE = "The version the server searches with. Not available yet: the server does " ++
-    "not report its fff library or check for updates.";
 
 const Sizes = struct {
     header: f32,
@@ -107,6 +104,8 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
+    search_undo: ymui.text_input.Undo = .{},
+    fff: settings_fff.State = .{},
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -117,13 +116,25 @@ pub const Window = struct {
             key.codepoint == ',' and key.mods.eql(command);
     }
 
+    pub fn deinit(window: *Window, gpa: std.mem.Allocator) void {
+        window.search_undo.deinit(gpa);
+        window.* = undefined;
+    }
+
+    pub fn reset(window: *Window) void {
+        window.search_undo.clear();
+        window.* = .{ .search_undo = window.search_undo };
+    }
+
     pub fn open(window: *Window) void {
-        window.* = .{ .shown = true };
+        window.reset();
+        window.shown = true;
     }
 
     /// Opens Settings at `page` (the command palette's "Settings: PAGE" rows).
     pub fn open_page(window: *Window, page: Page) void {
-        window.* = .{ .shown = true, .schema_page = page };
+        window.open();
+        window.schema_page = page;
     }
 
     fn close(window: *Window, ctx: *Context, palette: *Palette) void {
@@ -141,6 +152,7 @@ pub const Window = struct {
         window.reveal = REVEAL_FRAMES;
         window.select = .{};
         window.restoring = null;
+        window.search_undo.clear();
         window.len = 0;
         window.cursor = 0;
         ctx.focus = .none;
@@ -151,6 +163,7 @@ pub const Window = struct {
     /// consumes the returned action.
     pub fn draw(
         window: *Window,
+        gpa: std.mem.Allocator,
         ctx: *Context,
         palette: *Palette,
         status: *const Status,
@@ -158,6 +171,7 @@ pub const Window = struct {
         shadows: *bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
+        try window.search_undo.reserve(gpa);
         if (window.revision != palette.schema_revision) {
             window.revision = palette.schema_revision;
             window.anchor = null;
@@ -370,6 +384,7 @@ pub const Window = struct {
                         .escape => if (window.select.open != .none) {
                             continue;
                         } else if (focused and window.len > 0) {
+                            window.search_undo.clear();
                             window.len = 0;
                             window.cursor = 0;
                         } else if (focused) {
@@ -430,6 +445,7 @@ pub const Window = struct {
         const line = ctx.label_size(.{ .role = .ui }, " ").height;
         const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
             .tag = "settings_search_input",
+            .undo = &window.search_undo,
             .accessible_label = "Search settings",
             .placeholder = "Search settings",
             .placeholder_focused = pixels,
@@ -646,6 +662,10 @@ pub const Window = struct {
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
+            .context => if (palette.schema.context) |settings|
+                window.context_rows(ctx, settings)
+            else
+                window.schema_rows(ctx, palette, status, page),
             else => window.schema_rows(ctx, palette, status, page),
         };
     }
@@ -670,6 +690,69 @@ pub const Window = struct {
         defer controls.settings_row_end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
+    }
+
+    fn context_rows(
+        window: *Window,
+        ctx: *Context,
+        settings: schema_file.ContextSettings,
+    ) Error!?Action {
+        try controls.section_header(ctx, @src(), "Context summary", .{});
+        const at = try window.context_limit(ctx, .at, settings.at);
+        const keep = try window.context_limit(ctx, .keep, settings.keep);
+        return at orelse keep;
+    }
+
+    fn context_limit(
+        window: *Window,
+        ctx: *Context,
+        limit: schema_file.ContextLimit,
+        tokens: ?i64,
+    ) Error!?Action {
+        const labels: []const []const u8 = switch (limit) {
+            .at => &.{ "≤ 180K (default)", "100K", "150K", "200K", "300K", "500K", "800K" },
+            .keep => &.{ "15K (default)", "30K", "60K", "100K" },
+        };
+        const steps: []const ?i64 = switch (limit) {
+            .at => &.{ null, 100_000, 150_000, 200_000, 300_000, 500_000, 800_000 },
+            .keep => &.{ null, 30_000, 60_000, 100_000 },
+        };
+        var selected: ?u32 = null;
+        for (steps, 0..) |step, at| {
+            if (step == tokens) selected = @intCast(at);
+        }
+        var buffer: [24]u8 = undefined;
+        const shown = if (tokens) |size|
+            std.mem.print(&buffer, "{d}K", .{@divTrunc(size, 1000)}) catch unreachable
+        else switch (limit) {
+            .at => "≤ 180K",
+            .keep => "15K",
+        };
+        const key = switch (limit) {
+            .at => "ctx_at",
+            .keep => "ctx_keep",
+        };
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(limit) },
+            .tag = "settings_row",
+            .title = switch (limit) {
+                .at => "Summarize at",
+                .keep => "Keep",
+            },
+            .description = switch (limit) {
+                .at => "Context size in tokens that triggers a summary of older steps.",
+                .keep => "Tokens of the newest steps to keep after a summary.",
+            },
+            .dirty = tokens != null,
+        });
+        defer controls.settings_row_end(ctx);
+        const picked = try controls.select(ctx, @src(), &window.select, labels, selected, .{
+            .tag = key,
+            .text = shown,
+        });
+        const value = if (row.reset) null else steps[picked orelse return null];
+        if (value == tokens) return null;
+        return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
@@ -702,7 +785,7 @@ pub const Window = struct {
                 .row => |row| {
                     const action = try window.schema_row(ctx, palette, status, row, anchored);
                     if (chosen == null) chosen = action;
-                    if (palette.catalog.field_of(row) == .search) try fff_row(ctx);
+                    if (palette.catalog.field_of(row) == .search) try window.fff.draw(ctx);
                 },
             }
         }
@@ -767,7 +850,8 @@ pub const Window = struct {
         const key = entry.key();
         switch (entry.edit) {
             .toggle => {
-                var on = if (entry.value()) |value| std.mem.eql(u8, value, "true") else false;
+                const value = entry.value() orelse entry.default() orelse "false";
+                var on = std.mem.eql(u8, value, "true");
                 if (try ymui.toggle(ctx, @src(), "", &on, .{ .tag = key })) {
                     return .{ .chosen = .{ .toggle = .{ .entry = row, .on = on } } };
                 }
@@ -798,18 +882,6 @@ pub const Window = struct {
         }
     }
 
-    /// The row of the search library under "Search with". The server has no key or method for
-    /// it: the title and an honest note, no control.
-    fn fff_row(ctx: *Context) Error!void {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = FFF_KEY },
-            .tag = "settings_row",
-            .title = FFF_TITLE,
-            .description = FFF_NOTE,
-        });
-        controls.settings_row_end(ctx);
-    }
-
     /// A closed set: a switch for on and off, a segmented control for a few values, else a
     /// select.
     fn choices(
@@ -825,6 +897,7 @@ pub const Window = struct {
         if (current == null) if (status.current[known]) |at| {
             current = at;
         };
+        if (current == null) current = value_index(values, entry.default());
         const on_at = value_index(values, "on");
         if (values.len == 2 and on_at != null and current != null) {
             var on = current.? == on_at.?;

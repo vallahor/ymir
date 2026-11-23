@@ -335,8 +335,12 @@ pub const Queue = struct {
                     const tip = "Edit: takes it back from the agent; saving steers it again";
                     if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
                         action = .{ .source = source, .key = key, .kind = .edit };
-                    if (try control(ctx, @src(), "Back to queue", "steer_back"))
-                        action = .{ .source = source, .key = key, .kind = .back };
+                    const back_tip = "Takes it back from the agent: " ++
+                        "it waits in the queue for the run to end";
+                    if (try draw_control(ctx, @src(), .none, "Back to queue", .{
+                        .tag = "steer_back",
+                        .tip = back_tip,
+                    })) action = .{ .source = source, .key = key, .kind = .back };
                 } else if (source == .local) {
                     if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
                         action = .{ .source = source, .key = key, .kind = .edit };
@@ -496,15 +500,26 @@ pub fn keyed_control(
     label: []const u8,
     tag: []const u8,
 ) ymui.context.Error!bool {
+    return draw_control(ctx, src, key, label, .{ .tag = tag });
+}
+
+fn draw_control(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    key: ymui.id.Key,
+    label: []const u8,
+    options: struct { tag: []const u8, tip: ?[]const u8 = null },
+) ymui.context.Error!bool {
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{});
     try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
+        .tag = options.tag,
         .semantic = .button,
         .height = .{ .fixed = ctx.metrics.line },
         .fill = if (hit.hovered or hit.focused) .hover else .none,
     });
     _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .muted, .wrap = .none });
     ymui.box_end(ctx);
+    if (options.tip) |tip| try ymui.tooltip(ctx, id, tip, .above);
     return hit.fired();
 }
