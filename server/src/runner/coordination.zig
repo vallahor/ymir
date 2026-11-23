@@ -520,6 +520,7 @@ fn consult(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(ConsultArgs, arena, args_json) catch |err|
         return bad_args(arena, .consult, err);
+    // A missing field takes precedence over the coordinator's role check.
     const question = args.question orelse return .{
         .text = "consult: question is required: consult{question=\"...\", handoff=\"...\"}",
         .failed = true,
@@ -533,6 +534,39 @@ fn consult(
         .context = args.context,
         .model = args.model,
     } });
+}
+
+test "runner coordination: consult requires a question before it checks the caller's role" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_consult", .session = "s_1", .cwd = "/p", .role = .consultant },
+    });
+    defer coordination.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+
+    const missing = try coordination.consult(arena.allocator(), "{}", &stop);
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings(
+        "consult: question is required: consult{question=\"...\", handoff=\"...\"}",
+        missing.text,
+    );
+
+    const recursion = try coordination.consult(
+        arena.allocator(),
+        "{\"question\":\"Which file?\"}",
+        &stop,
+    );
+    try testing.expect(recursion.failed);
+    try testing.expectEqualStrings(
+        "consult: a consultant asks no consultant (no recursion)",
+        recursion.text,
+    );
 }
 
 /// A reviewer's run reviews: it starts no workers (the policy's spawn rule of a reviewer).
