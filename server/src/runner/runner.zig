@@ -243,6 +243,8 @@ signin: ?*ChatgptSignin = null,
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
 const LOCK_RETRY_MS: u32 = 100;
+/// Limit the ready outputs read before a stats reply so a busy agent cannot delay it.
+const STATS_STEPS_MAX = 64;
 /// `overloaded` replies ask the client to try again after this time.
 pub const RETRY_AFTER_MS: i64 = 1000;
 /// The longest session id (`[A-Za-z0-9_-]`).
@@ -3160,6 +3162,18 @@ fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 
 fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    // A stats poll and the agent's wake can reach the same loop pass. Send the ready
+    // turn events first. Some one-shot clients stop reading a batch at the reply.
+    if (runner.busy()) runner.agent_woke();
+    const turn = runner.turns;
+    for (0..STATS_STEPS_MAX) |_| {
+        if (!runner.busy() or runner.turns != turn or !runner.wants_step()) break;
+        runner.step() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            // The runner reports the failure on the event stream.
+            else => break,
+        };
+    }
     try runner.reply(message.id, runner.stats());
 }
 
