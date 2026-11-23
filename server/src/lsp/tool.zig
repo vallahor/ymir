@@ -79,7 +79,9 @@ pub const LspTool = struct {
                 ),
             );
         };
-        if (args.path.len == 0 and (kind == .diagnostics or (kind == .symbols and args.query.len == 0)))
+        if (args.path.len == 0 and kind == .diagnostics)
+            return failure("lsp: diagnostics takes path (a file)");
+        if (args.path.len == 0 and kind == .symbols and args.query.len == 0)
             return failure("lsp: a path is required; " ++ USAGE);
         const answer = try tool.client.ask(arena, tool.table, .{
             .kind = kind,

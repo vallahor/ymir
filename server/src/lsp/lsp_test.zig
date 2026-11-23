@@ -8,6 +8,7 @@ const Io = std.Io;
 const languages = @import("../settings/languages.zig");
 const guard = @import("../sandbox/guard.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
+const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
 const LineFinder = @import("../scout/line_finder.zig").LineFinder;
 const Servers = @import("servers.zig");
@@ -91,10 +92,12 @@ const Fixture = struct {
             \\ {{"id":"fake-settle","extensions":[".fks"],"lsp":{{"id":"fake-settle","command":[{f},"settle"]}}}},
             \\ {{"id":"fake-pull","extensions":[".fkp"],"lsp":{{"id":"fake-pull","command":[{f},"pull"]}}}},
             \\ {{"id":"fake-pull-fail","extensions":[".fkf"],"lsp":{{"id":"fake-pull-fail","command":[{f},"pull_fail"]}}}},
+            \\ {{"id":"fake-drop-open","extensions":[".fkd"],"lsp":{{"id":"fake-drop-open","command":[{f},"drop_open"]}}}},
+            \\ {{"id":"fake-end-on-open","extensions":[".fke"],"lsp":{{"id":"fake-end-on-open","command":[{f},"end_on_open"]}}}},
             \\ {{"id":"lua","lsp":{{"id":"lua-missing","command":["ymir-no-such-language-server"]}}}},
             \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}},
             \\ {{"id":"python","lsp":{{"id":"fake-python-hang","command":[{f},"hang"]}}}}]
-        , .{ fake, fake, fake, fake, fake, fake, fake, fake })});
+        , .{ fake, fake, fake, fake, fake, fake, fake, fake, fake, fake })});
         try fixture.servers.start(.{
             .gpa = testing.allocator,
             .io = io,
@@ -709,6 +712,159 @@ test "lsp client: the timeouts and diagnostics waits of the doc, and no idle tim
     try testing.expectEqual(5 * std.time.ns_per_s, options.pull_ns);
     // A server lives until the session's agent closes: the servers have no idle setting.
     try testing.expect(!@hasField(Servers.Options, "idle_ns"));
+}
+
+test "lsp tool E10: diagnostics without a path ask for a file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics"}
+    , "lsp: diagnostics takes path (a file)");
+}
+
+test "lsp tool E18: diagnostics report failed document sync" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // The write must be larger than the socket buffer, so closing the child is observable.
+    const source = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(source, ' ');
+    try fixture.write("ws/open.fkd", source);
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics","path":"open.fkd"}
+    , try arena.print("lsp fake-drop-open: fake-drop-open did not take {s}/open.fkd", .{fixture.workspace}));
+}
+
+test "lsp tool E21: a server that ends before publishing is a failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/ends.fke", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics","path":"ends.fke"}
+    , "lsp fake-end-on-open: the server ended");
+}
+
+test "lsp tool E19: a change without a publish keeps the last diagnostics" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/old.fk", SOURCE);
+    const first = try fixture.call(
+        \\{"action":"diagnostics","path":"old.fk"}
+    );
+    try testing.expect(!first.failed);
+    try fixture.write("ws/old.fk", SOURCE ++ "\n");
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"old.fk"}
+    , "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push; the last published, none newer in 0.2 s, 0.0 s)\nold.fk:2:3: warning: fake warning v1");
+}
+
+test "lsp tool E20: the no-publish mode states the wait" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/quiet.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"quiet.fk"}
+    , "lsp fake-lsp: no diagnostics of quiet.fk (push; none published in 0.2 s, 0.0 s; not a clean result)");
+}
+
+test "lsp tool E22: a failed pull and no push cannot be a clean result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/quiet.fkf", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"quiet.fkf"}
+    , "lsp fake-pull-fail: no diagnostics of quiet.fkf (push; none published in 0.2 s, 0.0 s; not a clean result)");
+}
+
+test "lsp tool E23: an empty publish reports no problems" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/clean.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"clean.fk"}
+    , "lsp fake-lsp: no problems in clean.fk (push, 0.0 s)");
+}
+
+test "lsp tool E24: the headline counts all severities and sorts errors first" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/mixed_diags.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"mixed_diags.fk"}
+    , "lsp fake-lsp: 1 errors, 1 warnings, 2 other (push, 0.0 s)\n" ++
+        "mixed_diags.fk:3:1: error: error text\n" ++
+        "mixed_diags.fk:4:1: warning: warning text\n" ++
+        "mixed_diags.fk:1:1: hint: hint text\n" ++
+        "mixed_diags.fk:2:1: info: info text");
+}
+
+test "lsp tool E25: diagnostics list fifty entries and count the rest" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/many_diags.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"many_diags.fk"}
+    , try std.mem.concat(fixture.arena_state.allocator(), u8, &.{
+        "lsp fake-lsp: 51 errors, 0 warnings, 0 other (push, 0.0 s)\n",
+        try repeated_text(&fixture, "many_diags.fk:1:1: error: same message\n", 50, "… 1 more"),
+    }));
+}
+
+test "lsp tool E26: a diagnostic row keeps the protocol column and the first message line" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/utf16_diag.fk", "éé alpha\n");
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"utf16_diag.fk"}
+    , "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, 0.0 s)\nutf16_diag.fk:1:3: warning: first line");
 }
 
 test "lsp client: a push answer waits until no newer publish comes for the settle time" {
