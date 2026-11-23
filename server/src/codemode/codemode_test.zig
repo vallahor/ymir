@@ -612,6 +612,38 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     for (r.result.nested) |call| try testing.expect(call.structured);
 }
 
+test "codemode: failed calls include the note for an ignored field" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "read",
+        .description = "",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},"fail":{"type":"boolean"}}}
+        ,
+        .effect = .read,
+        .strict = true,
+    }};
+    try r.go(
+        \\local ok, err = pcall(tools.read, {path="x", fail=true, colour="red"})
+        \\assert(not ok)
+        \\print(err)
+        \\tools.read({path="y", fail=true, colour="blue"}, {structured=true})
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        \\read {"fail":true,"path":"x"}
+        \\(ignored unknown field colour; fields: fail, path)
+        \\
+        \\[tool error: read]
+        \\read {"fail":true,"path":"y"}
+        \\(ignored unknown field colour; fields: fail, path)
+        \\summary: call 2 failed (line 4): read y; 0 ok; 0 not run
+        \\calls[1]{n,status,tool,arg:raw}:
+        \\  1,failed,read,x
+    , r.result.text);
+}
+
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
     var r: Run = .init();
     defer r.deinit();

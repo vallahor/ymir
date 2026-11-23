@@ -3212,7 +3212,7 @@ fn give_result(
     // its exit field.
     const exit_field = form.structured and std.mem.eql(u8, name, "bash") and has_exit(ev, v);
     if (result.failed and form.expect == .ok and !exit_field) {
-        return tool_error(ev, name, result.text);
+        return tool_error(ev, name, text);
     }
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
