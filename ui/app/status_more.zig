@@ -209,6 +209,10 @@ fn draw_trust(ctx: *Context, root: []const u8, free: f32, scale: f32) Error!bool
 }
 
 const Tab = enum { skills, plugins, payload, profiler };
+/// The bar's height and its gap above the status row; the Skills list has the same gap
+/// above the bar.
+const BAR_HEIGHT = 30;
+const BAR_GAP = 4;
 
 /// Skills uses the session command catalog. Other tabs describe a client limitation.
 pub fn draw_bar(
@@ -240,14 +244,14 @@ pub fn draw_bar(
     const x_max = @max(row.x, row.x + row.width - width);
     const x = std.math.clamp(anchor.center().x - width / 2, row.x, x_max);
     menu.card = try ymui.layer_begin(ctx, @src(), .{
-        .origin = .{ .x = x, .y = row.y - 34 * scale },
+        .origin = .{ .x = x, .y = row.y - (BAR_HEIGHT + BAR_GAP) * scale },
         .shadow = true,
         .trap = true,
         .card = .{
             .tag = "status_more_menu",
             .direction = .row,
             .width = .{ .fixed = width },
-            .height = .{ .fixed = 30 * scale },
+            .height = .{ .fixed = BAR_HEIGHT * scale },
             .padding = .tab_gap,
             .fill = .surface,
             .border = .thin,
@@ -256,6 +260,7 @@ pub fn draw_bar(
         },
     });
     defer ymui.layer_end(ctx);
+    const prior_list = menu.list;
     menu.list = .none;
     var choice: ?skills_menu.Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
@@ -292,7 +297,21 @@ pub fn draw_bar(
             .profiler => "Profiling is not available in this client",
         }, .above);
         if (selected) {
-            var options: ymui.layer.LayerOptions = .{ .placement = .above };
+            // The list ends at the tab's right end, a gap above the bar, so the bar stays in
+            // sight. Its size and the tab's box come from the last frame.
+            const prior = ctx.box_of(prior_list);
+            const tab_box = ctx.box_of(id);
+            if (prior == null or tab_box == null) ctx.refresh(@src());
+            const size: ymui.metrics.Size = if (prior) |box|
+                .{ .width = box.width, .height = box.height }
+            else
+                .{ .width = 0, .height = 0 };
+            const right = if (tab_box) |box| box.x + box.width else x + widths[i];
+            const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
+            var options: ymui.layer.LayerOptions = .{ .origin = .{
+                .x = @max(row.x, right - size.width),
+                .y = @max(0, bar_top - BAR_GAP * scale - size.height),
+            } };
             options.card.tag = "skills";
             menu.list = try ymui.layer_begin(ctx, @src(), options);
             choice = try picker.draw(ctx, palette);
