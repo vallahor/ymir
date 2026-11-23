@@ -2115,7 +2115,8 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         // The second rewind can still use the checkpoint. Only its report takes effect.
         .{ .recorded = one_call("report", "codemode", "{\\\"code\\\":\\\"" ++
             "text(tools.rewind{report='discarded first report'}); " ++
-            "return tools.rewind{report='bug at a.zig:7', files=true, force=true}\\\"}") },
+            "return tools.rewind{report='bug at a.zig:7', brief='compact clue', " ++
+            "done=true, files=true, force=true}\\\"}") },
         .{ .script = .{ .text = "done" } },
     };
     for ([_]@import("../codemode/stream.zig").Mode{ .off, .on }) |mode| {
@@ -2134,6 +2135,13 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         var h: Harness = undefined;
         try h.start(&replies, false);
         defer h.close();
+        const criteria: []const []const u8 = if (mode == .off) &.{"Shows the fix"} else &.{};
+        var plan = try open_rewind_plan("main", criteria);
+        defer plan.db.close();
+        h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .main = .{
+            .cwd = "/p",
+            .session = "s_test",
+        } } };
         h.native.tools = codemode_tool.tools();
         h.native.gate = .{ .check_fn = Gate.check };
         h.native.set_tools_mode(.codemode);
@@ -2160,7 +2168,26 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         try testing.expect(std.mem.find(u8, last, "discarded first report") == null);
         try testing.expect(std.mem.find(u8, last, "checkpoint script finished") != null);
         try testing.expect(std.mem.find(u8, last, "Checkpoint set (find it)") != null);
-        try testing.expect(std.mem.find(u8, last, "bug at a.zig:7\\n" ++ rewind.FILES_OFF) != null);
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const step_outcome = if (mode == .off)
+            "still active (not done: criterion 1 is unchecked.)"
+        else
+            "done; next: step 2 \"Continue\" is active";
+        try testing.expectEqualStrings(try arena.print(
+            "<system-reminder>Exploration report (the 4 messages since the checkpoint left " ++
+                "the context):\nbug at a.zig:7\nFiles: file snapshots are off in this session; " ++
+                "nothing was restored.\n(Rewind done: do not call rewind again. " ++
+                "P1 step 1 \"Explore\": brief saved; {s}.)</system-reminder>",
+            .{step_outcome},
+        ), try last_user_text(arena, last));
+        const saved = (try rewind_planner.load(plan.db, arena, plan.id)).?;
+        try testing.expectEqualStrings(if (mode == .off) "" else "compact clue", saved.steps[0].brief);
+        const first_state: rewind_planner.StepState = if (mode == .off) .active else .done;
+        const next_state: rewind_planner.StepState = if (mode == .off) .todo else .active;
+        try testing.expectEqual(first_state, saved.steps[0].state);
+        try testing.expectEqual(next_state, saved.steps[1].state);
     }
 }
 
@@ -2229,6 +2256,67 @@ test "agent core: rewind keeps the exploration after a fold and sends the remind
     );
 }
 
+const rewind_planner = @import("../workers/planner.zig");
+
+fn open_rewind_plan(
+    who: []const u8,
+    criteria: []const []const u8,
+) !struct { db: rewind_planner.Db, id: i64 } {
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    errdefer db.close();
+    const created = try rewind_planner.create(db, "/p", "s_test", "Plan", "", &.{
+        .{ .title = "Explore", .who = who, .accept = criteria },
+        .{ .title = "Continue", .needs = &.{1} },
+    }, 1);
+    return .{ .db = db, .id = switch (created) {
+        .ok => |id| id,
+        .refused => return error.TestUnexpectedResult,
+    } };
+}
+
+test "agent core: rewind keeps the exploration and reports unavailable file snapshots" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call(
+            "r1",
+            "rewind",
+            "{\\\"report\\\":\\\"found it\\\",\\\"files\\\":true}",
+        ) },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var plan = try open_rewind_plan("main", &.{});
+    defer plan.db.close();
+    h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .main = .{
+        .cwd = "/p",
+        .session = "s_test",
+    } } };
+    h.native.rewind.mark = .folded;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "keep this exploration" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "keep this exploration") != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (kept):\nfound it\n" ++
+            "Files: file snapshots are off in this session; nothing was restored.\n" ++
+            "(Rewind done: do not call rewind again. P1 step 1 \"Explore\": brief saved; " ++
+            "still active: end it with plan step when its work is done.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[1]),
+    );
+    const saved = (try rewind_planner.load(plan.db, scratch.allocator(), plan.id)).?;
+    try testing.expectEqualStrings("found it", saved.steps[0].brief);
+    try testing.expectEqual(.active, saved.steps[0].state);
+}
+
 test "agent core: rewind: the log keeps the exploration but not the reminder" {
     var log: MemoryLog = .{};
     defer log.deinit();
@@ -2270,11 +2358,15 @@ test "agent core: rewind with files and no file snapshots says so; a rewind with
     try testing.expect(
         std.mem.find(u8, bodies[1], "rewind: no checkpoint (call checkpoint first)") != null,
     );
-    try testing.expect(std.mem.find(
-        u8,
-        bodies[3],
-        "the 2 messages since the checkpoint left the context):\\nit failed\\n" ++ rewind.FILES_OFF,
-    ) != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (the 2 messages since the checkpoint left " ++
+            "the context):\nit failed\n" ++
+            "Files: file snapshots are off in this session; nothing was restored.\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[3]),
+    );
 }
 
 /// Tools whose `bash` call changes the files of `dir` as the shell command
@@ -2349,6 +2441,46 @@ fn start_undo(
     );
 }
 
+test "agent core: rewind sends distinct tails for a missing checkpoint snapshot and unchanged files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var undo = try start_undo(&tmp, arena, &env);
+    defer undo.deinit();
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("c", "checkpoint", "{\\\"goal\\\":\\\"look\\\"}") },
+        .{ .recorded = one_call("r", "rewind", "{\\\"report\\\":\\\"checked\\\",\\\"files\\\":true}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    for ([_]bool{ false, true }) |snapshot| {
+        const requests: []const fake.Reply = if (snapshot) &replies else replies[1..];
+        var h: Harness = undefined;
+        try h.start(requests, false);
+        defer h.close();
+        h.native.hooks = undo.hooks();
+        if (!snapshot) h.native.rewind.mark = .folded;
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "look" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(requests.len, bodies.len);
+        const end = "\n(Rewind done: do not call rewind again.)</system-reminder>";
+        const wanted = if (snapshot)
+            "<system-reminder>Exploration report (the 2 messages since the checkpoint left " ++
+                "the context):\nchecked\nFiles: nothing to restore." ++ end
+        else
+            "<system-reminder>Exploration report (kept):\nchecked\n" ++
+                "Files: the checkpoint has no snapshot; nothing was restored." ++ end;
+        try testing.expectEqualStrings(wanted, try last_user_text(arena, bodies[bodies.len - 1]));
+    }
+}
+
 fn read_or_none(dir: std.Io.Dir, arena: std.mem.Allocator, name: []const u8) []const u8 {
     return dir.readFileAlloc(testing.io, name, arena, .limited(1 << 16)) catch "<none>";
 }
@@ -2376,6 +2508,13 @@ test "agent core: rewind with files puts back the files the exploration changed 
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    var plan = try open_rewind_plan("yw_test", &.{});
+    defer plan.db.close();
+    h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .worker = .{
+        .id = "yw_test",
+        .plan = plan.id,
+        .step = 1,
+    } } };
     var w: WritingTools = .{ .dir = tmp.dir };
     h.native.tools = w.tools();
     h.native.hooks = undo.hooks();
@@ -2389,11 +2528,16 @@ test "agent core: rewind with files puts back the files the exploration changed 
     try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 4), bodies.len);
-    try testing.expect(std.mem.find(
-        u8,
-        bodies[3],
-        "it did not work\\nFiles restored (3): f.txt, gone.txt, made.txt\\n",
-    ) != null);
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (the 4 messages since the checkpoint left " ++
+            "the context):\nit did not work\nFiles restored (3): f.txt, gone.txt, made.txt\n" ++
+            "(Rewind done: do not call rewind again. P1 step 1 \"Explore\": brief saved; " ++
+            "still active: end it with plan step when its work is done.)</system-reminder>",
+        try last_user_text(arena, bodies[3]),
+    );
+    const saved = (try rewind_planner.load(plan.db, arena, plan.id)).?;
+    try testing.expectEqualStrings("it did not work", saved.steps[0].brief);
+    try testing.expectEqual(.active, saved.steps[0].state);
 }
 
 test "agent core: file undo: a turn whose bash call writes is undone: the edit, the removal and the new file" {
