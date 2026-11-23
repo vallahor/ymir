@@ -114,6 +114,19 @@ const Screen = struct {
         try s.frame();
     }
 
+    // B has no pending work, so open reads A and drops B's subscription.
+    fn reopen_a(s: *Screen, items: []const u8) !void {
+        const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":10}";
+        try s.reply(0, try s.arena.allocator().print("{s}{s}{s}", .{
+            "\"result\":{\"last_seq\":10,\"snapshot\":{\"snapshot_seq\":10,\"session\":" ++ session ++ ",\"items\":[",
+            items,
+            "]}}",
+        }));
+        try s.reply(1, "\"result\":{\"session\":" ++ session ++ "}");
+        try s.reply(2, "\"result\":{}");
+        try link.open(&s.app, &s.client, s.arena.allocator(), "s_1");
+    }
+
     fn visible(s: *Screen, body: []const u8) bool {
         return std.mem.find(u8, s.view.recorded(), body) != null;
     }
@@ -328,6 +341,44 @@ test "queue controls: a press in one session cannot send a row in the next sessi
     try s.requests(&.{});
 }
 
+test "queue controls: Review and Restore require a gesture in the owning session" {
+    for ([_]bool{ false, true }) |review| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        const tag = if (review) "queue_review" else "queue_restore";
+        const full: [@import("composer.zig").TEXT_BYTES_MAX]u8 = @splat('x');
+        for ([_][]const u8{ "s_2", "s_1" }) |id| {
+            try s.app.set_current(id);
+            const q = s.app.local_queue().?;
+            if (review) {
+                q.hold.kind = .send;
+                try q.hold.bytes.appendSlice(gpa, id);
+            } else {
+                try q.recovered.appendSlice(gpa, id);
+                s.app.composer.set_text(&full);
+            }
+        }
+        try s.frame();
+        const button = s.ctx.find_tag(tag).?;
+        try s.view.push(.{ .mouse = .{ .action = .press, .button = .left, .position = try Testing.center_of(s.ctx, tag) } });
+        try s.frame();
+        try t.expectEqual(button, s.ctx.capture);
+        try s.app.set_current("s_2");
+        s.app.composer.set_text("B draft");
+        try s.frame();
+        try t.expect(button != s.ctx.find_tag(tag).?);
+        try s.view.push(.{ .mouse = .{ .action = .release, .button = .left, .position = try Testing.center_of(s.ctx, tag) } });
+        try s.dispatch();
+        try t.expectEqualStrings("B draft", s.app.composer.text());
+        try s.click(tag);
+        try t.expectEqualStrings("B draft\n\ns_2", s.app.composer.text());
+        const a = s.app.queues.find("s_1").?;
+        try t.expectEqualStrings("s_1", if (review) a.hold.bytes.items else a.recovered.items);
+        try s.requests(&.{});
+    }
+}
+
 test "queue controls: Command Shift Enter steers the first item only with an empty draft" {
     var s: Screen = undefined;
     try s.init();
@@ -453,6 +504,11 @@ test "queue controls: unconfirmed cancel and clear never adopt or automatically 
         try t.expectEqual(0, q.count);
         try t.expectEqual(.none, s.app.composer.editing);
         try s.dispatch();
+        if (clear) {
+            try t.expect(s.visible("Unseen rows may be missing"));
+            try s.click("queue_review");
+            try t.expectEqualStrings("steer text", s.app.composer.text());
+        }
         const method = if (clear) "queue/clear" else "queue/cancel";
         try s.requests(&.{&.{ method, "client_request_id" }});
     }
@@ -488,6 +544,25 @@ test "queue controls: pulled steer stays first and exit keeps the unsaved edit a
     try s.requests(&.{&.{ "queue/cancel", "u_42" }});
 }
 
+test "queue controls: two returned steers keep their order before local follow-ups" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("L");
+    _ = try s.event(
+        \\{"session":"s_1","type":"queue.updated","seq":5,"data":[
+        \\{"id":"u1","mode":"steer","text":"S1"},{"id":"u2","mode":"steer","text":"S2"}]}
+    );
+    try s.frame();
+    try s.reply(0, CANCELLED);
+    try s.click_row("steer_back", 0);
+    try s.reply(0, "\"result\":{\"seq\":7}");
+    try s.click_row("steer_back", 0);
+    _ = try s.event(EXIT);
+    try t.expectEqualStrings("S1\n\nS2\n\nL", s.app.composer.text());
+    try s.requests(&.{ &.{ "queue/cancel", "u1" }, &.{ "queue/cancel", "u2" } });
+}
+
 test "queue controls: ordinary text stays local while the user's shell command runs" {
     var s: Screen = undefined;
     try s.init();
@@ -500,6 +575,30 @@ test "queue controls: ordinary text stays local while the user's shell command r
     );
     try s.enqueue("after shell");
     try s.requests(&.{});
+}
+
+test "queue controls: the reopened shell owner advances only after its command completes" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.grammars.checked = true;
+    s.app.set_shell_item("cmd");
+    try s.enqueue("after command");
+    try s.app.set_current("s_2");
+    try t.expectEqualStrings("", s.app.shell_item());
+    try s.reopen_a("{\"id\":\"cmd\",\"kind\":\"command\",\"status\":\"running\",\"data\":{\"command\":\"pwd\"}}");
+    try t.expect(s.app.command_running());
+    const before = s.client.next_id;
+    try s.dispatch();
+    try t.expectEqual(before, s.client.next_id);
+    _ = try s.event(
+        \\{"session":"s_1","seq":11,"type":"item.completed","item":"cmd",
+        \\"data":{"id":"cmd","kind":"command","status":"completed","data":{"command":"pwd"}}}
+    );
+    try s.reply(0, "\"result\":{\"item\":\"u\",\"queued\":false,\"seq\":12}");
+    try s.dispatch();
+    try t.expectEqual(0, s.app.local_queue().?.count);
+    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/read"}, &.{"session/unsubscribe"}, &.{ "turn/start", "s_1", "after command" } });
 }
 
 test "queue controls: a recovery continuation does not insert a paragraph inside a prompt" {
@@ -536,6 +635,56 @@ test "queue controls: an off-screen completion advances in its original session 
     try s.requests(&.{&.{ "turn/start", "s_1", "from A" }});
 }
 
+test "queue controls: a parked resync blocks replay until the owner gets a full snapshot" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.grammars.checked = true;
+    try s.enqueue("from A");
+    try s.app.set_current("s_2");
+    s.app.composer.set_text("B draft");
+    _ = try s.event(
+        \\{"session":"s_1","type":"resync"}
+    );
+    try t.expectEqual(.ignored, try s.event(END));
+    try s.dispatch();
+    try t.expectEqual(1, s.client.next_id);
+    try t.expectEqualStrings("B draft", s.app.composer.text());
+    try s.reply(0, "\"result\":{\"last_seq\":10}");
+    try t.expectError(error.NoSnapshot, link.open(&s.app, &s.client, s.arena.allocator(), "s_1"));
+    try s.dispatch();
+    try t.expectEqualStrings("s_2", s.app.current().?);
+    try t.expectEqual(2, s.client.next_id);
+    try s.reopen_a("");
+    try s.reply(0, "\"result\":{\"item\":\"u\",\"queued\":false,\"seq\":11}");
+    try s.dispatch();
+    try t.expectEqual(0, s.app.local_queue().?.count);
+    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/subscribe"}, &.{"session/read"}, &.{ "session/unsubscribe", "s_2" }, &.{ "turn/start", "s_1", "from A" } });
+}
+
+test "queue controls: missing pending text after a resync is for review, not delivery" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.grammars.checked = true;
+    try s.pending();
+    try s.enqueue("local");
+    try s.app.set_current("s_2");
+    _ = try s.event(
+        \\{"session":"s_1","type":"resync"}
+    );
+    // The new snapshot has no queue and no committed item for the cached ID.
+    try s.reopen_a("");
+    try s.dispatch();
+    const q = s.app.local_queue().?;
+    try t.expectEqual(.gap, q.hold.kind);
+    try t.expectEqualStrings("steer text", q.hold.bytes.items);
+    try t.expectEqualStrings("local", q.text(0));
+    try t.expectEqualStrings("", s.app.composer.text());
+    try t.expect(s.visible("Review last known text"));
+    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/read"}, &.{"session/unsubscribe"} });
+}
+
 test "queue controls: switching preserves the unsaved edit and leaves the draft in its session" {
     var s: Screen = undefined;
     try s.init();
@@ -563,13 +712,23 @@ test "queue controls: a full session store does not end the frame loop or lose e
         try q.reserve_prompt(gpa, "held");
         _ = q.push("held");
     }
+    // Fifty pinned queues cannot take the recovery space of the session we open next.
+    try s.app.set_current("s_1");
     try s.pending();
+    try t.expectError(error.QueueSessionsFull, link.open(&s.app, &s.client, s.arena.allocator(), "s_52"));
+    try t.expectEqualStrings("s_1", s.app.current().?);
+    s.app.composer.set_text("draft");
     _ = try s.event(EXIT);
     try s.frame();
-    try t.expect(s.visible("Recovery held"));
-    try t.expectEqualStrings("steer text", s.app.pending.text(0));
+    try t.expectEqual(0, s.app.pending.count);
+    try t.expectEqualStrings("draft\n\nsteer text", s.app.composer.text());
     try t.expect(!s.app.turn_running());
-    try t.expectEqualStrings("held", s.app.queues.find("full_0").?.text(0));
+    try s.app.set_current("full_0");
+    try t.expectEqualStrings("", s.app.composer.text());
+    try t.expectEqualStrings("held", s.app.local_queue().?.text(0));
+    try s.app.set_current("s_1");
+    try t.expectEqualStrings("draft\n\nsteer text", s.app.composer.text());
+    try s.requests(&.{});
 }
 
 test "queue controls: runner exit recovers once; switching does not mix session queues" {
