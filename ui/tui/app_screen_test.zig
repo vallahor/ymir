@@ -231,15 +231,24 @@ const INIT =
     \\{"protocol_version":1,"server_info":{"name":"test host","version":"1"},
     \\ "client":{"id":"c","level":"drive"},"host":{"id":"h"},"capabilities":{"methods":[
     \\ "project/sessions","session/subscribe","session/read","turn/start","turn/interrupt",
-    \\ "settings/read","settings/write","model/list"]}}
+    \\ "settings/read","settings/write","model/list","session/stats"
 ;
 const SNAPSHOT =
-    \\{"last_seq":5,"snapshot":{"snapshot_seq":5,
-    \\ "session":{"id":"s","title":"Demo","status":"idle","last_seq":5},"items":[
-    \\ {"id":"u","kind":"user_message","status":"completed","data":{"text":"hello"}},
-    \\ {"id":"a","kind":"agent_message","status":"completed",
-    \\  "data":{"text":"**Bold** and `code`.\n```zig\nconst x = 1;\n```"}},
-    \\ {"id":"t","kind":"tool_call","status":"completed","data":{"tool":"read"}},
+    \\{"last_seq":6,"snapshot":{"snapshot_seq":6,
+    \\ "session":{"id":"s","title":"Demo","status":"idle","last_seq":6},"items":[
+    \\ {"id":"u","kind":"user_message","status":"completed","data":{"text":"hello\u0020
+    \\The chat leaves its last column free and keeps each word on the same l
+    \\ine when the word fits on the next line."}},
+    \\ {"id":"a","kind":"agent_message","status":"completed","data":{"text":"
+    \\**Bold** and `code`. This reply has several words so the screen space stops a\u0020
+    \\time**line** at a space and starts again under the label.\n
+    \\12345678901234567890123456789012345678901234567890123456789012345678901234567890
+    \\1234567890123456789012345678901234567890end\n```zig\nconst x = 1;\n```"}},
+    \\ {"id":"t","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"
+    \\src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghija
+    \\bcdefghijabcdefghijabcdefghijabcdefghij.zig"}}},
+    \\ {"id":"b","kind":"tool_call","status":"completed",
+    \\  "data":{"tool":"bash","args":{"command":"zig build test\necho not shown"}}},
     \\ {"id":"f","kind":"tool_call","status":"failed","data":{"tool":"edit"}},
     \\ {"id":"n","kind":"notice","status":"completed","data":{"text":"All done"}}]}}
 ;
@@ -248,12 +257,47 @@ const SETTINGS =
     \\ {"key":"mode","value":"ask"}]}
 ;
 const SESSION =
-    \\{"session":{"id":"s","title":"Demo","status":"idle","last_seq":5},
+    \\{"session":{"id":"s","title":"Demo","status":"idle","last_seq":6},
     \\ "settings":[{"key":"model","value":"fake/alpha"},{"key":"thinking","value":"medium"},
     \\ {"key":"mode","value":"ask"}],
-    \\ "stats":{"context_tokens":250,"context_window":1000,"cost":0.125}}
+    \\ "stats":
 ;
-const FOOTER = "Demo | alpha · medium | ask | ctx 25% | $0.1250 | idle";
+const STATS = "{\"context_tokens\":85000,\"context_window\":1000000,\"cost\":0.126}";
+const NO_CONTEXT =
+    \\{"context_window":1000000,"cost":0,"cost_accounting":{"unknown":0}}
+;
+const FOOTER = "Demo | alpha · medium | ask | ctx 9% | $0.13 | idle";
+const FOOTER_NO_CONTEXT = "Demo | alpha · medium | ask | $0.00 | idle";
+
+const GRID_80 =
+    "You: hello The chat leaves its last column free and keeps each word on the same\n" ++
+    "     line when the word fits on the next line.\n" ++
+    "Assistant: Bold and code. This reply has several words so the screen space\n" ++
+    "           stops a timeline at a space and starts again under the label.\n" ++
+    "           12345678901234567890123456789012345678901234567890123456789012345678\n" ++
+    "           9012345678901234567890123456789012345678901234567890end\n" ++
+    "             const x = 1;\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "✓ bash zig build test\n" ++
+    "✗ edit\n" ++
+    "Notice: All done\n";
+
+const GRID_120 =
+    "You: hello The chat leaves its last column free and keeps each word on the same lin" ++
+    "e when the word fits on the next\n" ++
+    "     line.\n" ++
+    "Assistant: Bold and code. This reply has several words so the screen space stops a " ++
+    "timeline at a space and starts again\n" ++
+    "           under the label.\n" ++
+    "           123456789012345678901234567890123456789012345678901234567890123456789012" ++
+    "345678901234567890123456789012345678\n" ++
+    "           901234567890end\n" ++
+    "             const x = 1;\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" ++
+    "abcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "✓ bash zig build test\n" ++
+    "✗ edit\n" ++
+    "Notice: All done\n";
 
 const Request = struct {
     id: i64,
@@ -306,18 +350,16 @@ fn exchange(
     try respond(peer, message.id, result);
 }
 
-fn expect_grid(screen: *Screen, rows: u16) !void {
+fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !void {
     const gpa = testing.allocator;
     const shown = try screen.terminal.plainString(gpa);
     defer gpa.free(shown);
     var expected: std.Io.Writer.Allocating = .init(gpa);
     defer expected.deinit();
-    try expected.writer.writeAll(
-        "You: hello\nAssistant: Bold and code.\n" ++
-            "  const x = 1;\n✓ read\n✗ edit\nNotice: All done\n",
-    );
-    try expected.writer.splatByteAll('\n', rows - 8);
-    try expected.writer.writeAll("> \n" ++ FOOTER);
+    const chat = if (columns == 80) GRID_80 else GRID_120;
+    try expected.writer.writeAll(chat);
+    try expected.writer.splatByteAll('\n', rows - 2 - std.mem.count(u8, chat, "\n"));
+    try expected.writer.print("> \n{s}", .{footer});
     try testing.expectEqualStrings(expected.written(), shown);
 }
 
@@ -368,7 +410,8 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try exchange(peer, arena, .initialize, INIT);
+    const init = if (exercise_keys) INIT ++ ",\"context/compact\"]}}" else INIT ++ "]}}";
+    try exchange(peer, arena, .initialize, init);
     const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
     var initialized: [notification.len]u8 = undefined;
     // Read only this notification. The next request may already be in the socket.
@@ -379,11 +422,18 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
     const sessions = "{\"sessions\":[{\"id\":\"s\",\"status\":\"idle\"}]}";
     try exchange(peer, arena, .@"project/sessions", sessions);
     try exchange(peer, arena, .@"session/subscribe", SNAPSHOT);
-    try exchange(peer, arena, .@"session/read", SESSION);
+    const session = if (exercise_keys) SESSION ++ STATS ++ "}" else SESSION ++ NO_CONTEXT ++ "}";
+    const footer = if (exercise_keys) FOOTER else FOOTER_NO_CONTEXT;
+    try exchange(peer, arena, .@"session/read", session);
     try exchange(peer, arena, .@"settings/read", SETTINGS);
-    try screen.wait_for_text(&stream, &pty, &tui, FOOTER);
-    try expect_grid(&screen, rows);
-    if (exercise_keys) try drive_keys(&screen, &stream, &pty, &tui, peer, arena);
+    try screen.wait_for_text(&stream, &pty, &tui, footer);
+    try expect_grid(&screen, columns, rows, footer);
+    if (exercise_keys) {
+        try drive_keys(&screen, &stream, &pty, &tui, peer, arena);
+    } else if (hangup == .default) {
+        try write_all(pty.master, "/compact\r");
+        try screen.wait_for_text(&stream, &pty, &tui, "This host does not support /compact");
+    }
     if (hangup == .ignored) {
         pty.close_master();
     } else try write_all(pty.master, "/quit\r");
@@ -408,14 +458,29 @@ fn drive_keys(
     try testing.expectEqualStrings("s", started.params.object.get("session").?.string);
     const input = started.params.object.get("input").?.object;
     try testing.expectEqualStrings("first\nsecond\nthird", input.get("text").?.string);
-    try respond(peer, started.id, "{\"item\":\"next\",\"queued\":false,\"seq\":6}");
+    try respond(peer, started.id, "{\"item\":\"next\",\"queued\":false,\"seq\":7}");
     try screen.wait_for_text(stream, pty, tui, "| running");
     try write_all(pty.master, "\x1b");
     const canceled = try request(peer, arena, .@"turn/interrupt");
     try testing.expectEqualStrings("s", canceled.params.object.get("session").?.string);
-    try respond(peer, canceled.id, "{\"seq\":7}");
+    try respond(peer, canceled.id, "{\"seq\":8}");
     try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
-        "\"session\":\"s\",\"seq\":7,\"type\":\"status.updated\",\"data\":{\"busy\":false}}}\n");
+        "\"session\":\"s\",\"seq\":7,\"type\":\"status.updated\",\"data\":{\"busy\":true}}}\n");
+    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s\",\"seq\":8,\"type\":\"turn.completed\"," ++
+        "\"data\":{\"status\":\"interrupted\"}}}\n");
+    const stats = try request(peer, arena, .@"session/stats");
+    try testing.expectEqualStrings("s", stats.params.object.get("session").?.string);
+    const totals = "{\"context_tokens\":200000,\"context_window\":1000000,\"cost\":0.21}";
+    try respond(peer, stats.id, totals);
+    try screen.wait_for_text(stream, pty, tui, "ctx 20% | $0.21 | idle");
+
+    try write_all(pty.master, "/compact\r");
+    const compact = try request(peer, arena, .@"context/compact");
+    try testing.expectEqualStrings("s", compact.params.object.get("session").?.string);
+    try respond(peer, compact.id, "{\"item\":\"\",\"seq\":8}");
+    try exchange(peer, arena, .@"session/stats", STATS);
+    try screen.wait_for_text(stream, pty, tui, FOOTER);
 
     try write_all(pty.master, "/settings\r");
     try exchange(peer, arena, .@"settings/read", SETTINGS);
@@ -431,7 +496,7 @@ fn drive_keys(
     try testing.expectEqualStrings("session", params.get("scope").?.string);
     try testing.expectEqualStrings("fake/beta", params.get("value").?.string);
     try respond(peer, settings.id, "{\"rev\":2,\"seq\":8}");
-    const footer = "Demo | beta · medium | ask | ctx 25% | $0.1250 | idle";
+    const footer = "Demo | beta · medium | ask | ctx 9% | $0.13 | idle";
     try screen.wait_for_text(stream, pty, tui, footer);
 }
 

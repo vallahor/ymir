@@ -47,9 +47,25 @@ const Key = struct {
 };
 const Line = struct { end: u32, key: Key };
 
+const StyledText = struct {
+    bytes: []const u8,
+    plain: Style,
+    styles: []const Style = &.{},
+
+    fn slice(text: StyledText, start: usize, end: usize) StyledText {
+        return .{
+            .bytes = text.bytes[start..end],
+            .plain = text.plain,
+            .styles = if (text.styles.len == 0) &.{} else text.styles[start..end],
+        };
+    }
+};
+
 const Lines = struct {
     output: Writer.Allocating,
     lines: std.ArrayList(Line) = .empty,
+    text_bytes: std.ArrayList(u8) = .empty,
+    text_styles: std.ArrayList(Style) = .empty,
     method: cells.WidthMethod,
     style: Style = .normal,
     width: u16,
@@ -82,55 +98,125 @@ const Lines = struct {
     }
 
     fn put(lines: *Lines, bytes: []const u8, style: Style, wrap: bool) !void {
-        var segmenter: cells.Segmenter = .{ .text = bytes, .method = lines.method };
-        const w = &lines.output.writer;
-        for (0..bytes.len) |_| {
+        try lines.put_run(.{ .bytes = bytes, .plain = style }, if (wrap) 0 else null);
+    }
+
+    fn put_run(lines: *Lines, text: StyledText, indent: ?u16) !void {
+        var segmenter: cells.Segmenter = .{ .text = text.bytes, .method = lines.method };
+        for (0..text.bytes.len) |_| {
+            const offset = segmenter.position;
             const grapheme = segmenter.next() orelse break;
+            if (grapheme.width > lines.width - (indent orelse 0)) {
+                if (indent == null) break;
+                continue;
+            }
             if (lines.column + grapheme.width > lines.width) {
-                if (!wrap) break;
-                try lines.newline();
+                try lines.text_newline(indent orelse break);
             }
-            if (grapheme.width > lines.width) continue;
-            if (lines.style != style) {
-                if (lines.style != .normal and style != .normal) try w.writeAll(RESET);
-                try w.writeAll(style.sequence());
-                lines.style = style;
-            }
-            if (grapheme.too_long) {
-                try w.splatByteAll(' ', grapheme.width);
-            } else if (lines.method == .explicit and grapheme.first >= 0x80) {
-                try w.print("\x1b]66;w={d};{s}\x1b\\", .{ grapheme.width, grapheme.slice() });
-            } else {
-                try w.writeAll(grapheme.slice());
-            }
-            lines.column += grapheme.width;
+            const style = if (text.styles.len == 0) text.plain else text.styles[offset];
+            try lines.put_grapheme(&grapheme, style);
         }
     }
 
-    fn put_text(lines: *Lines, text: []const u8, styled: bool, plain: Style) !void {
+    fn put_grapheme(lines: *Lines, grapheme: *const cells.Grapheme, style: Style) !void {
+        const w = &lines.output.writer;
+        if (lines.style != style) {
+            if (lines.style != .normal and style != .normal) try w.writeAll(RESET);
+            try w.writeAll(style.sequence());
+            lines.style = style;
+        }
+        if (grapheme.too_long) {
+            try w.splatByteAll(' ', grapheme.width);
+        } else if (lines.method == .explicit and grapheme.first >= 0x80) {
+            try w.print("\x1b]66;w={d};{s}\x1b\\", .{ grapheme.width, grapheme.slice() });
+        } else {
+            try w.writeAll(grapheme.slice());
+        }
+        lines.column += grapheme.width;
+    }
+
+    fn text_newline(lines: *Lines, indent: u16) !void {
+        try lines.newline();
+        try lines.output.writer.splatByteAll(' ', indent);
+        lines.column = indent;
+    }
+
+    fn measure(lines: *const Lines, text: []const u8) u16 {
+        var segmenter: cells.Segmenter = .{ .text = text, .method = lines.method };
+        var width: u16 = 0;
+        for (0..text.len) |_| {
+            const grapheme = segmenter.next() orelse break;
+            width += grapheme.width;
+            if (width > lines.width) break;
+        }
+        return width;
+    }
+
+    fn put_words(lines: *Lines, text: StyledText, indent: u16) !void {
+        std.debug.assert(indent <= lines.width);
+        std.debug.assert(text.styles.len == 0 or text.styles.len == text.bytes.len);
+        var end: usize = 0;
+        for (0..text.bytes.len) |_| {
+            const rest = text.bytes[end..];
+            const word = std.mem.trimStart(u8, rest, " \t");
+            if (word.len == 0) break;
+            const start = text.bytes.len - word.len;
+            const stop = start + (std.mem.findAny(u8, word, " \t") orelse word.len);
+            const word_width = lines.measure(text.bytes[start..stop]);
+            const spaces_width = lines.measure(text.bytes[end..start]);
+            if (spaces_width + word_width > lines.width - lines.column) {
+                if (lines.column > indent) try lines.text_newline(indent);
+            } else {
+                try lines.put_run(text.slice(end, start), null);
+            }
+            try lines.put_run(text.slice(start, stop), indent);
+            end = stop;
+        }
+    }
+
+    fn style_text(lines: *Lines, bytes: []const u8, plain: Style) !StyledText {
+        const arena = lines.output.allocator;
+        lines.text_bytes.clearRetainingCapacity();
+        lines.text_styles.clearRetainingCapacity();
+        var parts = markdown.Inline.init(bytes);
+        for (0..bytes.len) |_| {
+            const part = parts.next() orelse break;
+            const style: Style = switch (part.kind) {
+                .bold => .bold,
+                .code => .code,
+                else => plain,
+            };
+            const span = parts.bytes(part);
+            try lines.text_bytes.appendSlice(arena, span);
+            try lines.text_styles.appendNTimes(arena, style, span.len);
+        }
+        return .{
+            .bytes = lines.text_bytes.items,
+            .plain = plain,
+            .styles = lines.text_styles.items,
+        };
+    }
+
+    fn put_text(lines: *Lines, text: []const u8, styled: bool, plain: Style, indent: u16) !void {
         var content = markdown.Lines.init(text, styled);
         var first = true;
         for (0..text.len) |_| {
             const line = content.next() orelse break;
             if (line.kind == .fence) continue;
-            if (!first) try lines.newline();
+            if (!first) try lines.text_newline(indent);
             first = false;
             const bytes = content.bytes(line);
             if (line.kind == .code) {
-                try lines.put("  ", .code, true);
-                try lines.put(bytes, .code, true);
-            } else if (styled) {
-                var parts = markdown.Inline.init(bytes);
-                for (0..bytes.len) |_| {
-                    const part = parts.next() orelse break;
-                    const style: Style = switch (part.kind) {
-                        .bold => .bold,
-                        .code => .code,
-                        else => plain,
-                    };
-                    try lines.put(parts.bytes(part), style, true);
-                }
-            } else try lines.put(bytes, plain, true);
+                const padding = @min(2, lines.width -| (indent + 2));
+                if (padding > 0) try lines.put("  "[0..padding], .code, false);
+                try lines.put_words(.{ .bytes = bytes, .plain = .code }, indent + padding);
+            } else {
+                const display = if (styled)
+                    try lines.style_text(bytes, plain)
+                else
+                    StyledText{ .bytes = bytes, .plain = plain };
+                try lines.put_words(display, indent);
+            }
         }
     }
 };
@@ -173,11 +259,14 @@ fn draw_row(lines: *Lines, row: timeline.RowView) !void {
     switch (row.kind) {
         .user_message, .agent_message => {
             if (body.len == 0 and row.extra.len == 0) return;
-            try lines.put(if (row.kind == .user_message) "You: " else "Assistant: ", .bold, true);
-            try lines.put_text(body, row.kind == .agent_message, .normal);
+            const label = if (row.kind == .user_message) "You: " else "Assistant: ";
+            try lines.put(label, .bold, true);
+            const indent: u16 = if (label.len + 2 <= lines.width) @intCast(label.len) else 0;
+            try lines.put_text(body, row.kind == .agent_message, .normal, indent);
             if (row.kind == .agent_message and row.extra.len > 0) {
-                try lines.newline();
-                try lines.put_text(markdown.clip_utf8(row.extra, BODY_BYTES_MAX), false, .dim);
+                try lines.text_newline(indent);
+                const details = markdown.clip_utf8(row.extra, BODY_BYTES_MAX);
+                try lines.put_text(details, false, .dim, indent);
             }
         },
         .tool_call, .command => {
@@ -188,12 +277,18 @@ fn draw_row(lines: *Lines, row: timeline.RowView) !void {
             };
             try lines.put(mark, .bold, false);
             try lines.put(row.title, .normal, false);
+            const end = std.mem.findAny(u8, row.subject, "\r\n") orelse row.subject.len;
+            const subject = row.subject[0..end];
+            if (subject.len > 0 and lines.column + 1 < lines.width) {
+                try lines.put(" ", .normal, false);
+                try lines.put(subject, .normal, false);
+            }
         },
         .notice, .compaction, .request => {
             if (row.kind == .request and row.state != .running) return;
             const label = if (row.kind == .request) "Waiting for input: " else "Notice: ";
             try lines.put(label, .dim, true);
-            try lines.put_text(if (body.len > 0) body else row.title, false, .dim);
+            try lines.put_text(if (body.len > 0) body else row.title, false, .dim, 0);
         },
         else => return,
     }
@@ -255,22 +350,20 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
 }
 
 fn footer(lines: *Lines, app: *const App) !void {
-    var context_buffer: [16]u8 = undefined;
+    var context_buffer: [32]u8 = undefined;
     var cost_buffer: [32]u8 = undefined;
     const stats = &app.status;
-    const window = stats.context_window;
-    const context = if (stats.context_tokens != null and window > 0) context: {
-        const tokens = std.math.clamp(stats.context_tokens.?, 0, window);
-        const percent = @divTrunc(@as(i128, tokens) * 100, window);
-        break :context std.mem.print(&context_buffer, "{d}%", .{percent}) catch unreachable;
-    } else "?%";
+    const context = if (stats.context_percent()) |percent|
+        try std.mem.print(&context_buffer, " | ctx {d}%", .{percent})
+    else
+        "";
     const cost = if (stats.cost) |value|
-        std.mem.print(&cost_buffer, "${d:.4}", .{value}) catch "$?"
+        std.mem.print(&cost_buffer, "${d:.2}", .{value}) catch "$?"
     else
         "$?";
     // Keep the right-hand stats visible even if a generated title or model name is long.
     var tail_buffer: [100]u8 = undefined;
-    const tail = try std.mem.print(&tail_buffer, " · {s} | {s} | ctx {s} | {s} | {s}", .{
+    const tail = try std.mem.print(&tail_buffer, " · {s} | {s}{s} | {s} | {s}", .{
         app.setting_value(.effort),          app.setting_value(.mode), context, cost,
         if (app.busy) "running" else "idle",
     });
@@ -331,7 +424,7 @@ pub fn draw(
 ) !void {
     const width = @max(1, @min(size.columns, cells.COLS_MAX));
     const height = @max(1, @min(size.rows, cells.ROWS_MAX));
-    var chat = Lines.init(arena, width, method);
+    var chat = Lines.init(arena, width - 1, method);
     var prompt = Lines.init(arena, width, method);
     var status = Lines.init(arena, width, method);
     try footer(&status, app);

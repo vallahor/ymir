@@ -20,9 +20,12 @@ const MESSAGES_MAX = 256;
 const NOTICE_BYTES_MAX = 512;
 const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
 
-const Command = enum { settings, new, quit };
+const Command = enum { settings, new, quit, compact };
 const commands: std.StaticStringMap(Command) = .initComptime(.{
-    .{ "/settings", .settings }, .{ "/new", .new }, .{ "/quit", .quit },
+    .{ "/settings", .settings },
+    .{ "/new", .new },
+    .{ "/quit", .quit },
+    .{ "/compact", .compact },
 });
 pub const Setting = enum { model, effort, mode };
 const setting_names: std.EnumArray(Setting, []const u8) = .init(.{
@@ -205,11 +208,21 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Err
         const change = try app.timeline.apply(arena, update);
         if (change == .resync) {
             try app.open(client, arena, app.session());
-        } else try app.update_status(arena, update);
+        } else {
+            try app.update_status(arena, update);
+            if (update.type == .@"turn.completed") try app.refresh_stats(client, arena);
+        }
         changed = true;
     }
     again.* = true;
     return changed;
+}
+
+// The host may report totals only on request, not in a stats.updated event.
+fn refresh_stats(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"session/stats")) return;
+    const stats = try client.call(arena, .@"session/stats", .{ .session = app.session() });
+    app.status.set_stats(stats);
 }
 
 fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
@@ -272,6 +285,7 @@ fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
             .quit => return true,
             .new => try app.create(client, arena),
             .settings => try app.open_settings(client, arena),
+            .compact => try app.compact(client, arena),
         }
     } else {
         if (app.session_len == 0) try app.create(client, arena);
@@ -286,6 +300,19 @@ fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
     app.recall_index = null;
     app.page_offset = 0;
     return false;
+}
+
+fn compact(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"context/compact")) {
+        app.set_notice("This host does not support /compact");
+        return;
+    }
+    if (app.session_len == 0) {
+        app.set_notice("No session to compact");
+        return;
+    }
+    _ = try client.call(arena, .@"context/compact", .{ .session = app.session() });
+    try app.refresh_stats(client, arena);
 }
 
 /// The draft stays available when the user goes down past the newest recalled prompt.
