@@ -4,9 +4,9 @@ remove 0+540=1c1519ff 0+27=502533ff 0+3=d98592ff 27+2=382536ff
 add 0+540=141a15ff 0+27=213f1cff 0+3=82af5fff 27+2=382536ff
 catppuccin_mocha surface=181825ff
 context 27+2=282938ff
-remove 0+540=3e2e40ff 0+27=593c50ff 0+3=f38ba8ff 27+2=282938ff
-add 0+540=323c3fff 0+27=43554eff 0+3=a6e3a1ff 27+2=282938ff
+remove 0+540=3e2e40ff 0+3=f38ba8ff 27+2=282938ff
+add 0+540=323c3fff 0+3=a6e3a1ff 27+2=282938ff
 github_light surface=f6f8faff
 context 27+2=d0d7deff
-remove 0+540=e4b7beff 0+27=e1a1a9ff 0+3=d1242fff 27+2=d0d7deff
-add 0+540=b8d0bfff 0+27=a0c4abff 0+3=1a7f37ff 27+2=d0d7deff
+remove 0+540=e4b7beff 0+3=d1242fff 27+2=d0d7deff
+add 0+540=b8d0bfff 0+3=1a7f37ff 27+2=d0d7deff

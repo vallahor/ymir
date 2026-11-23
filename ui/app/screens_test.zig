@@ -1487,7 +1487,30 @@ fn record_diff_row(
     try writer.writeByte('\n');
 }
 
-test "app Diff pixels: open rows use the panel, line fills, gutters and stripes" {
+fn expect_diff_ink(
+    frame: *const ymui.command.Frame,
+    row: ymui.metrics.Rect,
+    bytes: []const u8,
+    color: ymui.command.Rgba,
+    code: ymui.command.CodeRole,
+) !void {
+    for (frame.commands) |*command| {
+        if (command.box.x < row.x or command.box.y < row.y) continue;
+        if (command.box.x >= row.x + row.width) continue;
+        if (command.box.y >= row.y + row.height) continue;
+        const ink = switch (command.kind) {
+            .text => |ink| ink,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, bytes, std.mem.trimStart(u8, frame.bytes(ink.text), " "))) continue;
+        try testing.expectEqual(code, frame.user_data(command).?.code);
+        try testing.expectEqual(color, ink.color);
+        return;
+    }
+    return error.MissingDiffInk;
+}
+
+test "app Diff pixels: open rows use the panel, line fills, gutters and ink" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
@@ -1507,10 +1530,21 @@ test "app Diff pixels: open rows use the panel, line fills, gutters and stripes"
         try record.writer.print("{s} surface={x:0>8}\n", .{ name, surface_value(panel) });
         const tags = [_][]const u8{ "diff_line_0", "diff_line_1", "diff_line_2" };
         const kinds = [_][]const u8{ "context", "remove", "add" };
-        for (tags, kinds) |tag, kind| {
+        const theme = &ctx.options.theme;
+        const context_ink = if (std.mem.eql(u8, name, "targino"))
+            ymui.command.Rgba{ .r = 0x49, .g = 0x34, .b = 0x41, .a = 255 }
+        else
+            theme.rgba(.faint_text);
+        const numbers = [_][]const u8{ "1", "2", "2" };
+        const inks = [_]ymui.command.Rgba{ context_ink, theme.rgba(.danger), theme.rgba(.success) };
+        for (tags, kinds, numbers, inks) |tag, kind, number, ink| {
+            const row = try box_of(ctx, tag);
+            try expect_diff_ink(&frame, row, number, ink, .none);
             try record.writer.writeAll(kind);
-            try record_diff_row(&record.writer, &frame, try box_of(ctx, tag));
+            try record_diff_row(&record.writer, &frame, row);
         }
+        const added = try box_of(ctx, tags[2]);
+        try expect_diff_ink(&frame, added, "new", theme.code.get(.keyword), .keyword);
     }
     try expect_golden("diff_open_pixels.txt", record.written());
 }

@@ -626,7 +626,7 @@ pub const View = struct {
             for (view.cached.items[start..]) |line| {
                 if (line.kind != .user) continue;
                 const piece = piece_of(part_of(line, row), line);
-                const advance = measure_width(layout.measure, piece);
+                const advance = bubble_width(layout, piece);
                 entry.bubble_text_width = @max(entry.bubble_text_width, advance);
             }
         }
@@ -793,6 +793,7 @@ pub const View = struct {
         const kind: LineKind = if (user) .user else .text;
         const before = view.cached.items.len;
         var runs_buffer: [INLINE_SPANS_MAX]text_wrap.Run = undefined;
+        var image_runs: [2 * Images.COUNT_MAX + 1]text_wrap.Run = undefined;
         var block_start: u32 = 0;
         var cell_width: f32 = 0;
         var lines: markdown.Lines = .init(row.body, !user);
@@ -953,6 +954,9 @@ pub const View = struct {
                 .text => runs: {
                     if (!user) break :runs inline_runs(content, &runs_buffer);
                     width -= layout.user_mark;
+                    if (layout.pixel_scale > 0) {
+                        break :runs bubble_runs(layout, content, &image_runs);
+                    }
                     break :runs plain_runs(content, .ui, &runs_buffer);
                 },
             };
@@ -1198,6 +1202,44 @@ fn widest_cell(cells: *const markdown.TableCells, measure: MeasureText) f32 {
 fn measure_width(measure: MeasureText, bytes: []const u8) f32 {
     if (bytes.len == 0) return 0;
     return measure.function(measure.renderer, .ui, bytes).width;
+}
+
+fn bubble_runs(
+    layout: Layout,
+    text: []const u8,
+    runs: *[2 * Images.COUNT_MAX + 1]text_wrap.Run,
+) []const text_wrap.Run {
+    var count: u32 = 0;
+    var start: u32 = 0;
+    for (0..Images.COUNT_MAX) |_| {
+        const marker = Images.sent_marker(text, start) orelse break;
+        if (marker.start > start) {
+            runs[count] = .{ .start = start, .len = marker.start - start };
+            count += 1;
+        }
+        var buffer: [9]u8 = undefined;
+        runs[count] = .{
+            .start = marker.start,
+            .len = marker.end - marker.start,
+            .box_width = Images.sent_advance(layout.measure, layout.density, marker.label(&buffer)),
+        };
+        count += 1;
+        start = marker.end;
+    }
+    if (start < text.len) {
+        runs[count] = .{ .start = start, .len = @as(u32, @intCast(text.len)) - start };
+        count += 1;
+    }
+    return runs[0..count];
+}
+
+fn bubble_width(layout: Layout, text: []const u8) f32 {
+    var runs: [2 * Images.COUNT_MAX + 1]text_wrap.Run = undefined;
+    var width: f32 = 0;
+    for (bubble_runs(layout, text, &runs)) |run| {
+        width += run.box_width orelse measure_width(layout.measure, text[run.start..][0..run.len]);
+    }
+    return width;
 }
 
 /// The whole text as one run in `role`; an empty text has none.
@@ -2322,40 +2364,25 @@ fn bubble(
 
 const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
 
-/// Use the same chip surface for the wire's numbered image markers. Keep the marker's
-/// advance and original bytes for selection and copy.
+/// Draw numbered image markers as the same padded label used in the composer. The row
+/// still keeps the wire bytes for selection and copy.
 fn bubble_text(ctx: *Context, marks: Marks, text: []const u8) Error!void {
-    const prefix = "[Image #";
     var start: u32 = 0;
-    var scan: u32 = 0;
     for (0..text.len) |_| {
-        const open: u32 = @intCast(std.mem.findPos(u8, text, scan, prefix) orelse break);
-        const first = open + @as(u32, prefix.len);
-        scan = first;
-        var end = first;
-        var number: u16 = 0;
-        for (text[first..][0..@min(3, text.len - first)]) |char| {
-            if (!std.ascii.isDigit(char)) break;
-            number = number * 10 + (char - '0');
-            end += 1;
+        const marker = Images.sent_marker(text, start) orelse break;
+        if (start < marker.start) {
+            try marks.label(ctx, @src(), text[start..marker.start], BUBBLE_INK);
         }
-        if (number == 0 or end == text.len or text[end] != ']') continue;
-        if (start < open) try marks.label(ctx, @src(), text[start..open], BUBBLE_INK);
-        const id = try ctx.make_id(@src(), .{ .number = open });
-        var name_buffer: [9]u8 = undefined;
-        const name = std.mem.print(&name_buffer, "Image {d}", .{number}) catch unreachable;
-        const advance = ctx.text_size(.ui, text[open .. end + 1]).width;
-        const name_width = ctx.text_size(.ui, name).width;
-        const lead = ctx.text_size(.ui, @import("mention.zig").TOK_PAD).width;
+        const id = try ctx.make_id(@src(), .{ .number = marker.start });
+        var buffer: [9]u8 = undefined;
+        const name = marker.label(&buffer);
         try Images.draw_chip(ctx, id, name, .{
             .pitch = ctx.metrics.chat.body_line,
-            .advance = advance,
-            .lead = @min(lead, @max(1, advance - name_width - ctx.metrics.line / 10)),
+            .advance = Images.sent_advance(ctx.measure.?, ctx.metrics.density, name),
             .ink = .strong,
             .tag = "message_image_chip",
         });
-        start = @intCast(end + 1);
-        scan = start;
+        start = marker.end;
     }
     if (start < text.len) try marks.label(ctx, @src(), text[start..], BUBBLE_INK);
 }

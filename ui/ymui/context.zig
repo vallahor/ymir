@@ -1419,7 +1419,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
         } },
         .text => .{ .text = .{
             .text = ctx.span_of(render.text.string_contents),
-            .color = theme.text_rgba(data.color, data.code),
+            .color = data.ink_override orelse theme.text_rgba(data.color, data.code),
         } },
         .image => .{ .image = image_data(ctx, render.image, &box) },
         .scissor_start => .{ .scissor_start = .{
