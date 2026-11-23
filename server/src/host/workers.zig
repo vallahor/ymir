@@ -20,7 +20,7 @@ const bell_module = @import("../workers/bell.zig");
 const run_module = @import("../workers/run.zig");
 const actor_module = @import("../workers/actor.zig");
 const wire = @import("../workers/wire.zig");
-const child_module = @import("../process/child.zig");
+const Child = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
@@ -45,9 +45,9 @@ pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (actor_module.Config{}).slots_max
 const STDOUT_LINE_MAX: u32 = 256 * 1024;
 /// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
 /// line stays until it exits. A child with `stdout_flow` reads only while one more burst fits.
-const STDOUT_MAX: u32 = STDOUT_LINE_MAX + child_module.STDOUT_BURST_MAX;
+const STDOUT_MAX: u32 = STDOUT_LINE_MAX + Child.STDOUT_BURST_MAX;
 comptime {
-    std.debug.assert(STDOUT_MAX > child_module.STDOUT_BURST_MAX);
+    std.debug.assert(STDOUT_MAX > Child.STDOUT_BURST_MAX);
 }
 const STDERR_MAX: u32 = 16 * 1024;
 /// A killed worker runner gets this long to stop before the kill.
@@ -68,7 +68,7 @@ pub const Proc = struct {
     project: u32 = 0,
     run_id: [RUN_ID_MAX]u8 = undefined,
     run_id_len: u32 = 0,
-    child: child_module.Child = undefined,
+    child: Child = undefined,
     /// The start failed before a process; null: it did not fail (or did not start yet).
     start_failure: ?StartFailure = null,
     /// The kept stdout was one line too long: the rest of that line is dropped.
@@ -744,7 +744,12 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
 
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
 /// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
-fn start_options(arena: std.mem.Allocator, h: *Host, project: *Project, run: *const Run) !child_module.Options {
+fn start_options(
+    arena: std.mem.Allocator,
+    h: *Host,
+    project: *Project,
+    run: *const Run,
+) !Child.Options {
     const root = h.projects.items[project.index].root;
     const run_folder = try paths.run_file(arena, .native, root, .run, run.id);
     try std.Io.Dir.cwd().createDirPath(h.io, run_folder);
@@ -823,7 +828,7 @@ fn finish(h: *Host, proc: *Proc) void {
 }
 
 /// Why a runner went away: "killed by signal N", then " · " and its last stderr line.
-fn exit_why(arena: std.mem.Allocator, child: *const child_module.Child) []const u8 {
+fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
     const stderr = std.mem.trimEnd(u8, child.stderr.data.items, " \t\r\n");
     const last = std.mem.trim(u8, stderr[if (std.mem.findLast(u8, stderr, "\n")) |at| at + 1 else 0..], " \t\r");
     return switch (child.end.?) {

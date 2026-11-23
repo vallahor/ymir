@@ -26,7 +26,7 @@ const value = @import("value.zig");
 const eval = @import("eval.zig");
 const lib = @import("lib.zig");
 const cm_io = @import("support/io.zig");
-const child = @import("../process/child.zig");
+const Child = @import("../process/child.zig");
 const clock = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const line_socket = @import("../loop/line_socket.zig");
@@ -45,7 +45,7 @@ const Error = value.Error;
 const NIL = value.NIL;
 
 /// The most argv items of a process run.
-pub const ARGV_MAX: usize = child.ARGV_MAX;
+pub const ARGV_MAX: usize = Child.ARGV_MAX;
 /// The bytes proc.run keeps of each output stream.
 pub const PROC_OUTPUT_MAX: u32 = 16 << 20;
 /// The most names fs.list returns.
@@ -71,7 +71,7 @@ pub const SPAWNS_MAX: usize = 8;
 pub const SPAWN_LINE_MAX: u32 = 1 << 20;
 /// The stdout bytes a handle holds. stdout is not read while less than a burst fits, so a
 /// held buffer always has a newline or a whole `SPAWN_LINE_MAX` part.
-const SPAWN_STDOUT_MAX: u32 = SPAWN_LINE_MAX + 2 * child.STDOUT_BURST_MAX;
+const SPAWN_STDOUT_MAX: u32 = SPAWN_LINE_MAX + 2 * Child.STDOUT_BURST_MAX;
 /// The stderr bytes a handle keeps; the rest is read and dropped.
 pub const SPAWN_STDERR_MAX: u32 = 64 << 10;
 /// The longest wait of one read_line or wait, in milliseconds.
@@ -105,7 +105,7 @@ pub const Context = struct {
     next_token: Token = 0,
     spawns: [SPAWNS_MAX]SpawnSlot = @splat(.{}),
     /// The child of the proc.run call in progress.
-    run: child.Child = undefined,
+    run: Child = undefined,
     run_live: bool = false,
     run_timeout_token: Token = 0,
     run_timeout_fired: bool = false,
@@ -144,7 +144,11 @@ pub const PtySlot = struct {
 };
 
 /// One proc.spawn handle: its table and its child.
-pub const SpawnSlot = struct { live: bool = false, table: TableId = undefined, child: child.Child = undefined };
+pub const SpawnSlot = struct {
+    live: bool = false,
+    table: TableId = undefined,
+    child: Child = undefined,
+};
 
 pub const SocketSlot = struct { table: TableId, socket: ?line_socket };
 
@@ -442,7 +446,12 @@ fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOpti
         const i = value.raw_get_str(&ev.o, opts.u.t, "stdin");
         if (i.kind == .string) {
             result.stdin = try ev.arena.dupe(u8, value.as_str(&ev.o, i));
-            if (result.stdin.len > child.STDIN_MAX) return lib.arg_error(ev, 1, name, try std.fmt.allocPrint(ev.arena, "stdin is over {d} bytes", .{child.STDIN_MAX}));
+            if (result.stdin.len > Child.STDIN_MAX) return lib.arg_error(
+                ev,
+                1,
+                name,
+                try std.fmt.allocPrint(ev.arena, "stdin is over {d} bytes", .{Child.STDIN_MAX}),
+            );
         } else if (i.kind != .nil) return lib.arg_error(ev, 1, name, "stdin is not a string");
         const e = value.raw_get_str(&ev.o, opts.u.t, "env");
         if (e.kind == .table) extra = try env_extra(ev, e.u.t, name) else if (e.kind != .nil) return lib.arg_error(ev, 1, name, "env is not a table");
@@ -457,7 +466,11 @@ fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOpti
         try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ k, v }));
     }
     for (extra) |kv| try env.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}={s}", .{ kv[0], kv[1] }));
-    if (env.items.len > child.ENV_MAX) return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "{s}: the environment has too many variables", .{name}));
+    if (env.items.len > Child.ENV_MAX) return eval.throw_at_caller(ev, try std.fmt.allocPrint(
+        ev.arena,
+        "{s}: the environment has too many variables",
+        .{name},
+    ));
     result.env = env.items;
     return result;
 }
@@ -507,9 +520,9 @@ fn loop_of(ev: *Eval, name: []const u8) Error!*Loop {
 
 /// A new token base for one child (or one timer).
 fn take_tokens(c: *Context) Token {
-    if (c.next_token > loop_module.TOKEN_MAX - child.TOKEN_SPAN) c.next_token = 0;
+    if (c.next_token > loop_module.TOKEN_MAX - Child.TOKEN_SPAN) c.next_token = 0;
     const base = c.next_token;
-    c.next_token += child.TOKEN_SPAN;
+    c.next_token += Child.TOKEN_SPAN;
     return base;
 }
 
@@ -536,7 +549,7 @@ fn dispatch(c: *Context, event: Event) void {
 /// proc.run(argv [, options]): runs argv[1] with the other items as its arguments, never through
 /// a shell, with the script's environment. options: cwd (a folder), timeout (seconds; the
 /// program and its process group or job are killed after it), stdin (text the program reads,
-/// then the end of the stream; at most `child.STDIN_MAX` bytes; else the null device), env (a
+/// then the end of the stream; at most `Child.STDIN_MAX` bytes; else the null device), env (a
 /// table of NAME = value added to the script's environment; a name that is there already gets
 /// the new value).
 /// Returns a table: started (false when the program could not start), ok (it exited with 0),
@@ -624,7 +637,7 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     return lib.ret1(ev, value.table_value(r));
 }
 
-fn start_failure_text(ev: *Eval, argv0: []const u8, f: child.StartFailure) Error![]const u8 {
+fn start_failure_text(ev: *Eval, argv0: []const u8, f: Child.StartFailure) Error![]const u8 {
     return std.fmt.allocPrint(ev.arena, "{s} did not start: {s} ({d})", .{ argv0, @tagName(f.reason), f.code });
 }
 
@@ -688,7 +701,7 @@ fn free_spawn_slot(ev: *Eval) Error!?usize {
 /// How a spawned program ended: its exit code, or why it has none.
 const SpawnEnd = union(enum) { code: u32, why: []const u8 };
 
-fn spawn_end(ev: *Eval, ch: *const child.Child) Error!SpawnEnd {
+fn spawn_end(ev: *Eval, ch: *const Child) Error!SpawnEnd {
     if (ch.killed) return .{ .why = "killed" };
     const end = ch.end orelse return .{ .why = "killed" };
     return switch (end) {
@@ -773,7 +786,7 @@ fn spawn_read_line(ev: *Eval, args: []const Value, _: FuncId) Error![]const Valu
 }
 
 /// Returns `line` (a part of the stdout buffer) and drops the first `used` bytes of the buffer.
-fn take_line(ev: *Eval, ch: *child.Child, line: []const u8, used: usize) Error![]const Value {
+fn take_line(ev: *Eval, ch: *Child, line: []const u8, used: usize) Error![]const Value {
     const v = try str(ev, line);
     ch.take_stdout(used);
     return lib.ret1(ev, v);
@@ -1064,7 +1077,12 @@ fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][
     while (true) {
         const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(ev, 1, name_of_call, "env changed during the call");
         if (n.k.kind == .nil) break;
-        if (pairs.items.len >= child.ENV_MAX) return lib.arg_error(ev, 1, name_of_call, "env has too many variables");
+        if (pairs.items.len >= Child.ENV_MAX) return lib.arg_error(
+            ev,
+            1,
+            name_of_call,
+            "env has too many variables",
+        );
         key = n.k;
         if (n.k.kind != .string) return lib.arg_error(ev, 1, name_of_call, "an env name is not a string");
         const name = try ev.arena.dupe(u8, value.as_str(&ev.o, n.k));
