@@ -6,6 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
+const Spacing = @import("spacing.zig");
 const settings_fff = @import("settings_fff.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
@@ -178,6 +179,8 @@ pub const Window = struct {
         shadows: *bool,
         motion: *Motion,
         status_format: *StatusFormat,
+        spacing: *Spacing,
+        code_font: *i32,
     ) Error!?Action {
         std.debug.assert(window.shown);
         try window.search_undo.reserve(gpa);
@@ -204,7 +207,9 @@ pub const Window = struct {
         _ = window.field_menu.take_input(ctx, !palette.shown);
         const pixel_settings = ctx.metrics.unit == .pixel;
         const local_dirty = if (pixel_settings) switch (window.schema_page orelse .general) {
-            .appearance => !shadows.* or motion.enabled != motion.system_default,
+            .appearance => !shadows.* or motion.enabled != motion.system_default or
+                !std.meta.eql(spacing.*, Spacing.DEFAULT) or
+                code_font.* != Spacing.CODE_FONT_DEFAULT,
             .status_bar => status_format.value().len > 0,
             else => false,
         } else false;
@@ -216,6 +221,9 @@ pub const Window = struct {
                 .appearance => {
                     shadows.* = true;
                     motion.enabled = motion.system_default;
+                    spacing.* = Spacing.DEFAULT;
+                    code_font.* = Spacing.CODE_FONT_DEFAULT;
+                    ctx.refresh(@src());
                 },
                 .status_bar => status_format.* = .{},
                 else => {},
@@ -301,6 +309,8 @@ pub const Window = struct {
             shadows,
             motion,
             status_format,
+            spacing,
+            code_font,
         );
         return restored orelse chosen;
     }
@@ -653,6 +663,8 @@ pub const Window = struct {
         shadows: *bool,
         motion: *Motion,
         status_format: *StatusFormat,
+        spacing: *Spacing,
+        code_font: *i32,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -672,6 +684,10 @@ pub const Window = struct {
         _ = try controls.page_column_begin(ctx, @src(), .{
             .key = .{ .number = @backingInt(page) },
             .tag = "settings_rows",
+            .max_width = if (page == .appearance and ctx.metrics.unit == .pixel)
+                960
+            else
+                controls.PAGE_WIDTH_MAX,
             .reveal = reveal,
         });
         defer controls.page_column_end(ctx);
@@ -682,6 +698,9 @@ pub const Window = struct {
             try rich_blocks_row(ctx, chat_rich_blocks);
             try shadows_row(ctx, shadows);
             try reduce_motion_row(ctx, motion);
+            const action = try window.schema_rows(ctx, palette, status, page);
+            try @import("spacing_settings.zig").draw(ctx, spacing, code_font);
+            return action;
         }
         if (page == .status_bar and ctx.metrics.unit == .pixel) {
             try status_format.draw(ctx);

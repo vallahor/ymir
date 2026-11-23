@@ -99,6 +99,20 @@ const Screen = struct {
     }
 };
 
+test "GUI spacing: sidebar worker rows use their own height" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const original = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    s.app.spacing.scale = 150;
+    try s.frame();
+    try T.expectEqual(original, s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?);
+    s.app.spacing.worker_row = 30;
+    try s.frame();
+    const edited = s.ctx.box_of(s.ctx.find_tag("child_0_0").?).?;
+    try T.expectEqual(original.height + 6, edited.height);
+}
+
 test "sidebar children: fold and expand without selecting a row" {
     var s = try Screen.init();
     defer s.deinit();

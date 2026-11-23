@@ -177,6 +177,7 @@ pub const RowOptions = struct {
     dirty: bool = false,
     /// The width of the control when known before its first layout (stacking).
     control_width: ?f32 = null,
+    control_below: bool = false,
     /// A search jumped to this row: the selection fill shows.
     lit: bool = false,
     /// The test tag of the title.
@@ -214,7 +215,8 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
         }
     }
     const room = px(ctx, CONTROL_GAP + TEXT_WIDTH_MIN, 20);
-    const stacked = options.title.len > 0 and measured + room > row_width;
+    const stacked = options.control_below or
+        (options.title.len > 0 and measured + room > row_width);
     const gap = px(ctx, if (stacked) STACK_GAP else CONTROL_GAP, if (stacked) 0 else 2);
     // A whole width for the text beside the control: Clay compresses a grow column that its
     // text overfills only to within its epsilon (0.01), and that fraction moves the control off

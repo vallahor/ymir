@@ -186,6 +186,29 @@ test "queue controls: list fresh pending steers and local prompts without droppi
     try t.expectEqual(1, s.app.pending.count);
 }
 
+test "GUI spacing: the gap between steers takes room from the timeline" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try t.expectEqual(.applied, try s.event(
+        \\{"session":"s_1","type":"queue.updated","seq":5,"data":[
+        \\{"id":"u_42","mode":"steer","text":"first steer"},
+        \\{"id":"u_43","mode":"steer","text":"second steer"}]}
+    ));
+    try s.frame();
+    const list = s.ctx.find_tag("pending_list").?;
+    const timeline = s.ctx.find_tag("timeline").?;
+    const before = s.ctx.box_of(list).?;
+    const timeline_before = s.ctx.box_of(timeline).?;
+    s.app.spacing.queue = 20;
+    s.app.spacing.scale = 150;
+    try s.frame();
+    try t.expectEqual(before.height + 18, s.ctx.box_of(list).?.height);
+    try t.expectEqual(timeline_before.height - 18, s.ctx.box_of(timeline).?.height);
+    try t.expect(s.visible("first steer"));
+    try t.expect(s.visible("second steer"));
+}
+
 test "queue controls: unfold the group, scroll its rows and fold again" {
     var s: Screen = undefined;
     try s.init();

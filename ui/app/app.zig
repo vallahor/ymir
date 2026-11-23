@@ -194,6 +194,8 @@ pub const App = struct {
     system_reduce_motion: bool = false,
     reduce_motion_changed: bool = false,
     status_format: settings_file.StatusFormat = .{},
+    spacing: @import("spacing.zig") = .{},
+    code_font: i32 = @import("spacing.zig").CODE_FONT_DEFAULT,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -931,6 +933,8 @@ pub const App = struct {
                     &app.shadows,
                     &motion,
                     &app.status_format,
+                    &app.spacing,
+                    &app.code_font,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -1180,7 +1184,10 @@ pub const App = struct {
             } else switch (app.diff.surface) {
                 .diff => diff: {
                     app.files.owner = null;
-                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
+                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
+                        .width = cards.right,
+                        .code_font = app.code_font,
+                    });
                 },
                 .files => files: {
                     const strip = try diff_view.draw_strip(
@@ -1448,6 +1455,8 @@ pub const App = struct {
         const budget = available - recover_lines;
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
+        const steer_gap = app.spacing.pixels(&ctx.metrics, .queue);
+        const steer_room = app.pending.gap_room(steer_lines, steer_gap);
         const timeline_lines = room - steer_lines - queue_lines - recover_lines;
         const finding = app.view.find.shown;
         if (finding and (popup == .card or popup == .palette or popup == .skills or
@@ -1457,10 +1466,11 @@ pub const App = struct {
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height -
                     @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
-                        ctx.metrics.line) else null,
+                        ctx.metrics.line - steer_room) else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
+                .spacing = app.spacing,
                 .width = center.width,
             });
         }
@@ -1475,6 +1485,7 @@ pub const App = struct {
             .remote,
             steers,
             steer_lines,
+            steer_gap,
             .none,
             images,
             preview,
@@ -1492,6 +1503,7 @@ pub const App = struct {
                 .local,
                 rows,
                 queue_lines,
+                0,
                 editing,
                 images,
                 preview,
