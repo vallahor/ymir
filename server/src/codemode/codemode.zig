@@ -45,7 +45,6 @@ const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
-const harness_catalog = @import("../harness/catalog.zig");
 const Finder = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
@@ -1000,8 +999,15 @@ fn entry_expect(
         key = next.k;
         if (next.k.kind == .string) {
             const name = value.as_str(&ev.o, next.k);
-            if (std.mem.eql(u8, name, "always")) continue;
-            if (std.mem.eql(u8, name, "expect") and e.kind == .string) continue;
+            const Field = enum { always, expect };
+            const fields = std.StaticStringMap(Field).initComptime(.{
+                .{ "always", .always },
+                .{ "expect", .expect },
+            });
+            if (fields.get(name)) |field| switch (field) {
+                .always => continue,
+                .expect => if (e.kind == .string) continue,
+            };
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
@@ -1187,13 +1193,17 @@ fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
 
 /// Keeps the explore block of the request's first grep or scout for the end of the run, once
 /// per request. A scout with no path shows earlier evidence: it gets no block.
-fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Allocator.Error!void {
+fn explore_first(
+    runner: *Runner,
+    target: catalog_module.CallName,
+    args_json: []const u8,
+) Allocator.Error!void {
     const state = runner.options.explore orelse return;
     const io = runner.options.io orelse return;
     if (runner.options.root.len == 0 or state.request.len == 0) return;
     if (!state.pieces.contains(.first)) return;
     const path = try call_path(runner.arena, args_json);
-    if (path.len == 0 and std.mem.eql(u8, name, "scout")) return;
+    if (target == .scout and path.len == 0) return;
     if (state.done.swap(true, .acq_rel)) return;
     const context: harness_files.Context = .{ .io = io, .root = runner.options.root, .finder = state.finder };
     runner.explore_block = try explore_module.first_block(runner.arena, &context, state.request, path, runner.options.stop);
@@ -1214,20 +1224,28 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         runner.stop_at = try stop_position(runner.arena, runner.calls.items, name, args_json);
     }
     try eval.check_stop(ev, 0);
-    if (std.mem.eql(u8, name, "bash")) try runner.clock.cover(ev.arena, args_json);
+    const target = catalog_module.CallName.decode(name);
+    switch (target) {
+        .builtin => |kind| switch (kind) {
+            .bash => try runner.clock.cover(ev.arena, args_json),
+            .read, .write, .edit, .grep, .find, .ls => {},
+        },
+        .scout, .mcp, .other => {},
+    }
     var traced: ?u32 = null;
-    if (runner.trace) |*t| traced = try t.call_start(runner.arena, at_of(ev), name, try call_path(runner.arena, args_json), effect == .read);
+    if (runner.trace) |*t| {
+        const path = try call_path(runner.arena, args_json);
+        traced = try t.call_start(runner.arena, at_of(ev), target, path, effect == .read);
+    }
     runner.gate_refused = false;
     const untimed_from = runner.clock.mark();
-    const change = try runner.revert.before(runner.arena, name, try call_path(runner.arena, args_json), effect == .read);
+    const path = try call_path(runner.arena, args_json);
+    const change = try runner.revert.before(runner.arena, target, path, effect == .read);
     runner.observed += 1;
     const number = runner.observed;
     if (runner.options.observer) |observer| observer.started(observer.context, number, name, args_json);
     // A write and an edit always make their details: the record keeps their patch.
-    const patched = if (harness_catalog.kind_of(name)) |kind| switch (kind) {
-        .write, .edit => true,
-        .read, .bash, .grep, .find, .ls => false,
-    } else false;
+    const patched = target.is_patch();
     var result = try call_catalog(ev, runner, name, args_json, structured or patched);
     if (runner.options.observer) |observer| observer.ended(observer.context, number, result.text, result.details_json, result.failed);
     const result_bytes = result.text.len + result.details_json.len;
@@ -1262,8 +1280,12 @@ fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const 
         .run = runner.top_started -| 1,
         .path = try call_path(runner.arena, args_json),
     });
-    const searched = std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "scout");
-    if (searched and !result.failed) try explore_first(runner, name, args_json);
+    const searched = switch (target) {
+        .builtin => |kind| kind == .grep,
+        .scout => true,
+        .mcp, .other => false,
+    };
+    if (searched and !result.failed) try explore_first(runner, target, args_json);
     const patch = if (patched and !result.failed)
         try details_patch(ev.arena, result.details_json)
     else
@@ -1846,7 +1868,12 @@ test "codemode wait cap: a wait gets at most what is left; the cap reads in whol
 fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Value {
     const Details = struct { outcome: []const u8 = "" };
     const details = std.json.parseFromSliceLeaky(Details, ev.arena, result.details_json, .{ .ignore_unknown_fields = true }) catch Details{};
-    if (std.mem.eql(u8, details.outcome, "granted")) return lib.ret1(ev, value.TRUE);
+    const Outcome = enum { granted, busy };
+    const outcome = std.meta.stringToEnum(Outcome, details.outcome);
+    if (outcome) |known| switch (known) {
+        .granted => return lib.ret1(ev, value.TRUE),
+        .busy => {},
+    };
     var busy: std.ArrayList(u8) = .empty;
     var lines = std.mem.splitScalar(u8, result.text, '\n');
     while (lines.next()) |raw_line| {

@@ -20,6 +20,7 @@ const checks_config = @import("checks_config.zig");
 const test_report = @import("test_report.zig");
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
+const LspSource = @import("../lsp/client.zig").Source;
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -250,11 +251,13 @@ pub fn is_field(helper: Helper, key: []const u8) bool {
     return FIELD_SETS.get(helper).has(key);
 }
 
+const GitAlias = enum { cwd, show };
+
 /// A key the helper takes as one of its fields when that field is not given: cwd= is dir= of
 /// git and git_data.
 pub fn is_alias(helper: Helper, key: []const u8) bool {
     return switch (helper) {
-        .git, .git_data => std.mem.eql(u8, key, "cwd"),
+        .git, .git_data => std.meta.stringToEnum(GitAlias, key) == .cwd,
         else => false,
     };
 }
@@ -1791,7 +1794,11 @@ fn lsp_references(c: Call, hits: []const CodeHit, definition: CodeHit, name: []c
     try put_text(ev, lsp_args, "symbol", name);
     const answer = try c.call_tool("lsp", value.table_value(lsp_args), true);
     if (!value.truthy(try get_field(ev, answer, "ok"))) return null;
-    if (!std.mem.eql(u8, try text_of(ev, try get_field(ev, answer, "source")), "server")) return null;
+    const source_text = try text_of(ev, try get_field(ev, answer, "source"));
+    switch (std.meta.stringToEnum(LspSource, source_text) orelse return null) {
+        .server => {},
+        .finder, .none => return null,
+    }
     return try text_of(ev, try get_field(ev, answer, "text"));
 }
 
@@ -3241,6 +3248,17 @@ const WAIT_MIN_SNAPSHOT_SECONDS: f64 = 0.05;
 /// The most status reads of one wait: each waits for the job up to `every` seconds.
 const WAIT_POLLS_MAX: u32 = 100_000;
 
+const WaitReason = enum {
+    producer_cancelled,
+    producer_timeout,
+    producer_failed,
+    failed_pattern,
+    matched,
+    producer_exited,
+    timeout,
+    idle,
+};
+
 /// What the wait reads of an owned job's state.
 const JobState = enum { running, exited, failed, timeout, cancelled };
 
@@ -3344,37 +3362,38 @@ fn wait_job(c: Call, t: TableId, seconds: i64, every: f64) LuaFailure![]const Va
             checkpoint = counter;
             first = false;
         }
-        var reason: ?[]const u8 = switch (state) {
-            .cancelled => "producer_cancelled",
-            .timeout => "producer_timeout",
-            .failed => "producer_failed",
+        var reason: ?WaitReason = switch (state) {
+            .cancelled => .producer_cancelled,
+            .timeout => .producer_timeout,
+            .failed => .producer_failed,
             else => null,
         };
         if (reason == null) {
             if (failure != null) {
-                reason = "failed_pattern";
+                reason = .failed_pattern;
             } else if (line != null) {
-                reason = "matched";
+                reason = .matched;
             } else if (state == .exited) {
-                reason = "producer_exited";
+                reason = .producer_exited;
             } else if (elapsed >= max_secs or polls >= WAIT_POLLS_MAX) {
-                reason = "timeout";
+                reason = .timeout;
             } else if (idle != null and elapsed - last_progress >= idle.?) {
-                reason = "idle";
+                reason = .idle;
             } else if (elapsed >= deadline) {
                 if (counter != null and checkpoint != null and checkpoint.? < counter.?) {
                     deadline = @min(max_secs, elapsed + secs);
                     checkpoint = counter;
                     extensions += 1;
-                } else reason = "timeout";
+                } else reason = .timeout;
             }
         }
-        if (reason) |why| {
+        if (reason) |outcome| {
+            const why = @tagName(outcome);
             const tail_log = log[log.len -| WAIT_DIAG_BYTES..];
             const tail_text = try last_lines(ev.arena, tail_log, WAIT_DIAG_LINES);
             const exit_value = try get_field(ev, job, "exit");
             const out = try new_table(ev);
-            try put(ev, out, "found", bool_value(std.mem.eql(u8, why, "matched")));
+            try put(ev, out, "found", bool_value(outcome == .matched));
             try put_text(ev, out, "reason", why);
             try put(ev, out, "seconds", num_value(elapsed));
             if (line) |l| try put_text(ev, out, "line", l);
@@ -3670,9 +3689,15 @@ fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
         key = next.k;
         var k = next.k;
         if (k.kind == .string) {
-            const name = value.as_str(&ev.o, k);
-            if (cwd_as_dir and std.mem.eql(u8, name, "cwd")) k = try value.str_copy(&ev.o, ev.arena, "dir");
-            if (show_as_rev and std.mem.eql(u8, name, "show")) k = try value.str_copy(&ev.o, ev.arena, "rev");
+            const field = std.meta.stringToEnum(GitAlias, value.as_str(&ev.o, k));
+            if (field) |known| switch (known) {
+                .cwd => if (cwd_as_dir) {
+                    k = try value.str_copy(&ev.o, ev.arena, "dir");
+                },
+                .show => if (show_as_rev) {
+                    k = try value.str_copy(&ev.o, ev.arena, "rev");
+                },
+            };
         }
         try value.raw_set(&ev.o, ev.arena, copy, k, next.v);
     }

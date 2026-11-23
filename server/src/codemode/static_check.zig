@@ -188,8 +188,14 @@ fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const
         const want = schema_type(schema, field.key) orelse continue;
         const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
         if (!wrong_type(want, got)) continue;
-        const article = if (std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "array") or std.mem.eql(u8, want, "object")) "an" else "a";
-        try types.append(arena, try arena.print("{s}tools.{s}: {s} must be {s} {s}, not a {s}", .{ prefix, tool.name, field.key, article, want, @tagName(got) }));
+        const article = switch (want) {
+            .integer, .array, .object => "an",
+            .string, .number, .boolean => "a",
+        };
+        try types.append(arena, try arena.print(
+            "{s}tools.{s}: {s} must be {s} {s}, not a {s}",
+            .{ prefix, tool.name, field.key, article, @tagName(want), @tagName(got) },
+        ));
     }
     std.mem.sort([]const u8, types.items, {}, text_less);
     try problems.appendSlice(arena, types.items);
@@ -208,21 +214,21 @@ fn literal_type(kind: ast_module.NodeKind) ?LiteralType {
     };
 }
 
+const SchemaType = enum { string, integer, number, boolean, array, object };
+
 /// The one schema type of field k ("string", "integer", ...); null: none or several.
-fn schema_type(schema: helpers.SchemaFields, k: []const u8) ?[]const u8 {
+fn schema_type(schema: helpers.SchemaFields, k: []const u8) ?SchemaType {
     const property = schema.properties.get(k) orelse return null;
     if (property != .object) return null;
     const t = property.object.get("type") orelse return null;
     if (t != .string) return null;
-    return t.string;
+    return std.meta.stringToEnum(SchemaType, t.string);
 }
 
 /// A literal of type `got` cannot be a value of the schema type `want`. A number may be a
 /// string field (the call sends its text), and a string a number field (a tool reads "12").
-fn wrong_type(want: []const u8, got: LiteralType) bool {
-    const Want = enum { string, integer, number, boolean, array, object };
-    const w = std.meta.stringToEnum(Want, want) orelse return false;
-    return switch (w) {
+fn wrong_type(want: SchemaType, got: LiteralType) bool {
+    return switch (want) {
         .string, .integer, .number => got == .table or got == .boolean,
         .boolean => got != .boolean,
         .array, .object => got != .table,

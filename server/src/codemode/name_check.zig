@@ -31,10 +31,25 @@ const Helper = enum {
     check,
     plan_create,
 
-    fn values(helper: Helper) []const []const u8 {
+    const ResultField = enum {
+        ok,
+        report,
+        items,
+        plan,
+        text,
+
+        fn binding(field: ResultField) []const u8 {
+            return switch (field) {
+                .text => "out",
+                .ok, .report, .items, .plan => @tagName(field),
+            };
+        }
+    };
+
+    fn values(helper: Helper) []const ResultField {
         return switch (helper) {
-            .check => &.{ "ok", "report", "items" },
-            .plan_create => &.{ "plan", "text" },
+            .check => &.{ .ok, .report, .items },
+            .plan_create => &.{ .plan, .text },
         };
     }
 };
@@ -132,6 +147,8 @@ pub fn defined_of(arena: Allocator, tree: *const Ast) Allocator.Error!Defined {
     return defined;
 }
 
+pub const ProtectedCall = enum { pcall, xpcall };
+
 /// The nodes under the arguments of a pcall or xpcall call, function bodies included.
 pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
     const count = tree.nodes.len;
@@ -145,7 +162,7 @@ pub fn protected_of(arena: Allocator, tree: *const Ast) Allocator.Error![]bool {
         const callee = tree.full(node.a);
         if (callee.kind != .global) continue;
         const name = tree.name_text(callee.name);
-        if (!std.mem.eql(u8, name, "pcall") and !std.mem.eql(u8, name, "xpcall")) continue;
+        _ = std.meta.stringToEnum(ProtectedCall, name) orelse continue;
         for (tree.span_ids(node.list)) |arg| try stack.append(arena, arg);
         // Each node is marked once, so the walk ends within the node count.
         while (stack.pop()) |id| {
@@ -309,7 +326,7 @@ fn helper_use(arena: Allocator, tree: *const Ast, variable: u32, helper: Helper)
     for (kinds, 0..) |kind, index| {
         const node = tree.full(@intCast(index));
         if (kind != .index or !reads(tree, node.a, variable) or node.v == 0) continue;
-        const values = helper.values();
+        const result_fields = helper.values();
         // check's run-time hint: report is text, not a table
         var hint: []const u8 = switch (helper) {
             .check => try hint_module.hint_for(arena, tree.source, "attempt to index a boolean value", &.{}),
@@ -318,13 +335,20 @@ fn helper_use(arena: Allocator, tree: *const Ast, variable: u32, helper: Helper)
         if (hint.len == 0) {
             // a value named text would hide the text() function: the fix names it out
             var names: std.ArrayList(u8) = .empty;
-            for (values, 0..) |name, i| {
+            for (result_fields, 0..) |name, i| {
                 if (i > 0) try names.appendSlice(arena, ", ");
-                try names.appendSlice(arena, if (std.mem.eql(u8, name, "text")) "out" else name);
+                try names.appendSlice(arena, name.binding());
             }
-            const last = values[values.len - 1];
-            hint = try arena.print("take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).", .{ names.items, helper, if (std.mem.eql(u8, last, "text")) "out" else last });
+            const last = result_fields[result_fields.len - 1];
+            const format =
+                "take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).";
+            hint = try arena.print(format, .{ names.items, helper, last.binding() });
         }
+        var field_names: [std.enums.values(Helper.ResultField).len][]const u8 = undefined;
+        for (result_fields, field_names[0..result_fields.len]) |field, *name| {
+            name.* = @tagName(field);
+        }
+        const values = field_names[0..result_fields.len];
         return try arena.print("[string \"codemode\"]:{d}: {s}.{s}: {t}{{...}} returns {s}; {s} is its first value ({s}), not a table\nhint: {s}", .{ node.line, x, tree.str_text(@intCast(node.v)), helper, try std.mem.join(arena, ", ", values), x, values[0], hint });
     }
     return null;

@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const model_text = @import("../harness/model_text.zig");
 const Helper = @import("helpers.zig").Helper;
+const CallName = @import("catalog.zig").CallName;
 const harness_files = @import("../harness/files.zig");
 
 files_io: Files,
@@ -196,12 +197,16 @@ pub fn call_start(
     t: *Trace,
     arena: Allocator,
     at: At,
-    name: []const u8,
+    target: CallName,
     path: []const u8,
     read_only: bool,
 ) Allocator.Error!?u32 {
-    const file = path.len > 0 and (std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "write"));
-    const process = std.mem.eql(u8, name, "bash") or std.mem.startsWith(u8, name, "mcp__");
+    const file = path.len > 0 and target.is_patch();
+    const process = switch (target) {
+        .builtin => |kind| kind == .bash,
+        .mcp => true,
+        .scout, .other => false,
+    };
     if (!file and !process and (t.inner > 0 or read_only)) return null;
     if (t.ops.items.len >= OPS_MAX) return null;
     var op: Op = .{ .at = at };
@@ -210,6 +215,7 @@ pub fn call_start(
         t.files_io.display(t.files_io.context, path),
     ) else "";
     if (t.inner == 0) {
+        const name = target.spelling();
         op.label = if (shown.len > 0) try arena.print(
             "{s} {s}",
             .{ name, shown },
@@ -600,9 +606,21 @@ test "codemode trace: a bash call is one row without effect; no file changed" {
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
-    const read = try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "read", "a.txt", true);
+    const read = try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("read"),
+        "a.txt",
+        true,
+    );
     try testing.expectEqual(null, read);
-    const i = (try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "bash", "", false)).?;
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("bash"),
+        "",
+        false,
+    )).?;
     try t.call_end(arena, i, false);
     try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  1,bash,ok,-\nnet: no file changed\nverified: none in this run", try t.text(arena, .{}));
 }
@@ -613,14 +631,26 @@ test "codemode trace: an edit row counts its lines; a write that creates a file 
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{ .content = "a\nb\n", .there = true };
     var t: Trace = .{ .files_io = fake.files() };
-    const i = (try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "edit", "src/b.zig", false)).?;
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("edit"),
+        "src/b.zig",
+        false,
+    )).?;
     fake.content = "a\nc\n";
     try t.call_end(arena, i, false);
     try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  1,edit src/b.zig,ok,src/b.zig +1 -1\nnet: 1 file +1 -1: src/b.zig +1 -1\nverified: none in this run", try t.text(arena, .{}));
 
     var none: FakeFiles = .{};
     var w: Trace = .{ .files_io = none.files() };
-    const j = (try w.call_start(arena, .{ .stmt = 0, .line = 2 }, "write", "c.zig", false)).?;
+    const j = (try w.call_start(
+        arena,
+        .{ .stmt = 0, .line = 2 },
+        CallName.decode("write"),
+        "c.zig",
+        false,
+    )).?;
     none = .{ .content = "x\ny\nz\n", .there = true };
     try w.call_end(arena, j, false);
     try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  2,write c.zig,ok,c.zig created +3\nnet: 1 file +3 -0: c.zig created +3 -0\nverified: none in this run", try w.text(arena, .{}));
@@ -632,12 +662,24 @@ test "codemode trace: the outcomes failed, expected fail and not finished" {
     const arena = arena_state.allocator();
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
-    const a = (try t.call_start(arena, .{ .stmt = 0, .line = 1 }, "bash", "", false)).?;
+    const a = (try t.call_start(
+        arena,
+        .{ .stmt = 0, .line = 1 },
+        CallName.decode("bash"),
+        "",
+        false,
+    )).?;
     try t.call_end(arena, a, true);
-    const b = (try t.call_start(arena, .{ .stmt = 1, .line = 2 }, "bash", "", false)).?;
+    const b = (try t.call_start(
+        arena,
+        .{ .stmt = 1, .line = 2 },
+        CallName.decode("bash"),
+        "",
+        false,
+    )).?;
     try t.call_end(arena, b, true);
     t.expected(b);
-    _ = try t.call_start(arena, .{ .stmt = 2, .line = 3 }, "mcp__x__y", "", false);
+    _ = try t.call_start(arena, .{ .stmt = 2, .line = 3 }, CallName.decode("mcp__x__y"), "", false);
     try testing.expectEqualStrings("trace[3]{line,call,outcome,effect:raw}:\n  1,bash,failed,-\n  2,bash,expected fail,-\n  3,mcp__x__y,not finished,-\nnet: no file changed\nverified: none in this run", try t.text(arena, .{}));
 }
 
@@ -648,7 +690,13 @@ test "codemode trace: more than 3 calls in a row end with a count; the summary c
     var fake: FakeFiles = .{};
     var t: Trace = .{ .files_io = fake.files() };
     for ([_][]const u8{ "bash", "mcp__a", "mcp__b", "mcp__c", "mcp__d" }) |name| {
-        const i = (try t.call_start(arena, .{ .stmt = 0, .line = 4 }, name, "", false)).?;
+        const i = (try t.call_start(
+            arena,
+            .{ .stmt = 0, .line = 4 },
+            CallName.decode(name),
+            "",
+            false,
+        )).?;
         try t.call_end(arena, i, false);
     }
     try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  4,\"bash, mcp__a, mcp__b and 2 more\",ok,-\nnet: no file changed\nverified: none in this run", try t.text(arena, .{}));
@@ -668,7 +716,13 @@ test "codemode trace: the last verification is still valid, then stale since a l
     t.entry_end(check, false);
     try testing.expectEqual(null, try t.entry_start(arena, .{ .stmt = 1, .line = 2 }, .pick));
     try testing.expectEqualStrings("trace[1]{line,call,outcome,effect:raw}:\n  1,check,ok,-\nnet: no file changed\nverified: check (line 1) ok; still valid", try t.text(arena, .{}));
-    const i = (try t.call_start(arena, .{ .stmt = 2, .line = 3 }, "edit", "a.zig", false)).?;
+    const i = (try t.call_start(
+        arena,
+        .{ .stmt = 2, .line = 3 },
+        CallName.decode("edit"),
+        "a.zig",
+        false,
+    )).?;
     fake.content = "b\n";
     try t.call_end(arena, i, false);
     try testing.expectEqualStrings("trace[2]{line,call,outcome,effect:raw}:\n  1,check,ok,-\n  3,edit a.zig,ok,a.zig +1 -1\nnet: 1 file +1 -1: a.zig +1 -1\nverified: check (line 1) ok; stale since line 3", try t.text(arena, .{}));

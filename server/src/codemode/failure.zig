@@ -10,7 +10,7 @@ const Writer = std.Io.Writer;
 const ast_module = @import("../lua/ast.zig");
 const Ast = ast_module.Ast;
 const model_text = @import("../harness/model_text.zig");
-const prerun = @import("../policy/prerun.zig");
+const ProtectedCall = @import("name_check.zig").ProtectedCall;
 const catalog_module = @import("catalog.zig");
 const Helper = @import("helpers.zig").Helper;
 const trace_module = @import("trace.zig");
@@ -311,7 +311,7 @@ const Walk = struct {
         if (target != 0) return walk.body(target);
         if (callee.kind == .global and callee.a == 0) {
             const name = ast.name_text(callee.name);
-            if (std.mem.eql(u8, name, "pcall") or std.mem.eql(u8, name, "xpcall")) {
+            if (std.meta.stringToEnum(ProtectedCall, name) != null) {
                 // pcall(f, ...) runs f: f's class is the call's.
                 if (args.len == 0) return;
                 const first = ast.full(args[0]);
@@ -333,7 +333,8 @@ const Walk = struct {
                 const library = ast.name_text(table.name);
                 if (std.mem.eql(u8, library, "tools")) {
                     const key = ast.str_text(@intCast(callee.v));
-                    return effect_of(walk.catalog, .{ .name = key, .native = true });
+                    const tool = walk.catalog.find(key) orelse return .write;
+                    return if (tool.effect == .read) .read else .write;
                 }
                 if (walk.global_fn[table.name] != 0) return .write;
                 return if (PURE_LIBRARIES.has(library)) .none else .write;
@@ -342,10 +343,15 @@ const Walk = struct {
                 if (callee.a != 0) return .write;
                 const name = ast.name_text(callee.name);
                 if (PURE_GLOBALS.has(name)) return .none;
-                const known = std.meta.stringToEnum(Helper, name) != null or
-                    std.mem.eql(u8, name, "lsp") or std.mem.eql(u8, name, "revert");
-                if (!known) return .write;
-                return effect_of(walk.catalog, .{ .name = name, .native = false });
+                const Builtin = enum { lsp, revert };
+                if (std.meta.stringToEnum(Builtin, name)) |builtin| return switch (builtin) {
+                    .lsp => .read,
+                    .revert => .write,
+                };
+                const helper = std.meta.stringToEnum(Helper, name) orelse return .write;
+                if (trace_module.ENTRIES.contains(helper)) return .write;
+                if (READS.contains(helper)) return .read;
+                return .none;
             },
             else => return .write,
         }
@@ -465,19 +471,6 @@ fn holds_always(ast: *const Ast, id: u32) bool {
         };
     }
     return false;
-}
-
-fn effect_of(catalog: catalog_module.Catalog, callee: prerun.Callee) Effect {
-    if (callee.native) {
-        const tool = catalog.find(callee.name) orelse return .write;
-        return if (tool.effect == .read) .read else .write;
-    }
-    if (std.mem.eql(u8, callee.name, "lsp")) return .read;
-    if (std.mem.eql(u8, callee.name, "revert")) return .write;
-    const helper = std.meta.stringToEnum(Helper, callee.name) orelse return .none;
-    if (trace_module.ENTRIES.contains(helper)) return .write;
-    if (READS.contains(helper)) return .read;
-    return .none;
 }
 
 /// The index of the last statement that starts at or before `line`.

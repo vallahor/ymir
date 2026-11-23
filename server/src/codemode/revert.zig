@@ -13,6 +13,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const trace = @import("trace.zig");
+const CallName = @import("catalog.zig").CallName;
 const LuaFailure = @import("../lua/value.zig").Error;
 
 /// Holds each read until its hash is taken.
@@ -145,17 +146,16 @@ pub const Restore = struct {
 pub fn before(
     rv: *Revert,
     arena: Allocator,
-    name: []const u8,
+    target: CallName,
     path: []const u8,
     read_only: bool,
 ) Allocator.Error!?u32 {
     if (rv.busy or read_only) return null;
-    const file = std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "write");
-    if (!file or rv.changes.items.len >= CHANGES_MAX) {
+    if (!target.is_patch() or rv.changes.items.len >= CHANGES_MAX) {
         rv.others += 1;
         if (rv.other_names.items.len < CHANGES_MAX) try rv.other_names.append(
             arena,
-            try arena.dupe(u8, name),
+            try arena.dupe(u8, target.spelling()),
         );
         rv.other_running = true;
         return null;
