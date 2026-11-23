@@ -184,7 +184,7 @@ pub const NativePlugin = struct {
         return entry(major, ABI_MINOR) == null;
     }
 
-    pub fn as_plugin(native: *NativePlugin) invoke_module.Plugin {
+    pub fn as_plugin(native: *NativePlugin) invoke_module {
         return .{ .context = native, .invoke_fn = invoke_erased };
     }
 

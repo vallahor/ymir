@@ -13,7 +13,7 @@ const codec = @import("../wire/codec.zig");
 const invoke_module = @import("invoke.zig");
 const descriptor_module = @import("descriptor.zig");
 
-const Plugin = invoke_module.Plugin;
+const Plugin = invoke_module;
 const Event = types.Event;
 
 /// The most bytes of the state a stream call returns.

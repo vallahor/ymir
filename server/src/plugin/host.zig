@@ -494,7 +494,7 @@ pub const Host = struct {
         };
     }
 
-    const Active = union(enum) { plugin: invoke_module.Plugin, refused: Outcome };
+    const Active = union(enum) { plugin: invoke_module, refused: Outcome };
 
     /// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
     fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {

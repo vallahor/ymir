@@ -122,7 +122,7 @@ pub const LuaPlugin = struct {
         plugin.* = undefined;
     }
 
-    pub fn as_plugin(lua: *LuaPlugin) invoke_module.Plugin {
+    pub fn as_plugin(lua: *LuaPlugin) invoke_module {
         return .{ .context = lua, .invoke_fn = invoke_erased };
     }
 

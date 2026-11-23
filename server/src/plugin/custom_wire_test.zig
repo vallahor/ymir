@@ -37,7 +37,7 @@ const Fixture = struct {
         fixture.arena.deinit();
     }
 
-    fn plugin(fixture: *Fixture) invoke_module.Plugin {
+    fn plugin(fixture: *Fixture) invoke_module {
         return switch (fixture.runtime) {
             .lua => fixture.lua.as_plugin(),
             .native => fixture.native.as_plugin(),
@@ -235,7 +235,7 @@ const FakeRequest = struct {
     output: []const u8,
     input: []const u8 = "",
 
-    fn plugin(fake: *FakeRequest) invoke_module.Plugin {
+    fn plugin(fake: *FakeRequest) invoke_module {
         return .{ .context = fake, .invoke_fn = invoke };
     }
 
