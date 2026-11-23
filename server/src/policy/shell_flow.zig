@@ -14,7 +14,7 @@ const Frame = struct {
     enclosing: Ports = .{},
     stage: Ports = .{},
     upstream: Node = .none,
-    words_start: usize,
+    words_start: u32,
     process_arg: bool = false,
     redirected: bool = false,
     persistent_input: Node = .none,
@@ -313,8 +313,9 @@ pub const Plan = struct {
                         else => parent_ports,
                     };
                     depth += 1;
+                    std.debug.assert(graph.words.items.len <= TOKENS_MAX);
                     stack[depth] = .{
-                        .words_start = graph.words.items.len,
+                        .words_start = @intCast(graph.words.items.len),
                         .enclosing = enclosing,
                     };
                 },

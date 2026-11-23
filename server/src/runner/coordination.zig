@@ -791,8 +791,9 @@ fn result_checks(arena: Allocator, given: std.json.Value, checks: *std.ArrayList
         if (diagnostics) |detail| detail.count = items.len;
         return error.TooMany;
     }
+    comptime std.debug.assert(RESULT_LIST_MAX <= std.math.maxInt(u8));
     for (items, 1..) |item, k| {
-        if (diagnostics) |detail| detail.k = k;
+        if (diagnostics) |detail| detail.k = @intCast(k);
         const object = switch (item) {
             .string => |text| {
                 try check_text(arena, text, checks, notes);
@@ -839,7 +840,7 @@ const ChecksError = error{ NotList, TooMany, NoCmd, ExitNotWhole, NoExit };
 /// The detail of a ChecksError: the item count, the item number, its cmd and its exit.
 const ChecksDiagnostics = struct {
     count: usize = 0,
-    k: usize = 0,
+    k: u8 = 0,
     cmd: []const u8 = "",
     exit: f64 = 0,
 

@@ -300,8 +300,8 @@ pub const Host = struct {
     workers: []workers.Project = &.{},
     worker_procs: []workers.Proc = &.{},
     bell: ?Bell = null,
-    live_bytes: usize = 0,
-    live_lines: usize = 0,
+    live_bytes: u32 = 0,
+    live_lines: u32 = 0,
     /// Builds one outgoing line; reused.
     out: std.Io.Writer.Allocating,
     /// Unescaped strings of the message being handled; reset per message.
