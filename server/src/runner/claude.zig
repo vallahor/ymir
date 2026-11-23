@@ -765,7 +765,7 @@ pub const ClaudeAgent = struct {
         if (claude.output_head < claude.outputs.items.len) return claude.take_output();
         if (!claude.running) return null;
         claude.clear_outputs();
-        claude.pull() catch claude.push(.{ .failure = "out of memory" });
+        claude.pull() catch claude.push(.{ .failure = .{ .text = "out of memory" } });
         if (claude.output_head < claude.outputs.items.len) return claude.take_output();
         return .pending;
     }
@@ -791,13 +791,13 @@ pub const ClaudeAgent = struct {
     fn push(claude: *ClaudeAgent, output: Output) void {
         claude.outputs.append(claude.gpa, output) catch {
             claude.outputs.clearRetainingCapacity();
-            claude.outputs.appendAssumeCapacity(.{ .failure = "out of memory" });
+            claude.outputs.appendAssumeCapacity(.{ .failure = .{ .text = "out of memory" } });
         };
     }
 
     /// The turn ends failed with `text`, a static string.
     fn fail(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
-        try claude.outputs.append(claude.gpa, .{ .failure = text });
+        try claude.outputs.append(claude.gpa, .{ .failure = .{ .text = text } });
     }
 
     /// Reads what Claude sent and turns whole lines into outputs. The end of the stream
@@ -905,7 +905,7 @@ pub const ClaudeAgent = struct {
                 if (object.get("is_error")) |flag| if (flag == .bool and flag.bool) {
                     const text = string_of(object.get("result")) orelse
                         string_of(object.get("subtype")) orelse "Claude Code failed";
-                    claude.push(.{ .failure = text });
+                    claude.push(.{ .failure = .{ .text = text } });
                     return;
                 };
                 if (claude.outstanding == 0) claude.push(.done);

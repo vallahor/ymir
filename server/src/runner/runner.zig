@@ -163,6 +163,7 @@ agent_waiting: bool = false,
 open_tools: std.ArrayList(OpenTool) = .empty,
 /// How the last turn ended and the agent's last text in it (a worker's answer).
 last_status: protocol.TurnStatus = .running,
+last_provider_end: ?@import("../providers/transport.zig").Ended = null,
 last_text: std.ArrayList(u8) = .empty,
 plugins: ?*Host,
 limit: ?limit_module.Hook,
@@ -1721,6 +1722,7 @@ fn begin_turn(
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn_id = runner.new_id(&id_buffer, "t");
     try runner.turn.appendSlice(runner.gpa, turn_id);
+    runner.last_provider_end = null;
     errdefer runner.turn.clearRetainingCapacity();
     var time_buffer: [24]u8 = undefined;
     _ = try runner.publish(.@"turn.started", runner.turn.items, null, author, protocol.Turn{
@@ -1847,7 +1849,9 @@ pub fn step(runner: *Runner) !void {
         .warning => |text| try runner.publish_warning_item(text),
         .retry_start => |retry| try runner.publish_retry(retry),
         .retry_end => |end| try runner.publish_retry_end(end),
-        .failure, .ended => |text| {
+        .failure, .ended => {
+            const text = if (output == .failure) output.failure.text else output.ended;
+            if (output == .failure) runner.last_provider_end = output.failure.provider_end;
             runner.last_text.clearRetainingCapacity();
             try runner.last_text.appendSlice(runner.gpa, text);
             if (runner.message_id.items.len == 0) {

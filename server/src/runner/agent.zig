@@ -34,7 +34,7 @@ pub const Output = union(enum) {
     tool_end: ToolEnd,
     /// The model request failed after the retries: the turn ends failed with this text. The
     /// open message, if any, ends failed with it.
-    failure: []const u8,
+    failure: Failure,
     /// The agent's process ended before the turn was done: the turn ends interrupted with this
     /// text, as a failure does.
     ended: []const u8,
@@ -49,6 +49,11 @@ pub const Output = union(enum) {
     retry_start: provider_types.Retry,
     /// The provider call's series of retries ended. The text is valid until the next call.
     retry_end: provider_types.RetryEnd,
+};
+
+pub const Failure = struct {
+    text: []const u8,
+    provider_end: ?@import("../providers/transport.zig").Ended = null,
 };
 
 pub const ToolStart = struct {
@@ -570,7 +575,7 @@ pub const FakeAgent = struct {
             .guide => {
                 fake.clear_steers();
                 fake.state = .idle;
-                return .{ .failure = fake.guide };
+                return .{ .failure = .{ .text = fake.guide } };
             },
         }
     }
@@ -608,12 +613,12 @@ test "fake agent: with a guide each prompt ends failed with its text and no repl
     fake.put_guide(try testing.allocator.dupe(u8, "No model is set."));
     try agent.prompt("hello");
     try agent.steer("more");
-    try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
+    try testing.expectEqualStrings("No model is set.", agent.next().?.failure.text);
     try testing.expect(agent.next() == null);
     try testing.expect(!agent.abort());
     // A second prompt fails again: the agent is idle after each failure.
     try agent.prompt("again");
-    try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
+    try testing.expectEqualStrings("No model is set.", agent.next().?.failure.text);
     // No guide: the echo comes back.
     fake.put_guide(&.{});
     try agent.prompt("hi");

@@ -364,6 +364,7 @@ pub fn on_bell(h: *Host) void {
 pub fn on_slice(h: *Host) void {
     for (h.workers) |*project| {
         if (!project.open) continue;
+        login_watch(h, &project.scheduler);
         project.scheduler.send(.tick) catch |err| std.log.warn(
             "workers: the tick failed: {t}",
             .{err},
@@ -373,6 +374,25 @@ pub fn on_slice(h: *Host) void {
     }
     start_pending(h);
     arm_slice(h);
+}
+
+/// A file login can change while a worker waits to retry. A keychain login has no file.
+fn login_watch(h: *Host, scheduler: *Scheduler) void {
+    for (scheduler.actor.entries.items) |entry| {
+        if (entry.run.cause == .login and entry.run.retry_at != 0) break;
+    } else return;
+    var arena_state: std.heap.ArenaAllocator = .init(h.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prefix = "CLAUDE_CONFIG_DIR=";
+    const folder = for (h.config.worker_env) |entry| {
+        if (std.mem.startsWith(u8, entry, prefix) and entry.len > prefix.len) {
+            break entry[prefix.len..];
+        }
+    } else paths.join(arena, .native, &.{ h.config.home, ".claude" }) catch return;
+    const path = paths.join(arena, .native, &.{ folder, ".credentials.json" }) catch return;
+    const stat = std.Io.Dir.cwd().statFile(h.io, path, .{}) catch return;
+    scheduler.actor.login_at_ms = stat.mtime.toMilliseconds();
 }
 
 fn arm_slice(h: *Host) void {
@@ -935,7 +955,7 @@ fn finish(h: *Host, proc: *Proc) void {
             break :interrupted .{ .exited = .{ .run = index, .why = clip(line.text) } };
         },
         .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
-            .cause = run_module.cause_of_text(line.text, .provider),
+            .cause = line.cause(),
             .@"error" = clip(line.text),
         } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|

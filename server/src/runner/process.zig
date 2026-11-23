@@ -1265,7 +1265,11 @@ fn worker_turn(
     const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
-        .failed => .{ .status = .failed, .text = runner.last_text.items },
+        .failed => .{
+            .status = .failed,
+            .text = runner.last_text.items,
+            .provider_end = runner.last_provider_end,
+        },
         // No turn started: the run has no prompt.
         .running => .{ .status = .failed, .text = "the run has no prompt" },
     };
@@ -3082,6 +3086,176 @@ test "runner process: a worker turn writes one usage line per model call before 
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
+test "runner process: the receiver resumes a 503 storm after 10 s and 60 s" {
+    const busy: @import("../providers/fake.zig").Reply = .{ .status = .{
+        .code = 503,
+        .body = "{\"error\":{\"message\":\"busy\"}}",
+    } };
+    try test_worker_provider_end(.{ .reply = busy, .cause = .connection, .delays = &.{
+        10_000, 60_000,
+    } });
+}
+
+test "runner process: the receiver does not resume a quota end before or after its reset" {
+    try test_worker_provider_end(.{
+        .reply = .{ .status = .{
+            .code = 429,
+            .body = "{\"error\":{\"type\":\"usage_limit_reached\"," ++
+                "\"message\":\"busy\",\"resets_at\":1800000000}}",
+        } },
+        .cause = .quota,
+        .reset_ms = 1_800_000_000_000,
+    });
+}
+
+const WorkerProviderCase = struct {
+    reply: @import("../providers/fake.zig").Reply,
+    cause: worker_run_module.EndCause,
+    delays: []const i64 = &.{},
+    reset_ms: i64 = 0,
+};
+
+fn worker_test_wait(context: ?*anyopaque, ms: u32) void {
+    const clock: *@import("../clock.zig").FakeClock = @ptrCast(@alignCast(context.?));
+    clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
+}
+
+fn test_worker_provider_end(case: WorkerProviderCase) !void {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Actor = @import("../workers/actor.zig");
+    const Server = @import("../providers/fake.zig").Server;
+    const requests_per_turn: u32 = if (case.cause == .quota) 1 else 5;
+    const all_requests = requests_per_turn * (case.delays.len + 1);
+    var replies: [15]@import("../providers/fake.zig").Reply = @splat(case.reply);
+    var server = try Server.init(io, 0, replies[0..all_requests]);
+    defer server.deinit(io, gpa);
+    var serving = try io.concurrent(Server.serve, .{ &server, io, gpa });
+    defer serving.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => |other| @panic(@errorName(other)),
+    };
+    var url: [64]u8 = undefined;
+    const descriptor: descriptor_module.Descriptor = .{
+        .id = "fake",
+        .base_url = server.url(&url),
+        .auth = .bearer,
+        .wire = .chat,
+    };
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_799_999_000_000 };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var actor: Actor = .init(gpa, .{});
+    defer actor.deinit();
+    var row: WorkerRun = .{};
+    const id = "yw_provider";
+    try row.set(gpa, "id", id);
+    var effects: Actor.Effects = .{};
+    try actor.receive(.{ .admit = row }, clock.wall, &effects);
+    const index = actor.find(id).?;
+    for (0..case.delays.len + 1) |attempt| {
+        const worker = actor.get(index);
+        try testing.expectEqual(.running, worker.state);
+        try testing.expectEqual(attempt + 1, worker.attempts);
+        try test_worker_provider_turn(&actor, index, &descriptor, &clock, root, case);
+        try testing.expectEqual(.failed, worker.state);
+        try testing.expectEqual(case.cause, worker.cause);
+        if (attempt == case.delays.len) break;
+        const due = clock.wall + case.delays[attempt];
+        effects = .{};
+        clock.set_wall_ms(due - 1);
+        try actor.receive(.tick, clock.wall, &effects);
+        try testing.expectEqual(.failed, worker.state);
+        clock.set_wall_ms(due);
+        effects = .{};
+        try actor.receive(.tick, clock.wall, &effects);
+        try testing.expectEqual(.running, worker.state);
+        try testing.expectEqual(due, worker.started_ms);
+    }
+    for ([_]i64{ @max(clock.wall, case.reset_ms) - 1, clock.wall + 3_600_000 }) |later| {
+        effects = .{};
+        try actor.receive(.tick, later, &effects);
+        try testing.expectEqual(.failed, actor.get(index).state);
+    }
+    try testing.expectEqual(case.delays.len + 1, actor.get(index).attempts);
+    try serving.await(io);
+    try testing.expectEqual(all_requests, server.served);
+}
+
+fn test_worker_provider_turn(
+    actor: *@import("../workers/actor.zig"),
+    index: u32,
+    descriptor: *const descriptor_module.Descriptor,
+    clock: *@import("../clock.zig").FakeClock,
+    root: []const u8,
+    case: WorkerProviderCase,
+) !void {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const id = actor.get(index).id;
+    var native: Native = .init(gpa, io, clock.clock(), .{
+        .descriptor = descriptor,
+        .credential = .{ .secret = "test-key" },
+        .model = "m",
+        .session = id,
+        .parts = .{ .cwd = root, .date = "2027-01-15" },
+        .transport = .{
+            .wait = .{ .context = clock, .wait_fn = worker_test_wait },
+            .jitter = 0.5,
+        },
+    });
+    defer native.deinit();
+    var discard_buffer: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+    var runner = try Runner.open(gpa, io, &discard.writer, .{
+        .root = root,
+        .session = id,
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = native.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    var loop = try Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const start = clock.wall;
+    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", &out.writer));
+    try testing.expectEqual(if (case.cause == .quota) start else start + 30_000, clock.wall);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const line = worker_wire.find_end(arena_state.allocator(), out.written()).?;
+    try testing.expectEqual(.failed, line.status);
+    const ended = line.provider_end orelse return error.MissingProviderEnd;
+    if (case.cause == .quota) {
+        try testing.expectEqual(.quota, ended.class);
+        try testing.expectEqual(case.reset_ms, ended.reset_ms);
+        try testing.expectEqual(0, ended.tried);
+        try testing.expect(!ended.exhausted);
+        try testing.expect(std.mem.startsWith(u8, line.text, "HTTP 429: busy [quota:"));
+    } else {
+        try testing.expectEqual(.transient, ended.class);
+        try testing.expectEqual(503, ended.status);
+        try testing.expectEqual(4, ended.tried);
+        try testing.expect(ended.exhausted);
+        try testing.expectEqualStrings(
+            "HTTP 503: busy [transient: gave up after 4 retries]",
+            line.text,
+        );
+    }
+    var effects: @import("../workers/actor.zig").Effects = .{};
+    try actor.receive(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+        .cause = line.cause(),
+        .@"error" = line.text,
+    } } } }, clock.wall, &effects);
+}
+
 test "runner process: arguments" {
     const testing = std.testing;
     const parsed = parse_args(&.{ "--root", "/r", "--session", "s_1", "--cwd", "a" }).?;
@@ -3274,7 +3448,7 @@ test "runner process: the model in force picks the agent and its provider model"
 fn guide_of(models: *Models) ![]const u8 {
     const agent = models.agent();
     try agent.prompt("hello");
-    const text = agent.next().?.failure;
+    const text = agent.next().?.failure.text;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(line.len <= 80);
     return text;

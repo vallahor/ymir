@@ -9,6 +9,7 @@
 const std = @import("std");
 const codec = @import("../wire/codec.zig");
 const run_module = @import("run.zig");
+const ProviderEnd = @import("../providers/transport.zig").Ended;
 
 pub const TYPE_END = "end";
 pub const TYPE_USAGE = "usage";
@@ -23,6 +24,16 @@ pub const End = struct {
     /// The agent's last text (completed) or the failure text.
     text: []const u8 = "",
     usage: run_module.Usage = .{},
+    provider_end: ?ProviderEnd = null,
+
+    pub fn cause(end: End) run_module.EndCause {
+        const typed = end.provider_end orelse return run_module.cause_of_text(end.text, .provider);
+        return run_module.cause_of_failure(.{
+            .class = typed.class,
+            .status = typed.status,
+            .message = end.text,
+        });
+    }
 };
 
 pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
@@ -30,6 +41,10 @@ pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
     try out.writeAll(@tagName(end.status));
     try out.writeAll("\",\"text\":");
     try codec.write_string(out, end.text);
+    if (end.provider_end) |provider_end| {
+        try out.writeAll(",\"provider_end\":");
+        try std.json.Stringify.value(provider_end, .{}, out);
+    }
     try write_count(out, end.usage);
     try out.writeAll("}\n");
 }
@@ -104,9 +119,13 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
 
 /// The last end line in `output`; null: the runner wrote none. Strings live in `arena`.
 pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
-    const Line = struct { type: []const u8 = "", status: ?Status = null, text: []const u8 =
-        "",
-        usage: run_module.Usage = .{} };
+    const Line = struct {
+        type: []const u8 = "",
+        status: ?Status = null,
+        text: []const u8 = "",
+        usage: run_module.Usage = .{},
+        provider_end: ?ProviderEnd = null,
+    };
     var found: ?End = null;
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
@@ -121,6 +140,7 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
             .status = parsed.status orelse continue,
             .text = parsed.text,
             .usage = parsed.usage,
+            .provider_end = parsed.provider_end,
         };
     }
     return found;

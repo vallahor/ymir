@@ -286,6 +286,7 @@ const Item = struct {
     e: []u8 = &.{},
     flag: bool = false,
     audit: i64 = 0,
+    provider_end: ?transport.Ended = null,
 
     fn free(item: *Item, gpa: Allocator) void {
         gpa.free(item.a);
@@ -334,7 +335,7 @@ const Item = struct {
                 .asked = item.e,
                 .audit_id = item.audit,
             } },
-            .failure => .{ .failure = item.a },
+            .failure => .{ .failure = .{ .text = item.a, .provider_end = item.provider_end } },
             .done => .done,
             .notice => .{ .notice = item.a },
         };
@@ -1290,7 +1291,12 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
             .assistant,
             collect.text.items,
         );
-        try native.push_text(.failure, text);
+        try native.push(.{
+            .kind = .failure,
+            .a = try native.gpa.dupe(u8, text),
+            .provider_end = if (outcome) |result| result.end else |_| null,
+        });
+        native.wake.call();
         return null;
     }
     const blocks = try collect.blocks(arena);

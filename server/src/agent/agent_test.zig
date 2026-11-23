@@ -153,7 +153,8 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 retry.class,
             }),
             .retry_end => |end| try w.print("retry end {d} {t}\n", .{ end.attempt, end.class }),
-            .failure, .ended => |text| {
+            .failure, .ended => {
+                const text = if (output == .failure) output.failure.text else output.ended;
                 try w.print("failure {s}\n", .{text});
                 return;
             },

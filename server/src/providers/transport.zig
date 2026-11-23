@@ -441,6 +441,8 @@ pub const Outcome = struct {
 /// The end of a failed call: its class and what its series of retries spent.
 pub const Ended = struct {
     class: types.FailClass,
+    /// The HTTP status of the failure; 0: no HTTP failure status.
+    status: u16 = 0,
     /// The retries the series spent.
     tried: u32 = 0,
     /// A retryable series (transient or auth) stopped on its budget: its count, its span or a
@@ -628,6 +630,7 @@ pub fn call(
                     .end => |end| {
                         try fail(arena.allocator(), sink, &outcome, failure, .{
                             .class = failure.class,
+                            .status = failure.status,
                             .tried = series.attempt,
                             .exhausted = end.exhausted,
                             .wait_ms = failure.wait_ms,

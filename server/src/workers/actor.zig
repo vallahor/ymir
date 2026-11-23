@@ -22,6 +22,8 @@ const report_expected = @import("status.zig").report_expected;
 gpa: std.mem.Allocator,
 config: Config,
 entries: std.ArrayList(Entry) = .empty,
+/// The last change to the login file, if the host can read it.
+login_at_ms: i64 = 0,
 
 /// The most runs one actor keeps: every loop over the table stops here.
 pub const RUNS_MAX: u32 = 4096;
@@ -31,6 +33,10 @@ pub const EFFECTS_MAX: u32 = 512;
 pub const DEPTH_MAX: u32 = 32;
 /// The parent prefix of a run that a session started.
 pub const SESSION_PREFIX = "sup:";
+
+/// The prompt for a run that goes on from its saved session.
+const RETRY_TEXT = "You were interrupted (your process stopped). " ++
+    "Go on with the task from where you were; do not redo finished steps.";
 
 /// The notice text a run gets when its turn ended without `report{}`.
 pub const NUDGE_TEXT = "Your turn ended without report{}. Send report{status, summary} now.";
@@ -84,10 +90,8 @@ pub const Config = struct {
     slots_max: u32 = 8,
     /// Runs one session's tree runs at the same time.
     session_slots_max: u32 = 4,
-    /// Host retries per transient end cause (the provider client has its own policy).
-    retry_max: u8 = run_module.RUN_RETRY_MAX,
     /// Automatic restarts of a transient run in `restart_window_ms`.
-    restart_max: u32 = 3,
+    restart_max: u32 = 2,
     restart_window_ms: i64 = 10 * 60 * 1000,
     /// A turn that ends without `report{}` is sent back once.
     nudge_report: bool = true,
@@ -287,7 +291,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try entry.run.set(actor.gpa, "wt_notice", tree.notice);
                     try out.add(.{ .persist = p.run });
                 },
-                .failed => |text| try actor.end(p.run, .failed, .start, text, now_ms, out),
+                .failed => |text| try actor.fail(p.run, .start, text, now_ms, out),
             }
         },
         .start_failed => |f| {
@@ -307,7 +311,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         },
         .cancel => |c| {
             const run = actor.get(c.run);
-            if (run.state.terminal()) return;
+            if (run.state.terminal() and run.retry_at == 0) return;
             if (run.state == .running) try out.add(.{ .kill = c.run });
             try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
         },
@@ -338,7 +342,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try run.set(actor.gpa, "resume_text", r.text);
                     run.resume_task = true;
                     run.wait_kind = .none;
+                    if (run.told or run.released) run.retries = .{};
                     run.told = false;
+                    run.released = false;
                     run.cleanup_asks = 0;
                     // A review covers one report: the next done{} classifies again.
                     try run.set(actor.gpa, "risk_review", "");
@@ -382,6 +388,14 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         .tick => {
             for (actor.entries.items, 0..) |*entry, index| {
                 const run = &entry.run;
+                if (run.retry_at != 0) {
+                    const login_changed = run.cause == .login and
+                        actor.login_at_ms > run.ended_ms and actor.login_at_ms <= now_ms;
+                    if (now_ms >= run.retry_at or login_changed) {
+                        try actor.retry_run(@intCast(index), run.cause, out);
+                    }
+                    continue;
+                }
                 if (run.wait_until == 0 or run.wait_until > now_ms) continue;
                 const held_start = run.state == .queued and run.wait_kind == .limit;
                 if (run.state != .sleeping and !held_start) continue;
@@ -454,6 +468,7 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
     run.turns += 1;
     switch (turn) {
         .done => |text| {
+            run.retries = .{};
             try run.set(actor.gpa, "result", Run.first_line(text));
             // Only a run that should end with report{} gets the nudge (04 §2.4).
             if (actor.config.nudge_report and run.report == .none and !run.nudged and
@@ -469,19 +484,9 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             }
             try actor.end(index, .done, .done, "", now_ms, out);
         },
-        .failed => |f| {
-            const slot = &run.retries.counts[@backingInt(f.cause)];
-            if (transient(f.cause) and slot.* < actor.config.retry_max) {
-                slot.* += 1;
-                run.cause = f.cause;
-                try run.set(actor.gpa, "error", f.@"error");
-                actor.requeue(index);
-                try out.add(.{ .persist = index });
-                return;
-            }
-            try actor.end(index, .failed, f.cause, f.@"error", now_ms, out);
-        },
+        .failed => |f| try actor.fail(index, f.cause, f.@"error", now_ms, out),
         .wait => |w| {
+            run.retries = .{};
             run.state = .sleeping;
             run.wait_kind = w.kind;
             try run.set(actor.gpa, "wait_arg", w.arg);
@@ -567,12 +572,21 @@ fn died(
     out: *Effects,
 ) Error!void {
     const run = actor.get(index);
-    if (run.restart == .transient) {
+    if (run.restart == .transient and !run.released) {
+        if (cause == .host_restart) {
+            const spent = run.retries.counts[@backingInt(cause)];
+            if (run_module.retry_delay_ms(cause, spent) != null) {
+                try actor.retry_run(index, cause, out);
+                return;
+            }
+            return actor.end(index, .died, cause, why, now_ms, out);
+        }
         if (now_ms - run.window_at > actor.config.restart_window_ms) {
             run.window_at = now_ms;
             run.window_n = 0;
         }
         if (run.window_n < actor.config.restart_max) {
+            if (run.resume_text.len == 0) try run.set(actor.gpa, "resume_text", RETRY_TEXT);
             run.window_n += 1;
             run.restarts += 1;
             run.cause = cause;
@@ -584,18 +598,53 @@ fn died(
     try actor.end(index, .died, cause, why, now_ms, out);
 }
 
-/// A transient cause is retried by the host; the others end the run.
-pub fn transient(cause: EndCause) bool {
-    return switch (cause) {
-        .connection, .overload, .host_restart => true,
-        .none, .done, .login, .context_limit, .start, .tool, .crash => false,
-        .cancelled, .provider, .quota, .other, .limit => false,
-    };
+/// A failure that will resume gives up its slot, but does not tell its parent or clean up.
+fn fail(
+    actor: *Actor,
+    index: u32,
+    cause: EndCause,
+    message: []const u8,
+    now_ms: i64,
+    out: *Effects,
+) Error!void {
+    const run = actor.get(index);
+    if (run.restart == .transient and !run.released) {
+        const spent = run.retries.counts[@backingInt(cause)];
+        if (run_module.retry_delay_ms(cause, spent)) |delay_ms| {
+            try run.set(actor.gpa, "error", message);
+            run.state = .failed;
+            run.cause = cause;
+            run.ended_ms = now_ms;
+            run.wait_kind = .none;
+            run.wait_until = 0;
+            run.retry_at = @max(1, now_ms +| delay_ms);
+            try out.add(.{ .persist = index });
+            return;
+        }
+    }
+    try actor.end(index, .failed, cause, message, now_ms, out);
+}
+
+fn retry_run(actor: *Actor, index: u32, cause: EndCause, out: *Effects) Error!void {
+    const run = actor.get(index);
+    if (run.resume_text.len == 0) try run.set(actor.gpa, "resume_text", RETRY_TEXT);
+    try run.set(actor.gpa, "error", "");
+    const count = &run.retries.counts[@backingInt(cause)];
+    assert(count.* < run_module.RUN_RETRY_MAX);
+    count.* += 1;
+    run.restarts += 1;
+    run.cause = cause;
+    run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
+    run.ended_ms = 0;
+    run.nudged = false;
+    actor.requeue(index);
+    try out.add(.{ .persist = index });
 }
 
 fn requeue(actor: *Actor, index: u32) void {
     const run = actor.get(index);
     run.state = .queued;
+    run.retry_at = 0;
     run.wait_kind = .none;
     run.wait_until = 0;
 }
@@ -624,7 +673,8 @@ fn end(
 ) Error!void {
     assert(state.terminal());
     const run = actor.get(index);
-    run.previous_ended_ms = run.ended_ms;
+    run.previous_ended_ms = @max(run.previous_ended_ms, run.ended_ms);
+    run.retry_at = 0;
     run.state = state;
     run.cause = cause;
     run.ended_ms = now_ms;
@@ -658,7 +708,7 @@ fn group_fallout(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!vo
     for (0..actor.entries.items.len) |i| {
         if (i == index) continue;
         const member = actor.get(@intCast(i));
-        if (!member.state.live()) continue;
+        if (!member.state.live() and member.retry_at == 0) continue;
         if (!std.mem.eql(u8, member.group, ended.group) or
             !std.mem.eql(u8, member.parent, ended.parent)) continue;
         const hit = switch (ended.strategy) {
@@ -676,7 +726,9 @@ fn group_fallout(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!vo
 fn first_live_child(actor: *Actor, index: u32) ?u32 {
     const id = actor.get(index).id;
     for (actor.entries.items, 0..) |entry, i| {
-        if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) return @intCast(i);
+        if (entry.run.state.live() or entry.run.retry_at != 0) {
+            if (std.mem.eql(u8, entry.run.parent, id)) return @intCast(i);
+        }
     }
     return null;
 }
@@ -685,7 +737,9 @@ pub fn live_children(actor: *Actor, index: u32) u32 {
     const id = actor.get(index).id;
     var count: u32 = 0;
     for (actor.entries.items) |entry| {
-        if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) count += 1;
+        if (entry.run.state.live() or entry.run.retry_at != 0) {
+            if (std.mem.eql(u8, entry.run.parent, id)) count += 1;
+        }
     }
     return count;
 }
@@ -1115,19 +1169,30 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expect(f.actor.get(p).resume_task);
 }
 
-test "workers actor: transient causes retry, others end the run" {
-    var f = Fixture.init(.{ .retry_max = 2 });
+test "workers actor: overload resumes twice and the third failure tells the parent" {
+    var f = Fixture.init(.{});
     defer f.deinit();
     const a = try f.admit("yw_a", "sup:s1", .{});
-    for (0..2) |_| {
+    for ([_]i64{ 30_000, 120_000 }, 0..) |delay_ms, count| {
         try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{ .cause = .overload } } } });
+        try testing.expectEqual(State.failed, f.state(a));
+        try testing.expect(!f.has(.{ .end_notice = a }));
+        try testing.expectEqual(count, f.actor.get(a).restarts);
+        f.now_ms += delay_ms - 1;
+        try f.send(.tick);
+        try testing.expect(!f.has(.{ .spawn = a }));
+        f.now_ms += 1;
+        try f.send(.tick);
+        try testing.expect(f.has(.{ .spawn = a }));
         try testing.expectEqual(State.running, f.state(a));
+        try testing.expectEqualStrings(RETRY_TEXT, f.actor.get(a).resume_text);
     }
     try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{
         .cause = .overload,
         .@"error" = "HTTP 529",
     } } } });
     try testing.expectEqual(State.failed, f.state(a));
+    try testing.expect(f.has(.{ .end_notice = a }));
     const b = try f.admit("yw_b", "sup:s1", .{});
     try f.send(.{ .turn_ended = .{ .run = b, .end = .{ .failed = .{
         .cause = .quota,
@@ -1136,6 +1201,53 @@ test "workers actor: transient causes retry, others end the run" {
     try testing.expectEqual(State.failed, f.state(b));
     try testing.expectEqual(EndCause.quota, f.actor.get(b).cause);
     try testing.expectEqualStrings("HTTP 429: usage limit", f.actor.get(b).@"error");
+}
+
+test "workers actor: a changed login file advances the retry but a stale file does not" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const index = try f.admit("yw_login", "sup:s1", .{});
+    try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .login } } } });
+    const worker = f.actor.get(index);
+    try testing.expectEqual(f.now_ms + 30_000, worker.retry_at);
+    f.actor.login_at_ms = f.now_ms - 1;
+    f.now_ms += 1;
+    try f.send(.tick);
+    try testing.expectEqual(.failed, worker.state);
+    f.actor.login_at_ms = f.now_ms;
+    try f.send(.tick);
+    try testing.expectEqual(.running, worker.state);
+    try testing.expectEqual(1, worker.retries.counts[@backingInt(EndCause.login)]);
+    try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
+    try testing.expectEqual(run_module.Retries{}, worker.retries);
+}
+
+test "workers actor: host loss spends its own retries and does not spend the crash window" {
+    var f = Fixture.init(.{ .restart_max = 0 });
+    defer f.deinit();
+    const index = try f.admit("yw_host", "sup:s1", .{});
+    const exited: Msg = .{ .exited = .{ .run = index, .why = run_module.HOST_GONE } };
+    for (0..2) |_| {
+        try f.send(exited);
+        try testing.expectEqual(State.running, f.state(index));
+        try testing.expect(!f.has(.{ .end_notice = index }));
+    }
+    try f.send(exited);
+    try testing.expectEqual(State.died, f.state(index));
+    try testing.expectEqual(0, f.actor.get(index).window_n);
+    try testing.expect(f.has(.{ .end_notice = index }));
+}
+
+test "workers actor: a temporary run does not resume after a transient failure" {
+    var f = Fixture.init(.{});
+    defer f.deinit();
+    const index = try f.admit("yw_temp", "sup:s1", .{ .restart = .temporary });
+    try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .start } } } });
+    try testing.expectEqual(.failed, f.state(index));
+    try testing.expect(f.has(.{ .end_notice = index }));
+    f.now_ms += 60_000;
+    try f.send(.tick);
+    try testing.expect(!f.has(.{ .spawn = index }));
 }
 
 test "workers actor: a dead agent is resumed within its restart window" {
@@ -1203,7 +1315,17 @@ test "workers actor: tree links and group strategies" {
     const s3 = try f.admit("yw_s3", "yw_q", .{ .group = "h" });
     try f.send(.{ .exited = .{ .run = s3 } });
     try testing.expectEqual(State.running, f.state(s2));
-    try f.send(.{ .turn_ended = .{ .run = s3, .end = .{ .failed = .{ .cause = .login } } } });
+    const refusal: Msg = .{ .turn_ended = .{
+        .run = s3,
+        .end = .{ .failed = .{ .cause = .login } },
+    } };
+    for ([_]i64{ 30_000, 120_000 }) |delay| {
+        try f.send(refusal);
+        try testing.expectEqual(State.running, f.state(s2));
+        f.now_ms += delay;
+        try f.send(.tick);
+    }
+    try f.send(refusal);
     try testing.expectEqual(State.cancelled, f.state(s2));
 }
 

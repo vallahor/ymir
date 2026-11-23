@@ -916,7 +916,8 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
     const now = scheduler.clock.wall_ms();
     var adopted: u32 = 0;
     for (rows) |*row| {
-        if (!row.state.live() or scheduler.actor.find(row.id) != null) {
+        const live = row.state.live() or row.retry_at != 0;
+        if (!live or scheduler.actor.find(row.id) != null) {
             row.deinit(gpa);
             taken += 1;
             continue;
@@ -967,14 +968,19 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
     defer gpa.free(held);
     var held_taken: usize = 0;
     errdefer for (held[held_taken..]) |*run| run.deinit(gpa);
+    const first = scheduler.actor.entries.items.len;
     for (live) |run| {
-        var moved = run;
-        if (moved.state == .running) {
-            moved.state = .queued;
-            moved.cause = .host_restart;
-        }
-        try scheduler.actor.entries.append(gpa, .{ .run = moved });
+        if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+        try scheduler.actor.entries.append(gpa, .{ .run = run });
         live_taken += 1;
+    }
+    for (first..first + live.len) |index| {
+        if (scheduler.actor.get(@intCast(index)).state == .running) {
+            scheduler.send_end(.{ .exited = .{
+                .run = @intCast(index),
+                .why = run_module.HOST_GONE,
+            } });
+        }
     }
     for (held) |*run| {
         // A run whose cleanup waits is live too: it is loaded once.
