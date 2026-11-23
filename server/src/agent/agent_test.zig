@@ -1336,6 +1336,93 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
+test "agent core: codemode checkpoint and rewind schedule changes after the script" {
+    const AgentTool = @import("../codemode/agent_tool.zig");
+    const Catalog = @import("../codemode/catalog.zig");
+    const Empty = struct {
+        fn list(_: *anyopaque) []const Catalog.Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: bool,
+            _: *const std.atomic.Value(bool),
+        ) Catalog.StartError!Catalog.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(_: *anyopaque, _: Catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!Catalog.Result {
+            unreachable; // No call started.
+        }
+    };
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.id, "blocked")) return .{ .deny = "script not admitted" };
+            return .allow;
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("direct", "checkpoint", "{\\\"goal\\\":\\\"refuse\\\"}") },
+        .{ .recorded = one_call("blocked", "codemode", "{\\\"code\\\":\\\"return " ++
+            "tools.checkpoint{goal='blocked'}\\\"}") },
+        .{ .recorded = one_call("early", "codemode", "{\\\"code\\\":\\\"return " ++
+            "tools.rewind{report='too early', expect='fail'}\\\"}") },
+        .{ .recorded = one_call("mark", "codemode", "{\\\"code\\\":\\\"" ++
+            "text(tools.checkpoint{goal='find it'}); return 'checkpoint script finished'\\\"}") },
+        .{ .recorded = one_call("explore", "codemode", "{\\\"code\\\":\\\"" ++
+            "return 'unneeded exploration'\\\"}") },
+        // The second rewind can still use the checkpoint. Only its report takes effect.
+        .{ .recorded = one_call("report", "codemode", "{\\\"code\\\":\\\"" ++
+            "text(tools.rewind{report='discarded first report'}); " ++
+            "return tools.rewind{report='bug at a.zig:7', files=true, force=true}\\\"}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    for ([_]@import("../codemode/stream.zig").Mode{ .off, .on }) |mode| {
+        var unused: u8 = 0;
+        var codemode_tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = .{ .context = &unused, .vtable = &.{
+                .list = Empty.list,
+                .start = Empty.start,
+                .wait = Empty.wait,
+            } },
+            .mode = mode,
+        };
+        defer codemode_tool.deinit();
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.tools = codemode_tool.tools();
+        h.native.gate = .{ .check_fn = Gate.check };
+        h.native.set_tools_mode(.codemode);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt("find the bug");
+        try pull(&h.native, &out, null);
+        try testing.expect(h.native.rewind.mark == .none);
+        try testing.expect(h.native.rewind.rewound);
+        try testing.expect(std.mem.find(u8, out.written(), "Rewound 4 messages") != null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(replies.len, bodies.len);
+        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") != null);
+        try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
+        try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
+        try testing.expect(std.mem.find(u8, bodies[1], "checkpoint did not run") != null);
+        try testing.expect(std.mem.find(u8, bodies[2], "script not admitted") != null);
+        try testing.expect(std.mem.find(u8, bodies[3], "rewind: no checkpoint") != null);
+        const last = bodies[6];
+        try testing.expect(std.mem.find(u8, bodies[5], "unneeded exploration") != null);
+        try testing.expect(std.mem.find(u8, last, "unneeded exploration") == null);
+        try testing.expect(std.mem.find(u8, last, "discarded first report") == null);
+        try testing.expect(std.mem.find(u8, last, "checkpoint script finished") != null);
+        try testing.expect(std.mem.find(u8, last, "Checkpoint set (find it)") != null);
+        try testing.expect(std.mem.find(u8, last, "bug at a.zig:7\\n" ++ rewind.FILES_OFF) != null);
+    }
+}
+
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
     var h: Harness = undefined;
     try h.start(&REWIND_REPLIES, false);

@@ -12,6 +12,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const settings_layers = @import("../settings/layers.zig");
 const payload_module = @import("../agent/payload.zig");
+const rewind_module = @import("../agent/rewind.zig");
+const catalog_module = @import("../codemode/catalog.zig");
 
 pub const Output = union(enum) {
     /// An agent message starts.
@@ -185,6 +187,131 @@ pub const ToolCall = struct {
     /// The stop of the turn that makes the call, valid for the check; null: none. A stop ends
     /// a check that waits for an answer.
     stop: ?*const std.atomic.Value(bool) = null,
+};
+
+/// The agent's checkpoint/rewind engine. A script only schedules the history change.
+pub const RewindTools = struct {
+    context: *anyopaque,
+    call: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        name: rewind_module.Name,
+        args_json: []const u8,
+    ) rewind_module.Result,
+
+    pub const DESCRIPTION = "\nExploration: tools.checkpoint{goal=...} marks the context; " ++
+        "tools.rewind{report=..., files=false, force=false} replaces the exploration with " ++
+        "the report after the script. files=true also restores files to the checkpoint.";
+};
+
+/// Overlays the two agent-owned tools on a single script's catalog. A streamed script can
+/// discover these tools early but must wait for admission before touching the agent's state.
+pub const RewindCatalog = struct {
+    io: std.Io,
+    inner: catalog_module.Catalog,
+    tools: []const catalog_module.Tool,
+    ready: std.Io.Event = .unset,
+    admission: ?Admission = null,
+    pending: ?Pending = null,
+
+    const Admission = struct {
+        owner: RewindTools,
+        stop: *const std.atomic.Value(bool),
+    };
+    const Pending = struct { name: rewind_module.Name, args: []const u8 };
+    const OWNER_BIT: u32 = 1 << 31;
+    const OWNER_ID: catalog_module.CallId = @fromBackingInt(OWNER_BIT);
+    const TOOLS = build: {
+        var entries: [rewind_module.SCHEMAS.len]catalog_module.Tool = undefined;
+        for (rewind_module.SCHEMAS, &entries) |schema, *tool| tool.* = .{
+            .name = schema.name,
+            .description = schema.description,
+            .schema_json = schema.schema,
+            .effect = .agents,
+        };
+        break :build entries;
+    };
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        inner: catalog_module.Catalog,
+    ) error{OutOfMemory}!RewindCatalog {
+        return .{
+            .io = io,
+            .inner = inner,
+            .tools = try std.mem.concat(gpa, catalog_module.Tool, &.{ inner.list(), &TOOLS }),
+        };
+    }
+
+    pub fn deinit(overlay: *RewindCatalog, gpa: std.mem.Allocator) void {
+        assert(overlay.pending == null);
+        gpa.free(overlay.tools);
+        overlay.* = undefined;
+    }
+
+    /// The waiting script may now call the owner. The caller waits for it before using the
+    /// rewind state again. Null `owner` wakes a discarded stream without running the tool.
+    pub fn admit(
+        overlay: *RewindCatalog,
+        owner: ?RewindTools,
+        stop: *const std.atomic.Value(bool),
+    ) void {
+        assert(!overlay.ready.isSet());
+        if (owner) |binding| overlay.admission = .{ .owner = binding, .stop = stop };
+        overlay.ready.set(overlay.io);
+    }
+
+    /// Unblock an unadmitted script before joining its thread.
+    pub fn discard(overlay: *RewindCatalog) void {
+        overlay.ready.set(overlay.io);
+    }
+
+    pub fn catalog(overlay: *RewindCatalog) catalog_module.Catalog {
+        return .{ .context = overlay, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(context: *anyopaque) []const catalog_module.Tool {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        return overlay.tools;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        const tool = rewind_module.name_of(name) orelse {
+            const id = try overlay.inner.start(name, args, structured, stop);
+            assert(@backingInt(id) & OWNER_BIT == 0);
+            return id;
+        };
+        assert(overlay.pending == null);
+        // Calls with effects take the start/wait path together; they are never prefetched.
+        overlay.pending = .{ .name = tool, .args = args };
+        return OWNER_ID;
+    }
+
+    fn wait(
+        context: *anyopaque,
+        id: catalog_module.CallId,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}!catalog_module.Result {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        if (id != OWNER_ID) return overlay.inner.wait(id, arena);
+        const pending = overlay.pending.?;
+        overlay.pending = null;
+        overlay.ready.waitUncancelable(overlay.io);
+        const interrupted: catalog_module.Result = .{ .text = "interrupted", .failed = true };
+        const admission = overlay.admission orelse return interrupted;
+        if (admission.stop.load(.acquire)) return interrupted;
+        const owner = admission.owner;
+        const result = owner.call(owner.context, arena, pending.name, pending.args);
+        return .{ .text = result.text, .failed = result.is_error };
+    }
 };
 
 /// The policy's answer to a tool call. The texts are valid until the next check.

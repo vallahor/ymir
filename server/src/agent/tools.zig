@@ -14,6 +14,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const catalog = @import("../harness/catalog.zig");
+const RewindTools = @import("../runner/agent.zig").RewindTools;
 
 /// A call a script made (codemode), for the guide.
 pub const Nested = @import("../codemode/catalog.zig").Nested;
@@ -46,6 +47,9 @@ pub const Call = struct {
     steered: ?*const std.atomic.Value(bool) = null,
     /// Sees each call a script runs inside this call; null: nobody.
     observer: ?Observer = null,
+    /// Checkpoint and rewind for a model's codemode call. Streaming may list these tools;
+    /// the callback may only run after the outer call is admitted.
+    rewind: ?RewindTools = null,
 };
 
 pub const Result = struct {

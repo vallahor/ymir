@@ -1125,9 +1125,7 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     }
     var tail: Writer.Allocating = .init(arena);
     prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
-    // The tools give their descriptions of now: the preference and the tooling in force.
-    // Checkpoint and rewind go last: the agent runs them itself.
-    // In codemode the agent's own checkpoint and rewind stay: no script can call them.
+    // In codemode-only mode, checkpoint and rewind are only callable from the script.
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
     const own = schemas_for(offered, mode);
@@ -1137,7 +1135,18 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         own[0].name,
         CODEMODE_NAME,
     )) mode else .all;
-    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, &rewind_module.SCHEMAS });
+    const direct: []const types.ToolSchema = if (native.sent_tools_mode == .codemode)
+        &.{}
+    else
+        &rewind_module.SCHEMAS;
+    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, direct });
+    for (schemas) |*schema| {
+        if (!std.mem.eql(u8, schema.name, CODEMODE_NAME)) continue;
+        schema.description = try std.mem.concat(arena, u8, &.{
+            schema.description, seam.RewindTools.DESCRIPTION,
+        });
+        break;
+    }
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .user = prompt.user_digest(native.config.parts),
@@ -1878,17 +1887,34 @@ const ScriptCalls = struct {
 
 /// Runs one call: checkpoint and rewind here, any other name with the tools.
 fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
-    const name = rewind_module.name_of(
-        call.name,
-    ) orelse return native.tools.run(arena, call, &native.stop);
-    const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{
+    if (rewind_module.name_of(call.name)) |name| {
+        const result = run_rewind(native, arena, name, call.args_json);
+        return .{ .text = result.text, .is_error = result.is_error };
+    }
+    var nested = call;
+    if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
+    return native.tools.run(arena, nested, &native.stop);
+}
+
+fn rewind_tools(native: *Native) seam.RewindTools {
+    return .{ .context = native, .call = run_rewind };
+}
+
+fn run_rewind(
+    context: *anyopaque,
+    arena: Allocator,
+    name: rewind_module.Name,
+    args_json: []const u8,
+) rewind_module.Result {
+    const native: *Native = @ptrCast(@alignCast(context));
+    const result = native.rewind.call(native.gpa, arena, name, args_json) catch return .{
         .text = "out of memory",
         .is_error = true,
     };
     if (name == .checkpoint) {
         if (native.hooks.vtable.checkpoint) |checkpoint| checkpoint(native.hooks.context);
     }
-    return .{ .text = result.text, .is_error = result.is_error };
+    return result;
 }
 
 /// The lines the last result of a batch ends with: the status lines, the focus note and
@@ -1940,7 +1966,7 @@ fn result_notes(
 /// and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
-    if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
+    if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
             .{ slot.call.name, slot.call.name },
@@ -2264,9 +2290,15 @@ const Collect = struct {
             },
             .tool_args_delta => |args| {
                 for (collect.calls[0..collect.call_count]) |call| {
-                    if (call.index == args.index) collect.native.tools.stream(
-                        .{ .id = call.id, .name = call.name, .args_json = args.text },
-                    );
+                    if (call.index == args.index) collect.native.tools.stream(.{
+                        .id = call.id,
+                        .name = call.name,
+                        .args_json = args.text,
+                        .rewind = if (std.mem.eql(u8, call.name, CODEMODE_NAME))
+                            collect.native.rewind_tools()
+                        else
+                            null,
+                    });
                 }
             },
             .tool_end => |end| {
@@ -2327,13 +2359,6 @@ fn copy_approval(gpa: Allocator) !void {
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);
     try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
-}
-
-/// A direct call that the `codemode` tools mode refuses: any tool but codemode and the agent's
-/// own checkpoint and rewind.
-fn direct_refused(name: []const u8) bool {
-    if (std.mem.eql(u8, name, CODEMODE_NAME)) return false;
-    return rewind_module.name_of(name) == null;
 }
 
 /// The tools offer codemode, whose scripts have mark{} and revert(m): the guide's C1 and C4
