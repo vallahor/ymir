@@ -189,7 +189,8 @@ local function finish(job, exit, why)
   if VIEW_COMPARE then
     local counts = {}
     for _, line in ipairs(job.lines) do
-      counts = { line:match("^views: (%d+) builds, (%d+) replays, (%d+) compares, (%d+) mismatches$") }
+      counts = { line:match(
+        "^views: (%d+) builds, (%d+) replays, (%d+) compares, (%d+) mismatches$") }
       if counts[1] then break end
     end
     if counts[1] then
@@ -408,7 +409,8 @@ end
 for _, h in ipairs(handles) do h:kill() end
 if root then fs.remove_tree(root) end
 if VIEW_COMPARE then
-  print(("views: %d builds, %d replays, %d compares, %d mismatches"):format(table.unpack(view_totals)))
+  local summary = "views: %d builds, %d replays, %d compares, %d mismatches"
+  print(summary:format(table.unpack(view_totals)))
 end
 print(("headless: %d passed, %d failed, %d skipped"):format(passed, failed, skipped))
 os.exit(failed == 0 and 0 or 1)
