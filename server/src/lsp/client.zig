@@ -944,7 +944,7 @@ pub const Client = struct {
             },
         );
         const index = client.sessions.items.len - 1;
-        client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
+        const initialized = client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |broken_err| {
                 const line = try client.broken(arena, index, broken_err, "initialize", client.options.init_ns);
@@ -954,8 +954,18 @@ pub const Client = struct {
                 return null;
             },
         };
-        return index;
+        switch (initialized) {
+            .accepted => return index,
+            .rejected => |message| {
+                client.drop(index);
+                notes.reason = try arena.print("{s} did not start: initialize: {s}", .{ config.server, message });
+                try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+                return null;
+            },
+        }
     }
+
+    const Initialize = union(enum) { accepted, rejected: []const u8 };
 
     fn initialize(
         client: *Client,
@@ -963,7 +973,7 @@ pub const Client = struct {
         index: usize,
         config: config_module.Config,
         deadline: u64,
-    ) (Allocator.Error || Broken)!void {
+    ) (Allocator.Error || Broken)!Initialize {
         const session = &client.sessions.items[index];
         const root_uri = try uri_of(arena, session.root);
         const params = try arena.print(
@@ -975,7 +985,10 @@ pub const Client = struct {
             json_string(std.fs.path.basename(session.root)),
             config.init_json,
         });
-        const result = try client.call(arena, index, "initialize", params, deadline, client.options.init_ns);
+        const result = switch (try client.call_reply(arena, index, "initialize", params, deadline, client.options.init_ns)) {
+            .result => |value| value,
+            .rejected => |message| return .{ .rejected = message },
+        };
         if (field(result, "capabilities")) |capabilities| {
             if (field(capabilities, "diagnosticProvider")) |provider|
                 client.sessions.items[index].pull = switch (provider) {
@@ -985,6 +998,7 @@ pub const Client = struct {
                 };
         }
         try client.notify(arena, index, "initialized", "{}", deadline);
+        return .accepted;
     }
 
     /// Sends the file (open or changed), then asks the request's question.

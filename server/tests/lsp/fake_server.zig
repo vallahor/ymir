@@ -6,10 +6,11 @@
 //! - `hang` answers `initialize` and nothing after it;
 //! - `settle` serves, and publishes a second diagnostic 100 ms after the first;
 //! - `pull` serves as a pull server: `textDocument/diagnostic` answers, nothing is published;
-//! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes.
+//! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes;
+//! - `reject_init` answers `initialize` with an error.
 const std = @import("std");
 
-const Mode = enum { serve, crash, hang, settle, pull, pull_fail, drop_open, end_on_open, block_write, slow_reply };
+const Mode = enum { serve, crash, hang, settle, pull, pull_fail, drop_open, end_on_open, block_write, slow_reply, reject_init };
 
 const MESSAGES_MAX: u32 = 100_000;
 const HEADER_LINES_MAX: u32 = 16;
@@ -57,6 +58,13 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (std.mem.eql(u8, method, "initialize")) {
+            if (mode == .reject_init) {
+                try send(arena, out, try arena.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32002,\"message\":\"fixture failure\"}}}}",
+                    .{std.json.fmt(id.?, .{})},
+                ));
+                continue;
+            }
             try root_uri.appendSlice(init.gpa, params.object.get("rootUri").?.string);
             const options = params.object.get("initializationOptions") orelse .null;
             try init_options.appendSlice(
@@ -102,7 +110,7 @@ pub fn main(init: std.process.Init) !u8 {
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply => {},
+            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply, .reject_init => {},
         }
         if (mode == .slow_reply and std.mem.eql(u8, method, "workspace/symbol")) {
             try io.sleep(.fromMilliseconds(800), .awake);

@@ -692,6 +692,28 @@ test "lsp client: a crash is reported, and the next call starts a fresh server" 
     try expect_contains(second.text, "ended during textDocument/definition");
 }
 
+test "lsp tool E02: a rejected initialize stops startup" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    fixture.table = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"failure-fixture","extensions":[".fki"],"lsp":{{"command":[{f},"reject_init"]}}}}]
+    , .{std.json.fmt(executable, .{})})});
+    try fixture.write("ws/init.fki", SOURCE);
+    const expected = "lsp: failure-fixture did not start: initialize: fixture failure";
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"init.fki"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics","path":"init.fki"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
 test "lsp tool E08: a silent server reports the method wait and is stopped" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
