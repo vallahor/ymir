@@ -322,6 +322,12 @@ fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!
     try open_session(app, client, arena, created.session.id, .created);
 }
 
+/// Both spellings request a context summary, not a new prompt.
+pub fn is_compact(text: []const u8) bool {
+    const commands = std.StaticStringMap(void).initComptime(.{ .{"/compact"}, .{"/compress"} });
+    return commands.has(std.mem.trim(u8, text, " \t\r\n"));
+}
+
 /// `turn/start` with the composer's text; while a turn runs the server queues it. With no open
 /// session one is made first. A refusal keeps the text and shows the reason.
 fn submit(
@@ -339,6 +345,12 @@ fn submit(
     if (app.current() == null) try create(app, client, arena, project);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
+    if (is_compact(app.composer.text())) {
+        _ = client.call(arena, .@"context/compact", .{ .session = session }) catch |err|
+            return report(app, client, "context/compact", err);
+        app.composer.sent(false);
+        return;
+    }
     if (mode == .queue and (app.turn_running() or app.command_running())) {
         return queue_link.enqueue(app, session);
     }
