@@ -163,6 +163,114 @@ test "ymui gallery: resolved control paint in normal, hot and keyboard focus sta
     }
 }
 
+fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.TagNotFound;
+    return ctx.box_of(id) orelse error.BoxNotFound;
+}
+
+fn label_box(ctx: *Context, label: []const u8) !metrics.Rect {
+    for (ctx.commands.items) |item| {
+        if (item.kind != .text) continue;
+        if (std.mem.eql(u8, label, ctx.event_text(item.kind.text.text))) return item.box;
+    }
+    return error.LabelNotFound;
+}
+
+test "ymui gallery: list, checkbox, menu, and modal at both densities" {
+    const equal = std.testing.expectEqual;
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, pixel_metrics.with_density(density));
+        defer t.deinit();
+        var gallery: Gallery = .{};
+        _ = try t.settle(ctx, &gallery);
+        const save = try tagged_box(ctx, "save");
+        const cancel = try tagged_box(ctx, "cancel");
+        try equal(24, save.x);
+        try equal(10, cancel.x - save.x - save.width);
+        const list = try tagged_box(ctx, "item_1");
+        try equal(32, list.height);
+        try equal(8, (try label_box(ctx, "Item 1")).x - list.x);
+        const check = try tagged_box(ctx, "compact");
+        try equal(20, (try label_box(ctx, "Compact")).x - check.x);
+        try t.click_tag(ctx, "compact");
+        _ = try t.settle(ctx, &gallery);
+        try std.testing.expect(gallery.compact);
+        const mark = try label_box(ctx, @import("command.zig").Icon.check.glyph());
+        try equal(12, mark.width);
+        try equal(check.x + 1, mark.x);
+        try t.click_tag(ctx, "menu");
+        _ = try t.settle(ctx, &gallery);
+        const menu = try tagged_box(ctx, "menu_card");
+        const row = try tagged_box(ctx, "copy");
+        try equal(240, menu.width);
+        try equal(138, menu.height); // Five 26-point rows plus 4 at each end.
+        try equal(4, row.y - menu.y);
+        try equal(26, row.height);
+        try equal(10, (try label_box(ctx, "Copy")).x - row.x);
+        const hint = try label_box(ctx, "Enter");
+        try equal(10, row.x + row.width - hint.x - hint.width);
+        try t.click_tag(ctx, "open_modal");
+        _ = try t.settle(ctx, &gallery);
+        const modal = try tagged_box(ctx, "modal");
+        try equal(520, modal.width);
+        try equal(18, (try label_box(ctx, "Discard the changes?")).x - modal.x);
+        t.frame_metrics.size.width = 400;
+        _ = try t.settle(ctx, &gallery);
+        try equal(352, (try tagged_box(ctx, "modal")).width);
+    }
+}
+
+test "ymui gallery: Saved keeps its box and gets one shadow, quiet border and thin close ring" {
+    const equal = std.testing.expectEqual;
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, pixel_metrics.with_density(density));
+        defer t.deinit();
+        var gallery: Gallery = .{};
+        _ = try t.settle(ctx, &gallery);
+        const card = try tagged_box(ctx, "toast");
+        const close = try tagged_box(ctx, "toast_close");
+        try equal(metrics.Rect{ .x = 324, .y = 508, .width = 380, .height = 36 }, card);
+        try equal(metrics.Rect{ .x = 672, .y = 508, .width = 20, .height = 36 }, close);
+        try equal(336, (try label_box(ctx, "Saved")).x);
+        ctx.focus_from_keyboard(ctx.find_tag("toast_close").?, @src());
+        _ = try t.settle(ctx, &gallery);
+        var shadows: u32 = 0;
+        var outlines: u32 = 0;
+        var rings: u32 = 0;
+        for (ctx.commands.items, 0..) |item, i| {
+            if (item.kind == .custom and item.kind.custom == .popup_shadow) {
+                shadows += 1;
+                const next = ctx.commands.items[i + 1];
+                try std.testing.expect(next.kind == .rectangle);
+                try equal(item.data, next.data);
+                try equal(card, item.box);
+                const shadow = item.kind.custom.popup_shadow;
+                try equal(110, shadow.color.a);
+                try equal(8, shadow.radius);
+                try equal(12, shadow.blur);
+                try equal(6, shadow.offset_y);
+            }
+            if (item.kind != .border) continue;
+            if (std.meta.eql(item.box, card)) {
+                outlines += 1;
+                try equal(ctx.options.theme.rgba(.border_focus), item.kind.border.color);
+                try equal(1, item.kind.border.width.left);
+            } else if (std.meta.eql(item.box, close)) {
+                rings += 1;
+                try equal(ctx.options.theme.rgba(.focus), item.kind.border.color);
+                try equal(1, item.kind.border.width.left);
+            }
+        }
+        try equal(1, shadows);
+        try equal(1, outlines);
+        try equal(1, rings);
+    }
+}
+
 fn expect_measured_rows(frame_metrics: Metrics, compare: bool) !void {
     const ctx = try Context.create(gpa, .{ .view_compare = compare });
     defer ctx.destroy(gpa);

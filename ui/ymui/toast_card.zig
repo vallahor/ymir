@@ -26,6 +26,7 @@ pub fn pixels(
         .border = .thin,
         .border_color = border,
         .overlay_border = true,
+        .popup_shadow = true,
         .radius = .card,
         .align_y = .center,
     };
@@ -64,7 +65,7 @@ pub fn button(
         .align_x = .center,
         .align_y = .center,
         .overlay_border = true,
-        .border = if (hit.ring) .focus else .none,
+        .border = if (hit.ring) .thin else .none,
         .border_color = .focus,
     });
     defer element.box_end(ctx);
