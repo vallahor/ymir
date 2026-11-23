@@ -3,7 +3,7 @@
 Read this when you write asserts, set limits, shape a function, design error paths, choose a
 dispatch form or name things. Rules have the form "do X when Y, because Z". The examples are
 compiled in `checks/style.zig` (`zig test checks/style.zig`); "style 6" is section 6 of that
-file.
+file, and "interface 2" is section 2 of `checks/interface.zig`.
 
 Order of goals: safety, then performance, then developer experience. Fix a known defect now,
 because a problem found in design costs less than the same problem found in production.
@@ -174,10 +174,35 @@ because a problem found in design costs less than the same problem found in prod
   optional hooks through `@hasDecl`. There is no indirect call and each instance is
   specialized (simd 6).
 - The program chooses from a closed set: a tagged union and a `switch`.
-- The set is open, the type must be erased, or the call crosses the C ABI: a context pointer
-  and a `*const VTable`, as `std.mem.Allocator` and `std.Io` do. Or the interface struct is a
-  field of the implementation, which finds itself with `@fieldParentPtr("interface", w)`, as
-  `std.Io.Writer` does (io 4). Use a vtable only then.
+- The set is open, the type must be erased, or the call crosses the C ABI: a vtable. Use a
+  vtable only then. It has two forms: a context pointer and a `*const VTable`, as
+  `std.mem.Allocator` and `std.Io` do; or an interface struct that the implementation has as
+  a field, as `std.Io.Reader` and `std.Io.Writer` do.
+
+The interface as a field (`checks/Source.zig`, interface 2 to 4). Choose this form when the
+implementations share state that the common path uses, such as a buffer:
+
+- The interface holds `vtable: *const VTable` and the shared state (`buffer`, `seek`, `end`).
+  Its methods serve a call from that state, and make the indirect call only when the
+  buffered bytes cannot serve it.
+- The implementation has the field `interface: Source` and one `const vtable`. A vtable
+  function gets `*Source` and finds its own struct from the address of the field:
+  `const chunks: *Chunks = @alignCast(@fieldParentPtr("interface", source));`.
+- The caller passes `&chunks.interface`. Code that reads takes `*Source`, so one function
+  serves every implementation and the tests.
+- Never copy the interface out of the implementation (`var copy = chunks.interface;`). The
+  address of a copy is not inside an implementation, so `@fieldParentPtr` gives a wrong
+  pointer: illegal behavior that no build mode checks (interface 3).
+- An owner holds the implementation by value and takes `&owner.input.interface` for each
+  call. A `*Source` that the owner stored at init points into the old place after the owner
+  moves (interface 4).
+- A constant instance (`.empty`) is a value: each user writes `var source: Source = .empty;`.
+  Never share one instance through `@constCast`: a constant can be in read-only memory, and
+  the methods write the fields. `std.Io.Reader.ending` has this fault (SKILL.md, Workflow;
+  interface 1).
+- The error set of the interface is closed (`error{ EndOfStream, ReadFailed }`). The
+  implementation keeps the cause in a field of its own, as `std.Io.File.Reader.err` does
+  (interface 2).
 
 ## 6. Names, files, comments
 
@@ -193,13 +218,15 @@ because a problem found in design costs less than the same problem found in prod
 - Use the terms of Zig and its std: a `u21` is a `code_point` (`std.unicode`), a byte is a
   `byte`, a user-perceived character is a `grapheme`. The reader looks for the std name.
 - Order: the important part first. In a struct: fields, then types, then methods.
-- A file is a struct. When a file holds one main type, the file is that type: top-level
-  fields, `const Reader = @This();` at the top, then imports, fields, types and methods. The
-  user imports it as `const Reader = @import("Reader.zig");` (std: `lib/std/Io/Reader.zig`).
-  Do not wrap the type in `pub const Reader = struct { ... }` inside the file: every use then
-  reads `reader.Reader`, and the whole body takes one more indent. Keep a plain namespace file
-  (several types and free functions, no fields) as it is. Zig names a file with top-level
-  fields in `TitleCase` (`Reader.zig`); follow the file-name rule of the project.
+- A file is a struct. When a file holds one main type, the file is that type:
+  `const Source = @This();` at the top, then imports, top-level fields, nested types, decl
+  literals (`.empty`, `init`) and methods. The user imports it as
+  `const Source = @import("Source.zig");` and writes `var source: Source = .empty;`
+  (`checks/Source.zig`, interface 1). Do not wrap the type in
+  `pub const Source = struct { ... }` inside the file: every use then reads `source.Source`,
+  and the whole body takes one more indent. Keep a plain namespace file (several types and
+  free functions, no fields) as it is. Zig names a file with top-level fields in `TitleCase`
+  (`Source.zig`); follow the file-name rule of the project.
 - Comments say why, in full sentences. A test starts with its goal and its method. A number
   that was measured once gets a comment with the method and the machine.
 - `zig fmt`, 4 spaces, at most 100 columns, braces unless the `if` fits on one line. A trailing

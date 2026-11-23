@@ -13,14 +13,15 @@ Your training data is mostly Zig 0.11 to 0.14; much of it no longer compiles. Th
 core: read it whole, then read only the references that the task needs. When an API is unsure,
 read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples are compiled:
 `zig test checks/<file>.zig`. A citation such as "perf 13" is section 13 of `checks/perf.zig`;
-"ct" is `comptime.zig`, and `lang.zig`, `io.zig` and `stdx.zig` hold the examples of this file.
+"ct" is `comptime.zig`, "interface" is `interface.zig` with the type file `Source.zig`, and
+`lang.zig`, `io.zig` and `stdx.zig` hold the examples of this file.
 
 ## Reference map: read the file before you write the code that it covers
 
 - [performance-memory.md](references/performance-memory.md): when you design a data structure,
   choose an allocator, write a hot loop, split work over cores or measure speed.
 - [style-safety.md](references/style-safety.md): when you write asserts, set limits, shape a
-  function, design error paths, choose a dispatch form or name things.
+  function, design error paths, choose a dispatch form, write an interface or name things.
 - [simd-parsing.md](references/simd-parsing.md): when you write a byte scanner, tokenizer,
   decoder or state machine, use `@Vector`, or build a table at compile time.
 - [comptime.md](references/comptime.md): when you decode any text input (wire, settings, a
@@ -209,7 +210,8 @@ review commands are in performance-memory.md section 3.
   the project. At most 100 columns; comments say why. A trailing comma after the last item of
   a struct literal, an argument list or an array makes `zig fmt` put one item per line.
 - A file with one main type is that type: top-level fields and `const T = @This();`, never a
-  `pub const T = struct { ... }` wrapper inside it (style-safety.md section 6).
+  `pub const T = struct { ... }` wrapper inside it (style-safety.md section 6,
+  `checks/Source.zig`). An own interface with a vtable: style-safety.md section 5.
 
 ### Memory and allocators
 

@@ -1,8 +1,8 @@
 //! Compile-verified examples for SKILL.md and the references (Zig 0.17.1): Reader and Writer
-//! in an API, format verbs, cancel protection, an interface as an embedded field.
+//! in an API, format verbs, cancel protection. An own interface in the shape of `Io.Reader`
+//! is in checks/interface.zig.
 //! Run: zig test checks/io.zig  (also with -OReleaseFast)
 const std = @import("std");
-const assert = std.debug.assert;
 const Io = std.Io;
 
 // 1. Reader and Writer are concrete types: an API takes `*Io.Reader` / `*Io.Writer`, and the
@@ -67,39 +67,4 @@ test "cancel protection" {
     var value: u32 = 0;
     commit(std.testing.io, &mutex, &value);
     try std.testing.expectEqual(1, value);
-}
-
-// 4. An open set at run time: the interface is a struct with a vtable pointer that the
-// implementation embeds as a field; `@fieldParentPtr` gets the implementation back. This is the
-// shape of `std.Io.Writer` and `std.Io.Reader`.
-const Sink = struct {
-    vtable: *const VTable,
-    count: u32 = 0,
-
-    const VTable = struct { put: *const fn (sink: *Sink, byte: u8) error{Full}!void };
-
-    fn put(sink: *Sink, byte: u8) error{Full}!void {
-        try sink.vtable.put(sink, byte);
-        sink.count += 1;
-    }
-};
-
-const BufferSink = struct {
-    bytes: [2]u8 = undefined,
-    interface: Sink = .{ .vtable = &.{ .put = put } },
-
-    fn put(sink: *Sink, byte: u8) error{Full}!void {
-        const self: *BufferSink = @alignCast(@fieldParentPtr("interface", sink));
-        if (sink.count == self.bytes.len) return error.Full;
-        self.bytes[sink.count] = byte;
-    }
-};
-
-test "interface as an embedded field" {
-    var buffer_sink: BufferSink = .{};
-    const sink = &buffer_sink.interface;
-    try sink.put('a');
-    try sink.put('b');
-    try std.testing.expectError(error.Full, sink.put('c'));
-    try std.testing.expectEqualStrings("ab", &buffer_sink.bytes);
 }
