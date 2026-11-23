@@ -224,6 +224,20 @@ pub const BackendAgent = struct {
         }
     }
 
+    /// The runner's move of a claude-code session that no turn has started to ymir's agent
+    /// (a Claude subscription model was picked): Claude Code gets no `set_model`.
+    pub fn backend_sink(backend_agent: *BackendAgent) agent_module.BackendSink {
+        return .{ .context = backend_agent, .to_ymir_fn = to_ymir };
+    }
+
+    fn to_ymir(context: ?*anyopaque) void {
+        const backend_agent = from(context.?);
+        assert(backend_agent.backend == .@"claude-code");
+        assert(!backend_agent.claude.running);
+        backend_agent.backend = .ymir;
+        backend_agent.claude.close();
+    }
+
     const vtable: agent_module.Agent.VTable = .{
         .prompt = forward_prompt,
         .steer = forward_steer,

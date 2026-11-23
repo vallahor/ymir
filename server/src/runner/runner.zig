@@ -68,6 +68,7 @@ const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const SUBSCRIPTION_PROVIDER = @import("claude_login.zig").PROVIDER;
 const grammars = @import("../syntax/grammars.zig");
 const Store = @import("../syntax/installer.zig");
 const Undo = @import("../agent/file_undo.zig");
@@ -90,6 +91,7 @@ agent: Agent,
 grants: agent_module.GrantSink,
 policy: agent_module.PolicySink,
 trust: agent_module.TrustSink,
+backend_sink: agent_module.BackendSink,
 writer: session.Writer,
 project_db: store.Db,
 session_id: []u8,
@@ -419,6 +421,9 @@ pub const Options = struct {
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
+    /// Where a claude-code session moves to ymir's agent before its first turn; none: it
+    /// keeps its backend.
+    backend_sink: agent_module.BackendSink = .none,
     /// The user's home folder: commands/list lists its skills too. Empty: none.
     home: []const u8 = "",
     /// The limit asked after each model call of the session; null: none (a worker run, whose
@@ -675,6 +680,7 @@ pub fn open(
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
+        .backend_sink = options.backend_sink,
         .writer = writer,
         .project_db = project_db,
         .session_id = session_id,
@@ -1782,7 +1788,7 @@ fn begin_prompt(
     defer arena_state.deinit();
     // The turn runs with the files as they are now and the model of that set.
     try runner.refresh_settings(arena_state.allocator());
-    try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
+    try runner.select_in_force(arena_state.allocator());
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn_id = runner.new_id(&id_buffer, "t");
     try runner.turn.appendSlice(runner.gpa, turn_id);
@@ -5313,7 +5319,29 @@ fn publish_warning(runner: *Runner, text: []const u8) !void {
 /// model: the reply shows the model of the next turn, also one that `x-ymir/start` set.
 fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
     if (runner.busy()) return;
-    try runner.agent.select_model(try runner.model_in_force(arena));
+    try runner.select_in_force(arena);
+}
+
+/// A claude-code session that no turn has started yet, with a sink to move it: it can still
+/// move to ymir's agent.
+fn cold_claude(runner: *const Runner) bool {
+    if (runner.backend != .@"claude-code") return false;
+    if (runner.turns > 0) return false;
+    return runner.backend_sink.can_move();
+}
+
+/// Puts the `model` setting in force. A cold claude-code session whose model is a Claude
+/// subscription model moves to ymir's agent first: the stored backend row becomes ymir, so a
+/// reopen keeps the move, and Claude Code never gets the model. After the first turn the
+/// session keeps its backend.
+fn select_in_force(runner: *Runner, arena: std.mem.Allocator) !void {
+    const model = try runner.model_in_force(arena);
+    if (runner.cold_claude() and std.mem.startsWith(u8, model, SUBSCRIPTION_PROVIDER ++ "/")) {
+        try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
+        runner.backend = .ymir;
+        runner.backend_sink.to_ymir();
+    }
+    try runner.agent.select_model(model);
 }
 
 /// model/list: the models that the agent lists, and the model that it runs.
@@ -5329,6 +5357,19 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .name = model.name,
             .context_window = model.context_window,
         });
+    }
+    // A cold claude-code session lists the Claude subscription's models too: a pick of one
+    // moves it to ymir's agent (`select_in_force`).
+    if (runner.cold_claude()) {
+        for (descriptor_module.CATALOG) |model| {
+            if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
+            try models.append(arena, .{
+                .provider = model.provider,
+                .id = model.id,
+                .name = model.name,
+                .context_window = model.window,
+            });
+        }
     }
     const of = runner.agent.stats();
     if (of.provider.len > 0 and of.model.len > 0) {
