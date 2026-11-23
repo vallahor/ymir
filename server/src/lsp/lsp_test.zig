@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const Io = std.Io;
 const languages = @import("../settings/languages.zig");
+const layers = @import("../settings/layers.zig");
 const guard = @import("../sandbox/guard.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const FakeClock = @import("../clock.zig").FakeClock;
@@ -106,7 +107,10 @@ const Fixture = struct {
             .clock = fixture.system.clock(),
             .guard = PLAIN,
             .profile = null,
-            .env = &.{"PATH=/usr/bin:/bin"},
+            .env = try arena.dupe([]const u8, &.{
+                "PATH=/usr/bin:/bin",
+                try arena.print("HOME={s}", .{base}),
+            }),
         });
         fixture.client = .init(.{
             .gpa = testing.allocator,
@@ -697,6 +701,55 @@ test "lsp tool E08: a silent server reports the method wait and is stopped" {
         \\{"action":"references","path":"h.fkh","symbol":"alpha"}
     , "lsp: textDocument/references: no answer in 1 s");
     try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
+}
+
+test "lsp tool E13-E15: explicit server selection uses the settings table" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    const settings = try arena.print(
+        \\ [{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"primary","command":[{f},"serve"]}}}},
+        \\  {{"id":"alternate","extensions":[".alt"],"lsp":{{"id":"other","command":[{f},"serve"],"init":{{"pick":2}}}}}},
+        \\  {{"id":"disabled","lsp":{{"id":"off","enabled":false,"command":[{f},"serve"]}}}},
+        \\  {{"id":"empty-command","lsp":{{"id":"no-command","command":[]}}}},
+        \\  {{"id":"missing","lsp":{{"id":"not-installed","command":["ymir-no-such-language-server"]}}}}]
+    , .{ fake, fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.options.path_env = "";
+
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"off"}
+    , try arena.print(
+        "lsp: server \"off\" is disabled in the settings (\"enabled\": true in {s}/.ymir/checks.json turns it on)",
+        .{home},
+    ));
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"no-command"}
+    , try arena.print(
+        "lsp: server \"no-command\" is disabled in the settings " ++
+            "(\"enabled\": true in {s}/.ymir/checks.json turns it on)",
+        .{home},
+    ));
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"not-installed"}
+    , "lsp: server \"not-installed\" is not installed (ymir-no-such-language-server not found on PATH)");
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"a.fk","query":"alpha","server":"unknown"}
+    , "lsp: no server \"unknown\" (servers: primary, other, not-installed, " ++
+        "gopls, rust-analyzer, typescript, pyright, ols, clangd, sourcekit-lsp)");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"other"}
+    , "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4}
+    , "fake hover at 0:3 init=null");
 }
 
 test "lsp tool E08: a slow write does not shorten the reply wait" {
