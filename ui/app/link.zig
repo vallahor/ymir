@@ -173,6 +173,7 @@ fn open_session(
     }
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
     try read_session(app, client, arena, id);
+    _ = try load_model_catalog(app, client, arena, id);
     app.diff_pending = true;
     app.offer_grammars();
     const before = before_bytes[0..before_len];
@@ -459,6 +460,26 @@ fn remove_skill(app: *App, client: *Client, arena: Allocator, index: u32) Error!
     try load_palette(app, client, arena);
 }
 
+/// Catalog names are optional; a refused list leaves an id in the footer.
+fn load_model_catalog(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) Error!wire.ModelListResult {
+    var models: wire.ModelListResult = .{};
+    if (client.serves(.@"model/list")) {
+        models = client.call(arena, .@"model/list", .{ .session = session }) catch |err|
+            switch (err) {
+                error.Remote => .{},
+                else => |other| return other,
+            };
+    }
+    app.status.set_model_catalog(models.models);
+    app.status.model_catalog_due = false;
+    return models;
+}
+
 /// The palette's lists of the open session: its commands and skills, the models, the settings
 /// and their values in force. A refusal of one shows its reason; the palette keeps what came.
 fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -471,13 +492,7 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
-    var models: wire.ModelListResult = .{};
-    if (client.call(arena, .@"model/list", params)) |listed| {
-        models = listed;
-    } else |err| switch (err) {
-        error.Remote => app.composer.refused(&client.last_error),
-        else => |other| return other,
-    }
+    const models = try load_model_catalog(app, client, arena, session);
     var settings: []const wire.SettingSchema = &.{};
     if (client.call(arena, .@"settings/schema", params)) |schema| {
         settings = schema.settings;
@@ -599,6 +614,11 @@ fn write_setting(
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
     app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
+    const key_kind = std.meta.stringToEnum(enum { model }, key);
+    if (key_kind == .model) {
+        try read_session(app, client, arena, session);
+        _ = try load_model_catalog(app, client, arena, session);
+    }
     var number_buffer: [24]u8 = undefined;
     const shown = switch (value) {
         .string => |name| name,
@@ -932,6 +952,10 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
                 .value = data.value,
                 .scope = data.scope.layer(),
             });
+            const Key = enum { model, @"x-ymir/state" };
+            if (std.meta.stringToEnum(Key, data.key) != null) {
+                app.status.model_catalog_due = true;
+            }
             return .applied;
         },
         .@"stats.updated" => {
@@ -1056,7 +1080,20 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
             },
             else => |other| return other,
         };
-        const message = polled orelse return changed;
+        const message = polled orelse {
+            if (!app.status.model_catalog_due or app.turn_running()) return changed;
+            const id = try arena.dupe(u8, app.current() orelse return changed);
+            app.status.model_catalog_due = false;
+            read_session(app, client, arena, id) catch |err| {
+                try report(app, client, "session/read", err);
+                return changed;
+            };
+            _ = load_model_catalog(app, client, arena, id) catch |err| {
+                try report(app, client, "model/list", err);
+                return changed;
+            };
+            return true;
+        };
         switch (try apply(app, arena, message)) {
             .ignored => {},
             .applied => changed = true,
@@ -1098,10 +1135,16 @@ pub fn relink(
         if (client.reconnect(arena)) |_| {
             app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
             try start_sessions(app, client, arena, project);
-            if (app.local_queue()) |q| if (q.needs_snapshot) {
-                const id = try arena.dupe(u8, app.current().?);
-                open(app, client, arena, id) catch |err| try report(app, client, "open", err);
-            };
+            if (app.current()) |current| {
+                const id = try arena.dupe(u8, current);
+                const pending = if (app.local_queue()) |q| q.needs_snapshot else false;
+                if (pending) {
+                    open(app, client, arena, id) catch |err| try report(app, client, "open", err);
+                } else {
+                    try read_session(app, client, arena, id);
+                    _ = try load_model_catalog(app, client, arena, id);
+                }
+            }
             return;
         } else |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},
