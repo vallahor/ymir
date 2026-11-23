@@ -43,18 +43,20 @@ fn draw_slides(page: *Wave7Arrangement, ctx: *Context, width: element.Sizing) Er
         .width = width,
     });
     defer carousel.carousel_end(ctx);
+    const cells = ctx.metrics.unit == .cell;
     for (view.start..view.end) |index| {
         _ = try element.box_begin(ctx, @src(), .{
             .key = .{ .number = index },
             .width = .grow,
-            .height = .{ .fixed = ctx.metrics.line * 2 },
+            .height = .{ .fixed = ctx.metrics.line * @as(f32, if (cells) 3 else 3.5) },
+            .padding = if (cells) .sm else .section_pad,
             .fill = .raised,
             .radius = .card,
             .align_x = .center,
             .align_y = .center,
         });
         defer ctx.close();
-        _ = try element.label(ctx, @src(), SLIDES[index], .{ .wrap = .none });
+        _ = try element.label(ctx, @src(), SLIDES[index], .{ .role = .bold, .wrap = .none });
     }
 }
 
@@ -68,7 +70,7 @@ fn draw_grid(page: *Wave7Arrangement, ctx: *Context) Error!void {
     for (TILE_NAMES, 0..) |name, index| {
         _ = try grid.tile_begin(board, ctx, @src(), &page.tiles, @intCast(index), .{
             .accessible_label = name,
-            .padding = if (cells) .sm else .xl,
+            .padding = if (cells) .sm else .lg,
         });
         defer grid.tile_end(ctx);
         _ = try element.label(ctx, @src(), name, .{ .wrap = .none });
