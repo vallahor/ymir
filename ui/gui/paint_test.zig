@@ -641,6 +641,73 @@ test "gui paint: Diff label uses its declared icon size inside a larger box" {
     }
 }
 
+/// The ink center of an atlas entry, from the pen on the baseline.
+fn ink_centroid(atlas: *const font.Atlas, entry: font.Entry) [2]f32 {
+    var sum: [3]f32 = @splat(0);
+    for (0..entry.area.height) |row| {
+        const start = (@as(usize, entry.area.y) + row) * font.ATLAS_SIDE + entry.area.x;
+        for (atlas.pixels[start..][0..entry.area.width], 0..) |pixel, column| {
+            const weight: f32 = @floatFromInt(pixel);
+            sum[0] += weight * (@as(f32, @floatFromInt(column)) + 0.5);
+            sum[1] += weight * (@as(f32, @floatFromInt(row)) + 0.5);
+            sum[2] += weight;
+        }
+    }
+    std.debug.assert(sum[2] > 0);
+    return .{
+        @as(f32, @floatFromInt(entry.offset_x)) + sum[0] / sum[2],
+        @as(f32, @floatFromInt(entry.offset_y)) + sum[1] / sum[2],
+    };
+}
+
+test "gui paint: a turned icon draws its bitmap turned clockwise about the slot center" {
+    try std.testing.expectEqual(0, paint.turn_of(0));
+    try std.testing.expectEqual(8, paint.turn_of(std.math.pi / 2.0));
+    try std.testing.expectEqual(0, paint.turn_of(2 * std.math.pi));
+    try std.testing.expectEqual(24, paint.turn_of(-std.math.pi / 2.0));
+    try std.testing.expectEqual(0, paint.turn_of(std.math.nan(f32)));
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const commands = [_]Command{.{
+        .box = .{ .x = 10, .y = 10, .width = 40, .height = 40 },
+        .data = @fromBackingInt(0),
+        .kind = .{ .text = .{ .text = .{ .start = 0, .len = 1 }, .color = WHITE } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{.{
+            .icon = .loader_circle,
+            .icon_size = .medium,
+            .rotation = std.math.pi / 2.0,
+        }},
+        .text = "x",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+    const cp = @import("icon.zig").codepoint(.loader_circle);
+    const turned = fixture.atlas.icon_turned(&fixture.fonts, cp, 28, 8);
+    const plain = fixture.atlas.icon(&fixture.fonts, .lucide, cp, 28);
+    // The slot center is 60,60 in pixels; the pen is 14 to its left.
+    const baseline: i32 = @intFromFloat(@floor(60 + turned.ink_center + 0.01));
+    try std.testing.expectEqual(1, recorder.targets.items.len);
+    try std.testing.expectEqual(PixelRect{
+        .x = 46 + turned.offset_x,
+        .y = baseline + turned.offset_y,
+        .width = turned.area.width,
+        .height = turned.area.height,
+    }, recorder.targets.items[0]);
+    // The ink turns a quarter clockwise about the center (14, -ink_center): x, y to -y, x.
+    const center: [2]f32 = .{ 14, -plain.ink_center };
+    const before = ink_centroid(&fixture.atlas, plain);
+    const after = ink_centroid(&fixture.atlas, turned);
+    const from: [2]f32 = .{ before[0] - center[0], before[1] - center[1] };
+    try std.testing.expect(@abs(from[0]) + @abs(from[1]) > 1);
+    try std.testing.expectApproxEqAbs(-from[1], after[0] - center[0], 0.75);
+    try std.testing.expectApproxEqAbs(from[0], after[1] - center[1], 0.75);
+}
+
 test "gui paint: Diff label measures and draws the same compact mono run" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();

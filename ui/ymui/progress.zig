@@ -29,13 +29,22 @@ pub const band_period_ms: u32 = 1600;
 /// The loader circle in a quarter turns, clockwise: a terminal shows the turn with these.
 pub const spin_glyphs = [_][]const u8{ "◐", "◓", "◑", "◒" };
 
-/// The glyph of the loader circle at the spin angle now. While shown it asks for the next
-/// step; with reduce motion it is the first glyph.
-pub fn spin_glyph(ctx: *Context, src: SourceLocation) []const u8 {
+/// The loader circle at one spin angle: the cell glyph, and the turn of the pixel icon.
+pub const SpinFace = struct {
+    glyph: []const u8,
+    /// Clockwise, in radians.
+    rotation: f32,
+
+    pub const still: SpinFace = .{ .glyph = spin_glyphs[0], .rotation = 0 };
+};
+
+/// The loader circle at the spin angle now. While shown it asks for the next step; with
+/// reduce motion it is still.
+pub fn spin_face(ctx: *Context, src: SourceLocation) SpinFace {
     const angle = animation.spin_angle(ctx, src, spin_period_ms);
     std.debug.assert(angle >= 0);
     const quarter: u32 = @intFromFloat(@floor(angle / (std.math.pi / 2.0)));
-    return spin_glyphs[@min(quarter, spin_glyphs.len - 1)];
+    return .{ .glyph = spin_glyphs[@min(quarter, spin_glyphs.len - 1)], .rotation = angle };
 }
 
 /// The icon face of a control size: small up to the default size.
@@ -74,10 +83,11 @@ pub fn spinner(ctx: *Context, src: SourceLocation, options: SpinnerOptions) Erro
         .align_x = .center,
         .align_y = .center,
     });
-    const glyph = if (options.disabled) spin_glyphs[0] else spin_glyph(ctx, src);
-    _ = try element.label(ctx, src, glyph, .{
+    const face: SpinFace = if (options.disabled) .still else spin_face(ctx, src);
+    _ = try element.label(ctx, src, face.glyph, .{
         .color = if (options.disabled) .faint else options.color,
         .icon = .loader_circle,
+        .rotation = face.rotation,
         .icon_size = icon_size_of(options.size),
         .wrap = .none,
     });

@@ -71,6 +71,13 @@ const PADDING = 1;
 /// The largest glyph bitmap side: a larger glyph (only a broken font has one) draws nothing.
 const GLYPH_SIDE_MAX = 512;
 const REPLACEMENT: u21 = 0xfffd;
+/// The turns of a turned icon: a rotation goes to the nearest of these steps of a whole turn.
+pub const TURN_STEPS = 32;
+/// The largest side of a turned icon bitmap: a larger icon draws unturned.
+const TURN_SIDE_MAX = 256;
+comptime {
+    assert(TURN_STEPS == 1 << @bitSizeOf(u5));
+}
 /// The parts of one drawn shape: the eight dots of a braille pattern at most.
 const SHAPE_PARTS_MAX = 8;
 
@@ -593,6 +600,8 @@ pub const GlyphPen = struct {
 
 pub const Key = union(enum) {
     icon: struct { face: IconFace, codepoint: u21, pixels: u16, phase: u2 },
+    /// A thin icon turned clockwise by `turn` of TURN_STEPS.
+    icon_turned: struct { codepoint: u21, pixels: u16, turn: u5 },
     glyph: struct { glyph: Glyph, pixels: u16, phase: u3 },
     /// A filled disc: the four corners of a rounded fill.
     disc: struct { radius: u16 },
@@ -922,6 +931,104 @@ pub const Atlas = struct {
         }
         atlas.entries.putAssumeCapacity(key, entry);
         return entry;
+    }
+
+    /// A thin icon turned clockwise by `turn` of TURN_STEPS about its center: the em center
+    /// across and the ink center down, the point the painter puts at the middle of the slot.
+    /// Drawn on the first ask from the unturned bitmap, with bilinear samples.
+    pub fn icon_turned(
+        atlas: *Atlas,
+        fonts: *const Fonts,
+        codepoint: u21,
+        pixels: u16,
+        turn: u5,
+    ) Entry {
+        assert(turn != 0);
+        const key: Key = .{ .icon_turned = .{
+            .codepoint = codepoint,
+            .pixels = pixels,
+            .turn = turn,
+        } };
+        if (atlas.entries.get(key)) |entry| return entry;
+        const source = atlas.icon_at(fonts, .lucide, codepoint, pixels, 0);
+        const width = source.area.width;
+        const height = source.area.height;
+        if (source.area.is_empty()) return source;
+        if (width > TURN_SIDE_MAX or height > TURN_SIDE_MAX) return source;
+        // A reserve below can start the atlas empty: keep the unturned coverage first.
+        var buffer: [TURN_SIDE_MAX * TURN_SIDE_MAX]u8 = undefined;
+        const coverage = buffer[0 .. @as(usize, width) * height];
+        for (0..height) |row| {
+            const start = (@as(usize, source.area.y) + row) * ATLAS_SIDE + source.area.x;
+            @memcpy(coverage[row * width ..][0..width], atlas.pixels[start..][0..width]);
+        }
+        // From the pen on the baseline, y down.
+        const center_x = @as(f32, @floatFromInt(pixels)) / 2;
+        const center_y = -source.ink_center;
+        const left: f32 = @floatFromInt(source.offset_x);
+        const top: f32 = @floatFromInt(source.offset_y);
+        var reach: f32 = 0;
+        for ([_]f32{ left, left + @as(f32, @floatFromInt(width)) }) |x| {
+            for ([_]f32{ top, top + @as(f32, @floatFromInt(height)) }) |y| {
+                const dx = x - center_x;
+                const dy = y - center_y;
+                reach = @max(reach, @sqrt(dx * dx + dy * dy));
+            }
+        }
+        const side_float = @ceil(2 * reach) + 2;
+        if (side_float > TURN_SIDE_MAX) return source;
+        const side: u16 = @intFromFloat(side_float);
+        const origin_x = @floor(center_x - side_float / 2);
+        const origin_y = @floor(center_y - side_float / 2);
+        atlas.room_for_one();
+        const entry: Entry = .{
+            .area = atlas.reserve(side, side),
+            .offset_x = @intFromFloat(origin_x),
+            .offset_y = @intFromFloat(origin_y),
+            .ink_center = source.ink_center,
+        };
+        const angle = @as(f32, @floatFromInt(turn)) * (2 * std.math.pi / @as(f32, TURN_STEPS));
+        const cos = @cos(angle);
+        const sin = @sin(angle);
+        for (0..side) |row| {
+            const start = (@as(usize, entry.area.y) + row) * ATLAS_SIDE + entry.area.x;
+            const dy = origin_y + @as(f32, @floatFromInt(row)) + 0.5 - center_y;
+            for (atlas.pixels[start..][0..side], 0..) |*pixel, column| {
+                const dx = origin_x + @as(f32, @floatFromInt(column)) + 0.5 - center_x;
+                // A clockwise turn on a y-down grid: sample the point that turns to here.
+                const x = center_x + cos * dx + sin * dy - left - 0.5;
+                const y = center_y - sin * dx + cos * dy - top - 0.5;
+                pixel.* = bilinear(coverage, width, height, x, y);
+            }
+        }
+        atlas.mark_dirty(entry.area);
+        atlas.entries.putAssumeCapacity(key, entry);
+        return entry;
+    }
+
+    /// The coverage at `x`, `y` (pixel centers at whole numbers) between the four nearest
+    /// pixels; outside the bitmap is empty.
+    fn bilinear(coverage: []const u8, width: u16, height: u16, x: f32, y: f32) u8 {
+        assert(coverage.len == @as(usize, width) * height);
+        const x0 = @floor(x);
+        const y0 = @floor(y);
+        const fx = x - x0;
+        const fy = y - y0;
+        var sum: f32 = 0;
+        for ([_]f32{ 0, 1 }, [_]f32{ 1 - fy, fy }) |step_y, weight_y| {
+            for ([_]f32{ 0, 1 }, [_]f32{ 1 - fx, fx }) |step_x, weight_x| {
+                const column = x0 + step_x;
+                const row = y0 + step_y;
+                const inside = column >= 0 and row >= 0 and
+                    column < @as(f32, @floatFromInt(width)) and
+                    row < @as(f32, @floatFromInt(height));
+                if (!inside) continue;
+                const index = @as(usize, @intFromFloat(row)) * width +
+                    @as(usize, @intFromFloat(column));
+                sum += weight_x * weight_y * @as(f32, @floatFromInt(coverage[index]));
+            }
+        }
+        return @intFromFloat(@round(std.math.clamp(sum, 0, 255)));
     }
 
     fn draw_bitmap(

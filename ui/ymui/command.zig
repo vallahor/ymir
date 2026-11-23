@@ -397,6 +397,8 @@ pub const UserData = struct {
     link: Span = .empty,
     icon: Icon = .none,
     icon_size: IconSize = .normal,
+    /// A clockwise turn of the icon about its center, in radians. A terminal ignores it.
+    rotation: f32 = 0,
     file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,

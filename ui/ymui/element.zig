@@ -123,6 +123,8 @@ pub const LabelOptions = struct {
     shine: ?command.Sweep = null,
     icon: command.Icon = .none,
     icon_size: command.IconSize = .normal,
+    /// A clockwise turn of the icon about its center, in radians. A terminal ignores it.
+    rotation: f32 = 0,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
     link: []const u8 = "",
@@ -309,6 +311,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .shine = options.shine,
         .icon = options.icon,
         .icon_size = options.icon_size,
+        .rotation = options.rotation,
         .file_icon = options.file_icon,
         .link = link,
         .tag = tag,
