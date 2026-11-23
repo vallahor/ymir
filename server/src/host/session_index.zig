@@ -65,7 +65,10 @@ pub fn add(db: Db, row: New) Error!void {
     try statement.bind_text(1, row.id);
     try statement.bind_text(2, @tagName(row.kind));
     try statement.bind_text(3, row.parent);
-    if (row.backend) |backend| try statement.bind_text(4, @tagName(backend)) else try statement.bind_null(4);
+    if (row.backend) |backend|
+        try statement.bind_text(4, @tagName(backend))
+    else
+        try statement.bind_null(4);
     try statement.bind_int(5, row.at_ms);
     if (row.title) |title| try statement.bind_text(6, title) else try statement.bind_null(6);
     _ = try statement.step();
@@ -176,7 +179,11 @@ pub const Cursor = struct {
     pub fn format(cursor: Cursor, buffer: *[CURSOR_BYTES_MAX]u8) []const u8 {
         assert(cursor.id.len <= ID_BYTES_MAX);
         assert(cursor.last_active >= 0);
-        return std.mem.print(buffer, "{d}:{s}", .{ cursor.last_active, cursor.id }) catch unreachable;
+        return std.mem.print(
+            buffer,
+            "{d}:{s}",
+            .{ cursor.last_active, cursor.id },
+        ) catch unreachable;
     }
 };
 
@@ -276,7 +283,12 @@ pub fn backfill(
 }
 
 /// The row of session folder `id`; false when it has a row, or no session.db yet.
-fn backfill_one(gpa: std.mem.Allocator, db: Db, folder: []const u8, id: []const u8) BackfillError!bool {
+fn backfill_one(
+    gpa: std.mem.Allocator,
+    db: Db,
+    folder: []const u8,
+    id: []const u8,
+) BackfillError!bool {
     {
         var statement = try db.prepare("SELECT 1 FROM session WHERE id = ?1");
         defer statement.finalize();
@@ -424,7 +436,10 @@ fn project_db(h: *Host, index: u32) ?Db {
 /// The row of a session that the host made in project `index`.
 pub fn created(h: *Host, index: u32, row: New) void {
     const db = project_db(h, index) orelse return;
-    add(db, row) catch |err| std.log.warn("host: the session row of {s} was not written: {t}", .{ row.id, err });
+    add(db, row) catch |err| std.log.warn(
+        "host: the session row of {s} was not written: {t}",
+        .{ row.id, err },
+    );
 }
 
 /// An event of runner `slot`, after its seq counted: activity at a turn's start and end, the
@@ -436,7 +451,10 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
             entry.turn_open = kind == .@"turn.started";
             const db = project_db(h, entry.project) orelse return;
             touch(db, entry.session, entry.observed, h.now_ms()) catch |err| {
-                std.log.warn("host: the activity of {s} was not written: {t}", .{ entry.session, err });
+                std.log.warn(
+                    "host: the activity of {s} was not written: {t}",
+                    .{ entry.session, err },
+                );
                 return;
             };
             entry.indexed_seq = entry.observed;
@@ -446,7 +464,10 @@ pub fn on_event(h: *Host, slot: u32, kind: protocol.EventType, line: []const u8)
             entry.title_pending = false;
             const db = project_db(h, entry.project) orelse return;
             set_title(db, entry.session, title) catch |err|
-                std.log.warn("host: the title of {s} was not written: {t}", .{ entry.session, err });
+                std.log.warn(
+                    "host: the title of {s} was not written: {t}",
+                    .{ entry.session, err },
+                );
         },
         else => {},
     }
@@ -477,7 +498,12 @@ pub fn title_lost(h: *Host, slot: u32) void {
         std.log.warn("host: the title of {s} was not checked: {t}", .{ entry.session, err });
 }
 
-fn title_from_store(gpa: std.mem.Allocator, db: Db, root: []const u8, id: []const u8) BackfillError!void {
+fn title_from_store(
+    gpa: std.mem.Allocator,
+    db: Db,
+    root: []const u8,
+    id: []const u8,
+) BackfillError!void {
     const path = try session_module.db_path(gpa, root, id);
     defer gpa.free(path);
     var refusal: store.Refusal = undefined;
@@ -556,7 +582,13 @@ pub fn serve(h: *Host, ref: Ref, id: []const u8, params: []const Member, known: 
     host.reply_raw(h, ref, id, .result, json);
 }
 
-fn page_json(h: *Host, arena: std.mem.Allocator, db: Db, before: ?Cursor, limit: u32) (Error || codec.EncodeError)![]const u8 {
+fn page_json(
+    h: *Host,
+    arena: std.mem.Allocator,
+    db: Db,
+    before: ?Cursor,
+    limit: u32,
+) (Error || codec.EncodeError)![]const u8 {
     const page = try list(db, arena, before, limit);
     const summaries = try arena.alloc(protocol.SessionSummary, page.rows.len);
     for (page.rows, summaries) |row, *summary| {
@@ -578,7 +610,10 @@ fn page_json(h: *Host, arena: std.mem.Allocator, db: Db, before: ?Cursor, limit:
     return page_json_of(arena, .{ .sessions = summaries, .next = next });
 }
 
-fn page_json_of(arena: std.mem.Allocator, result: protocol.ProjectSessionsResult) (Error || codec.EncodeError)![]const u8 {
+fn page_json_of(
+    arena: std.mem.Allocator,
+    result: protocol.ProjectSessionsResult,
+) (Error || codec.EncodeError)![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     codec.encode(&out.writer, result) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -592,7 +627,12 @@ const testing = std.testing;
 fn open_test_db(tmp: *testing.TmpDir, buffer: *[std.fs.max_path_bytes]u8) !Db {
     const io = testing.io;
     const length = try tmp.dir.realPathFile(io, ".", buffer);
-    const path = try std.mem.printSentinel(buffer[length..], "{s}/project.db", .{buffer[0..length]}, 0);
+    const path = try std.mem.printSentinel(
+        buffer[length..],
+        "{s}/project.db",
+        .{buffer[0..length]},
+        0,
+    );
     var refusal: store.Refusal = undefined;
     return store.open(.project, path, .read_write, &refusal);
 }
@@ -629,7 +669,10 @@ test "session index: rows newest first in pages; side and run rows are not liste
     try testing.expect(first.more);
 
     var cursor_buffer: [CURSOR_BYTES_MAX]u8 = undefined;
-    const next = (Cursor{ .last_active = first.rows[1].last_active, .id = first.rows[1].id }).format(&cursor_buffer);
+    const next = (Cursor{
+        .last_active = first.rows[1].last_active,
+        .id = first.rows[1].id,
+    }).format(&cursor_buffer);
     try testing.expectEqualStrings("300:s_b", next);
     const second = try list(db, arena, Cursor.parse(next).?, 2);
     try testing.expectEqual(2, second.rows.len);
@@ -662,7 +705,8 @@ test "session index: activity moves forward only; a fork takes its parent's titl
     // The end: last_seq only.
     try touch(db, "s_p", 9, null);
 
-    var statement = try db.prepare("SELECT id, kind, title, parent, backend, created, last_seq, last_active FROM session ORDER BY id");
+    var statement = try db.prepare("SELECT id, kind, title, parent, backend, created, last_seq, " ++
+        "last_active FROM session ORDER BY id");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqualStrings("s_f", statement.column_text(0));
@@ -700,16 +744,34 @@ test "session index: a backfill adds the rows of older session folders once" {
     // Folders: two older sessions, one with a row, a side session and one with no session.db.
     const Folder = struct { id: []const u8, sql: [:0]const u8 };
     const folders = [_]Folder{
-        .{ .id = "s_old", .sql = "INSERT INTO meta (k, id, created, title) VALUES (0, 's_old', 100, 'old');" ++
-            "INSERT INTO event (seq, type, at, data) VALUES (1, 'turn.started', 150, '{}'), (2, 'turn.completed', 250, '{}')" },
-        .{ .id = "s_fork", .sql = "INSERT INTO meta (k, id, parent, created) VALUES (0, 's_fork', 's_old', 300)" },
-        .{ .id = "s_kept", .sql = "INSERT INTO meta (k, id, created, title) VALUES (0, 's_kept', 50, 'other')" },
+        .{
+            .id = "s_old",
+            .sql = "INSERT INTO meta (k, id, created, title) VALUES (0, 's_old', 100, 'old');" ++
+                "INSERT INTO event (seq, type, at, data) VALUES " ++
+                "(1, 'turn.started', 150, '{}'), (2, 'turn.completed', 250, '{}')",
+        },
+        .{
+            .id = "s_fork",
+            .sql = "INSERT INTO meta (k, id, parent, created) VALUES (0, 's_fork', 's_old', 300)",
+        },
+        .{
+            .id = "s_kept",
+            .sql = "INSERT INTO meta (k, id, created, title) VALUES (0, 's_kept', 50, 'other')",
+        },
         .{ .id = "b_side", .sql = "INSERT INTO meta (k, id, created) VALUES (0, 'b_side', 400)" },
     };
     for (folders) |folder| {
         var session_path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        try tmp.dir.createDirPath(io, try std.mem.print(&session_path_buffer, ".ymir/local/sessions/{s}", .{folder.id}));
-        const session_path = try std.mem.printSentinel(&session_path_buffer, "{s}/.ymir/local/sessions/{s}/session.db", .{ root, folder.id }, 0);
+        try tmp.dir.createDirPath(
+            io,
+            try std.mem.print(&session_path_buffer, ".ymir/local/sessions/{s}", .{folder.id}),
+        );
+        const session_path = try std.mem.printSentinel(
+            &session_path_buffer,
+            "{s}/.ymir/local/sessions/{s}/session.db",
+            .{ root, folder.id },
+            0,
+        );
         var refusal: store.Refusal = undefined;
         var session_db = try store.open(.session, session_path, .read_write, &refusal);
         defer session_db.close();
@@ -864,7 +926,16 @@ test "session index: a cursor is digits, a colon and an id" {
     const cursor = Cursor.parse("1700000000000:s_0123456789abcdef").?;
     try testing.expectEqual(1700000000000, cursor.last_active);
     try testing.expectEqualStrings("s_0123456789abcdef", cursor.id);
-    for ([_][]const u8{ "", ":", "12", "12:", ":s_a", "-1:s_a", "1x:s_a", "99999999999999999999:s_a" }) |text| {
+    for ([_][]const u8{
+        "",
+        ":",
+        "12",
+        "12:",
+        ":s_a",
+        "-1:s_a",
+        "1x:s_a",
+        "99999999999999999999:s_a",
+    }) |text| {
         try testing.expect(Cursor.parse(text) == null);
     }
 }
