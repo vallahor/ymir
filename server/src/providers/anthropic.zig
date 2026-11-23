@@ -305,7 +305,7 @@ fn write_messages(
             );
             turn.count += 1;
         }
-        const marked = std.mem.findScalar(
+        const marked = message.cache or std.mem.findScalar(
             u32,
             request.cache_marks,
             @intCast(message_index),

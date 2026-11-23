@@ -72,6 +72,8 @@ pub const FoldSkill = struct { row: i64, block: Block };
 pub const Message = struct {
     role: Role,
     blocks: []const Block,
+    /// The provider may cache through this message in the projected request.
+    cache: bool = false,
 };
 
 /// Thinking is adaptive (the model decides) or off. Side calls (fold summary, plugin model,

@@ -171,17 +171,28 @@ pub fn pair_calls(arena: Allocator, messages: []const Message) Allocator.Error![
             messages[index + 1].role == .user) messages[index + 1] else null;
         const next = if (following) |user| user.blocks else &.{};
         var results: std.ArrayList(types.Block) = .empty;
+        var cache_result = false;
         for (message.blocks) |block| {
             if (block != .tool_call) continue;
             const call = block.tool_call;
             const result = for (next) |part| {
                 if (part != .tool_result) break missing_result(call.id);
-                if (std.mem.eql(u8, part.tool_result.call_id, call.id)) break part;
+                if (std.mem.eql(u8, part.tool_result.call_id, call.id)) {
+                    cache_result = following.?.cache;
+                    break part;
+                }
             } else missing_result(call.id);
             try results.append(arena, result);
         }
         if (results.items.len > 0) {
-            try out.append(arena, .{ .role = .user, .blocks = results.items });
+            // If text follows the results in this message, it keeps the mark instead.
+            for (next) |block| {
+                if (block != .tool_result) {
+                    cache_result = false;
+                    break;
+                }
+            }
+            try out.append(arena, .{ .role = .user, .blocks = results.items, .cache = cache_result });
         }
     }
     return out.items;
@@ -213,7 +224,7 @@ fn append_user_without_results(
         blocks[next] = block;
         next += 1;
     }
-    try out.append(arena, .{ .role = .user, .blocks = blocks });
+    try out.append(arena, .{ .role = .user, .blocks = blocks, .cache = message.cache });
 }
 
 /// The reference estimates model-visible content at four bytes per token, plus message cost.

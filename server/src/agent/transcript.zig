@@ -72,6 +72,7 @@ pub const Mark = struct {
     /// A fold's note: the first row of the kept messages.
     fold_keep: ?i64 = null,
     fold_bare: u32 = 0,
+    fold_cache_row: ?i64 = null,
     context_ratio: ?f64 = null,
     fold_skills: []const types.FoldSkill = &.{},
 };
@@ -206,6 +207,7 @@ fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
     if (mark.apart) try w.writeAll(",\"ymirApart\":true");
     if (mark.fold_keep) |keep| try w.print(",\"ymirFoldKeep\":{d}", .{keep});
     if (mark.fold_bare > 0) try w.print(",\"ymirFoldBare\":{d}", .{mark.fold_bare});
+    if (mark.fold_cache_row) |row| try w.print(",\"ymirFoldCacheRow\":{d}", .{row});
     if (mark.context_ratio) |ratio| try w.print(",\"ymirContextRatio\":{d}", .{ratio});
     if (mark.fold_skills.len > 0) {
         try w.writeAll(",\"ymirFoldSkills\":[");
@@ -303,6 +305,7 @@ pub const Row = struct {
     apart: bool = false,
     fold_keep: ?i64 = null,
     fold_bare: u32 = 0,
+    fold_cache_row: ?i64 = null,
     context_ratio: ?f64 = null,
     fold_skills: []const types.FoldSkill = &.{},
 };
@@ -354,6 +357,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     var apart = false;
     var fold_keep: ?i64 = null;
     var fold_bare: u32 = 0;
+    var fold_cache_row: ?i64 = null;
     var context_ratio: ?f64 = null;
     var fold_skills: []const types.FoldSkill = &.{};
     var first = true;
@@ -382,6 +386,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
             .fold_keep => fold_keep = try reader.integer(),
             .fold_bare => fold_bare = std.math.cast(u32, try reader.integer()) orelse
                 return reader.fail(.not_integer),
+            .fold_cache_row => fold_cache_row = try reader.integer(),
             .context_ratio => {
                 const raw = try reader.value();
                 const ratio = std.fmt.parseFloat(f64, raw) catch 0;
@@ -398,6 +403,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
         .apart = apart,
         .fold_keep = fold_keep,
         .fold_bare = fold_bare,
+        .fold_cache_row = fold_cache_row,
         .context_ratio = context_ratio,
         .fold_skills = fold_skills,
     };
@@ -429,6 +435,7 @@ const RowKey = enum {
     apart,
     fold_keep,
     fold_bare,
+    fold_cache_row,
     context_ratio,
     fold_skills,
     script_calls,
@@ -443,6 +450,7 @@ const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "ymirApart", .apart },
     .{ "ymirFoldKeep", .fold_keep },
     .{ "ymirFoldBare", .fold_bare },
+    .{ "ymirFoldCacheRow", .fold_cache_row },
     .{ "ymirContextRatio", .context_ratio },
     .{ "ymirFoldSkills", .fold_skills },
     .{ "ymirScriptCalls", .script_calls },
