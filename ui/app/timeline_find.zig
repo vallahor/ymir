@@ -9,6 +9,7 @@ test {
 }
 const View = @import("timeline_view.zig").View;
 const Context = ymui.Context;
+const Bookmark = ymui.scroll.ScrollBookmark;
 const Error = ymui.context.Error;
 
 /// Borrow one row's matches during drawing. All positions refer to the original row body,
@@ -33,6 +34,19 @@ pub const Marks = struct {
             .hits = hits[first..last],
             .current = if (current >= first and current < last) current - first else null,
         };
+    }
+
+    /// Bring a match beyond the normal clip of an unwrapped output line into the lane.
+    /// The row offset and the syntax colors still refer to the complete output.
+    pub fn output_start(marks: Marks, ctx: *Context, part: []const u8, width: f32) u32 {
+        const i = marks.current orelse return 0;
+        const hit = marks.hits[i];
+        const base = part.ptr - marks.body.ptr;
+        if (hit.start < base or hit.end > base + part.len) return 0;
+        const end = hit.end - base;
+        const max = @import("timeline_view.zig").LINE_BYTES_MAX;
+        if (end <= max and ctx.text_advance(.mono, part[0..end]) <= width) return 0;
+        return @intCast(hit.start - base);
     }
 
     fn before_text(offset: usize, hit: search.Hit) bool {
@@ -89,7 +103,7 @@ pub const Find = struct {
     go: bool = false,
     saved_focus: ymui.Id = .none,
     saved_pane: Pane = .composer,
-    saved_scroll: ?ymui.scroll.ScrollBookmark = null,
+    saved_scroll: ?Bookmark = null,
     saved_list: ymui.Id = .none,
     saved_shift: u32 = 0,
     saved_fraction: f32 = 0,
@@ -105,7 +119,8 @@ pub const Find = struct {
             if (key.code == .codepoint and key.codepoint == 'f' and key.mods.is_command()) {
                 ctx.handle(event, @src());
                 if (!find.shown and key.action == .press) {
-                    const bookmark = if (view.last_list == .none) null else try ymui.scroll.ScrollBookmark.save(ctx, view.last_list);
+                    var bookmark: ?Bookmark = null;
+                    if (view.last_list != .none) bookmark = try Bookmark.save(ctx, view.last_list);
                     find.* = .{
                         .shown = true,
                         .saved_focus = ctx.focus,
