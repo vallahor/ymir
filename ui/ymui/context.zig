@@ -88,7 +88,11 @@ pub const MeasureText = struct {
     pub fn of(renderer: anytype) MeasureText {
         const R = @TypeOf(renderer.*);
         const Adapter = struct {
-            fn label(opaque_renderer: *anyopaque, kind: metrics_file.LabelType, bytes: []const u8) Size {
+            fn label(
+                opaque_renderer: *anyopaque,
+                kind: metrics_file.LabelType,
+                bytes: []const u8,
+            ) Size {
                 const typed: *R = @ptrCast(@alignCast(opaque_renderer));
                 return typed.measure_label(kind, bytes);
             }
