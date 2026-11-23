@@ -7,6 +7,7 @@ const App = screens.App;
 const Images = @FieldType(screens.composer.Composer, "images");
 const TEXT_BYTES_MAX = screens.composer.TEXT_BYTES_MAX;
 const POSITION = -1;
+const MARKS_KEY = "'gui:draft-image-marks:' || ?1";
 
 pub const StoreError = state_db.SqlError || Images.PayloadError;
 pub const ReadError = state_db.SqlError || Images.Error;
@@ -28,6 +29,15 @@ pub fn save(
     try row.bind_text(3, saved.text);
     try row.bind_int(4, now);
     _ = try row.step();
+
+    // Keep the queue text and image rows readable by older clients.
+    var marks = try db.prepare("INSERT INTO kv (key,value,at) VALUES (" ++
+        MARKS_KEY ++ ",?2,?3)");
+    defer marks.finalize();
+    try marks.bind_text(1, key);
+    try marks.bind_blob(2, saved.marks.?);
+    try marks.bind_int(3, now);
+    _ = try marks.step();
 
     var blob = try db.prepare(
         "INSERT INTO queue_image (session,pos,k,name,data) VALUES (?,?,?,?,?)",
@@ -55,6 +65,10 @@ pub fn clear(db: state_db.Db, key: []const u8) state_db.SqlError!void {
     try blob.bind_text(1, key);
     try blob.bind_int(2, POSITION);
     _ = try blob.step();
+    var marks = try db.prepare("DELETE FROM kv WHERE key = " ++ MARKS_KEY);
+    defer marks.finalize();
+    try marks.bind_text(1, key);
+    _ = try marks.step();
 }
 
 pub fn load(
@@ -97,9 +111,21 @@ pub fn load(
         remaining -= size;
     }
     if (count == 0) return null;
+    const body = row.column_text(1);
+    var marks = try db.prepare("SELECT length(value), CASE WHEN length(value) = ?2 " ++
+        "THEN value END FROM kv WHERE key = " ++ MARKS_KEY);
+    defer marks.finalize();
+    try marks.bind_text(1, key);
+    const mark_bytes: i64 = @intCast(@divCeil(body.len, 8));
+    try marks.bind_int(2, mark_bytes);
+    const bits = if (try marks.step()) blk: {
+        if (marks.column_int(0) != mark_bytes) return error.Unreadable;
+        break :blk marks.column_blob(1);
+    } else null;
     const saved: Images.SavedDraft = .{
-        .text = row.column_text(1),
+        .text = body,
         .attachments = attachments[0..count],
+        .marks = bits,
     };
     return try app.composer.images.unpack_draft(app.gpa, arena, saved, TEXT_BYTES_MAX);
 }
