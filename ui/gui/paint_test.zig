@@ -1373,6 +1373,28 @@ test "gui paint: one inset stroke at integer and fractional origins" {
     }
 }
 
+test "gui paint: snapped capsule quarters fit odd and even short sides" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    for ([_]f32{ 2.5, 2.75 }, [_]i32{ 2, 3 }) |height, radius| {
+        const box: ymui.metrics.Rect = .{ .x = 1, .y = 0.125, .width = 12, .height = height };
+        const frame: Frame = .{
+            .metrics = .pixels(.{ .width = 24, .height = 12 }, 1),
+            .commands = &.{.{ .box = box, .kind = .{ .rectangle = .{ .color = RED, .radius = 100 } } }},
+            .data = &.{},
+            .text = "",
+        };
+        var r: Recorder = .init();
+        defer r.deinit();
+        try paint.paint(&frame, &r, f.resources(), scale_of(2), CLEAR);
+        try std.testing.expectEqual(4, r.targets.items.len);
+        for (r.targets.items) |quarter| {
+            try std.testing.expectEqual(radius, quarter.width);
+            try std.testing.expectEqual(radius, quarter.height);
+        }
+    }
+}
+
 test "gui paint: a field hairline insets its fill by one device pixel" {
     const box: ymui.metrics.Rect = .{ .x = 1.25, .y = 1.25, .width = 20, .height = 16 };
     const id: ymui.command.DataIndex = @fromBackingInt(0);
