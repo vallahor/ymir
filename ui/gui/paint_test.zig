@@ -991,7 +991,66 @@ test "gui paint: a fill with a radius takes its corners from a disc mask" {
     try std.testing.expect(edge > 0 and edge < 255);
 }
 
-test "gui paint: a border with a radius takes its corners from a ring mask" {
+test "gui paint: a child at its parent's edge draws over the assembled surface" {
+    const Screen = struct {
+        pub fn run(_: *@This(), ctx: *ymui.Context) !void {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 20 },
+                .height = .{ .fixed = 16 },
+                .clip_y = true,
+                .fill = .surface,
+                .border = .thin,
+                .border_color = .accent,
+                .overlay_border = true,
+            });
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .clip_y = true,
+                .fill = .raised,
+                .border = .focus,
+                .border_color = .focus,
+                .overlay_border = true,
+            });
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 3 },
+                .height = .grow,
+                .fill = .danger,
+            });
+            ymui.box_end(ctx);
+            ymui.box_end(ctx);
+            ymui.box_end(ctx);
+        }
+    };
+    var screen: Screen = .{};
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 80, .height = 64 }, 1));
+    defer t.deinit();
+    const frame = try ymui.renderer.run_frame(ctx, &t, &screen);
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var actual: Recorder = .init();
+    defer actual.deinit();
+    try paint.paint(&frame, &actual, fixture.resources(), scale_of(2), CLEAR);
+
+    const theme = &ctx.options.theme;
+    const box: PixelRect = .{ .x = 0, .y = 0, .width = 40, .height = 32 };
+    var expected: Recorder = .init();
+    defer expected.deinit();
+    try expected.clip(box);
+    try expected.fill(box, theme.rgba(.accent));
+    try expected.fill(.{ .x = 2, .y = 2, .width = 36, .height = 28 }, theme.rgba(.surface));
+    try expected.clip(box);
+    try expected.fill(box, theme.rgba(.focus));
+    try expected.fill(.{ .x = 4, .y = 4, .width = 32, .height = 24 }, theme.rgba(.raised));
+    try expected.fill(.{ .x = 0, .y = 0, .width = 6, .height = 32 }, theme.rgba(.danger));
+    try expected.clip(box);
+    try expected.clip(null);
+    try std.testing.expectEqualStrings(expected.written(), actual.written());
+}
+
+test "gui paint: unpaired borders use disjoint square strips, including the corners" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
     const even: ymui.command.Sides = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 };
@@ -1018,24 +1077,15 @@ test "gui paint: a border with a radius takes its corners from a ring mask" {
     defer recorder.deinit();
     try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
     try std.testing.expectEqualStrings(
-        \\upload 0,0 24x24
-        \\image 0,0 12x12 <- 0,0 #ffffffff
-        \\image 68,0 12x12 <- 12,0 #ffffffff
-        \\image 0,28 12x12 <- 0,12 #ffffffff
-        \\image 68,28 12x12 <- 12,12 #ffffffff
-        \\fill 12,0 56x2 #ffffffff
-        \\fill 12,38 56x2 #ffffffff
-        \\fill 0,12 2x16 #ffffffff
-        \\fill 78,12 2x16 #ffffffff
+        \\fill 0,0 80x2 #ffffffff
+        \\fill 0,38 80x2 #ffffffff
+        \\fill 0,2 2x36 #ffffffff
+        \\fill 78,2 2x36 #ffffffff
         \\fill 0,0 20x4 #ffffffff
         \\fill 0,4 2x16 #ffffffff
         \\
     , recorder.written());
-    // The ring: clear at the center and at the far corner, nearly full on its line.
-    const pixels = fixture.atlas.pixels;
-    try std.testing.expectEqual(0, pixels[11 * font.ATLAS_SIDE + 11]);
-    try std.testing.expectEqual(0, pixels[0]);
-    try std.testing.expect(pixels[12 * font.ATLAS_SIDE + 0] > 240);
+    try std.testing.expectEqual(0, recorder.image_count);
 }
 
 /// Coverage before source-over blending. Keep the base and stroke separate so a second

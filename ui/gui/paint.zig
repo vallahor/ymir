@@ -223,9 +223,10 @@ fn paint_caret(backend: anytype, caret: Caret, scale: Scale, color: Rgba) !void 
 
 /// The corner radius of `rect` in physical pixels: at most half of each side and at most
 /// RADIUS_PIXELS_MAX.
-pub fn corner_pixels(radius: f32, rect: PixelRect, density: f32) u16 {
-    if (radius <= 0) return 0;
-    const wanted = @max(0, to_pixel(radius, density));
+fn corner_pixels(radius: f32, box: Rect, rect: PixelRect, density: f32) u16 {
+    const logical = @min(radius, box.width / 2, box.height / 2);
+    const wanted = @max(0, to_pixel(logical, density));
+    // Equal atlas quadrants must also fit when a snapped extent has an odd device size.
     const fit = @min(
         wanted,
         @divFloor(rect.width, 2),
@@ -270,18 +271,38 @@ pub fn Painter(comptime Backend: type) type {
         /// focus fills take the same path.
         pub fn rectangle(
             p: *P,
-            _: *const Frame,
+            frame: *const Frame,
             command: *const Command,
             payload: anytype,
         ) Error!void {
-            const rect = pixel_rect(command.box, p.scale.density);
+            if (command.surface_distance == 0) return p.fill_shape(command.box, payload);
+            const index = @divExact(@intFromPtr(command) - @intFromPtr(frame.commands.ptr), @sizeOf(Command));
+            const stroke = frame.commands[index + command.surface_distance].kind.border;
+            var outer = payload;
+            outer.color = stroke.color;
+            try p.fill_shape(command.box, outer);
+            const inset: f32 = @floatFromInt(stroke.width.left);
+            var inner = payload;
+            inner.radius = @max(0, payload.radius - inset);
+            inner.join_radius = 0;
+            const box = command.box;
+            try p.fill_shape(.{
+                .x = box.x + inset,
+                .y = box.y + inset,
+                .width = box.width - 2 * inset,
+                .height = box.height - 2 * inset,
+            }, inner);
+        }
+
+        fn fill_shape(p: *P, box: Rect, payload: @FieldType(Command.Kind, "rectangle")) Error!void {
+            const rect = pixel_rect(box, p.scale.density);
             if (rect.is_empty() or payload.color.a == 0) return;
-            const radius = corner_pixels(payload.radius, rect, p.scale.density);
+            const radius = corner_pixels(payload.radius, box, rect, p.scale.density);
             if (radius == 0) return p.backend.fill(rect, payload.color);
             const mask = p.resources.atlas.disc(radius);
             try p.upload();
             try p.corners(rect, mask.area, radius, payload.color, payload.square_bottom);
-            const join = corner_pixels(payload.join_radius, rect, p.scale.density);
+            const join = corner_pixels(payload.join_radius, box, rect, p.scale.density);
             if (join != 0) try p.bottom_join(rect, join, payload.flush_left, payload.color);
             const r: i32 = radius;
             const parts = [_]PixelRect{
@@ -318,7 +339,7 @@ pub fn Painter(comptime Backend: type) type {
             };
             try p.backend.image(area, dest, color);
             if (flush_left > 0) {
-                const width = corner_pixels(flush_left, box, p.scale.density);
+                const width = @min(to_pixel(flush_left, p.scale.density), @divFloor(@min(box.width, box.height), 2));
                 try p.backend.fill(
                     .{ .x = box.x, .y = bottom, .width = width, .height = width },
                     color,
@@ -330,77 +351,32 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
-        /// Four bands inside the box; the top and bottom bands take the corners. A border with a
-        /// radius and one width on all sides takes its corners from a ring mask.
+        /// A border without a paired fill keeps square corners. The horizontal strips own
+        /// the corners even on a box narrower than its borders, so no pixel blends twice.
         pub fn border(
             p: *P,
             _: *const Frame,
             command: *const Command,
             payload: anytype,
         ) Error!void {
-            if (payload.color.a == 0) return;
+            if (command.surface_distance != 0 or payload.color.a == 0) return;
             const box = pixel_rect(command.box, p.scale.density);
-            const width = payload.width;
-            const top = band(width.top, p.scale.density);
-            const bottom = band(width.bottom, p.scale.density);
-            const left = band(width.left, p.scale.density);
-            const right = band(width.right, p.scale.density);
-            const radius = corner_pixels(payload.radius, box, p.scale.density);
-            const even = top > 0 and top == bottom and top == left and top == right;
-            if (radius > 0 and even) return p.round_border(box, radius, top, payload.color);
+            if (box.is_empty()) return;
+            const w = payload.width;
+            const d = p.scale.density;
+            const top = @min(box.height, band(w.top, d));
+            const bottom = @min(box.height - top, band(w.bottom, d));
+            const left = @min(box.width, band(w.left, d));
+            const right = @min(box.width - left, band(w.right, d));
             const middle = box.height - top - bottom;
-            const bands = [_]PixelRect{
+            const strips = [_]PixelRect{
                 .{ .x = box.x, .y = box.y, .width = box.width, .height = top },
-                .{
-                    .x = box.x,
-                    .y = box.y + box.height - bottom,
-                    .width = box.width,
-                    .height = bottom,
-                },
+                .{ .x = box.x, .y = box.y + box.height - bottom, .width = box.width, .height = bottom },
                 .{ .x = box.x, .y = box.y + top, .width = left, .height = middle },
-                .{
-                    .x = box.x + box.width - right,
-                    .y = box.y + top,
-                    .width = right,
-                    .height = middle,
-                },
+                .{ .x = box.x + box.width - right, .y = box.y + top, .width = right, .height = middle },
             };
-            for (bands) |rect| {
-                if (!rect.is_empty()) try p.backend.fill(rect, payload.color);
-            }
-        }
-
-        fn round_border(
-            p: *P,
-            box: PixelRect,
-            radius: u16,
-            thickness: i32,
-            color: Rgba,
-        ) Error!void {
-            assert(radius > 0 and thickness > 0);
-            const line: u16 = @intCast(@min(thickness, radius));
-            const mask = p.resources.atlas.ring(radius, line);
-            try p.upload();
-            try p.corners(box, mask.area, radius, color, false);
-            const r: i32 = radius;
-            const sides = [_]PixelRect{
-                .{ .x = box.x + r, .y = box.y, .width = box.width - 2 * r, .height = thickness },
-                .{
-                    .x = box.x + r,
-                    .y = box.y + box.height - thickness,
-                    .width = box.width - 2 * r,
-                    .height = thickness,
-                },
-                .{ .x = box.x, .y = box.y + r, .width = thickness, .height = box.height - 2 * r },
-                .{
-                    .x = box.x + box.width - thickness,
-                    .y = box.y + r,
-                    .width = thickness,
-                    .height = box.height - 2 * r,
-                },
-            };
-            for (sides) |side| {
-                if (!side.is_empty()) try p.backend.fill(side, color);
+            for (strips) |strip| {
+                if (!strip.is_empty()) try p.backend.fill(strip, payload.color);
             }
         }
 

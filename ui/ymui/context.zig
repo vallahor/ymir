@@ -220,6 +220,8 @@ pub const Declaration = struct {
     layer: Layer,
 };
 
+const PendingSurface = struct { rectangle: u32, clip: u32 };
+
 const LayerEntry = struct {
     anchor: ?@import("layer.zig").Anchor = null,
     mode: Occlusion,
@@ -261,6 +263,9 @@ pub const Context = struct {
     text: std.ArrayList(u8),
     data: std.ArrayList(UserData),
     commands: std.ArrayList(Command),
+    /// Indexed by the element's DataIndex. Only live during surface pairing.
+    surfaces: []PendingSurface,
+    surface_clips: []u32,
     ids: std.AutoHashMapUnmanaged(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
@@ -320,6 +325,10 @@ pub const Context = struct {
         errdefer data.deinit(gpa);
         var commands: std.ArrayList(Command) = try .initCapacity(gpa, options.commands_max);
         errdefer commands.deinit(gpa);
+        const surfaces = try gpa.alloc(PendingSurface, options.elements_max);
+        errdefer gpa.free(surfaces);
+        const surface_clips = try gpa.alloc(u32, options.depth_max);
+        errdefer gpa.free(surface_clips);
         var ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
         try ids.ensureTotalCapacity(gpa, options.elements_max);
         errdefer ids.deinit(gpa);
@@ -363,6 +372,8 @@ pub const Context = struct {
             .text = text,
             .data = data,
             .commands = commands,
+            .surfaces = surfaces,
+            .surface_clips = surface_clips,
             .ids = ids,
             .scope = scope,
             .store = store,
@@ -390,6 +401,8 @@ pub const Context = struct {
         ctx.store.deinit(gpa);
         ctx.scope.deinit(gpa);
         ctx.ids.deinit(gpa);
+        gpa.free(ctx.surface_clips);
+        gpa.free(ctx.surfaces);
         ctx.commands.deinit(gpa);
         ctx.data.deinit(gpa);
         ctx.text.deinit(gpa);
@@ -1075,6 +1088,12 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
     }
     try view.finish_frame(ctx);
+    // Pair the final command stream, including expanded views. Snapshots keep no frame links.
+    if (ctx.metrics.unit == .pixel) pair_surfaces(
+        ctx.commands.items,
+        ctx.surfaces[0..ctx.data.items.len],
+        ctx.surface_clips,
+    );
     return .{
         .metrics = ctx.metrics,
         .commands = ctx.commands.items,
@@ -1161,6 +1180,74 @@ fn rgba(color: clay.Color) command.Rgba {
         .b = @intFromFloat(color.b),
         .a = @intFromFloat(color.a),
     };
+}
+
+/// A uniform border belongs under its own filled surface, not over the children. Keep the
+/// semantic commands (also used by the inspector) and bind the two native draws. Clay gives
+/// a distinct DataIndex to each box even when coordinates and element bounds coincide.
+fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) void {
+    const none = std.math.maxInt(u32);
+    @memset(slots, .{ .rectangle = none, .clip = none });
+    var depth: usize = 0;
+    for (commands, 0..) |*item, i| {
+        const index: u32 = @intCast(i);
+        switch (item.kind) {
+            .scissor_start => {
+                if (depth < clips.len) clips[depth] = index;
+                depth += 1;
+            },
+            .scissor_end => depth -|= 1,
+            .rectangle, .border => {
+                if (item.data == .none or depth > clips.len) continue;
+                const slot = &slots[@backingInt(item.data)];
+                const clip = if (depth == 0) none else clips[depth - 1];
+                if (item.kind == .rectangle) {
+                    if (item.kind.rectangle.color.a != 0) slot.* = .{ .rectangle = index, .clip = clip };
+                    continue;
+                }
+                const border = item.kind.border;
+                const w = border.width;
+                if (border.color.a == 0 or w.left == 0 or w.left != w.right or
+                    w.left != w.top or w.left != w.bottom) continue;
+                if (slot.rectangle == none or slot.clip != clip) continue;
+                const fill = &commands[slot.rectangle];
+                if (fill.z != item.z or !std.meta.eql(fill.box, item.box)) continue;
+                fill.surface_distance = index - slot.rectangle;
+                item.surface_distance = fill.surface_distance;
+                slot.rectangle = none;
+            },
+            else => {},
+        }
+    }
+}
+
+test "surface pairing: equal sibling bounds do not join owners or clip scopes" {
+    const box: Rect = .{ .width = 12, .height = 12 };
+    const fill: Command.Kind = .{ .rectangle = .{ .color = .{ .a = 255 } } };
+    const border: Command.Kind = .{ .border = .{
+        .color = .{ .a = 255 },
+        .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
+    } };
+    const clip: Command.Kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } };
+    const a: DataIndex = @fromBackingInt(0);
+    const b: DataIndex = @fromBackingInt(1);
+    var commands = [_]Command{
+        .{ .box = box, .kind = clip },
+        .{ .box = box, .kind = fill, .data = a },
+        .{ .box = box, .kind = border, .data = b },
+        .{ .box = .{}, .kind = .scissor_end },
+        .{ .box = box, .kind = clip },
+        .{ .box = box, .kind = border, .data = a },
+        .{ .box = box, .kind = fill, .data = b },
+        .{ .box = box, .kind = border, .data = b },
+        .{ .box = .{}, .kind = .scissor_end },
+    };
+    var slots: [2]PendingSurface = undefined;
+    var clips: [1]u32 = undefined;
+    pair_surfaces(&commands, &slots, &clips);
+    for (commands, [_]u32{ 0, 0, 0, 0, 0, 0, 1, 1, 0 }) |item, distance| {
+        try std.testing.expectEqual(distance, item.surface_distance);
+    }
 }
 
 fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
