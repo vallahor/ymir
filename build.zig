@@ -566,6 +566,14 @@ fn add_gui(
     b.step("gui_scroll_probe", "Install the native window scroll probe (-Dgui)")
         .dependOn(&b.addInstallArtifact(probe, .{}).step);
 
+    var pacing_options = main_options;
+    pacing_options.root_source_file = b.path("ui/gui/window_pacing_probe.zig");
+    const pacing_module = b.createModule(pacing_options);
+    pacing_module.linkLibrary(sdl_host.artifact("SDL3"));
+    const pacing = b.addExecutable(.{ .name = "gui-pacing-probe", .root_module = pacing_module });
+    b.step("gui_pacing_probe", "Install the native frame pacing probe (-Dgui)")
+        .dependOn(&b.addInstallArtifact(pacing, .{}).step);
+
     // Run only on request. Use the same modules and SDL library as the GUI.
     var scene_options = main_options;
     scene_options.root_source_file = b.path("docs/parity/visual/visual_scene.zig");
