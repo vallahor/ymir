@@ -85,7 +85,7 @@ for new code. The 0.17.1 forms are compiled in probe and stdx 1 to 3.
 | `std.ArrayList(T).init(gpa)` | `var l: std.ArrayList(T) = .empty;` (no stored allocator) |
 | `l.append(x)`, `l.deinit()` | `try l.append(gpa, x)`, `l.deinit(gpa)`: allocator per call |
 | `AutoHashMap(K, V).init(gpa)` ‡ | `std.AutoHashMapUnmanaged(K, V) = .empty`, `put(gpa, k, v)` |
-| `AutoArrayHashMapUnmanaged`, `StaticBitSet` † | `std.array_hash_map.Auto`, `std.bit_set.Static` |
+| `AutoArrayHashMapUnmanaged`, `StaticBitSet`† | `std.array_hash_map.Auto`, `std.bit_set.Static` |
 | `PriorityQueue.init(gpa, ctx)`, `add` | `= .empty`, `push(gpa, x)`, `pop()`: least item first |
 | `std.fifo.LinearFifo` | `std.Deque(T) = .empty`, `pushBack(gpa, x)`, `popFront()` |
 | `std.BoundedArray` | `std.ArrayList(T).initBuffer(&buffer)` + `appendAssumeCapacity` |
