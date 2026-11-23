@@ -24,6 +24,8 @@ Last update: 2026-11-22.
 
 ## Server
 
+- **Shell policy**. Names resolved outside the checked source are not seen. This includes inherited functions,
+  aliases and changes to executable lookup. Enforce the boundary at execution as well as during parsing.
 - **Histogram diff** (M). It gives more readable patches. It is slower on typical edits in ReleaseFast, so
   Myers stays. The branch `ymir/yw_9114bfcadd91cf24` keeps the work.
 - **H22 rare gap** (S). A notice skips the hold, but a restart reloads its run as held. If its told mark
