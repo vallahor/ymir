@@ -32,7 +32,14 @@ pub const Dimensions = struct {
     }
 };
 
-pub const Failure = enum { format, decode, encoded_limit, dimension_limit, decoded_limit, work_limit };
+pub const Failure = enum {
+    format,
+    decode,
+    encoded_limit,
+    dimension_limit,
+    decoded_limit,
+    work_limit,
+};
 pub const Info = union(enum) { ready: Dimensions, failed: Failure };
 pub const RegisterError = std.mem.Allocator.Error || error{ StoreFull, EncodedStorageFull };
 
@@ -57,7 +64,7 @@ const Entry = union(enum) { ready: Ready, failed: Failure };
 const Decoded = union(enum) { ready: View, failed: Failure };
 
 limits: Limits,
-entries: std.ArrayList(Entry) = .empty,
+entries: std.MultiArrayList(Entry) = .empty,
 encoded: std.ArrayList(u8) = .empty,
 texture_bytes: u32 = 0,
 clock: u64 = 0,
@@ -67,8 +74,9 @@ pub fn init(limits: Limits) ImageStore {
 }
 
 pub fn deinit(store: *ImageStore, gpa: std.mem.Allocator) void {
-    assert(store.entries.items.len <= ENTRIES_MAX);
-    for (store.entries.items) |entry| switch (entry) {
+    const entries = store.entries.slice();
+    assert(entries.len <= ENTRIES_MAX);
+    for (0..entries.len) |index| switch (entries.get(index)) {
         .ready => |ready| if (ready.texture) |texture| release(gpa, texture),
         .failed => {},
     };
@@ -79,24 +87,33 @@ pub fn deinit(store: *ImageStore, gpa: std.mem.Allocator) void {
 
 /// Drop the device textures after a renderer reset. Encoded data and ids stay valid.
 pub fn invalidate_native(store: *ImageStore, gpa: std.mem.Allocator) void {
-    assert(store.entries.items.len <= ENTRIES_MAX);
-    for (store.entries.items) |*entry| switch (entry.*) {
-        .ready => |*ready| if (ready.texture) |texture| {
-            if (texture != .native) continue;
-            release(gpa, texture);
-            ready.texture = null;
-            store.texture_bytes -= ready.bytes;
-        },
-        .failed => {},
-    };
+    const entries = store.entries.slice();
+    assert(entries.len <= ENTRIES_MAX);
+    for (entries.items(.tags), entries.items(.data)) |tag, *data| {
+        if (tag != .ready) continue;
+        const ready = &data.ready;
+        const texture = ready.texture orelse continue;
+        if (texture != .native) continue;
+        release(gpa, texture);
+        ready.texture = null;
+        store.texture_bytes -= ready.bytes;
+    }
 }
 
 /// Register a copy of an encoded PNG or JPEG. Bad images get an id with permanent failure.
 /// The id is local to this store and stays valid until deinit, even after texture eviction.
-pub fn register(store: *ImageStore, gpa: std.mem.Allocator, bytes: []const u8) RegisterError!ImageId {
-    if (store.entries.items.len >= ENTRIES_MAX) return error.StoreFull;
-    try store.entries.ensureTotalCapacityPrecise(gpa, store.entries.items.len + 1);
-    const id: ImageId = @fromBackingInt(@as(u32, @intCast(store.entries.items.len)));
+pub fn register(
+    store: *ImageStore,
+    gpa: std.mem.Allocator,
+    bytes: []const u8,
+) RegisterError!ImageId {
+    const index = store.entries.len;
+    if (index >= ENTRIES_MAX) return error.StoreFull;
+    if (index == store.entries.capacity) {
+        const capacity = @min(ENTRIES_MAX, @max(8, 2 * index));
+        try store.entries.setCapacity(gpa, capacity);
+    }
+    const id: ImageId = @fromBackingInt(@as(u32, @intCast(index)));
     const decoded = try store.decode(gpa, bytes);
     switch (decoded) {
         .failed => |failure| store.entries.appendAssumeCapacity(.{ .failed = failure }),
@@ -106,7 +123,12 @@ pub fn register(store: *ImageStore, gpa: std.mem.Allocator, bytes: []const u8) R
             if (bytes.len > store.limits.registered_bytes_max - start) {
                 return error.EncodedStorageFull;
             }
-            try store.encoded.ensureTotalCapacityPrecise(gpa, start + bytes.len);
+            const needed = start + bytes.len;
+            if (needed > store.encoded.capacity) {
+                const capacity = @max(needed, store.encoded.capacity +| store.encoded.capacity);
+                const capped = @min(capacity, store.limits.registered_bytes_max);
+                try store.encoded.ensureTotalCapacityPrecise(gpa, capped);
+            }
             errdefer comptime unreachable;
             store.encoded.appendSliceAssumeCapacity(bytes);
             store.entries.appendAssumeCapacity(.{ .ready = .{
@@ -114,7 +136,8 @@ pub fn register(store: *ImageStore, gpa: std.mem.Allocator, bytes: []const u8) R
                 .dimensions = view.dimensions,
                 .bytes = @intCast(view.texture.rgba.len),
             } });
-            store.cache(gpa, &store.entries.items[@backingInt(id)].ready, view.texture);
+            const ready = &store.entries.items(.data)[index].ready;
+            store.cache(gpa, ready, view.texture);
         },
     }
     return id;
@@ -122,8 +145,8 @@ pub fn register(store: *ImageStore, gpa: std.mem.Allocator, bytes: []const u8) R
 
 pub fn info(store: *const ImageStore, id: ImageId) ?Info {
     const index = @backingInt(id);
-    if (index >= store.entries.items.len) return null;
-    return switch (store.entries.items[index]) {
+    if (index >= store.entries.len) return null;
+    return switch (store.entries.get(index)) {
         .failed => |failure| .{ .failed = failure },
         .ready => |ready| .{ .ready = ready.dimensions },
     };
@@ -132,10 +155,10 @@ pub fn info(store: *const ImageStore, id: ImageId) ?Info {
 /// The view lasts until the next mutation of this store. An absent or failed id has no view.
 pub fn resolve(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId) ?View {
     const index = @backingInt(id);
-    if (index >= store.entries.items.len) return null;
-    const entry = &store.entries.items[index];
-    if (entry.* == .failed) return null;
-    const ready = &entry.ready;
+    const entries = store.entries.slice();
+    if (index >= entries.len) return null;
+    if (entries.items(.tags)[index] != .ready) return null;
+    const ready = &entries.items(.data)[index].ready;
     if (ready.texture) |texture| {
         store.touch(ready);
         return .{ .dimensions = ready.dimensions, .texture = texture };
@@ -147,7 +170,7 @@ pub fn resolve(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId) ?View {
     };
     switch (decoded) {
         .failed => |failure| {
-            entry.* = .{ .failed = failure };
+            store.entries.set(index, .{ .failed = failure });
             return null;
         },
         .ready => |view| {
@@ -160,7 +183,11 @@ pub fn resolve(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId) ?View {
 
 /// Replace the resolved pixel buffer with a device texture of the same size. Takes ownership.
 pub fn promote(store: *ImageStore, gpa: std.mem.Allocator, id: ImageId, native: Native) void {
-    const ready = &store.entries.items[@backingInt(id)].ready;
+    const entries = store.entries.slice();
+    const index = @backingInt(id);
+    assert(index < entries.len);
+    assert(entries.items(.tags)[index] == .ready);
+    const ready = &entries.items(.data)[index].ready;
     const texture = ready.texture.?;
     assert(texture == .rgba);
     release(gpa, texture);
@@ -194,17 +221,20 @@ fn cache(store: *ImageStore, gpa: std.mem.Allocator, ready: *Ready, texture: Tex
 }
 
 fn evict(store: *ImageStore, gpa: std.mem.Allocator) void {
-    assert(store.entries.items.len <= ENTRIES_MAX);
+    const entries = store.entries.slice();
+    assert(entries.len <= ENTRIES_MAX);
     var oldest: ?u32 = null;
     var use: u64 = store.clock;
-    for (store.entries.items, 0..) |entry, index| switch (entry) {
-        .ready => |ready| if (ready.texture != null and ready.used <= use) {
+    const data = entries.items(.data);
+    for (entries.items(.tags), data, 0..) |tag, value, index| {
+        if (tag != .ready) continue;
+        const ready = value.ready;
+        if (ready.texture != null and ready.used <= use) {
             use = ready.used;
             oldest = @intCast(index);
-        },
-        .failed => {},
-    };
-    const ready = &store.entries.items[oldest.?].ready;
+        }
+    }
+    const ready = &data[oldest.?].ready;
     release(gpa, ready.texture.?);
     ready.texture = null;
     store.texture_bytes -= ready.bytes;
