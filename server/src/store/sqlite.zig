@@ -42,6 +42,7 @@ const c = struct {
     extern fn sqlite3_close_v2(db: *sqlite3) c_int;
     extern fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
     extern fn sqlite3_busy_timeout(db: *sqlite3, ms: c_int) c_int;
+    extern fn sqlite3_sleep(ms: c_int) c_int;
     extern fn sqlite3_exec(
         db: *sqlite3,
         sql: [*:0]const u8,
@@ -162,6 +163,11 @@ pub fn library_supported() bool {
 }
 
 pub const OpenMode = enum { read_only, read_write, read_write_create };
+
+/// Suspends the calling thread for at least `ms` milliseconds.
+pub fn sleep_ms(ms: u31) void {
+    _ = c.sqlite3_sleep(ms);
+}
 
 /// The longest statement text `prepare` accepts; SQLite takes the length as a C int.
 pub const SQL_BYTES_MAX: u32 = std.math.maxInt(i32);

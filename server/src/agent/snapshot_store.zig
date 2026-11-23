@@ -1005,8 +1005,10 @@ test "snapshot store: prune drops old groups, then the oldest over the byte boun
     defer store.deinit();
     const tree = try store.take(f.arena());
     const now = clock_ns();
-    try store.pin(f.arena(), 1000, .before, tree);
-    try store.pin(f.arena(), 1000, .after, tree);
+    // One nanosecond past the age bound: the group is old.
+    const old = now - KEEP_AGE_NS - 1;
+    try store.pin(f.arena(), old, .before, tree);
+    try store.pin(f.arena(), old, .after, tree);
     try store.pin(f.arena(), now - 1, .before, tree);
     try testing.expect(f.exists(".ymir/local/snapshots/index-s_1"));
     const no_stop: std.atomic.Value(bool) = .init(false);
@@ -1020,6 +1022,90 @@ test "snapshot store: prune drops old groups, then the oldest over the byte boun
     try testing.expectEqual(0, (try store.list(f.arena(), .all)).len);
     // A take after a prune adds the work tree again.
     try testing.expectEqualSlices(u8, &tree, &(try store.take(f.arena())));
+}
+
+test "snapshot store: in a git repo an edit, a removal and a new file go back; the user's staged index stays" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    _ = try f.user_git(&.{ "init", "-q" });
+    try f.put("a.txt", "one\n");
+    try f.put(".gitignore", "ignored.txt\n");
+    try f.put("ignored.txt", "secret\n");
+    _ = try f.user_git(&.{ "add", "a.txt", ".gitignore" });
+    _ = try f.user_git(&.{ "commit", "-qm", "first" });
+    // A staged change: the user's index must keep it.
+    try f.put("b.txt", "staged\n");
+    _ = try f.user_git(&.{ "add", "b.txt" });
+    try f.put("c.txt", "c\n");
+    const head = try f.user_git(&.{ "rev-parse", "HEAD" });
+    const index = try f.get(".git/index");
+    const refs = try f.user_git(&.{"for-each-ref"});
+    const stash = try f.user_git(&.{ "stash", "list" });
+    const status = try f.user_git(&.{ "status", "--porcelain" });
+
+    var store = try f.store("s1", .{});
+    defer store.deinit();
+    const before = try store.take(f.arena());
+    const group = clock_ns();
+    try store.pin(f.arena(), group, .before, before);
+    // The ignored file and the store's own folder are not in it.
+    const listed = try store.run_ok(f.arena(), &.{ "ls-tree", "-r", "--name-only", &before }, null);
+    try testing.expectEqualStrings(".gitignore\na.txt\nb.txt\nc.txt\n", listed);
+
+    // The turn: an edit, a removal and a new file.
+    try f.put("a.txt", "two\n");
+    try f.tmp.dir.deleteFile(testing.io, "c.txt");
+    try f.put("new.txt", "new\n");
+    const after = try store.take(f.arena());
+    try store.pin(f.arena(), group, .after, after);
+    try testing.expectEqual(2, (try store.list(f.arena(), .own)).len);
+
+    const result = try store.restore(f.arena(), before, after, false);
+    try testing.expectEqual(0, result.conflicts.len);
+    try expect_paths(&.{ "a.txt", "c.txt", "new.txt" }, result.restored);
+    try testing.expectEqualStrings("one\n", try f.get("a.txt"));
+    try testing.expectEqualStrings("c\n", try f.get("c.txt"));
+    try testing.expect(!f.exists("new.txt"));
+    try testing.expectEqualStrings("secret\n", try f.get("ignored.txt"));
+
+    // The user's index bytes, HEAD, refs, stash and status are as they were.
+    try testing.expectEqualStrings(index, try f.get(".git/index"));
+    try testing.expectEqualStrings(head, try f.user_git(&.{ "rev-parse", "HEAD" }));
+    const refs_after = try f.user_git(&.{"for-each-ref"});
+    try testing.expectEqualStrings(refs, refs_after);
+    try testing.expect(std.mem.indexOf(u8, refs_after, "ymir") == null);
+    try testing.expectEqualStrings(stash, try f.user_git(&.{ "stash", "list" }));
+    try testing.expectEqualStrings(status, try f.user_git(&.{ "status", "--porcelain" }));
+}
+
+test "snapshot store: without git a file over the text bound is left out, no .git is made, and a change outside stops a restore unless forced" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.put("a.txt", "one\n");
+    const big = try f.arena().alloc(u8, TEXT_BYTES_MAX + 1);
+    @memset(big, 'x');
+    try f.put("big.txt", big);
+    var store = try f.store("s2", .{});
+    defer store.deinit();
+    const before = try store.take(f.arena());
+    const listed = try store.run_ok(f.arena(), &.{ "ls-tree", "-r", "--name-only", &before }, null);
+    try testing.expectEqualStrings("a.txt\n", listed);
+    try testing.expect(!f.exists(".git"));
+
+    try f.put("a.txt", "ymir\n");
+    const after = try store.take(f.arena());
+    // Changed outside ymir after the turn.
+    try f.put("a.txt", "user\n");
+    const refused = try store.restore(f.arena(), before, after, false);
+    try testing.expectEqual(0, refused.restored.len);
+    try expect_paths(&.{"a.txt"}, refused.conflicts);
+    try testing.expectEqualStrings("user\n", try f.get("a.txt"));
+
+    const forced = try store.restore(f.arena(), before, after, true);
+    try expect_paths(&.{"a.txt"}, forced.restored);
+    try testing.expectEqualStrings("one\n", try f.get("a.txt"));
 }
 
 test "snapshot store: a stop ends the prune after its first round" {

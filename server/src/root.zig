@@ -32,8 +32,8 @@ pub const lessons = struct {
     pub const calls = @import("lessons/calls.zig");
     pub const hints = @import("lessons/hints.zig");
 };
-/// server.db: the server's own global kv, answer log and model prices.
-pub const server_db = @import("store/server_db.zig");
+/// ymir.db: the server's own global kv, answer log and model prices.
+pub const ymir_db = @import("store/ymir_db.zig");
 /// Spend: model prices and the cost of a call.
 pub const spend = struct {
     pub const prices = @import("spend/prices.zig");
@@ -164,7 +164,7 @@ test {
     _ = lessons.match;
     _ = lessons.calls;
     _ = lessons.hints;
-    _ = server_db;
+    _ = ymir_db;
     _ = spend.prices;
     _ = update;
     _ = @import("zip_pack.zig");
@@ -174,6 +174,7 @@ test {
     _ = host.host;
     _ = host.session_index;
     _ = host.serve;
+    _ = host.work;
     _ = wire.codec;
     _ = wire.document;
     _ = wire.members;
@@ -252,6 +253,7 @@ test {
     _ = @import("syntax/highlight_test.zig");
     _ = @import("scout/store.zig");
     _ = @import("store/private.zig");
+    _ = @import("store/plan_profile.zig");
     _ = @import("scout/tree.zig");
     _ = @import("scout/scout_test.zig");
     _ = lsp.rpc;
@@ -279,6 +281,7 @@ test {
     _ = session;
     _ = session.lock;
     _ = @import("session/session_test.zig");
+    _ = @import("session/export.zig");
     _ = workers;
     @import("std").testing.refAllDecls(runner.runner.Runner);
     _ = runner.runner;

@@ -127,7 +127,7 @@ pub const Config = struct {
     transport: transport.Options = .{},
     /// Cache keepwarm (the descriptor must offer it too).
     keepwarm: bool = true,
-    /// Prices a call whose provider reports no cost (server.db's model_price).
+    /// Prices a call whose provider reports no cost (ymir.db's model_price).
     pricer: prices.Pricer = .none,
     /// The values ymir knows to be secret: masked in each tool result with the key shapes.
     secrets: ?*secret_mask.Known = null,
@@ -1189,7 +1189,7 @@ pub const Native = struct {
     /// Adds the call's tokens and cost to the totals; returns where the cost came from.
     fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
         const got = usage orelse return null;
-        // Outside the lock: the pricer reads server.db. The model changes only between turns.
+        // Outside the lock: the pricer reads ymir.db. The model changes only between turns.
         const estimate: ?f64 = if (got.cost == null) native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
             .output = got.output,

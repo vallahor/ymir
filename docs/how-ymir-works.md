@@ -527,7 +527,7 @@ questions go on one card: the runner writes `request.opened` and sends `request/
 drive clients; the title is `ymir.ask_user ` and the questions as JSON, the form the app reads. The call waits for
 the answer `{"answers":[{"picked":[...],"text":"...","remember":bool}]}` and returns it as text ("Q: ... A: ...").
 One card is open at a time; a second call gets "another question card is open". A dismissal, the 24 h limit or a
-stop ends the wait, and a stop resolves the card `cancelled`. Each answer goes to the `ask_log` of server.db; an
+stop ends the wait, and a stop resolves the card `cancelled`. Each answer goes to the `ask_log` of ymir.db; an
 answer the user asked to keep answers the same question key in the same folder for 90 days, with no card. A worker
 has no card: its ask_user{} is refused and it asks its parent with `msg{call=true}`. The answer is data for the
 model, not a grant: the policy check never reads it. Tests:
