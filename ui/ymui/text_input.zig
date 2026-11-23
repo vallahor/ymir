@@ -313,6 +313,7 @@ pub const InputOptions = struct {
     width: element.Sizing = .grow,
     /// Null sizes the field from its visible lines; a container can supply the height.
     height: ?element.Sizing = null,
+    frame_padding: metrics.Space = .xs,
     embedded_padding: metrics.Space = .none,
     /// The parent draws the border.
     embedded: bool = false,
@@ -446,7 +447,7 @@ pub fn text_input(
     const padding: f32 = if (options.embedded)
         @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
-        @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+        @floatFromInt(element.box_padding(&ctx.metrics, options.frame_padding, .thin));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     if (hit.target) |target| {
         const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
@@ -506,7 +507,7 @@ pub fn text_input(
         if (buffer.len > 0) ctx.refresh(src);
     }
 
-    const resolved = element.resolve(ctx, .input, .xs, .{
+    const resolved = element.resolve(ctx, .input, options.frame_padding, .{
         .hover = hit.hovered,
         .focus = hit.focused,
         .disabled = options.disabled,
@@ -518,7 +519,7 @@ pub fn text_input(
         .states = resolved.states,
         .accessible_label = options.accessible_label orelse options.placeholder,
         .direction = .column,
-        .padding = if (options.embedded) options.embedded_padding else .xs,
+        .padding = if (options.embedded) options.embedded_padding else options.frame_padding,
         .width = options.width,
         .height = options.height orelse .{ .fixed = height },
         .clip_x = true,
