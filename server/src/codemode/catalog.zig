@@ -96,8 +96,19 @@ pub const Nested = struct {
 /// only.
 pub const Observer = struct {
     context: *anyopaque,
-    started: *const fn (context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void,
-    ended: *const fn (context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void,
+    started: *const fn (
+        context: *anyopaque,
+        number: u32,
+        name: []const u8,
+        args_json: []const u8,
+    ) void,
+    ended: *const fn (
+        context: *anyopaque,
+        number: u32,
+        text: []const u8,
+        details_json: []const u8,
+        failed: bool,
+    ) void,
 };
 
 pub const CallId = enum(u32) { _ };
@@ -113,16 +124,30 @@ pub const Catalog = struct {
         list: *const fn (context: *anyopaque) []const Tool,
         /// Starts one call. A call that sees `stop` ends failed with the text "interrupted".
         /// Every started call is waited for once.
-        start: *const fn (context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId,
+        start: *const fn (
+            context: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+            structured: bool,
+            stop: *const std.atomic.Value(bool),
+        ) StartError!CallId,
         /// The result of call `id`, its text in `arena`.
-        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result,
+        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{
+            OutOfMemory,
+        }!Result,
     };
 
     pub fn list(catalog: Catalog) []const Tool {
         return catalog.vtable.list(catalog.context);
     }
 
-    pub fn start(catalog: Catalog, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId {
+    pub fn start(
+        catalog: Catalog,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) StartError!CallId {
         return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
     }
 

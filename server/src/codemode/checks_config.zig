@@ -87,7 +87,12 @@ pub const Builder = struct {
 
     /// Applies one file's text over the earlier ones. A text that is not JSON5 (or not UTF-8)
     /// changes nothing.
-    pub fn apply(builder: *Builder, arena: Allocator, text: []const u8, diagnostics: ?*json5.Diagnostics) ApplyError!void {
+    pub fn apply(
+        builder: *Builder,
+        arena: Allocator,
+        text: []const u8,
+        diagnostics: ?*json5.Diagnostics,
+    ) ApplyError!void {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         const root = try json5.parse(arena, text, .{}, diagnostics);
         if (root != .object) return;
@@ -113,7 +118,10 @@ pub const Builder = struct {
         }
     }
 
-    fn runner_slot(builder: *Builder, arena: Allocator, id: []const u8) error{ OutOfMemory, TooManyRunners }!*Runner {
+    fn runner_slot(builder: *Builder, arena: Allocator, id: []const u8) error{
+        OutOfMemory,
+        TooManyRunners,
+    }!*Runner {
         for (builder.runners.items) |*r| {
             if (std.mem.eql(u8, r.id, id)) return r;
         }
@@ -142,7 +150,12 @@ pub fn load(arena: Allocator, io: std.Io, paths: []const []const u8) Allocator.E
     var problems: std.ArrayList(u8) = .empty;
     for (paths) |path| {
         if (path.len == 0) continue;
-        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(json5.BYTES_MAX_DEFAULT)) catch |err| switch (err) {
+        const text = std.Io.Dir.cwd().readFileAlloc(
+            io,
+            path,
+            arena,
+            .limited(json5.BYTES_MAX_DEFAULT),
+        ) catch |err| switch (err) {
             error.FileNotFound => continue,
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -152,7 +165,12 @@ pub fn load(arena: Allocator, io: std.Io, paths: []const []const u8) Allocator.E
         };
         builder.apply(arena, text, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooManyRunners => try problem(arena, &problems, "checks: error: {s} has more than {d} runners", .{ path, RUNNERS_MAX }),
+            error.TooManyRunners => try problem(
+                arena,
+                &problems,
+                "checks: error: {s} has more than {d} runners",
+                .{ path, RUNNERS_MAX },
+            ),
             else => try problem(arena, &problems, INVALID, .{path}),
         };
     }
@@ -162,7 +180,12 @@ pub fn load(arena: Allocator, io: std.Io, paths: []const []const u8) Allocator.E
 /// The line of a config file that is not valid JSON5 or not UTF-8.
 pub const INVALID = "checks: error: {s} is not valid JSON";
 
-fn problem(arena: Allocator, problems: *std.ArrayList(u8), comptime format: []const u8, args: anytype) Allocator.Error!void {
+fn problem(
+    arena: Allocator,
+    problems: *std.ArrayList(u8),
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!void {
     if (problems.items.len > 0) try problems.append(arena, '\n');
     try problems.print(arena, format, args);
 }
@@ -170,7 +193,12 @@ fn problem(arena: Allocator, problems: *std.ArrayList(u8), comptime format: []co
 /// The command of runner `r` for `items` (packages or scripts) and `names` (the test name
 /// filter): its env pairs, then its run words, `{args}` as one word per item and `{names}` as the
 /// names comma-joined. A first word without `/` or `=` stays bare; the others are shell-quoted.
-pub fn words(arena: Allocator, r: *const Runner, items: []const []const u8, names: []const []const u8) Allocator.Error![]const u8 {
+pub fn words(
+    arena: Allocator,
+    r: *const Runner,
+    items: []const []const u8,
+    names: []const []const u8,
+) Allocator.Error![]const u8 {
     var command: std.ArrayList(u8) = .empty;
     const joined = try std.mem.join(arena, ",", names);
     for (r.env) |pair| {
@@ -203,7 +231,11 @@ pub fn package_name(dirs: []const []const u8, x: []const u8) []const u8 {
         if (std.mem.find(u8, dirs[0], "{arg}")) |at| {
             const prefix = dirs[0][0..at];
             const after = dirs[0][at + "{arg}".len ..];
-            if (prefix.len > 0 and after.len == 0 and s.len > prefix.len and std.mem.startsWith(u8, s, prefix)) s = s[prefix.len..];
+            if (prefix.len > 0 and after.len == 0 and s.len > prefix.len and std.mem.startsWith(
+                u8,
+                s,
+                prefix,
+            )) s = s[prefix.len..];
         }
     }
     return s;
@@ -231,14 +263,26 @@ pub fn runner_of(arena: Allocator, config: Config, command: []const u8) Allocato
         const base = try words(arena, r, &.{}, &.{});
         if (base.len == 0) continue;
         if (!std.mem.eql(u8, command, base)) {
-            if (!std.mem.startsWith(u8, command, base) or command.len <= base.len or command[base.len] != ' ') continue;
+            if (!std.mem.startsWith(
+                u8,
+                command,
+                base,
+            ) or command.len <= base.len or command[base.len] != ' ') continue;
         }
         var items: std.ArrayList([]const u8) = .empty;
-        var it = std.mem.tokenizeAny(u8, command[@min(base.len + 1, command.len)..], &std.ascii.whitespace);
+        var it = std.mem.tokenizeAny(
+            u8,
+            command[@min(base.len + 1, command.len)..],
+            &std.ascii.whitespace,
+        );
         while (it.next()) |word| {
             if (word[0] == '-') return null;
             for (word) |c| {
-                if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_./,:+-", c) == null) return null;
+                if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(
+                    u8,
+                    "_./,:+-",
+                    c,
+                ) == null) return null;
             }
             try items.append(arena, word);
         }
@@ -276,7 +320,10 @@ fn env_of(arena: Allocator, env: Value) Allocator.Error![]const Env {
     assert(env == .object);
     var out: std.ArrayList(Env) = .empty;
     var it = env.object.iterator();
-    while (it.next()) |entry| try out.append(arena, .{ .key = entry.key_ptr.*, .value = string_of(entry.value_ptr.*) });
+    while (it.next()) |entry| try out.append(
+        arena,
+        .{ .key = entry.key_ptr.*, .value = string_of(entry.value_ptr.*) },
+    );
     return out.items;
 }
 
@@ -314,7 +361,10 @@ test "checks config: a runner without run is none, and a bad text is an error th
     try builder.apply(arena, "{runners: [{id: 'tests', format: 'tap'}]}", null);
     try std.testing.expectEqual(@as(?*const Runner, null), builder.config().runner("tests"));
     var diagnostics: json5.Diagnostics = .{};
-    try std.testing.expectError(error.UnexpectedToken, builder.apply(arena, "{gate: ['a']}\n x", &diagnostics));
+    try std.testing.expectError(
+        error.UnexpectedToken,
+        builder.apply(arena, "{gate: ['a']}\n x", &diagnostics),
+    );
     try std.testing.expectEqual(@as(u32, 2), diagnostics.line);
     try std.testing.expectEqual(@as(usize, 0), builder.config().gate.len);
     try std.testing.expectError(error.InvalidUtf8, builder.apply(arena, "{gate: ['\xff']}", null));
@@ -329,9 +379,23 @@ test "checks config: the runner command quotes words, expands {args} and {names}
         .run = &.{ "./test.sh", "{args}", "-run={names}" },
         .env = &.{ .{ .key = "ONLY", .value = "{names}" }, .{ .key = "MODE", .value = "a b" } },
     };
-    try std.testing.expectEqualStrings("MODE='a b' ./test.sh", try words(arena, &.{ .id = "tests", .run = &.{ "./test.sh", "{args}" }, .env = r.env }, &.{}, &.{}));
-    try std.testing.expectEqualStrings("ONLY=t1,t2 MODE='a b' ./test.sh pkg 'it'\\''s' -run=t1,t2", try words(arena, &r, &.{ "pkg", "it's" }, &.{ "t1", "t2" }));
-    try std.testing.expectEqualStrings("x=1", try words(arena, &.{ .id = "tests", .run = &.{"x=1"} }, &.{}, &.{}));
+    try std.testing.expectEqualStrings(
+        "MODE='a b' ./test.sh",
+        try words(
+            arena,
+            &.{ .id = "tests", .run = &.{ "./test.sh", "{args}" }, .env = r.env },
+            &.{},
+            &.{},
+        ),
+    );
+    try std.testing.expectEqualStrings(
+        "ONLY=t1,t2 MODE='a b' ./test.sh pkg 'it'\\''s' -run=t1,t2",
+        try words(arena, &r, &.{ "pkg", "it's" }, &.{ "t1", "t2" }),
+    );
+    try std.testing.expectEqualStrings(
+        "x=1",
+        try words(arena, &.{ .id = "tests", .run = &.{"x=1"} }, &.{}, &.{}),
+    );
     try std.testing.expectEqualStrings("''", try shell_quote(arena, ""));
 }
 
@@ -351,7 +415,10 @@ test "checks config: a steps command is a runner only with plain items" {
     const match = (try runner_of(arena, config, "./test.sh pkg src/a")).?;
     try std.testing.expectEqual(Kind.tests, match.kind);
     try std.testing.expectEqual(@as(usize, 2), match.items.len);
-    try std.testing.expectEqual(@as(usize, 0), (try runner_of(arena, config, "./test.sh")).?.items.len);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        (try runner_of(arena, config, "./test.sh")).?.items.len,
+    );
     try std.testing.expect(try runner_of(arena, config, "./test.sh -v") == null);
     try std.testing.expect(try runner_of(arena, config, "./test.sh a;b") == null);
     try std.testing.expect(try runner_of(arena, config, "./test.shx") == null);
@@ -375,7 +442,10 @@ test "checks config: load skips a missing file and names a file that is not vali
     const missing = try std.fs.path.join(arena, &.{ root, "missing.json" });
     const loaded = try load(arena, io, &.{ good, missing, bad, latin1 });
     try std.testing.expectEqualStrings("make", loaded.config.gate[0]);
-    const want = try arena.print("checks: error: {s} is not valid JSON\nchecks: error: {s} is not valid JSON", .{ bad, latin1 });
+    const want = try arena.print(
+        "checks: error: {s} is not valid JSON\nchecks: error: {s} is not valid JSON",
+        .{ bad, latin1 },
+    );
     try std.testing.expectEqualStrings(want, loaded.problems);
 }
 
@@ -386,14 +456,20 @@ test "checks config: reread reads the files again and keeps the parsers" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "checks.json", .data = "{runners: [{id: 'tests', run: ['one']}]}" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "checks.json", .data = "{runners: [{id: 'tests', run: ['one']}]}" },
+    );
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const path = try std.fs.path.join(arena, &.{ root, "checks.json" });
     const parsers = [_]Parser{.{ .name = "mine", .source = "return {}" }};
     const config: Config = .{ .parsers = &parsers, .io = io, .files = &.{path} };
     const first = try config.reread(arena);
     try std.testing.expectEqualStrings("one", first.runner("tests").?.run[0]);
-    try tmp.dir.writeFile(io, .{ .sub_path = "checks.json", .data = "{runners: [{id: 'tests', run: ['two']}]}" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "checks.json", .data = "{runners: [{id: 'tests', run: ['two']}]}" },
+    );
     const second = try first.reread(arena);
     try std.testing.expectEqualStrings("two", second.runner("tests").?.run[0]);
     try std.testing.expectEqualStrings("return {}", second.parser("mine").?);

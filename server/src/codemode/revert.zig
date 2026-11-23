@@ -116,7 +116,10 @@ pub const Report = struct {
         const groups = [_]struct { label: []const u8, paths: []const []const u8 }{
             .{ .label = "reverted", .paths = report.reverted.items },
             .{ .label = "removed", .paths = report.removed.items },
-            .{ .label = "conflict (changed since this script's change; left as it is)", .paths = report.conflicts.items },
+            .{
+                .label = "conflict (changed since this script's change; left as it is)",
+                .paths = report.conflicts.items,
+            },
             .{ .label = "not revertible (no snapshot)", .paths = report.not_revertible.items },
         };
         for (groups) |group| {
@@ -138,7 +141,11 @@ pub const Report = struct {
 /// Writes `content` to `path`, or removes it when null: "" on success, else the failure.
 pub const Restore = struct {
     context: *anyopaque,
-    put: *const fn (context: *anyopaque, path: []const u8, content: ?[]const u8) LuaFailure![]const u8,
+    put: *const fn (
+        context: *anyopaque,
+        path: []const u8,
+        content: ?[]const u8,
+    ) LuaFailure![]const u8,
 };
 
 /// A call starts. An edit or write keeps its file: the index of its change; another call

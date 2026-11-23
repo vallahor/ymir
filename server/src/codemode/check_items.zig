@@ -99,7 +99,8 @@ fn source_of(l: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, l, lsp)) {
         const e = word_end(l, lsp.len);
         // A name of at least one byte, then the colon.
-        if (e < l.len and l[e] == ' ' and e - lsp.len >= 2 and l[e - 1] == ':') return l[lsp.len .. e - 1];
+        if (e < l.len and l[e] == ' ' and e - lsp.len >= 2 and
+            l[e - 1] == ':') return l[lsp.len .. e - 1];
     }
     const e = word_end(l, 0);
     if (e == 0 or e >= l.len or l[e] != ' ') return null;

@@ -159,7 +159,12 @@ pub const Decoder = struct {
 
     /// Decodes `bytes` and appends the script text to `out`. A shape that is not
     /// `{"code":"...` ends in `.declined`; the end of the string in `.done`.
-    pub fn feed(decoder: *Decoder, gpa: Allocator, out: *std.ArrayList(u8), bytes: []const u8) Allocator.Error!void {
+    pub fn feed(
+        decoder: *Decoder,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        bytes: []const u8,
+    ) Allocator.Error!void {
         var index: usize = 0;
         while (index < bytes.len) {
             switch (decoder.state) {
@@ -174,7 +179,8 @@ pub const Decoder = struct {
             index += 1;
             const space = c == ' ' or c == '\n' or c == '\r' or c == '\t';
             switch (decoder.state) {
-                .object => decoder.state = if (space) .object else if (c == '{') .key else .declined,
+                .object => decoder.state =
+                    if (space) .object else if (c == '{') .key else .declined,
                 .key => decoder.state = if (space) .key else if (c == '"') .key_text else .declined,
                 .key_text => {
                     if (c == '"') {
@@ -187,7 +193,8 @@ pub const Decoder = struct {
                         decoder.key_len += 1;
                     }
                 },
-                .colon => decoder.state = if (space) .colon else if (c == ':') .value else .declined,
+                .colon => decoder.state =
+                    if (space) .colon else if (c == ':') .value else .declined,
                 .value => decoder.state = if (space) .value else if (c == '"') .code else .declined,
                 .code, .done, .declined => unreachable,
             }
@@ -196,7 +203,13 @@ pub const Decoder = struct {
 
     /// The string bytes from `start`: plain bytes go out as they are, an escape is decoded
     /// when all of it arrived, else held. The index after the bytes used.
-    fn code_bytes(decoder: *Decoder, gpa: Allocator, out: *std.ArrayList(u8), bytes: []const u8, start: usize) Allocator.Error!usize {
+    fn code_bytes(
+        decoder: *Decoder,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        bytes: []const u8,
+        start: usize,
+    ) Allocator.Error!usize {
         assert(decoder.state == .code);
         var index = start;
         if (decoder.held_len > 0) {
@@ -254,7 +267,12 @@ pub const Decoder = struct {
     const Escape = union(enum) { used: u32, partial, bad };
 
     /// One escape at the start of `text` (`text[0]` is the backslash).
-    fn escape(decoder: *Decoder, gpa: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!Escape {
+    fn escape(
+        decoder: *Decoder,
+        gpa: Allocator,
+        out: *std.ArrayList(u8),
+        text: []const u8,
+    ) Allocator.Error!Escape {
         _ = decoder;
         assert(text.len > 0 and text[0] == '\\');
         if (text.len < 2) return .partial;
@@ -697,7 +715,15 @@ test "codemode stream: the code string decodes in any pieces, escapes held until
 }
 
 test "codemode stream: another shape gives no early start" {
-    for ([_][]const u8{ "{\"other\":1,\"code\":\"x\"}", "[\"code\"]", "{\"code\":1}", "{\"code\":\"\\q\"}", "{\"code\":\"\\udc00\"}" }) |args| {
+    for (
+        [_][]const u8{
+            "{\"other\":1,\"code\":\"x\"}",
+            "[\"code\"]",
+            "{\"code\":1}",
+            "{\"code\":\"\\q\"}",
+            "{\"code\":\"\\udc00\"}",
+        },
+    ) |args| {
         const got = try decode_in_pieces(args, 1);
         defer testing.allocator.free(got.code);
         try testing.expectEqual(Decoder.State.declined, got.state);

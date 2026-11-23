@@ -98,7 +98,9 @@ pub fn long_closers(gpa: Allocator, arena: Allocator, code: []const u8) Allocato
         var ends: [2]usize = .{ slip.end, 0 };
         var count: usize = 1;
         // ]==} or ]==): the last ] left out, or typed as } or ).
-        if (s[slip.end - 1] != ']' and slip.end < s.len and (s[slip.end] == '}' or s[slip.end] == ')')) {
+        if (s[slip.end - 1] != ']' and slip.end < s.len and
+            (s[slip.end] == '}' or s[slip.end] == ')'))
+        {
             ends[1] = slip.end + 1;
             count = 2;
         }
@@ -107,10 +109,27 @@ pub fn long_closers(gpa: Allocator, arena: Allocator, code: []const u8) Allocato
         while (k > 0) {
             k -= 1;
             const end = ends[k];
-            const step = try scratch.print("line {d}: {s} read as {s}, the end of the [{s}[ string of line {d}", .{ hint.line_at(s, slip.start), s[slip.start..end], closer, eq, hint.line_at(s, open.open) });
-            const note = if (at.note.len == 0) step else try std.mem.concat(scratch, u8, &.{ at.note, "; ", step });
+            const step = try scratch.print(
+                "line {d}: {s} read as {s}, the end of the [{s}[ string of line {d}",
+                .{
+                    hint.line_at(s, slip.start),
+                    s[slip.start..end],
+                    closer,
+                    eq,
+                    hint.line_at(s, open.open),
+                },
+            );
+            const note = if (at.note.len == 0) step else try std.mem.concat(
+                scratch,
+                u8,
+                &.{ at.note, "; ", step },
+            );
             assert(top < stack.len);
-            stack[top] = .{ .source = try std.mem.concat(scratch, u8, &.{ s[0..slip.start], closer, s[end..] }), .note = note, .depth = at.depth + 1 };
+            stack[top] = .{
+                .source = try std.mem.concat(scratch, u8, &.{ s[0..slip.start], closer, s[end..] }),
+                .note = note,
+                .depth = at.depth + 1,
+            };
             top += 1;
         }
     }
@@ -125,7 +144,11 @@ fn parse_of(gpa: Allocator, source: []const u8) Allocator.Error!Parse {
     parser.init(gpa);
     defer parser.deinit();
     if (try parser.parse(source, .{})) return .ok;
-    if (std.mem.find(u8, parser.err().message, "unfinished long string") != null) return .unfinished_long;
+    if (std.mem.find(
+        u8,
+        parser.err().message,
+        "unfinished long string",
+    ) != null) return .unfinished_long;
     return .other;
 }
 
@@ -151,7 +174,13 @@ fn long_end(s: []const u8, from: usize, level: usize) usize {
 }
 
 /// Repairs the short string that opens at `start` and gives the index after it.
-fn short_string(arena: Allocator, code: []const u8, start: usize, out: *std.ArrayList(u8), copied: *usize) Allocator.Error!usize {
+fn short_string(
+    arena: Allocator,
+    code: []const u8,
+    start: usize,
+    out: *std.ArrayList(u8),
+    copied: *usize,
+) Allocator.Error!usize {
     const quote = code[start];
     assert(quote == '\'' or quote == '"');
     var i = start + 1;
@@ -162,7 +191,9 @@ fn short_string(arena: Allocator, code: []const u8, start: usize, out: *std.Arra
             if (std.mem.findScalarPos(u8, code, i, quote) == null) break;
             try insert_backslash(arena, code, i, out, copied);
             // \r\n and \n\r are one line break.
-            const pair = i + 1 < code.len and (code[i + 1] == '\n' or code[i + 1] == '\r') and code[i + 1] != c;
+            const pair =
+                i + 1 < code.len and (code[i + 1] == '\n' or code[i + 1] == '\r') and
+                code[i + 1] != c;
             i += if (pair) 2 else 1;
             continue;
         }
@@ -171,7 +202,9 @@ fn short_string(arena: Allocator, code: []const u8, start: usize, out: *std.Arra
             continue;
         }
         const e = code[i + 1];
-        const hex = e == 'x' and i + 3 < code.len and std.ascii.isHex(code[i + 2]) and std.ascii.isHex(code[i + 3]);
+        const hex = e == 'x' and i + 3 < code.len and std.ascii.isHex(
+            code[i + 2],
+        ) and std.ascii.isHex(code[i + 3]);
         const unicode = e == 'u' and i + 2 < code.len and code[i + 2] == '{';
         const valid = std.mem.findScalar(u8, VALID_ESCAPES, e) != null or hex or unicode;
         if (!valid) try insert_backslash(arena, code, i, out, copied);
@@ -182,7 +215,13 @@ fn short_string(arena: Allocator, code: []const u8, start: usize, out: *std.Arra
     return i;
 }
 
-fn insert_backslash(arena: Allocator, code: []const u8, at: usize, out: *std.ArrayList(u8), copied: *usize) Allocator.Error!void {
+fn insert_backslash(
+    arena: Allocator,
+    code: []const u8,
+    at: usize,
+    out: *std.ArrayList(u8),
+    copied: *usize,
+) Allocator.Error!void {
     assert(at >= copied.*);
     try out.appendSlice(arena, code[copied.*..at]);
     try out.append(arena, '\\');
@@ -196,17 +235,42 @@ test "codemode repair: the three closer slips of a long string are written at it
     // Another level.
     const level = (try long_closers(testing.allocator, arena, "local s=[=[x]==]\nreturn s")).?;
     try testing.expectEqualStrings("local s=[=[x]=]\nreturn s", level.source);
-    try testing.expectEqualStrings("line 1: ]==] read as ]=], the end of the [=[ string of line 1", level.note);
+    try testing.expectEqualStrings(
+        "line 1: ]==] read as ]=], the end of the [=[ string of line 1",
+        level.note,
+    );
     // The first ] left out.
-    const first = (try long_closers(testing.allocator, arena, "local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s")).?;
-    try testing.expectEqualStrings("line 2: =] read as ]=], the end of the [=[ string of line 1", first.note);
+    const first = (try long_closers(
+        testing.allocator,
+        arena,
+        "local s=[=[#!/bin/sh\nexit \"$fail\"=]\nreturn s",
+    )).?;
+    try testing.expectEqualStrings(
+        "line 2: =] read as ]=], the end of the [=[ string of line 1",
+        first.note,
+    );
     // The last ] left out before }: the } is the closer's, as only that way parses.
-    const last = (try long_closers(testing.allocator, arena, "local t={s=[==[a.md]==},n=1}\nreturn t.s")).?;
+    const last = (try long_closers(
+        testing.allocator,
+        arena,
+        "local t={s=[==[a.md]==},n=1}\nreturn t.s",
+    )).?;
     try testing.expectEqualStrings("local t={s=[==[a.md]==],n=1}\nreturn t.s", last.source);
-    try testing.expectEqualStrings("line 1: ]==} read as ]==], the end of the [==[ string of line 1", last.note);
+    try testing.expectEqualStrings(
+        "line 1: ]==} read as ]==], the end of the [==[ string of line 1",
+        last.note,
+    );
     // Each string of the source, in turn.
-    const two = (try long_closers(testing.allocator, arena, "local a=[===[x]=]\nlocal b=[===[y]=]\nreturn a..b")).?;
-    try testing.expectEqualStrings("line 1: ]=] read as ]===], the end of the [===[ string of line 1; line 2: ]=] read as ]===], the end of the [===[ string of line 2", two.note);
+    const two = (try long_closers(
+        testing.allocator,
+        arena,
+        "local a=[===[x]=]\nlocal b=[===[y]=]\nreturn a..b",
+    )).?;
+    try testing.expectEqualStrings(
+        "line 1: ]=] read as ]===], the end of the [===[ string of line 1; line 2: ]=] read as " ++
+            "]===], the end of the [===[ string of line 2",
+        two.note,
+    );
 }
 
 test "codemode repair: no closer repair when it is unsure or the source still fails" {
@@ -214,11 +278,17 @@ test "codemode repair: no closer repair when it is unsure or the source still fa
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // The text opens another long string: that closer may be its own.
-    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[a [==[b]==] c\nreturn s") == null);
+    try testing.expect(
+        try long_closers(testing.allocator, arena, "local s=[=[a [==[b]==] c\nreturn s") == null,
+    );
     // The code ends inside the string with no closer-like token.
-    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[never closed\nreturn s") == null);
+    try testing.expect(
+        try long_closers(testing.allocator, arena, "local s=[=[never closed\nreturn s") == null,
+    );
     // The repaired source does not parse.
-    try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[x=]\nreturn s(") == null);
+    try testing.expect(
+        try long_closers(testing.allocator, arena, "local s=[=[x=]\nreturn s(") == null,
+    );
     // A source that parses needs no repair.
     try testing.expect(try long_closers(testing.allocator, arena, "local s=[=[x]=]") == null);
 }
@@ -238,17 +308,32 @@ test "codemode repair: a backslash before no Lua escape is doubled" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("text(\"close\\\\(&.*db\")", try escapes(arena, "text(\"close\\(&.*db\")"));
-    try testing.expectEqualStrings("local p='é\\\\q雪';text(p)", try escapes(arena, "local p='é\\q雪';text(p)"));
+    try testing.expectEqualStrings(
+        "text(\"close\\\\(&.*db\")",
+        try escapes(arena, "text(\"close\\(&.*db\")"),
+    );
+    try testing.expectEqualStrings(
+        "local p='é\\\\q雪';text(p)",
+        try escapes(arena, "local p='é\\q雪';text(p)"),
+    );
 }
 
 test "codemode repair: a raw line break in a closed quoted string gets a backslash" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("local p=\"first\\\n雪\";text(p)", try escapes(arena, "local p=\"first\n雪\";text(p)"));
-    try testing.expectEqualStrings("local p=\"a\\\r\nb\"", try escapes(arena, "local p=\"a\r\nb\""));
-    try testing.expectEqualStrings("local p=\"\\\\q\";local s=\"a\\\nb\";text(p,s)", try escapes(arena, "local p=\"\\q\";local s=\"a\nb\";text(p,s)"));
+    try testing.expectEqualStrings(
+        "local p=\"first\\\n雪\";text(p)",
+        try escapes(arena, "local p=\"first\n雪\";text(p)"),
+    );
+    try testing.expectEqualStrings(
+        "local p=\"a\\\r\nb\"",
+        try escapes(arena, "local p=\"a\r\nb\""),
+    );
+    try testing.expectEqualStrings(
+        "local p=\"\\\\q\";local s=\"a\\\nb\";text(p,s)",
+        try escapes(arena, "local p=\"\\q\";local s=\"a\nb\";text(p,s)"),
+    );
 }
 
 test "codemode repair: valid escapes, long strings, comments and an unfinished string stay" {

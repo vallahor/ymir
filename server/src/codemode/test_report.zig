@@ -106,7 +106,8 @@ pub const Kind = checks_config.Kind;
 /// The cause of a run that ended with no exit because its time limit passed.
 pub const TIMED_OUT = "timed out (the run's time limit passed)";
 /// The cause of a run that ended with no exit for another reason.
-pub const INTERRUPTED = "interrupted (cancelled by the user or a steer, or the run ended before its exit was written)";
+pub const INTERRUPTED = "interrupted (cancelled by the user or a steer, or the run ended before " ++
+    "its exit was written)";
 /// The output bytes a failure with no test result keeps.
 pub const TAIL_BYTES_MAX: u32 = 1500;
 /// The bytes of the output line a failure with no test result quotes.
@@ -116,11 +117,22 @@ const QUOTE_BYTES_MAX: u32 = 300;
 /// after the kind, with the exit (`exit_code` -1: none) and the output's first line. A run
 /// that did not run to its own end (`cause`, or a not-started or killed exit) also gets
 /// `not_ran`: why, its command and its last lines.
-pub fn without_result(arena: Allocator, report: Report, kind: Kind, exit_code: i64, cause_given: []const u8, command: []const u8, output: []const u8) Allocator.Error!Report {
+pub fn without_result(
+    arena: Allocator,
+    report: Report,
+    kind: Kind,
+    exit_code: i64,
+    cause_given: []const u8,
+    command: []const u8,
+    output: []const u8,
+) Allocator.Error!Report {
     assert(exit_code != 0);
     const tail = output[output.len -| TAIL_BYTES_MAX..];
     var message: std.ArrayList(u8) = .empty;
-    if (exit_code < 0) try message.appendSlice(arena, "no exit (timeout or cancel)") else try message.print(arena, "exit {d}", .{exit_code});
+    if (exit_code < 0) try message.appendSlice(
+        arena,
+        "no exit (timeout or cancel)",
+    ) else try message.print(arena, "exit {d}", .{exit_code});
     var lines = std.mem.splitScalar(u8, tail, '\n');
     while (lines.next()) |line| {
         const t = std.mem.trim(u8, line, " \t\r");
@@ -130,7 +142,11 @@ pub fn without_result(arena: Allocator, report: Report, kind: Kind, exit_code: i
     }
     var cause = cause_given;
     if (cause.len == 0 and exit_code > 0) {
-        if (try outcome.exit_cause(arena, @intCast(@min(exit_code, std.math.maxInt(u32))), output)) |found| cause = found.report;
+        if (try outcome.exit_cause(
+            arena,
+            @intCast(@min(exit_code, std.math.maxInt(u32))),
+            output,
+        )) |found| cause = found.report;
     }
     var result = report;
     if (cause.len > 0) {
@@ -143,7 +159,11 @@ pub fn without_result(arena: Allocator, report: Report, kind: Kind, exit_code: i
             var all: std.ArrayList([]const u8) = .empty;
             var it = std.mem.splitScalar(u8, trimmed, '\n');
             while (it.next()) |line| try all.append(arena, line);
-            for (all.items[all.items.len -| outcome.NOT_RAN_LINES..]) |line| try not_ran.print(arena, "\n  {s}", .{line});
+            for (all.items[all.items.len -| outcome.NOT_RAN_LINES..]) |line| try not_ran.print(
+                arena,
+                "\n  {s}",
+                .{line},
+            );
         }
         result.not_ran = not_ran.items;
         message.clearRetainingCapacity();
@@ -229,7 +249,10 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
         if (in_yaml) {
             const index = current orelse continue;
             const f = &failures.items[index];
-            if (f.log_excerpt.len < TAP_EXCERPT_MAX) f.log_excerpt = try arena.print("{s}\n{s}", .{ f.log_excerpt, s });
+            if (f.log_excerpt.len < TAP_EXCERPT_MAX) f.log_excerpt = try arena.print(
+                "{s}\n{s}",
+                .{ f.log_excerpt, s },
+            );
             const indent = s.len - t.len;
             if (block) |key_indent| {
                 if (t.len == 0 or indent > key_indent) {
@@ -243,7 +266,11 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
             block, block_message = .{ null, false };
             const colon = std.mem.findScalar(u8, t, ':');
             const key = t[0 .. colon orelse t.len];
-            const val = std.mem.trim(u8, std.mem.trim(u8, if (colon) |c| t[c + 1 ..] else "", WHITESPACE), "'\"");
+            const val = std.mem.trim(
+                u8,
+                std.mem.trim(u8, if (colon) |c| t[c + 1 ..] else "", WHITESPACE),
+                "'\"",
+            );
             const field = std.meta.stringToEnum(TapField, key);
             const is_message = field == .message or field == .@"error";
             if (std.mem.startsWith(u8, val, "|") or std.mem.startsWith(u8, val, ">")) {
@@ -341,7 +368,10 @@ pub fn parse_junit(arena: Allocator, text: []const u8) Allocator.Error!Report {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
             const failures = try arena.alloc(Failure, 1);
-            failures[0] = .{ .name = "junit", .message = try arena.print("the JUnit report is not XML: {s}", .{@errorName(e)}) };
+            failures[0] = .{
+                .name = "junit",
+                .message = try arena.print("the JUnit report is not XML: {s}", .{@errorName(e)}),
+            };
             return .{ .failed = 1, .failures = failures };
         },
     };
@@ -374,7 +404,11 @@ const Junit = struct {
         while (i < text.len) {
             if (text[i] != '<') {
                 const end = std.mem.findScalarPos(u8, text, i, '<') orelse text.len;
-                if (j.failure_depth > 0 and depth == j.failure_depth) try decode_into(j.arena, &j.body, text[i..end]);
+                if (j.failure_depth > 0 and depth == j.failure_depth) try decode_into(
+                    j.arena,
+                    &j.body,
+                    text[i..end],
+                );
                 i = end;
                 continue;
             }
@@ -384,19 +418,30 @@ const Junit = struct {
             } else if (std.mem.startsWith(u8, rest, "<![CDATA[")) {
                 const end = std.mem.find(u8, rest[9..], "]]>") orelse return error.UnexpectedEof;
                 // A CDATA body comes unboxed, as is.
-                if (j.failure_depth > 0 and depth == j.failure_depth) try j.body.appendSlice(j.arena, rest[9..][0..end]);
+                if (j.failure_depth > 0 and depth == j.failure_depth) try j.body.appendSlice(
+                    j.arena,
+                    rest[9..][0..end],
+                );
                 i += 9 + end + 3;
             } else if (std.mem.startsWith(u8, rest, "<?")) {
                 i += 2 + (std.mem.find(u8, rest[2..], "?>") orelse return error.UnexpectedEof) + 2;
             } else if (std.mem.startsWith(u8, rest, "<!")) {
-                i += 2 + (std.mem.findScalar(u8, rest[2..], '>') orelse return error.UnexpectedEof) + 1;
+                i += 2 + (std.mem.findScalar(
+                    u8,
+                    rest[2..],
+                    '>',
+                ) orelse return error.UnexpectedEof) + 1;
             } else if (std.mem.startsWith(u8, rest, "</")) {
                 const name_end = name_end_of(text, i + 2);
                 const name = text[i + 2 .. name_end];
                 var k = skip_space(text, name_end);
                 if (k >= text.len) return error.UnexpectedEof;
                 if (text[k] != '>') return error.InvalidToken;
-                if (depth == 0 or !std.mem.eql(u8, stack[depth - 1], name)) return error.MismatchedClosingTag;
+                if (depth == 0 or !std.mem.eql(
+                    u8,
+                    stack[depth - 1],
+                    name,
+                )) return error.MismatchedClosingTag;
                 try j.close(depth, name);
                 depth -= 1;
                 k += 1;
@@ -428,7 +473,12 @@ const Junit = struct {
                     if (k >= text.len) return error.UnexpectedEof;
                     const quote = text[k];
                     if (quote != '"' and quote != '\'') return error.InvalidToken;
-                    const value_end = std.mem.findScalarPos(u8, text, k + 1, quote) orelse return error.UnexpectedEof;
+                    const value_end = std.mem.findScalarPos(
+                        u8,
+                        text,
+                        k + 1,
+                        quote,
+                    ) orelse return error.UnexpectedEof;
                     var decoded: std.ArrayList(u8) = .empty;
                     try decode_into(j.arena, &decoded, text[k + 1 .. value_end]);
                     try attributes.append(j.arena, .{ .key = key, .value = decoded.items });
@@ -450,14 +500,24 @@ const Junit = struct {
         if (roots == 0) return error.NoRootElement;
     }
 
-    fn open(j: *Junit, depth: usize, name: []const u8, attributes: []const Attribute) Allocator.Error!void {
+    fn open(
+        j: *Junit,
+        depth: usize,
+        name: []const u8,
+        attributes: []const Attribute,
+    ) Allocator.Error!void {
         const element = std.meta.stringToEnum(JunitElement, name);
         // scan returns TooDeep before a depth past XML_DEPTH_MAX, so the depth fits u32
         assert(depth <= XML_DEPTH_MAX);
         const depth_u32: u32 = @intCast(depth);
         if (j.case_depth == 0) {
             if (element != .testcase) return;
-            j.case_depth, j.case_attributes, j.bad, j.skipped = .{ depth_u32, attributes, false, false };
+            j.case_depth, j.case_attributes, j.bad, j.skipped = .{
+                depth_u32,
+                attributes,
+                false,
+                false,
+            };
             return;
         }
         // The first failure or error ends the reading of a testcase's children.
@@ -484,7 +544,11 @@ const Junit = struct {
             var f = j.failure;
             const body = std.mem.trim(u8, j.body.items, WHITESPACE);
             f.log_excerpt = body[0..@min(body.len, JUNIT_EXCERPT_MAX)];
-            if (f.message.len == 0) f.message = f.log_excerpt[0 .. std.mem.findScalar(u8, f.log_excerpt, '\n') orelse f.log_excerpt.len];
+            if (f.message.len == 0) f.message = f.log_excerpt[0 .. std.mem.findScalar(
+                u8,
+                f.log_excerpt,
+                '\n',
+            ) orelse f.log_excerpt.len];
             if (f.path.len == 0) {
                 var lines = std.mem.splitScalar(u8, f.log_excerpt, '\n');
                 while (lines.next()) |l| {
@@ -496,7 +560,10 @@ const Junit = struct {
             if (j.failures.items.len < FAILURES_MAX) try j.failures.append(j.arena, f);
             return;
         }
-        if (j.case_depth > 0 and depth == j.case_depth and std.meta.stringToEnum(JunitElement, name) == .testcase) {
+        if (j.case_depth > 0 and depth == j.case_depth and std.meta.stringToEnum(
+            JunitElement,
+            name,
+        ) == .testcase) {
             j.case_depth = 0;
             if (j.skipped) {
                 j.report.skipped +|= 1;
@@ -554,7 +621,11 @@ fn decode_into(arena: Allocator, out: *std.ArrayList(u8), s: []const u8) Allocat
             continue;
         }
         if (entity.len > 1 and entity[0] == '#') {
-            const code = if (entity[1] == 'x' or entity[1] == 'X') std.fmt.parseInt(u21, entity[2..], 16) else std.fmt.parseInt(u21, entity[1..], 10);
+            const code = if (entity[1] == 'x' or entity[1] == 'X') std.fmt.parseInt(
+                u21,
+                entity[2..],
+                16,
+            ) else std.fmt.parseInt(u21, entity[1..], 10);
             if (code) |cp| {
                 var buffer: [4]u8 = undefined;
                 if (std.unicode.utf8Encode(cp, &buffer)) |n| {
@@ -600,11 +671,18 @@ pub fn parse_headless(arena: Allocator, text: []const u8) Allocator.Error!Report
             const of = std.mem.find(u8, rest, " of ");
             if (of != null and std.mem.endsWith(u8, rest, "scripts")) {
                 const passed = std.fmt.parseInt(i64, rest[0..of.?], 10) catch 0;
-                const total = std.fmt.parseInt(i64, trim_suffix(rest[of.? + 4 ..], " scripts"), 10) catch 0;
+                const total = std.fmt.parseInt(
+                    i64,
+                    trim_suffix(rest[of.? + 4 ..], " scripts"),
+                    10,
+                ) catch 0;
                 report.passed = std.math.cast(u32, @max(passed, 0)) orelse 0;
                 report.failed = std.math.cast(u32, @max(total - passed, 0)) orelse 0;
             } else if (scripts.items.len < FAILURES_MAX) {
-                try scripts.append(arena, .{ .script = std.mem.trim(u8, rest, WHITESPACE), .ok = true });
+                try scripts.append(
+                    arena,
+                    .{ .script = std.mem.trim(u8, rest, WHITESPACE), .ok = true },
+                );
             }
             continue;
         }
@@ -672,7 +750,13 @@ fn failure_of(line: []const u8) ?Failure {
     if (parse_line(line)) |d| {
         return switch (d.severity) {
             .note, .warning => null,
-            .@"error", .issue => .{ .name = d.path, .path = d.path, .line = d.line, .message = d.message, .log_excerpt = line },
+            .@"error", .issue => .{
+                .name = d.path,
+                .path = d.path,
+                .line = d.line,
+                .message = d.message,
+                .log_excerpt = line,
+            },
         };
     }
     return fail_line(line);
@@ -731,19 +815,38 @@ pub fn parse_line(raw_line: []const u8) ?Diagnostic {
             break;
         }
     }
-    if (path.len == 0 or std.mem.find(u8, path, "://") != null or std.mem.findAny(u8, path, " \t") != null) return null;
+    if (path.len == 0 or std.mem.find(u8, path, "://") != null or std.mem.findAny(
+        u8,
+        path,
+        " \t",
+    ) != null) return null;
     if (std.mem.findAny(u8, path, "./") == null) return null;
     rest = std.mem.trimStart(u8, rest, ": ");
     const head = rest[0..@min(rest.len, 16)];
-    const severity: Severity = if (starts_ignore_case(head, "error") or starts_ignore_case(head, "syntax error") or starts_ignore_case(head, "fatal"))
+    const severity: Severity = if (starts_ignore_case(head, "error") or starts_ignore_case(
+        head,
+        "syntax error",
+    ) or starts_ignore_case(head, "fatal"))
         .@"error"
     else if (starts_ignore_case(head, "warning"))
         .warning
-    else if (starts_ignore_case(head, "note") or starts_ignore_case(head, "info") or starts_ignore_case(head, "hint"))
+    else if (starts_ignore_case(head, "note") or starts_ignore_case(
+        head,
+        "info",
+    ) or starts_ignore_case(head, "hint"))
         .note
     else
         .issue;
-    for ([_][]const u8{ "Syntax Error:", "syntax error:", "Error:", "error:", "Warning:", "warning:" }) |prefix| {
+    for (
+        [_][]const u8{
+            "Syntax Error:",
+            "syntax error:",
+            "Error:",
+            "error:",
+            "Warning:",
+            "warning:",
+        },
+    ) |prefix| {
         if (std.mem.startsWith(u8, rest, prefix)) {
             rest = std.mem.trim(u8, rest[prefix.len..], " \t");
             break;
@@ -770,13 +873,27 @@ fn digits(s: []const u8, at: usize) Digits {
 
 /// The short text of a report: the summary line, then at most `count` failures in fx2 (the
 /// ones without a file as `name: message` lines, then rows per file).
-pub fn report_text(arena: Allocator, report: Report, ok: bool, kind: Kind, exit_code: i64, count: u32) Allocator.Error![]const u8 {
+pub fn report_text(
+    arena: Allocator,
+    report: Report,
+    ok: bool,
+    kind: Kind,
+    exit_code: i64,
+    count: u32,
+) Allocator.Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     write_report(&out.writer, report, ok, kind, exit_code, count) catch return error.OutOfMemory;
     return out.written();
 }
 
-fn write_report(w: *Writer, report: Report, ok: bool, kind: Kind, exit_code: i64, count: u32) Writer.Error!void {
+fn write_report(
+    w: *Writer,
+    report: Report,
+    ok: bool,
+    kind: Kind,
+    exit_code: i64,
+    count: u32,
+) Writer.Error!void {
     const noun = switch (kind) {
         .tests => "tests",
         .headless => "scripts",
@@ -787,28 +904,43 @@ fn write_report(w: *Writer, report: Report, ok: bool, kind: Kind, exit_code: i64
         try w.writeAll("ok");
         var separator: []const u8 = " ";
         if (report.passed > 0 or (report.ok_uncounted == 0 and report.cached == 0)) {
-            try w.print(" {d} {s}", .{ report.passed, if (report.passed == 1) noun[0 .. noun.len - 1] else noun });
+            try w.print(
+                " {d} {s}",
+                .{ report.passed, if (report.passed == 1) noun[0 .. noun.len - 1] else noun },
+            );
             separator = ", ";
         }
         if (report.ok_uncounted > 0) {
             // The runner printed no count: the text names the packages and says that they ran.
             if (report.uncounted_items.len == report.ok_uncounted) {
                 try w.writeAll(separator);
-                for (report.uncounted_items, 0..) |item, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", item });
+                for (report.uncounted_items, 0..) |item, i| try w.print(
+                    "{s}{s}",
+                    .{ if (i > 0) ", " else "", item },
+                );
                 try w.writeAll(" ran and passed (no test count printed)");
             } else {
-                try w.print("{s}{d} package{s} ran and passed (no test count printed)", .{ separator, report.ok_uncounted, if (report.ok_uncounted == 1) "" else "s" });
+                try w.print(
+                    "{s}{d} package{s} ran and passed (no test count printed)",
+                    .{ separator, report.ok_uncounted, if (report.ok_uncounted == 1) "" else "s" },
+                );
             }
             separator = ", ";
         }
-        if (report.cached > 0) try w.print("{s}{d} cached (passed before with these same files; not run again)", .{ separator, report.cached });
+        if (report.cached > 0) try w.print(
+            "{s}{d} cached (passed before with these same files; not run again)",
+            .{ separator, report.cached },
+        );
     } else if (report.not_ran.len > 0) {
         try w.print("FAIL: the {s} did not run: {s}", .{ noun, report.not_ran });
         return;
     } else if (none_ran(report)) {
         try w.print("FAIL 0 {s} ran", .{noun});
     } else {
-        try w.print("FAIL {d} of {d} {s}", .{ report.failed, report.passed +| report.failed, noun });
+        try w.print(
+            "FAIL {d} of {d} {s}",
+            .{ report.failed, report.passed +| report.failed, noun },
+        );
         if (report.timed_out) {
             try w.writeAll(" (timed out)");
         } else if (exit_code != 0 and report.failed == 0) {
@@ -819,8 +951,14 @@ fn write_report(w: *Writer, report: Report, ok: bool, kind: Kind, exit_code: i64
     for (report.leaks) |l| {
         if (l.after_crash) crash_leaks += 1;
     }
-    if (report.leaks.len > crash_leaks) try w.print(", {d} memory problems (leaks)", .{report.leaks.len - crash_leaks});
-    if (crash_leaks > 0) try w.print(", {d} leak{s} after a crash (its consequence: the crash skipped the frees)", .{ crash_leaks, if (crash_leaks == 1) "" else "s" });
+    if (report.leaks.len > crash_leaks) try w.print(
+        ", {d} memory problems (leaks)",
+        .{report.leaks.len - crash_leaks},
+    );
+    if (crash_leaks > 0) try w.print(
+        ", {d} leak{s} after a crash (its consequence: the crash skipped the frees)",
+        .{ crash_leaks, if (crash_leaks == 1) "" else "s" },
+    );
     // A pass that says nothing of memory would send the agent to the leaks: it says there are none.
     if (ok and report.tracks_leaks and report.leaks.len == 0) try w.writeAll(", 0 leaks");
     const shown = report.failures[0..@min(count, report.failures.len)];
@@ -919,7 +1057,11 @@ test "test_report lines: the parenthesized form gives the line and the column" {
 test "test_report lines: FAIL lines are failures by name; a FAIL with a tab is not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const r = try parse_lines(arena_state.allocator(), "FAIL t1\nmore detail\n--- FAIL: TestX (0.00s)\nFAIL: test_y: boom\nFAIL\tpkg 0.1s\nFAILED x\n");
+    const r = try parse_lines(
+        arena_state.allocator(),
+        "FAIL t1\nmore detail\n--- FAIL: TestX (0.00s)\nFAIL: test_y: boom\nFAIL\tpkg " ++
+            "0.1s\nFAILED x\n",
+    );
     try testing.expectEqual(@as(u32, 3), r.failed);
     try testing.expectEqualStrings("t1", r.failures[0].name);
     try testing.expectEqualStrings("TestX", r.failures[1].name);
@@ -947,14 +1089,40 @@ test "test_report: a failed run with no result is one failure; a not-started one
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const plain = try without_result(arena, .{}, .tests, 2, "", "./t.sh", "\n  precheck failed\nmore\n");
+    const plain = try without_result(
+        arena,
+        .{},
+        .tests,
+        2,
+        "",
+        "./t.sh",
+        "\n  precheck failed\nmore\n",
+    );
     try testing.expectEqual(@as(u32, 1), plain.failed);
     try testing.expectEqualStrings("tests", plain.failures[0].name);
-    try testing.expectEqualStrings("exit 2, no test result: precheck failed", plain.failures[0].message);
+    try testing.expectEqualStrings(
+        "exit 2, no test result: precheck failed",
+        plain.failures[0].message,
+    );
     try testing.expectEqualStrings("", plain.not_ran);
-    const missing = try without_result(arena, .{}, .tests, 127, "", "./t.sh", "bash: ./t.sh: not found\n");
-    try testing.expectEqualStrings("did not run: not started: command not found (exit 127)", missing.failures[0].message);
-    try testing.expectEqualStrings("not started: command not found (exit 127)\ncommand: ./t.sh\nlast output:\n  bash: ./t.sh: not found", missing.not_ran);
+    const missing = try without_result(
+        arena,
+        .{},
+        .tests,
+        127,
+        "",
+        "./t.sh",
+        "bash: ./t.sh: not found\n",
+    );
+    try testing.expectEqualStrings(
+        "did not run: not started: command not found (exit 127)",
+        missing.failures[0].message,
+    );
+    try testing.expectEqualStrings(
+        "not started: command not found (exit 127)\ncommand: ./t.sh\nlast output:\n  bash: " ++
+            "./t.sh: not found",
+        missing.not_ran,
+    );
     const stopped = try without_result(arena, .{}, .headless, -1, TIMED_OUT, "h.sh", "");
     try testing.expectEqualStrings("did not run: " ++ TIMED_OUT, stopped.failures[0].message);
     try testing.expectEqualStrings(TIMED_OUT ++ "\ncommand: h.sh", stopped.not_ran);
@@ -1021,7 +1189,11 @@ test "test_report junit: passes, skips, a failure's attributes, a CDATA body; no
 test "test_report lines: a go diagnostic is a failure; a warning is not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const r = try parse(arena_state.allocator(), .lines, "running\nsrc/a.go:12:3: want 1, got 2\nsrc/a.go:4: warning: unused\nok\n");
+    const r = try parse(
+        arena_state.allocator(),
+        .lines,
+        "running\nsrc/a.go:12:3: want 1, got 2\nsrc/a.go:4: warning: unused\nok\n",
+    );
     try testing.expectEqual(@as(u32, 1), r.failed);
     try testing.expectEqual(@as(u32, 12), r.failures[0].line);
     try testing.expectEqualStrings("want 1, got 2", r.failures[0].message);
@@ -1036,8 +1208,14 @@ test "test_report: real producers' output (node TAP, pytest JUnit, ruff concise)
     try testing.expectEqual(@as(u32, 1), tap.skipped);
     try testing.expectEqual(@as(u32, 1), tap.failed);
     try testing.expectEqualStrings("divides", tap.failures[0].name);
-    try testing.expectEqualStrings("Expected values to be strictly equal:", tap.failures[0].message);
-    try testing.expectEqualStrings("/private/tmp/yw6085/gen/test/math.test.mjs", tap.failures[0].path);
+    try testing.expectEqualStrings(
+        "Expected values to be strictly equal:",
+        tap.failures[0].message,
+    );
+    try testing.expectEqualStrings(
+        "/private/tmp/yw6085/gen/test/math.test.mjs",
+        tap.failures[0].path,
+    );
     try testing.expectEqual(@as(u32, 8), tap.failures[0].line);
     try testing.expect(std.mem.find(u8, tap.failures[0].log_excerpt, "2 !== 3") != null);
     const junit = try parse(arena, .junit, @embedFile("testdata/test_report/pytest_junit.xml"));
@@ -1048,12 +1226,17 @@ test "test_report: real producers' output (node TAP, pytest JUnit, ruff concise)
     try testing.expectEqualStrings("assert 2 == 3", junit.failures[0].message);
     try testing.expectEqualStrings("py/test_calc.py", junit.failures[0].path);
     try testing.expectEqual(@as(u32, 10), junit.failures[0].line);
-    try testing.expect(std.mem.find(u8, junit.failures[0].log_excerpt, ">       assert total == 3") != null);
+    try testing.expect(
+        std.mem.find(u8, junit.failures[0].log_excerpt, ">       assert total == 3") != null,
+    );
     const ruff = try parse(arena, .lines, @embedFile("testdata/test_report/ruff_concise.txt"));
     try testing.expectEqual(@as(u32, 3), ruff.failed);
     try testing.expectEqualStrings("py/lint_me.py", ruff.failures[2].path);
     try testing.expectEqual(@as(u32, 6), ruff.failures[2].line);
-    try testing.expectEqualStrings("F821 Undefined name `undefined_name`", ruff.failures[2].message);
+    try testing.expectEqualStrings(
+        "F821 Undefined name `undefined_name`",
+        ruff.failures[2].message,
+    );
 }
 
 test "test_report headless: failed scripts with their line, step and got; the count line" {
@@ -1081,13 +1264,32 @@ test "test_report text: uncounted and cached packages, leaks, 0 leaks" {
     const arena = arena_state.allocator();
     const items = [_][]const u8{"src/plain"};
     try testing.expectEqualStrings(
-        "ok src/plain ran and passed (no test count printed), 2 cached (passed before with these same files; not run again), 0 leaks",
-        try report_text(arena, .{ .ok_uncounted = 1, .uncounted_items = &items, .cached = 2, .tracks_leaks = true }, true, .tests, 0, FAILURES_SHOWN_MAX),
+        "ok src/plain ran and passed (no test count printed), 2 cached (passed before with " ++
+            "these same files; not run again), 0 leaks",
+        try report_text(
+            arena,
+            .{ .ok_uncounted = 1, .uncounted_items = &items, .cached = 2, .tracks_leaks = true },
+            true,
+            .tests,
+            0,
+            FAILURES_SHOWN_MAX,
+        ),
     );
-    try testing.expectEqualStrings("ok 3 tests, 2 packages ran and passed (no test count printed)", try report_text(arena, .{ .passed = 3, .ok_uncounted = 2 }, true, .tests, 0, FAILURES_SHOWN_MAX));
+    try testing.expectEqualStrings(
+        "ok 3 tests, 2 packages ran and passed (no test count printed)",
+        try report_text(
+            arena,
+            .{ .passed = 3, .ok_uncounted = 2 },
+            true,
+            .tests,
+            0,
+            FAILURES_SHOWN_MAX,
+        ),
+    );
     const leaks = [_]Leak{ .{ .name = "a" }, .{ .name = "b", .after_crash = true } };
     try testing.expectEqualStrings(
-        "FAIL 1 of 1 tests, 1 memory problems (leaks), 1 leak after a crash (its consequence: the crash skipped the frees)",
+        "FAIL 1 of 1 tests, 1 memory problems (leaks), 1 leak after a crash (its consequence: " ++
+            "the crash skipped the frees)",
         try report_text(arena, .{ .failed = 1, .leaks = &leaks }, false, .tests, 1, 0),
     );
 }
@@ -1101,19 +1303,49 @@ test "test_report text: pass, failures by file, not ran and nothing ran" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("ok 1 test", try report_text(arena, .{ .passed = 1 }, true, .tests, 0, FAILURES_SHOWN_MAX));
-    try testing.expectEqualStrings("ok 0 scripts", try report_text(arena, .{}, true, .headless, 0, FAILURES_SHOWN_MAX));
+    try testing.expectEqualStrings(
+        "ok 1 test",
+        try report_text(arena, .{ .passed = 1 }, true, .tests, 0, FAILURES_SHOWN_MAX),
+    );
+    try testing.expectEqualStrings(
+        "ok 0 scripts",
+        try report_text(arena, .{}, true, .headless, 0, FAILURES_SHOWN_MAX),
+    );
     const failures = [_]Failure{
         .{ .name = "t1", .message = "boom\nmore" },
         .{ .name = "a.zig", .path = "a.zig", .line = 3, .message = "bad" },
         .{ .name = "a.zig", .path = "a.zig", .line = 9, .message = "worse" },
     };
     try testing.expectEqualStrings(
-        "FAIL 3 of 5 tests\nshown: 2 of 3 failures\nt1: boom\n\"a.zig\"[1]{line,test,message,code:raw}:\n  3,a.zig,bad,",
-        try report_text(arena, .{ .passed = 2, .failed = 3, .failures = &failures }, false, .tests, 1, 2),
+        "FAIL 3 of 5 tests\nshown: 2 of 3 failures\nt1: " ++
+            "boom\n\"a.zig\"[1]{line,test,message,code:raw}:\n  3,a.zig,bad,",
+        try report_text(
+            arena,
+            .{ .passed = 2, .failed = 3, .failures = &failures },
+            false,
+            .tests,
+            1,
+            2,
+        ),
     );
-    try testing.expectEqualStrings("FAIL 0 of 0 tests (exit 2)", try report_text(arena, .{}, false, .tests, 2, FAILURES_SHOWN_MAX));
-    try testing.expectEqualStrings("FAIL: the tests did not run: timed out", try report_text(arena, .{ .not_ran = "timed out" }, false, .tests, -1, FAILURES_SHOWN_MAX));
+    try testing.expectEqualStrings(
+        "FAIL 0 of 0 tests (exit 2)",
+        try report_text(arena, .{}, false, .tests, 2, FAILURES_SHOWN_MAX),
+    );
+    try testing.expectEqualStrings(
+        "FAIL: the tests did not run: timed out",
+        try report_text(arena, .{ .not_ran = "timed out" }, false, .tests, -1, FAILURES_SHOWN_MAX),
+    );
     const no_match = [_]Failure{.{ .name = NO_MATCH, .message = "no test named x" }};
-    try testing.expectEqualStrings("FAIL 0 tests ran\nno test matched: no test named x", try report_text(arena, .{ .failed = 1, .failures = &no_match }, false, .tests, 1, FAILURES_SHOWN_MAX));
+    try testing.expectEqualStrings(
+        "FAIL 0 tests ran\nno test matched: no test named x",
+        try report_text(
+            arena,
+            .{ .failed = 1, .failures = &no_match },
+            false,
+            .tests,
+            1,
+            FAILURES_SHOWN_MAX,
+        ),
+    );
 }

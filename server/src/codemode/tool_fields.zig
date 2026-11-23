@@ -28,7 +28,31 @@ const PROBLEMS_MAX = FIELDS_MAX + 8;
 
 /// The fields whose slip changes what a call does: an unknown field near one of them is a typo
 /// even when the call ignores other unknown fields.
-const BEHAVIOR = [_][]const u8{ "oldText", "newText", "path", "paths", "command", "edits", "content", "pattern", "action", "text", "query", "task", "kind", "verdict", "id", "ids", "step", "to", "timeout", "seconds", "limit", "name", "model" };
+const BEHAVIOR = [_][]const u8{
+    "oldText",
+    "newText",
+    "path",
+    "paths",
+    "command",
+    "edits",
+    "content",
+    "pattern",
+    "action",
+    "text",
+    "query",
+    "task",
+    "kind",
+    "verdict",
+    "id",
+    "ids",
+    "step",
+    "to",
+    "timeout",
+    "seconds",
+    "limit",
+    "name",
+    "model",
+};
 
 /// The tools whose intent is fixed before the field check.
 pub const Intent = enum { worker, msg, plan, claim };
@@ -115,7 +139,13 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
             if (next.k.kind != .string) continue;
             const k = try ev.arena.dupe(u8, value.as_str(&ev.o, next.k));
             if (is_option(k)) continue;
-            if (fields.len == FIELDS_MAX - INTENT_FIELDS_MAX) return eval.throw(ev, try ev.arena.print("{s}: more than {d} fields", .{ name, FIELDS_MAX - INTENT_FIELDS_MAX }));
+            if (fields.len == FIELDS_MAX - INTENT_FIELDS_MAX) return eval.throw(
+                ev,
+                try ev.arena.print(
+                    "{s}: more than {d} fields",
+                    .{ name, FIELDS_MAX - INTENT_FIELDS_MAX },
+                ),
+            );
             fields.set(k, next.v, k);
         }
     }
@@ -129,13 +159,31 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
-        return eval.throw(ev, try ev.arena.print("{s}: {s}; fields: {s}", .{ name, try std.mem.join(ev.arena, "; ", problems.items), list }));
+        return eval.throw(
+            ev,
+            try ev.arena.print(
+                "{s}: {s}; fields: {s}",
+                .{ name, try std.mem.join(ev.arena, "; ", problems.items), list },
+            ),
+        );
     }
     var note: std.ArrayList(u8) = .empty;
-    if (taken.items.len > 0) try note.print(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", taken.items)});
+    if (taken.items.len > 0) try note.print(
+        ev.arena,
+        "(took {s})",
+        .{try std.mem.join(ev.arena, ", ", taken.items)},
+    );
     if (ignored.items.len > 0) {
         if (note.items.len > 0) try note.append(ev.arena, '\n');
-        try note.print(ev.arena, "(ignored unknown field{s}{s}; fields: {s})", .{ if (ignored.items.len > 1) "s " else " ", try std.mem.join(ev.arena, ", ", ignored.items), list });
+        try note.print(
+            ev.arena,
+            "(ignored unknown field{s}{s}; fields: {s})",
+            .{
+                if (ignored.items.len > 1) "s " else " ",
+                try std.mem.join(ev.arena, ", ", ignored.items),
+                list,
+            },
+        );
     }
     return .{ .note = note.items, .dropped = ignored.items };
 }
@@ -195,7 +243,13 @@ fn check_fields(
             fields.move(want, k);
             try taken.append(arena, try arena.print("{s} as {s}", .{ k, want }));
         } else if (want.len > 0) {
-            try problems.append(arena, try arena.print("unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
+            try problems.append(
+                arena,
+                try arena.print(
+                    "unknown field {s} (did you mean {s}? it is given too)",
+                    .{ k, want },
+                ),
+            );
         } else if (lenient) {
             try ignored.append(arena, k);
         } else {
@@ -213,7 +267,11 @@ fn check_fields(
 }
 
 /// The enum values of field k, as "a, b"; "" when it has none.
-pub fn choices_of(arena: Allocator, schema: helpers.SchemaFields, k: []const u8) Allocator.Error![]const u8 {
+pub fn choices_of(
+    arena: Allocator,
+    schema: helpers.SchemaFields,
+    k: []const u8,
+) Allocator.Error![]const u8 {
     const property = schema.properties.get(k) orelse return "";
     if (property != .object) return "";
     const values = property.object.get("enum") orelse return "";
@@ -234,17 +292,27 @@ pub fn choices_of(arena: Allocator, schema: helpers.SchemaFields, k: []const u8)
 
 /// The field k is a typo of (oldtext, comand, pth), or "". any: every field may be the one
 /// meant; else only the required and behavior fields.
-pub fn typo_of(k: []const u8, valid: []const []const u8, required: []const []const u8, any: bool) []const u8 {
+pub fn typo_of(
+    k: []const u8,
+    valid: []const []const u8,
+    required: []const []const u8,
+    any: bool,
+) []const u8 {
     if (k.len > TYPO_LEN_MAX) return "";
     var lower_k: [TYPO_LEN_MAX]u8 = undefined;
     const lk = std.ascii.lowerString(&lower_k, k);
     for (valid) |v| {
-        if (!(any or contains(required, v) or contains(&BEHAVIOR, v)) or std.mem.eql(u8, k, v)) continue;
+        if (!(any or contains(required, v) or contains(&BEHAVIOR, v)) or std.mem.eql(
+            u8,
+            k,
+            v,
+        )) continue;
         if (v.len > TYPO_LEN_MAX) continue;
         var lower_v: [TYPO_LEN_MAX]u8 = undefined;
         const lv = std.ascii.lowerString(&lower_v, v);
         const d = distance(lk, lv);
-        if (d == 0 or (d <= 1 and v.len >= 4) or (d <= 2 and v.len >= 6) or swapped(lk, lv)) return v;
+        if (d == 0 or (d <= 1 and v.len >= 4) or (d <= 2 and v.len >= 6) or
+            swapped(lk, lv)) return v;
     }
     return "";
 }
@@ -254,7 +322,11 @@ fn swapped(s: []const u8, t: []const u8) bool {
     if (s.len != t.len or s.len < 2) return false;
     var i: usize = 0;
     while (i < s.len and s[i] == t[i]) i += 1;
-    return i + 1 < s.len and s[i] == t[i + 1] and s[i + 1] == t[i] and std.mem.eql(u8, s[i + 2 ..], t[i + 2 ..]);
+    return i + 1 < s.len and s[i] == t[i + 1] and s[i + 1] == t[i] and std.mem.eql(
+        u8,
+        s[i + 2 ..],
+        t[i + 2 ..],
+    );
 }
 
 /// The edit distance of s and t in bytes; both are at most TYPO_LEN_MAX long.
@@ -335,26 +407,48 @@ fn text_value(ev: *Eval, s: []const u8) Allocator.Error!Value {
 }
 
 /// The fixes a coordination call likely means, and the mistakes it makes (added to problems).
-fn intent(ev: *Eval, tool: Intent, f: *Fields, problems: *std.ArrayList([]const u8)) LuaFailure!void {
+fn intent(
+    ev: *Eval,
+    tool: Intent,
+    f: *Fields,
+    problems: *std.ArrayList([]const u8),
+) LuaFailure!void {
     const arena = ev.arena;
     switch (tool) {
         .plan => {
             if (f.present("id") and !f.present("plan")) f.move("plan", "id");
             f.set("plan", as_number(ev, f.get("plan")), number_from(ev, f, "plan"));
             f.set("step", as_number(ev, f.get("step")), number_from(ev, f, "step"));
-            if (is_str(ev, f, "action", "list") and f.present("plan")) f.set("action", try text_value(ev, "show"), "");
+            if (is_str(ev, f, "action", "list") and f.present("plan")) f.set(
+                "action",
+                try text_value(ev, "show"),
+                "",
+            );
             if (f.present("criteria")) {
-                try problems.append(arena, "no field criteria: plan_create steps take accept={\"...\"}; step_done takes checks={{n=1,pass=true,note=\"...\"}}");
+                try problems.append(
+                    arena,
+                    "no field criteria: plan_create steps take accept={\"...\"}; step_done " ++
+                        "takes checks={{n=1,pass=true,note=\"...\"}}",
+                );
                 f.remove("criteria");
             }
             if (is_str(ev, f, "action", "entry")) try plan_entry(ev, f, problems);
         },
         .claim => {
-            if (!f.present("action") and f.present("paths")) f.set("action", try text_value(ev, "claim"), "");
+            if (!f.present("action") and f.present("paths")) f.set(
+                "action",
+                try text_value(ev, "claim"),
+                "",
+            );
         },
         .worker => {
             if (f.present("arg") and !f.present("id")) f.move("id", "arg");
-            const resume_like = is_str(ev, f, "action", "steer") or is_str(ev, f, "action", "resume");
+            const resume_like = is_str(ev, f, "action", "steer") or is_str(
+                ev,
+                f,
+                "action",
+                "resume",
+            );
             if (resume_like and (!f.present("text") or is_str(ev, f, "text", ""))) {
                 const alt = first_truthy(f, &.{ "message", "msg", "task" });
                 if (alt.kind == .string and value.as_str(&ev.o, alt).len > 0) {
@@ -363,16 +457,31 @@ fn intent(ev: *Eval, tool: Intent, f: *Fields, problems: *std.ArrayList([]const 
                 } else {
                     const act = try val_text(ev, f.get("action"));
                     const id = first_truthy(f, &.{"id"});
-                    try problems.append(arena, try arena.print("{s} needs text: tools.worker{{action=\"{s}\", id={s}, text=\"what to do now\"}}", .{ act, act, if (truth(id)) try val_text(ev, id) else "ID" }));
+                    try problems.append(
+                        arena,
+                        try arena.print(
+                            "{s} needs text: tools.worker{{action=\"{s}\", id={s}, text=\"what " ++
+                                "to do now\"}}",
+                            .{ act, act, if (truth(id)) try val_text(ev, id) else "ID" },
+                        ),
+                    );
                 }
             }
         },
         .msg => {
             if (!f.present("to") or is_str(ev, f, "to", "")) {
                 if (is_str(ev, f, "action", "progress")) {
-                    try problems.append(arena, "progress goes to your supervisor: tools.msg{action=\"progress\", to=\"supervisor\", text=\"...\"}");
+                    try problems.append(
+                        arena,
+                        "progress goes to your supervisor: " ++
+                            "tools.msg{action=\"progress\", to=\"supervisor\", text=\"...\"}",
+                    );
                 } else if (is_str(ev, f, "action", "send") or is_str(ev, f, "action", "call")) {
-                    try problems.append(arena, "to is required: \"supervisor\", parent().id, a worker id or name, \"*\" (your tree) or an array of ids");
+                    try problems.append(
+                        arena,
+                        "to is required: \"supervisor\", parent().id, a worker id or name, " ++
+                            "\"*\" (your tree) or an array of ids",
+                    );
                 }
             }
         },
@@ -396,19 +505,44 @@ fn plan_entry(ev: *Eval, f: *Fields, problems: *std.ArrayList([]const u8)) LuaFa
     }
     for ([_][]const u8{ "body", "message", "note" }) |k| f.remove(k);
     if (f.present("text")) f.remove("summary");
-    if (!f.present("kind")) f.set("kind", try text_value(ev, if (f.present("verdict")) "review" else "report"), "");
+    if (!f.present("kind")) f.set(
+        "kind",
+        try text_value(ev, if (f.present("verdict")) "review" else "report"),
+        "",
+    );
     if (f.present("state")) {
         const step = first_truthy(f, &.{"step"});
         const plan = first_truthy(f, &.{"plan"});
-        const plan_text = if (truth(plan)) try arena.print(", plan={s}", .{try val_text(ev, plan)}) else "";
-        try problems.append(arena, try arena.print("state belongs to a step, not an entry: step_done{{step={s}{s}}} closes it; an entry only records text", .{ if (truth(step)) try val_text(ev, step) else "N", plan_text }));
+        const plan_text = if (truth(plan)) try arena.print(
+            ", plan={s}",
+            .{try val_text(ev, plan)},
+        ) else "";
+        try problems.append(
+            arena,
+            try arena.print(
+                "state belongs to a step, not an entry: step_done{{step={s}{s}}} closes it; an " ++
+                    "entry only records text",
+                .{ if (truth(step)) try val_text(ev, step) else "N", plan_text },
+            ),
+        );
         f.remove("state");
     }
     const review = is_str(ev, f, "kind", "review");
     // A review of a run on no step goes on the reviewer's run.
-    if (!f.present("step") and !(review and !f.present("plan"))) try problems.append(arena, "entry needs step");
-    if (review and !is_str(ev, f, "verdict", "approve") and !is_str(ev, f, "verdict", "changes")) try problems.append(arena, "a review entry needs verdict=approve or verdict=changes");
-    if (f.present("kind") and !review and f.present("verdict")) try problems.append(arena, "verdict belongs to kind=review only");
+    if (!f.present("step") and !(review and !f.present("plan"))) try problems.append(
+        arena,
+        "entry needs step",
+    );
+    if (review and !is_str(ev, f, "verdict", "approve") and !is_str(
+        ev,
+        f,
+        "verdict",
+        "changes",
+    )) try problems.append(arena, "a review entry needs verdict=approve or verdict=changes");
+    if (f.present("kind") and !review and f.present("verdict")) try problems.append(
+        arena,
+        "verdict belongs to kind=review only",
+    );
     if (!f.present("kind")) try problems.append(arena, "entry needs kind=report|review|task|fix");
     const text = f.get("text");
     var blank = true;
