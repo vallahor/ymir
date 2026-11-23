@@ -42,6 +42,7 @@ pub const conformance = @import("conformance.zig");
 pub const buttons = @import("buttons.zig");
 pub const badges = @import("badge.zig");
 pub const progress = @import("progress.zig");
+pub const table = @import("table.zig");
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
@@ -120,4 +121,5 @@ test {
     _ = @import("slider_test.zig");
     _ = @import("number_input_test.zig");
     _ = @import("canvas_test.zig");
+    _ = @import("table_test.zig");
 }
