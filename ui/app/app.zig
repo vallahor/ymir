@@ -21,7 +21,8 @@ const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
-const SettingsWindow = @import("settings_window.zig").Window;
+const settings_file = @import("settings_window.zig");
+const SettingsWindow = settings_file.Window;
 const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const skills_menu_file = @import("skills_menu.zig");
@@ -189,6 +190,9 @@ pub const App = struct {
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
+    reduce_motion: ?bool = null,
+    system_reduce_motion: bool = false,
+    reduce_motion_changed: bool = false,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -869,7 +873,14 @@ pub const App = struct {
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
-        if (frame_metrics.unit == .pixel) ctx.shadows = app.shadows;
+        if (frame_metrics.unit == .pixel) {
+            ctx.shadows = app.shadows;
+            // A startup flag applies until the user makes a choice in Settings.
+            ctx.reduce_motion = if (ctx.options.reduce_motion and !app.reduce_motion_changed)
+                true
+            else
+                app.reduce_motion orelse app.system_reduce_motion;
+        }
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
@@ -906,6 +917,10 @@ pub const App = struct {
                     });
                 }
                 const rich_before = app.view.chat_rich_blocks;
+                var motion: settings_file.Motion = .{
+                    .enabled = ctx.reduce_motion,
+                    .system_default = app.system_reduce_motion,
+                };
                 const action = try app.settings_window.draw(
                     app.gpa,
                     ctx,
@@ -913,7 +928,13 @@ pub const App = struct {
                     &app.status,
                     &app.view.chat_rich_blocks,
                     &app.shadows,
+                    &motion,
                 );
+                if (motion.enabled != ctx.reduce_motion) {
+                    app.reduce_motion = motion.enabled;
+                    app.reduce_motion_changed = true;
+                    ctx.refresh(@src());
+                }
                 if (side > 0) ymui.row_end(ctx);
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
                 if (action) |chosen| app.palette_action(chosen);

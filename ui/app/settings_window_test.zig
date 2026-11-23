@@ -829,6 +829,30 @@ test "settings window: the rich block toggle changes only the client preference"
     try testing.expect(screen.app.view.chat_rich_blocks);
 }
 
+test "settings window: Reduce motion changes the live context without a host write" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try testing.expect(!screen.ctx.reduce_motion);
+    const rows = try screen.rect("settings_rows");
+    const title = try screen.text_rect("Reduce motion", rows);
+    try screen.renderer.click(.{ .x = 813, .y = title.center().y });
+    try screen.settle();
+    try testing.expect(screen.ctx.reduce_motion);
+    try testing.expect(screen.app.reduce_motion_changed);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    try screen.click("settings_close");
+    try testing.expect(screen.ctx.reduce_motion);
+    try screen.click("side_settings");
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try screen.click("settings_restore");
+    try testing.expect(!screen.ctx.reduce_motion);
+}
+
 test "app settings window: Shadows is on by default and does not send a host write" {
     var screen: Screen = undefined;
     try screen.init();

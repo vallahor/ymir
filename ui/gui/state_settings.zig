@@ -121,7 +121,8 @@ pub const Settings = struct {
     wrap_lines: bool = false,
     tabs_wheel_reverse: bool = false,
     worker_bar_bottom: bool = false,
-    reduce_motion: bool = false,
+    /// No choice yet: use the system default.
+    reduce_motion: ?bool = null,
     chat_rich_blocks: bool = true,
     shadows: bool = true,
     vsync_off: bool = false,
