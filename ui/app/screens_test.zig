@@ -1510,7 +1510,7 @@ fn expect_diff_ink(
     return error.MissingDiffInk;
 }
 
-test "app Diff pixels: each change has one tint across its gutter and code" {
+test "app Diff pixels: one change tint under the gutter divider" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
@@ -1537,8 +1537,11 @@ test "app Diff pixels: each change has one tint across its gutter and code" {
             theme.rgba(.faint_text);
         const numbers = [_][]const u8{ "1", "2", "2" };
         const inks = [_]ymui.command.Rgba{ context_ink, theme.rgba(.danger), theme.rgba(.success) };
+        var previous_end: ?f32 = null;
         for (tags, kinds, numbers, inks) |tag, kind, number, ink| {
             const row = try box_of(ctx, tag);
+            if (previous_end) |end| try testing.expectEqual(end, row.y);
+            previous_end = row.y + row.height;
             try expect_diff_ink(&frame, row, number, ink, .none);
             try record.writer.writeAll(kind);
             try record_diff_row(&record.writer, &frame, row);
