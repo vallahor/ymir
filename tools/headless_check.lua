@@ -177,8 +177,18 @@ local function make_root()
     error("refuse YMIR_HEADLESS_ROOT in real mode: " .. wanted .. "; unset it to use a fresh root")
   end
   if wanted == nil then
-    local made = assert(safe_root.new())
-    temp = path.dir(made)
+    local made
+    if REAL then
+      temp = physical("/tmp")
+      assert(temp == "/tmp" or temp == "/private/tmp", "refuse redirected /tmp: " .. temp)
+      local created = system_line({ "/usr/bin/mktemp", "-d", "/tmp/yh.XXXXXXXX" })
+      local name = assert(created:match("^/tmp/(yh%.[%w]+)$"))
+      made = path.join(temp, name)
+      assert(safe_root.check(made, nil))
+    else
+      made = assert(safe_root.new())
+      temp = path.dir(made)
+    end
     uid = system_line({ "/usr/bin/id", "-u" })
     system = system_line({ "/usr/bin/uname", "-s" })
     root_id = private_id(made)
