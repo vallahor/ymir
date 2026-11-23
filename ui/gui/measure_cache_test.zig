@@ -36,6 +36,24 @@ test "gui measure cache: repeated real runs agree for every role, fallback and i
     }
 }
 
+test "gui measure cache: snap a complete label, not the advances of its fragments" {
+    var f = try Fixture.init();
+    for ([_]f32{ 1, 1.5, 2 }) |d| {
+        f.scale.density = d;
+        f.state.update(&f.fonts, f.scale);
+        const layout = metrics.Metrics.pixels(f.scale.logical, 1).with_density(d);
+        var fractional = false;
+        for ([_][]const u8{ "W", "AV", "Wi Wi", "i" }) |word| {
+            const raw = (try f.checked(.{}, word)).size.width;
+            try std.testing.expectEqual(.hit, (try f.checked(.{}, word)).outcome);
+            const px = raw * d;
+            if (px != @round(px)) fractional = true;
+            try std.testing.expectApproxEqAbs(@ceil(px - 0.01), layout.text_width(raw) * d, 0.0001);
+        }
+        try std.testing.expect(fractional);
+    }
+}
+
 test "gui measure cache: streaming edits own their bytes and oversized runs bypass" {
     var f = try Fixture.init();
     var buffer: [runs.RUN_BYTES_MAX + 1]u8 = @splat('a');
