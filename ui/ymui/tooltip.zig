@@ -161,7 +161,6 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     const id = try ctx.make_id(@src(), .none);
     // This float is paint only: unlike a menu it must not occlude its own owner.
     try ctx.open(id, decl, .{
-        .tag = if (subtle) try ctx.add_tag(id, "subtle_tooltip") else .empty,
         .color = card.fill,
         .border = card.border,
         .border_color = card.border_color,
