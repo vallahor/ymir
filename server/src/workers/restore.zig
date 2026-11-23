@@ -23,17 +23,17 @@ pub fn inspect(io: Io, memory: []u8, source: *const Run, identities: *retained.I
     const tree = source.wt_saved_path;
     if (!std.fs.path.isAbsolute(tree)) return .{ .failed = PREFIX ++ "source path is not absolute" };
     if (!try canonical_parent(io, tree)) return .{ .failed = PREFIX ++ "parent identity changed" };
-    _ = Io.Dir.cwd().statFile(io, tree, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.Canceled => |canceled| return canceled,
-        error.FileNotFound => {
+    switch (try path_state(io, tree)) {
+        .present => {},
+        .missing => {
             if (try retained.validate(io, memory, source, .{})) |why|
                 return .{ .failed = absent_failure(why) };
             if (!try retained.registry_absent(io, memory, source.wt_repo, tree))
                 return .{ .failed = PREFIX ++ "registry absence is uncertain" };
             return .{ .save = .intent };
         },
-        else => return .{ .failed = PREFIX ++ "path absence is uncertain" },
-    };
+        .uncertain => return .{ .failed = PREFIX ++ "path absence is uncertain" },
+    }
     if (!try retained.identity(io, memory, tree, source.wt_repo, identities))
         return .{ .failed = PREFIX ++ "existing path has uncertain repository identity" };
     if (eql(u8, source.wt_path, tree)) {
@@ -54,6 +54,8 @@ pub fn add(io: Io, memory: []u8, source: *const Run, identities: *retained.Ident
     const tree = source.wt_saved_path;
     if (!try canonical_parent(io, tree)) return .{ .failed = PREFIX ++ "parent identity changed" };
     if (try retained.validate(io, memory, source, .{})) |why| return .{ .failed = absent_failure(why) };
+    if (try path_state(io, tree) == .uncertain)
+        return .{ .failed = PREFIX ++ "path absence is uncertain" };
     if (!try retained.registry_absent(io, memory, source.wt_repo, tree))
         return .{ .failed = PREFIX ++ "registry absence is uncertain" };
     var buffer: [LOCK_BYTES_MAX]u8 = undefined;
@@ -92,6 +94,10 @@ pub fn unlock(io: Io, memory: []u8, source: *const Run) Io.Cancelable!Result {
     std.debug.assert(source.wt_restoring);
     std.debug.assert(eql(u8, source.wt_path, source.wt_saved_path));
     if (try verify_source(io, memory, source)) |why| return .{ .failed = why };
+    // Git's registry listing also reads the lock reason. Keep a known read failure
+    // distinct from an unknown directory identity. No mutation precedes the ID checks.
+    const lock = try lock_state(io, memory, source);
+    if (lock == .unreadable) return .{ .failed = PREFIX ++ "restore lock state is uncertain" };
     var identities: retained.Identities = undefined;
     if (!try retained.identity(io, memory, source.wt_path, source.wt_repo, &identities))
         return .{ .failed = PREFIX ++ "restored directory identity is uncertain" };
@@ -137,6 +143,24 @@ fn absent_failure(why: retained.Refusal) []const u8 {
         if (why == value) return comptime PREFIX ++ value.text();
     }
     unreachable;
+}
+
+const PathState = enum { present, missing, uncertain };
+
+fn path_state(io: Io, tree: []const u8) Io.Cancelable!PathState {
+    const parent = std.fs.path.dirname(tree) orelse return .uncertain;
+    // A stat of the whole path can report a non-directory parent as FileNotFound.
+    const dir = Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => |canceled| return canceled,
+        else => return .uncertain,
+    };
+    defer dir.close(io);
+    _ = dir.statFile(io, std.fs.path.basename(tree), .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => |canceled| return canceled,
+        error.FileNotFound => return .missing,
+        else => return .uncertain,
+    };
+    return .present;
 }
 
 fn canonical_parent(io: Io, tree: []const u8) Io.Cancelable!bool {
