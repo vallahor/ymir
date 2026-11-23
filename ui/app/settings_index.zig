@@ -202,7 +202,7 @@ pub const Field = enum {
 
     fn title(field: Field, key: []const u8) []const u8 {
         return switch (field) {
-            .model => "Session model",
+            .model => "Default model",
             .fallback => "Fallback model",
             .thinking => "Thinking level",
             .effort_escalate => "Increase effort after a failure",
@@ -228,8 +228,10 @@ pub const Field = enum {
 
     pub fn description(field: Field) []const u8 {
         return switch (field) {
-            .model => "The model a session runs.",
-            .fallback => "The model to use when the session model is not usable here.",
+            .model => "What a new session starts on. Last used: the model you picked last, " ++
+                "in any session.",
+            .fallback => "What a session runs when its model is not available here (its " ++
+                "provider is not signed in, or the model is gone).",
             .thinking => "The thinking level of requests.",
             .effort_escalate => "After a structured failure, send the next request one " ++
                 "effort level up: on where the prompt cache keeps, force always, off never.",
