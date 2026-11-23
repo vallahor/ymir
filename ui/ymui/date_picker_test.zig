@@ -24,6 +24,13 @@ const Probe = struct {
     time_mode: bool = false,
     date_time: ?widget.DateTime = null,
     time: widget.TimeOptions = .{ .tag = "clock" },
+    time_range_mode: bool = false,
+    time_range: ?widget.DateTimeRange = null,
+    range_time: widget.RangeTimeOptions = .{
+        .start = .{ .tag = "arrival", .default_time = .{ .hour = 9, .second = 12 } },
+        .end_tag = "departure",
+        .default_end = .{ .hour = 17, .second = 23 },
+    },
     range: ?DateRange = null,
     options: widget.DatePickerOptions = .{
         .tag = "date",
@@ -45,7 +52,12 @@ const Probe = struct {
     }
 
     pub fn run(probe: *Probe, ctx: *context.Context) context.Error!void {
-        const result = if (probe.time_mode)
+        const result = if (probe.time_range_mode)
+            try widget.date_time_picker_range(ctx, @src(), &probe.time_range, .{
+                .date = probe.options,
+                .time = probe.range_time,
+            })
+        else if (probe.time_mode)
             try widget.date_time_picker(ctx, @src(), &probe.date_time, .{
                 .date = probe.options,
                 .time = probe.time,
@@ -340,5 +352,95 @@ test "ymui wave8 date picker: commit a date and time preset with seconds" {
     try expect_equal(chosen, probe.date_time.?);
     try expect_equal(1, probe.changes);
     try expect(probe.has("2024-02-28 06:07:08"));
+    try expect(probe.ctx.find_tag("popup") == null);
+}
+
+test "ymui wave8 date picker: range clocks commit only after two dates and edit independently" {
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.time_range_mode = true;
+        try probe.settle();
+        try probe.click("date");
+        try probe.click("grid.29");
+        try probe.click("arrival.hour");
+        try probe.key(.up);
+        try expect_equal(null, probe.time_range);
+        try probe.key(.escape);
+        try expect_equal(null, probe.time_range);
+        try expect_equal(0, probe.changes);
+        try probe.click("date");
+        try probe.click("grid.29");
+        try probe.click("grid.28");
+        try expect_equal(INITIAL_DATE, probe.time_range.?.start.date);
+        try expect_equal(29, probe.time_range.?.end.date.day);
+        try expect_equal(0, probe.time_range.?.start.time.second);
+        try expect_equal(0, probe.time_range.?.end.time.second);
+        try expect(probe.ctx.find_tag("popup") != null);
+        try probe.click("arrival.hour");
+        try probe.key(.up);
+        try expect_equal(10, probe.time_range.?.start.time.hour);
+        try expect_equal(17, probe.time_range.?.end.time.hour);
+        try probe.click("departure.hour");
+        try probe.key(.down);
+        try expect_equal(10, probe.time_range.?.start.time.hour);
+        try expect_equal(16, probe.time_range.?.end.time.hour);
+        try expect(probe.has("2024-02-28 10:00 - 2024-02-29 16:00"));
+        try probe.key(.escape);
+        try expect_equal(3, probe.changes);
+        try expect_equal(16, probe.time_range.?.end.time.hour);
+        try expect_equal(probe.ctx.find_tag("date").?, probe.ctx.focus);
+        try probe.click("date");
+        try probe.click("grid.28");
+        try probe.click("grid.29");
+        try expect(probe.ctx.find_tag("popup") == null);
+        try expect_equal(3, probe.changes);
+        try probe.key(.delete);
+        try expect_equal(null, probe.time_range);
+    }
+}
+
+test "ymui wave8 date picker: same-day times stay ordered and presets respect date bounds" {
+    var probe: Probe = try .init(FRAMES[1]);
+    defer probe.deinit();
+    probe.time_range_mode = true;
+    probe.range_time.start.format = .hour_12;
+    probe.range_time.start.seconds = true;
+    probe.range_time.default_end = .{ .hour = 8 };
+    const allowed: widget.DateTimeRange = .{
+        .start = .{ .date = INITIAL_DATE, .time = .{ .hour = 7, .second = 1 } },
+        .end = .{ .date = INITIAL_DATE, .time = .{ .hour = 8, .second = 2 } },
+    };
+    const blocked: widget.DateTimeRange = .{
+        .start = .{ .date = Date.first, .time = .{} },
+        .end = allowed.end,
+    };
+    const inverted: widget.DateTimeRange = .{ .start = allowed.end, .end = allowed.start };
+    try expect(!inverted.valid());
+    probe.options.calendar.minimum = INITIAL_DATE;
+    probe.options.presets = &.{
+        .{ .label = "Allowed", .tag = "allowed", .value = .{ .date_time_range = allowed } },
+        .{ .label = "Blocked", .tag = "blocked", .value = .{ .date_time_range = blocked } },
+        .{ .label = "Inverted", .tag = "inverted", .value = .{ .date_time_range = inverted } },
+    };
+    try probe.settle();
+    try probe.click("date");
+    try probe.click("blocked");
+    try probe.click("inverted");
+    try expect_equal(null, probe.time_range);
+    try probe.click("grid.28");
+    try probe.click("grid.28");
+    try expect_equal(probe.time_range.?.start.time, probe.time_range.?.end.time);
+    try probe.click("arrival.hour");
+    try probe.key(.up);
+    try expect_equal(10, probe.time_range.?.start.time.hour);
+    try expect_equal(probe.time_range.?.start.time, probe.time_range.?.end.time);
+    try probe.click("departure.hour");
+    try probe.key(.down);
+    try expect_equal(9, probe.time_range.?.end.time.hour);
+    try expect_equal(probe.time_range.?.end.time, probe.time_range.?.start.time);
+    try probe.click("allowed");
+    try expect_equal(allowed, probe.time_range.?);
+    try expect(probe.has("2024-02-28 07:00:01 AM - 2024-02-28 08:00:02 AM"));
     try expect(probe.ctx.find_tag("popup") == null);
 }

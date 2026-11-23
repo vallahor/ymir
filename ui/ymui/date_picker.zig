@@ -21,7 +21,12 @@ pub const PRESETS_MAX = 6;
 pub const Preset = struct {
     label: []const u8,
     tag: []const u8 = "",
-    value: union(enum) { date: Date, range: DateRange, date_time: DateTime },
+    value: union(enum) {
+        date: Date,
+        range: DateRange,
+        date_time: DateTime,
+        date_time_range: DateTimeRange,
+    },
 };
 
 pub const DatePickerOptions = struct {
@@ -70,6 +75,37 @@ pub const DateTimePickerOptions = struct {
     time: TimeOptions = .{},
 };
 
+pub const DateTimeRange = struct {
+    start: DateTime,
+    end: DateTime,
+
+    pub fn valid(value: DateTimeRange) bool {
+        if (!value.start.valid() or !value.end.valid()) return false;
+        return value.dates().valid() and !value.times_cross();
+    }
+
+    fn dates(value: DateTimeRange) DateRange {
+        return .{ .start = value.start.date, .end = value.end.date };
+    }
+
+    fn times_cross(value: DateTimeRange) bool {
+        return std.meta.eql(value.start.date, value.end.date) and
+            time_field.Time.order(value.start.time, value.end.time) == .gt;
+    }
+};
+
+pub const RangeTimeOptions = struct {
+    start: TimeOptions = .{},
+    end_tag: []const u8 = "",
+    /// If unset, the end uses the same default as the start.
+    default_end: ?time_field.Time = null,
+};
+
+pub const DateTimeRangePickerOptions = struct {
+    date: DatePickerOptions = .{},
+    time: RangeTimeOptions = .{},
+};
+
 pub const Result = struct {
     changed: bool = false,
     opened: bool = false,
@@ -109,13 +145,31 @@ pub fn date_time_picker(
     return picker(DateTime, ctx, src, value, options.date, options.time);
 }
 
+/// Commit after both date picks. The popup stays open for edits to either time.
+/// On the same day, moving one endpoint past the other moves both to the edited time.
+/// Repeating the selected date range closes the popup without changing it.
+pub fn date_time_picker_range(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    value: *?DateTimeRange,
+    options: DateTimeRangePickerOptions,
+) Error!Result {
+    std.debug.assert(options.time.start.default_time.valid());
+    if (options.time.default_end) |end| std.debug.assert(end.valid());
+    return picker(DateTimeRange, ctx, src, value, options.date, options.time);
+}
+
+fn PickerTime(comptime Value: type) type {
+    return if (Value == DateTimeRange) RangeTimeOptions else TimeOptions;
+}
+
 fn picker(
     comptime Value: type,
     ctx: *Context,
     src: std.lang.SourceLocation,
     value: *?Value,
     options: DatePickerOptions,
-    time: TimeOptions,
+    time: PickerTime(Value),
 ) Error!Result {
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
@@ -133,7 +187,7 @@ fn picker(
             state.open = false;
         }
     }
-    var bytes: [RANGE_BYTES]u8 = undefined;
+    var bytes: [DISPLAY_BYTES_MAX]u8 = undefined;
     const text = if (value.*) |selected|
         display(Value, selected, options.format, time, &bytes)
     else
@@ -141,8 +195,13 @@ fn picker(
     try draw_trigger(ctx, hit, state.open, text, &options);
 
     var grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
-    if (Value == DateTime) {
-        grid.height += ctx.metrics.gap(.sm) + ctx.metrics.control_height(options.size);
+    const clock_height = ctx.metrics.gap(.sm) + ctx.metrics.control_height(options.size);
+    if (Value == DateTime) grid.height += clock_height;
+    if (Value == DateTimeRange) {
+        grid.height += 2 * clock_height;
+        const label = ctx.text_advance(.ui, "Start time") + ctx.metrics.gap(.sm);
+        const clock = time_field.minimum_width(ctx, time.start.format, time.start.seconds);
+        grid.width = @max(grid.width, label + clock);
     }
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
     const edges: f32 = @floatFromInt(2 * padding);
@@ -171,6 +230,10 @@ fn picker(
         if (preset) |selection| {
             var chosen = selection;
             if (Value == DateTime) chosen.time = time.truncate(chosen.time);
+            if (Value == DateTimeRange) {
+                chosen.start.time = time.start.truncate(chosen.start.time);
+                chosen.end.time = time.start.truncate(chosen.end.time);
+            }
             result.changed = result.changed or !std.meta.eql(value.*, @as(?Value, chosen));
             value.* = chosen;
         }
@@ -191,9 +254,10 @@ fn draw_calendar(
     ctx: *Context,
     value: *?Value,
     settings: calendar_file.CalendarOptions,
-    time: TimeOptions,
+    time: PickerTime(Value),
     size: metrics.ControlSize,
 ) Error!CalendarPick {
+    if (Value == DateTimeRange) return draw_date_time_range(ctx, value, settings, time, size);
     if (Value == DateTime) return draw_date_time(ctx, value, settings, time, size);
     const picked = if (Value == DateRange)
         try calendar_file.calendar_range(ctx, @src(), value, settings)
@@ -232,18 +296,82 @@ fn draw_date_time(
     };
 }
 
+fn draw_date_time_range(
+    ctx: *Context,
+    value: *?DateTimeRange,
+    settings: calendar_file.CalendarOptions,
+    options: RangeTimeOptions,
+    size: metrics.ControlSize,
+) Error!CalendarPick {
+    _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .sm });
+    defer ctx.close();
+    const previous = if (value.*) |range| (if (range.valid()) range else null) else null;
+    var dates: ?DateRange = if (previous) |range| range.dates() else null;
+    const picked = try calendar_file.calendar_range(ctx, @src(), &dates, settings);
+    var start = options.start.truncate(if (previous) |range|
+        range.start.time
+    else
+        options.start.default_time);
+    var end = options.start.truncate(if (previous) |range|
+        range.end.time
+    else
+        options.default_end orelse options.start.default_time);
+    const disabled = settings.disabled or dates == null;
+    var start_options: time_field.TimeFieldOptions = .{
+        .tag = options.start.tag,
+        .format = options.start.format,
+        .seconds = options.start.seconds,
+        .disabled = disabled,
+        .size = size,
+    };
+    const start_edited = try draw_endpoint(ctx, @src(), "Start time", &start, start_options);
+    start_options.tag = options.end_tag;
+    const end_edited = try draw_endpoint(ctx, @src(), "End time", &end, start_options);
+    if (picked.changed or start_edited or end_edited) {
+        const range = dates.?;
+        var next: DateTimeRange = .{
+            .start = .{ .date = range.start, .time = start },
+            .end = .{ .date = range.end, .time = end },
+        };
+        if (next.times_cross()) {
+            if (end_edited) next.start.time = end else next.end.time = start;
+        }
+        std.debug.assert(next.valid());
+        value.* = next;
+        return .{ .changed = true, .close = false };
+    }
+    return .{ .changed = false, .close = picked.picked != null };
+}
+
+fn draw_endpoint(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    label: []const u8,
+    time: *time_field.Time,
+    options: time_field.TimeFieldOptions,
+) Error!bool {
+    _ = try element.box_begin(ctx, src, .{ .gap = .sm, .align_y = .center });
+    defer ctx.close();
+    _ = try element.label(ctx, @src(), label, .{ .color = .muted, .wrap = .none });
+    return time_field.time_field(ctx, @src(), time, options);
+}
+
 fn preset_value(comptime Value: type, preset: Preset) ?Value {
+    if (Value == DateTimeRange) return switch (preset.value) {
+        .date, .range, .date_time => null,
+        .date_time_range => |range| range,
+    };
     if (Value == DateRange) return switch (preset.value) {
-        .date, .date_time => null,
+        .date, .date_time, .date_time_range => null,
         .range => |range| range,
     };
     if (Value == DateTime) return switch (preset.value) {
-        .date, .range => null,
+        .date, .range, .date_time_range => null,
         .date_time => |date_time| date_time,
     };
     return switch (preset.value) {
         .date => |date| date,
-        .range, .date_time => null,
+        .range, .date_time, .date_time_range => null,
     };
 }
 
@@ -298,6 +426,8 @@ fn draw_presets(
         }
         const allowed = if (Value == DateRange)
             options.calendar.allows_range(value)
+        else if (Value == DateTimeRange)
+            value.valid() and options.calendar.allows_range(value.dates())
         else if (Value == DateTime)
             value.valid() and options.calendar.allows(value.date)
         else
@@ -335,35 +465,57 @@ fn try_clear(ctx: *Context, src: std.lang.SourceLocation) bool {
     return false;
 }
 
-const RANGE_BYTES = 23;
+const DATE_BYTES = 10;
+const DATE_TIME_BYTES_MAX = DATE_BYTES + " 00:00:00 PM".len;
+const RANGE_SEPARATOR = " - ";
+const DISPLAY_BYTES_MAX = 2 * DATE_TIME_BYTES_MAX + RANGE_SEPARATOR.len;
 
 fn display(
     comptime Value: type,
     value: Value,
     format: DateFormat,
-    time: TimeOptions,
-    bytes: *[RANGE_BYTES]u8,
+    time: PickerTime(Value),
+    bytes: *[DISPLAY_BYTES_MAX]u8,
 ) ?[]const u8 {
     if (!value.valid()) return null;
     if (Value == Date) {
-        bytes[0..10].* = date_text(value, format);
-        return bytes[0..10];
+        bytes[0..DATE_BYTES].* = date_text(value, format);
+        return bytes[0..DATE_BYTES];
     }
     if (Value == DateTime) {
-        bytes[0..10].* = date_text(value.date, format);
-        return display_time(value.time, time, bytes);
+        return bytes[0..display_date_time(value, format, time, bytes[0..DATE_TIME_BYTES_MAX])];
     }
-    bytes[0..10].* = date_text(value.start, format);
-    bytes[10..13].* = " - ".*;
-    bytes[13..23].* = date_text(value.end, format);
-    return bytes;
+    const start = if (Value == DateTimeRange) display_date_time(
+        value.start,
+        format,
+        time.start,
+        bytes[0..DATE_TIME_BYTES_MAX],
+    ) else start: {
+        bytes[0..DATE_BYTES].* = date_text(value.start, format);
+        break :start DATE_BYTES;
+    };
+    bytes[start..][0..RANGE_SEPARATOR.len].* = RANGE_SEPARATOR.*;
+    const next = start + RANGE_SEPARATOR.len;
+    const end = if (Value == DateTimeRange) display_date_time(
+        value.end,
+        format,
+        time.start,
+        bytes[next..][0..DATE_TIME_BYTES_MAX],
+    ) else end: {
+        bytes[next..][0..DATE_BYTES].* = date_text(value.end, format);
+        break :end DATE_BYTES;
+    };
+    return bytes[0 .. next + end];
 }
 
-fn display_time(
-    value: time_field.Time,
+fn display_date_time(
+    date_time: DateTime,
+    format: DateFormat,
     options: TimeOptions,
-    bytes: *[RANGE_BYTES]u8,
-) []const u8 {
+    bytes: *[DATE_TIME_BYTES_MAX]u8,
+) u8 {
+    bytes[0..DATE_BYTES].* = date_text(date_time.date, format);
+    const value = date_time.time;
     const twelve = options.format == .hour_12;
     const hour = if (twelve) (value.hour + 11) % 12 + 1 else value.hour;
     bytes[10] = ' ';
@@ -379,7 +531,7 @@ fn display_time(
         bytes[length..][0..3].* = if (value.hour < 12) " AM".* else " PM".*;
         length += 3;
     }
-    return bytes[0..length];
+    return length;
 }
 
 fn date_text(date: Date, format: DateFormat) [10]u8 {
