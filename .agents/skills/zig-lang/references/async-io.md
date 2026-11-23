@@ -81,8 +81,9 @@ file. How to split CPU work into lanes is in
   ready; the caller calls `event.waitTimeout(io, .{ .deadline = ... })`, then `await` on
   success, or `cancel` on `error.Timeout` (async 11).
 - Short tasks of one request (several reads, one call per slot) go to `io.async` or an
-  `Io.Group` with one result slot each: the Io reuses its threads, and `async` runs the task inline when no thread is free (async 12). A thread that
-  must never run a task inline (an event-loop thread) uses `concurrent`.
+  `Io.Group` with one result slot each: the Io reuses its threads, and `async` runs the task
+  inline when no thread is free (async 12). A thread that must never run a task inline (an
+  event-loop thread) uses `concurrent`.
 - To stop a task, cancel its future or its group (`f.cancel(io)`, `group.cancel(io)`); the
   task gets `error.Canceled` at its next Io call. Cancelation reaches only Io calls: work
   that blocks outside Io (a C library, an own kernel wait) needs its own stop signal.

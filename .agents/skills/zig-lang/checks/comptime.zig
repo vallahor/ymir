@@ -109,7 +109,8 @@ fn parse_value(comptime T: type, text: []const u8) error{InvalidValue}!T {
 // declaration, so a caller writes `var ring: Ring(u32, 8) = .empty;`.
 fn Ring(comptime T: type, comptime capacity: u32) type {
     if (!std.math.isPowerOfTwo(capacity)) {
-        @compileError(std.fmt.comptimePrint("Ring capacity {d} is not a power of two", .{capacity}));
+        const message = "Ring capacity {d} is not a power of two";
+        @compileError(std.fmt.comptimePrint(message, .{capacity}));
     }
     return struct {
         items: [capacity]T,
@@ -525,7 +526,8 @@ fn command_parse(line: []const u8) CommandError!Command {
         .click => {
             var used: u32 = 0;
             const target = try target_parse(args, &used);
-            return .{ .click = .{ .target = target, .modifiers = try modifiers_parse(args[used..]) } };
+            const modifiers = try modifiers_parse(args[used..]);
+            return .{ .click = .{ .target = target, .modifiers = modifiers } };
         },
         .key => {
             if (args.len == 0) return error.MissingArgument;
@@ -536,7 +538,8 @@ fn command_parse(line: []const u8) CommandError!Command {
             var used: u32 = 0;
             const target = try target_parse(args, &used);
             if (args.len - used > 1) return error.ExtraArgument;
-            const timeout_ms: u32 = if (args.len == used) 1000 else try number_parse(u32, args[used]);
+            var timeout_ms: u32 = 1000;
+            if (args.len > used) timeout_ms = try number_parse(u32, args[used]);
             return .{ .wait = .{ .target = target, .timeout_ms = timeout_ms } };
         },
     }
@@ -552,7 +555,9 @@ fn target_parse(args: []const []const u8, used: *u32) CommandError!Target {
     }
     if (args.len < 2) return error.MissingArgument;
     used.* = 2;
-    return .{ .point = .{ .x = try number_parse(f32, args[0]), .y = try number_parse(f32, args[1]) } };
+    const x = try number_parse(f32, args[0]);
+    const y = try number_parse(f32, args[1]);
+    return .{ .point = .{ .x = x, .y = y } };
 }
 
 fn modifiers_parse(args: []const []const u8) CommandError!Modifiers {
@@ -607,7 +612,8 @@ fn session_id_parse(text: []const u8) error{BadSessionId}!SessionId {
 
 fn session_id_text(id: SessionId, buffer: *[session_id_text_size]u8) []const u8 {
     // The size is exact: a u64 has 16 hex digits with the zero padding.
-    return std.fmt.bufPrint(buffer, session_id_prefix ++ "{x:0>16}", .{@backingInt(id)}) catch unreachable;
+    const format = session_id_prefix ++ "{x:0>16}";
+    return std.mem.print(buffer, format, .{@backingInt(id)}) catch unreachable;
 }
 
 test "edge parse: a line becomes a typed command, bad words fail before anything runs" {
@@ -625,7 +631,8 @@ test "edge parse: a line becomes a typed command, bad words fail before anything
 
     const wait = try command_parse("wait \"Ready\" 3000");
     try std.testing.expectEqual(@as(u32, 3000), command_cost_ms(wait));
-    try std.testing.expectEqual(@as(u32, 1000), (try command_parse("wait \"Ready\"")).wait.timeout_ms);
+    const wait_default = try command_parse("wait \"Ready\"");
+    try std.testing.expectEqual(@as(u32, 1000), wait_default.wait.timeout_ms);
 
     try std.testing.expectError(error.Empty, command_parse("   "));
     try std.testing.expectError(error.UnknownVerb, command_parse("klick 1 2"));
@@ -643,7 +650,8 @@ test "edge parse: an id with a fixed format is an integer inside" {
     try std.testing.expect(id == try session_id_parse("s_7fb283802be627bb"));
     var buffer: [session_id_text_size]u8 = undefined;
     try std.testing.expectEqualStrings("s_7fb283802be627bb", session_id_text(id, &buffer));
-    try std.testing.expectEqualStrings("s_000000000000000a", session_id_text(@fromBackingInt(10), &buffer));
+    const ten: SessionId = @fromBackingInt(10);
+    try std.testing.expectEqualStrings("s_000000000000000a", session_id_text(ten, &buffer));
     try std.testing.expectError(error.BadSessionId, session_id_parse("x_7fb283802be627bb"));
     try std.testing.expectError(error.BadSessionId, session_id_parse("s_7fb283802be627b"));
     try std.testing.expectError(error.BadSessionId, session_id_parse("s_7fb283802be627bz"));

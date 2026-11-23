@@ -22,7 +22,8 @@ each error.
     compile time from the tag names.
   - the names differ from the tags, or there are aliases: one
     `std.StaticStringMap(E).initComptime(.{ .{ "read-only", .read_only }, ... })`.
-  - case-insensitive keys: `std.StaticStringMapWithEql(E, std.static_string_map.eqlAsciiIgnoreCase)`.
+  - case-insensitive keys:
+    `std.StaticStringMapWithEql(E, std.static_string_map.eqlAsciiIgnoreCase)`.
 - Encode once, where the value leaves: `@tagName(e)` when the tags are the names; otherwise a
   `std.EnumArray(E, []const u8).init(.{ ... })`, whose `init` needs one field per tag, so a new
   tag without a name does not compile (ct 2).

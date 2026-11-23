@@ -12,7 +12,8 @@ fn sum_lines(r: *Io.Reader, w: *Io.Writer) !u32 {
     while (try r.takeDelimiter('\n')) |line| {
         const value = std.fmt.parseInt(u32, line, 10) catch return error.InvalidLine;
         total += value;
-        try w.print("{d:>4}|{x:0>4}|{s:<3}|{q}|{B}\n", .{ value, value, "ab", "a\"b", value * 1000 });
+        const format = "{d:>4}|{x:0>4}|{s:<3}|{q}|{B}\n";
+        try w.print(format, .{ value, value, "ab", "a\"b", value * 1000 });
     }
     return total;
 }
@@ -28,7 +29,8 @@ test "reader lines, writer formats" {
     var failed: error{Bad}!u8 = error.Bad;
     _ = &failed;
     var small: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("null error.Bad", try std.mem.print(&small, "{?d} {!d}", .{ none, failed }));
+    const text = try std.mem.print(&small, "{?d} {!d}", .{ none, failed });
+    try std.testing.expectEqualStrings("null error.Bad", text);
 }
 
 // 2. A file gives the same two types: `file.reader(io, &buffer)` and `file.writer(io, &buffer)`
