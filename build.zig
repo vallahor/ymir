@@ -112,7 +112,27 @@ pub fn build(b: *std.Build) void {
     }
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
-    link_sqlite(b, &modules, target);
+    const state_paths = b.createModule(.{
+        .root_source_file = b.path("shared/state_paths.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (modules) |module| module.addImport("state_paths", state_paths);
+    const sqlite = b.createModule(.{
+        .root_source_file = b.path("shared/sqlite.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const state_db = b.createModule(.{
+        .root_source_file = b.path("shared/store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "sqlite", .module = sqlite }},
+    });
+    for (modules) |module| module.addImport("state_db", state_db);
+    link_sqlite(b, &.{sqlite}, target);
+    for (modules) |module| module.addImport("sqlite", sqlite);
     link_tree_sitter(b, &modules, target);
     // The native plugin examples the plugin tests load: the custom wire in Zig and a tool in C.
     const custom_wire_native = b.addLibrary(.{
@@ -223,7 +243,19 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&check_exe.step);
     check.dependOn(&check_tests.step);
 
-    add_ui(b, target, optimize, test_filters, test_step, check, exe, build_id);
+    add_ui(
+        b,
+        target,
+        optimize,
+        test_filters,
+        test_step,
+        check,
+        exe,
+        build_id,
+        server,
+        state_db,
+        state_paths,
+    );
 }
 
 /// The ui layer (`ui/ymui`), the wire client (`ui/client`), the app screens (`ui/app`) and the
@@ -238,6 +270,9 @@ fn add_ui(
     check: *std.Build.Step,
     server_exe: *std.Build.Step.Compile,
     build_id: []const u8,
+    server: *std.Build.Module,
+    state_db: *std.Build.Module,
+    state_paths: *std.Build.Module,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -301,7 +336,35 @@ fn add_ui(
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
     const ui_modules: UiModules = .{ .ymui = ymui, .client = client, .app = app };
-    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules, server_exe);
+    const state_store = b.createModule(.{
+        .root_source_file = b.path("ui/gui/state_store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "state_db", .module = state_db },
+            .{ .name = "state_paths", .module = state_paths },
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "ymir_app", .module = app },
+        },
+    });
+    // Only this integration test imports both sides. The GUI has no server dependency.
+    const interoperability = b.createModule(.{
+        .root_source_file = b.path("server/tests/gui_state.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "state_store", .module = state_store },
+            .{ .name = "ymir_server", .module = server },
+            .{ .name = "ymir_app", .module = app },
+        },
+    });
+    const cross_tests = b.addTest(.{ .root_module = interoperability, .filters = test_filters });
+    ui_test.dependOn(&b.addRunArtifact(cross_tests).step);
+    check.dependOn(&b.addTest(.{ .root_module = interoperability }).step);
+    const state_tests = b.addTest(.{ .root_module = state_store, .filters = test_filters });
+    ui_test.dependOn(&b.addRunArtifact(state_tests).step);
+    check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
+    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules, server_exe, state_store);
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -427,6 +490,7 @@ fn add_gui(
     check: *std.Build.Step,
     modules: UiModules,
     server_exe: *std.Build.Step.Compile,
+    state_store: *std.Build.Module,
 ) void {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
     const gui_step = b.step("gui", gui_text);
@@ -509,6 +573,7 @@ fn add_gui(
         .link_libc = true,
         .imports = &.{
             .{ .name = "gui", .module = gui },
+            .{ .name = "state_store", .module = state_store },
             .{ .name = "ymui", .module = modules.ymui },
             .{ .name = "ymir_app", .module = modules.app },
             .{ .name = "ymir_client", .module = modules.client },

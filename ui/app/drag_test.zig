@@ -66,10 +66,13 @@ test "popup drag: pixel splitters grow the sidebar and shrink the right pane" {
     _ = try t.settle(ctx, &app);
     const resized = ctx.box_of(ctx.find_tag("sidebar_card").?).?;
     try std.testing.expectEqual(sidebar.width + 20, resized.width);
+    try std.testing.expectEqual(resized.width, app.panels.sidebar_w);
     const panel = ctx.box_of(ctx.find_tag("right_card").?).?;
     const right: ui.event.Point = .{ .x = panel.x - 1, .y = 100 };
     try gesture(&t, right, .{ .x = right.x + 40, .y = right.y });
     _ = try t.settle(ctx, &app);
-    try std.testing.expectEqual(panel.width - 40, ctx.box_of(ctx.find_tag("right_card").?).?.width);
+    const right_width = ctx.box_of(ctx.find_tag("right_card").?).?.width;
+    try std.testing.expectEqual(panel.width - 40, right_width);
+    try std.testing.expectEqual(right_width, app.panels.right_w);
     try std.testing.expectEqual(ui.Id.none, ctx.capture);
 }

@@ -117,6 +117,9 @@ pub const Sizes = struct {
 
 /// Which side cards show: the saved choice, and what the frame's width does to it now.
 pub const Panels = struct {
+    sidebar_w: f32 = Sizes.PIXELS.sidebar,
+    right_w: f32 = Sizes.PIXELS.right,
+
     /// The saved choice: the side stays hidden at any width.
     hidden: std.EnumArray(Side, bool) = .initFill(false),
     /// The frame is too narrow for the side now.
@@ -124,8 +127,6 @@ pub const Panels = struct {
     /// Shown anyway: toggled on while the width hides it; cleared once it fits.
     forced: std.EnumArray(Side, bool) = .initFill(false),
 
-    /// Width preferences use scale-one pixels. A smaller window clamps only the live width.
-    preferred: std.EnumArray(Side, ?f32) = .initFill(null),
     grab_width: f32 = 0,
 
     /// The GUI has a six-point grip centered on each gap. Cells keep fixed-width panels.
@@ -133,8 +134,6 @@ pub const Panels = struct {
         if (ctx.metrics.unit != .pixel) return;
         const scale = ctx.metrics.line / PIXEL_LINE;
         const window = ctx.metrics.size;
-        if (panels.preferred.get(.left)) |w| sizes.sidebar = w * scale;
-        if (panels.preferred.get(.right)) |w| sizes.right = w * scale;
         if (!enabled) return;
         const live = widths(sizes.*, panels, window.width);
         for (std.enums.values(Side)) |side| {
@@ -164,8 +163,21 @@ pub const Panels = struct {
             }
             const actual = widths(sizes.*, panels, window.width);
             const extent = if (side == .left) actual.sidebar else actual.right;
-            panels.preferred.set(side, extent / scale);
+            switch (side) {
+                .left => panels.sidebar_w = extent / scale,
+                .right => panels.right_w = extent / scale,
+            }
         }
+    }
+
+    pub fn sizes_for(panels: *const Panels, metrics: *const Metrics) Sizes {
+        var sizes = Sizes.of(metrics);
+        if (metrics.unit == .pixel) {
+            const scale = metrics.line / PIXEL_LINE;
+            sizes.sidebar = panels.sidebar_w * scale;
+            sizes.right = panels.right_w * scale;
+        }
+        return sizes;
     }
 
     /// Sets the sides the frame's `width` is too narrow for: the right pane goes when the
