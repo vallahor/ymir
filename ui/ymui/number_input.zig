@@ -100,8 +100,8 @@ fn format(bytes: *[text_bytes_max]u8, value: f64, options: NumberInputOptions) [
     if (options.codec) |codec| if (codec.print(bytes, value)) |len| {
         if (len > 0 and len <= bytes.len) {
             const text = bytes[0..len];
-            if (std.unicode.utf8ValidateSlice(text) and std.mem.findAny(u8, text, "\x00\r\n") == null)
-                return text;
+            const single_line = std.mem.findAny(u8, text, "\x00\r\n") == null;
+            if (single_line and std.unicode.utf8ValidateSlice(text)) return text;
         }
     };
     // The comptime block proves the fit.

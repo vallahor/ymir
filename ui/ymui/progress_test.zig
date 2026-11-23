@@ -289,7 +289,8 @@ test "ymui wave8 spinner: a custom icon turns at the chosen period in pixels onl
             if (data.icon != .refresh) continue;
             turns += 1;
             // At 200 ms the clock has completed six 33 ms paint intervals.
-            const expected: f32 = if (measure.unit == .cell) 0 else 2 * std.math.pi * (198.0 / 800.0);
+            const radians: f32 = 2 * std.math.pi * (198.0 / 800.0);
+            const expected = if (measure.unit == .cell) 0 else radians;
             try std.testing.expectApproxEqAbs(expected, data.rotation, 0.001);
         }
         try std.testing.expectEqual(1, turns);

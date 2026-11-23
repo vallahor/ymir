@@ -141,7 +141,9 @@ fn chips(ctx: *Context, tags: *const Tags, options: Options, group: ChipGroup) E
         var buttons: [Tags.COUNT_MAX]ids.Id = undefined;
         for (layout[0..tags.count], buttons[0..tags.count], 0..) |row, *button, index| {
             const parent = ids.make(group.group, row_src, .{ .number = row });
-            button.* = badges.tag_remove_id(parent, chip_src, .{ .text = tags.at(@intCast(index)) });
+            button.* = badges.tag_remove_id(parent, chip_src, .{
+                .text = tags.at(@intCast(index)),
+            });
         }
         chip_keys(ctx, chip_src, group, buttons[0..tags.count]);
     }
