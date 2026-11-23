@@ -10,7 +10,17 @@ const Image = gui.png.Image;
 const Command = ymui.command.Command;
 const Rect = ymui.metrics.Rect;
 const Mode = @FieldType(gui.window.Options, "paint_mode");
-const Case = enum { upward, downward, changed_row, popup, jump, wrong_hint, unrelated_damage };
+const Case = enum {
+    upward,
+    downward,
+    changed_row,
+    popup,
+    jump,
+    wrong_hint,
+    unrelated_damage,
+    fractional_clip,
+    fractional_offset,
+};
 // The old viewport contains only four pixels of each end row. On a 13-pixel
 // scroll the entering row cannot be reused, but the other clipped row can.
 const VIEW: Rect = .{ .x = 31, .y = 60, .width = 445, .height = 264 };
@@ -20,14 +30,20 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
     const offset: f32 = if (!moved) 0 else switch (case) {
         .downward => 13,
         .jump => -VIEW.height,
+        .fractional_offset => -13.25,
         else => -13,
     };
+    var viewport = VIEW;
+    if (case == .fractional_clip or case == .fractional_offset) {
+        // Both clip heights round to the same pixel edge.
+        viewport.height += if (moved) @as(f32, 0.25) else -0.25;
+    }
     var storage: [ROWS + 4]Command = undefined;
     var scene: std.ArrayList(Command) = .initBuffer(&storage);
-    scene.appendAssumeCapacity(.{ .box = VIEW, .kind = .{ .rectangle = .{
+    scene.appendAssumeCapacity(.{ .box = viewport, .kind = .{ .rectangle = .{
         .color = .{ .r = 62, .a = 255 },
     } } });
-    scene.appendAssumeCapacity(.{ .box = VIEW, .kind = .{ .scissor_start = .{
+    scene.appendAssumeCapacity(.{ .box = viewport, .kind = .{ .scissor_start = .{
         .horizontal = true,
         .vertical = true,
     } } });
@@ -54,7 +70,7 @@ fn draw(renderer: *Renderer, case: Case, moved: bool) !void {
         .box = .{ .x = 8, .y = 400, .width = 2, .height = 12 },
         .kind = .{ .rectangle = .{ .color = .{ .g = 255, .a = 255 } } },
     });
-    var hint_box = VIEW;
+    var hint_box = viewport;
     if (case == .wrong_hint) hint_box.x += 8;
     try renderer.begin_frame();
     try renderer.end_frame(&.{
@@ -105,7 +121,7 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
                 // Only four previously visible rows belong to a cell that now needs
                 // new content. Every other overlap pixel, even in the right column,
                 // must be copied. Full-frame byte equality above also checks both edges.
-                .upward, .downward => try testing.expectEqual(
+                .upward, .downward, .fractional_clip => try testing.expectEqual(
                     445 * (264 - 13 - 4),
                     work.scroll_pixels,
                 ),
@@ -114,7 +130,10 @@ fn pass(case: Case, mode: Mode, reference: *[2]?Image) !void {
                     try testing.expectEqual(0, work.scroll_copies);
                     try testing.expectEqual(0, work.scroll_pixels);
                 },
-                .wrong_hint, .jump => try testing.expectEqual(0, work.scroll_pixels),
+                .wrong_hint, .jump, .fractional_offset => {
+                    try testing.expectEqual(0, work.scroll_copies);
+                    try testing.expectEqual(0, work.scroll_pixels);
+                },
                 else => {
                     try testing.expect(work.scroll_pixels > 0);
                     try testing.expect(work.repaint_pixels < 512 * 384);
@@ -140,6 +159,14 @@ test "cached SDL scroll: reuse pixels when rows move upward by 13 pixels" {
 
 test "cached SDL scroll: reuse pixels when rows move downward by 13 pixels" {
     try run(.downward);
+}
+
+test "cached SDL scroll: reuse pixels when fractional clip bounds snap to the same box" {
+    try run(.fractional_clip);
+}
+
+test "cached SDL scroll: reuse no pixels for a fractional scroll offset" {
+    try run(.fractional_offset);
 }
 
 test "cached SDL scroll: repaint a changed row and reuse unchanged rows" {
