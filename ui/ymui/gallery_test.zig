@@ -310,10 +310,10 @@ test "ymui gallery: Saved keeps its box and gets one shadow, quiet border and th
                 try equal(item.data, next.data);
                 try equal(card, item.box);
                 const shadow = item.kind.custom.popup_shadow;
-                try equal(110, shadow.color.a);
+                try equal(64, shadow.color.a);
                 try equal(8, shadow.radius);
-                try equal(12, shadow.blur);
-                try equal(6, shadow.offset_y);
+                try equal(4, shadow.blur);
+                try equal(2, shadow.offset_y);
             }
             if (item.kind != .border) continue;
             if (std.meta.eql(item.box, card)) {
