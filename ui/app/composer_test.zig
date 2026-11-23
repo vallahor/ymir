@@ -236,6 +236,31 @@ test "app composer: a cut notice has its full tooltip and can be dismissed" {
     try testing.expectEqual(app_file.Intent.none, app.take_intent());
 }
 
+test "app composer: the window's notice sits above the status row, clear of the More tab" {
+    const frame: Metrics = .pixels(.{ .width = 480, .height = 600 }, 1);
+    var screen: Screen = .{};
+    try screen.init(frame);
+    defer screen.deinit();
+    const app = &screen.app;
+    const reason = "vcs/diff failed: Trust the working tree before reading its Git diff.";
+    app.composer.set_notice(.failure, "{s}", .{reason});
+    try screen.settle();
+    const ctx = screen.ctx;
+    const body = ctx.box_of(ctx.find_tag("notice_body").?).?;
+    const close = ctx.box_of(ctx.find_tag("notice_close").?).?;
+    const row = ctx.box_of(app.status.row_id).?;
+    const more = ctx.box_of(ctx.find_tag("status_more").?).?;
+    const prompt = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    // Above the status row: the More tab and the row stay uncovered.
+    try testing.expect(body.y + body.height <= row.y);
+    try testing.expect(close.y + close.height <= row.y);
+    try testing.expect(close.y + close.height <= more.y);
+    try testing.expect(row.y + row.height <= prompt.y);
+    // Left aligned with the row; the close at the row's right end.
+    try testing.expectEqual(row.x, body.x);
+    try testing.expectApproxEqAbs(row.x + row.width, close.x + close.width, 0.01);
+}
+
 /// Three lines typed with Shift+Enter and Alt+Enter, then a refused send with its reason.
 fn composer_frames(
     frame_metrics: Metrics,
@@ -309,6 +334,9 @@ test "composer record: the focused line anchors the caret at both densities" {
         var screen: Screen = .{};
         try screen.init(pixels.with_density(density));
         defer screen.deinit();
+        // The field colors below are the Catppuccin Mocha ones.
+        screen.app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
+        try screen.settle();
         const ctx = screen.ctx;
         const card = try bounds(ctx, .prompt_card);
         const left = card.x + 6 + 6 / density;

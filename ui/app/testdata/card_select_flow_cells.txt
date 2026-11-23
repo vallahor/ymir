@@ -41,7 +41,7 @@ scissor_start 30,2 70x6
 text 30,2 7x1 role=ui color=faint "request"
 text 38,2 13x1 role=ui color=muted "Pick a branch"
 scissor_end 0,0 0x0
-rectangle 28,8 74x7 color=raised radius=round tag=card
+rectangle 28,8 74x7 color=surface radius=card tag=card
 scissor_start 29,9 72x5
 text 29,9 10x1 role=bold color=warning "Choose one"
 text 29,10 13x1 role=ui color=text "Pick a branch" tag=card_reason
@@ -50,7 +50,7 @@ text 29,11 7x1 role=ui color=strong "1  main"
 text 29,12 6x1 role=ui color=text "2  dev"
 text 29,13 28x1 role=ui color=faint "↑↓ Enter choose · Esc cancel"
 scissor_end 0,0 0x0
-border 28,8 74x7 color=border kind=thin radius=round width=1,1,1,1 tag=card
+border 28,8 74x7 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
 scissor_start 30,15 70x4
 rectangle 30,15 70x4 color=background radius=pill tag=prompt_card
 scissor_start 31,16 68x1

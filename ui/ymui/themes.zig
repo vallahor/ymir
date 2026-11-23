@@ -59,7 +59,7 @@ pub const Host = enum(u8) { terminal, window };
 pub fn default_of(host: Host) ThemeId {
     return switch (host) {
         .terminal => .terminal,
-        .window => .catppuccin_mocha,
+        .window => .targino,
     };
 }
 

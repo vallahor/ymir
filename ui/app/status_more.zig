@@ -12,7 +12,7 @@ card: ymui.Id = .none,
 list: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
-pub const Action = enum { none, opened, closed, skills };
+pub const Action = enum { none, opened, closed, skills, trust };
 pub const Skills = enum { loading, empty, ready };
 
 pub fn focused(menu: StatusMore, ctx: *const Context) bool {
@@ -20,15 +20,21 @@ pub fn focused(menu: StatusMore, ctx: *const Context) bool {
 }
 
 /// Take dismissal before pane focus, shortcuts and the prompt. A press has a separate
-/// synthetic focus event; neither event may reach the control behind the menu.
+/// synthetic focus event; neither event may reach the control behind the menu. A press after
+/// a key of the open list waits: the caller calls again after the list took its keys, because
+/// a key can open a modal that takes the press.
 pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool) Action {
     if (menu.card == .none) return .none;
+    var list_keys = false;
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
         switch (event.data) {
             .key => |key| {
                 if (list_open and key.mods.is_none()) switch (key.code) {
-                    .enter, .up, .down, .left, .right, .home, .end, .escape => continue,
+                    .enter, .up, .down, .left, .right, .home, .end, .escape => {
+                        list_keys = true;
+                        continue;
+                    },
                     else => {},
                 };
                 ctx.handle(event, @src());
@@ -42,6 +48,7 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
             },
             .mouse => |mouse| {
                 if (mouse.action != .press) continue;
+                if (list_keys) return .none;
                 for ([_]ymui.Id{ menu.opener, menu.card, menu.list }) |id| {
                     const box = ctx.box_of(id) orelse continue;
                     if (box.contains(mouse.position)) break;
@@ -70,12 +77,14 @@ pub fn flank(row_width: f32, scale: f32) f32 {
     return (row_width - (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale) / 2;
 }
 
-/// Widths before rounding, in the same coordinate system as the centered prompt.
+/// Widths before rounding, in the same coordinate system as the centered prompt. `trust`:
+/// the root of the untrusted working tree; its Trust button sits in the gap left of "…".
 pub fn draw(
     menu: *StatusMore,
     ctx: *Context,
     row_width: f32,
     leading: f32,
+    trust: ?[]const u8,
 ) Error!Action {
     const scale = ctx.metrics.line / 20;
     const slot = (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
@@ -89,6 +98,7 @@ pub fn draw(
         .align_x = .end,
     });
     defer ymui.row_end(ctx);
+    const trusted = if (trust) |root| try draw_trust(ctx, root, free, scale) else false;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "more_slot",
         .width = .{ .fixed = slot },
@@ -144,6 +154,7 @@ pub fn draw(
     });
     ymui.row_end(ctx);
     ymui.box_end(ctx);
+    if (trusted) return .trust;
     if (!open) {
         if (hit.hovered) try ymui.tooltip(ctx, id, "Skills, plugins", .above);
         return if (hit.fired()) .closed else .none;
@@ -151,7 +162,57 @@ pub fn draw(
     return if (opening) .opened else .none;
 }
 
+const TRUST_LABEL = "Not trusted · Trust";
+const TRUST_TIP = "{s} is not trusted yet: its AGENTS.md, skills, .ymir/checks.json, " ++
+    ".ymir/roots.json and shared settings do not reach the agent.\nTrust it only if you know " ++
+    "where it comes from (also /ymir-trust or ymir-server --trust DIR)";
+const TRUST_TIP_BYTES_MAX = 1024;
+
+/// The Trust button: one click asks the agent to trust its working tree. It shows only when
+/// it fits in `free`, the gap before the handle.
+fn draw_trust(ctx: *Context, root: []const u8, free: f32, scale: f32) Error!bool {
+    const width = ctx.text_size(.small, TRUST_LABEL).width + 12 * scale;
+    const gap = 8 * scale;
+    if (width > free - 2 * gap) return false;
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "status_trust",
+        .semantic = .button,
+        .accessible_label = TRUST_LABEL,
+        .states = hit.states(false, false),
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = ctx.metrics.line },
+        .align_x = .center,
+        .align_y = .center,
+        .fill = if (hit.hovered) .hover else .input,
+        .border = .thin,
+        .border_color = if (hit.hovered) .border_focus else .border,
+        .overlay_border = true,
+        .radius = .inner,
+    });
+    _ = try ymui.label(ctx, @src(), TRUST_LABEL, .{
+        .role = .small,
+        .color = if (hit.hovered) .strong else .text,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    if (hit.hovered) {
+        var buffer: [TRUST_TIP_BYTES_MAX]u8 = undefined;
+        const folder = if (root.len > 0) root else "The working tree";
+        const tip = std.mem.print(&buffer, TRUST_TIP, .{folder}) catch folder;
+        try ymui.tooltip(ctx, id, tip, .above);
+    }
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
+    ymui.box_end(ctx);
+    return hit.fired();
+}
+
 const Tab = enum { skills, plugins, payload, profiler };
+/// The bar's height and its gap above the status row; the Skills list has the same gap
+/// above the bar.
+const BAR_HEIGHT = 30;
+const BAR_GAP = 4;
 
 /// Skills uses the session command catalog. Other tabs describe a client limitation.
 pub fn draw_bar(
@@ -183,14 +244,14 @@ pub fn draw_bar(
     const x_max = @max(row.x, row.x + row.width - width);
     const x = std.math.clamp(anchor.center().x - width / 2, row.x, x_max);
     menu.card = try ymui.layer_begin(ctx, @src(), .{
-        .origin = .{ .x = x, .y = row.y - 34 * scale },
+        .origin = .{ .x = x, .y = row.y - (BAR_HEIGHT + BAR_GAP) * scale },
         .shadow = true,
         .trap = true,
         .card = .{
             .tag = "status_more_menu",
             .direction = .row,
             .width = .{ .fixed = width },
-            .height = .{ .fixed = 30 * scale },
+            .height = .{ .fixed = BAR_HEIGHT * scale },
             .padding = .tab_gap,
             .fill = .surface,
             .border = .thin,
@@ -199,6 +260,7 @@ pub fn draw_bar(
         },
     });
     defer ymui.layer_end(ctx);
+    const prior_list = menu.list;
     menu.list = .none;
     var choice: ?skills_menu.Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
@@ -229,13 +291,30 @@ pub fn draw_bar(
             .wrap = .none,
         });
         if (!usable) try ymui.tooltip(ctx, id, switch (tab) {
-            .skills => if (availability == .loading) "Loading skills…" else "No skills available",
+            .skills => if (availability == .loading)
+                "Loading skills…"
+            else
+                "No skills found for this project (Settings → Skills)",
             .plugins => "Plugin management is not available in this client",
             .payload => "Payload inspection is not available in this client",
             .profiler => "Profiling is not available in this client",
         }, .above);
         if (selected) {
-            var options: ymui.layer.LayerOptions = .{ .placement = .above };
+            // The list ends at the tab's right end, a gap above the bar, so the bar stays in
+            // sight. Its size and the tab's box come from the last frame.
+            const prior = ctx.box_of(prior_list);
+            const tab_box = ctx.box_of(id);
+            if (prior == null or tab_box == null) ctx.refresh(@src());
+            const size: ymui.metrics.Size = if (prior) |box|
+                .{ .width = box.width, .height = box.height }
+            else
+                .{ .width = 0, .height = 0 };
+            const right = if (tab_box) |box| box.x + box.width else x + widths[i];
+            const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
+            var options: ymui.layer.LayerOptions = .{ .origin = .{
+                .x = @max(row.x, right - size.width),
+                .y = @max(0, bar_top - BAR_GAP * scale - size.height),
+            } };
             options.card.tag = "skills";
             menu.list = try ymui.layer_begin(ctx, @src(), options);
             choice = try picker.draw(ctx, palette);
