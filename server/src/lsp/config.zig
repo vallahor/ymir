@@ -89,6 +89,57 @@ pub fn entry_of_path(
     return null;
 }
 
+pub const Candidate = struct {
+    config: Config,
+    priority: usize,
+    /// The configured suffix that matched the sample, or empty for an exact file name.
+    suffix: []const u8,
+};
+
+/// All distinct servers that can read the path, in language table order.
+pub fn candidates(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error![]const Candidate {
+    const base = std.fs.path.basename(path);
+    const extension = if (std.mem.findScalarLast(u8, base, '.')) |dot| base[dot..] else "";
+    var list: std.ArrayList(Candidate) = .empty;
+    var seen: std.array_hash_map.String(void) = .empty;
+    for (table.entries, 0..) |*entry, priority| {
+        if (entry.get("lsp") == null) continue;
+        const suffix = try matching_suffix(arena, entry, base, extension) orelse continue;
+        const config = switch (try of_entry(arena, table, entry)) {
+            .config => |config| config,
+            .missing => continue,
+        };
+        const item = try seen.getOrPut(arena, config.server);
+        if (!item.found_existing) try list.append(arena, .{
+            .config = config,
+            .priority = priority,
+            .suffix = suffix,
+        });
+    }
+    return list.items;
+}
+
+fn matching_suffix(
+    arena: Allocator,
+    entry: *const languages.Entry,
+    base: []const u8,
+    extension: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (extension.len > 0) {
+        for (try parse_names(arena, entry.get("extensions"))) |suffix| {
+            if (std.ascii.eqlIgnoreCase(suffix, extension)) return suffix;
+        }
+    }
+    for (try parse_names(arena, entry.get("files"))) |name| {
+        if (std.mem.eql(u8, name, base)) return "";
+    }
+    return null;
+}
+
 /// The server of a table entry, or why it has none.
 pub fn of_entry(
     arena: Allocator,
