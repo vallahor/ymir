@@ -1267,6 +1267,37 @@ pub fn kind_of_path(io: Io, full: []const u8) ?Io.File.Kind {
     return stat.kind;
 }
 
+/// A search root as grep and find check it before they search: its kind, or the failure that
+/// names a root that is not there (with the nearest folder that exists) or, for find, a root
+/// that is no folder. A missing root is not a result with no match.
+const SearchRoot = union(enum) { kind: Io.File.Kind, failed: Result };
+
+fn search_root(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    comptime directory: bool,
+) error{OutOfMemory}!SearchRoot {
+    const shown = display(context, full);
+    const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err| {
+        const near = if (err == error.FileNotFound)
+            try missing_path.hint(arena, context, full)
+        else
+            "";
+        return .{ .failed = try fail(
+            arena,
+            "search path \"{s}\": {s}; verify the path before searching{s}",
+            .{ shown, missing_path.word(err), near },
+        ) };
+    };
+    if (directory and stat.kind != .directory) return .{ .failed = try fail(
+        arena,
+        "find path \"{s}\" is not a directory; use its parent directory and a filename pattern",
+        .{shown},
+    ) };
+    return .{ .kind = stat.kind };
+}
+
 // grep ---------------------------------------------------------------------------------------
 
 const Matcher = struct {
@@ -1662,10 +1693,10 @@ pub fn grep(
     var prefix: []const u8 = "";
     var truncated = false;
     var single: [1][]const u8 = undefined;
-    const kind = kind_of_path(
-        context.io,
-        full,
-    ) orelse return fail(arena, "{s}: no such file or folder", .{display(context, full)});
+    const kind = switch (try search_root(arena, context, full, false)) {
+        .kind => |kind| kind,
+        .failed => |failed| return failed,
+    };
     if (kind == .directory) {
         const query: Searcher.Query = .{ .grep = .{
             .pattern = pattern,
@@ -1841,8 +1872,10 @@ pub fn find(
     const pattern = args.string("pattern") orelse return fail(arena, "find needs pattern", .{});
     const limit = count_arg(args, "limit", FIND_SHOWN_DEFAULT, SHOWN_MAX);
     const full = try resolve(arena, context, args.string("path") orelse ".");
-    if (kind_of_path(context.io, full) != .directory)
-        return fail(arena, "{s}: no such folder", .{display(context, full)});
+    switch (try search_root(arena, context, full, true)) {
+        .kind => {},
+        .failed => |failed| return failed,
+    }
     const walked = search_files(
         arena,
         context.io,
@@ -2942,6 +2975,49 @@ test "harness files: grep with no match gives an empty items list; a context out
         search,
     );
     try testing.expect(!number_context.failed);
+}
+
+test "harness files: grep and find name a missing root and its nearest folder; find refuses a file root" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/a.zig", "fn main() void {}\n");
+    var flag: std.atomic.Value(bool) = .init(false);
+    const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
+    const missing = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"main\",\"path\":\"src/b.zig\"}"),
+        false,
+        search,
+    );
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("search path \"src/b.zig\": Not_Exist; verify the path " ++
+        "before searching\nNearest folder that exists: src. Close names there: a.zig.", missing.text);
+    const no_folder = try find(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"*.zig\",\"path\":\"lib\"}"),
+        false,
+        search,
+    );
+    try testing.expect(no_folder.failed);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        no_folder.text,
+        "search path \"lib\": Not_Exist; verify the path before searching\n",
+    ));
+    const file_root = try find(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"*.zig\",\"path\":\"src/a.zig\"}"),
+        false,
+        search,
+    );
+    try testing.expect(file_root.failed);
+    try testing.expectEqualStrings("find path \"src/a.zig\" is not a directory; use its parent " ++
+        "directory and a filename pattern", file_root.text);
 }
 
 test "harness files: a backend's files get the walk's order and folder rules" {

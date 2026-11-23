@@ -29,6 +29,7 @@ pub const STMT_TEXT_MAX: u32 = 100;
 const READS: std.EnumSet(Helper) = .initMany(
     &.{
         .read_lines,
+        .lines,
         .around,
         .region,
         .outline,
@@ -379,9 +380,9 @@ const Walk = struct {
                 if (callee.a != 0) return .write;
                 const name = ast.name_text(callee.name);
                 if (PURE_GLOBALS.has(name)) return .none;
-                const Builtin = enum { lsp, revert };
+                const Builtin = enum { lsp, load, revert };
                 if (std.meta.stringToEnum(Builtin, name)) |builtin| return switch (builtin) {
-                    .lsp => .read,
+                    .lsp, .load => .read,
                     .revert => .write,
                 };
                 const helper = std.meta.stringToEnum(Helper, name) orelse return .write;

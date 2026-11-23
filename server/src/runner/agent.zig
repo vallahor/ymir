@@ -271,10 +271,6 @@ pub const RewindTools = struct {
         name: rewind_module.Name,
         args_json: []const u8,
     ) rewind_module.Result,
-
-    pub const DESCRIPTION = "\nExploration: tools.checkpoint{goal=...} marks the context; " ++
-        "tools.rewind{report=..., files=false, force=false} replaces the exploration with " ++
-        "the report after the script. files=true also restores files to the checkpoint.";
 };
 
 /// Overlays the two agent-owned tools on a single script's catalog. A streamed script can

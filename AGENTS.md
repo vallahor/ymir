@@ -39,7 +39,8 @@
   Debug is the default mode because it compiles fastest.
 - When a change is done: its tests once, `zig build test -Dfilter=NAME`.
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
-- Gate, once before a merge into main: `zig fmt --check --exclude zig-pkg . && zig build test && zig build conformance && zig build doc_check`.
+- Gate, once before a merge into main: `zig fmt --check --exclude zig-pkg . && zig build test && zig build conformance && zig build doc_check && zig build codemode_parity -Dparity_reference=<reference ymir-server>`.
+  The last step needs the built reference binary and its `fake_provider` next to it.
   `zig-pkg/` holds the fetched packages (Ghostty and its dependencies): it is not our code, so `zig fmt` skips it.
   Tests have zero leaks (`std.testing.allocator`).
 

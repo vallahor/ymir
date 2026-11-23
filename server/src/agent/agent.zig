@@ -1649,13 +1649,6 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     else
         &rewind_module.SCHEMAS;
     const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, direct });
-    for (schemas) |*schema| {
-        if (!std.mem.eql(u8, schema.name, CODEMODE_NAME)) continue;
-        schema.description = try std.mem.concat(arena, u8, &.{
-            schema.description, seam.RewindTools.DESCRIPTION,
-        });
-        break;
-    }
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .user = prompt.user_digest(native.config.parts),
@@ -2434,6 +2427,10 @@ const Slot = struct {
     refused: bool = false,
     /// What `check_args` decided about the call's arguments; "" when nothing.
     args_note: []const u8 = "",
+    /// The first call of its answer. Once admitted, its arguments go whole to the tool's
+    /// stream, so a codemode call runs and reports as a streamed run, as when it starts while
+    /// the answer streams; the later calls of the answer run whole.
+    first: bool = false,
     arena: std.heap.ArenaAllocator,
 };
 
@@ -2462,6 +2459,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(
                 call.name,
             )) |kind| native.tools.lane(kind) else .bash,
+            .first = count_calls == 0,
             .arena = .init(native.gpa),
         };
         const args = try notes_module.check_args(
@@ -2957,6 +2955,14 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
+        if (slot.first and std.mem.eql(u8, call.name, CODEMODE_NAME)) {
+            native.tools.stream(.{
+                .id = call.id,
+                .name = call.name,
+                .args_json = call.args_json,
+                .rewind = native.rewind_tools(),
+            });
+        }
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
     }

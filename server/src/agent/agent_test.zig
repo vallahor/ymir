@@ -2252,30 +2252,41 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
+/// A script catalog with no tools: a codemode run under it calls only helpers.
+const EmptyCatalog = struct {
+    const Catalog = @import("../codemode/catalog.zig");
+
+    fn list(_: *anyopaque) []const Catalog.Tool {
+        return &.{};
+    }
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+        _: *const std.atomic.Value(bool),
+    ) Catalog.StartError!Catalog.CallId {
+        return error.UnknownTool;
+    }
+    fn wait(
+        _: *anyopaque,
+        _: Catalog.CallId,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}!Catalog.Result {
+        unreachable; // No call started.
+    }
+
+    fn catalog(unused: *u8) Catalog.Catalog {
+        return .{ .context = unused, .vtable = &.{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        } };
+    }
+};
+
 test "agent core: codemode checkpoint and rewind schedule changes after the script" {
     const AgentTool = @import("../codemode/agent_tool.zig");
-    const Catalog = @import("../codemode/catalog.zig");
-    const Empty = struct {
-        fn list(_: *anyopaque) []const Catalog.Tool {
-            return &.{};
-        }
-        fn start(
-            _: *anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: bool,
-            _: *const std.atomic.Value(bool),
-        ) Catalog.StartError!Catalog.CallId {
-            return error.UnknownTool;
-        }
-        fn wait(
-            _: *anyopaque,
-            _: Catalog.CallId,
-            _: std.mem.Allocator,
-        ) error{OutOfMemory}!Catalog.Result {
-            unreachable; // No call started.
-        }
-    };
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             if (std.mem.eql(u8, call.id, "blocked")) return .{ .deny = "script not admitted" };
@@ -2304,11 +2315,7 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         var codemode_tool: AgentTool = .{
             .gpa = testing.allocator,
             .io = testing.io,
-            .catalog = .{ .context = &unused, .vtable = &.{
-                .list = Empty.list,
-                .start = Empty.start,
-                .wait = Empty.wait,
-            } },
+            .catalog = EmptyCatalog.catalog(&unused),
             .mode = mode,
         };
         defer codemode_tool.deinit();
@@ -2336,7 +2343,8 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         try h.finish();
         const bodies = h.server.bodies.items;
         try testing.expectEqual(replies.len, bodies.len);
-        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") != null);
+        // The codemode description is the reference's: it adds no checkpoint line.
+        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") == null);
         try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
         try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
         try testing.expect(std.mem.find(u8, bodies[1], "checkpoint did not run") != null);
@@ -2369,6 +2377,46 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         try testing.expectEqual(first_state, saved.steps[0].state);
         try testing.expectEqual(next_state, saved.steps[1].state);
     }
+}
+
+test "agent core: the first codemode call of an answer runs streamed; a later call runs whole" {
+    const AgentTool = @import("../codemode/agent_tool.zig");
+    const two_scripts =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"first\",\"type\":\"function\",\"function\":{\"name\":" ++
+        "\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"local x = 1\\\\nerror('one')\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"second\",\"type\":\"function\",\"function\":{\"name\":" ++
+        "\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"local x = 1\\\\nerror('two')\\\"}\"}}" ++
+        "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{ .{ .recorded = two_scripts }, .{ .script = .{ .text = "done" } } };
+    var unused: u8 = 0;
+    var codemode_tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = EmptyCatalog.catalog(&unused),
+        .mode = .on,
+    };
+    defer codemode_tool.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.tools = codemode_tool.tools();
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run both" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    errdefer std.debug.print("request 2:\n{s}\n", .{bodies[1]});
+    // A streamed run quotes no source line of its error, as the reference's streamed run.
+    try testing.expect(std.mem.find(u8, bodies[1], ":2: one") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "| error('one')") == null);
+    // The later call of the same answer runs whole and quotes its line.
+    try testing.expect(std.mem.find(u8, bodies[1], "| error('two')") != null);
 }
 
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
