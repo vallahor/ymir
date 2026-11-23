@@ -876,10 +876,11 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    // No model: the row says so, with no mark.
+    // Without a model, omit both the footer chip and the no-key mark.
     try screen.settle();
     const t = &screen.t;
-    try testing.expect(std.mem.indexOf(u8, t.recorded(), "\"no model ▾\"") != null);
+    try testing.expect(screen.ctx.find_tag("model") == null);
+    try testing.expect(std.mem.indexOf(u8, t.recorded(), "no model") == null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

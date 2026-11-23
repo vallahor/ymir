@@ -43,7 +43,7 @@ scissor_start 164,32 634x686
 rectangle 164,32 634x32 color=background radius=none tag=center_tabs
 rectangle 164,34 48x30 color=surface radius=round tag=main_tab
 text 174,41.5 28x14 role=small color=text "Main"
-text 220,39 14x14 role=ui color=muted "+" icon=plus
+text 220,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x654 color=surface radius=card
 scissor_start 188,80 586x500
 text 192,84.75 16x16 role=ui color=muted "‹" icon=chevron_left

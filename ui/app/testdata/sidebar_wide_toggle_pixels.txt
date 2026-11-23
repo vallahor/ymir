@@ -12,7 +12,7 @@ scissor_start 2,32 454x166
 rectangle 2,32 454x32 color=background radius=none tag=center_tabs
 rectangle 2,34 48x30 color=surface radius=round tag=main_tab
 text 12,41.5 28x14 role=small color=text "Main"
-text 58,39 14x14 role=ui color=muted "+" icon=plus
+text 58,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 2,64 454x134 color=surface radius=card
 scissor_start 2,70 454x20
 text 2,73 7x14 role=small color=muted "…"
@@ -41,25 +41,26 @@ scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 458,32 540x166
 rectangle 458,32 540x32 color=background radius=none tag=panel_tabs
-rectangle 458,34 91x30 color=surface radius=round tag=panel_tab
-text 468,41 16x16 role=ui color=strong "±" icon=file_diff
-text 491,41 32x16 role=ui color=strong "Diff"
-text 530,41 16x16 role=ui color=muted "×" icon=close
+rectangle 458,34 83x30 color=surface radius=round tag=panel_tab
+text 468,42.5 12x12 role=ui color=strong "±" icon=file_diff
+text 487,41.5 28x14 role=small color=text "Diff"
+text 523,42.5 12x12 role=ui color=muted "×" icon=close
 text 952,39 14x14 role=ui color=muted "+" icon=plus
 text 979,39 14x14 role=ui color=muted "⤢" icon=expand
 rectangle 458,64 540x134 color=surface radius=card
 scissor_start 458,64 540x34
-text 468,72.5 56x16 role=ui color=text "Changes"
-text 526,72.5 16x16 role=small color=faint "▾" icon=chevron_down
-text 838,72.5 16x16 role=ui color=muted "↻" icon=refresh
-rectangle 862,68.5 46x24 color=background radius=round tag=views
-rectangle 864,70.5 20x20 color=selection radius=round tag=stacked
-text 866,72.5 16x16 role=ui color=strong "☰" icon=stacked
-text 888,72.5 16x16 role=ui color=muted "◫" icon=split
-rectangle 912,68.5 24x24 color=selection radius=round tag=wrap
-text 916,72.5 16x16 role=ui color=strong "↩" icon=wrap
-text 944,72.5 16x16 role=ui color=muted "¶" icon=whitespace
-text 972,72.5 16x16 role=ui color=muted "⊢" icon=tree
+text 471,73 56x16 role=ui color=text "Changes"
+text 531,75 12x12 role=small color=faint "▾" icon=chevron_down
+text 839,74 14x14 role=ui color=muted "↻" icon=refresh
+rectangle 862,69 46x24 color=background radius=card tag=views
+rectangle 864,71 20x20 color=selection radius=round tag=stacked
+text 867,74 14x14 role=ui color=strong "☰" icon=stacked
+text 889,74 14x14 role=ui color=muted "◫" icon=split
+rectangle 912,69 24x24 color=selection radius=round tag=wrap
+text 917,74 14x14 role=ui color=strong "↩" icon=wrap
+rectangle 940,69 24x24 color=selection radius=round tag=ws
+text 945,74 14x14 role=ui color=strong "¶" icon=whitespace
+text 973,74 14x14 role=ui color=muted "⊢" icon=tree
 border 458,64 540x34 color=border kind=thin radius=none width=0,0,0,1 tag=diff_toolbar
 scissor_end 0,0 0x0
 scissor_start 458,98 540x100
