@@ -168,7 +168,6 @@ sidebar_layout_followup: needs host state: workers
 sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7)
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: the session … menu: does not draw "<Ellipsis>" (line 6)
-spacing: Settings: does not draw "<Oct_Gear>" (line 4)
 spend_alert: needs host state: usage
 steer_edit: does not draw "Use the old parser" (line 15)
 steer_images_stop: the Working-for status: does not draw "Working for" (line 5)

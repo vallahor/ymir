@@ -324,9 +324,12 @@ pub const DiffView = struct {
     }
 };
 
+pub const DrawOptions = struct { width: f32, code_font: i32 };
+
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
 /// strip offers "Restore layout" in place of the expand button.
-pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Action {
+pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) Error!Action {
+    const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
     const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_view",
@@ -338,7 +341,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Actio
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    if (try draw_files(view, ctx, sizes)) ctx.refresh(@src());
+    if (try draw_files(view, ctx, sizes, options.code_font)) ctx.refresh(@src());
     if (view.tree) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
@@ -832,7 +835,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
 }
 
 /// Draws the rows; true when a click changed a row.
-fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
+fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Error!bool {
     var changed = false;
     const list = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_list",
@@ -844,7 +847,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
     const tint = try view.reveal_tint(ctx);
-    const g: body_file.Geometry = .of(ctx);
+    const g: body_file.Geometry = .of(ctx, code_font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
     const body = &view.body;
     body.input(ctx, list, &view.rows, g);
