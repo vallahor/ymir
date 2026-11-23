@@ -224,6 +224,7 @@ pub const Channel = struct {
             .cancelled => return error.Interrupted,
             .failed => return error.Transport,
         };
+        assert(channel_state.method == .POST or channel_state.method == .DELETE);
         const deleting = channel_state.method == .DELETE;
         const initializing = !channel_state.opened and !deleting and channel_state.kind == .request;
         var headers: [HEADERS_MAX]std.http.Header = undefined;
@@ -367,6 +368,7 @@ fn now_ns(io: std.Io) u64 {
     return @intCast(@max(0, now.toNanoseconds()));
 }
 
+const fake_provider = @import("../providers/fake.zig");
 const testing = std.testing;
 const Client = client_module.Client;
 const net = std.Io.net;
@@ -436,9 +438,11 @@ const FakeHttp = struct {
                 }
                 const method = request.head.method;
                 var body_buffer: [4096]u8 = undefined;
-                const body_reader = request.readerExpectNone(&body_buffer);
                 var body_storage: [8192]u8 = undefined;
-                const length = body_reader.readSliceShort(&body_storage) catch break;
+                const length = if (fake_provider.body_reader(&request, &body_buffer)) |input|
+                    input.readSliceShort(&body_storage) catch break
+                else
+                    0;
                 served += 1;
                 fake.respond(&request, method, body_storage[0..length], session, versioned) catch break;
             }
@@ -559,6 +563,38 @@ const HttpFixture = struct {
         return fixture.client.call(fixture.arena_state.allocator(), "fetch", "{}", &fixture.stop);
     }
 };
+
+test "fake HTTP servers: GET and DELETE without body framing" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var mcp = try FakeHttp.init(io);
+    defer mcp.listener.deinit(io);
+    var serving_mcp = try io.concurrent(FakeHttp.serve, .{ &mcp, io, 2 });
+    defer serving_mcp.cancel(io);
+    const ok: fake_provider.Reply = .{ .status = .{ .code = 200, .body = "" } };
+    var provider = try fake_provider.Server.init(io, 0, &.{ ok, ok });
+    defer provider.deinit(io, gpa);
+    var serving_provider = try io.concurrent(fake_provider.Server.serve, .{ &provider, io, gpa });
+    errdefer serving_provider.cancel(io) catch |err| std.debug.print("fake: {t}\n", .{err});
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    for ([_]u16{ mcp.port, provider.port }) |port| {
+        var storage: [64]u8 = undefined;
+        const url = try std.mem.print(&storage, "http://127.0.0.1:{d}/", .{port});
+        for ([_]std.http.Method{ .GET, .DELETE }) |method| {
+            const result = try client.fetch(.{ .location = .{ .url = url }, .method = method });
+            const expected: std.http.Status = if (port == provider.port) .ok else switch (method) {
+                .GET => .accepted,
+                .DELETE => .method_not_allowed,
+                else => unreachable,
+            };
+            try testing.expectEqual(expected, result.status);
+        }
+    }
+    try serving_provider.await(io);
+    try testing.expectEqual(2, provider.bodies.items.len);
+    for (provider.bodies.items) |body| try testing.expectEqual(0, body.len);
+}
 
 test "mcp http: handshake, an event stream listing and a call with the session id" {
     var fixture: HttpFixture = undefined;

@@ -991,12 +991,24 @@ test "codemode helpers: is_field takes each named field and expect, nothing else
 const PS_CALL = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n";
 
 test "codemode helpers: stacks takes a pid and refuses a process this server did not start" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    // In the fake snapshot the ancestry of sleep is 202 -> 101 -> 1. If the server
+    // collides with that chain, use PID 1, or an absent PID when the server is init.
+    const pid: u32 = switch (std.c.getpid()) {
+        1 => 2,
+        101, 202 => 1,
+        else => 202,
+    };
+    var message: [80]u8 = undefined;
+    const refused = try std.mem.print(&message, "stacks: pid {d} is not a running process " ++
+        "this agent started", .{pid});
+    inline for (.{ "{d}", "{{{d}}}", "{{pdi={d}}}" }) |argument| {
+        var code: [64]u8 = undefined;
+        const source = try std.mem.print(&code, "return select(2, pcall(stacks, " ++
+            argument ++ "))", .{pid});
+        try expect_cases(&.{.{ .source = source, .text = refused, .calls = PS_CALL }});
+    }
     try expect_cases(&.{
-        // a process that descends from another one, not from this server
-        .{ .source = "return select(2, pcall(stacks, 202))", .text = "stacks: pid 202 is not a running process this agent started", .calls = PS_CALL },
-        // one positional value is the pid; a one-edit typo is the field
-        .{ .source = "return select(2, pcall(stacks, {7}))", .text = "stacks: pid 7 is not a running process this agent started" },
-        .{ .source = "return select(2, pcall(stacks, {pdi=7}))", .text = "stacks: pid 7 is not a running process this agent started" },
         .{ .source = "return select(2, pcall(stacks, {}))", .text = "stacks: pid is required; fields: pid", .calls = "" },
         .{ .source = "return select(2, pcall(stacks))", .text = "stacks: pid is required; fields: pid", .calls = "" },
         .{ .source = "return select(2, pcall(stacks, 'x'))", .text = "stacks{...}: give a table with fields pid", .calls = "" },

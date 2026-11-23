@@ -99,6 +99,15 @@ pub const Reply = union(enum) {
 /// The most bytes of a request body that the server reads.
 pub const REQUEST_BYTES_MAX: u32 = 64 * 1024 * 1024;
 
+/// Only a framed body has a mutable reader. For an unframed request (or HEAD), Zig
+/// returns Reader.ending, a shared const instance whose cursor must not be advanced.
+pub fn body_reader(request: *std.http.Server.Request, buffer: []u8) ?*std.Io.Reader {
+    if (request.head.method == .HEAD) return null;
+    if (request.head.transfer_encoding == .none and (request.head.content_length orelse 0) == 0)
+        return null;
+    return request.readerExpectNone(buffer);
+}
+
 /// The most connections the server serves at once; it closes one more at once.
 pub const CONNECTIONS_MAX: u32 = 16;
 
@@ -236,8 +245,10 @@ pub const Server = struct {
                 else => |other| return other,
             };
             var body_buffer: [4096]u8 = undefined;
-            const body_reader = request.readerExpectNone(&body_buffer);
-            const body = try body_reader.allocRemaining(gpa, .limited(REQUEST_BYTES_MAX));
+            const body = if (body_reader(&request, &body_buffer)) |input|
+                try input.allocRemaining(gpa, .limited(REQUEST_BYTES_MAX))
+            else
+                &.{};
             const has_result = std.mem.find(u8, body, "\"role\":\"tool\"") != null;
             const index = (try server.claim(io, gpa, body)) orelse return;
             defer server.responded(io);

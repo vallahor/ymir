@@ -365,7 +365,7 @@ fn exists(io: Io, dir: Io.Dir, name: []const u8) bool {
     return true;
 }
 
-const SwapError = Io.Dir.CopyFileError || Io.Dir.RenameError;
+const SwapError = Io.Dir.StatFileError || Io.Dir.CopyFileError || Io.Dir.RenameError;
 
 fn swap_one(
     io: Io,
@@ -376,6 +376,7 @@ fn swap_one(
     old: []const u8,
     swap: Swap,
 ) SwapError!void {
+    if ((try bin.statFile(io, name, .{})).kind == .directory) return error.IsDir;
     switch (swap) {
         .copy_aside => {
             try Io.Dir.copyFile(bin, name, bin, old, io, .{});
@@ -795,7 +796,9 @@ test "update install: a failed swap puts the files replaced before back" {
     };
     const place: Place = .{ .dir = bin, .path = "bin" };
     const outcome = try install(arena, io, map.source(), TEST_REPO, "1.2.0", TEST_TARGET, place);
-    try testing.expect(std.mem.startsWith(u8, outcome.failure, "cannot replace ymir-tui: "));
+    try testing.expect(std.mem.startsWith(u8, outcome.failure, "cannot replace ymir-tui: IsDir;"));
+    try testing.expectEqual(.directory, (try bin.statFile(io, "ymir-tui", .{})).kind);
+    try testing.expect(!exists(io, bin, "ymir-tui.old"));
     const back = "the files replaced before it are back";
     try testing.expect(std.mem.endsWith(u8, outcome.failure, back));
     try expect_file(io, bin, "ymir-server", "old server");

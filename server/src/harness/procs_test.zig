@@ -403,18 +403,30 @@ test "harness procs: a background job runs in its own group and can be ended" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
 
-    const id = try fixture.procs.submit(.{ .command = "echo started; sleep 30", .job = true });
+    // Ask the job itself. Field 5 of Linux stat is the process group. The comm field
+    // can contain spaces and ')', so start after its last closing parenthesis.
+    const facts = switch (builtin.os.tag) {
+        .linux =>
+        \\read -r -n 4096 stat < /proc/$$/stat || exit 1
+        \\read -r state parent group rest <<< "${stat##*) }"
+        \\echo "$group"
+        ,
+        else => "ps -o pgid= -p $$",
+    };
+    const command = facts ++ "\necho $$; sleep 30";
+    const id = try fixture.procs.submit(.{ .command = command, .job = true });
     const number = fixture.procs.job_number(id);
     try testing.expect(number > 0);
     try testing.expectEqual(@as(?procs_module.SlotId, id), fixture.procs.find_job(number));
     try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false));
     const peek = try fixture.procs.peek(id, arena);
     try testing.expect(peek.running);
-    try testing.expectEqualStrings("started\n", peek.tail);
-    // Its own process group: the shell's pid is its group id.
-    const group = try fixture.run(.{ .command = "ps -o pgid= -p $$ | tr -d ' '; echo $$" });
-    var it = std.mem.tokenizeScalar(u8, group.output, '\n');
-    try testing.expectEqualStrings(it.next().?, it.next().?);
+    var it = std.mem.tokenizeAny(u8, peek.tail, " \t\n");
+    const group = try std.fmt.parseInt(u32, it.next() orelse return error.NoGroup, 10);
+    const pid = try std.fmt.parseInt(u32, it.next() orelse return error.NoPid, 10);
+    try testing.expect(group > 0);
+    try testing.expectEqual(pid, group);
+    try testing.expect(it.next() == null);
 
     fixture.procs.cancel(id, .kill);
     try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, false));
