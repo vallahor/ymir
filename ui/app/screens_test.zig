@@ -1587,6 +1587,135 @@ test "app right pane: refresh requests the open session diff once" {
     try testing.expect(ctx.find_tag("diff_list") != null);
 }
 
+test "app toasts: a repeat extends only the last matching failure" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, pixels_wide);
+    defer t.deinit();
+    t.frame_ms = 0;
+    app.toasts.push_error("first", 0);
+    app.toasts.push_error("second", 0);
+    app.toasts.push_error("first", 0);
+    try testing.expectEqual(3, app.toasts.count);
+    t.clock_ms = toasts_file.ERROR_MS - 1;
+    app.toasts.push_error("first", t.clock_ms);
+    try testing.expectEqual(3, app.toasts.count);
+    const deadline = t.clock_ms + toasts_file.ERROR_MS;
+    t.clock_ms = toasts_file.ERROR_MS;
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqualStrings("first", app.toasts.items()[0].text());
+    try testing.expectEqual(deadline, app.toasts.items()[0].until_ms);
+    try testing.expect(ctx.find_tag("toast") != null);
+    t.clock_ms = deadline;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("toast") == null);
+}
+
+test "app toasts: a live information notice has only a close button" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    t.frame_ms = 0;
+    _ = try t.settle(ctx, &app);
+    const regions = [_][]const u8{ "title", "sidebar_card", "center_card", "right_card", "prompt" };
+    var before: [regions.len]ymui.metrics.Rect = undefined;
+    for (regions, &before) |tag, *box| box.* = try box_of(ctx, tag);
+
+    var event: wire.Event = .{
+        .session = "s_beta",
+        .item = "note",
+        .seq = 1,
+        .type = .@"item.completed",
+        .data = try std.json.parseFromSliceLeaky(wire.Value, scratch,
+            \\{"id":"note","kind":"notice","status":"completed",
+            \\ "data":{"level":"info","text":"Ready"}}
+        , .{}),
+    };
+    app.toasts.live_ms = t.clock_ms;
+    const link = @import("link.zig");
+    _ = try link.apply(&app, scratch, .{ .event = event });
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqual(.info, app.toasts.items()[0].kind);
+    try testing.expectEqualStrings("Ready", app.toasts.items()[0].text());
+    try testing.expect(ctx.find_tag("toast_button") == null);
+    try testing.expect(ctx.find_tag("toast_x") != null);
+    const toast = try box_of(ctx, "toast");
+    try testing.expectEqual(1400 - 16, toast.x + toast.width);
+    try testing.expectEqual(900 - 16, toast.y + toast.height);
+    for (regions, before) |tag, box| try testing.expectEqual(box, try box_of(ctx, tag));
+    t.clock_ms += toasts_file.ERROR_MS;
+    _ = try t.settle(ctx, &app);
+    try testing.expect(ctx.find_tag("toast") == null);
+    event.seq = 2;
+    app.toasts.live_ms = t.clock_ms;
+    _ = try link.apply(&app, scratch, .{ .event = event });
+    _ = try t.settle(ctx, &app);
+    try t.click_tag(ctx, "toast_x");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(0, app.toasts.count);
+    try testing.expectEqualStrings("", t.clipboard_text());
+}
+
+test "app toasts: only a fresh live failure of the open session reaches Copy" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    t.frame_ms = 0;
+    t.clock_ms = toasts_file.ERROR_MS + 1;
+    app.toasts.live_ms = t.clock_ms;
+    const link = @import("link.zig");
+    var event: wire.Event = .{
+        .session = "s_alpha",
+        .item = "agent",
+        .seq = 1,
+        .type = .@"item.completed",
+        .data = try std.json.parseFromSliceLeaky(wire.Value, scratch,
+            \\{"id":"agent","kind":"agent_message","status":"failed",
+            \\ "data":{"text":"partial response","x-ymir/error":"Provider unavailable"}}
+        , .{}),
+    };
+    try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(0, app.toasts.count);
+    event.session = "s_beta";
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(1, app.toasts.count);
+    const deadline = t.clock_ms + toasts_file.ERROR_MS;
+    try testing.expectEqual(deadline, app.toasts.items()[0].until_ms);
+    try t.click_tag(ctx, "toast_button");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqualStrings("Provider unavailable", t.clipboard_text());
+    app.toasts.live_ms = t.clock_ms + 100;
+    try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(deadline, app.toasts.items()[0].until_ms);
+    event.seq = 2;
+    event.data = try std.json.parseFromSliceLeaky(wire.Value, scratch,
+        \\{"id":"agent","kind":"agent_message","status":"completed","data":{"text":"answer"}}
+    , .{});
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    try testing.expectEqual(1, app.toasts.count);
+    try testing.expectEqual(deadline, app.toasts.items()[0].until_ms);
+}
+
 test "app toasts: hovering at expiry holds the toast until the new deadline" {
     var app: App = undefined;
     try diff_app(&app);

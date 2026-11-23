@@ -558,6 +558,15 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     const change = try app.timeline.apply(scratch, event);
     if (change == .applied) app.set_status(id, app.timeline.session_status);
+    if (change == .applied and event.type == .@"item.completed") {
+        if (app.toasts.live_ms) |now| {
+            if (event.item) |item| {
+                if (app.timeline.find(item)) |at| {
+                    app.toasts.observe_item(&app.timeline.row(at), now);
+                }
+            }
+        }
+    }
     switch (event.type) {
         .@"settings.updated" => {
             const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;

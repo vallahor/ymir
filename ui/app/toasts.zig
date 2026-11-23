@@ -7,7 +7,8 @@ const std = @import("std");
 const ymui = @import("ymui");
 
 const Context = ymui.Context;
-const Icon = ymui.command.Icon;
+const RowView = @import("ymir_client").timeline.RowView;
+const clip_utf8 = @import("markdown.zig").clip_utf8;
 const assert = std.debug.assert;
 
 pub const Error = ymui.context.Error;
@@ -38,6 +39,8 @@ const SIZE_BYTES_MAX = 32;
 pub const Kind = enum(u8) {
     /// An error: Copy and ✕.
     failure,
+    /// Information: only ✕.
+    info,
     /// The disk is almost full: "See what takes it" and ✕.
     disk,
 };
@@ -45,6 +48,8 @@ pub const Kind = enum(u8) {
 pub const Toast = struct {
     text_bytes: [TEXT_BYTES_MAX]u8 = undefined,
     text_len: u16 = 0,
+    /// Distinguish failures that differ only beyond the displayed text.
+    tail_hash: ?u64 = null,
     kind: Kind,
     /// The frame clock's time at which it goes.
     until_ms: u64,
@@ -69,6 +74,8 @@ pub const Toasts = struct {
     count: u32 = 0,
     /// The disk toast came, and the free space did not rise over `DISK_OK` since.
     disk_warned: bool = false,
+    /// The live GUI sets this to its frame clock before it reads a batch of host events.
+    live_ms: ?u64 = null,
 
     pub fn items(toasts: *const Toasts) []const Toast {
         return toasts.list[0..toasts.count];
@@ -76,18 +83,53 @@ pub const Toasts = struct {
 
     /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
     pub fn push(toasts: *Toasts, kind: Kind, text: []const u8, until_ms: u64) void {
+        const shown = clip_utf8(text, TEXT_BYTES_MAX);
+        const tail_hash = if (kind == .failure and shown.len < text.len)
+            std.hash.Wyhash.hash(0, text[shown.len..])
+        else
+            null;
+        if (kind == .failure and toasts.count > 0) {
+            const last = &toasts.list[toasts.count - 1];
+            if (last.kind == .failure and last.tail_hash == tail_hash and
+                std.mem.eql(u8, last.text(), shown))
+            {
+                last.until_ms = @max(last.until_ms, until_ms);
+                return;
+            }
+        }
         if (toasts.count == TOAST_MAX) toasts.remove(0);
         assert(toasts.count < TOAST_MAX);
-        const len = @min(text.len, TEXT_BYTES_MAX);
-        var toast: Toast = .{ .kind = kind, .until_ms = until_ms, .text_len = @intCast(len) };
-        @memcpy(toast.text_bytes[0..len], text[0..len]);
+        var toast: Toast = .{
+            .kind = kind,
+            .until_ms = until_ms,
+            .text_len = @intCast(shown.len),
+            .tail_hash = tail_hash,
+        };
+        @memcpy(toast.text_bytes[0..shown.len], shown);
         toasts.list[toasts.count] = toast;
         toasts.count += 1;
     }
 
     /// An error toast that goes after `ERROR_MS`.
     pub fn push_error(toasts: *Toasts, text: []const u8, now_ms: u64) void {
-        toasts.push(.failure, text, now_ms + ERROR_MS);
+        toasts.push(.failure, text, now_ms +| ERROR_MS);
+    }
+
+    /// Only newly completed items of the open session reach this path, never snapshot rows.
+    pub fn observe_item(toasts: *Toasts, row: *const RowView, now_ms: u64) void {
+        switch (row.kind) {
+            .agent_message => if (row.state == .failed) {
+                const reason = if (row.extra.len == 0) "Agent message failed" else row.extra;
+                toasts.push_error(reason, now_ms);
+            },
+            .notice => if (row.body.len > 0) {
+                switch (row.detail.notice) {
+                    .info, .warning => toasts.push(.info, row.body, now_ms +| ERROR_MS),
+                    .@"error" => toasts.push_error(row.body, now_ms),
+                }
+            },
+            else => {},
+        }
     }
 
     pub fn remove(toasts: *Toasts, index: u32) void {
@@ -186,6 +228,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .border = .thin,
             .border_color = switch (toast.kind) {
                 .failure => .danger,
+                .info => .border,
                 .disk => .focus,
             },
             .radius = .round,
@@ -198,21 +241,25 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         });
         _ = try ymui.label(ctx, @src(), toast.text(), .{ .key = .{ .number = at }, .wrap = .none });
         ymui.box_end(ctx);
-        const button_text = switch (toast.kind) {
+        const button_text: ?[]const u8 = switch (toast.kind) {
             .failure => if (toast.copied) "Copied" else "Copy",
             .disk => "See what takes it",
+            .info => null,
         };
-        if (try ymui.button(ctx, @src(), button_text, .{
-            .key = .{ .number = at },
-            .tag = "toast_button",
-            .style = .subtle,
-        })) {
-            switch (toast.kind) {
-                .failure => {
-                    try ctx.copy(toast.text());
-                    toast.copied = true;
-                },
-                .disk => action = .open_storage,
+        if (button_text) |label| {
+            if (try ymui.button(ctx, @src(), label, .{
+                .key = .{ .number = at },
+                .tag = "toast_button",
+                .style = .subtle,
+            })) {
+                switch (toast.kind) {
+                    .failure => {
+                        try ctx.copy(toast.text());
+                        toast.copied = true;
+                    },
+                    .disk => action = .open_storage,
+                    .info => unreachable, // There is no button.
+                }
             }
         }
         if (try ymui.icon_button(ctx, @src(), .close, .{
@@ -241,6 +288,20 @@ test "toasts: a fifth drops the oldest, and the newest is last" {
     try std.testing.expectEqualStrings("e1", toasts.items()[0].text());
     try std.testing.expectEqualStrings("e4", toasts.items()[TOAST_MAX - 1].text());
     try std.testing.expectEqual(ERROR_MS, toasts.items()[0].until_ms);
+}
+
+test "toasts: repeats match the kind and the bytes beyond the visible prefix" {
+    var toasts: Toasts = .{};
+    const prefix: [TEXT_BYTES_MAX - 1]u8 = @splat('x');
+    toasts.push(.info, &prefix ++ "α", 100);
+    toasts.push_error(&prefix ++ "α", 0);
+    try std.testing.expectEqual(2, toasts.count);
+    try std.testing.expectEqualStrings(&prefix, toasts.items()[1].text());
+    toasts.push_error(&prefix ++ "α", 1);
+    try std.testing.expectEqual(2, toasts.count);
+    try std.testing.expectEqual(ERROR_MS + 1, toasts.items()[1].until_ms);
+    toasts.push_error(&prefix ++ "β", 2);
+    try std.testing.expectEqual(3, toasts.count);
 }
 
 test "toasts: the disk toast warns once, and again only after the space rose over DISK_OK" {
