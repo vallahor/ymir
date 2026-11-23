@@ -612,17 +612,12 @@ pub fn call_tool(
     }
     const inactive: Outcome = .{ .is_error = true, .text = "plugin tool is not active" };
     const entry = host.registry.find_tool(name) orelse return inactive;
-    const index = host.active_index(entry.plugin) orelse return inactive;
-    if (host.revoked.isSet(index)) return inactive;
+    const plugin = host.active_plugin(entry.plugin) orelse return inactive;
     const tool = entry.descriptor.tool;
     if (tool.service) |service| {
         const services = host.services orelse return .{
             .is_error = true,
             .text = "this server sends no service requests for plugin tools",
-        };
-        const plugin = switch (try host.active_plugin(arena, entry.plugin)) {
-            .plugin => |plugin| plugin,
-            .refused => |outcome| return outcome,
         };
         return service_module.call(arena, plugin, tool.id, service, args_json, services);
     }
@@ -735,9 +730,13 @@ fn call(
         .is_error = true,
         .text = "plugin input is invalid or oversized JSON",
     };
-    const active = switch (try host.active_plugin(arena, plugin)) {
-        .plugin => |active| active,
-        .refused => |outcome| return outcome,
+    const active = host.active_plugin(plugin) orelse return .{
+        .is_error = true,
+        .text = "plugin is not active",
+    };
+    if (!host.registered_operation(plugin, operation)) return .{
+        .is_error = true,
+        .text = "plugin operation is not registered",
     };
     const outcome = try active.invoke(arena, operation, input);
     if (outcome.is_error) return outcome;
@@ -766,22 +765,27 @@ fn bounded_json(arena: Allocator, bytes: []const u8) Allocator.Error!bool {
     }
 }
 
-const Active = union(enum) { plugin: Plugin, refused: Outcome };
-
-/// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
-fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
-    const index = host.active_index(plugin) orelse
-        return .{ .refused = .{ .is_error = true, .text = try arena.print(
-            "the plugin {s} is not active",
-            .{plugin},
-        ) } };
-    if (host.revoked.isSet(index)) {
-        return .{ .refused = .{ .is_error = true, .text = try arena.print(
-            "the plugin {s} is disabled",
-            .{plugin},
-        ) } };
+// Only these operations use this invocation path. A provider and a service response
+// run with their own published descriptor in the provider or service driver.
+fn registered_operation(host: *const Host, plugin: []const u8, operation: []const u8) bool {
+    const raw_kind, const id = std.mem.cutScalar(u8, operation, '.') orelse return false;
+    const kind = std.meta.stringToEnum(descriptor_module.Kind, raw_kind) orelse return false;
+    switch (kind) {
+        .tool, .context, .command => {},
+        .provider, .limit => return false,
     }
-    return .{ .plugin = host.active[index].as_plugin() };
+    for (host.registry.entries) |entry| {
+        if (entry.descriptor != kind) continue;
+        if (!std.mem.eql(u8, entry.plugin, plugin)) continue;
+        if (std.mem.eql(u8, entry.descriptor.id(), id)) return true;
+    }
+    return false;
+}
+
+fn active_plugin(host: *Host, plugin: []const u8) ?Plugin {
+    const index = host.active_index(plugin) orelse return null;
+    if (host.revoked.isSet(index)) return null;
+    return host.active[index].as_plugin();
 }
 
 /// The published tools: the entries of kind tool, in plugin id order.
@@ -1102,6 +1106,31 @@ test "plugin host: a command runs command.<id> with its arguments" {
     try fixture.activate(&host);
     const outcome = try host.command(fixture.arena(), "demo", "hello", "{\"name\":\"Bo\"}");
     try testing.expectEqualStrings("{\"text\":\"command.hello Bo {}\"}", outcome.text);
+}
+
+test "plugin host: an invocation refuses unregistered operations and inactive plugins" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    const arena = fixture.arena();
+    {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const unregistered = try host.call(arena, "demo", "tool.hello", "{}");
+        try testing.expect(unregistered.is_error);
+        try testing.expectEqualStrings("plugin operation is not registered", unregistered.text);
+        const absent = try host.call(arena, "gone", "tool.greet", "{}");
+        try testing.expect(absent.is_error);
+        try testing.expectEqualStrings("plugin is not active", absent.text);
+    }
+    try host.set(arena, "demo", .disable, null);
+    const revoked = try host.command(arena, "demo", "hello", "{}");
+    try testing.expect(revoked.is_error);
+    try testing.expectEqualStrings("plugin is not active", revoked.text);
 }
 
 test "plugin host: the configuration goes to each call" {
