@@ -545,8 +545,7 @@ pub const Composer = struct {
 
     fn wrap_width(metrics: *const ymui.Metrics, width: f32) f32 {
         const sides: f32 = @floatFromInt(metrics.space(.toolbar_pad) + metrics.space(.text_pad));
-        const caret: f32 = @floatFromInt(metrics.border(.thin));
-        return @max(1, width - 2 * sides - caret);
+        return @max(1, width - 2 * sides);
     }
 
     pub fn extent(
@@ -674,14 +673,15 @@ pub const Composer = struct {
             });
             ymui.row_end(ctx);
         }
+        const editing = options.focused and !composer.exclude_focused(ctx);
         const card_id = try ymui.column_begin(ctx, @src(), .{
             .tag = "prompt_card",
             .width = .grow,
             .height = .grow,
             .padding = if (pixels) .none else .md,
             .overlay_border = pixels,
-            .border = if (options.focused) .focus else .thin,
-            .border_color = if (options.focused) .focus else .border,
+            .border = if (editing) .focus else .thin,
+            .border_color = if (!editing) .border else if (pixels) .focus_ring else .focus,
             .fill = .background,
             .radius = .pill,
             .clip_y = true,
@@ -713,7 +713,7 @@ pub const Composer = struct {
             .wrap_width = if (pixels) wrap_width(frame_metrics, options.width) else null,
             .enter = .submit,
             .history_keys = true,
-            .focus = options.focused and !composer.exclude_focused(ctx),
+            .focus = editing,
             .lines = options.visible_lines,
             .undo = &composer.undo,
             .word_scope = mention_file.word_scope,

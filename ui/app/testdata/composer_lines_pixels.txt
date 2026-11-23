@@ -62,7 +62,7 @@ rectangle 854,250 28x28 color=text radius=pill tag=send
 text 860,256 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 268,186 622x100 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+border 268,186 622x100 color=focus_ring kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 caret 304,228 1x16 shape=bar
