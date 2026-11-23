@@ -12,6 +12,7 @@ const project_notes = @import("../harness/project_notes.zig");
 const Hints = @import("../lessons/hints.zig");
 const Push = @import("../workers/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
+const worker_db = @import("../workers/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
 
@@ -65,6 +66,7 @@ const VTABLE: notes.Sources.VTable = .{
     .live_children = live_children,
     .status = status,
     .focus = focus_note,
+    .take_steers = take_steers,
     .fold_anchor = fold_anchor,
 };
 
@@ -106,6 +108,31 @@ fn live_children(context: *anyopaque) u32 {
         std.log.warn("notes: the workers were not counted: {t}", .{err});
         return 0;
     };
+}
+
+const STEERS_MAX = 64;
+
+fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
+    const owner = from(context);
+    const workers = if (owner.workers) |*workers| workers else return &.{};
+    const mail = worker_db.steer_take(workers.db, arena, workers.push.me, STEERS_MAX) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |other| {
+                std.log.warn("the supervisor steer was not read: {t}", .{other});
+                return &.{};
+            },
+        };
+    const texts = try arena.alloc([]const u8, mail.len);
+    for (mail, texts) |message, *text| {
+        text.* = message.text;
+        if (owner.focus) |*focus| {
+            const header_end = std.mem.findScalar(u8, message.text, '\n') orelse continue;
+            const task = message.text[header_end + 1 ..];
+            try focus.state.rebrief(task, focus.clock.wall_ms());
+        }
+    }
+    return texts;
 }
 
 fn fold_anchor(context: *anyopaque) []const u8 {

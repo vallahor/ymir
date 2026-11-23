@@ -227,6 +227,7 @@ pub const BackendAgent = struct {
     const vtable: agent_module.Agent.VTable = .{
         .prompt = forward_prompt,
         .steer = forward_steer,
+        .steer_pending = forward_steer_pending,
         .abort = forward_abort,
         .next = forward_next,
         .answer = forward_answer,
@@ -260,6 +261,10 @@ pub const BackendAgent = struct {
 
     fn forward_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
         return from(context).current().steer(input);
+    }
+
+    fn forward_steer_pending(context: *anyopaque) bool {
+        return from(context).current().steer_pending();
     }
 
     fn forward_abort(context: *anyopaque) bool {

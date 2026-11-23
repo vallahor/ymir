@@ -325,6 +325,93 @@ test "agent core: two sessions on one fake provider both finish a turn" {
 }
 
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
+const SteerTool = struct {
+    sender: *@import("../runner/coordination.zig"),
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        _: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const self: *SteerTool = @ptrCast(@alignCast(context));
+        const helpers = self.sender.helpers();
+        const result = helpers.call(
+            helpers.context,
+            arena,
+            .worker,
+            "{\"id\":\"yw_steer\",\"steer\":\"Switch to src/next.zig\"}",
+            stop,
+        ) catch return .{ .text = "could not steer", .is_error = true };
+        return .{ .text = result.text, .is_error = result.failed };
+    }
+
+    fn schemas(_: *anyopaque) []const types.ToolSchema {
+        return &TestTools.SCHEMAS;
+    }
+};
+
+test "running worker steer reaches the next provider request" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const worker_db = @import("../workers/db.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var sender: Coordination = undefined;
+    try sender.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer sender.deinit();
+    try worker_db.run_put(sender.db, gpa, &.{
+        .id = "yw_steer",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "Read src/old.zig",
+    }, "s_1", null);
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .workers = .init(gpa, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
+        .focus = .{
+            .state = .init(gpa, .worker, clock.clock().wall_ms()),
+            .clock = clock.clock(),
+            .io = io,
+            .cwd = "/p",
+            .notes = false,
+        },
+    };
+    defer sources.deinit();
+    try sources.focus.?.state.set_anchor("Read src/old.zig");
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: SteerTool = .{ .sender = &sender };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = SteerTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Read src/old.zig" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const steer = "[ymir steer from sup:s_1]\\nSwitch to src/next.zig";
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[0], steer) == null);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[1], steer) != null);
+    try testing.expectEqualStrings("Switch to src/next.zig", sources.focus.?.state.anchor);
+    try testing.expectEqual(0, try worker_db.mail_unread(sender.db, "yw_steer"));
+}
+
 const TWO_CALLS =
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index" ++
     "\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\"," ++

@@ -815,6 +815,16 @@ fn review(
     } });
 }
 
+const STEER_NOTE = "A steer message came during this wait. End this script now: " ++
+    "the message joins your conversation at your next step.";
+
+fn steer_pending(coordination: *Coordination) db_module.Error!bool {
+    if (coordination.agent) |agent| {
+        if (agent.steer_pending()) return true;
+    }
+    return db_module.steer_pending(coordination.db, coordination.coordinator.caller.id);
+}
+
 const WAIT_DEFAULT_MS = helpers_module.WAIT_DEFAULT_MS;
 /// The longest one bell wait of wait{}: then the rows are read again.
 const WAIT_SLICE_MS: i64 = 500;
@@ -838,6 +848,8 @@ fn wait_helper(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WaitArgs, arena, args_json) catch |err|
         return bad_args(arena, .wait, err);
+    if (coordination.steer_pending() catch |err| return failed(arena, "wait", err))
+        return .{ .text = STEER_NOTE, .failed = true };
     const seconds = args.seconds orelse args.timeout;
     const wait_ms: i64 = if (seconds) |s|
         @intFromFloat(@max(0, @min(s, 24 * 3600)) * 1000)
@@ -873,6 +885,7 @@ fn wait_helper(
             wait_ms
         else
             0, &notice, stop) catch |err| return failed(arena, "wait", err);
+        if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
         const known = ended.state orelse return .{
             .text = try arena.print("worker: no worker {s}", .{id}),
             .failed = true,
@@ -994,7 +1007,7 @@ fn runs_of(
 
 const WorkerArgs = struct { id: []const u8 = "", cancel: bool = false, model: ?[]const u8 =
     null,
-    effort: ?[]const u8 = null, brief: bool = false };
+    effort: ?[]const u8 = null, brief: bool = false, steer: ?[]const u8 = null };
 
 /// worker{id, cancel?|model?|brief?}: the status of run `id` (an id, or the name of the
 /// caller's child) by default; cancel=true cancels a run the caller started; brief=true
@@ -1006,6 +1019,7 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
+    if (args.steer) |body| return coordination.steer_worker(arena, args.id, body);
     if (args.id.len == 0) return .{
         .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}",
         .failed = true,
@@ -1070,6 +1084,67 @@ fn worker(
         .{ .id = found.id, .state = state, .text = text },
         .{},
     ) };
+}
+
+fn steer_worker(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    body: []const u8,
+) Allocator.Error!catalog_module.Result {
+    if (id.len == 0) return .{ .text = "worker steer: which worker (id)?", .failed = true };
+    if (std.mem.trim(u8, body, " \t\r\n").len == 0)
+        return .{ .text = "worker steer: the text is empty", .failed = true };
+    return coordination.send_steer(arena, id, body) catch |err| failed(arena, "worker", err);
+}
+
+fn send_steer(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: []const u8,
+    body: []const u8,
+) db_module.Error!catalog_module.Result {
+    const db = coordination.db;
+    const caller = coordination.coordinator.caller;
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var statement = try db.prepare("SELECT id, parent, state, supervisor FROM run " ++
+        "WHERE id = ?1 " ++
+        "OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_text(2, caller.id);
+    if (!try statement.step()) return refused(arena, "no worker {q}", .{id});
+    const target = try arena.dupe(u8, statement.column_text(0));
+    const state = std.meta.stringToEnum(run_module.State, statement.column_text(2)) orelse
+        return error.BadRow;
+    const parent = std.mem.eql(u8, caller.id, statement.column_text(1));
+    const supervisor = caller.role == .main and
+        caller.session.len > 0 and std.mem.eql(u8, caller.session, statement.column_text(3));
+    if (!parent and !supervisor) return refused(
+        arena,
+        "{s} may not steer {s}: only its parent or the supervisor of its tree",
+        .{ caller.id, target },
+    );
+    if (state.terminal()) return refused(
+        arena,
+        "{s} has ended: worker action=resume id={s} text=... continues it with its context",
+        .{ target, target },
+    );
+    statement.reset();
+    const result = try arena.print("Done: steer {s}.", .{target});
+    _ = try db_module.mail_send(db, .{
+        .sender = caller.id,
+        .recipient = target,
+        .text = try arena.print(db_module.STEER_PREFIX ++ "{s}]\n{s}", .{ caller.id, body }),
+        .urgent = true,
+    }, coordination.clock.wall_ms());
+    try db.commit();
+    committed = true;
+    coordination.ring_of(target);
+    coordination.ring_of(requests.SCHEDULER_BELL);
+    return .{ .text = result };
 }
 
 /// Run `id` has the caller as its parent.
@@ -1833,8 +1908,13 @@ fn backlog_result(
 
 /// state null: no run has that id or name.
 /// `held`: the run is done and its end notice waits for its risk review.
-const RunState = struct { id: []const u8, state: ?run_module.State, text: []const u8, held: bool =
-    false };
+const RunState = struct {
+    id: []const u8,
+    state: ?run_module.State,
+    text: []const u8,
+    held: bool = false,
+    steered: bool = false,
+};
 
 /// Waits up to `wait_ms` for run `name` (an id, or the name of the caller's child) to
 /// end; mail for the caller sets `notice` and ends the wait. A stop ends it too. A done
@@ -1850,7 +1930,9 @@ fn wait_run(
 ) !RunState {
     const deadline = coordination.clock.wall_ms() + wait_ms;
     while (true) {
-        const found = try coordination.run_state(arena, name);
+        var found = try coordination.run_state(arena, name);
+        found.steered = try coordination.steer_pending();
+        if (found.steered) return found;
         const state = found.state orelse return found;
         if (state.terminal() and !found.held) return found;
         const unread = try db_module.mail_unread(
@@ -1937,6 +2019,7 @@ fn wait_mail(
     const gpa = coordination.gpa;
     const deadline = coordination.clock.wall_ms() + wait_ms;
     while (true) {
+        if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
         var mail: ?db_module.Mail = null;
         if (call != 0) {
             mail = try db_module.reply_take(coordination.db, gpa, call);
@@ -2484,6 +2567,86 @@ test "runner coordination: start details with an unknown member still read" {
         "{\"run\":\"yw_1\",\"later\":true}",
     )).?;
     try testing.expectEqualStrings("yw_1", started.run);
+}
+
+const SteerWaitClock = struct {
+    sender: *Coordination,
+    reads: u32 = 0,
+    sent: bool = false,
+
+    fn clock(probe: *SteerWaitClock) clock_module.Clock {
+        return .{ .context = probe, .vtable = &.{ .monotonic_ns = monotonic, .wall_ms = wall } };
+    }
+
+    fn monotonic(_: *anyopaque) u64 {
+        return 0;
+    }
+
+    fn wall(context: *anyopaque) i64 {
+        const probe: *SteerWaitClock = @ptrCast(@alignCast(context));
+        probe.reads += 1;
+        // The second read is after the first pass found neither a steer nor a reason to end.
+        if (probe.reads == 2) {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const result = probe.sender.steer_worker(
+                arena.allocator(),
+                "yw_wait",
+                "Change the task",
+            ) catch return 9000;
+            probe.sent = !result.failed;
+        }
+        return if (probe.reads > 2) 9000 else 1;
+    }
+};
+
+test "steer during wait leaves the message for the worker input" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var sender: Coordination = undefined;
+    try sender.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer sender.deinit();
+    try db_module.run_put(sender.db, gpa, &.{
+        .id = "yw_wait",
+        .parent = "sup:s_1",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(sender.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_wait",
+        .state = .running,
+    }, "s_1", null);
+    var receiver: Coordination = sender;
+    receiver.coordinator.caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p" };
+    try db_module.bell_put(sender.db, sender.bell.port(), "yw_wait", own_pid());
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const waits = [_][]const u8{
+        "{\"ids\":[\"yw_child\"],\"seconds\":1}",
+        "{\"mail\":true,\"seconds\":1}",
+    };
+    for (waits) |args| {
+        var probe: SteerWaitClock = .{ .sender = &sender };
+        receiver.clock = probe.clock();
+        const result = try receiver.wait_helper(arena.allocator(), args, &stop);
+        try testing.expect(probe.sent);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(
+            "A steer message came during this wait. End this script now: " ++
+                "the message joins your conversation at your next step.",
+            result.text,
+        );
+        const input = try db_module.steer_take(receiver.db, gpa, "yw_wait", 64);
+        defer db_module.Mail.free_all(gpa, input);
+        try testing.expectEqual(1, input.len);
+        try testing.expectEqualStrings("[ymir steer from sup:s_1]\nChange the task", input[0].text);
+    }
 }
 
 test "runner coordination: a stop ends wait{} at once" {

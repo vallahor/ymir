@@ -525,6 +525,7 @@ pub fn agent(native: *Native) seam.Agent {
 const vtable: seam.Agent.VTable = .{
     .prompt = vt_prompt,
     .steer = vt_steer,
+    .steer_pending = vt_steer_pending,
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
@@ -663,6 +664,10 @@ fn takes_images(native: *const Native) bool {
         .chat => chat.takes_images(descriptor, native.config.model),
         .custom => false,
     };
+}
+
+fn vt_steer_pending(context: *anyopaque) bool {
+    return from(context).steered.load(.acquire);
 }
 
 fn vt_abort(context: *anyopaque) bool {
@@ -1122,14 +1127,16 @@ fn turn(native: *Native) TurnError!void {
     while (step < STEPS_MAX) : (step += 1) {
         if (native.stopped()) return;
         try native.take_steers();
+        _ = try native.take_supervisor_steers();
         try native.fold_if_due();
         if (native.stopped()) return;
         const calls = try native.request() orelse return;
         if (native.stopped()) return native.close_calls();
         if (calls == 0) {
+            const supervisor_steered = try native.take_supervisor_steers();
             native.lock();
             const skills_pending = if (native.config.skills) |skills| skills.pending() else false;
-            const more = native.steers.items.len > 0 or skills_pending;
+            const more = supervisor_steered or native.steers.items.len > 0 or skills_pending;
             if (!more) native.accepting_steers = false;
             native.unlock();
             if (more) continue;
@@ -1140,6 +1147,15 @@ fn turn(native: *Native) TurnError!void {
         native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
     }
     try native.push_text(.failure, "the turn reached its step limit");
+}
+
+fn take_supervisor_steers(native: *Native) TurnError!bool {
+    var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+    defer scratch.deinit();
+    const sources = native.notes;
+    const texts = try sources.vtable.take_steers(sources.context, scratch.allocator());
+    for (texts) |text| try native.append_user_text(text);
+    return texts.len > 0;
 }
 
 /// Steers and notices go into the history before the next request: one more text in the

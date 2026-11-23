@@ -420,8 +420,8 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "true; a busy path raises",
     },
     .worker = .{
-        .fields = &.{ "id", "cancel", "model", "effort", "brief" },
-        .usage = "worker{id, cancel?|model?|brief?}",
+        .fields = &.{ "id", "cancel", "model", "effort", "brief", "steer" },
+        .usage = "worker{id, cancel?|model?|brief?|steer?}",
         .returns = "{id, state, text}",
     },
     .done = .{
