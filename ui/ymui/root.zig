@@ -119,4 +119,5 @@ test {
     _ = @import("progress_test.zig");
     _ = @import("slider_test.zig");
     _ = @import("number_input_test.zig");
+    _ = @import("canvas_test.zig");
 }

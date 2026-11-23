@@ -128,7 +128,11 @@ pub const FrameStorage = struct {
 };
 
 /// Opens a canvas leaf. Draw only with the returned handle, then call canvas_end.
-pub fn canvas_begin(ctx: *Context, src: std.lang.SourceLocation, options: CanvasOptions) Error!Canvas {
+pub fn canvas_begin(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    options: CanvasOptions,
+) Error!Canvas {
     const storage = &ctx.canvas;
     assert(storage.active == null);
     if (storage.recordings.items.len >= ctx.options.elements_max) return error.CanvasFull;
@@ -375,12 +379,13 @@ pub fn draw_rect(canvas: Canvas, bounds: Rect, options: RectOptions) Error!void 
         .{ .x = x + radius, .y = bottom - radius },
         .{ .x = x + radius, .y = y + radius },
     };
-    const steps = curve_steps(canvas, radius, std.math.tau / 4) / 4;
+    const quarter: f32 = std.math.tau / 4.0;
+    const steps = @divFloor(curve_steps(canvas, radius, quarter), 4);
     var points: [CURVE_STEPS_MAX + 4]Point = undefined;
     for (centers, 0..) |center, corner| {
         for (0..steps + 1) |step| {
             const part = @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(steps));
-            const angle = (@as(f32, @floatFromInt(corner)) + part - 1) * (std.math.tau / 4);
+            const angle = (@as(f32, @floatFromInt(corner)) + part - 1) * quarter;
             points[corner * (steps + 1) + step] = radial(center, radius, angle);
         }
     }
@@ -427,18 +432,31 @@ pub fn text(canvas: Canvas, point: Point, bytes: []const u8, options: TextOption
             .y = anchor.y - switch (options.baseline) {
                 .top => @as(f32, 0),
                 .middle => size.height / 2,
-                .alphabetic => if (canvas.ctx.metrics.unit == .cell) 0 else size.height * 0.8,
+                .alphabetic => if (canvas.ctx.metrics.unit == .cell) 0 else baseline_of(
+                    canvas.ctx,
+                    options.role,
+                    size.height,
+                ),
                 .bottom => size.height,
             },
             .width = size.width,
             .height = size.height,
         };
-        canvas.ctx.canvas.ops.appendAssumeCapacity(.{ .box = box, .data = data, .kind = .{ .text = .{
-            .text = span,
-            .color = canvas.ctx.options.theme.rgba(options.color),
-        } } });
+        canvas.ctx.canvas.ops.appendAssumeCapacity(.{
+            .box = box,
+            .data = data,
+            .kind = .{ .text = .{
+                .text = span,
+                .color = canvas.ctx.options.theme.rgba(options.color),
+            } },
+        });
     }
     canvas.count(0);
+}
+
+fn baseline_of(ctx: *const Context, role: metrics.TextRole, height: f32) f32 {
+    const cap = ctx.cap_ink(role, .{ .height = height }) orelse return height * 0.8;
+    return cap.bottom;
 }
 
 fn paint_data(canvas: Canvas, data: command.UserData) Error!command.DataIndex {
@@ -449,7 +467,12 @@ fn paint_data(canvas: Canvas, data: command.UserData) Error!command.DataIndex {
     return @fromBackingInt(index);
 }
 
-fn path(canvas: Canvas, kind: command.ShapeKind, points: []const Point, input: command.ShapePaint) Error!void {
+fn path(
+    canvas: Canvas,
+    kind: command.ShapeKind,
+    points: []const Point,
+    input: command.ShapePaint,
+) Error!void {
     try canvas.reserve_draw(1, points.len);
     const transform = canvas.transform_of();
     var paint = input;
@@ -533,7 +556,9 @@ fn valid_point(p: Point) bool {
 }
 
 fn valid_rect(box: Rect) bool {
-    return valid_point(.{ .x = box.x, .y = box.y }) and positive(box.width) and positive(box.height);
+    return positive(box.width) and positive(box.height) and
+        valid_point(.{ .x = box.x, .y = box.y }) and
+        valid_point(.{ .x = box.x + box.width, .y = box.y + box.height });
 }
 
 fn valid_paint(paint: command.ShapePaint) bool {
@@ -552,13 +577,19 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     if (token < MARKER or token - MARKER >= ctx.canvas.recordings.items.len) return false;
     const record = ctx.canvas.recordings.items[token - MARKER];
     const bounds = source.bounding_box;
-    const box: Rect = .{ .x = bounds.x, .y = bounds.y, .width = bounds.width, .height = bounds.height };
+    const box: Rect = .{
+        .x = bounds.x,
+        .y = bounds.y,
+        .width = bounds.width,
+        .height = bounds.height,
+    };
     if (record.previous) |old| {
         if (old.width != box.width or old.height != box.height) ctx.refresh(record.src);
     }
     if (record.first == record.end) return true;
     const count_ops = record.end - record.first;
-    if (ctx.commands.items.len + count_ops + 2 > ctx.options.commands_max) return error.CommandsFull;
+    if (ctx.commands.items.len + count_ops + 2 > ctx.options.commands_max)
+        return error.CommandsFull;
     var clip = scissor(box);
     clip.z = source.z_index;
     ctx.commands.appendAssumeCapacity(clip);
