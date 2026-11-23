@@ -12,6 +12,7 @@ const measured_list = @import("measured_list.zig");
 const view = @import("view.zig");
 const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
+const GalleryKit = @import("gallery_kit.zig");
 
 const Context = context.Context;
 const Error = context.Error;
@@ -44,6 +45,8 @@ pub const items_count = 20;
 const modes = [_][]const u8{ "List", "Grid", "Tree" };
 
 pub const Gallery = struct {
+    /// A kit page instead of the main screen.
+    kit: GalleryKit = .{},
     wrap: bool = true,
     compact: bool = false,
     mode: u32 = 0,
@@ -76,6 +79,7 @@ pub const Gallery = struct {
     }
 
     pub fn run(gallery: *Gallery, ctx: *Context) Error!void {
+        if (gallery.kit.page != .none) return gallery.kit.run(ctx);
         const clock = ctx.options.zone_io;
         if (gallery.inspection_open and clock == null) {
             ctx.options.zone_io = gallery.inspection_clock;
