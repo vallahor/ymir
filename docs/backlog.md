@@ -15,6 +15,14 @@ Last update: 2026-11-23.
 - **GUI fonts for CJK and emoji** (M). Today these draw as a tofu box of the right width.
 - **GUI image commands** (S). They draw a plain fill.
 - **GUI role sizes** (S). The sizes are fixed.
+- **Diff toolbar ink check** (S, not a release blocker). `diff-size-changes-ink-px` at 1×
+  expects 56×14 but measures 56×13 on Mocha. At 2× it measures the expected 111×26.
+  The top of `h` has identical mask and atlas bytes (118 → 127) in both renderers. On the
+  reference GPU, changing only the palette moves that pixel below the RGB midpoint. The
+  candidate 1× pixel at (1402,74) and the 2× pixel at (1743,161) have the same ink, ground
+  and final RGB (114,118,139). Counting both recovers the top row but widens the 2× label
+  to 112 pixels. Keep the original check and records. A future fix needs pre-blend coverage
+  or an equivalent reference measurement, not a looser RGB cutoff. See `docs/gui-gaps.md`.
 - **Timeline paging** (L). Fetch only the visible window of a very long session from the server.
 - **`x-ymir/lua_display`** (L). A decision skips it.
 - **Settings palette UX** (S). A choice closes the palette. The better match comes first, a command or a
