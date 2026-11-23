@@ -1,6 +1,7 @@
 //! The editor and tags input on one gallery page.
 const Wave7Editing = @This();
 const std = @import("std");
+const buttons = @import("buttons.zig");
 const component = @import("component.zig");
 const context = @import("context.zig");
 const editor = @import("editor.zig");
@@ -14,6 +15,7 @@ const SAMPLE = "fn greet(name: []const u8) void {\n" ++
     "    show(\"Hello\", name);\n}\n\ngreet(\"Mia\");";
 
 initialized: bool = false,
+folded: bool = false,
 source: [256]u8 = undefined,
 source_len: u32 = 0,
 query: [32]u8 = undefined,
@@ -41,12 +43,25 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
     try component.section(ctx, @src(), "Code editor");
     var syntax: [2]editor.CodeSpan = undefined;
     const spans = sample_spans(source.text(), &syntax);
+    const fold = sample_fold(source.text());
+    if (try buttons.button(ctx, @src(), if (page.folded) "Show body" else "Fold body", .{
+        .tag = "editing-fold",
+        .size = .medium,
+        .disabled = fold == null,
+    })) page.folded = !page.folded;
+    const folds: []const editor.Fold = if (page.folded and fold != null) &.{fold.?} else &.{};
+    const decorations: []const editor.Decoration = if (spans.len == 2) &.{.{
+        .range = .{ .start = spans[1].start, .end = spans[1].end },
+        .color = .warning,
+    }} else &.{};
     _ = editor.editor(ctx, @src(), &source, &query, .{
         .input_tag = "editing-source",
         .search_tag = "editing-query",
         .next_tag = "editing-next",
         .lines = 7,
         .spans = spans,
+        .folds = folds,
+        .decorations = decorations,
         .width = gallery_width(ctx),
     }) catch |err| switch (err) {
         error.EditorLimit, error.InvalidCodeSpan => unreachable,
@@ -59,7 +74,7 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
         .tone = .accent,
         .width = gallery_width(ctx),
     });
-    _ = try element.label(ctx, @src(), "Enter adds a tag. Backspace removes the last tag.", .{
+    _ = try element.label(ctx, @src(), "Enter adds a tag. Left moves to the chips.", .{
         .role = .small,
         .color = .muted,
     });
@@ -68,6 +83,12 @@ pub fn draw(page: *Wave7Editing, ctx: *Context) Error!void {
 fn gallery_width(ctx: *const Context) element.Sizing {
     const available = ctx.metrics.size.width - 2 * ctx.metrics.gap(.md);
     return .{ .fixed = @max(1, @min(available, ctx.metrics.line * 30)) };
+}
+
+fn sample_fold(text: []const u8) ?editor.Fold {
+    const start = (std.mem.findScalar(u8, text, '\n') orelse return null) + 1;
+    const close = std.mem.findPos(u8, text, start, "\n}") orelse return null;
+    return .{ .start = @intCast(start), .end = @intCast(close + 1) };
 }
 
 fn sample_spans(text: []const u8, spans: *[2]editor.CodeSpan) []const editor.CodeSpan {
