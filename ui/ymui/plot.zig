@@ -18,6 +18,111 @@ pub const Span = struct {
     }
 };
 
+/// A filled sector or ring segment. Angles start at 12 o'clock and increase clockwise.
+pub const Arc = struct {
+    center: Canvas.Point,
+    inner_radius: f32 = 0,
+    outer_radius: f32,
+    start: f32 = 0,
+    sweep: f32,
+    /// Remove this much angle from the outer edge. The inner gap uses the same arc length.
+    pad: f32 = 0,
+
+    const TURN: f32 = std.math.tau;
+    const STEPS_MAX = 32;
+
+    fn valid(arc: Arc) bool {
+        return std.math.isFinite(arc.center.x) and std.math.isFinite(arc.center.y) and
+            std.math.isFinite(arc.outer_radius) and arc.inner_radius >= 0 and
+            arc.inner_radius <= arc.outer_radius and std.math.isFinite(arc.start) and
+            arc.sweep >= 0 and arc.sweep <= TURN and arc.pad >= 0 and arc.pad <= TURN;
+    }
+
+    fn point(arc: Arc, radius: f32, angle: f32) Canvas.Point {
+        return .{
+            .x = arc.center.x + radius * @sin(angle),
+            .y = arc.center.y - radius * @cos(angle),
+        };
+    }
+
+    pub fn centroid(arc: Arc) error{InvalidGeometry}!Canvas.Point {
+        if (!arc.valid()) return error.InvalidGeometry;
+        const radius = arc.inner_radius + (arc.outer_radius - arc.inner_radius) / 2;
+        return arc.point(radius, @mod(arc.start, TURN) + arc.sweep / 2);
+    }
+
+    /// Test the unpadded slice. Decorative gaps do not make hover targets smaller.
+    pub fn contains(arc: Arc, position: Canvas.Point) bool {
+        if (!arc.valid() or arc.outer_radius <= arc.inner_radius or arc.sweep == 0) return false;
+        const x = @as(f64, position.x) - arc.center.x;
+        const y = @as(f64, position.y) - arc.center.y;
+        const radius = @sqrt(x * x + y * y);
+        if (!(radius >= arc.inner_radius and radius <= arc.outer_radius)) return false;
+        if (arc.inner_radius == 0 and radius == 0) return arc.sweep == TURN;
+        const angle = std.math.atan2(@as(f32, @floatCast(x)), @as(f32, @floatCast(-y)));
+        return @mod(angle - @mod(arc.start, TURN), TURN) < arc.sweep;
+    }
+
+    pub fn draw(arc: Arc, canvas: Canvas, options: Canvas.AreaOptions) Canvas.Error!void {
+        if (!arc.valid()) return error.InvalidGeometry;
+        if (arc.outer_radius == arc.inner_radius or arc.sweep <= arc.pad) return;
+        const start = @mod(arc.start, TURN);
+        const outer_sweep = arc.sweep - arc.pad;
+        const pad_length = @as(f64, arc.pad) * arc.outer_radius;
+        const inner_pad: f32 = if (arc.inner_radius > 0)
+            @floatCast(@min(0.8 * arc.sweep, pad_length / arc.inner_radius))
+        else
+            0;
+        const steps: usize = @intFromFloat(@max(2, @ceil(outer_sweep / TURN * STEPS_MAX)));
+        const count = steps + 1;
+        var points: [2 * (STEPS_MAX + 1)]Canvas.Point = undefined;
+        const total = if (arc.inner_radius == 0) count + 1 else 2 * count;
+        for (0..count) |index| {
+            const offset: f32 = @floatFromInt(index);
+            const scale: f32 = @floatFromInt(steps);
+            const outer_angle = start + arc.pad / 2 + outer_sweep * offset / scale;
+            points[index] = arc.point(arc.outer_radius, outer_angle);
+            if (arc.inner_radius > 0) {
+                const inner_offset = (arc.sweep - inner_pad) * offset / scale;
+                const inner_angle = start + inner_pad / 2 + inner_offset;
+                points[total - 1 - index] = arc.point(arc.inner_radius, inner_angle);
+            }
+        }
+        if (arc.inner_radius == 0) points[count] = arc.center;
+        try canvas.polygon(points[0..total], options);
+    }
+};
+
+/// Accumulate the series for one column in input order. Missing values have zero height.
+/// Reset at each new column. Diverging stacks keep positive and negative baselines separate.
+pub const Stack = struct {
+    pub const Mode = enum { cumulative, diverging };
+    pub const SERIES_MAX = 8;
+    pub const StackError = error{ InvalidValue, TooManySeries };
+
+    mode: Mode = .cumulative,
+    positive: f128 = 0,
+    negative: f128 = 0,
+    count: u8 = 0,
+
+    pub fn push(stack: *Stack, sample: ?f64) StackError!Span {
+        if (stack.count >= SERIES_MAX) return error.TooManySeries;
+        const value = sample orelse 0;
+        if (!std.math.isFinite(value)) return error.InvalidValue;
+        const diverges = stack.mode == .diverging and value < 0;
+        const base = if (diverges) &stack.negative else &stack.positive;
+        const start = base.*;
+        base.* += value;
+        stack.count += 1;
+        return .{ .start = saturated(start), .end = saturated(base.*) };
+    }
+
+    fn saturated(value: f128) f64 {
+        const limit = std.math.floatMax(f64);
+        return @floatCast(std.math.clamp(value, -limit, limit));
+    }
+};
+
 /// Time values are UTC Unix seconds. Category and point values are zero-based indices.
 /// Categories leave half a band at each end; points span both endpoints.
 /// Inverse values are fractional.

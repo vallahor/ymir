@@ -540,7 +540,7 @@ fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
     const drawing = try Canvas.canvas_begin(ctx, @src(), .{
         .tag = "canvas_example",
         .height = .{ .fixed = 18 * unit },
-        .label = "Canvas shapes, a clip, a scaled group, and three arcs",
+        .label = "Canvas shapes, a clip, a filled sector, and three arcs",
     });
     defer Canvas.canvas_end(ctx);
     const box = drawing.rect() orelse return;
@@ -581,6 +581,14 @@ fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
     defer drawing.transform_pop();
     try drawing.translate(50, 10);
     try drawing.scale(1.25, 0.9);
+    const sector: @import("plot.zig").Arc = .{
+        .center = .{ .x = 0, .y = 0 },
+        .inner_radius = 1.5,
+        .outer_radius = 5.4,
+        .sweep = 4.6,
+        .pad = 0.4,
+    };
+    try sector.draw(drawing, .{ .fill = .raised });
     for ([_]@import("command.zig").ColorToken{ .accent, .success, .warning }, 0..) |ink, i| {
         const radius = 2 + @as(f32, @floatFromInt(i)) * 1.5;
         try drawing.arc(.{ .x = 0, .y = 0 }, radius, -std.math.pi / 2.0, 4.6, .{
