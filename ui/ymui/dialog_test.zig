@@ -15,6 +15,12 @@ const pixels: metrics.Metrics = .pixels(.{ .width = 500, .height = 240 }, 1);
 
 const Model = struct {
     open: bool = false,
+    sheet: ?dialog.Edge = null,
+    alert: bool = false,
+    locked: bool = false,
+    nested: bool = false,
+    inner_open: bool = false,
+    inner_closed: ?dialog.CloseCause = null,
     options: dialog.DialogOptions = .{ .tag = "dialog", .title = "Confirm" },
     closed: ?dialog.CloseCause = null,
     page_presses: u32 = 0,
@@ -26,13 +32,46 @@ const Model = struct {
         if (try element.button(ctx, @src(), "Other", .{ .tag = "other" })) {
             model.page_presses += 1;
         }
-        const result = try dialog.dialog_begin(ctx, @src(), &model.open, model.options);
+        if (model.alert) {
+            const cause = try dialog.alert_dialog(ctx, @src(), &model.open, .{
+                .dialog = model.options,
+                .message = "This cannot be undone.",
+                .action = "Discard",
+                .action_tag = "discard",
+                .cancel_tag = "cancel",
+                .destructive = true,
+                .prevent_close = model.locked,
+            });
+            if (cause) |closed| model.closed = closed;
+            return;
+        }
+        const result = if (model.sheet) |edge|
+            try dialog.sheet_begin(ctx, @src(), &model.open, .{
+                .edge = edge,
+                .dialog = model.options,
+            })
+        else
+            try dialog.dialog_begin(ctx, @src(), &model.open, model.options);
         if (result.closed) |cause| model.closed = cause;
         if (result.card == null) return;
-        defer dialog.dialog_end(ctx);
+        defer if (model.sheet != null) dialog.sheet_end(ctx) else dialog.dialog_end(ctx);
         _ = try element.button(ctx, @src(), "First", .{ .tag = "first" });
         _ = try element.button(ctx, @src(), "Disabled", .{ .disabled = true });
         _ = try element.button(ctx, @src(), "Last", .{ .tag = "last" });
+        if (!model.nested) return;
+        if (try element.button(ctx, @src(), "Nested", .{ .tag = "nested_opener" })) {
+            model.inner_open = true;
+        }
+        const inner = try dialog.dialog_begin(ctx, @src(), &model.inner_open, .{
+            .tag = "nested_dialog",
+            .title = "Nested",
+            .width = 20 * ctx.metrics.line,
+        });
+        if (inner.closed) |cause| model.inner_closed = cause;
+        if (inner.card != null) {
+            defer dialog.dialog_end(ctx);
+            _ = try element.button(ctx, @src(), "Inside", .{ .tag = "inner_stop" });
+        }
     }
 };
 
@@ -155,5 +194,84 @@ test "ymui dialog: dismiss options are independent and caller close restores foc
     probe.model.open = false;
     try probe.settle();
     try equal(dialog.CloseCause.programmatic, probe.model.closed.?);
+    try probe.focus_is("opener");
+}
+
+test "ymui dialog: sheets span each edge and keep their focus trap" {
+    for ([_]metrics.Metrics{ cells, pixels }) |frame| {
+        for ([_]dialog.Edge{ .left, .right, .top, .bottom }) |edge| {
+            var probe: Probe = try .init(frame);
+            defer probe.deinit();
+            probe.model.sheet = edge;
+            try probe.settle();
+            try probe.click("opener");
+            const card = probe.ctx.find_tag("dialog") orelse return error.TagNotFound;
+            const box = probe.ctx.box_of(card) orelse return error.BoxNotFound;
+            switch (edge) {
+                .left, .right => {
+                    try equal(@round(frame.size.width * 0.4), box.width);
+                    try equal(frame.size.height, box.height);
+                    try equal(if (edge == .left) 0 else frame.size.width - box.width, box.x);
+                    try equal(0, box.y);
+                },
+                .top, .bottom => {
+                    try equal(@round(frame.size.height * 0.4), box.height);
+                    try equal(frame.size.width, box.width);
+                    try equal(if (edge == .top) 0 else frame.size.height - box.height, box.y);
+                    try equal(0, box.x);
+                },
+            }
+            try expect(std.mem.find(u8, probe.ui.recorded(), "radius=none tag=dialog") != null);
+            try probe.key(.tab, .{ .shift = true });
+            try probe.focus_is("last");
+            try probe.key(.tab, .{});
+            try probe.focus_is("first");
+            try probe.key(.escape, .{});
+            try probe.focus_is("opener");
+        }
+    }
+}
+
+test "ymui dialog: alert reports the default action and cancel and can prevent dismissal" {
+    var probe: Probe = try .init(pixels);
+    defer probe.deinit();
+    probe.model.alert = true;
+    probe.model.locked = true;
+    try probe.settle();
+    try probe.click("opener");
+    try equal(null, probe.ctx.find_tag("cancel"));
+    try probe.key(.escape, .{});
+    try expect(probe.model.open);
+    try probe.click("other");
+    try expect(probe.model.open);
+    try probe.key(.enter, .{});
+    try equal(dialog.CloseCause.action, probe.model.closed.?);
+    try probe.focus_is("opener");
+    probe.model.locked = false;
+    try probe.click("opener");
+    try probe.key(.tab, .{});
+    try probe.focus_is("cancel");
+    try probe.key(.enter, .{});
+    try equal(dialog.CloseCause.cancel, probe.model.closed.?);
+    try probe.focus_is("opener");
+}
+
+test "ymui dialog: a nested modal traps Tab and restores focus in reverse order" {
+    var probe: Probe = try .init(cells);
+    defer probe.deinit();
+    probe.model.nested = true;
+    try probe.settle();
+    try probe.click("opener");
+    try probe.click("nested_opener");
+    try probe.key(.tab, .{});
+    try probe.focus_is("inner_stop");
+    try probe.key(.tab, .{ .shift = true });
+    try probe.focus_is("inner_stop");
+    try probe.key(.escape, .{});
+    try expect(probe.model.open);
+    try equal(dialog.CloseCause.escape, probe.model.inner_closed.?);
+    try probe.focus_is("nested_opener");
+    try probe.key(.escape, .{});
+    try equal(dialog.CloseCause.escape, probe.model.closed.?);
     try probe.focus_is("opener");
 }

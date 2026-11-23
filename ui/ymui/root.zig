@@ -115,6 +115,11 @@ pub const menus = @import("menu.zig");
 pub const menu = menus.menu;
 pub const context_menu = menus.context_menu;
 pub const dropdown_button = menus.dropdown_button;
+pub const alert_dialog = dialog.alert_dialog;
+pub const sheet_begin = dialog.sheet_begin;
+pub const sheet_end = dialog.sheet_end;
+pub const Toasts = @import("toast_host.zig").Toasts;
+pub const toast_host = @import("toast_host.zig").toast_host;
 
 test {
     std.testing.refAllDecls(@This());
@@ -141,4 +146,5 @@ test {
     _ = @import("dialog_test.zig");
     _ = @import("popover_test.zig");
     _ = @import("menu_test.zig");
+    _ = @import("toast_host_test.zig");
 }

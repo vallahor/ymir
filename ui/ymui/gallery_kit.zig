@@ -33,6 +33,7 @@ pub const Page = enum(u8) {
     charts,
     plots,
     themes,
+    overlays,
 };
 
 page: Page = .none,
@@ -86,6 +87,17 @@ tables_selected: ?u32 = null,
 themes_active: theme_presets.ThemeId = theme_presets.default_of(.window),
 themes_checked: bool = true,
 themes_progress: f32 = 0.4,
+// overlays: the page owns each open flag and the notice queue.
+overlay_dialog_open: bool = false,
+overlay_alert_open: bool = false,
+overlay_sheet_open: bool = false,
+overlay_popover_open: bool = false,
+overlay_hover_open: bool = false,
+overlay_context_open: bool = false,
+overlay_dropdown_open: bool = false,
+overlay_checked: bool = true,
+overlay_radio: u8 = 0,
+overlay_toasts: @import("toast_host.zig").Toasts = .{},
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -115,6 +127,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .charts => try chart_gallery(ctx, &CHART_EXAMPLES),
         .plots => try chart_gallery(ctx, &PLOT_EXAMPLES),
         .themes => try kit.themes_page(ctx),
+        .overlays => try kit.overlays(ctx),
     }
     component.column_end(ctx);
 }
@@ -775,9 +788,162 @@ fn theme_card(kit: *GalleryKit, ctx: *Context, id: theme_presets.ThemeId) Error!
     defer component.row_end(ctx);
     for (THEME_SWATCHES) |token| {
         const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(token) });
-        const chip = element.box_declaration(ctx, .{ .width = .grow, .height = .grow, .fill = .surface });
+        const chip = element.box_declaration(ctx, .{
+            .width = .grow,
+            .height = .grow,
+            .fill = .surface,
+        });
         // The card has its own colors; the preview theme controls the rest of the frame.
         try ctx.open(chip_id, chip, .{ .fill_override = preset.colors.get(token) });
         ctx.close();
     }
+}
+fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
+    const dialog = @import("dialog.zig");
+    const toast = @import("toast_host.zig");
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
+    {
+        defer ctx.close();
+        if (try buttons.button(ctx, @src(), "Dialog", .{})) kit.overlay_dialog_open = true;
+        if (try buttons.button(ctx, @src(), "Alert dialog", .{})) kit.overlay_alert_open = true;
+        if (try buttons.button(ctx, @src(), "Sheet", .{})) kit.overlay_sheet_open = true;
+    }
+    try kit.overlay_cards(ctx);
+    try kit.overlay_menus(ctx);
+    if (try buttons.button(ctx, @src(), "Send toast", .{})) {
+        kit.overlay_notice("Saved your preferences.", .success);
+    }
+    const modal = try dialog.dialog_begin(ctx, @src(), &kit.overlay_dialog_open, .{
+        .tag = "overlay_dialog",
+        .title = "Edit preferences",
+    });
+    if (modal.card != null) {
+        defer dialog.dialog_end(ctx);
+        _ = try element.label(ctx, @src(), "Tab moves between these two buttons.", .{});
+        if (try buttons.button(ctx, @src(), "Done", .{ .variant = .primary })) {
+            kit.overlay_dialog_open = false;
+            ctx.refresh(@src());
+        }
+        if (try buttons.button(ctx, @src(), "Cancel", .{})) {
+            kit.overlay_dialog_open = false;
+            ctx.refresh(@src());
+        }
+    }
+    const alert = try dialog.alert_dialog(ctx, @src(), &kit.overlay_alert_open, .{
+        .dialog = .{
+            .tag = "overlay_alert",
+            .title = "Discard changes?",
+            .close_on_outside_press = false,
+        },
+        .message = "This cannot be undone.",
+        .action = "Discard",
+        .destructive = true,
+    });
+    if (alert == .action) kit.overlay_notice("Changes discarded.", .warning);
+    const sheet = try dialog.sheet_begin(ctx, @src(), &kit.overlay_sheet_open, .{
+        .dialog = .{ .tag = "overlay_sheet", .title = "Inspector" },
+        .edge = .right,
+    });
+    if (sheet.card != null) {
+        defer dialog.sheet_end(ctx);
+        _ = try element.label(ctx, @src(), "A modal panel from the right edge.", .{});
+        if (try buttons.button(ctx, @src(), "Close", .{})) {
+            kit.overlay_sheet_open = false;
+            ctx.refresh(@src());
+        }
+    }
+    const notices = try toast.toast_host(ctx, @src(), &kit.overlay_toasts, .{});
+    std.debug.assert(notices.closed().len <= toast.TOASTS_MAX);
+    for (notices.closed()) |closed| {
+        if (closed.cause == .action) kit.overlay_notice("Change undone.", .info);
+    }
+}
+
+fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
+    const popover = @import("popover.zig");
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .lg });
+    defer ctx.close();
+    const anchor = try element.box_begin(ctx, @src(), .{});
+    {
+        defer ctx.close();
+        if (try buttons.button(ctx, @src(), "Popover", .{})) {
+            kit.overlay_popover_open = !kit.overlay_popover_open;
+        }
+    }
+    const card = try popover.popover_begin(ctx, @src(), anchor, &kit.overlay_popover_open, .{
+        .tag = "overlay_popover",
+    });
+    if (card.card != null) {
+        defer popover.popover_end(ctx);
+        _ = try element.label(ctx, @src(), "This card follows its anchor.", .{});
+    }
+    const hover_anchor = try element.label(ctx, @src(), "Hover for a card", .{
+        .tag = "overlay_hover_anchor",
+        .color = .accent,
+        .wrap = .none,
+    });
+    const hover_open = &kit.overlay_hover_open;
+    const hover = try popover.hover_card_begin(ctx, @src(), hover_anchor, hover_open, .{
+        .card = .{ .tag = "overlay_hover" },
+    });
+    if (hover.card != null) {
+        defer popover.hover_card_end(ctx);
+        _ = try element.label(ctx, @src(), "Move onto the card to keep it open.", .{});
+    }
+}
+
+fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
+    const menu = @import("menu.zig");
+    const items: []const menu.Item = &.{
+        .{ .label = "Copy", .shortcut = "Ctrl+C" },
+        .{ .kind = .separator },
+        .{ .label = "Keep open", .kind = .{ .checked = kit.overlay_checked } },
+        .{ .label = "View", .kind = .submenu },
+        .{ .label = "Compact", .parent = 3, .kind = .{ .radio = kit.overlay_radio == 0 } },
+        .{ .label = "Detailed", .parent = 3, .kind = .{ .radio = kit.overlay_radio == 1 } },
+        .{ .label = "Unavailable", .disabled = true },
+    };
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .lg, .align_y = .center });
+    defer ctx.close();
+    const dropdown = try menu.dropdown_button(
+        ctx,
+        @src(),
+        "Actions",
+        &kit.overlay_dropdown_open,
+        items,
+        .{ .menu = .{ .tag = "overlay_dropdown" }, .trigger_tag = "overlay_dropdown_caret" },
+    );
+    if (dropdown.picked) |item| kit.overlay_pick(item);
+    if (dropdown.fired) kit.overlay_notice("Primary action fired.", .info);
+    const target = try element.label(ctx, @src(), "Right-click for a menu", .{
+        .tag = "overlay_context_target",
+        .color = .accent,
+        .wrap = .none,
+    });
+    const result = try menu.context_menu(ctx, @src(), target, &kit.overlay_context_open, items, .{
+        .tag = "overlay_context",
+    });
+    if (result.picked) |item| kit.overlay_pick(item);
+}
+
+fn overlay_pick(kit: *GalleryKit, index: u32) void {
+    switch (index) {
+        0 => kit.overlay_notice("Copied.", .success),
+        2 => kit.overlay_checked = !kit.overlay_checked,
+        4 => kit.overlay_radio = 0,
+        5 => kit.overlay_radio = 1,
+        else => unreachable,
+    }
+}
+
+fn overlay_notice(kit: *GalleryKit, text: []const u8, tone: @import("toast_host.zig").Tone) void {
+    std.debug.assert(text.len <= @import("toast_host.zig").TEXT_BYTES_MAX);
+    _ = kit.overlay_toasts.push(.{
+        .text = text,
+        .tone = tone,
+        .action = if (tone == .success) "Undo" else null,
+    }) catch |err| switch (err) {
+        error.ToastsFull, error.ToastIdsExhausted => return,
+        error.TextTooLong => unreachable,
+    };
 }
