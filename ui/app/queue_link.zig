@@ -33,6 +33,7 @@ fn refused(client: *const Client, err: client_file.client.Error) bool {
 
 pub fn enqueue(app: *App, session: []const u8) Error!void {
     const q = try app.queues.get(app.gpa, session);
+    if (q.hold.kind == .draft_send) return error.CheckDelivery;
     const body = app.composer.text();
     try q.reserve_prompt(app.gpa, body);
     _ = q.push(body);
@@ -139,9 +140,10 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
         .client_request_id = &q.hold.request,
     }) catch |err| {
         if (refused(client, err)) return app.composer.refused(&client.last_error);
-        q.hold.kind = .send;
+        q.hold.kind = if (err == error.Timeout) .draft_send else .send;
         q.hold.bytes.appendSliceAssumeCapacity(body);
-        app.composer.sent(false);
+        // Keep a timed-out draft editable, but the hold prevents another send until review.
+        if (err != error.Timeout) app.composer.sent(false);
         return err;
     };
     if (mode == .queue and started.queued) {
