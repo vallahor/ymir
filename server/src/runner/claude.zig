@@ -228,7 +228,18 @@ pub const BackendAgent = struct {
     /// The runner's move of a claude-code session that no turn has started to ymir's agent
     /// (a Claude subscription model was picked): Claude Code gets no `set_model`.
     pub fn backend_sink(backend_agent: *BackendAgent) agent_module.BackendSink {
-        return .{ .context = backend_agent, .to_ymir_fn = to_ymir };
+        return .{
+            .context = backend_agent,
+            .to_ymir_fn = to_ymir,
+            .native_models_fn = native_models,
+        };
+    }
+
+    fn native_models(
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_module.Model {
+        return from(context.?).native.models(arena);
     }
 
     fn to_ymir(context: ?*anyopaque) void {

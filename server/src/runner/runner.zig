@@ -5455,14 +5455,8 @@ fn subscription_model(
 ) error{OutOfMemory}!bool {
     const text = value orelse return false;
     const model = layers.plain_string(text) orelse return false;
-    const id = std.mem.cutPrefix(u8, model, SUBSCRIPTION_PROVIDER ++ "/") orelse return false;
-    if (runner.has_subscription_override())
-        return agent_module.listed(try runner.agent.models(arena), model);
-    for (descriptor_module.CATALOG) |listed| {
-        if (!std.mem.eql(u8, listed.provider, SUBSCRIPTION_PROVIDER)) continue;
-        if (std.mem.eql(u8, listed.id, id)) return true;
-    }
-    return false;
+    if (!std.mem.startsWith(u8, model, SUBSCRIPTION_PROVIDER ++ "/")) return false;
+    return agent_module.listed(try runner.backend_sink.native_models(arena), model);
 }
 
 /// After a stored settings/write: the user's own pick of a Claude subscription model (the
@@ -5488,16 +5482,6 @@ fn move_on_pick(
     runner.backend_sink.to_ymir();
 }
 
-fn has_subscription_override(runner: *const Runner) bool {
-    const host = runner.plugins orelse return false;
-    for (host.registry.entries) |entry| {
-        if (entry.descriptor != .provider) continue;
-        if (entry.descriptor.provider.credential_strategy == .@"claude-subscription")
-            return true;
-    }
-    return false;
-}
-
 /// model/list: the models that the agent lists, and the model that it runs.
 fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
@@ -5512,21 +5496,26 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .context_window = model.context_window,
         });
     }
-    // A cold claude-code session lists the Claude subscription's models too: a pick of one
-    // moves it to ymir's agent (`move_on_pick`).
-    if (runner.cold_claude() and !runner.has_subscription_override()) {
-        for (descriptor_module.CATALOG) |model| {
+    // A cold child session can offer the live subscription catalog for an explicit pick.
+    const has_subscription = for (models.items) |model| {
+        if (std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) break true;
+    } else false;
+    if (runner.cold_claude() and !has_subscription) {
+        for (try runner.backend_sink.native_models(arena)) |model| {
             if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
             try models.append(arena, .{
                 .provider = model.provider,
                 .id = model.id,
                 .name = model.name,
-                .context_window = model.window,
+                .context_window = model.context_window,
             });
         }
     }
-    const of = (try runner.shown_model(arena)).stats;
-    if (of.provider.len > 0 and of.model.len > 0) {
+    const shown = try runner.shown_model(arena);
+    const of = shown.stats;
+    const subscription = std.mem.eql(u8, of.provider, SUBSCRIPTION_PROVIDER) or
+        std.mem.eql(u8, of.provider, ChatgptSignin.PROVIDER);
+    if (of.provider.len > 0 and of.model.len > 0 and (shown.usable or !subscription)) {
         const listed = for (models.items) |model| {
             if (std.mem.eql(u8, model.provider, of.provider) and
                 std.mem.eql(u8, model.id, of.model)) break true;
@@ -5541,7 +5530,28 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
 }
 
-/// `x-ymir/providers/list`: the built-in providers, each with where its key comes from.
+const CredentialStrategy = @import("../plugin/descriptor.zig").CredentialStrategy;
+
+fn subscription_enabled(runner: *const Runner, id: []const u8) ?CredentialStrategy {
+    const host = runner.plugins orelse return null;
+    for (host.registry.entries, 0..) |entry, index| {
+        if (entry.descriptor != .provider) continue;
+        const provider = entry.descriptor.provider;
+        if (!std.mem.eql(u8, provider.id, id)) continue;
+        if (!host.provider_available(host.provider_link(index).owner)) return null;
+        return provider.credential_strategy;
+    }
+    return null;
+}
+
+fn subscription_key(strategy: CredentialStrategy) []const u8 {
+    return switch (strategy) {
+        .@"claude-subscription" => @import("claude_login.zig").TOKEN_ENV,
+        .@"chatgpt-oauth" => @import("chatgpt_login.zig").ACCESS_ENV,
+    };
+}
+
+/// `x-ymir/providers/list`: public providers and enabled subscription account controls.
 fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const keys = runner.keys orelse
@@ -5550,16 +5560,20 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     try runner.reply(message.id, try runner.providers_of(arena, keys));
 }
 
-/// `x-ymir/providers/key`: writes or removes a built-in provider's key in ymir's env file.
+/// `x-ymir/providers/key`: writes or removes a provider's key in ymir's env file.
 /// The next model selection reads it; the reply is the new list.
 fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.XProviderKeyParams, arena, message) orelse
         return;
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
-    const descriptor = descriptor_module.find(params.provider) orelse
-        return runner.reply_path(message.id, "provider", "not a built-in provider");
-    if (descriptor.key_env.len == 0) {
+    const key_env = if (descriptor_module.find(params.provider)) |descriptor|
+        descriptor.key_env
+    else if (runner.subscription_enabled(params.provider)) |strategy|
+        subscription_key(strategy)
+    else
+        return runner.reply_path(message.id, "provider", "provider is not available");
+    if (key_env.len == 0) {
         return runner.reply_path(message.id, "provider", "this provider takes no key");
     }
     if (params.key) |key| {
@@ -5568,7 +5582,7 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
             return runner.reply_path(message.id, "key", text);
         }
     }
-    keys.set(arena, descriptor.key_env, params.key) catch |err| {
+    keys.set(arena, key_env, params.key) catch |err| {
         return runner.reply_key_error(arena, message.id, keys, err);
     };
     try runner.reply(message.id, try runner.providers_of(arena, keys));
@@ -5584,10 +5598,12 @@ fn provider_signin(runner: *Runner, arena: std.mem.Allocator, message: envelope.
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     const signin = runner.signin orelse
         return runner.reply_unsupported(message.id, message.method, "no sign-in here");
-    const descriptor = descriptor_module.find(params.provider) orelse
-        return runner.reply_path(message.id, "provider", "not a built-in provider");
-    if (!std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER)) {
+    if (!std.mem.eql(u8, params.provider, ChatgptSignin.PROVIDER)) {
         return runner.reply_path(message.id, "provider", "this provider has no sign-in here");
+    }
+    if (params.action == .sign_in) {
+        if (runner.subscription_enabled(params.provider) != .@"chatgpt-oauth")
+            return runner.reply_path(message.id, "provider", "provider is not available");
     }
     var url: ?[]const u8 = null;
     switch (params.action) {
@@ -5647,20 +5663,31 @@ fn providers_of(
     arena: std.mem.Allocator,
     keys: *const provider_keys.Keys,
 ) error{OutOfMemory}!protocol.XProvidersResult {
-    const BUILT_IN = descriptor_module.BUILT_IN;
-    const listed = try arena.alloc(protocol.XProvider, BUILT_IN.len);
-    for (BUILT_IN, listed) |descriptor, *out| out.* = .{
-        .id = descriptor.id,
-        .name = if (descriptor.name.len > 0) descriptor.name else descriptor.id,
-        .key_env = descriptor.key_env,
-        .key = switch (keys.source(descriptor.key_env)) {
-            .none => .none,
-            .shell => .shell,
-            .file => .file,
-        },
-        .sign_in = runner.signin != null and
-            std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER),
+    const built_in = descriptor_module.BUILT_IN;
+    const subscriptions = [_]struct { id: []const u8, name: []const u8 }{
+        .{ .id = SUBSCRIPTION_PROVIDER, .name = "Claude Subscription" },
+        .{ .id = ChatgptSignin.PROVIDER, .name = "ChatGPT Subscription (direct API)" },
     };
+    const listed = try arena.alloc(protocol.XProvider, built_in.len + subscriptions.len);
+    for (built_in, listed[0..built_in.len]) |descriptor, *out| out.* = provider_setting(
+        keys,
+        descriptor.id,
+        if (descriptor.name.len > 0) descriptor.name else descriptor.id,
+        descriptor.key_env,
+        false,
+    );
+    var count = built_in.len;
+    for (subscriptions) |account| {
+        const strategy = runner.subscription_enabled(account.id) orelse continue;
+        listed[count] = provider_setting(
+            keys,
+            account.id,
+            account.name,
+            subscription_key(strategy),
+            runner.signin != null and strategy == .@"chatgpt-oauth",
+        );
+        count += 1;
+    }
     var signin: protocol.XSignin = .{};
     if (runner.signin) |own| {
         const status = try own.status(arena);
@@ -5674,7 +5701,27 @@ fn providers_of(
             .message = status.message,
         };
     }
-    return .{ .providers = listed, .env_file = keys.path, .signin = signin };
+    return .{ .providers = listed[0..count], .env_file = keys.path, .signin = signin };
+}
+
+fn provider_setting(
+    keys: *const provider_keys.Keys,
+    id: []const u8,
+    name: []const u8,
+    key_env: []const u8,
+    sign_in: bool,
+) protocol.XProvider {
+    return .{
+        .id = id,
+        .name = name,
+        .key_env = key_env,
+        .key = switch (keys.source(key_env)) {
+            .none => .none,
+            .shell => .shell,
+            .file => .file,
+        },
+        .sign_in = sign_in,
+    };
 }
 
 /// commands/list: the runner's own commands and the skills that the session sees.

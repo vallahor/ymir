@@ -793,11 +793,14 @@ fn attempt(
             .tls => http.tls_ns = connected_ns,
         }
     }
+    // A known-wire hook can replace headers, but its JSON body retains the wire media type.
+    const has_content_type = for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) break true;
+    } else false;
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
         .headers = .{
-            // The adapter supplies the content type and any user agent.
-            .content_type = .omit,
+            .content_type = if (has_content_type) .omit else .{ .override = "application/json" },
             .user_agent = .omit,
             // The reference does not send Accept-Encoding. Zig 0.17.1 also writes a
             // colonless line if its default writer has only identity enabled.
@@ -1468,7 +1471,7 @@ test "transport: a Claude Code call gets the tool's own name; other providers ke
     const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "", .schema = "{}" }};
     const request: Request = .{ .model = "claude-opus-4-7", .tools = &tools };
     const start: Event = .{ .tool_start = .{ .index = 0, .id = "c1", .name = "mcp__ymir__bash" } };
-    const subscription = descriptor_mod.find("claude-subscription").?;
+    const subscription = &descriptor_mod.test_claude_subscription;
     const own = named(start, &request, subscription);
     try testing.expectEqualStrings("bash", own.tool_start.name);
     try testing.expectEqualStrings("c1", own.tool_start.id);
