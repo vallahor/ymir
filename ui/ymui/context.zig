@@ -258,6 +258,7 @@ pub const Context = struct {
     occluders: std.ArrayList(Occluder),
     reduce_motion: bool,
     extras: command.Extras = .{},
+    scroll_viewport: ?struct { id: Id, offset_y: f32 } = null,
     /// The element whose box the caret's box is relative to, until `end` places it in this
     /// frame's layout.
     caret_owner: Id = .none,
@@ -895,6 +896,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.build_zones.len = 0;
     ctx.build_zones.dropped = 0;
     ctx.extras = .{};
+    ctx.scroll_viewport = null;
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
     ctx.wake_at_ms = null;
@@ -998,6 +1000,8 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
 
     const length: usize = @intCast(clay_commands.length);
     if (length > ctx.options.commands_max) return error.CommandsFull;
+    const viewport = if (ctx.scroll_viewport) |v| ctx.box_of(v.id) else null;
+    var hint: ?command.ScrollHint = null;
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
         if (try view.draw_marker(ctx, source)) continue;
@@ -1018,6 +1022,10 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         }
         if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
         ctx.commands.appendAssumeCapacity(item);
+        if (viewport) |box| {
+            if (item.kind == .scissor_start and std.meta.eql(box, item.box))
+                hint = .{ .box = box, .offset_y = ctx.scroll_viewport.?.offset_y };
+        }
         if (item.kind != .text or item.data == .none) continue;
         if (ctx.data.items[@backingInt(item.data)].shine) |sweep| {
             const left = sweep.left(item.box.width);
@@ -1040,6 +1048,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .data = ctx.data.items,
         .text = ctx.text.items,
         .extras = ctx.extras,
+        .scroll_hint = hint,
         .source = ctx.options.theme.source,
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,

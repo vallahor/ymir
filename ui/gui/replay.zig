@@ -90,6 +90,22 @@ pub const List = struct {
             std.meta.eql(a.primitive[new], b.primitive[old]);
     }
 
+    /// [first, end) contains only primitives painted inside the hint's balanced clip.
+    /// A uniform opaque base can move; a foreground fill cannot, even when opaque.
+    pub fn scroll_cells(list: *const List, cells: anytype, first: u32, end: u32) void {
+        std.debug.assert(!list.overflow);
+        const s = list.storage;
+        for (s.ink[0..list.op_count], 0..) |ink, i| {
+            if (i < first or i >= end) {
+                cells.add_static(ink, s.rgba[i], i < first and s.primitive[i] == .fill);
+            } else switch (s.primitive[i]) {
+                .fill => cells.add_fill(ink, s.rgba[i]),
+                .image => |source| cells.add_image(ink, source, s.rgba[i]),
+            }
+        }
+    }
+
+    /// Grid.add(self, ink: Rect, fingerprint: u64) void folds entries in paint order.
     /// Call only on a complete list; on overflow the caller must paint the frame directly.
     pub fn fingerprint(list: *const List, grid: anytype) void {
         std.debug.assert(!list.overflow);

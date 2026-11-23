@@ -20,8 +20,11 @@ const font = @import("font.zig");
 const png = @import("png.zig");
 const frame_stats = @import("frame_stats.zig");
 const damage = @import("damage.zig");
+const scroll = @import("scroll.zig");
+const scroll_hint = @import("scroll_hint.zig");
 const replay = @import("replay.zig");
 const settings = @import("settings.zig");
+const pacing = @import("pacing.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -63,6 +66,10 @@ pub const PaintStats = struct {
     replay_images: u32 = 0,
     replay_bounds: ?PixelRect = null,
     composites: u32 = 0,
+    /// Pixels copied into dirty destinations instead of cleared and painted.
+    scroll_pixels: u64 = 0,
+    scroll_copies: u32 = 0,
+    repaint_pixels: u64 = 0,
     fallback: bool = false,
 };
 
@@ -98,6 +105,10 @@ pub const Renderer = struct {
     target_width: i32 = 0,
     target_height: i32 = 0,
     grid: damage.Grid,
+    cells: scroll.Cache,
+    scroll_scratch: ?*c.SDL_Texture = null,
+    scratch_width: i32 = 0,
+    scratch_height: i32 = 0,
     primitives: replay.List,
     cached_generation: u32 = 0,
     cached_coverage_generation: u64 = 0,
@@ -127,6 +138,8 @@ pub const Renderer = struct {
     observing: bool = false,
     sample: frame_stats.Sample = .{},
     presents: u64 = 0,
+    last_present_ms: ?u64 = null,
+    expose_pending: bool = false,
     wait_events: u32 = 0,
 
     pub const support_mouse = true;
@@ -193,14 +206,18 @@ pub const Renderer = struct {
         atlas.request_full_upload();
         var grid: damage.Grid = undefined;
         var primitives: replay.List = undefined;
+        var cells: scroll.Cache = undefined;
         if (options.paint_mode == .cached) {
             grid = try .init(gpa);
             errdefer grid.deinit(gpa);
+            cells = try .init(gpa);
+            errdefer cells.deinit(gpa);
             primitives = try .init(gpa);
         }
         r.* = .{
             .paint_mode = options.paint_mode,
             .grid = grid,
+            .cells = cells,
             .primitives = primitives,
             .gpa = gpa,
             .io = io,
@@ -239,6 +256,7 @@ pub const Renderer = struct {
             r.invalidate_target();
             r.primitives.deinit();
             r.grid.deinit(r.gpa);
+            r.cells.deinit(r.gpa);
         }
         c.SDL_DestroyTexture(r.atlas_texture);
         r.atlas.deinit(r.gpa);
@@ -318,6 +336,9 @@ pub const Renderer = struct {
             " replay_images={d} composites={d} fallback={d}", .{
             r.paint_mode,       work.dirty_tiles, work.total_tiles,            work.replay_fills,
             work.replay_images, work.composites,  @intFromBool(work.fallback),
+        });
+        try item.out.print(" scroll_pixels={d} scroll_copies={d} repaint_pixels={d}", .{
+            work.scroll_pixels, work.scroll_copies, work.repaint_pixels,
         });
         if (r.last_paint.replay_bounds) |box| try item.out.print(" bounds={d},{d},{d},{d}", .{
             box.x, box.y, box.width, box.height,
@@ -419,6 +440,8 @@ pub const Renderer = struct {
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             r.zone_end(.present, start);
             r.presents += 1;
+            r.last_present_ms = r.now_ms();
+            r.expose_pending = false;
         } else {
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
@@ -433,7 +456,10 @@ pub const Renderer = struct {
         if (r.paint_mode == .full) return;
         if (r.target_texture) |texture| c.SDL_DestroyTexture(texture);
         r.target_texture = null;
+        if (r.scroll_scratch) |texture| c.SDL_DestroyTexture(texture);
+        r.scroll_scratch = null;
         r.grid.invalidate();
+        r.cells.invalidate();
     }
 
     /// SDL may accept a window but reject a texture of that size (limit or memory pressure).
@@ -442,23 +468,27 @@ pub const Renderer = struct {
             return true;
         if (r.target_texture) |old| c.SDL_DestroyTexture(old);
         r.target_texture = null;
+        r.target_texture = r.new_target(width, height) orelse return false;
+        r.target_width = width;
+        r.target_height = height;
+        return true;
+    }
+
+    fn new_target(r: *Renderer, width: i32, height: i32) ?*c.SDL_Texture {
         const texture = c.SDL_CreateTexture(
             r.sdl_renderer,
             c.SDL_PIXELFORMAT_RGBA32,
             c.SDL_TEXTUREACCESS_TARGET,
             width,
             height,
-        ) orelse return false;
+        ) orelse return null;
         if (!c.SDL_SetTextureBlendMode(texture, c.SDL_BLENDMODE_NONE) or
             !c.SDL_SetTextureScaleMode(texture, c.SDL_SCALEMODE_NEAREST))
         {
             c.SDL_DestroyTexture(texture);
-            return false;
+            return null;
         }
-        r.target_texture = texture;
-        r.target_width = width;
-        r.target_height = height;
-        return true;
+        return texture;
     }
 
     /// Capture resolved primitives once. Their bounds include the actual ink of fallback fonts,
@@ -495,7 +525,8 @@ pub const Renderer = struct {
         const view: PixelRect = .{ .x = 0, .y = 0, .width = width, .height = height };
         const missing_before = r.notdef_drawn;
         r.primitives.reset(view);
-        var recorder: Recorder = .{ .list = &r.primitives, .backend = b };
+        const hint = scroll_hint.resolve(frame, r.scale.density, view);
+        var recorder: Recorder = .{ .list = &r.primitives, .backend = b, .hint = hint };
         try paint.paint(frame, &recorder, resources, r.scale, r.theme.rgba(.text));
         if (r.atlas.coverage_generation != coverage_generation or r.primitives.overflow) {
             r.grid.invalidate();
@@ -503,37 +534,31 @@ pub const Renderer = struct {
             r.notdef_drawn = missing_before;
             return false;
         }
+        if (r.grid.all_dirty) r.cells.invalidate();
+        var move: ?scroll_hint.Pixels = null;
+        if (hint) |h| {
+            if (r.cells.begin(h.box, h.offset_y, background)) {
+                r.primitives.scroll_cells(&r.cells, recorder.first, recorder.end);
+                if (r.cells.finish()) move = h;
+            }
+        } else r.cells.invalidate();
         r.primitives.fingerprint(&r.grid);
         const result = r.grid.finish();
         r.last_paint.total_tiles = result.total_count;
         r.last_paint.dirty_tiles = result.dirty_count;
         if (result.dirty_count != 0) {
+            if (move) |h| {
+                if (!r.has_dirty_scroll_pixels(h.box)) move = null;
+            }
+            const copied = if (move) |h| try r.snapshot_overlap(b, h) else null;
             if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.target_texture.?))
                 return sdl_error("set cached target");
             try b.clip(null);
-            if (result.dirty_count == result.total_count) {
+            if (result.dirty_count == result.total_count and copied == null) {
+                r.last_paint.repaint_pixels = pixel_count(view);
                 try b.clear(background);
                 try replay.replay(&r.primitives, b, view, &r.last_paint);
-            } else {
-                // Merge consecutive dirty tiles in a row. Each destination pixel is cleared
-                // and blended exactly once, even for a partially transparent background.
-                for (0..r.grid.rows) |row| {
-                    const y: u32 = @intCast(row);
-                    var x: u32 = 0;
-                    while (x < r.grid.columns) {
-                        if (!r.grid.is_dirty(x, y)) {
-                            x += 1;
-                            continue;
-                        }
-                        var region = r.grid.tile_rect(x, y);
-                        x += 1;
-                        while (x < r.grid.columns and r.grid.is_dirty(x, y)) : (x += 1)
-                            region.width += r.grid.tile_rect(x, y).width;
-                        try b.clear_part(region, background);
-                        try replay.replay(&r.primitives, b, region, &r.last_paint);
-                    }
-                }
-            }
+            } else try r.update_dirty(b, background, copied);
         }
         try r.grid.submit(result, b);
         r.cached_generation = r.measure_state.generation;
@@ -545,6 +570,124 @@ pub const Renderer = struct {
         if (!c.SDL_RenderTexture(r.sdl_renderer, texture, null, null))
             return sdl_error("composite cached target");
         r.last_paint.composites += 1;
+    }
+
+    // A reusable cell only needs a snapshot if update_dirty will write part of it.
+    fn has_dirty_scroll_pixels(r: *const Renderer, viewport: PixelRect) bool {
+        const side: i32 = damage.TILE_SIZE;
+        const right = viewport.x + viewport.width;
+        const bottom = viewport.y + viewport.height;
+        var top = viewport.y;
+        while (top < bottom) {
+            const end = @min(bottom, top + side - @mod(top, side));
+            var left = viewport.x;
+            while (left < right) {
+                const edge = @min(right, left + side - @mod(left, side));
+                const column: u32 = @intCast(@divFloor(left, side));
+                const row: u32 = @intCast(@divFloor(top, side));
+                if (r.grid.is_dirty(column, row)) {
+                    var y = top;
+                    while (y < end) : (y = r.cells.row_end(y, end)) {
+                        var x = left;
+                        while (x < edge) : (x = r.cells.column_end(x, edge)) {
+                            if (r.cells.source_at(x, y) != null) return true;
+                        }
+                    }
+                }
+                left = edge;
+            }
+            top = end;
+        }
+        return false;
+    }
+
+    // SDL cannot sample the active render target. Save the overlap before any dirty
+    // destination is cleared. The backup need not contain the exposed strip.
+    fn snapshot_overlap(r: *Renderer, b: *Backend, hint: scroll_hint.Pixels) Error!?Copy {
+        var source = hint.box;
+        source.y += @max(0, r.cells.dy);
+        source.height -= @intCast(@abs(r.cells.dy));
+        assert(source.height > 0);
+        if (r.scroll_scratch == null or r.scratch_width != hint.box.width or
+            r.scratch_height != hint.box.height)
+        {
+            const texture = r.new_target(hint.box.width, hint.box.height) orelse return null;
+            if (r.scroll_scratch) |old| c.SDL_DestroyTexture(old);
+            r.scroll_scratch = texture;
+            r.scratch_width = hint.box.width;
+            r.scratch_height = hint.box.height;
+        }
+        if (!c.SDL_SetRenderTarget(r.sdl_renderer, r.scroll_scratch))
+            return sdl_error("set scroll scratch target");
+        try b.clip(null);
+        var dst = source;
+        dst.x = 0;
+        dst.y = 0;
+        if (!c.SDL_RenderTexture(r.sdl_renderer, r.target_texture, &frect(source), &frect(dst)))
+            return sdl_error("save scroll overlap");
+        // A target switch need not report a failed submission of the overlap copy.
+        try b.flush();
+        r.last_paint.scroll_copies += 1;
+        return .{ .source = source };
+    }
+
+    fn update_dirty(r: *Renderer, b: *Backend, background: Rgba, copied: ?Copy) Error!void {
+        for (0..r.grid.rows) |row| {
+            const tile_y: u32 = @intCast(row);
+            const first = r.grid.tile_rect(0, tile_y);
+            const bottom = first.y + first.height;
+            var top = first.y;
+            while (top < bottom) {
+                const end = if (copied != null) r.cells.row_end(top, bottom) else bottom;
+                var x: u32 = 0;
+                while (x < r.grid.columns) {
+                    if (!r.grid.is_dirty(x, tile_y)) {
+                        x += 1;
+                        continue;
+                    }
+                    var dst = r.grid.tile_rect(x, tile_y);
+                    dst.y = top;
+                    dst.height = end - top;
+                    x += 1;
+                    while (x < r.grid.columns and r.grid.is_dirty(x, tile_y)) : (x += 1) {
+                        dst.width += r.grid.tile_rect(x, tile_y).width;
+                    }
+                    const right = dst.x + dst.width;
+                    while (dst.x < right) {
+                        const reuse = copied != null and r.cells.source_at(dst.x, top) != null;
+                        var edge = right;
+                        if (copied != null) {
+                            edge = r.cells.column_end(dst.x, right);
+                            while (edge < right) {
+                                if ((r.cells.source_at(edge, top) != null) != reuse) break;
+                                edge = r.cells.column_end(edge, right);
+                            }
+                        }
+                        dst.width = edge - dst.x;
+                        if (reuse) {
+                            const origin = copied.?.source;
+                            var src = dst;
+                            src.x -= origin.x;
+                            src.y += r.cells.dy - origin.y;
+                            if (!c.SDL_RenderTexture(
+                                r.sdl_renderer,
+                                r.scroll_scratch,
+                                &frect(src),
+                                &frect(dst),
+                            )) return sdl_error("restore scroll pixels");
+                            r.last_paint.scroll_pixels += pixel_count(dst);
+                            r.last_paint.scroll_copies += 1;
+                        } else {
+                            try b.clear_part(dst, background);
+                            try replay.replay(&r.primitives, b, dst, &r.last_paint);
+                            r.last_paint.repaint_pixels += pixel_count(dst);
+                        }
+                        dst.x = edge;
+                    }
+                }
+                top = end;
+            }
+        }
     }
 
     /// The pixels of the last frame of an offscreen target, as RGBA rows in physical pixels.
@@ -611,12 +754,26 @@ pub const Renderer = struct {
         return &r.event_list;
     }
 
+    fn visibility(r: *const Renderer) pacing.Visibility {
+        if (r.surface != null) return .focused;
+        const flags = c.SDL_GetWindowFlags(r.window);
+        if (flags & (c.SDL_WINDOW_HIDDEN | c.SDL_WINDOW_MINIMIZED) != 0) return .hidden;
+        return if (flags & c.SDL_WINDOW_INPUT_FOCUS == 0) .background else .focused;
+    }
+
+    pub fn frame_delay(r: *Renderer, schedule: ymui.renderer.Schedule, pending: bool) ?u32 {
+        return pacing.delay(r.visibility(), r.last_present_ms, r.now_ms(), schedule, pending);
+    }
+
     /// Waits for SDL events, one of `handles` (at most one: the host socket) or the timeout
     /// (null: none). With events in the list it returns `.input`, also when the handle woke,
     /// so a caller reads its handle after each wait.
     pub fn wait(r: *Renderer, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
         assert(handles.len <= 1);
         var timeout = timeout_ms;
+        if (r.expose_pending) {
+            if (r.frame_delay(.{}, true)) |delay| timeout = @min(timeout orelse delay, delay);
+        }
         // Without the watch, the loop looks at the handle after each watch interval.
         var timeout_is_wake = false;
         if (handles.len == 1) {
@@ -644,8 +801,10 @@ pub const Renderer = struct {
             }
         } else if (timeout_is_wake) woke = true;
         if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
-        // Coalesce exposes. Input (including resize or focus) already schedules a frame.
-        if (exposed and r.surface == null) {
+        // Preserve an expose across the background floor. A regular frame satisfies it too.
+        r.expose_pending = r.expose_pending or (exposed and r.surface == null);
+        if (r.expose_pending and r.frame_delay(.{}, true) == 0) {
+            r.expose_pending = false;
             const texture = r.target_texture orelse return .input;
             if (r.paint_mode != .cached or r.grid.phase != .finished or
                 r.cached_coverage_generation != r.atlas.coverage_generation or
@@ -659,6 +818,7 @@ pub const Renderer = struct {
             try r.composite(texture);
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             r.presents += 1;
+            r.last_present_ms = r.now_ms();
         }
         if (woke) return .{ .handle = 0 };
         return .timeout;
@@ -667,6 +827,11 @@ pub const Renderer = struct {
     /// One SDL event into the list; true when it is the host watch's wake.
     fn take(r: *Renderer, sdl_event: *const c.SDL_Event, exposed: *bool) WaitError!bool {
         switch (sdl_event.type) {
+            c.SDL_EVENT_WINDOW_SHOWN, c.SDL_EVENT_WINDOW_RESTORED => {
+                // A hidden window can accumulate model changes without producing a frame.
+                try r.append_size();
+                return false;
+            },
             c.SDL_EVENT_RENDER_DEVICE_LOST => return error.RenderDeviceLost,
             c.SDL_EVENT_RENDER_TARGETS_RESET => {
                 r.invalidate_target();
@@ -793,9 +958,20 @@ fn system_cursor(shape: PointerShape) c.SDL_SystemCursor {
 const Recorder = struct {
     list: *replay.List,
     backend: *Backend,
+    hint: ?scroll_hint.Pixels,
+    ordinal: usize = 0,
+    first: u32 = 0,
+    end: u32 = 0,
     pub const Error = Backend.Error;
     pub fn clip(r: *Recorder, rect: ?PixelRect) Recorder.Error!void {
         r.list.set_clip(rect);
+    }
+    pub fn frame_scissor(r: *Recorder) void {
+        if (r.hint) |h| {
+            r.ordinal += 1;
+            if (r.ordinal == h.push) r.first = r.list.op_count;
+            if (r.ordinal == h.pop) r.end = r.list.op_count;
+        }
     }
     pub fn fill(r: *Recorder, rect: PixelRect, color: Rgba) Recorder.Error!void {
         r.list.add_fill(rect, color);
@@ -933,6 +1109,13 @@ const Backend = struct {
     }
 };
 
+const Copy = struct { source: PixelRect };
+
+fn pixel_count(rect: PixelRect) u64 {
+    assert(!rect.is_empty());
+    return @as(u64, @intCast(rect.width)) * @as(u64, @intCast(rect.height));
+}
+
 fn frect(rect: PixelRect) c.SDL_FRect {
     return .{
         .x = @floatFromInt(rect.x),
@@ -1003,7 +1186,7 @@ pub fn run(
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
-        if (schedule.due(r.now_ms())) {
+        if (r.frame_delay(schedule, frames_max != null) == 0) {
             const reason: frame_stats.Reason = if (frames == 0)
                 .initial
             else if (frames_max != null)
@@ -1017,10 +1200,10 @@ pub fn run(
             }
         }
         // A smoke run draws its frames one after the other.
-        const timeout_ms: ?u32 = if (frames_max != null) 0 else schedule.timeout_ms(r.now_ms());
+        const timeout_ms = r.frame_delay(schedule, frames_max != null);
         if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
         if (report) |item| try item.wake(wake, r.wait_events, r.presents);
-        schedule.input = wake == .input or frames_max != null;
+        if (wake == .input) schedule.input = true;
     }
 }

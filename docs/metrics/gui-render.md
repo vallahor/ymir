@@ -5,7 +5,24 @@ layout of unchanged rows. **Once a frame is due, the GUI clears the target and p
 whole command list.** Neither a text cache hit nor a small PNG diff means the renderer
 submitted only the changed pixels. This is a source baseline, not a timing result.
 
-## Scene inventory and baseline
+## Answer on the retained-target branch
+
+For the `Cache` → `Caches` edit, **four of 120 tiles need fresh paint**. The app still runs,
+Clay still solves the layout, and the painter still resolves the command stream. Neither the
+sidebar card nor the Diff card intersects a dirty tile. The following are work counts, not FPS.
+
+| Stage | Work avoided | Work that remains |
+|---|---|---|
+| App layout | The existing timeline cache keeps wrapped lines of unchanged rows. A settled idle app need not build a frame. | A due edit runs the app and Clay. Screen damage does not skip the sidebar's layout. |
+| Text measurement | Clay can satisfy a previous measurement without a new renderer callback. | App measurements and Clay misses still walk font runs. A clean tile does not suppress them. |
+| Paint | The edit replays 12 fills and 23 atlas images in the four dirty tiles. Unchanged tiles retain their pixels. | Resolve and compare the ordered, clipped primitives; clear and replay changed regions. Atlas hits save rasterization, not this traversal. |
+| Submission | The SDL backend receives no tile repaint calls for the unchanged sidebar or Diff. A valid whole-pixel timeline scroll can copy previously painted pixels instead of painting them again. | Dirty regions still submit SDL calls. Copies are submissions too. These counts do not measure hardware draws, GPU time or bandwidth. |
+| Presentation | During the corrected 60-second idle probe there was no new build or SDL present. | A due cached window frame copies the entire retained texture to the backbuffer and calls `SDL_RenderPresent`. An expose can copy and present without building. There is no partial-present claim. |
+
+The full and cached SDL software outputs match at every compared byte. Their agreement establishes
+paint correctness for those cases, not hardware execution. See the [work receipts](gui-window/README.md).
+
+## Scene inventory at the baseline revision
 
 | Tree | Evidence | Use |
 |---|---|---|
@@ -29,7 +46,14 @@ compare the resulting frame with a full repaint of **that same state**. Count wo
 on the cold frame, unchanged warm frame, edit, scroll and resize. No paired incremental
 renderer or stage-by-stage measurements are supplied on main.
 
-## Work by stage on main
+At integrated main `8d37ebd`, `visual_test` (composer/slash) and `visual_regions`
+(tabs, bubble, work, rich reply, sidebar, Diff) are present. The [region inventory](../parity/visual/regions/README.md)
+lists the fixture, replay, checks and historical failures. Presence is not acceptance. The
+retained-target differential ran composer/slash, tabs and Diff at the pinned scene; it did not
+re-grade all seven regions against the reference. The same-scene hardware timeline and GPU
+execution counters were not present in that oracle.
+
+## Work by stage at the baseline revision (`999edd1`)
 
 | Stage | Work on a due frame | What to count separately |
 |---|---|---|
@@ -76,12 +100,48 @@ below refer to that separate repository revision.
   a sticky item, popup, nested clip and content edit; it also requires actual blits
   and rejects bad hints. A scroll-position assertion alone proves none of this.
 
-Main has neither this retained screen target nor a scroll-blit equivalence check on its
-GUI paint path. For G-R2, keep shape correctness, pixels reused, work submitted and final
-present as separate claims; a static gallery comparison can establish only the first.
+Baseline `999edd1` has neither the retained target nor a scroll-blit equivalence check.
+On the retained-target branch, the oracle checks both complete RGBA equality and nonzero work
+reuse. A static gallery comparison can establish shape correctness, not the execution path.
+
+### What the shape path implements
+
+| Operation | Reference path | Zig path on this branch |
+|---|---|---|
+| Backgrounds, panels, separators | `src/gui/app_layout.odin:113–115` omits the title band when transparent. `src/ui/clay.odin:183–204` omits empty boxes and absent border edges. | Clay still lays out visible content. A square rectangle or border becomes fills; dirty tiles determine which fills reach SDL. Suppressing paint is not suppressing layout. |
+| Caret and selection | `src/ui/text_area.odin:431–481` skips invisible selection bands; the caret paints after the text. | Selection and caret ink participate in damage. The old location must also be repaired. A focus change does not imply a free frame. |
+| Rounded panel or stroke | `src/ui/clay.odin:174–204` can merge matching rectangle/border commands. `src/paint/painter.odin:720–783` has a rounded geometry path. | Straight bands plus quarter-disc or quarter-ring atlas masks. Reusing a mask saves rasterization and upload; replay can still submit each quarter. Not a single SDF command. |
+| Shape effects and group opacity | The shape shader handles per-corner radii, gradients, shadows and groups; group opacity can require a separate target and composite (`src/paint/painter.odin:607–633`). | No corresponding general GPU shape pipeline. Ordinary alpha-blended fills and popup contents work, but the overlay markers do not implement reference group opacity. No equivalent shader result measured. |
+| Text and icons | Warm shaped text/glyphs feed quads to a geometry submission per text command (`src/paint/text.odin:769–816`). | A warm atlas avoids rasterization, but visible glyph images can still require separate SDL calls. Geometry batching would change submission, not shape support. |
+
+There is no GPU timing or identical-scene hardware draw measurement in this comparison. A
+reference command count is not a count of physical draws on either implementation.
 
 For measured baseline window counters and the cached composer edit, see the
 [raw records and reproduction commands](gui-window/README.md).
+
+## Next change: measure short runs before batching text
+
+The [bounded measurement trial](gui-window/measure-trial-debug.txt) uses the production app
+frame, not a static text gallery. It compares 64 exact-key slots against the direct font walk.
+Three unchanged layouts still called the measurement API 39 times in total: the trial avoided
+all 39 font walks (261 bytes). During three streaming edits it avoided 73 of 81 walks; it
+measured 75 bytes instead of 483. A cache hit saves the walk, not the layout or the callback.
+
+All ten cached-measurement frames matched uncached measurement in all 3,456,000 RGBA bytes
+per frame. The scene had fallback text and icons. Scale and font-role changes invalidated
+sizes. A separate atlas reset forced a 4,300,872-byte upload without changing measurement
+generation. A size cache does not validate atlas coordinates or avoid that upload.
+
+A warm frame had 40 text commands (26 icons) and 214 SDL texture calls across all paint,
+not 214 hardware draws. The per-command geometry alternative groups glyph quads but must still
+build them, honor clip and blend order, and flush before an atlas reset. It does not replace
+the shape path above. **Keep the size cache experimental**: the work reduction warrants a
+matched release timing run before enabling it. No release timing slot or GPU timing was used.
+There is no evidence here to justify cross-widget batching or a multipage atlas.
+
+For fixture coverage, failures and the remaining merge gate, see the
+[fixture inventory](gui-window/fixture-gates.md).
 
 ## Reading a window trace
 

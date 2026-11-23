@@ -1,0 +1,16 @@
+debug(ymui): timeline_view.zig:1320: handled wheel
+debug(ymui): timeline_view.zig:1320: handled wheel
+ready sdl_window=2 present=6 logical=1200x680 drawable=1200x680 density=1 first=0 offset=0 dy=0 dirty=0/209 copied_px=0 copies=0 dirty_px=0 repaint_px=0 composite=1 sdl_fill=0 texture=0 flush=0 atlas_rgba_bytes=0
+debug(ymui): timeline_view.zig:1320: handled wheel
+wheel sdl_window=2 present=7 logical=1200x680 drawable=1200x680 density=1 first=1 offset=58 dy=58 dirty=51/209 copied_px=45128 copies=8 dirty_px=208896 repaint_px=163768 composite=1 sdl_fill=80 texture=80 flush=2 atlas_rgba_bytes=0
+wheel_overlap viewport_px=52,160,1096,240 content_dy_px=-58 total_px=199472 clean_px=126080 dirty_px=73392 copied_px=45128 clean_plus_copied_over_total=171208/199472 copied_over_dirty=45128/73392
+debug(ymui): composer.zig:533: handled key
+edit sdl_window=2 present=8 logical=1200x680 drawable=1200x680 density=1 first=1 offset=58 dy=0 dirty=6/209 copied_px=0 copies=0 dirty_px=22528 repaint_px=22528 composite=1 sdl_fill=25 texture=14 flush=1 atlas_rgba_bytes=0
+resize sdl_window=2 present=9 logical=1201x680 drawable=1201x680 density=1 first=1 offset=58 dy=58 dirty=209/209 copied_px=0 copies=0 dirty_px=816680 repaint_px=816680 composite=1 sdl_fill=42 texture=133 flush=1 atlas_rgba_bytes=10376
+pid=40960 window=1736 captured
+pid=40960 window=1736 captured
+timeline_rgb_changed=66053/263040
+49aafd4fcbe81e315b8b18452545583fcc484d688e59fe890828ea854ead6668  before.png
+9a249fc1875006ff35c516c52216eaac2e576ca91be61cc253aff2888ce9e977  after.png
+6e5a3f1972fc881ded58eee895a3091edf07a22845d9cc705d873500320eeaa2  before.bmp
+7461d0b2060392afa36b76219f5e93d6c9c756aa11f5f52a35a83c3cee1dadbf  after.bmp

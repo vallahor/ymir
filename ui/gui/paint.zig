@@ -571,6 +571,10 @@ pub fn Painter(comptime Backend: type) type {
             try p.backend.fill(rect, payload.color);
         }
 
+        pub fn frame_scissor(p: *P) void {
+            if (@hasDecl(Backend, "frame_scissor")) p.backend.frame_scissor();
+        }
+
         /// A clip is the box inside the clip around it.
         pub fn scissor_start(
             p: *P,
