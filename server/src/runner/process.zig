@@ -1252,6 +1252,10 @@ pub fn run(
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
+        runner.continuation_poll() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            else => std.log.warn("continuation: planner check failed: {t}", .{err}),
+        };
         out.flush() catch return 1;
     }
     return 0;
