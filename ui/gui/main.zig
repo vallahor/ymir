@@ -452,6 +452,8 @@ fn read_png(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Image {
 /// A fixture file: what a host would send, for a capture with no host.
 const Fixture = struct {
     draft: []const u8 = "",
+    /// One clipboard image, encoded as base64, at the end of the draft.
+    draft_image: ?[]const u8 = null,
     settings: []const wire.SettingValue = &.{},
     stats: ?wire.SessionStats = null,
     weekly_percent: ?u8 = null,
@@ -486,6 +488,7 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     try ymir_app.sidebar.load_fixture(app, fixture.sidebar);
     if (fixture.snapshot) |snapshot| try app.timeline.load(arena, snapshot);
     app.composer.set_text(fixture.draft);
+    if (fixture.draft_image) |encoded| try load_draft_image(app, arena, encoded);
     if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
     for (fixture.settings) |setting| app.take_setting(setting);
     if (fixture.stats) |stats| app.status.set_stats(stats);
@@ -498,6 +501,25 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
     for (fixture.errors) |text| app.toasts.push_error(text, 0);
     if (fixture.disk_free) |free| app.toasts.observe_disk(free);
+}
+
+fn load_draft_image(app: *App, arena: std.mem.Allocator, encoded: []const u8) !void {
+    const decoder = std.base64.standard.Decoder;
+    const image = try arena.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    try decoder.decode(image, encoded);
+    const text = app.composer.text();
+    const remaining = ymir_app.composer.TEXT_BYTES_MAX - text.len;
+    const draft = try arena.alloc(u8, ymir_app.composer.TEXT_BYTES_MAX);
+    const chip = try app.composer.images.insert(app.gpa, draft[text.len..][0..remaining], .{
+        .source = null,
+        .data = image,
+        .text = text,
+        .caret = @intCast(text.len),
+    });
+    @memcpy(draft[0..text.len], text);
+    const end = text.len + chip.len;
+    draft[end - 1] = '\n';
+    app.composer.set_text(draft[0..end]);
 }
 
 /// The gallery script on the real renderer: its trace must equal the cell trace.

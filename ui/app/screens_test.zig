@@ -1470,6 +1470,51 @@ test "app Diff: the file header hover overlays only a 3 px stripe at alpha 61" {
     try testing.expectEqual(panel, try surface_color(ctx, &frame, "file_0"));
 }
 
+fn record_diff_row(
+    writer: *std.Io.Writer,
+    frame: *const ymui.command.Frame,
+    row: ymui.metrics.Rect,
+) !void {
+    for (frame.commands) |command| {
+        if (command.kind != .rectangle) continue;
+        const box = command.box;
+        if (box.y != row.y or box.height != row.height or box.x < row.x) continue;
+        if (box.x + box.width > row.x + row.width) continue;
+        try writer.print(" {d}+{d}={x:0>8}", .{
+            box.x - row.x, box.width, surface_value(command.kind.rectangle.color),
+        });
+    }
+    try writer.writeByte('\n');
+}
+
+test "app Diff pixels: open rows use the panel, line fills, gutters and stripes" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try with_hunks(&app);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var record: std.Io.Writer.Allocating = .init(gpa);
+    defer record.deinit();
+    for ([_][]const u8{ "targino", "catppuccin_mocha", "github_light" }) |name| {
+        app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const panel = try panel_color(ctx, &frame, "diff_view");
+        try testing.expectEqual(ctx.options.theme.rgba(.surface), panel);
+        try record.writer.print("{s} surface={x:0>8}\n", .{ name, surface_value(panel) });
+        const tags = [_][]const u8{ "diff_line_0", "diff_line_1", "diff_line_2" };
+        const kinds = [_][]const u8{ "context", "remove", "add" };
+        for (tags, kinds) |tag, kind| {
+            try record.writer.writeAll(kind);
+            try record_diff_row(&record.writer, &frame, try box_of(ctx, tag));
+        }
+    }
+    try expect_golden("diff_open_pixels.txt", record.written());
+}
+
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
     var app: App = undefined;
     try frame_app(&app);

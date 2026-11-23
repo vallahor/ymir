@@ -154,15 +154,15 @@ pub const Body = struct {
             .fill = if (marked) .selection else fill,
             .clip_x = true,
         });
-        const selected_gutter = if (marked and ctx.metrics.unit == .pixel)
-            ctx.options.theme.diff_selection_gutter
+        const gutter_color = if (ctx.metrics.unit == .pixel)
+            line_gutter(&ctx.options.theme, row.kind, marked)
         else
             null;
-        if (selected_gutter) |color| {
+        if (gutter_color) |color| {
             const id = try ctx.make_id(@src(), .none);
             try ymui.element.styled_open(ctx, id, .{
                 .states = .{},
-                .look = .{ .fill = .selection },
+                .look = .{ .fill = if (marked) .selection else fill },
                 .fill_override = color,
                 .radius = .none,
                 .border = .none,
@@ -188,7 +188,7 @@ pub const Body = struct {
         }
         ymui.row_end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none);
-        if (selected_gutter != null) ymui.row_end(ctx);
+        if (gutter_color != null) ymui.row_end(ctx);
         try stripe(ctx, @src(), g.separator, g.pitch, .border);
         try stripe(ctx, @src(), g.text_pad, g.pitch, .none);
         const line = store.text(i);
@@ -212,6 +212,22 @@ pub const Body = struct {
         }
     }
 };
+
+fn line_gutter(
+    theme: *const ymui.command.Theme,
+    kind: patch.RowKind,
+    marked: bool,
+) ?ymui.command.Rgba {
+    if (marked) return theme.diff_selection_gutter;
+    // If the palette has no gutter color, give its row fill a stronger tint.
+    const mix = ymui.themes.mix;
+    return switch (kind) {
+        .added => theme.diff_add_gutter orelse mix(theme.rgba(.diff_add), theme.rgba(.success), 15),
+        .removed => theme.diff_remove_gutter orelse
+            mix(theme.rgba(.diff_remove), theme.rgba(.danger), 15),
+        .context, .note, .gap => null,
+    };
+}
 
 fn code(
     ctx: *Context,

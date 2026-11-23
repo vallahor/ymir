@@ -235,7 +235,7 @@ pub fn chip_label(token: []const u8) []const u8 {
 }
 
 pub const ChipLook = struct {
-    kind: ymui.metrics.LabelType = .{ .role = .ui },
+    pitch: f32,
     advance: f32,
     lead: f32,
     ink: ymui.command.ColorToken,
@@ -243,7 +243,8 @@ pub const ChipLook = struct {
     remove: ?ymui.Id = null,
 };
 
-/// The chip sits inside the text line. Its advance includes the 2 px after the outline.
+/// The chip uses the line pitch with a one-point inset at each end. Center its ink
+/// in that slot without the leading of a regular label.
 pub fn draw_chip(
     ctx: *ymui.Context,
     id: ymui.Id,
@@ -255,7 +256,7 @@ pub fn draw_chip(
     const scale = ctx.metrics.line / 20;
     const inset = @min(2 * scale, look.advance);
     const width = look.advance - inset;
-    const height = ctx.label_size(look.kind, " ").height;
+    const height = look.pitch;
     const options: ymui.element.BoxOptions = .{
         .width = .{ .fixed = width },
         .height = .{ .fixed = height },
@@ -294,8 +295,7 @@ pub fn draw_chip(
     });
     ymui.box_end(ctx);
     _ = try ymui.label(ctx, @src(), name, .{
-        .role = look.kind.role,
-        .type_style = look.kind.style,
+        .type_style = .editor,
         .color = look.ink,
         .wrap = .none,
     });
@@ -323,6 +323,18 @@ pub fn draw_chip(
     ctx.close();
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset } });
     ymui.box_end(ctx);
+}
+
+/// A recalled or edited draft can have stored images whose chips are no longer in the text.
+pub fn has_chip(images: *const Images, text: []const u8) bool {
+    if (images.entries.len == 0) return false;
+    var from: u32 = 0;
+    for (0..text.len) |_| {
+        const token = mention.chip_next(text, from) orelse break;
+        if (images.image_id(text[token.start..token.end]) != null) return true;
+        from = token.end;
+    }
+    return false;
 }
 
 const Scan = struct {

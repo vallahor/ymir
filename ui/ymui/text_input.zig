@@ -311,6 +311,8 @@ pub const InputOptions = struct {
     focus: ?bool = null,
     /// The lines in view (many lines); the view follows the caret.
     lines: u16 = 1,
+    /// Reserve leading for inline elements taller than the label.
+    min_line_height: f32 = 0,
     width: element.Sizing = .grow,
     /// Null sizes the field from its visible lines; a container can supply the height.
     height: ?element.Sizing = null,
@@ -455,7 +457,8 @@ pub fn text_input(
     edit.anchor = @min(edit.anchor, buffer.len);
     var result: InputResult = .{};
     const label_type: metrics.LabelType = .{ .role = options.role, .style = options.type_style };
-    const line_height = ctx.label_size(label_type, " ").height;
+    const label_height = ctx.label_size(label_type, " ").height;
+    const line_height = @max(options.min_line_height, label_height);
     const padding: f32 = if (options.embedded)
         @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
@@ -576,9 +579,9 @@ pub fn text_input(
         const row: f32 = @floatFromInt(caret_line - edit.top_line);
         ctx.set_caret(id, .{ .role = options.role, .box = .{
             .x = padding + prefix - edit.scroll_x,
-            .y = padding + row * line_height,
+            .y = padding + row * line_height + (line_height - label_height) / 2,
             .width = caret_width,
-            .height = line_height,
+            .height = label_height,
         } });
     }
     return result;
@@ -654,6 +657,7 @@ fn draw_lines(
         if (line >= edit.top_line) {
             _ = try element.box_begin(ctx, src, .{
                 .key = .{ .number = line },
+                .align_y = if (options.min_line_height > 0) .center else .start,
                 .height = if (options.wrap_width != null) .{
                     .fixed = line_height,
                 } else .fit,
@@ -686,6 +690,7 @@ fn draw_lines(
                 if (chosen) {
                     _ = try element.box_begin(ctx, src, .{
                         .key = .{ .text = "selection" },
+                        .align_y = if (options.min_line_height > 0) .center else .start,
                         .fill = .text_selection,
                     });
                 }
