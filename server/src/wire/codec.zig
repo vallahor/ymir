@@ -26,13 +26,16 @@ pub const Raw = struct {
 pub const EncodeError = std.Io.Writer.Error || error{ TooDeep, NonFiniteFloat };
 
 /// Writes `value` as compact JSON.
-pub fn encode(w: *std.Io.Writer, value: anytype) EncodeError!void {
-    return encode_depth(w, value, 0);
+pub fn encode(
+    w: *std.Io.Writer,
+    // TODO: Callers pass open sets of JSON types. Add a typed entry point and migrate callers.
+    value: anytype,
+) EncodeError!void {
+    return encode_depth(w, @TypeOf(value), value, 0);
 }
 
-fn encode_depth(w: *std.Io.Writer, value: anytype, depth: u32) EncodeError!void {
+fn encode_depth(w: *std.Io.Writer, comptime T: type, value: T, depth: u32) EncodeError!void {
     if (depth >= scan.DEPTH_MAX) return error.TooDeep;
-    const T = @TypeOf(value);
     if (T == Raw) {
         try w.writeAll(if (value.json.len == 0) "null" else value.json);
         return;
@@ -42,8 +45,8 @@ fn encode_depth(w: *std.Io.Writer, value: anytype, depth: u32) EncodeError!void 
         .int, .comptime_int => try w.print("{d}", .{value}),
         .float => try write_float(w, value),
         .comptime_float => try write_float(w, @as(f64, value)),
-        .optional => if (value) |inner| {
-            try encode_depth(w, inner, depth);
+        .optional => |optional| if (value) |inner| {
+            try encode_depth(w, optional.child, inner, depth);
         } else {
             try w.writeAll("null");
         },
@@ -52,29 +55,38 @@ fn encode_depth(w: *std.Io.Writer, value: anytype, depth: u32) EncodeError!void 
             .slice => if (pointer.child == u8) {
                 try write_string(w, value);
             } else {
-                try encode_slice(w, value, depth);
+                try encode_slice(w, T, value, depth);
             },
             .one => switch (@typeInfo(pointer.child)) {
                 .array => |array| if (array.child == u8) {
                     try write_string(w, value);
                 } else {
-                    try encode_slice(w, value[0..], depth);
+                    const items = value[0..];
+                    try encode_slice(w, @TypeOf(items), items, depth);
                 },
-                else => try encode_depth(w, value.*, depth),
+                else => try encode_depth(w, pointer.child, value.*, depth),
             },
             else => @compileError("the codec has no JSON form for " ++ @typeName(T)),
         },
-        .array => try encode_slice(w, value[0..], depth),
+        .array => {
+            const items = value[0..];
+            try encode_slice(w, @TypeOf(items), items, depth);
+        },
         .@"struct" => try encode_struct(w, T, value, depth),
         else => @compileError("the codec has no JSON form for " ++ @typeName(T)),
     }
 }
 
-fn encode_slice(w: *std.Io.Writer, items: anytype, depth: u32) EncodeError!void {
+fn encode_slice(
+    w: *std.Io.Writer,
+    comptime Items: type,
+    items: Items,
+    depth: u32,
+) EncodeError!void {
     try w.writeByte('[');
     for (items, 0..) |item, index| {
         if (index > 0) try w.writeByte(',');
-        try encode_depth(w, item, depth + 1);
+        try encode_depth(w, @TypeOf(item), item, depth + 1);
     }
     try w.writeByte(']');
 }
@@ -90,17 +102,18 @@ fn encode_struct(w: *std.Io.Writer, comptime T: type, value: T, depth: u32) Enco
             if (!first) try w.writeByte(',');
             first = false;
             try w.writeAll(comptime member_key(name));
-            try encode_depth(w, field, depth + 1);
+            try encode_depth(w, @FieldType(T, name), field, depth + 1);
         }
     }
     try w.writeByte('}');
 }
 
-fn skip_member(comptime T: type, comptime name: []const u8, field: anytype) bool {
-    if (comptime @typeInfo(@TypeOf(field)) == .optional) {
+fn skip_member(comptime T: type, comptime name: []const u8, field: @FieldType(T, name)) bool {
+    const Field = @FieldType(T, name);
+    if (comptime @typeInfo(Field) == .optional) {
         if (field == null) return true;
     }
-    if (comptime omits_empty(T, name)) return is_zero(field);
+    if (comptime omits_empty(T, name)) return is_zero(Field, field);
     return false;
 }
 
@@ -131,8 +144,7 @@ fn check_omit_empty(comptime T: type) void {
 
 /// The zero value of a member: false, 0, an empty string, slice or `Raw`, the first enum tag,
 /// null, or a struct whose members are all zero.
-fn is_zero(value: anytype) bool {
-    const T = @TypeOf(value);
+fn is_zero(comptime T: type, value: T) bool {
     if (T == Raw) return value.json.len == 0;
     switch (@typeInfo(T)) {
         .bool => return !value,
@@ -145,7 +157,7 @@ fn is_zero(value: anytype) bool {
         },
         .@"struct" => |info| {
             inline for (info.field_names) |name| {
-                if (!is_zero(@field(value, name))) return false;
+                if (!is_zero(@FieldType(T, name), @field(value, name))) return false;
             }
             return true;
         },
@@ -593,7 +605,11 @@ const Decoder = struct {
 
 const testing = std.testing;
 
-fn expect_encoded(expected: []const u8, value: anytype) !void {
+fn expect_encoded(
+    expected: []const u8,
+    // TODO: Tests mix inferred literals and structs. Split by kind or pass the types explicitly.
+    value: anytype,
+) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try encode(&out.writer, value);

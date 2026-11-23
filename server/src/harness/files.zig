@@ -333,7 +333,11 @@ pub fn is_binary(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}
     return (try model_text.clean(arena, probe)).binary;
 }
 
-fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+fn json(
+    arena: std.mem.Allocator,
+    // TODO: Read, grep, find and ls have different detail shapes. Give each a named wire type.
+    value: anytype,
+) error{OutOfMemory}![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -343,7 +347,11 @@ fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 
 /// the new one, left out when a side is binary or too long to diff; `patch_coarse` is true
 /// (else left out) when the diff search stopped at its budget and the patch removes and adds
 /// the changed middle whole.
-fn change_details(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+fn change_details(
+    arena: std.mem.Allocator,
+    comptime Details: type,
+    value: Details,
+) error{OutOfMemory}![]const u8 {
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     return std.json.Stringify.valueAlloc(arena, value, options) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -352,6 +360,22 @@ fn change_details(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![
 
 /// The patch fields of a change's details; null fields are left out.
 const ChangePatch = struct { patch: ?[]const u8 = null, patch_coarse: ?bool = null };
+
+const WriteDetails = struct {
+    path: []const u8,
+    bytes: usize,
+    created: bool,
+    patch: ?[]const u8,
+    patch_coarse: ?bool,
+};
+
+const EditDetails = struct {
+    path: []const u8,
+    edits: usize,
+    line: u32,
+    patch: ?[]const u8,
+    patch_coarse: ?bool,
+};
 
 /// The patch from `old` to `new`; no patch when a side is binary or has too many lines.
 fn change_patch(
@@ -495,7 +519,7 @@ pub fn write(arena: std.mem.Allocator, context: *const Context, args: Args, stru
     const lines = std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
     const text = try arena.print("{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });
     const change = if (structured) try change_patch(arena, old, content) else ChangePatch{};
-    const details = if (structured) try change_details(arena, .{
+    const details = if (structured) try change_details(arena, WriteDetails, .{
         .path = shown_path,
         .bytes = content.len,
         .created = !existed,
@@ -602,7 +626,7 @@ fn edit_batch(arena: std.mem.Allocator, context: *const Context, args: Args, str
         }
     }
     const change = if (structured) try change_patch(arena, original, content) else ChangePatch{};
-    const details = if (structured) try change_details(arena, .{
+    const details = if (structured) try change_details(arena, EditDetails, .{
         .path = shown_path,
         .edits = count,
         .line = first_line,
@@ -1443,13 +1467,32 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn call(fixture: *Fixture, comptime tool: anytype, args_json: []const u8, structured: bool) !Result {
+    const Tool = fn (std.mem.Allocator, *const Context, Args, bool) error{OutOfMemory}!Result;
+    const SearchTool = fn (
+        std.mem.Allocator,
+        *const Context,
+        Args,
+        bool,
+        Search,
+    ) error{OutOfMemory}!Result;
+
+    fn call(
+        fixture: *Fixture,
+        comptime tool: Tool,
+        args_json: []const u8,
+        structured: bool,
+    ) !Result {
         const arena = fixture.arena_state.allocator();
         return tool(arena, &fixture.context, Args.parse(arena, args_json), structured);
     }
 
     /// grep or find with the walk alone.
-    fn search(fixture: *Fixture, comptime tool: anytype, args_json: []const u8, structured: bool) !Result {
+    fn search(
+        fixture: *Fixture,
+        comptime tool: SearchTool,
+        args_json: []const u8,
+        structured: bool,
+    ) !Result {
         const arena = fixture.arena_state.allocator();
         return tool(arena, &fixture.context, Args.parse(arena, args_json), structured, .{ .stop = .{ .io = testing.io } });
     }

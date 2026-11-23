@@ -24,11 +24,16 @@ pub const Entry = struct {
     port: Port = .web,
 
     pub fn host(entry: *const Entry) []const u8 {
+        assert(entry.host_len <= entry.host_buffer.len);
         return entry.host_buffer[0..entry.host_len];
     }
 };
 
 pub const HOST_MAX = 253;
+
+comptime {
+    assert(HOST_MAX <= std.math.maxInt(u8));
+}
 /// The most entries of one effective list (the defaults and every layer's `net_allow`).
 pub const ENTRIES_MAX = 512;
 
@@ -109,6 +114,7 @@ pub fn parse_entry(text: []const u8) ?Entry {
     }
     for (host, 0..) |c, i| entry.host_buffer[i] = std.ascii.toLower(c);
     entry.host_len = @intCast(host.len);
+    assert(entry.host().len == host.len);
     return entry;
 }
 
@@ -120,6 +126,7 @@ pub fn normal_host(buffer: *[HOST_MAX]u8, host: []const u8) ?[]const u8 {
     if (text.len > 0 and text[text.len - 1] == '.') text = text[0 .. text.len - 1];
     if (text.len == 0 or text.len > HOST_MAX) return null;
     for (text, 0..) |c, i| buffer[i] = std.ascii.toLower(c);
+    assert(text.len <= buffer.len);
     return buffer[0..text.len];
 }
 

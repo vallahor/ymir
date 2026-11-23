@@ -196,6 +196,8 @@ pub fn names(text: []const u8, out: *[NAMES_MAX][]const u8) []const []const u8 {
                 j += 2; // Rust, C++: Type::method
             } else break;
         }
+        assert(j > i);
+        assert(j <= text.len);
         const token = text[i..j];
         const before: u8 = if (i > 0) text[i - 1] else ' ';
         const after: u8 = if (j < text.len) text[j] else ' ';
@@ -220,6 +222,7 @@ pub fn names(text: []const u8, out: *[NAMES_MAX][]const u8) []const []const u8 {
         out[count] = token;
         count += 1;
     }
+    assert(count <= NAMES_MAX);
     return out[0..count];
 }
 
@@ -392,6 +395,7 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
                 slot.value_ptr.* = @intCast(candidates.items.len);
                 try candidates.append(arena, .{ .path = shown, .order = @intCast(candidates.items.len) });
             }
+            assert(slot.value_ptr.* < candidates.items.len);
             const candidate = &candidates.items[slot.value_ptr.*];
             for (&candidate.counts, counts) |*total, count| total.* += count;
             candidate.sum += sum;
@@ -434,6 +438,8 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
         var around: [DEPTH_MAX]u32 = undefined;
         var depth: u32 = 0;
         for (defs, 0..) |d, at| {
+            assert(depth <= around.len);
+            if (depth > 0) assert(around[depth - 1] < at);
             while (depth > 0) {
                 const outer = defs[around[depth - 1]];
                 if (outer.first <= d.first and d.last <= outer.last) break;
@@ -456,6 +462,7 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
             for (list, 0..) |n, k| {
                 if (candidate.counts[k] == 0) continue;
                 const r = rank(d, parent, n) orelse continue;
+                assert(r < ranked[k].total.len);
                 ranked[k].total[r] += 1;
                 if (ranked[k].defs[r].items.len < DEFS_MAX) try ranked[k].defs[r].append(arena, .{
                     .path = candidate.path,
@@ -485,6 +492,7 @@ fn lookup(arena: Allocator, context: *const files.Context, dir: []const u8, want
                     if (std.mem.eql(u8, folder_of(c.path), folder) == (pass == 0)) try tests.append(arena, c.path);
                 }
             }
+            assert(tests.items.len <= TESTS_MAX);
             d.tests = tests.items;
         }
     }
@@ -704,6 +712,7 @@ fn idents(arena: Allocator, line: []const u8, shown: []const Found, out: *std.Ar
         var k = j;
         while (k < line.len and line[k] == ' ') k += 1;
         if (k < line.len and line[k] == '(') {
+            assert(calls.* <= out.items.len);
             try out.insert(arena, calls.*, token);
             calls.* += 1;
         } else try out.append(arena, token);

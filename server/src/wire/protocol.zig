@@ -2,6 +2,7 @@
 //! Member order is wire order: the codec writes members in declaration order.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const codec = @import("codec.zig");
 const methods = @import("methods.zig");
 const frame = @import("frame.zig");
@@ -1656,7 +1657,8 @@ pub const MethodTypes = struct {
     result: ?type,
 };
 
-fn types(name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+fn types(comptime name: []const u8, comptime Params: type, comptime Result: ?type) MethodTypes {
+    comptime assert(name.len > 0);
     return .{ .name = name, .params = Params, .result = Result };
 }
 
@@ -1925,7 +1927,11 @@ test "protocol: decode rules" {
     try testing.expectError(error.OutOfRange, codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":9223372036854775808}", null));
 }
 
-fn expect_json(expected: []const u8, value: anytype) !void {
+fn expect_json(
+    expected: []const u8,
+    // TODO: Cases use many wire types. Use a shared fixture with an explicit comptime type.
+    value: anytype,
+) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try codec.encode(&out.writer, value);

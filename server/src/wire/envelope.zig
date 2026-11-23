@@ -7,6 +7,7 @@
 //! is not a JSON-RPC message fails with `invalid_request`.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const scan = @import("scan.zig");
 const members = @import("members.zig");
 const codec = @import("codec.zig");
@@ -59,6 +60,7 @@ pub fn parse(line: []const u8, arena: std.mem.Allocator) error{OutOfMemory}!Pars
         error.TooManyMembers => return failure(.invalid_request, "too many members", .{}),
         error.SyntaxError, error.TooDeep, error.TrailingData => return failure(.parse, "not JSON", .{}),
     };
+    assert(list.len <= buffer.len);
     if (members.find(list, "jsonrpc")) |version| {
         if (version.kind != .string or !std.mem.eql(u8, try string(version, arena), "2.0")) {
             return failure(.invalid_request, "jsonrpc is not \"2.0\"", .{});
@@ -102,6 +104,7 @@ pub fn parse(line: []const u8, arena: std.mem.Allocator) error{OutOfMemory}!Pars
         return failure(.invalid_request, "a reply needs one of result and error", id);
     }
     if (result) |member| return .{ .message = .{ .kind = .reply, .id = id, .result = .{ .json = member.value } } };
+    assert(error_member != null);
     const rpc_error = try decode_rpc_error(error_member.?.value, arena) orelse {
         return failure(.invalid_request, "error is not {code, message}", id);
     };
@@ -116,6 +119,7 @@ fn is_json(text: []const u8) bool {
 }
 
 fn string(member: members.Member, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    assert(member.kind == .string);
     return members.string(member, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.WrongKind => unreachable,
@@ -159,6 +163,7 @@ pub fn decode_params(comptime T: type, message: Message, arena: std.mem.Allocato
     }
     const path = try arena.dupe(u8, diagnostic.path());
     var rpc_error = errors.rpc_error(.invalid_params, try arena.print("{s}: {s}", .{ path, diagnostic.reason }));
+    assert(rpc_error.data != null);
     rpc_error.data.?.path = path;
     return .{ .failure = rpc_error };
 }

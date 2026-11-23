@@ -6,6 +6,7 @@
 //! difference, then copy the file over the golden in `testdata/`.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const metric = @import("../metric.zig");
 const testing = std.testing;
 const types = @import("types.zig");
@@ -230,6 +231,7 @@ fn without_marks(gpa: std.mem.Allocator, body: []u8) ![]u8 {
     defer gpa.free(body);
     const long = try std.mem.replaceOwned(u8, gpa, body, ",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}", "");
     defer gpa.free(long);
+    assert(long.len <= body.len);
     return std.mem.replaceOwned(u8, gpa, long, ",\"cache_control\":{\"type\":\"ephemeral\"}", "");
 }
 
@@ -293,6 +295,7 @@ fn replay(gpa: std.mem.Allocator, wire: descriptor.Wire, bytes: []const u8, spli
     defer out.deinit();
     var parser: adapter.Parser = .init(gpa, wire);
     defer parser.deinit();
+    assert(split <= bytes.len);
     try parser.push(bytes[0..split]);
     try drain(&parser, &out.writer);
     try parser.push(bytes[split..]);

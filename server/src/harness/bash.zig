@@ -52,7 +52,11 @@ fn interrupted() Result {
     return .{ .text = catalog.INTERRUPTED, .failed = true };
 }
 
-fn json(arena: std.mem.Allocator, value: anytype) error{OutOfMemory}![]const u8 {
+fn json(
+    arena: std.mem.Allocator,
+    // TODO: Status and execution reports have different fields. Give each a named wire type.
+    value: anytype,
+) error{OutOfMemory}![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     };

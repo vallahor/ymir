@@ -96,6 +96,7 @@ pub fn load(
             };
         },
     }
+    assert((package.runtime == .lua) == (manifest.runtime == .lua));
 }
 
 pub fn deinit(package: *Package) void {
@@ -169,6 +170,7 @@ pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.
         .manifest => |manifest| manifest,
         .refused => |why| return .{ .refused = try scratch.print("{s}: {s}", .{ root, why }) },
     };
+    assert(text.len <= manifest_module.MANIFEST_BYTES_MAX + 1);
     var part: []const u8 = "";
     check_path(io, dir, manifest.entry, &part) catch |err| {
         return .{ .refused = try scratch.print("{s}: entry {s}: {s}", .{ root, manifest.entry, try describe_path(scratch, err, part) }) };
@@ -234,6 +236,8 @@ fn check_path(io: std.Io, dir: std.Io.Dir, path: []const u8, part: *[]const u8) 
         }
         end += 1;
     }
+    assert(parts <= PATH_PARTS_MAX);
+    assert(part.*.len == path.len);
 }
 
 const testing = std.testing;

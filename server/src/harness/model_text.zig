@@ -125,6 +125,7 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
         if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) {
             var count: usize = 1;
             while (index + count < hits.len and std.mem.eql(u8, hits[index + count].path, hit.path)) count += 1;
+            assert(count <= hits.len - index);
             try key(w, hit.path);
             try w.print("[{d}]", .{count});
             if (index == 0) {
@@ -184,6 +185,8 @@ pub fn find(w: *Writer, scratch: std.mem.Allocator, paths: []const []const u8, t
         while (end < paths.len and std.mem.eql(u8, folder_of(paths[end]), folder)) : (end += 1) {
             try names.append(scratch, paths[end][folder.len..]);
         }
+        assert(end > start);
+        assert(names.items.len == end - start);
         var label: Writer.Allocating = .init(scratch);
         defer label.deinit();
         try key(&label.writer, if (folder.len == 0) "./" else folder);
@@ -212,6 +215,7 @@ pub fn ls(w: *Writer, scratch: std.mem.Allocator, entries: []const Entry, total:
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(scratch);
     for (entries) |entry| try (if (entry.folder) &folders else &files).append(scratch, entry.name);
+    assert(folders.items.len + files.items.len == entries.len);
     if (folders.items.len > 0) try inline_array(w, "dirs", folders.items);
     if (files.items.len > 0) try inline_array(w, "files", files.items);
     if (entries.len == 0) try w.writeAll("(empty)");
@@ -262,6 +266,8 @@ pub fn clean(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Cle
             }
         }
     }
+    assert(index == bytes.len);
+    assert(bad <= index);
     return .{ .text = out.items, .binary = nul or bad * 4 > bytes.len };
 }
 
@@ -286,6 +292,8 @@ fn is_clean(bytes: []const u8) bool {
 /// The index after an escape sequence whose ESC is just before `start`: a CSI (ESC [ ... final),
 /// an OSC (ESC ] ... BEL or ESC \) or a two-byte escape.
 fn escape_end(bytes: []const u8, start: usize) usize {
+    assert(start > 0);
+    assert(start <= bytes.len);
     var index = start;
     if (index >= bytes.len) return index;
     switch (bytes[index]) {
@@ -315,18 +323,30 @@ fn dropped(point: u21) bool {
 
 const testing = std.testing;
 
-fn render(comptime function: anytype, args: anytype) ![]u8 {
+const RenderKind = enum { read, grep };
+
+fn RenderArgs(comptime kind: RenderKind) type {
+    return switch (kind) {
+        .read => @Tuple(&.{ []const u8, u32, u32, []const []const u8 }),
+        .grep => @Tuple(&.{ []const u8, u64, u64, []const Hit, usize }),
+    };
+}
+
+fn render(comptime kind: RenderKind, args: RenderArgs(kind)) ![]u8 {
     var out: Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
-    try @call(.auto, function, .{&out.writer} ++ args);
+    switch (kind) {
+        .read => try @call(.auto, read, .{&out.writer} ++ args),
+        .grep => try @call(.auto, grep, .{&out.writer} ++ args),
+    }
     return out.toOwnedSlice();
 }
 
 test "harness model text: read numbers every line" {
-    const text = try render(read, .{ "src/a.zig", @as(u32, 9), @as(u32, 40), &[_][]const u8{ "const a = 1;", "", "\tb" } });
+    const text = try render(.read, .{ "src/a.zig", 9, 40, &.{ "const a = 1;", "", "\tb" } });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{line\ttext:raw}:\n  9\tconst a = 1;\n  10\t\n  11\t\tb\n", text);
-    const none = try render(read, .{ "a b.txt", @as(u32, 1), @as(u32, 0), &[_][]const u8{} });
+    const none = try render(.read, .{ "a b.txt", 1, 0, &.{} });
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("path: a b.txt\nlines: none of 0\n", none);
 }
@@ -341,7 +361,7 @@ test "harness model text: grep rows have no column" {
         .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main" },
         .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment },
     };
-    const both = try render(grep, .{ "main", @as(u64, 2), @as(u64, 1), &known, known.len });
+    const both = try render(.grep, .{ "main", 2, 1, &known, known.len });
     defer testing.allocator.free(both);
     try testing.expectEqualStrings(
         \\summary: 2 occurrences of main in 1 file
@@ -356,7 +376,7 @@ test "harness model text: grep rows have no column" {
         .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main", .col = 4 },
         .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment, .col = 4 },
     };
-    const with_col = try render(grep, .{ "main", @as(u64, 2), @as(u64, 1), &columns, columns.len });
+    const with_col = try render(.grep, .{ "main", 2, 1, &columns, columns.len });
     defer testing.allocator.free(with_col);
     try testing.expectEqualStrings(
         \\summary: 2 occurrences of main in 1 file
@@ -366,7 +386,7 @@ test "harness model text: grep rows have no column" {
         \\  9,4,comment,"",// main
         \\
     , with_col);
-    const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits, hits.len });
+    const text = try render(.grep, .{ "main", 4, 2, &hits, hits.len });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
         \\summary: 4 occurrences of main in 2 files

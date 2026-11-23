@@ -116,6 +116,8 @@ pub fn parse_batch(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
             .refused => |why| return refuse(arena, "descriptor {d}: {s}", .{ index + 1, why }),
         }
     }
+    assert(out.len == items.len);
+    assert(out.len <= DESCRIPTORS_MAX);
     return .{ .descriptors = out };
 }
 
@@ -167,6 +169,8 @@ fn fields_of(arena: Allocator, comptime kind: Kind, object: std.json.ObjectMap) 
         mcp_names.plugin_claim(id) catch return one_refused(arena, "the tool id \"{s}\" claims the MCP name space (mcp__)", .{id});
     }
     if (!valid_id(id)) return one_refused(arena, "the id \"{s}\" is not 1 to 57 of A-Z a-z 0-9 _ - . without __", .{id});
+    assert(id.len > 0);
+    assert(id.len <= ID_BYTES_MAX);
     switch (kind) {
         .provider => return provider_of(arena, id, object),
         .tool => {

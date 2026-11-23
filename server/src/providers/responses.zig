@@ -152,7 +152,10 @@ fn write_result(w: *Writer, result: types.ToolResult) Writer.Error!void {
     try w.writeAll(",\"output\":");
     if (!has_image) {
         try w.writeByte('"');
-        for (result.parts) |part| try codec.write_string_inner(w, part.text);
+        for (result.parts) |part| {
+            assert(part == .text);
+            try codec.write_string_inner(w, part.text);
+        }
         try w.writeAll("\"}");
         return;
     }
@@ -338,5 +341,7 @@ pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     out.output = stream.count(doc, stream.get(doc, usage, "output_tokens"));
     out.reported.output = stream.integer(doc, stream.get(doc, usage, "output_tokens")) != null;
     out.cost = stream.number(doc, stream.get(doc, usage, "cost"));
+    assert(out.input <= input);
+    if (out.reported.input) assert(out.cache_read <= input);
     return out;
 }

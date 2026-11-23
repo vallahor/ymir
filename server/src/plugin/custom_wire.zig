@@ -230,12 +230,14 @@ pub const Stream = struct {
     }
 
     fn drain(stream: *Stream, arena: Allocator, final: bool, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
+        assert(stream.state.items.len > 0);
+        assert(stream.state.items.len <= STATE_BYTES_MAX);
         var input: std.Io.Writer.Allocating = .init(arena);
         const w = &input.writer;
         var frames: u32 = 0;
         w.print("{{\"version\":1,\"state\":{s},\"frames\":[", .{stream.state.items}) catch return error.OutOfMemory;
-        while (true) {
-            const frame = try stream.framer.next(stream.gpa) orelse break;
+        // Each frame uses buffered input, or consumes the one pending frame at end of input.
+        while (try stream.framer.next(stream.gpa)) |frame| {
             if (frames == FRAMES_PER_CALL_MAX) {
                 // Give the frames so far, then go on with the rest.
                 w.print("],\"final\":false}}", .{}) catch return error.OutOfMemory;
@@ -248,6 +250,7 @@ pub const Stream = struct {
             codec.write_string(&input.writer, frame) catch return error.OutOfMemory;
             frames += 1;
         }
+        assert(frames <= FRAMES_PER_CALL_MAX);
         if (frames == 0 and !final) return;
         input.writer.print("],\"final\":{s}}}", .{if (final) "true" else "false"}) catch return error.OutOfMemory;
         return stream.call(arena, input.written(), events, diagnostics);
@@ -267,6 +270,7 @@ pub const Stream = struct {
         if (state_text.len > STATE_BYTES_MAX) return error.StateTooLarge;
         const list = root.object.get("events") orelse return error.NoEvents;
         if (list != .array or list.array.items.len > EVENTS_PER_CALL_MAX) return error.EventsInvalid;
+        const initial_count = events.items.len;
         try events.ensureUnusedCapacity(arena, list.array.items.len);
         for (list.array.items) |item| {
             if (stream.stopped) return error.EventAfterStop;
@@ -274,8 +278,10 @@ pub const Stream = struct {
                 .event => |event| event,
                 .failed => |why| return refuse(diagnostics, why, error.EventInvalid),
             };
+            assert(events.items.len < events.capacity);
             events.appendAssumeCapacity(event);
         }
+        assert(events.items.len - initial_count == list.array.items.len);
         stream.state.clearRetainingCapacity();
         try stream.state.appendSlice(stream.gpa, state_text);
     }

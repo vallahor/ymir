@@ -668,7 +668,7 @@ const FakeServer = struct {
     listener: std.Io.net.Server,
     port: u16,
     head: [1024]u8 = undefined,
-    head_len: usize = 0,
+    head_len: u16 = 0,
 
     fn serve(fake: *FakeServer, io: Io) void {
         const connection = fake.listener.accept(io) catch return;
@@ -680,7 +680,7 @@ const FakeServer = struct {
         var server: std.http.Server = .init(&reader.interface, &writer.interface);
         var request = server.receiveHead() catch return;
         const head = request.head_buffer;
-        fake.head_len = @min(head.len, fake.head.len);
+        fake.head_len = @intCast(@min(head.len, fake.head.len));
         @memcpy(fake.head[0..fake.head_len], head[0..fake.head_len]);
         request.respond("moved", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/x" }} }) catch return;
     }

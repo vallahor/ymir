@@ -156,6 +156,7 @@ fn keep_last(arena: Allocator, text: []const u8, dups: *std.ArrayList([]const u8
                 if (stack.items.len == ARGS_DEPTH_MAX) return null;
                 const empty: std.json.Value = if (token == .object_begin) .{ .object = .empty } else .{ .array = .init(arena) };
                 try stack.append(arena, .{ .value = empty });
+                assert(stack.items.len <= ARGS_DEPTH_MAX);
                 continue;
             },
             .allocated_string => |string| value: {
@@ -181,7 +182,10 @@ fn keep_last(arena: Allocator, text: []const u8, dups: *std.ArrayList([]const u8
         }
         const top = &stack.items[stack.items.len - 1];
         switch (top.value) {
-            .array => |*array| try array.append(value),
+            .array => |*array| {
+                assert(top.key == null);
+                try array.append(value);
+            },
             .object => |*object| {
                 const key = top.key orelse return null;
                 top.key = null;
@@ -366,6 +370,7 @@ pub const Chain = struct {
             },
             .wait, .worker => {},
         }
+        if (name != .grep) assert(chain.seen_len == 0);
         if (name == .grep) {
             const n = @min(text.len, SEEN_MAX);
             @memcpy(chain.seen[0..n], text[0..n]);
@@ -376,6 +381,7 @@ pub const Chain = struct {
     /// A receiver too long to compare keeps none: no pattern.
     fn set_key(chain: *Chain, text: []const u8) void {
         if (text.len > KEY_MAX) return;
+        assert(chain.key_len == 0);
         @memcpy(chain.key[0..text.len], text);
         chain.key_len = @intCast(text.len);
     }

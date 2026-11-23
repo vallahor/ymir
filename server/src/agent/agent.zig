@@ -53,6 +53,10 @@ const Tools = tools_module.Tools;
 const Hooks = tools_module.Hooks;
 const CALLS_MAX = tools_module.CALLS_MAX;
 
+comptime {
+    assert(CALLS_MAX <= std.math.maxInt(u8));
+}
+
 gpa: Allocator,
 io: std.Io,
 clock: Clock,
@@ -2108,7 +2112,7 @@ const Collect = struct {
     /// The bytes of all thinking deltas.
     thinking_bytes: u64 = 0,
     calls: [CALLS_MAX]Pending = undefined,
-    call_count: usize = 0,
+    call_count: u8 = 0,
     usage: ?types.Usage = null,
     failure: ?[]const u8 = null,
     oom: bool = false,
