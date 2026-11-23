@@ -925,6 +925,7 @@ pub fn run(
     // The bench's context size folds a main session early; a worker keeps its settings.
     if (worker_run == null) models.fold_at_env = env_fold_at(init.environ_map);
     models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
+    models.set_fold_keep(try settings_layers.context_keep(arena, &loaded.stack));
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.fold_plugins = &plugins;
@@ -1722,6 +1723,7 @@ const PolicyFeed = struct {
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
         const thinking = try settings_layers.thinking_level(scratch.allocator(), stack);
         const fold_at = try settings_layers.context_at(scratch.allocator(), stack);
+        const fold_keep = try settings_layers.context_keep(scratch.allocator(), stack);
         const attribution = try settings_layers.claude_attribution(scratch.allocator(), stack);
         var tools_settings = try feed.models.tools_settings_of(stack);
         errdefer tools_settings.arena.deinit();
@@ -1740,6 +1742,7 @@ const PolicyFeed = struct {
         feed.models.set_effort_escalate(effort);
         feed.models.set_thinking(thinking);
         feed.models.set_fold_at(fold_at);
+        feed.models.set_fold_keep(fold_keep);
         feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
         if (feed.catalog) |catalog| catalog.set_preferred(preferred);
@@ -1887,6 +1890,11 @@ const Models = struct {
         const at = if (models.fold_at_env > 0) models.fold_at_env else setting_at;
         models.base.fold_at = at;
         if (models.native_ready) models.native.set_fold_at(at);
+    }
+
+    fn set_fold_keep(models: *Models, keep: u64) void {
+        models.base.fold_keep = keep;
+        if (models.native_ready) models.native.set_fold_keep(keep);
     }
 
     /// The `thinking` setting in force from the next request.
@@ -2084,6 +2092,7 @@ const Models = struct {
         .capture = vt_capture,
         .payload = vt_payload,
         .notice = vt_notice,
+        .compact = vt_compact,
     };
 
     fn vt_capture(context: *anyopaque) i64 {
@@ -2092,6 +2101,13 @@ const Models = struct {
 
     fn vt_payload(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
         return from(context).current().payload(arena);
+    }
+
+    fn vt_compact(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error!agent_module.Compact {
+        return from(context).current().compact(arena);
     }
 
     fn vt_notice(context: *anyopaque, value: agent_module.Notice) error{OutOfMemory}!void {

@@ -104,6 +104,7 @@ last_row: i64 = 0,
 capture_row: std.atomic.Value(i64) = .init(0),
 /// The tokens of the last request and its answer.
 context_tokens: u64 = 0,
+context_ratio: f64 = 1,
 keepwarm: Keepwarm = .{},
 guide: Guide,
 effort: effort_escalate.State,
@@ -114,6 +115,8 @@ tools_mode: std.atomic.Value(tools_module.Mode),
 /// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
 /// runner's thread; the next fold check reads it.
 fold_at: std.atomic.Value(u64),
+fold_keep: std.atomic.Value(u64),
+compact_requested: std.atomic.Value(bool) = .init(false),
 /// The tools mode of the last request's tool set (task thread): its answer's direct calls
 /// are refused in `codemode`.
 sent_tools_mode: tools_module.Mode = .all,
@@ -249,6 +252,8 @@ pub const Config = struct {
     /// The fold trigger in tokens (the `context` setting's `at`, or `CTX_AT`); 0: the default
     /// (`fold.trigger`).
     fold_at: u64 = 0,
+    /// The `context` setting's keep budget in tokens; 0: the default.
+    fold_keep: u64 = 0,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
@@ -471,6 +476,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .thinking_level = .init(config.thinking),
         .tools_mode = .init(config.tools_mode),
         .fold_at = .init(config.fold_at),
+        .fold_keep = .init(config.fold_keep),
         .payload_arena = .init(gpa),
     };
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
@@ -516,7 +522,32 @@ const vtable: seam.Agent.VTable = .{
     .capture = vt_capture,
     .payload = vt_payload,
     .notice = vt_notice,
+    .compact = vt_compact,
 };
+
+fn vt_compact(context: *anyopaque, arena: Allocator) Allocator.Error!seam.Compact {
+    const native = from(context);
+    if (native.running) {
+        native.compact_requested.store(true, .release);
+        return .none;
+    }
+    _ = native.end_task();
+    native.stop.store(false, .release);
+    native.abort_call = .{};
+    native.compact_requested.store(false, .release);
+    native.load_history(null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LogFailed => return .{ .failed = "the history could not be read from session.db" },
+        error.TooLarge => return .{ .failed = "the history in session.db is too large to load" },
+        error.BadRow => return .{
+            .failed = "the history in session.db has a row that is not valid",
+        },
+    };
+    var failure: ?[]const u8 = null;
+    const result = try native.fold_run(arena, .forced, &failure);
+    if (failure) |reason| return .{ .failed = reason };
+    return if (result) |compaction| .{ .changed = compaction } else .none;
+}
 
 fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
     return from(context).add_steer(value);
@@ -698,6 +729,11 @@ pub fn set_thinking(native: *Native, level: thinking_module.Level) void {
 /// The fold trigger in force from the next fold check (any thread); 0: the default.
 pub fn set_fold_at(native: *Native, at: u64) void {
     native.fold_at.store(at, .release);
+}
+
+/// The `context` setting's keep budget in force from the next fold check (any thread).
+pub fn set_fold_keep(native: *Native, keep: u64) void {
+    native.fold_keep.store(keep, .release);
 }
 
 /// The tools mode in force from the next request (any thread). A change sends a fresh
@@ -1250,6 +1286,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
     const sent = try native.request_of(arena, pin);
+    const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
     call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
@@ -1320,7 +1357,9 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     if (blocks.len > 0) try native.history.append(.{ .role = .assistant, .blocks = blocks });
     if (collect.started) try native.push_text(.message_end, collect.text.items);
     if (collect.usage) |usage| {
-        native.context_tokens = usage.input + usage.cache_read + usage.cache_write + usage.output;
+        const input = usage.input + usage.cache_read + usage.cache_write;
+        native.context_tokens = input + usage.output;
+        native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
         native.keepwarm.remember(
             native.clock.wall_ms(),
             usage.cache_read,
@@ -1396,10 +1435,14 @@ fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
 // Folds
 
 fn fold_if_due(native: *Native) TurnError!void {
+    const reason: FoldRequest = if (native.compact_requested.swap(false, .acq_rel))
+        .forced
+    else
+        .threshold;
     var memory: std.heap.ArenaAllocator = .init(native.gpa);
     defer memory.deinit();
     var failure: ?[]const u8 = null;
-    const result = try native.fold_run(memory.allocator(), &failure);
+    const result = try native.fold_run(memory.allocator(), reason, &failure);
     if (failure) |text| {
         try native.push_text(.failure, text);
         return error.FoldFailed;
@@ -1412,21 +1455,38 @@ fn fold_if_due(native: *Native) TurnError!void {
     try native.push(item);
 }
 
+const FoldRequest = enum { threshold, forced };
+
 /// One summary call over the old span, then the history is the note and the kept steps.
 fn fold_run(
     native: *Native,
     arena: Allocator,
+    reason: FoldRequest,
     failure: *?[]const u8,
 ) Allocator.Error!?seam.Compaction {
     const at = native.fold_at.load(.acquire);
     const messages = native.history.items();
     const from_index: usize = @intFromBool(native.history.has_fold);
-    if (!fold.due(native.context_tokens, native.config.window, at)) return null;
-    const keep = fold.keep_from(messages);
+    const keep = switch (reason) {
+        .threshold => if (fold.due(native.context_tokens, native.config.window, at))
+            fold.keep_from(messages)
+        else
+            return null,
+        .forced => forced: {
+            const budget = fold.keep_budget(
+                native.config.window,
+                at,
+                native.fold_keep.load(.acquire),
+                native.context_ratio,
+            );
+            break :forced fold.forced_keep(messages, from_index, budget);
+        },
+    };
     if (keep <= from_index) return null;
     // The note row names the first row of the kept messages: each needs its row first.
     try native.save(false);
-    const tokens_before = fold.tokens(messages);
+    const ratio = native.context_ratio;
+    const tokens_before = fold.scale_tokens(fold.tokens(messages), ratio);
     var span = messages[0..keep];
     var previous: []const u8 = "";
     if (native.history.has_fold) {
@@ -1564,7 +1624,7 @@ fn fold_run(
     return .{
         .summary = note,
         .tokens_before = tokens_before,
-        .tokens_after = fold.tokens(native.history.items()),
+        .tokens_after = fold.scale_tokens(fold.tokens(native.history.items()), ratio),
     };
 }
 

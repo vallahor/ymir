@@ -84,6 +84,60 @@ pub fn keep_from(messages: []const Message) usize {
     return 0;
 }
 
+const KEEP_TOKENS = 15_000;
+const RESERVE_TOKENS_MIN = 16_000;
+const RATIO_ESTIMATE_MIN = 20_000;
+
+/// A measured prompt scales estimates only when the estimate is large enough.
+pub fn measure_ratio(real: u64, estimate: i64, prior: f64) f64 {
+    if (real == 0 or estimate < RATIO_ESTIMATE_MIN) return prior;
+    return std.math.clamp(@as(f64, @floatFromInt(real)) / @as(f64, @floatFromInt(estimate)), 1, 3);
+}
+
+pub fn scale_tokens(estimate: i64, ratio: f64) i64 {
+    assert(estimate >= 0);
+    assert(ratio >= 1 and ratio <= 3);
+    return @intFromFloat(@as(f64, @floatFromInt(estimate)) * ratio);
+}
+
+/// The reference limits the request's keep budget before scaling it into estimated tokens.
+pub fn keep_budget(window: u64, at_setting: u64, keep_setting: u64, ratio: f64) u64 {
+    assert(ratio >= 1 and ratio <= 3);
+    const reserve = @max(window * (100 - TRIGGER_PERCENT) / 100, RESERVE_TOKENS_MIN);
+    const limit = @max(window -| reserve, window / 2);
+    const at = if (at_setting == 0)
+        @min(limit, AT_DEFAULT_MAX)
+    else if (limit > 0)
+        @min(at_setting, limit)
+    else
+        at_setting;
+    const keep = if (keep_setting == 0) KEEP_TOKENS else keep_setting;
+    const capped = if (at > 0 and keep >= at) at / 2 else keep;
+    return @intFromFloat(@as(f64, @floatFromInt(@min(at, capped))) / ratio);
+}
+
+/// Keep the requested budget at a step boundary, or at least the newest step.
+pub fn forced_keep(messages: []const Message, from: usize, budget: u64) usize {
+    var kept: u64 = 0;
+    var newest = from;
+    var index = messages.len;
+    while (index > from + 1) {
+        index -= 1;
+        const message = messages[index];
+        kept += message_tokens(message);
+        if (!is_step(message)) continue;
+        if (newest == from) newest = index;
+        if (kept >= budget) return index;
+    }
+    return newest;
+}
+
+fn is_step(message: Message) bool {
+    if (message.role == .assistant) return true;
+    if (message.blocks.len == 0) return true;
+    return message.blocks[0] != .tool_result;
+}
+
 /// The reference estimates model-visible content at four bytes per token, plus message cost.
 pub fn tokens(messages: []const Message) i64 {
     var total: u64 = 0;
@@ -904,6 +958,18 @@ test "agent fold: the digest keeps scripts with the most calls and fixed harness
         "\n- 20 calls:\n  fresh()\n- 8 calls:\n  x()\n  y()\n- 5 calls:"));
     try testing.expect(std.mem.find(u8, mixed, "- 4 calls") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, mixed, "- fixed: "));
+}
+
+test "context/compact uses the reference real-token keep budget" {
+    try testing.expectEqual(15_000, keep_budget(200_000, 0, 0, 1));
+    try testing.expectEqual(1_000, keep_budget(200_000, 4_000, 8_000, 2));
+    try testing.expectEqual(2_000, keep_budget(8_000, 8_000, 0, 1));
+    try testing.expectEqual(0, keep_budget(0, 0, 0, 1));
+    try testing.expectEqual(10_000, keep_budget(200_000, 0, 20_000, 2));
+    try testing.expectEqual(1.5, measure_ratio(100_000, 19_999, 1.5));
+    try testing.expectEqual(2, measure_ratio(40_000, 20_000, 1));
+    try testing.expectEqual(3, measure_ratio(100_000, 20_000, 1));
+    try testing.expectEqual(5, scale_tokens(3, 1.75));
 }
 
 test "fold rule summary uses the reference text for tools, edits, and failures" {

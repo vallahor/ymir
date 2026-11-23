@@ -1743,6 +1743,110 @@ test "agent core: a refused edit does not put file content in the fold note" {
     try testing.expect(std.mem.find(u8, h.server.bodies.items[3], "content_only_on_disk") == null);
 }
 
+test "agent core: context/compact forces the same fold while idle" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = "brief" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const agent = h.native.agent();
+    try testing.expectEqual(.none, try agent.compact(arena));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt("Ship it.");
+    try pull(&h.native, &out, null);
+    const result = try agent.compact(arena);
+    try testing.expect(result == .changed);
+    const note = fold.NOTE_PREFIX ++ "brief";
+    try testing.expectEqualStrings(note, result.changed.summary);
+    try testing.expectEqual(11, result.changed.tokens_before);
+    try testing.expectEqual(@as(i64, 9 + @divFloor(note.len, 4)), result.changed.tokens_after);
+    try testing.expectEqual(.none, try agent.compact(arena));
+    try agent.prompt("Next.");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const call = h.server.bodies.items[1];
+    const framed = "<conversation>\\n## user\\nShip it.\\n</conversation>";
+    try testing.expect(std.mem.find(u8, call, framed) != null);
+    const escaped = try std.json.Stringify.valueAlloc(arena, note, .{});
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[2], escaped) != null);
+}
+
+test "agent core: context/compact keeps steps within the configured budget" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = "second" } },
+        .{ .script = .{ .text = "brief" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    for ([_][]const u8{ "First.", "Next." }) |prompt_text| {
+        try agent.prompt(prompt_text);
+        try pull(&h.native, &out, null);
+    }
+    h.native.set_fold_keep(10);
+    const result = try agent.compact(memory.allocator());
+    try testing.expect(result == .changed);
+    try testing.expectEqual(20, result.changed.tokens_before);
+    const kept = h.native.history.items();
+    try testing.expectEqual(3, kept.len);
+    try testing.expectEqualStrings("Next.", kept[1].blocks[0].text);
+    try testing.expectEqualStrings("second", kept[2].blocks[0].text);
+    try h.finish();
+    const expected = "<conversation>\\n## user\\nFirst.\\n## assistant\\nfirst\\n</conversation>";
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[2], expected) != null);
+}
+
+test "agent core: context/compact during approval folds before the next request" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "brief" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    h.native.tools = tools.tools();
+    h.native.gate = .{ .context = null, .check_fn = Gate.check };
+    const agent = h.native.agent();
+    try agent.prompt("Ship it.");
+    const call_id = wait: for (0..10_000) |_| {
+        const output = agent.next() orelse return error.TestUnexpectedResult;
+        if (output == .approval) break :wait output.approval.call_id;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    try testing.expectEqual(.none, try agent.compact(memory.allocator()));
+    agent.answer(call_id, true);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    const expected = "compaction " ++ fold.NOTE_PREFIX ++ "brief\nstart\n";
+    try testing.expect(std.mem.find(u8, out.written(), expected) != null);
+    try testing.expectEqual(1, h.native.folds);
+    try h.finish();
+}
+
 test "agent core: fold hook notes reach the summary request and the next turn" {
     const Host = @import("../plugin/host.zig");
     const io = testing.io;

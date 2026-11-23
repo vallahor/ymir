@@ -2701,6 +2701,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"session/policy_log" => runner.policy_log(arena, message),
         .@"command/exec" => runner.command_exec(arena, message, caller),
         .@"command/interrupt" => runner.command_interrupt(arena, message),
+        .@"context/compact" => runner.context_compact(arena, message),
         .@"queue/list" => runner.queue_list(arena, message),
         .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
         .@"queue/clear" => runner.queue_clear(arena, message),
@@ -3007,6 +3008,19 @@ fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     try runner.reply(message.id, runner.stats());
+}
+
+fn context_compact(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
+    const compacted = runner.agent.compact(arena) catch |err| switch (err) {
+        error.OutOfMemory => return runner.reply_kind(message.id, .internal, "out of memory"),
+    };
+    switch (compacted) {
+        .none => {},
+        .changed => |compaction| try runner.publish_compaction(compaction),
+        .failed => |reason| return runner.reply_kind(message.id, .internal, reason),
+    }
+    try runner.reply(message.id, protocol.ItemResult{ .item = "", .seq = runner.last_seq() });
 }
 
 /// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.

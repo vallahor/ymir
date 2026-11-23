@@ -58,6 +58,12 @@ pub const Compaction = struct {
     tokens_after: i64,
 };
 
+pub const Compact = union(enum) {
+    none,
+    changed: Compaction,
+    failed: []const u8,
+};
+
 pub const ToolStart = struct {
     call_id: []const u8,
     name: []const u8,
@@ -270,6 +276,11 @@ pub const Agent = struct {
         /// A hidden text for the model's next request (a skill's text): no turn and no user
         /// item. Null: the agent sends no requests, so it drops the text.
         notice: ?*const fn (context: *anyopaque, value: Notice) error{OutOfMemory}!void = null,
+        /// Compacts idle history or schedules a fold during a turn. Text is valid in `arena`.
+        compact: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+        ) error{OutOfMemory}!Compact = null,
     };
 
     pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
@@ -290,6 +301,11 @@ pub const Agent = struct {
 
     pub fn answer(agent: Agent, call_id: []const u8, allow: bool) void {
         agent.vtable.answer(agent.context, call_id, allow);
+    }
+
+    pub fn compact(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}!Compact {
+        const compact_fn = agent.vtable.compact orelse return .none;
+        return compact_fn(agent.context, arena);
     }
 
     pub fn stats(agent: Agent) Stats {
