@@ -41,6 +41,64 @@ const Fixture = struct {
     }
 };
 
+test "GUI state: a saved image draft reaches the next prompt after reopen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const data = "\x89PNG\r\n\x1a\n" ++ "image draft";
+    const base64 = "iVBORw0KGgppbWFnZSBkcmFmdA==";
+    {
+        var p = try Persistence.open(gpa, io, &f.env, false);
+        defer p.close(io);
+        var app = App.init(gpa);
+        defer app.deinit();
+        try p.restore(&app, f.root);
+        try app.switch_session("s_draft", .created);
+        var buffer: [256]u8 = undefined;
+        const chip = try app.composer.images.insert(gpa, &buffer, .{
+            .data = data,
+            .source = "blue.png",
+            .text = "",
+            .caret = 0,
+        });
+        app.composer.set_text(chip);
+        try app.switch_session("s_other", .created);
+        try p.save(io, gpa, &app, f.root);
+    }
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    {
+        const db = p.store.?.db.?;
+        var row = try db.prepare("SELECT q.text, i.name, i.data FROM queue q " ++
+            "JOIN queue_image i USING (session,pos) WHERE q.session='s_draft' AND q.pos=-1");
+        defer row.finalize();
+        try testing.expect(try row.step());
+        try testing.expectEqualStrings("[Image #1] ", row.column_text(0));
+        try testing.expectEqualStrings("blue.png", row.column_text(1));
+        try testing.expectEqualStrings(data, row.column_blob(2));
+        try testing.expect(!try row.step());
+    }
+    var app = App.init(gpa);
+    defer app.deinit();
+    try p.restore(&app, f.root);
+    try app.switch_session("s_draft", .existing);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const input = try app.composer.images.payload(scratch.allocator(), app.composer.text());
+    try testing.expectEqualStrings("[Image #1]", input.text);
+    const attachments = input.images orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(1, attachments.len);
+    try testing.expectEqualStrings("image/png", attachments[0].mime_type);
+    try testing.expectEqualStrings(base64, attachments[0].base64);
+
+    app.composer.set_text("");
+    try p.save(io, gpa, &app, f.root);
+    var removed = try p.store.?.db.?.prepare(
+        "SELECT data FROM queue_image WHERE session='s_draft' AND pos=-1",
+    );
+    defer removed.finalize();
+    try testing.expect(!try removed.step());
+}
+
 test "GUI state Zig decision: interactive uses the server root, not SDL preferences" {
     var f = try Fixture.init();
     defer f.deinit();
