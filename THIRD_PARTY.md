@@ -75,8 +75,7 @@ the GUI, and puts the licences of clay, SDL, stb_truetype, Source Sans 3 and Sou
 `licenses/` folder (`clay-LICENSE.md`, `SDL-LICENSE.txt`, `stb_truetype-LICENSE`, `SourceSans3-LICENSE.md`,
 `SourceCodePro-LICENSE.md`); clay's licence ships also on Windows, where no ymir-tui ships. `zig build gui -Dgui`
 installs the same files in `share/licenses/ymir/`. Both forms also ship the three icon notices listed above.
-The install and release use explicit lists for the theme licences. When packaging
-new presets, include each notice listed above in the package's `licenses/` folder.
+The install and release include the theme notices listed above with ymir-tui or ymir.
 The Fahrenheit and Harper palette adaptations remain under CC BY-SA 4.0.
 
 Adventure, Adventure Time, and Kibble are not included. The iTerm2-Color-Schemes

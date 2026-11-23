@@ -772,6 +772,20 @@ const THEME_LICENSES = [_][]const u8{
     "github-nvim-theme-LICENSE",
     "tokyonight-nvim-LICENSE",
     "gruvbox-LICENSE",
+    "alduin-LICENSE",
+    "asciinema-LICENSE",
+    "aurora-LICENSE",
+    "ayu-LICENSE",
+    "fahrenheit-LICENSE",
+    "flexoki-LICENSE",
+    "harper-LICENSE",
+    "hybrid-LICENSE",
+    "jellybeans-LICENSE",
+    "macos-classic-LICENSE",
+    "mellifluous-LICENSE",
+    "molokai-LICENSE",
+    "spaceduck-LICENSE",
+    "twilight-LICENSE",
 };
 
 /// The fixture paths of `test_options`: binaries and libraries the tests start or load.
