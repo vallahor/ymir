@@ -348,6 +348,7 @@ const MarkdownFrame = struct {
     arena: std.heap.ArenaAllocator = .init(gpa),
     timeline: Timeline = .init(gpa),
     view: timeline_view.View = .{},
+    changes: @import("diff_view.zig").DiffView = .{},
     renderer: Testing = .init(gpa, .pixels(.{ .width = 640, .height = 480 }, 1)),
     ctx: *Context,
 
@@ -380,6 +381,7 @@ const MarkdownFrame = struct {
     pub fn run(f: *MarkdownFrame, ctx: *Context) !void {
         try timeline_view.draw(&f.view, gpa, &f.timeline, ctx, .{
             .lines = 24,
+            .diff = &f.changes,
             .open = true,
             .focused = false,
             .width = ctx.metrics.size.width,
@@ -571,6 +573,20 @@ test "markdown web link: stale presses do not survive reordering or session rese
     f.view.reset();
     try f.renderer.push(release);
     _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+}
+
+test "markdown web link: a path chip opens only the matching Changes section" {
+    var f = try MarkdownFrame.init("`src/main.zig` [site](https://example.org)");
+    defer f.deinit();
+    try f.changes.load(&.{ .{ .path = "src/main.zig" }, .{ .path = "src/other.zig" } }, "", "");
+    f.changes.files[0].open = false;
+    f.changes.files[1].open = false;
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    try f.renderer.click(try label_center(&result, "main.zig"));
+    _ = try f.record();
+    try testing.expect(f.changes.files[0].open);
+    try testing.expect(!f.changes.files[1].open);
     try testing.expect(f.view.take_web_url() == null);
 }
 
