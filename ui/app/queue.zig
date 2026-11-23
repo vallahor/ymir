@@ -17,7 +17,7 @@ pub const Error = Allocator.Error || error{ InvalidQueue, QueueTooLarge, QueueSe
 /// When a mutation reply is lost the host may already have applied it. Keep the known
 /// text outside the runnable list until the user checks the session. Never retry on timeout.
 const Hold = struct {
-    kind: enum { none, send, cancel, clear } = .none,
+    kind: enum { none, send, cancel, clear, gap } = .none,
     bytes: std.ArrayList(u8) = .empty,
     request: [32]u8 = undefined,
     continuing: bool = false,
@@ -47,6 +47,8 @@ pub const Queue = struct {
     awaiting_steer: bool = false,
     continuation: bool = false,
     count: u32 = 0,
+    pulled: u32 = 0,
+    needs_snapshot: bool = false,
     next: u32 = 1,
     due: bool = false,
     floor_seq: i64 = 0,
@@ -63,6 +65,7 @@ pub const Queue = struct {
 
     pub fn reset(q: *Queue) void {
         q.count = 0;
+        q.pulled = 0;
         q.all = false;
         q.width = -1;
         q.floor_seq = 0;
@@ -163,22 +166,26 @@ pub const Queue = struct {
         return key;
     }
 
-    /// A withdrawn steer precedes the ordinary follow-ups. Keep their byte order too.
-    pub fn push_first(q: *Queue, body: []const u8) Key {
+    /// Insert after prior withdrawals and before ordinary follow-ups. Move the byte suffix
+    /// and row metadata together, so edits and removals can still use the same spans.
+    pub fn push_pulled(q: *Queue, body: []const u8) Key {
+        const at = q.pulled;
         const key = q.push(body);
         const last = q.count - 1;
         const size: u32 = @intCast(body.len);
-        const prior = q.texts[last].at;
-        @memmove(q.bytes.items[size..][0..prior], q.bytes.items[0..prior]);
-        @memcpy(q.bytes.items[0..size], body);
-        for (q.texts[0..last]) |*span| span.at += size;
+        const start = q.texts[at].at;
+        const end = q.texts[last].at;
+        @memmove(q.bytes.items[start + size ..], q.bytes.items[start..end]);
+        @memcpy(q.bytes.items[start..][0..size], body);
+        for (q.texts[at..last]) |*span| span.at += size;
         inline for (.{ "keys", "ids", "texts", "modes", "expanded" }) |field| {
-            const items = @field(q, field)[0..q.count];
-            const first = items[last];
-            @memmove(items[1..], items[0..last]);
-            items[0] = first;
+            const items = @field(q, field)[at..q.count];
+            const inserted = items[items.len - 1];
+            @memmove(items[1..], items[0 .. items.len - 1]);
+            items[0] = inserted;
         }
-        q.texts[0].at = 0;
+        q.texts[at].at = start;
+        q.pulled += 1;
         return key;
     }
 
@@ -200,6 +207,7 @@ pub const Queue = struct {
 
     pub fn remove(q: *Queue, i: u32, source: Source) void {
         if (source == .local) {
+            if (i < q.pulled) q.pulled -= 1;
             const s = q.texts[i];
             const tail = q.bytes.items[s.at + s.len ..];
             @memmove(q.bytes.items[s.at..][0..tail.len], tail);
@@ -354,7 +362,8 @@ pub const Sessions = struct {
             return slot.id[0..slot.len];
         }
     };
-    const SESSIONS_MAX = 50;
+    // The active session always has recovery space in addition to the parked owners.
+    const SESSIONS_MAX = 50 + 1;
     slots: std.ArrayList(Slot) = .empty,
 
     pub fn deinit(s: *Sessions, gpa: Allocator) void {
@@ -378,13 +387,20 @@ pub const Sessions = struct {
     }
 
     pub fn get(s: *Sessions, gpa: Allocator, id: []const u8) Error!*Queue {
+        return s.reserve(gpa, id, null);
+    }
+
+    pub fn reserve(s: *Sessions, gpa: Allocator, id: []const u8, protect: ?[]const u8) Error!*Queue {
         if (s.find(id)) |q| return q;
         const slot = for (s.slots.items) |*slot| {
-            if (!slot.watching and slot.pending.count == 0 and slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
+            if (protect) |owner| if (std.mem.eql(u8, owner, slot.session())) continue;
+            if (!slot.watching and !slot.queue.awaiting_steer and slot.pending.count == 0 and slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
                 slot.queue.hold.kind == .none)
             {
                 slot.queue.reset();
-                slot.queue.due = false;
+                slot.queue.needs_snapshot = false;
+                slot.shell_len = 0;
+                slot.last_seq = 0;
                 break slot;
             }
         } else blk: {
@@ -406,7 +422,17 @@ pub fn control(
     label: []const u8,
     tag: []const u8,
 ) ymui.context.Error!bool {
-    const id = try ctx.make_id(src, .none);
+    return keyed_control(ctx, src, .none, label, tag);
+}
+
+pub fn keyed_control(
+    ctx: *ymui.Context,
+    src: std.lang.SourceLocation,
+    key: ymui.id.Key,
+    label: []const u8,
+    tag: []const u8,
+) ymui.context.Error!bool {
+    const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{});
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
