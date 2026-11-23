@@ -213,7 +213,7 @@ pub const Parser = struct {
         try parser.state.begin();
         if (parser.wire == .chat) try chat.finish_stop(&parser.state);
         if (!parser.state.terminal) {
-            try parser.state.fail(.fatal, "the stream ended without a terminal event");
+            try parser.state.fail(.permanent, "the stream ended without a terminal event");
         }
         return parser.state.events.items;
     }
@@ -237,12 +237,12 @@ pub const MESSAGE_BYTES_MAX: u32 = 400;
 
 /// The class of an HTTP failure. `auth_renew` only for a complete 401 before any stream frame
 /// with a host-managed login: the host renews once and sends the same request again.
-pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.ErrorClass {
-    if (status == 401 and auth == .subscription) return .auth_renew;
+pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.FailClass {
+    if (status == 401 and auth == .subscription) return .auth;
     return switch (status) {
-        408, 409, 425, 429 => .retryable,
-        500...599 => .retryable,
-        else => .fatal,
+        408, 409, 425, 429 => .transient,
+        500...599 => .transient,
+        else => .permanent,
     };
 }
 

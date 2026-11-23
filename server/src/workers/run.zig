@@ -111,15 +111,15 @@ pub const Retries = struct {
 };
 
 /// The end cause of a provider failure that reached the host (the provider client retried
-/// it first). A 429 is the provider's own refusal: it ends the call with `quota` and its
-/// message, which the end notice and the run row carry to clients; the host does not retry
-/// it. Quota percentages never stop a run: only this refusal does.
+/// it first). A usage limit is the provider's own refusal: it ends the call with `quota` and
+/// its message, which the end notice and the run row carry to clients; the host does not
+/// retry it. Quota percentages never stop a run: only this refusal does.
 pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
-    if (std.mem.startsWith(u8, failure.message, "HTTP 429")) return .quota;
     return switch (failure.class) {
-        .auth_renew => .login,
-        .retryable => .overload,
-        .fatal => .provider,
+        .quota => .quota,
+        .auth => .login,
+        .transient => .overload,
+        .permanent => .provider,
     };
 }
 
@@ -253,22 +253,27 @@ test "workers run: end causes from a text follow the match order; a death keeps 
     try std.testing.expectEqual(EndCause.crash, cause_of_death("context window full"));
 }
 
-test "workers run: a provider 429 is the quota cause; other failures keep their class" {
+test "workers run: a usage limit is the quota cause; other failures keep their class" {
     try std.testing.expectEqual(
         EndCause.quota,
-        cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }),
+        cause_of_failure(.{ .class = .quota, .message = "HTTP 429: usage limit reached" }),
+    );
+    // A short rate limit is a passing failure, not a quota.
+    try std.testing.expectEqual(
+        EndCause.overload,
+        cause_of_failure(.{ .class = .transient, .message = "HTTP 429: slow down" }),
     );
     try std.testing.expectEqual(
         EndCause.overload,
-        cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }),
+        cause_of_failure(.{ .class = .transient, .message = "HTTP 529: Overloaded" }),
     );
     try std.testing.expectEqual(
         EndCause.login,
-        cause_of_failure(.{ .class = .auth_renew, .message = "HTTP 401" }),
+        cause_of_failure(.{ .class = .auth, .message = "HTTP 401" }),
     );
     try std.testing.expectEqual(
         EndCause.provider,
-        cause_of_failure(.{ .class = .fatal, .message = "HTTP 400: bad" }),
+        cause_of_failure(.{ .class = .permanent, .message = "HTTP 400: bad" }),
     );
 }
 

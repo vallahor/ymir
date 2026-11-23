@@ -491,18 +491,18 @@ test "providers golden 5: HTTP status classes on every wire" {
     for ([_][]const u8{ "anthropic", "openai-chatgpt", "openai", "zai" }) |id| {
         const entry = descriptor.find(id).?;
         const limited = try adapter.failure_of(arena.allocator(), 429, body, entry.auth);
-        try testing.expectEqual(types.ErrorClass.retryable, limited.class);
+        try testing.expectEqual(types.FailClass.transient, limited.class);
         try testing.expectEqualStrings("HTTP 429: slow down", limited.message);
         try testing.expectEqual(
-            types.ErrorClass.retryable,
+            types.FailClass.transient,
             adapter.class_of_status(529, entry.auth),
         );
         try testing.expectEqual(
-            types.ErrorClass.retryable,
+            types.FailClass.transient,
             adapter.class_of_status(500, entry.auth),
         );
-        try testing.expectEqual(types.ErrorClass.fatal, adapter.class_of_status(400, entry.auth));
-        const renew: types.ErrorClass = if (entry.auth == .subscription) .auth_renew else .fatal;
+        try testing.expectEqual(types.FailClass.permanent, adapter.class_of_status(400, entry.auth));
+        const renew: types.FailClass = if (entry.auth == .subscription) .auth else .permanent;
         try testing.expectEqual(renew, adapter.class_of_status(401, entry.auth));
     }
     const plain = try adapter.failure_of(
@@ -520,41 +520,41 @@ test "providers golden 5: error events on every wire" {
         \\data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
         \\
         \\
-    , "error retryable \"overloaded_error: Overloaded\"\n");
+    , "error transient \"overloaded_error: Overloaded\"\n");
     try expect_events(.anthropic,
         \\data: {"type":"error","error":{"type":"invalid_request_error","message":"bad"}}
         \\
         \\
-    , "error fatal \"invalid_request_error: bad\"\n");
+    , "error permanent \"invalid_request_error: bad\"\n");
     try expect_events(.anthropic,
         \\data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}
         \\
         \\
-    , "error fatal \"refusal: the model refused to complete the request\"\n");
+    , "error permanent \"refusal: the model refused to complete the request\"\n");
     try expect_events(.chat,
         \\data: {"error":{"message":"Rate limit reached","type":"requests","code":429}}
         \\
         \\
-    , "error retryable \"Rate limit reached\"\n");
+    , "error transient \"Rate limit reached\"\n");
     try expect_events(.chat,
         \\data: {"error":{"message":"Invalid model","type":"invalid_request_error"}}
         \\
         \\
-    , "error fatal \"Invalid model\"\n");
+    , "error permanent \"Invalid model\"\n");
     try expect_events(.responses,
         \\data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"try again"}}}
         \\
         \\
-    , "error retryable \"try again\"\n");
+    , "error transient \"try again\"\n");
     try expect_events(.responses,
         \\data: {"type":"error","error":{"code":"invalid_prompt","message":"bad input"}}
         \\
         \\
-    , "error fatal \"bad input\"\n");
+    , "error permanent \"bad input\"\n");
 }
 
 test "providers golden 5: a stream without a terminal event is fatal on every wire" {
-    const missing = "error fatal \"the stream ended without a terminal event\"\n";
+    const missing = "error permanent \"the stream ended without a terminal event\"\n";
     try expect_events(.anthropic,
         \\data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}
         \\
@@ -988,7 +988,7 @@ test "providers transport: retries stop at the limit with the last error" {
     );
     try testing.expectEqual(@as(u32, 3), result.outcome.attempts);
     try testing.expect(result.outcome.failed);
-    try testing.expectEqualStrings("error retryable \"HTTP 503: busy\"\n", collector.out.written());
+    try testing.expectEqualStrings("error transient \"HTTP 503: busy\"\n", collector.out.written());
 }
 
 test "providers transport: a fatal status is not sent again" {
@@ -1007,7 +1007,7 @@ test "providers transport: a fatal status is not sent again" {
     );
     try testing.expectEqual(@as(u32, 1), result.outcome.attempts);
     try testing.expectEqualStrings(
-        "error fatal \"HTTP 401: invalid x-api-key\"\n",
+        "error permanent \"HTTP 401: invalid x-api-key\"\n",
         collector.out.written(),
     );
 }
@@ -1098,7 +1098,7 @@ test "providers transport: a login without a credential fails the call before a 
     try testing.expect(result.outcome.failed);
     try testing.expectEqual(@as(u32, 0), renewer.calls);
     try testing.expectEqualStrings(
-        "error fatal \"No Claude subscription login found\"\n",
+        "error permanent \"No Claude subscription login found\"\n",
         collector.out.written(),
     );
 }

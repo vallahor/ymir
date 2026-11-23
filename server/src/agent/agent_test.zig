@@ -144,6 +144,12 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
+            .retry_start => |retry| try w.print("retry {d}/{d} {t}\n", .{
+                retry.attempt,
+                retry.max,
+                retry.class,
+            }),
+            .retry_end => |end| try w.print("retry end {d} {t}\n", .{ end.attempt, end.class }),
             .failure, .ended => |text| {
                 try w.print("failure {s}\n", .{text});
                 return;

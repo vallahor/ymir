@@ -318,7 +318,7 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                     &doc,
                     stream.get(&doc, stream.get(&doc, response, "error"), "message"),
                 );
-                return state.fail(.fatal, if (message.len > 0)
+                return state.fail(.permanent, if (message.len > 0)
                     message
                 else
                     "the response did not complete");
@@ -336,7 +336,7 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                     },
                     .content_filter => @tagName(known),
                 } else text;
-                return state.fail(.fatal, try state.print(
+                return state.fail(.permanent, try state.print(
                     "the response is incomplete: {s}",
                     .{label},
                 ));
@@ -356,9 +356,9 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                 "rate_limit",
             ) != null or std.mem.find(u8, code, "server_error") != null;
             try state.fail(if (retryable)
-                .retryable
+                .transient
             else
-                .fatal, if (message.len > 0) message else "the response failed");
+                .permanent, if (message.len > 0) message else "the response failed");
         },
     }
 }

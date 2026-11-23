@@ -416,10 +416,27 @@ pub const Outcome = struct {
     status: u16 = 0,
     /// Nanoseconds to build the body, before the send.
     body_ns: u64 = 0,
+    /// How a failed call ended; null: it was answered or cancelled.
+    end: ?Ended = null,
     /// Nanoseconds from the send to the first body bytes, and to the first delta of text,
     /// thinking, a signature or tool arguments.
     first_frame_ns: u64 = 0,
     first_data_ns: u64 = 0,
+};
+
+/// The end of a failed call: its class and what its series of retries spent.
+pub const Ended = struct {
+    class: types.FailClass,
+    /// The retries the series spent.
+    tried: u32 = 0,
+    /// A retryable series (transient or auth) stopped on its budget: its count, its span or a
+    /// retry-after over the cap. False for a usage limit or a wrong request (one request) and
+    /// for a login with no renewal strategy.
+    exhausted: bool = false,
+    /// The last failure's retry-after in milliseconds; 0: none.
+    wait_ms: u32 = 0,
+    /// A usage limit's reset in Unix milliseconds; 0: unknown.
+    reset_ms: i64 = 0,
 };
 
 pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocator.Error ||
@@ -492,7 +509,7 @@ pub fn call(
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
     if (login_failure) |message| {
         outcome.failed = true;
-        sink.send(.{ .@"error" = .{ .class = .fatal, .message = message } });
+        sink.send(.{ .@"error" = .{ .class = .permanent, .message = message } });
         outcome.total_ns = elapsed(io, start);
         return outcome;
     }
@@ -528,7 +545,7 @@ pub fn call(
             .done => break,
             .failure => |failure| {
                 const retries_used = outcome.attempts - 1 - @intFromBool(outcome.renewed);
-                if (failure.class == .auth_renew and renew_left and !outcome.renewed) {
+                if (failure.class == .auth and renew_left and !outcome.renewed) {
                     if (options.login) |login| {
                         renew_left = false;
                         const buffer = &secret_buffers[1];
@@ -541,7 +558,7 @@ pub fn call(
                 }
                 // A login without a renewal strategy (a plugin provider) gets no retry.
                 const may_retry = options.login != null or descriptor.auth != .subscription;
-                if (failure.class == .retryable and may_retry) {
+                if (failure.class == .transient and may_retry) {
                     if (retries_used < options.retry_max) {
                         // A cancel ends the wait at once; the next pass sends the stop.
                         try abort.wait_ms(io, backoff_ms(options, retries_used + 1));
@@ -549,8 +566,8 @@ pub fn call(
                     }
                 }
                 outcome.failed = true;
-                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth_renew)
-                    .fatal
+                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth)
+                    .permanent
                 else
                     failure.class, .message = failure.message } });
                 break;
@@ -705,7 +722,7 @@ fn attempt(
         if (abort.is_set()) return cancel_early(sink, outcome);
         var failure = try adapter.failure_of(arena, status, text, descriptor.auth);
         if (descriptor.quirks.login_refusal_text and try adapter.refuses_login(arena, text)) {
-            failure.class = .auth_renew;
+            failure.class = .auth;
         }
         return .{ .failure = failure };
     }
@@ -727,7 +744,7 @@ fn attempt(
                 const cause = response.bodyErr() orelse error.ReadFailed;
                 if (forwarded == 0) return transport_failure(arena, "read", cause);
                 sink.send(.{ .@"error" = .{
-                    .class = .fatal,
+                    .class = .permanent,
                     .message = "the connection failed during the stream",
                 } });
                 outcome.failed = true;
@@ -789,6 +806,8 @@ fn is_delta(event: Event) bool {
         .usage,
         .stop,
         .@"error",
+        .retry_start,
+        .retry_end,
         => false,
     };
 }
@@ -1163,7 +1182,7 @@ fn transport_failure(
     err: TransportError,
 ) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
-        .class = .retryable,
+        .class = .transient,
         .message = try arena.print("transport failure ({s}): {t}", .{ step, err }),
     } };
 }

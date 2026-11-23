@@ -12,6 +12,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const settings_layers = @import("../settings/layers.zig");
 const payload_module = @import("../agent/payload.zig");
+const provider_types = @import("../providers/types.zig");
 
 pub const Output = union(enum) {
     /// An agent message starts.
@@ -43,6 +44,11 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// The provider call waits, then sends the failed request again; the turn goes on. The
+    /// text is valid until the next call.
+    retry_start: provider_types.Retry,
+    /// The provider call's series of retries ended. The text is valid until the next call.
+    retry_end: provider_types.RetryEnd,
 };
 
 pub const ToolStart = struct {
