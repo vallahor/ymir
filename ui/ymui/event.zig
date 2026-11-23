@@ -129,10 +129,13 @@ pub const Compose = struct {
     cursor: u32 = 0,
 };
 
-/// A file dropped on the window: its path, at a point of the window.
+/// A file dropped or picked, or bytes from an image on the clipboard.
 pub const Drop = struct {
     path: Span,
     position: Point,
+    source: Source = .pointer,
+
+    pub const Source = enum(u8) { pointer, file_picker, clipboard_image };
 };
 
 /// A size in the renderer's unit.
@@ -268,11 +271,12 @@ pub const EventList = struct {
                 "compose {f} at {d}",
                 .{ std.json.fmt(list.text(compose.text), .{}), compose.cursor },
             ),
-            .drop => |drop| try w.print("drop {f} at {d},{d}", .{
-                std.json.fmt(list.text(drop.path), .{}),
-                drop.position.x,
-                drop.position.y,
-            }),
+            .drop => |drop| switch (drop.source) {
+                .pointer, .file_picker => try w.print("drop {f} at {d},{d}", .{
+                    std.json.fmt(list.text(drop.path), .{}), drop.position.x, drop.position.y,
+                }),
+                .clipboard_image => try w.print("paste image ({d} bytes)", .{drop.path.len}),
+            },
             .resize => |size| try w.print("resize {d}x{d}", .{ size.width, size.height }),
             .focus_gained => try w.writeAll("focus_gained"),
             .focus_lost => try w.writeAll("focus_lost"),

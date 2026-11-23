@@ -727,8 +727,9 @@ const Runner = struct {
             );
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
+        const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            export_request != null;
+            export_request != null or image_opened;
         try runner.perform();
         return busy;
     }
@@ -794,6 +795,19 @@ const Runner = struct {
         request: []const u8 = "",
     };
 
+    fn log_prompt(runner: *Runner, body: []const u8, steer: bool) !Asked {
+        const arena = runner.arena_state.allocator();
+        const input = try runner.app.composer.input_for(arena, body);
+        const line = try arena.print("{f}", .{std.json.fmt(.{
+            .type = "prompt",
+            .message = input.text,
+            .images = input.images,
+            .streamingBehavior = if (steer) @as(?[]const u8, "steer") else null,
+        }, .{ .emit_null_optional_fields = false })});
+        try runner.log_sent(.prompt, line);
+        return .{ .command = .prompt };
+    }
+
     /// Logs the frame's intent as the agent command it stands for. Null: it sends none.
     fn log_intent(runner: *Runner) !Asked {
         const arena = runner.arena_state.allocator();
@@ -811,13 +825,10 @@ const Runner = struct {
                     try runner.log_sent(.bash, line);
                     return .{ .command = .bash };
                 }
+                if (app.composer.editing != .none) return .{};
                 const steer = app.turn_running() and app.intent.submit == .steer;
-                const line = try arena.print("{{\"type\":\"prompt\",\"message\":{f}{s}}}", .{
-                    std.json.fmt(try app.composer.send_text(arena), .{}),
-                    if (steer) ",\"streamingBehavior\":\"steer\"" else "",
-                });
-                try runner.log_sent(.prompt, line);
-                return .{ .command = .prompt };
+                if (app.turn_running() and !steer) return .{};
+                return runner.log_prompt(typed, steer);
             },
             .interrupt => {
                 if (app.current() == null) return .{};
@@ -866,7 +877,13 @@ const Runner = struct {
             },
             // The agent cannot hand one steer back: it gives back all of them.
             .queue_action => |action| {
-                if (action.source != .remote or action.kind == .send) return .{};
+                if (action.source == .local) {
+                    if (action.kind != .send or app.composer.editing != .none) return .{};
+                    const queue = app.local_queue() orelse return .{};
+                    const index = queue.find(action.key) orelse return .{};
+                    return runner.log_prompt(queue.text(index), app.turn_running());
+                }
+                if (action.kind == .send) return .{};
                 if (app.current() == null) return .{};
                 try runner.log_sent(.clear_queue, "{\"type\":\"clear_queue\"}");
                 return .{ .command = .clear_queue };
@@ -891,7 +908,18 @@ const Runner = struct {
     fn take_back(runner: *Runner, action: @FieldType(ymir_app.app.Intent, "queue_action")) !void {
         const app = runner.app;
         const session = app.current() orelse return;
-        if (action.source != .remote or action.kind == .send) return;
+        if (app.composer.editing != .none) return;
+        if (action.source == .local) {
+            const queue = app.local_queue() orelse return;
+            const index = queue.find(action.key) orelse return;
+            switch (action.kind) {
+                .edit => try ymir_app.queue_link.edit_local(app, queue, index),
+                .remove, .send => queue.remove(index, .local),
+                .back, .cancel_edit => {},
+            }
+            return;
+        }
+        if (action.kind == .send) return;
         const q = &app.pending;
         const i = q.find(action.key) orelse return;
         const body = q.text(i);
@@ -962,7 +990,14 @@ const Runner = struct {
                 try runner.open_session(session, .existing);
             },
             .create => try runner.new_session(),
-            .submit => {
+            .submit => |mode| {
+                if (app.composer.editing != .none) return ymir_app.queue_link.save_local(app);
+                if (app.turn_running() and mode == .queue and asked.command == null and
+                    std.mem.trim(u8, app.composer.text(), " \t\r\n").len != 0)
+                {
+                    const session = app.current() orelse return;
+                    return ymir_app.queue_link.enqueue(app, session);
+                }
                 if (asked.command == null) return;
                 if (runner.scripted_current()) |open| try runner.start_session(open);
                 if (asked.command == .bash) app.set_shell_item("headless-command");
@@ -1762,10 +1797,16 @@ const Runner = struct {
             .fake_model => |model| try runner.fake_model(model.provider, model.model),
             .drop => |range| {
                 const spans = runner.script.spans.items[range.start..][0..range.len];
-                const center: Point = .{ .x = runner.width / 2, .y = runner.height / 2 };
+                const center = try ymui.testing.Testing.center_of(runner.ctx, "prompt");
                 for (spans) |span| {
-                    const list = &runner.screen.event_list;
-                    const path = try list.append_text(runner.gpa, runner.text(span));
+                    const source = runner.text(span);
+                    const prefix = "testdata/headless/";
+                    const file = if (std.mem.startsWith(u8, source, prefix)) fixture: {
+                        const folder = std.fs.path.dirname(runner.options.script) orelse ".";
+                        const relative = source[prefix.len..];
+                        break :fixture try std.fs.path.join(runner.scratch(), &.{ folder, relative });
+                    } else source;
+                    const path = try runner.screen.event_list.append_text(runner.gpa, file);
                     try runner.push(.{ .drop = .{ .path = path, .position = center } });
                 }
                 try runner.settle();
@@ -1900,6 +1941,7 @@ pub fn run(
     const ctx = try ymui.Context.create(gpa, context_options);
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
+    app.composer.image_io = io;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks;
     app.view.rich_export_enabled = true;
     defer app.deinit();

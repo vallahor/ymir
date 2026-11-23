@@ -10,7 +10,7 @@ const Icon = ymui.command.Icon;
 const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
-pub const Action = enum { none, model, access, send, steer, stop };
+pub const Action = enum { none, model, access, send, steer, stop, pick_files };
 pub const Submission = enum(u8) {
     empty,
     missing_command,
@@ -91,6 +91,7 @@ pub fn draw(
     width: f32,
     submission: Submission,
     recalled: bool,
+    attach_open: ?*bool,
 ) Error!Action {
     const d = diameter(&ctx.metrics);
     const pixels = ctx.metrics.unit == .pixel;
@@ -118,9 +119,16 @@ pub fn draw(
         .has_text = submission != .empty and submission != .stop,
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    if (try ymui.view.begin(ctx, @src(), key ^ state_key)) {
+    const attach_key: u64 = @intFromBool(attach_open != null);
+    if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ (attach_key << 8))) {
         defer ymui.view.end(ctx);
-        _ = try control(ctx, .attach, .paperclip, "", d, false, "Attachments are unavailable");
+        if (attach_open) |open| {
+            if (try control(ctx, .attach, .plus, "", d, true, "Add attachments") != null) {
+                open.* = !open.*;
+            }
+        } else {
+            _ = try control(ctx, .attach, .paperclip, "", d, false, "Attachments are unavailable");
+        }
         const mode = status.access_label();
         var access_buffer: [64]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
@@ -169,8 +177,19 @@ pub fn draw(
             }
         }
     }
+    if (attach_open) |open| {
+        const anchor = try control_id(ctx, .attach);
+        const result = try ymui.menu(ctx, @src(), anchor, open, &.{
+            .{ .label = "Attach files…" },
+        }, .{ .side = .above });
+        if (result.picked != null) action = .pick_files;
+    }
     ymui.row_end(ctx);
     return action;
+}
+
+fn control_id(ctx: *Context, which: Control) Error!ymui.Id {
+    return ctx.make_id(@src(), .{ .number = @backingInt(which) });
 }
 
 fn control(
@@ -182,7 +201,7 @@ fn control(
     enabled: bool,
     tip: []const u8,
 ) Error!?ymui.event.Modifiers {
-    const id = try ctx.make_id(@src(), .{ .number = @backingInt(which) });
+    const id = try control_id(ctx, which);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
     // Attach and mic have a hover surface, but no click action yet. Do not take the press.
     const hovered = switch (which) {
