@@ -102,7 +102,10 @@ local cases = {}
 local tree = {}
 -- The cases each filter selects: a filter that selects none stops the run.
 local selected = {}
-local function add(set, name, code, kind)
+-- opts: kind ("description"), want (texts each arm's text must hold), child ({ marker, evidence }: a logged
+-- request whose first user message holds marker must hold evidence) and wire ({ [n] = method }: a wire call with
+-- the session after call n).
+local function add(set, name, code, opts)
   local id = set .. "/" .. name
   local keep = #filters == 0
   for i, f in ipairs(filters) do
@@ -113,7 +116,9 @@ local function add(set, name, code, kind)
   end
   if keep then
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
-    cases[#cases + 1] = { set = set, name = name, code = code, kind = kind }
+    opts = opts or {}
+    cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
+      wire = opts.wire }
   end
 end
 local function lines_of(file)
@@ -146,7 +151,33 @@ add("harness", "query_where", 'local r = query{from="runs", where={state="runnin
 add("harness", "store_load", { 'store("parity", {n = 7, s = "seven"})\ntext("stored")',
   'local v = load("parity")\ntext(type(v))\ntext(tostring(v and v.n) .. " " .. tostring(v and v.s))' })
 -- The text of this case is the codemode tool's description in the first request of a main session, not a result.
-add("harness", "description_main", 'text("x")', "description")
+add("harness", "description_main", 'text("x")', { kind = "description" })
+-- Scenarios: several calls of one session, with the state each arm must show next to the text comparison.
+add("harness", "scout_clone", {
+  'local r = tools.scout{path = "src", queries = {{id = "h", op = "occurrences", pattern = "parse_args"}}}\n' ..
+    'text(r)\nstore("sid", tostring(r):match("s%d+%-%w+"))',
+  'local r = start{task = "parity clone child", name = "parity clone child", scout = {{clone = load("sid")}}}\n' ..
+    'text(r.text)' },
+  { child = { "parity clone child", "count += 1" } })
+add("harness", "start_worktree", {
+  'local r = start{task = "parity worktree child", name = "parity worktree child", scout_skip = "parity check"}\n' ..
+    'text(r.text)',
+  'text(tools.bash{command = "git worktree list --porcelain | grep -c ^worktree"})' }, { want = { "\n2" } })
+add("harness", "plan_fan_out", {
+  'local r = plan{title = "parity fan", steps = {{title = "a", task = "task a", scout_skip = "parity"},\n' ..
+    '  {title = "b", task = "task b", scout_skip = "parity"},\n' ..
+    '  {title = "c", task = "task c", needs = {1}, scout_skip = "parity"},\n  {title = "d", task = "task d"}}}\n' ..
+    'text(r.text)',
+  'text(query{from = "steps", select = {"n", "title", "state"}}.text)' })
+add("harness", "outcome_barrier", {
+  'tools.bash({command = "exit 3"}, {structured = true})\ntools.bash{command = "echo after > after.txt"}\n' ..
+    'tools.bash{command = "echo c >> cleanup.txt", always = true}',
+  'text(tools.bash{command = "ls after.txt cleanup.txt 2>&1; wc -l < cleanup.txt"})' },
+  { want = { "No such file", "cleanup.txt" } })
+add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text(tools.bash{command = "test -f \'" ..\n' ..
+  '  r.log .. "\' && echo log-exists"}) end', { want = { "log-exists" } })
+add("harness", "fold_load", { 'store("fold", {n = 3})\ntext("stored")',
+  'local v = load("fold")\ntext(tostring(v and v.n))' }, { wire = { [1] = "context/compact" }, want = { "\n3" } })
 -- The registry set: the generated cases (tools/codemode_cases.lua writes the file from the reference's registry).
 local CASES_FILE = "tools/codemode_cases.jsonl"
 if fs.exists(CASES_FILE) then
@@ -274,6 +305,23 @@ local function description_text(log)
   return nil, "no request has the codemode tool"
 end
 
+-- Whether a logged request whose first user message holds `marker` holds `evidence`.
+local function child_holds(log, marker, evidence)
+  for line in (fs.read(log) or ""):gmatch("[^\n]+") do
+    local ok, body = pcall(json.decode, line)
+    if ok and type(body) == "table" and type(body.messages) == "table" then
+      for _, m in ipairs(body.messages) do
+        if type(m) == "table" and m.role == "user" then
+          local t = content_text(m.content) or ""
+          if t:find(marker, 1, true) and line:find(evidence, 1, true) then return true end
+          break
+        end
+      end
+    end
+  end
+  return false
+end
+
 -- The user text of call `i`: the fake provider's rule for that call matches it and no other call's text.
 local function mark(i)
   return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
@@ -372,6 +420,7 @@ local function run_arm(bin, case, dir)
         return nil, ("no turn.completed for call %d in %d s%s"):format(n, TURN_MS // 1000,
           asked and (" (the server asked " .. asked .. ")") or "")
       end
+      if case.wire and case.wire[n] then call(case.wire[n], { session = session }) end
     end
     -- The codemode items in order; an item that completes again replaces its earlier state.
     local items, slot = {}, {}
@@ -390,7 +439,7 @@ local function run_arm(bin, case, dir)
     if case.kind == "description" then
       local text, missing = description_text(log)
       if not text then return nil, missing end
-      return { text = normal(text, { repo }), is_error = false }
+      return { text = normal(text, { repo }), is_error = false, failed = {} }
     end
     local texts, missing = provider_texts(log)
     if not texts then return nil, missing end
@@ -404,8 +453,16 @@ local function run_arm(bin, case, dir)
       parts[#parts + 1] = texts[k]
       if #codes > 1 then parts[#parts + 1] = "\n" end
     end
-    local text = table.concat(parts)
-    return { text = normal(text, { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) }), is_error = is_error }
+    local text = normal(table.concat(parts), { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) })
+    -- The state assertions of the case on this arm: each one that fails is a line.
+    local failed = {}
+    for _, w in ipairs(case.want or {}) do
+      if not text:find(w, 1, true) then failed[#failed + 1] = ("the text has no %q"):format(w) end
+    end
+    if case.child and not child_holds(log, case.child[1], case.child[2]) then
+      failed[#failed + 1] = ("no request of the child %q holds %q"):format(case.child[1], case.child[2])
+    end
+    return { text = text, is_error = is_error, failed = failed }
   end)
   stop()
   if not ok then return nil, tostring(result) end
@@ -579,6 +636,15 @@ for index, case in ipairs(cases) do
       else
         count.differs = count.differs + 1
         bad = bad + 1
+      end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif #got.ref.failed + #got.zig.failed > 0 then
+      count.differs = count.differs + 1
+      bad = bad + 1
+      print(("differs  %s: a state assertion failed%s"):format(id, at and (", first text difference at byte " .. at) or ""))
+      for _, arm in ipairs({ "ref", "zig" }) do
+        for _, f in ipairs(got[arm].failed) do print(("  %s: %s"):format(arm, f)) end
       end
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
