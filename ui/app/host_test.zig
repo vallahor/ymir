@@ -296,8 +296,12 @@ test "app: settings/schema of a real host has every key of the status settings, 
             .boolean => .boolean,
         };
         try testing.expectEqual(wanted, entry.type);
-        // The palette writes at the session layer.
-        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, .session) != null);
+        const layer: wire.SettingLayer = switch (setting.scope) {
+            .session => .session,
+            .project => .project,
+            .global => .global,
+        };
+        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, layer) != null);
     }
 }
 
