@@ -2443,7 +2443,7 @@ pub fn run(
     }
     if (app.current() == null) {
         if (runner.real) |real| {
-            try link.load_project_access(
+            try link.load_project_draft(
                 &app,
                 real.client,
                 runner.arena_state.allocator(),

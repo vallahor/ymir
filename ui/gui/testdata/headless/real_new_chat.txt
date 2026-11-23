@@ -1,9 +1,9 @@
 # real --text PONG
-# The project has no session until the first send. Use the real host for both mode reads.
+# The host has no session until the first send. Save the launch choices to the project.
 size 1400 900
 wait "Open a session, or press n for a new one"
 expect "Auto · sandbox ▾"
-expect-not "Select model ▾"
+expect "Select model ▾"
 expect-not "Open a main session to change its settings"
 key cmd+,
 wait "Search settings"
@@ -14,12 +14,24 @@ wait "=Ask"
 click "=Ask"
 wait "Ask · sandbox ▾"
 expect "Open a session, or press n for a new one"
-expect-not "Select model ▾"
-type "First prompt with project mode"
+click "Select model ▾"
+wait "=m"
+type "fake m"
+key enter
+wait "=m ▾"
+click "=m ▾"
+wait "=adaptive"
+click "=adaptive"
+wait "m · adaptive · Project ▾"
+key escape
+expect "Open a session, or press n for a new one"
+type "First prompt with project settings"
 key enter
 wait "=PONG" 20000
 idle 30000
-expect "=First prompt with project mode"
+expect "=First prompt with project settings"
 expect "Ask · sandbox ▾"
+# The session owns the Thinking choice; the project source is no longer shown.
+expect "=m · adaptive ▾"
 expect-not "Open a session, or press n for a new one"
 quit

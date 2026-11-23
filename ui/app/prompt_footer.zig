@@ -111,7 +111,6 @@ pub fn draw(
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
     const name = status.model_chip_name();
-    const show_model = !pixels or !project_draft;
     const key = view_key.hash(.{ .composer = .{
         .width = width,
         .model = name,
@@ -122,7 +121,7 @@ pub fn draw(
         .has_text = submission != .empty and submission != .stop,
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    const controls_key: u64 = (@as(u64, @intFromBool(show_model)) << 9) |
+    const controls_key = (@as(u64, @intFromBool(project_draft)) << 9) |
         (@as(u64, @intFromBool(attach_open != null)) << 8);
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
         defer ymui.view.end(ctx);
@@ -150,12 +149,8 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
-        if (show_model) {
-            if (pixels) try gap(ctx, .attach_model, scale);
-            if (try control(ctx, .model, .none, model, widths.model, true, "") != null) {
-                action = .model;
-            }
-        }
+        if (pixels) try gap(ctx, .attach_model, scale);
+        if (try control(ctx, .model, .none, model, widths.model, true, "") != null) action = .model;
         if (pixels and (recalled or submission == .queue)) {
             // The hint can shrink to nothing. It must not push either chip or the send target.
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
