@@ -79,7 +79,9 @@ const Screen = struct {
             .width = .{ .fixed = 4 },
             .height = .{ .fixed = 1 },
         });
-        try ctx.open(try ctx.make_id(@src(), .none), box, .{ .image = screen.image });
+        try ctx.open(try ctx.make_id(@src(), .none), box, .{
+            .image = .{ .payload = screen.image },
+        });
         ctx.close();
     }
 };
@@ -116,4 +118,90 @@ test "gui image_store: paint a registered PNG crop through the Clay clip" {
         .images = .{ .store = &store, .gpa = gpa },
     }, .{ .logical = logical }, .{});
     try std.testing.expectEqual([4][4]u8{ GREEN, GREEN, BLUE, EMPTY }, target.row);
+}
+
+// One grayscale pixel, with a zero DC difference and no AC coefficients.
+const JPEG = "\xff\xd8\xff\xdb\x00\x43\x00" ++
+    @as([64]u8, @splat(1)) ++
+    "\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00" ++
+    "\xff\xc4\x00\x26\x00\x01" ++ @as([16]u8, @splat(0)) ++
+    "\x10\x01" ++ @as([16]u8, @splat(0)) ++
+    "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x3f\xff\xd9";
+
+test "gui image_store: JPEG decodes to opaque RGBA" {
+    var store: ImageStore = .init(.{});
+    defer store.deinit(gpa);
+    const id = try store.register(gpa, JPEG);
+    const view = store.resolve(gpa, id).?;
+    try std.testing.expectEqual(ImageStore.Dimensions{ .width = 1, .height = 1 }, view.dimensions);
+    try std.testing.expectEqualSlices(u8, &.{ 128, 128, 128, 255 }, view.texture.rgba);
+}
+
+const NativeProbe = struct {
+    destroyed: bool = false,
+
+    fn destroy(handle: *anyopaque) void {
+        const probe: *NativeProbe = @ptrCast(@alignCast(handle));
+        std.debug.assert(!probe.destroyed);
+        probe.destroyed = true;
+    }
+};
+
+test "gui image_store: a cache hit refreshes the least recently used texture order" {
+    // Two 12-byte textures fit. Touch the first so the second must be evicted.
+    var encoded = try sample_png();
+    defer encoded.deinit();
+    var first: NativeProbe = .{};
+    var second: NativeProbe = .{};
+    var store: ImageStore = .init(.{ .texture_bytes_max = 24 });
+    defer store.deinit(gpa);
+    const a = try store.register(gpa, encoded.written());
+    const b = try store.register(gpa, encoded.written());
+    store.promote(gpa, a, .{ .handle = &first, .destroy = NativeProbe.destroy });
+    store.promote(gpa, b, .{ .handle = &second, .destroy = NativeProbe.destroy });
+    const hit = store.resolve(gpa, a).?.texture;
+    try std.testing.expectEqual(@as(*anyopaque, &first), hit.native.handle);
+    _ = try store.register(gpa, encoded.written());
+    try std.testing.expectEqual(24, store.texture_bytes);
+    try std.testing.expect(!first.destroyed);
+    try std.testing.expect(second.destroyed);
+    try std.testing.expect(store.info(b).? == .ready);
+    const reloaded = store.resolve(gpa, b).?.texture.rgba;
+    try std.testing.expectEqualSlices(u8, &(RED ++ GREEN ++ BLUE), reloaded);
+    try std.testing.expect(first.destroyed);
+    try std.testing.expectEqual(24, store.texture_bytes);
+}
+
+test "gui image_store: a corrupt PNG is a persistent failed id" {
+    var store: ImageStore = .init(.{});
+    defer store.deinit(gpa);
+    const id = try store.register(gpa, "\x89PNG\r\n\x1a\ntruncated");
+    try std.testing.expectEqual(.decode, store.info(id).?.failed);
+    try std.testing.expectEqual(null, store.resolve(gpa, id));
+    try std.testing.expectEqual(.decode, store.info(id).?.failed);
+    try std.testing.expectEqual(0, store.texture_bytes);
+}
+
+test "gui image_store: bound the dimensions and encoded and decoded bytes" {
+    var encoded = try sample_png();
+    defer encoded.deinit();
+    const Cases = struct { limits: ImageStore.Limits, failure: ImageStore.Failure };
+    const cases = [_]Cases{
+        .{ .limits = .{ .width_max = 2 }, .failure = .dimension_limit },
+        .{ .limits = .{ .height_max = 0 }, .failure = .dimension_limit },
+        .{ .limits = .{ .encoded_bytes_max = 8 }, .failure = .encoded_limit },
+        .{ .limits = .{ .decoded_bytes_max = 11 }, .failure = .decoded_limit },
+        .{ .limits = .{ .texture_bytes_max = 11 }, .failure = .decoded_limit },
+    };
+    for (cases) |case| {
+        var store: ImageStore = .init(case.limits);
+        defer store.deinit(gpa);
+        const id = try store.register(gpa, encoded.written());
+        try std.testing.expectEqual(case.failure, store.info(id).?.failed);
+        try std.testing.expectEqual(null, store.resolve(gpa, id));
+        try std.testing.expectEqual(0, store.texture_bytes);
+    }
+    var store: ImageStore = .init(.{ .registered_bytes_max = 8 });
+    defer store.deinit(gpa);
+    try std.testing.expectError(error.EncodedStorageFull, store.register(gpa, encoded.written()));
 }
