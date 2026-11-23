@@ -3,8 +3,13 @@
 --
 --   ymir-server script tools/parity_ledger.lua [BIN] [--scope AREA,...] [--test-log FILE]
 --
--- --test-log FILE checks one `zig build test --summary all` log. A skip is not a pass.
--- Supply a skip-free run for the mapped tests; report platform blocks separately.
+-- --test-log FILE checks every mapped and verified test in scope (all areas by default).
+-- Run the matching compiled Zig test binary with stderr redirected to FILE; require exit 0.
+-- Its non-TTY output lists "N/M module.test.name...OK" and ends with "All M tests passed.".
+-- Module components match the end of the repo path (policy.check -> policy/check.zig).
+-- Alternatively supply one clean build summary with "PASS<TAB>repo/path.zig:decoded test name"
+-- records from that run. A summary alone does not identify tests. Do not combine runs.
+-- Every verified row must cite a commit: a standalone 7-40 digit hex SHA.
 -- BIN (the binary path that `zig build parity_ledger` passes) is not used.
 -- Run it from the repository root. It reads docs/parity/ledger*.tsv (the ledger) and
 -- docs/parity/discovered*.tsv (the reference cases found from the reference runners). Each file
@@ -15,7 +20,7 @@
 -- - area: one of AREAS below.
 -- - id: the reference case, "<package>/<test>[/<row>]"; unique over all ledger files.
 -- - zig_test: "<file>:<test name>[#case]", several joined by " ; "; each must name a test in that
---   file. Required for mapped and verified.
+--   file. Only the two golden runners with case lists below support #case. Required for mapped and verified.
 -- - status: one of STATUSES below. evidence is required for verified, differs, blocked and
 --   excluded: the commit and log, the decision, the platform, or the reason.
 --
@@ -79,10 +84,34 @@ end
 
 -- Do not infer test identities from a count of skips. A log with no test count (cached
 -- steps only), more than one summary, or any skipped or failed test is not a clean run.
+local passed, runner_passed = {}, {}
 if test_log then
   local data = fs.read(test_log)
-  local count = 0
+  local count, records, trailers = 0, 0, 0
+  local total
   for line in (data or ""):gmatch("[^\r\n]+") do
+    local index, size, result = line:match("^(%d+)/(%d+) (.*)$")
+    if index then
+      records = records + 1
+      total = total or tonumber(size)
+      if tonumber(index) ~= records or tonumber(size) ~= total or trailers > 0 or
+          not result:match("%.%.%.OK$") then
+        problem(test_log .. ": not a complete passing runner record: " .. line)
+      end
+      -- Unnamed declarations (module.test_0) also count towards the total.
+      local module, name = result:match("^([%w_.-]+)%.test%.(.-)%.%.%.OK$")
+      if module then runner_passed[module:gsub("%.", "/") .. ".zig:" .. name] = true end
+    elseif line:match("^All %d+ tests passed%.$") then
+      trailers = trailers + 1
+      if tonumber(line:match("%d+")) ~= records or records ~= total then
+        problem(test_log .. ": incomplete test binary output")
+      end
+    elseif line:match("^%d+ passed;") or line:match("^%d+ tests leaked memory%.") or
+        line:match("^%d+ errors were logged%.") then
+      problem(test_log .. ": " .. line)
+    end
+    local ref = line:match("^PASS\t(.+)$")
+    if ref then passed[ref] = true end
     if line:match("^Build Summary:") then
       count = count + 1
       local ok, steps, ran, total = line:match(
@@ -92,7 +121,11 @@ if test_log then
       end
     end
   end
-  if count ~= 1 then problem(test_log .. ": expected one build summary, got " .. count) end
+  if records > 0 or trailers > 0 then
+    if trailers ~= 1 or count ~= 0 or next(passed) then problem(test_log .. ": expected one test binary run") end
+  elseif count ~= 1 then
+    problem(test_log .. ": expected one build summary, got " .. count)
+  end
 end
 
 -- The rows of one TSV file, each a table of the seven fields.
@@ -137,11 +170,60 @@ local function has_test(file, name)
     local names = false
     if text then
       names = {}
-      for t in text:gmatch('\ntest "([^"]*)"') do names[t] = true end
+      for body in ("\n" .. text):gmatch('\ntest "([^\r\n]*)') do
+        local start, at = 1, 1
+        local parts = {}
+        while true do
+          local stop = body:find('["\\]', at)
+          if not stop then break end
+          parts[#parts + 1] = body:sub(start, stop - 1)
+          if body:sub(stop, stop) == '"' then
+            names[table.concat(parts)] = true
+            break
+          end
+          local escaped = body:sub(stop + 1, stop + 1)
+          parts[#parts + 1] = (escaped == '"' or escaped == '\\') and escaped or ('\\' .. escaped)
+          start, at = stop + 2, stop + 2
+        end
+      end
     end
     tests_of[file] = names
   end
   return tests_of[file] and tests_of[file][name] == true
+end
+
+-- These two tests iterate their embedded JSONL files. VM numbers nonempty records
+-- from one; text skips the tree header and identifies each remaining record by name.
+local GOLDEN = "server/src/codemode/testdata/"
+local lists = {
+  ["server/src/codemode/vm_golden_test.zig:codemode vm_golden: the recorded scripts give the recorded text and calls"] = "vm_golden.jsonl",
+  ["server/src/runner/codemode_text_golden_test.zig:codemode text golden: each case gives the recorded provider text and is_error"] = "codemode_text/golden.jsonl",
+}
+local cases = {}
+local function has_case(ref, case)
+  local list = lists[ref]
+  if not list then return false end
+  if not cases[list] then
+    local ids, n = {}, 0
+    for line in (fs.read(GOLDEN .. list) or ""):gmatch("[^\r\n]+") do
+      n = n + 1
+      if list == "vm_golden.jsonl" then
+        ids[tostring(n)] = true
+      elseif n > 1 then
+        local row = json.decode(line)
+        if row and row.name then ids[row.name] = true end
+      end
+    end
+    cases[list] = ids
+  end
+  return cases[list][case]
+end
+
+local function cites_commit(evidence)
+  for token in evidence:gmatch("[%w_]+") do
+    if #token >= 7 and #token <= 40 and token:match("^%x+$") then return true end
+  end
+  return false
 end
 
 local names = fs.list(DIR)
@@ -167,10 +249,21 @@ for _, name in ipairs(names) do
       if NEEDS_TEST[row.status] and row.zig_test == "" then
         problem(where .. ": " .. row.status .. " needs a Zig test")
       end
+      local check_run = test_log and NEEDS_TEST[row.status] and (not next(scope) or scope[row.area])
+      if row.status == "verified" and not cites_commit(row.evidence) then
+        problem(where .. ": verified evidence needs a commit")
+      end
       for ref in (row.zig_test .. " ; "):gmatch("(.-) ; ") do
         if ref ~= "" then
-          local file, test = ref:match("^([^:]+):(.+)$")
-          if test then test = test:gsub("#.*$", "") end
+          local base, case = ref:match("^([^#]+)#(.*)$")
+          if base and not has_case(base, case) then problem(where .. ": no Zig case " .. ref) end
+          base = base or ref
+          local file, test = base:match("^([^:]+):(.+)$")
+          if check_run and not passed[base] then
+            local tail = file
+            while tail and not runner_passed[tail .. ":" .. test] do tail = tail:match("^[^/]+/(.+)$") end
+            if not tail then problem(where .. ": not passed in log: " .. base) end
+          end
           if not file or not has_test(file, test) then
             problem(where .. ": no Zig test " .. ref)
           end

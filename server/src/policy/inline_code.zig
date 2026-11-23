@@ -36,8 +36,7 @@ pub const REFUSAL_TAIL = ". Nothing in this command ran: send its other parts ag
 pub const EDIT_FILES_FORM =
     "edit_files{glob=..., steps={{find=..., with=..., regex=true, kinds={\"code\"}}}}";
 
-/// The most commands of one walk: past it the bash parse locks the command line (one action
-/// per command at least).
+/// The command budget includes assignment-only commands that produce no bash action.
 const COMMANDS_MAX: u32 = bash.ACTIONS_MAX;
 /// The most texts one walk reads: the command line, `sh -c`, `eval`, `env -S`, `$(...)`,
 /// backticks and here-doc bodies.
@@ -143,6 +142,9 @@ pub fn refusal(arena: std.mem.Allocator, context: Context, command: []const u8) 
         if (try project_language(arena, context, interpreter)) continue;
         const why_line = try why_text(arena, why);
         return try std.mem.concat(arena, u8, &.{ REFUSAL_HEAD, why_line, REFUSAL_TAIL });
+    }
+    if (walker.overflow) {
+        return REFUSAL_HEAD ++ "the inline-code check exceeded its scan limit" ++ REFUSAL_TAIL;
     }
     return null;
 }
@@ -416,29 +418,63 @@ fn python_arguments(
         }
         if (std.mem.findAny(u8, arg, "$`*?") != null) return .python_dynamic_operand;
         if (std.mem.eql(u8, arg, "-")) return stdin_why;
-        const path = try real_path(arena, context, arg);
-        if (STDIN_PATHS.has(arg) or STDIN_PATHS.has(path)) return .python_stdin_path;
+        if (try is_stdin_path(arena, context, arg)) return .python_stdin_path;
         // The script: its arguments are not read.
         return null;
     }
     return stdin_why;
 }
 
-/// A word as a path: `~` and `$HOME` are the home, a relative path starts at the working
-/// folder, symlinks are resolved; a path that does not resolve stays lexical.
-fn real_path(arena: std.mem.Allocator, context: Context, word: []const u8) Error![]const u8 {
-    const word_trimmed = std.mem.trim(u8, word, " \t\r\n");
-    const lexical = try bash.resolve_path(
-        arena,
-        .{ .cwd = context.cwd, .home = context.home },
-        word_trimmed,
-    );
-    assert(lexical.len > 0 and lexical[0] == '/');
-    const real = std.Io.Dir.realPathFileAbsoluteAlloc(context.io, lexical, arena);
-    return real catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => lexical,
-    };
+const STDIN_LINKS_MAX = 40;
+
+/// Check the name before reading any link: the OS can map stdin to a pipe or an unrelated file.
+fn is_stdin_path(arena: std.mem.Allocator, context: Context, word: []const u8) Error!bool {
+    const operand = std.mem.trim(u8, word, " \t\r\n");
+    const base_context: bash.Context = .{ .cwd = context.cwd, .home = context.home };
+    const lexical = try bash.resolve_path(arena, base_context, operand);
+    if (STDIN_PATHS.has(operand) or STDIN_PATHS.has(lexical)) return true;
+    if (@import("builtin").os.tag == .windows) return false;
+
+    // Keep .. in the filesystem walk: a directory link before it can change its parent.
+    const path = if (std.fs.path.isAbsolutePosix(operand))
+        operand
+    else if (std.mem.startsWith(u8, operand, "~/"))
+        try std.fs.path.join(arena, &.{ context.home, operand[2..] })
+    else if (std.mem.eql(u8, operand, "~"))
+        context.home
+    else
+        try std.fs.path.join(arena, &.{ context.cwd, operand });
+    if (!std.fs.path.isAbsolutePosix(path)) return false;
+    var pending = path;
+    var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (0..STDIN_LINKS_MAX + 1) |links| {
+        if (pending.len > std.Io.Dir.max_path_bytes) return false;
+        var it = std.mem.tokenizeScalar(u8, pending, '/');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) continue;
+            const prefix = pending[0..it.index];
+            // A device cannot supply a directory component. Never inspect its link target.
+            if (std.mem.eql(u8, part, "stdin") or std.mem.eql(u8, part, "0")) {
+                const name = try std.fs.path.resolveAllocPosix(arena, &.{prefix});
+                if (STDIN_PATHS.has(name)) return it.rest().len == 0;
+            }
+            const link = std.Io.Dir.readLinkAbsolute(context.io, prefix, &target);
+            const len = link catch |err| switch (err) {
+                error.NotLink => continue,
+                else => return false,
+            };
+            if (links == STDIN_LINKS_MAX) return false;
+            const base = if (std.fs.path.isAbsolutePosix(target[0..len]))
+                "/"
+            else
+                std.fs.path.dirnamePosix(prefix).?;
+            pending = try std.fs.path.join(arena, &.{ base, target[0..len], it.rest() });
+            const normalized = try std.fs.path.resolveAllocPosix(arena, &.{pending});
+            if (STDIN_PATHS.has(normalized)) return true;
+            break;
+        } else return false;
+    }
+    unreachable;
 }
 
 /// Is the project at the working folder written in the interpreter's language? One of its
@@ -943,11 +979,15 @@ const Walk = struct {
     /// hold text the command gives.
     heredoc_files: std.ArrayList([]const u8) = .empty,
     walks: u32 = 0,
+    overflow: bool = false,
 
     fn walk(walker: *Walk, text: []const u8, depth: u32, loose: bool) Error!void {
         // Past the bash parse's depth, that parse locks the command: nothing to add here.
         if (depth >= bash.DEPTH_MAX) return;
-        if (walker.walks >= WALKS_MAX) return;
+        if (walker.walks >= WALKS_MAX) {
+            walker.overflow = true;
+            return;
+        }
         walker.walks += 1;
         const arena = walker.arena;
         const tokens = try lex(arena, text);
@@ -962,11 +1002,16 @@ const Walk = struct {
         var header: []const u8 = "";
         var index: usize = 0;
         while (index < tokens.len) : (index += 1) {
+            if (walker.overflow) return;
             const token = tokens[index];
             switch (token.op) {
                 .word => {
                     try walker.scan(text[token.start..token.end], depth, loose);
-                    if (words.items.len < bash.WORDS_MAX) try words.append(arena, token.word);
+                    if (words.items.len == bash.WORDS_MAX) {
+                        walker.overflow = true;
+                        return;
+                    }
+                    try words.append(arena, token.word);
                 },
                 .comment => try walker.scan(text[token.start..token.end], depth, true),
                 .body, .odd_body, .open_body => {
@@ -1056,9 +1101,19 @@ const Walk = struct {
     /// operand).
     fn command(walker: *Walk, words: []const []const u8, depth: u32, loose: bool) Error!bool {
         if (words.len == 0) return false;
-        if (walker.commands.items.len >= COMMANDS_MAX) return false;
+        if (walker.commands.items.len >= COMMANDS_MAX) {
+            walker.overflow = true;
+            return false;
+        }
         const head = try command_head(walker.arena, words);
-        if (head.split) |split| try walker.walk(split, depth + 1, loose);
+        if (head.split) |split| {
+            try walker.walk(split, depth + 1, loose);
+            // The nested walk can consume the last command slot.
+            if (walker.commands.items.len >= COMMANDS_MAX) {
+                walker.overflow = true;
+                return false;
+            }
+        }
         try walker.commands.append(walker.arena, .{
             .words = words,
             .at = @intCast(head.at),
@@ -1177,6 +1232,34 @@ fn expect_cases(cases: []const []const u8, cwd: []const u8, prefix: ?[]const u8)
             return error.TestUnexpectedRefusal;
         }
     }
+}
+
+// An inert interpreter name selects the policy walk. At the limit the whole input fits;
+// one more unit must not turn an incomplete walk into an allow decision.
+fn expect_walk_limit(prefix: []const u8, unit: []const u8, count: u32) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const context: Context = .{ .io = testing.io, .cwd = NO_PROJECT };
+    var input: std.ArrayList(u8) = .empty;
+    try input.appendSlice(arena, prefix);
+    for (0..count) |_| try input.appendSlice(arena, unit);
+    try testing.expectEqual(null, try refusal(arena, context, input.items));
+    try input.appendSlice(arena, unit);
+    try testing.expect((try refusal(arena, context, input.items)) != null);
+}
+
+test "inline code: walk limit for commands" {
+    try expect_walk_limit("# python\n", "X=1;", COMMANDS_MAX);
+}
+
+test "inline code: walk limit for nested texts" {
+    // Empty bodies count as walks without consuming the command budget.
+    try expect_walk_limit("# python\n", "b\\ash <<E\nE\n", WALKS_MAX - 1);
+}
+
+test "inline code: walk limit for words" {
+    try expect_walk_limit("echo python", " x", bash.WORDS_MAX - 2);
 }
 
 test "inline code: Ruby, Perl and Node scripts" {
@@ -1330,6 +1413,24 @@ test "inline code: Python" {
     }, NO_PROJECT, null);
     // Scope limits, not verdicts that these are safe.
     try expect_cases(&.{ "$PYTHON -c x", "wrapper python3 -c x" }, NO_PROJECT, null);
+}
+
+test "inline code: stdin path metadata" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const context: Context = .{ .io = testing.io, .cwd = root };
+    try tmp.dir.symLink(testing.io, "/proc/self/fd", "devices", .{ .is_directory = true });
+    try tmp.dir.symLink(testing.io, "./devices", "alias", .{ .is_directory = true });
+    try tmp.dir.symLink(testing.io, "cycle", "cycle", .{});
+    try testing.expect(try is_stdin_path(arena, context, "alias/0"));
+    try testing.expect(try is_stdin_path(arena, context, "/dev/./fd/../stdin"));
+    try testing.expect(!try is_stdin_path(arena, context, "alias/1"));
+    try testing.expect(!try is_stdin_path(arena, context, "cycle"));
 }
 
 test "inline code: the project's own language is allowed, up to the repository root" {
