@@ -1,7 +1,4 @@
-//! The app screen in a pseudo terminal: ymir-tui against a real host (`ymir_client.fixture`)
-//! with the fake provider. The test starts ymir-tui in its own session, with the pseudo
-//! terminal as its controlling terminal, as a shell does; it reads the screen through the
-//! terminal model of libghostty-vt.
+//! Drive the TUI in a pseudo terminal against a scripted wire peer.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,14 +10,11 @@ const tty_test = @import("tty_test.zig");
 const testing = std.testing;
 const posix = std.posix;
 const c = std.c;
-const Client = ymir_client.Client;
+const discover = ymir_client.discover;
 const wire = ymir_client.wire;
-const Fixture = ymir_client.fixture.Fixture;
 const Pty = tty_test.Pty;
 
 const TIMEOUT_MS = ymir_client.fixture.TIMEOUT_MS;
-const COLUMNS = 120;
-const ROWS = 40;
 const POLL_MS = 10;
 const POLLS_MAX = TIMEOUT_MS / POLL_MS;
 const READ_BYTES_MAX = 64 << 10;
@@ -28,17 +22,13 @@ const READ_BYTES_MAX = 64 << 10;
 const READS_MAX = 64;
 const TAIL_BYTES_MAX = 256;
 const PATH_BYTES_MAX = 1024;
-/// The messages a test client reads while it waits for one event.
-const MESSAGES_MAX = 1000;
 /// TIOCSCTTY: the std constants of macOS do not have it.
 const SET_CONTROLLING_TERMINAL: u32 = if (builtin.os.tag.isDarwin()) 0x20007461 else 0x540E;
-const LEAVE_ALTERNATE_SCREEN = "\x1b[?1049l";
 
 /// What SIGHUP does in ymir-tui: the default (the restore, then the end by the signal), or
 /// nothing, as under nohup, so the end of the terminal reaches the program as the end of its
 /// input.
 const Hangup = enum { default, ignored };
-const Folder = union(enum) { project: []const u8, missing: []const u8 };
 
 /// ymir-tui in its own session, with the pseudo terminal as its controlling terminal.
 const Tui = struct {
@@ -46,45 +36,42 @@ const Tui = struct {
     ended: bool = false,
     status: u32 = 0,
 
-    /// `tui_path`: the ymir-tui binary; it starts the server next to it when no host listens.
-    /// `state_dir`: its YMIR_STATE_DIR, where it looks for the host's socket.
-    fn start(pty: *const Pty, fixture: *const Fixture, tui_path: []const u8, state_dir: []const u8, hangup: Hangup) !Tui {
-        return start_in(pty, fixture, tui_path, state_dir, hangup, null);
-    }
-
-    /// `folder`: the argument FOLDER of ymir-tui; null: none, the project is the working folder.
-    fn start_in(
+    fn start(
         pty: *const Pty,
-        fixture: *const Fixture,
-        tui_path: []const u8,
+        root: []const u8,
+        project_path: []const u8,
         state_dir: []const u8,
         hangup: Hangup,
-        folder: ?Folder,
     ) !Tui {
+        const tui_path = test_options.ymir_tui;
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
         var tui_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const tui_len = try std.Io.Dir.cwd().realPathFile(testing.io, tui_path, &tui_buffer);
         var program_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const program = try std.mem.printSentinel(&program_buffer, "{s}", .{tui_buffer[0..tui_len]}, 0);
+        const program = try std.mem.printSentinel(
+            &program_buffer,
+            "{s}",
+            .{tui_buffer[0..tui_len]},
+            0,
+        );
         var project_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const arg = folder orelse Folder{ .project = fixture.project() };
-        const folder_path = if (arg == .project) arg.project else arg.missing;
-        const child_cwd = if (arg == .project) folder_path else fixture.project();
-        const project = try std.mem.printSentinel(&project_buffer, "{s}", .{child_cwd}, 0);
+        const project = try std.mem.printSentinel(&project_buffer, "{s}", .{project_path}, 0);
         var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const home = try std.mem.printSentinel(&home_buffer, "HOME={s}/h", .{fixture.root()}, 0);
+        const home = try std.mem.printSentinel(&home_buffer, "HOME={s}/h", .{root}, 0);
         var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const state = try std.mem.printSentinel(&state_buffer, "YMIR_STATE_DIR={s}", .{state_dir}, 0);
-        var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const folder_z = try std.mem.printSentinel(&folder_buffer, "{s}", .{folder_path}, 0);
         var tmp_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const tmp = try std.mem.printSentinel(&tmp_buffer, "TMPDIR={s}", .{fixture.root()}, 0);
+        const tmp = try std.mem.printSentinel(&tmp_buffer, "TMPDIR={s}", .{root}, 0);
         var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{state_dir});
-        const paths: []const []const u8 = &.{ folder_z, home["HOME=".len..], state_dir, socket, tmp["TMPDIR=".len..] };
-        try ymir_client.fixture.safe_root.require(testing.allocator, testing.io, .{ .root = fixture.root(), .project = project, .paths = paths });
-        const argv = [_:null]?[*:0]const u8{ program.ptr, if (folder != null) folder_z.ptr else null };
+        const paths: []const []const u8 = &.{ home["HOME=".len..], state_dir, socket };
+        try ymir_client.fixture.safe_root.require(testing.allocator, testing.io, .{
+            .root = root,
+            .project = project,
+            .paths = paths,
+        });
+        const argv = [_:null]?[*:0]const u8{program.ptr};
         // A host that ymir-tui starts ends with the test process too.
         var harness_buffer: [64]u8 = undefined;
         const harness = try std.mem.printSentinel(&harness_buffer, "{s}={d}", .{
@@ -176,7 +163,7 @@ const Screen = struct {
     tail_len: usize = 0,
 
     /// Reads what the program wrote into the model; it keeps the last bytes.
-    fn pump(screen: *Screen, master: posix.fd_t, stream: anytype) void {
+    fn pump(screen: *Screen, master: posix.fd_t, stream: *Stream) void {
         var chunk: [READ_BYTES_MAX]u8 = undefined;
         for (0..READS_MAX) |_| {
             const count = c.read(master, &chunk, chunk.len);
@@ -199,7 +186,13 @@ const Screen = struct {
     }
 
     /// Waits until the screen shows `needle`.
-    fn wait_for_text(screen: *Screen, stream: anytype, pty: *const Pty, tui: *Tui, needle: []const u8) !void {
+    fn wait_for_text(
+        screen: *Screen,
+        stream: *Stream,
+        pty: *const Pty,
+        tui: *Tui,
+        needle: []const u8,
+    ) !void {
         const gpa = testing.allocator;
         for (0..POLLS_MAX) |_| {
             screen.pump(pty.master, stream);
@@ -219,7 +212,7 @@ const Screen = struct {
     }
 
     /// Waits for the program's end; it reads the output while the master side is open.
-    fn wait_end(screen: *Screen, stream: anytype, pty: *const Pty, tui: *Tui) !void {
+    fn wait_end(screen: *Screen, stream: *Stream, pty: *const Pty, tui: *Tui) !void {
         for (0..POLLS_MAX) |_| {
             if (pty.master >= 0) screen.pump(pty.master, stream);
             if (tui.poll_end()) {
@@ -232,31 +225,279 @@ const Screen = struct {
     }
 };
 
-/// A one-based screen cell, as SGR mouse reports count.
-const Cell = struct { column: u32, row: u32 };
+const METHOD_TIMEOUT_MS = 5000;
+const SOCKET_SUFFIX = "/run/host/server.sock";
+const INIT =
+    \\{"protocol_version":1,"server_info":{"name":"test host","version":"1"},
+    \\ "client":{"id":"c","level":"drive"},"host":{"id":"h"},"capabilities":{"methods":[
+    \\ "project/sessions","session/subscribe","session/read","turn/start","turn/interrupt",
+    \\ "settings/read","settings/write","model/list","session/stats"
+;
+const SNAPSHOT =
+    \\{"last_seq":6,"snapshot":{"snapshot_seq":6,
+    \\ "session":{"id":"s","title":"Demo","status":"idle","last_seq":6},"items":[
+    \\ {"id":"u","kind":"user_message","status":"completed","data":{"text":"hello\u0020
+    \\The chat leaves its last column free and keeps each word on the same l
+    \\ine when the word fits on the next line."}},
+    \\ {"id":"a","kind":"agent_message","status":"completed","data":{"text":"
+    \\**Bold** and `code`. This reply has several words so the screen space stops a\u0020
+    \\time**line** at a space and starts again under the label.\n
+    \\12345678901234567890123456789012345678901234567890123456789012345678901234567890
+    \\1234567890123456789012345678901234567890end\n```zig\nconst x = 1;\n```"}},
+    \\ {"id":"t","kind":"tool_call","status":"completed","data":{"tool":"read","args":{"path":"
+    \\src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghija
+    \\bcdefghijabcdefghijabcdefghijabcdefghij.zig"}}},
+    \\ {"id":"b","kind":"tool_call","status":"completed",
+    \\  "data":{"tool":"bash","args":{"command":"zig build test\necho not shown"}}},
+    \\ {"id":"f","kind":"tool_call","status":"failed","data":{"tool":"edit"}},
+    \\ {"id":"n","kind":"notice","status":"completed","data":{"text":"All done"}}]}}
+;
+const SETTINGS =
+    \\{"settings":[{"key":"model","value":"fake/alpha"},{"key":"thinking","value":"medium"},
+    \\ {"key":"mode","value":"ask"}]}
+;
+const SESSION =
+    \\{"session":{"id":"s","title":"Demo","status":"idle","last_seq":6},
+    \\ "settings":[{"key":"model","value":"fake/alpha"},{"key":"thinking","value":"medium"},
+    \\ {"key":"mode","value":"ask"}],
+    \\ "stats":
+;
+const STATS = "{\"context_tokens\":85000,\"context_window\":1000000,\"cost\":0.126}";
+const NO_CONTEXT =
+    \\{"context_window":1000000,"cost":0,"cost_accounting":{"unknown":0}}
+;
+const FOOTER = "Demo | alpha · medium | ask | ctx 9% | $0.13 | idle";
+const FOOTER_NO_CONTEXT = "Demo | alpha · medium | ask | $0.00 | idle";
 
-/// The cell of `needle` on the screen line that holds `line_needle`, after `after` on it.
-fn cell_after(
-    text: []const u8,
-    line_needle: []const u8,
-    after: []const u8,
-    needle: []const u8,
-) ?Cell {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var row: u32 = 1;
-    while (lines.next()) |line| : (row += 1) {
-        const start = std.mem.find(u8, line, line_needle) orelse continue;
-        const past = std.mem.findPos(u8, line, start + line_needle.len, after) orelse return null;
-        const at = std.mem.findPos(u8, line, past + after.len, needle) orelse return null;
-        var column: u32 = 1;
-        var view = std.unicode.Utf8View.init(line[0..at]) catch return null;
-        var codepoints = view.iterator();
-        while (codepoints.nextCodepoint()) |cp| {
-            column += @intCast(@max(0, vt.unicode.codepointWidth(cp)));
-        }
-        return .{ .column = column, .row = row };
+const GRID_80 =
+    "You: hello The chat leaves its last column free and keeps each word on the same\n" ++
+    "     line when the word fits on the next line.\n" ++
+    "Assistant: Bold and code. This reply has several words so the screen space\n" ++
+    "           stops a timeline at a space and starts again under the label.\n" ++
+    "           12345678901234567890123456789012345678901234567890123456789012345678\n" ++
+    "           9012345678901234567890123456789012345678901234567890end\n" ++
+    "             const x = 1;\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "✓ bash zig build test\n" ++
+    "✗ edit\n" ++
+    "Notice: All done\n";
+
+const GRID_120 =
+    "You: hello The chat leaves its last column free and keeps each word on the same lin" ++
+    "e when the word fits on the next\n" ++
+    "     line.\n" ++
+    "Assistant: Bold and code. This reply has several words so the screen space stops a " ++
+    "timeline at a space and starts again\n" ++
+    "           under the label.\n" ++
+    "           123456789012345678901234567890123456789012345678901234567890123456789012" ++
+    "345678901234567890123456789012345678\n" ++
+    "           901234567890end\n" ++
+    "             const x = 1;\n" ++
+    "✓ read src/abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij" ++
+    "abcdefghijabcdefghijabcdefghijabcdefgh\n" ++
+    "✓ bash zig build test\n" ++
+    "✗ edit\n" ++
+    "Notice: All done\n";
+
+const Request = struct {
+    id: i64,
+    method: wire.Method,
+    params: wire.Value,
+};
+
+fn readable(fd: posix.fd_t) !void {
+    var wait_fd: c.pollfd = .{ .fd = fd, .events = c.POLL.IN, .revents = 0 };
+    if (c.poll(@ptrCast(&wait_fd), 1, METHOD_TIMEOUT_MS) != 1) return error.WireTimeout;
+}
+
+fn request(peer: std.Io.net.Stream, arena: std.mem.Allocator, method: wire.Method) !Request {
+    // Each client call waits for a reply before it issues the next request.
+    var buffer: [4096]u8 = undefined;
+    const file: std.Io.File = .{ .handle = peer.socket.handle, .flags = .{ .nonblocking = false } };
+    const deadline = discover.timeout_of(testing.io, METHOD_TIMEOUT_MS);
+    const line = try discover.wait_line(testing.io, file, "", &buffer, deadline);
+    const message = try std.json.parseFromSliceLeaky(Request, arena, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+    try testing.expectEqual(method, message.method);
+    return message;
+}
+
+fn send(peer: std.Io.net.Stream, bytes: []const u8) !void {
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll(bytes);
+}
+
+fn respond(peer: std.Io.net.Stream, id: i64, result: []const u8) !void {
+    var buffer: [4096]u8 = undefined;
+    // RPC uses one line. The test data uses line breaks only for source readability.
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":", .{id});
+    var lines = std.mem.splitScalar(u8, result, '\n');
+    for (0..result.len) |_| try writer.writeAll(lines.next() orelse break);
+    try writer.writeAll("}\n");
+    try send(peer, writer.buffered());
+}
+
+fn exchange(
+    peer: std.Io.net.Stream,
+    arena: std.mem.Allocator,
+    method: wire.Method,
+    result: []const u8,
+) !void {
+    const message = try request(peer, arena, method);
+    try respond(peer, message.id, result);
+}
+
+fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !void {
+    const gpa = testing.allocator;
+    const shown = try screen.terminal.plainString(gpa);
+    defer gpa.free(shown);
+    var expected: std.Io.Writer.Allocating = .init(gpa);
+    defer expected.deinit();
+    const chat = if (columns == 80) GRID_80 else GRID_120;
+    try expected.writer.writeAll(chat);
+    try expected.writer.splatByteAll('\n', rows - 2 - std.mem.count(u8, chat, "\n"));
+    try expected.writer.print("> \n{s}", .{footer});
+    try testing.expectEqualStrings(expected.written(), shown);
+}
+
+fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
+    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const cwd = std.Io.Dir.cwd();
+    const root = try ymir_client.fixture.safe_root.create(gpa, io, null);
+    defer gpa.free(root);
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("tui test: {s} stays: {t}", .{ root, err });
+    var project_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const project = try std.mem.print(&project_buffer, "{s}/p", .{root});
+    try ymir_client.fixture.init_project(gpa, io, root, project);
+    var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const state_dir = try std.mem.print(&state_buffer, "{s}/s", .{root});
+    var host_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const host_dir = try std.mem.print(&host_buffer, "{s}/run/host", .{state_dir});
+    var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const home = try std.mem.print(&home_buffer, "{s}/h", .{root});
+    var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const socket = try std.mem.print(&socket_buffer, "{s}" ++ SOCKET_SUFFIX, .{state_dir});
+    try ymir_client.fixture.safe_root.require(gpa, io, .{
+        .root = root,
+        .project = project,
+        .paths = &.{ host_dir, home, socket },
+    });
+    try cwd.createDirPath(io, host_dir);
+    try cwd.createDir(io, home, .default_dir);
+    const address = try std.Io.net.UnixAddress.init(socket);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    var pty: Pty = undefined;
+    try pty.open(columns, rows);
+    defer pty.close();
+    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = columns, .rows = rows }) };
+    defer screen.terminal.deinit(gpa);
+    var stream = screen.terminal.vtStream();
+    defer stream.deinit();
+    var tui = try Tui.start(&pty, root, project, state_dir, hangup);
+    defer tui.stop();
+    try readable(listener.socket.handle);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const init = if (exercise_keys) INIT ++ ",\"context/compact\"]}}" else INIT ++ "]}}";
+    try exchange(peer, arena, .initialize, init);
+    const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
+    var initialized: [notification.len]u8 = undefined;
+    // Read only this notification. The next request may already be in the socket.
+    try readable(peer.socket.handle);
+    var reader = peer.reader(io, &.{});
+    try reader.interface.readSliceAll(&initialized);
+    try testing.expectEqualStrings(notification, &initialized);
+    const sessions = "{\"sessions\":[{\"id\":\"s\",\"status\":\"idle\"}]}";
+    try exchange(peer, arena, .@"project/sessions", sessions);
+    try exchange(peer, arena, .@"session/subscribe", SNAPSHOT);
+    const session = if (exercise_keys) SESSION ++ STATS ++ "}" else SESSION ++ NO_CONTEXT ++ "}";
+    const footer = if (exercise_keys) FOOTER else FOOTER_NO_CONTEXT;
+    try exchange(peer, arena, .@"session/read", session);
+    try exchange(peer, arena, .@"settings/read", SETTINGS);
+    try screen.wait_for_text(&stream, &pty, &tui, footer);
+    try expect_grid(&screen, columns, rows, footer);
+    if (exercise_keys) {
+        try drive_keys(&screen, &stream, &pty, &tui, peer, arena);
+    } else if (hangup == .default) {
+        try write_all(pty.master, "/compact\r");
+        try screen.wait_for_text(&stream, &pty, &tui, "This host does not support /compact");
     }
-    return null;
+    if (hangup == .ignored) {
+        pty.close_master();
+    } else try write_all(pty.master, "/quit\r");
+    try screen.wait_end(&stream, &pty, &tui);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
+}
+
+const Stream = @TypeOf(@as(*vt.Terminal, undefined).vtStream());
+
+fn drive_keys(
+    screen: *Screen,
+    stream: *Stream,
+    pty: *Pty,
+    tui: *Tui,
+    peer: std.Io.net.Stream,
+    arena: std.mem.Allocator,
+) !void {
+    try write_all(pty.master, "\x1b[A");
+    try screen.wait_for_text(stream, pty, tui, "> hello");
+    try write_all(pty.master, "\x1b[Bfirst\x1b\rsecond\x1b[13;2uthird\r");
+    const started = try request(peer, arena, .@"turn/start");
+    try testing.expectEqualStrings("s", started.params.object.get("session").?.string);
+    const input = started.params.object.get("input").?.object;
+    try testing.expectEqualStrings("first\nsecond\nthird", input.get("text").?.string);
+    try respond(peer, started.id, "{\"item\":\"next\",\"queued\":false,\"seq\":7}");
+    try screen.wait_for_text(stream, pty, tui, "| running");
+    try write_all(pty.master, "\x1b");
+    const canceled = try request(peer, arena, .@"turn/interrupt");
+    try testing.expectEqualStrings("s", canceled.params.object.get("session").?.string);
+    try respond(peer, canceled.id, "{\"seq\":8}");
+    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s\",\"seq\":7,\"type\":\"status.updated\",\"data\":{\"busy\":true}}}\n");
+    try send(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s\",\"seq\":8,\"type\":\"turn.completed\"," ++
+        "\"data\":{\"status\":\"interrupted\"}}}\n");
+    const stats = try request(peer, arena, .@"session/stats");
+    try testing.expectEqualStrings("s", stats.params.object.get("session").?.string);
+    const totals = "{\"context_tokens\":200000,\"context_window\":1000000,\"cost\":0.21}";
+    try respond(peer, stats.id, totals);
+    try screen.wait_for_text(stream, pty, tui, "ctx 20% | $0.21 | idle");
+
+    try write_all(pty.master, "/compact\r");
+    const compact = try request(peer, arena, .@"context/compact");
+    try testing.expectEqualStrings("s", compact.params.object.get("session").?.string);
+    try respond(peer, compact.id, "{\"item\":\"\",\"seq\":8}");
+    try exchange(peer, arena, .@"session/stats", STATS);
+    try screen.wait_for_text(stream, pty, tui, FOOTER);
+
+    try write_all(pty.master, "/settings\r");
+    try exchange(peer, arena, .@"settings/read", SETTINGS);
+    const models = "{\"models\":[{\"provider\":\"fake\",\"id\":\"alpha\"}," ++
+        "{\"provider\":\"fake\",\"id\":\"beta\"}]}";
+    try exchange(peer, arena, .@"model/list", models);
+    try screen.wait_for_text(stream, pty, tui, "Settings / Model");
+    try write_all(pty.master, "\x1b[B\r");
+    const settings = try request(peer, arena, .@"settings/write");
+    const params = settings.params.object;
+    try testing.expectEqualStrings("s", params.get("session").?.string);
+    try testing.expectEqualStrings("model", params.get("key").?.string);
+    try testing.expectEqualStrings("session", params.get("scope").?.string);
+    try testing.expectEqualStrings("fake/beta", params.get("value").?.string);
+    try respond(peer, settings.id, "{\"rev\":2,\"seq\":8}");
+    const footer = "Demo | beta · medium | ask | ctx 9% | $0.13 | idle";
+    try screen.wait_for_text(stream, pty, tui, footer);
 }
 
 fn write_all(fd: posix.fd_t, bytes: []const u8) !void {
@@ -264,543 +505,14 @@ fn write_all(fd: posix.fd_t, bytes: []const u8) !void {
     if (count != bytes.len) return error.WriteFailed;
 }
 
-test "tui app: the sidebar lists a session, a turn shows in the timeline, Ctrl+C exits 0 and restores the terminal" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{};
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--tool", "echo hi", "--text", "Done:\n```\nhi\n```" });
-
-    var client: Client = try .init(gpa, io, .{ .name = "tui-app-test", .timeout_ms = TIMEOUT_MS });
-    defer client.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try client.connect(fixture.host.?.socket_path());
-    const hello = try client.handshake(arena);
-    const created = try client.call(arena, .@"session/create", .{ .project = hello.host.?.projects[0].id, .title = "a titled session" });
-
-    var pty: Pty = undefined;
-    try pty.open(COLUMNS, ROWS);
-    defer pty.close();
-    const before = try posix.tcgetattr(pty.slave);
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
-    defer screen.terminal.deinit(gpa);
-    var stream = screen.terminal.vtStream();
-    defer stream.deinit();
-    var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.state_dir(), .default);
-    defer tui.stop();
-
-    // The sidebar lists the session the test made before the start, by the title of its
-    // session/create.
-    try screen.wait_for_text(&stream, &pty, &tui, "a titled session");
-    // Enter opens it; the turn starts over the test's own client.
-    try write_all(pty.master, "\r");
-    _ = try client.call(arena, .@"turn/start", .{ .session = created.session.id, .input = .{ .text = "hello" } });
-    try screen.wait_for_text(&stream, &pty, &tui, "Done:");
-    try screen.wait_for_text(&stream, &pty, &tui, "hello");
-    try screen.wait_for_text(&stream, &pty, &tui, "Show Work · 1 tools");
-
-    try write_all(pty.master, "\x03");
-    try screen.wait_end(&stream, &pty, &tui);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
-    try testing.expect(std.mem.endsWith(u8, screen.tail[0..screen.tail_len], LEAVE_ALTERNATE_SCREEN));
-    // The end of the session leader revokes the descriptors of its terminal (macOS): the
-    // termios is read through a new one.
-    const reopened = c.open(pty.path(), .{ .ACCMODE = .RDWR, .NOCTTY = true });
-    try testing.expect(reopened >= 0);
-    defer _ = c.close(reopened);
-    const after = try posix.tcgetattr(reopened);
-    try testing.expect(before.lflag.ICANON);
-    try testing.expectEqual(before.iflag, after.iflag);
-    try testing.expectEqual(before.oflag, after.oflag);
-    try testing.expectEqual(before.cflag, after.cflag);
-    try testing.expectEqual(before.lflag, after.lflag);
-    try testing.expectEqualSlices(u8, &before.cc, &after.cc);
+test "tui app: 80x24 chat grid, prompt, interrupt and model setting" {
+    try drive(80, 24, true, .default);
 }
 
-test "tui app: a prompt typed in the composer and sent with Enter starts a turn that shows" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{};
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--text", "Reply from the fake provider" });
-
-    var client: Client = try .init(gpa, io, .{ .name = "tui-prompt-test", .timeout_ms = TIMEOUT_MS });
-    defer client.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try client.connect(fixture.host.?.socket_path());
-    const hello = try client.handshake(arena);
-    const created = try client.call(arena, .@"session/create", .{ .project = hello.host.?.projects[0].id });
-
-    var pty: Pty = undefined;
-    try pty.open(COLUMNS, ROWS);
-    defer pty.close();
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
-    defer screen.terminal.deinit(gpa);
-    var stream = screen.terminal.vtStream();
-    defer stream.deinit();
-    var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.state_dir(), .default);
-    defer tui.stop();
-
-    try screen.wait_for_text(&stream, &pty, &tui, created.session.id);
-    // Enter opens the session and gives the keys to the composer; the text shows before the
-    // send, and Enter sends it.
-    try write_all(pty.master, "\r");
-    try write_all(pty.master, "hello from the composer");
-    try screen.wait_for_text(&stream, &pty, &tui, "hello from the composer");
-    try write_all(pty.master, "\r");
-    try screen.wait_for_text(&stream, &pty, &tui, "Reply from the fake provider");
-    // The text is now the timeline's user message, and the composer is empty. The first row is
-    // the title strip: its breadcrumb shows the first prompt as the session title.
-    const text = try screen.terminal.plainString(gpa);
-    defer gpa.free(text);
-    const below_title = text[(std.mem.findScalar(u8, text, '\n') orelse 0)..];
-    try testing.expectEqual(1, std.mem.count(u8, below_title, "hello from the composer"));
-
-    try write_all(pty.master, "\x03");
-    try screen.wait_end(&stream, &pty, &tui);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
-    // While the screen was up the log went to a file in the state folder, not over the frame;
-    // only the owner reads it.
-    var log_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const log_path = try std.mem.print(&log_buffer, "{s}/run/host/ymir-tui.log", .{fixture.state_dir()});
-    const log_stat = try std.Io.Dir.cwd().statFile(io, log_path, .{});
-    try testing.expectEqual(@as(std.posix.mode_t, 0o600), log_stat.permissions.toMode() & 0o777);
+test "tui app: 120x40 chat grid and quit" {
+    try drive(120, 40, false, .default);
 }
 
 test "tui app: the end of the terminal ends ymir-tui with exit 0" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{};
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--text", "ok" });
-
-    var pty: Pty = undefined;
-    try pty.open(COLUMNS, ROWS);
-    defer pty.close();
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
-    defer screen.terminal.deinit(gpa);
-    var stream = screen.terminal.vtStream();
-    defer stream.deinit();
-    var tui: Tui = try .start(&pty, &fixture, test_options.ymir_tui, fixture.state_dir(), .ignored);
-    defer tui.stop();
-
-    // The loop runs: the timeline's hint shows. Then the terminal's other side goes away.
-    try screen.wait_for_text(&stream, &pty, &tui, "Open a session");
-    pty.close_master();
-    try screen.wait_end(&stream, &pty, &tui);
-    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, tui.term());
-}
-
-test "tui app: the host that ymir-tui starts outlives the end of its terminal" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{};
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--text", "ok" });
-    // No host listens: ymir-tui starts the server next to it, so both go into one folder.
-    var fixture_host = fixture.host.?;
-    fixture.host = null;
-    _ = try fixture_host.stop(io);
-    const cwd = std.Io.Dir.cwd();
-    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    try cwd.copyFile(fixture.server_path(), cwd, try std.mem.print(&path_buffer, "{s}/bin/ymir-server", .{fixture.root()}), io, .{ .make_path = true });
-    var tui_path_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const tui_path = try std.mem.print(&tui_path_buffer, "{s}/bin/ymir-tui", .{fixture.root()});
-    try cwd.copyFile(test_options.ymir_tui, cwd, tui_path, io, .{});
-    // The state folder may not hold the project: it is a folder of its own.
-    var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const state_dir = try std.mem.print(&state_buffer, "{s}/auto", .{fixture.root()});
-
-    var pty: Pty = undefined;
-    try pty.open(COLUMNS, ROWS);
-    defer pty.close();
-    var screen: Screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
-    defer screen.terminal.deinit(gpa);
-    var stream = screen.terminal.vtStream();
-    defer stream.deinit();
-    var tui: Tui = try .start(&pty, &fixture, tui_path, state_dir, .default);
-    defer tui.stop();
-    try screen.wait_for_text(&stream, &pty, &tui, "Open a session");
-    // The terminal goes away: the hang-up ends ymir-tui, which leads the terminal's session.
-    pty.close_master();
-    try screen.wait_end(&stream, &pty, &tui);
-
-    // The host it started still answers on the socket of the state folder.
-    var environ_map: std.process.Environ.Map = .init(gpa);
-    defer environ_map.deinit();
-    try environ_map.put("YMIR_STATE_DIR", state_dir);
-    var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const socket_path = try ymir_client.discover.default_socket_path(&socket_buffer, &environ_map);
-    var client: Client = try .init(gpa, io, .{ .name = "tui-host-test", .timeout_ms = TIMEOUT_MS });
-    defer client.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    try client.connect(socket_path);
-    const hello = try client.handshake(arena_state.allocator());
-    try testing.expect(hello.host != null);
-    const pid: posix.pid_t = @intCast(hello.server_info.pid);
-    try testing.expect(pid > 0);
-    // The test stops it (SIGTERM) and waits until it is gone, before the root goes.
-    try testing.expectEqual(0, c.kill(pid, .TERM));
-    for (0..POLLS_MAX) |_| {
-        if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) break;
-        try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
-    } else return error.HostStillRuns;
-}
-
-/// The pty screen of one test: the fixture's host, a client of the test, the pseudo terminal
-/// and ymir-tui on it.
-const Run = struct {
-    fixture: Fixture = .{},
-    client: Client = undefined,
-    arena_state: std.heap.ArenaAllocator = undefined,
-    session: []const u8 = "",
-    pty: Pty = undefined,
-    screen: Screen = undefined,
-    stream: @TypeOf(@as(*vt.Terminal, undefined).vtStream()) = undefined,
-    tui: Tui = undefined,
-
-    /// The host with the fake provider's `options`, a session made by the test client with
-    /// the session settings `settings`, and ymir-tui with the session open.
-    fn start(run: *Run, options: []const []const u8, settings: []const [2][]const u8) !void {
-        const gpa = testing.allocator;
-        const io = testing.io;
-        try run.fixture.start(gpa, io, options);
-        errdefer run.fixture.stop(io);
-        run.client = try .init(gpa, io, .{ .name = "tui-popup-test", .timeout_ms = TIMEOUT_MS });
-        errdefer run.client.deinit();
-        run.arena_state = .init(gpa);
-        errdefer run.arena_state.deinit();
-        const arena = run.arena_state.allocator();
-        try run.client.connect(run.fixture.host.?.socket_path());
-        const hello = try run.client.handshake(arena);
-        const project = hello.host.?.projects[0].id;
-        const created = try run.client.call(arena, .@"session/create", .{ .project = project });
-        run.session = created.session.id;
-        for (settings) |setting| {
-            _ = try run.client.call(arena, .@"settings/write", .{
-                .session = run.session,
-                .scope = .session,
-                .key = setting[0],
-                .value = .{ .string = setting[1] },
-            });
-        }
-        try run.pty.open(COLUMNS, ROWS);
-        errdefer run.pty.close();
-        run.screen = .{ .terminal = try .init(io, gpa, .{ .cols = COLUMNS, .rows = ROWS }) };
-        errdefer run.screen.terminal.deinit(gpa);
-        run.stream = run.screen.terminal.vtStream();
-        errdefer run.stream.deinit();
-        run.tui = try .start(&run.pty, &run.fixture, test_options.ymir_tui, run.fixture.state_dir(), .default);
-        // The sidebar lists the session; Enter opens it and gives the keys to the composer.
-        try run.wait_for(run.session);
-        try write_all(run.pty.master, "\r");
-        try run.wait_for("Send a prompt to start");
-    }
-
-    fn stop(run: *Run) void {
-        const gpa = testing.allocator;
-        run.tui.stop();
-        run.stream.deinit();
-        run.screen.terminal.deinit(gpa);
-        run.pty.close();
-        run.arena_state.deinit();
-        run.client.deinit();
-        run.fixture.stop(testing.io);
-    }
-
-    fn wait_for(run: *Run, needle: []const u8) !void {
-        try run.screen.wait_for_text(&run.stream, &run.pty, &run.tui, needle);
-    }
-
-    fn write(run: *Run, bytes: []const u8) !void {
-        try write_all(run.pty.master, bytes);
-    }
-
-    /// Ctrl+C ends ymir-tui with exit 0.
-    fn quit(run: *Run) !void {
-        try run.write("\x03");
-        try run.screen.wait_end(&run.stream, &run.pty, &run.tui);
-        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, run.tui.term());
-    }
-};
-
-test "tui app: an approval card opens and y answers it; the gear opens settings" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    var run: Run = .{};
-    try run.start(&.{ "--tool", "echo hi", "--text", "Approved and done" }, &.{
-        .{ "mode", "ask" },
-        .{ "sandbox_bash", "ask" },
-    });
-    defer run.stop();
-
-    try run.write("list the files");
-    try run.wait_for("list the files");
-    try run.write("\r");
-    // The card traps the keys: a key it does not know is no text and no answer.
-    try run.wait_for("Allow this tool call?");
-    try run.write("x");
-    try run.write("y");
-    try run.wait_for("Approved and done");
-    const shown = try run.screen.terminal.plainString(testing.allocator);
-    defer testing.allocator.free(shown);
-    try testing.expect(std.mem.find(u8, shown, "Allow this tool call?") == null);
-
-    // The gear is in the first cell of the last row. SGR mouse coordinates start at one.
-    const click_gear = std.fmt.comptimePrint("\x1b[<0;1;{d}M\x1b[<0;1;{d}m", .{ ROWS, ROWS });
-    try run.write(click_gear);
-    // The gear opens the Settings window. `/` goes to its search; Enter jumps to the first hit.
-    try run.wait_for("Search settings");
-    try run.write("/search");
-    try run.wait_for("Search with");
-    try run.write("\r");
-    try run.wait_for("What ymir's agent");
-    // The row's control is a segmented box on its description line: a click on "ripgrep" writes
-    // rg.
-    const shown_row = try run.screen.terminal.plainString(testing.allocator);
-    defer testing.allocator.free(shown_row);
-    const cell = cell_after(shown_row, "What ymir's agent", "│fff", "ripgrep") orelse
-        return error.TextNotSeen;
-    const close = cell_after(shown_row, "Settings ›", "Restore defaults", "Close") orelse
-        return error.TextNotSeen;
-    // Each click is followed by reads of the screen: a TUI with a full terminal takes no input.
-    var click_buffer: [64]u8 = undefined;
-    try run.write(try std.mem.print(&click_buffer, "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m", .{
-        cell.column, cell.row, cell.column, cell.row,
-    }));
-    // The host's value is the proof of the write.
-    const arena = run.arena_state.allocator();
-    const written = for (0..POLLS_MAX) |_| {
-        run.screen.pump(run.pty.master, &run.stream);
-        const read = try run.client.call(arena, .@"settings/read", .{
-            .session = run.session,
-            .keys = &.{"search"},
-        });
-        try testing.expectEqual(1, read.settings.len);
-        const value = read.settings[0].value;
-        if (value == .string and std.mem.eql(u8, value.string, "rg")) break true;
-        try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
-    } else false;
-    try testing.expect(written);
-    try run.write(try std.mem.print(&click_buffer, "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m", .{
-        close.column, close.row, close.column, close.row,
-    }));
-    // The write notice is the composer's: it shows when Close gives the workspace back.
-    try run.wait_for("search: rg for this session");
-    try run.quit();
-}
-
-test "tui app: the prompt takes keys after a send and after Escape closes the / menu" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    var run: Run = .{};
-    try run.start(&.{ "--text", "pong from the host" }, &.{});
-    defer run.stop();
-
-    try run.write("oi\r");
-    try run.wait_for("pong from the host");
-    // After the send the prompt still takes the keys.
-    try run.write("zebra");
-    try run.wait_for("zebra");
-    try run.write("\x7f\x7f\x7f\x7f\x7f");
-    // `/` and a word: the menu shows above the prompt; Escape closes it and keeps the text.
-    try run.write("/pla");
-    try run.wait_for("Show the project's plan");
-    try run.write("\x1b");
-    // A lone ESC is Escape only after the terminal parser's wait; ESC and a space is Alt+Space.
-    try testing.io.sleep(.fromMilliseconds(200), .awake);
-    try run.write(" now");
-    try run.wait_for("/pla now");
-    try run.quit();
-}
-
-test "tui app: Escape interrupts a running turn" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    var run: Run = .{};
-    // Eight deltas half a second apart: the turn runs about four seconds.
-    const text = "one two three four five six seven eight";
-    try run.start(&.{ "--text", text, "--deltas", "8", "--delay", "500" }, &.{});
-    defer run.stop();
-    const arena = run.arena_state.allocator();
-    _ = try run.client.subscribe(arena, .{ .session = run.session, .snapshot = .none });
-
-    try run.write("a slow reply\r");
-    // The stop control replaces send while the turn runs.
-    try run.wait_for("■");
-    try run.write("\x1b");
-    // The test's own subscription sees the end of the turn.
-    for (0..MESSAGES_MAX) |_| {
-        const message = try run.client.next_message(arena);
-        const event = switch (message) {
-            .event => |event| event,
-            .request, .unknown => continue,
-        };
-        if (event.type != .@"turn.completed") continue;
-        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const Data = wire.TurnCompletedData;
-        const data = try std.json.parseFromValueLeaky(Data, arena, event.data, options);
-        try testing.expectEqual(.interrupted, data.status);
-        break;
-    } else return error.TurnNotCompleted;
-    try run.quit();
-}
-
-/// One ymir-tui on a terminal of its own, against the fixture's host. It does not move after
-/// `start`: the stream points into the screen.
-const Side = struct {
-    pty: Pty = undefined,
-    screen: Screen = undefined,
-    stream: @TypeOf(@as(*vt.Terminal, undefined).vtStream()) = undefined,
-    tui: Tui = undefined,
-
-    fn start(side: *Side, fixture: *const Fixture, folder: ?Folder) !void {
-        const gpa = testing.allocator;
-        try side.pty.open(COLUMNS, ROWS);
-        errdefer side.pty.close();
-        side.screen = .{
-            .terminal = try .init(testing.io, gpa, .{ .cols = COLUMNS, .rows = ROWS }),
-        };
-        errdefer side.screen.terminal.deinit(gpa);
-        side.stream = side.screen.terminal.vtStream();
-        errdefer side.stream.deinit();
-        side.tui = try .start_in(
-            &side.pty,
-            fixture,
-            test_options.ymir_tui,
-            fixture.state_dir(),
-            .default,
-            folder,
-        );
-    }
-
-    fn stop(side: *Side) void {
-        side.tui.stop();
-        side.stream.deinit();
-        side.screen.terminal.deinit(testing.allocator);
-        side.pty.close();
-    }
-
-    fn wait_for(side: *Side, needle: []const u8) !void {
-        try side.screen.wait_for_text(&side.stream, &side.pty, &side.tui, needle);
-    }
-
-    fn write(side: *Side, bytes: []const u8) !void {
-        try write_all(side.pty.master, bytes);
-    }
-
-    /// Waits for the end; the screen keeps what ymir-tui wrote before it.
-    fn wait_end(side: *Side) !std.process.Child.Term {
-        try side.screen.wait_end(&side.stream, &side.pty, &side.tui);
-        return side.tui.term();
-    }
-
-    fn shows(side: *Side, needle: []const u8) !bool {
-        const text = try side.screen.terminal.plainString(testing.allocator);
-        defer testing.allocator.free(text);
-        return std.mem.find(u8, text, needle) != null;
-    }
-
-    /// Ctrl+C ends ymir-tui with exit 0.
-    fn quit(side: *Side) !void {
-        try side.write("\x03");
-        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try side.wait_end());
-    }
-};
-
-test "tui app: two ymir-tui for two folders on one host; FOLDER that the host does not list gets n and a prompt" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{};
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--text", "Reply in the second folder" });
-    var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const folder = try std.mem.print(&folder_buffer, "{s}/q", .{fixture.root()});
-    try ymir_client.fixture.init_project(gpa, io, fixture.root(), folder);
-
-    // The second folder: the host lists no project for it, so ymir-tui names it by its root.
-    var second: Side = .{};
-    try second.start(&fixture, .{ .project = folder });
-    defer second.stop();
-    try second.wait_for("Search");
-    try second.write("n");
-    try second.wait_for("Send a prompt to start");
-    // The new session's row shows with its status icon.
-    try testing.expect(try second.shows("△"));
-    try testing.expect(!try second.shows("failed"));
-    // The new session is open and the composer has the keys.
-    try second.write("hello from the second folder");
-    try second.wait_for("hello from the second folder");
-    try second.write("\r");
-    try second.wait_for("Reply in the second folder");
-
-    // The first folder, at the same time: its list does not have the second folder's session.
-    var first: Side = .{};
-    try first.start(&fixture, null);
-    defer first.stop();
-    try first.wait_for("Search");
-    try first.write("n");
-    try first.wait_for("Send a prompt to start");
-
-    // The host lists the second folder now, with its one session.
-    var client: Client = try .init(gpa, io, .{
-        .name = "tui-folders-test",
-        .timeout_ms = TIMEOUT_MS,
-    });
-    defer client.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try client.connect(fixture.host.?.socket_path());
-    const hello = try client.handshake(arena);
-    try testing.expectEqual(2, hello.host.?.projects.len);
-    var real_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const real = try ymir_client.discover.real_folder(io, folder, &real_buffer);
-    const found = ymir_client.discover.project_of(io, hello.host.?.projects, real) orelse
-        return error.FolderNotListed;
-    const listed = try client.call(arena, .@"project/sessions", .{ .project = found.id });
-    try testing.expectEqual(1, listed.sessions.len);
-    try first.quit();
-    try second.quit();
-}
-
-test "tui app: a folder the host refuses gives notices and the app goes on; a missing folder stops ymir-tui" {
-    if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
-    const gpa = testing.allocator;
-    const io = testing.io;
-    var fixture: Fixture = .{};
-    defer fixture.stop(io);
-    try fixture.start(gpa, io, &.{ "--text", "ok" });
-
-    // The server refuses projects under its state directory.
-    var refused_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const refused_project = try std.mem.print(&refused_buffer, "{s}/refused", .{fixture.state_dir()});
-    try ymir_client.fixture.init_project(gpa, io, fixture.root(), refused_project);
-    var refused: Side = .{};
-    try refused.start(&fixture, .{ .project = refused_project });
-    defer refused.stop();
-    try refused.wait_for("project/sessions failed: ");
-    try refused.wait_for("Search");
-    try refused.write("n");
-    try refused.wait_for("session/create failed: ");
-    try refused.write("typed after the failure");
-    try refused.wait_for("typed after the failure");
-    try refused.quit();
-
-    var missing_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const missing = try std.mem.print(&missing_buffer, "{s}/nope", .{fixture.root()});
-    var gone: Side = .{};
-    try gone.start(&fixture, .{ .missing = missing });
-    defer gone.stop();
-    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, try gone.wait_end());
-    var line_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
-    const gone_line = try std.mem.print(&line_buffer, "ymir-tui: no such folder: {s}", .{missing});
-    try testing.expect(try gone.shows(gone_line));
+    try drive(80, 24, false, .ignored);
 }

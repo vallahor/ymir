@@ -14,9 +14,9 @@
 -- Checks: the usage exit code (2); a run whose fake model calls codemode once to read a file, edit a file and run a
 -- bash command, then answers (exit 0, the file changed on disk, the tool output, the result object); a run whose
 -- provider is gone (exit 1, an error result); ymir-tui in a pseudo terminal of 120 by 40 (`pty.spawn`), driven by keys:
--- the grammar notice of the project's Python files, whose Never button writes `never` to the local settings,
--- a new session, a prompt, the reply (wrapped: its last word shows) and the edit's diff, Ctrl+B hides the sidebar,
--- Ctrl+C exits 0 and restores the terminal; ymir with SDL's dummy video driver (no display): the gallery and the app
+-- send a prompt, then show the reply, a compact tool row and an idle footer. Ctrl+C exits 0 and
+-- restores the terminal. With YMIR_SMOKE_CAPTURE=1, print the screen between capture markers.
+-- The GUI with SDL's dummy video driver (no display): the gallery and the app
 -- screen on the same host draw 3 frames each and exit 0 within 2 s; offscreen captures of the gallery and the app
 -- screen equal the goldens in ui/gui/testdata (run the script from the repository root), and the ymui conformance
 -- script on the real renderer gives the cell trace. Prints `ok NAME`, `FAIL NAME: why` or `skip NAME: why` per check
@@ -253,53 +253,29 @@ local function tui_screen(vars)
     return ok
   end
   local started = time.clock()
-  if not wait_for("tui: the sidebar shows", "Search") then return h:kill() end
-  h:send("n")
-  -- The first session shows an actionable grammar notice. Use its button, not the prompt.
-  if not wait_for("tui: the grammar card offers the missing grammars", "Install the missing grammars?") then
-    return h:kill()
-  end
-  local never = "Never for this project"
-  if not wait_for("tui: the notice offers the project opt-out", never) then return h:kill() end
-  local screen = h:screen()
-  local y = 0
-  for line in (screen .. "\n"):gmatch("([^\n]*)\n") do
-    y = y + 1
-    local at = line:find(never, 1, true)
-    if at then
-      -- The controls and border before the button use one cell per character, not per byte.
-      local x = 1
-      for i = 1, at - 1 do
-        local byte = line:byte(i)
-        if byte < 128 or byte >= 192 then x = x + 1 end
-      end
-      h:send(("\x1b[<0;%d;%dM\x1b[<0;%d;%dm"):format(x, y, x, y))
-      break
-    end
-  end
-  local hidden, hidden_why = h:wait_gone("Install the missing grammars?", SCREEN_MS)
-  check("tui: Never hides the grammar card", hidden, tostring(hidden_why) .. shot())
+  if not wait_for("tui: the prompt and idle footer show", "| idle") then return h:kill() end
+  h:send("/new\r")
+  local empty, why = h:wait_gone("SMOKE-DONE", SCREEN_MS)
+  check("tui: /new opens an empty chat", empty, tostring(why) .. shot())
+  if not empty then return h:kill() end
+  h:send("/settings\r")
+  if not wait_for("tui: /settings opens", "Settings / Model") then return h:kill() end
+  h:send("\t\t\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\r")
+  if not wait_for("tui: settings set access mode", "| auto |") then return h:kill() end
   local prompt = "Change the greeting from the screen."
   h:send(prompt)
-  if not wait_for("tui: the composer accepts the next prompt", prompt) then return h:kill() end
+  if not wait_for("tui: the prompt accepts text", "> " .. prompt) then return h:kill() end
   h:send("\r")
+  if not wait_for("tui: the chat shows the sent prompt", "You: " .. prompt) then return h:kill() end
   wait_for("tui: the reply shows", "SMOKE-DONE")
-  local local_settings = fs.read(path.join(project, ".ymir", "local", "settings.json")) or ""
-  check("tui: the notice writes grammar_offer never for this project",
-    local_settings:find('"grammar_offer"%s*:%s*"never"'), local_settings .. shot())
-  wait_for("tui: the long reply wraps: its last word shows", "SMOKE-END")
-  wait_for("tui: the edit diff shows under the tool row", "+GREETING = 'hello, smoke'")
+  wait_for("tui: the end of the long reply shows", "SMOKE-END")
+  wait_for("tui: the tool call has a success mark", "✓ codemode")
+  wait_for("tui: the turn ends", "| idle")
   local edited = fs.read(path.join(project, "greet.py")) or ""
   check("tui: greet.py changed on disk", edited:find("GREETING = 'hello, smoke'", 1, true), edited)
-  -- From the first message, Down selects the work group. Enter expands it; Down and Enter
-  -- open the read beneath the script. Only its output holds the last line of greet.py.
-  h:send("\t\t")
-  for _ = 1, 8 do h:send("\x1b[A") end
-  h:send("\x1b[B\r\x1b[B\r")
-  wait_for("tui: the read row under the tool row opens and shows its text", "return f'{GREETING}, {name}'")
-  h:send("\x02")
-  local gone, why = h:wait_gone("Search", SCREEN_MS)
-  check("tui: Ctrl+B hides the sidebar", gone, tostring(why) .. shot())
+  if env.get("YMIR_SMOKE_CAPTURE") == "1" then
+    print("BEGIN TUI SCREEN\n" .. h:screen() .. "\nEND TUI SCREEN")
+  end
   h:send("\x03")
   local code, how = h:wait(SCREEN_MS)
   check("tui: Ctrl+C exits 0", code == 0, tostring(code) .. " " .. tostring(how) .. shot())
