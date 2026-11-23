@@ -225,6 +225,74 @@ test "gui custom dispatch: the shimmer paints its glyph through nine clips" {
     try std.testing.expect(std.mem.startsWith(u8, recorder.written(), "clip 10,10 8x20\n"));
 }
 
+test "composer hill: the face emits its custom command before the dots" {
+    const Face = struct {
+        pub fn run(_: @This(), ctx: *ymui.Context) !void {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 32 },
+                .height = .{ .fixed = 20 },
+                .composer_hill = .{ .scale = 1, .hot = false },
+            });
+            _ = try ymui.label(ctx, @src(), "…", .{});
+            ymui.box_end(ctx);
+        }
+    };
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var screen: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 100, .height = 100 }, 1));
+    defer screen.deinit();
+    const frame = try ymui.renderer.run_frame(ctx, &screen, Face{});
+    try std.testing.expectEqual(2, frame.commands.len);
+    try std.testing.expect(frame.commands[0].kind == .custom);
+    try std.testing.expect(frame.commands[0].kind.custom == .composer_hill);
+    try std.testing.expect(frame.commands[1].kind == .text);
+    try std.testing.expectEqualStrings("…", frame.bytes(frame.commands[1].kind.text.text));
+}
+
+test "composer hill: one clipped smooth union ends at the composer top" {
+    // At row 38 the circle and the hairline both miss the left foot. Only their smooth union
+    // paints the ramp. Row 39 crosses the hairline's end; rows 40 and 41 are below the clip.
+    var commands = [_]Command{
+        .{ .box = .{ .x = 13, .y = 38, .width = 13, .height = 4 }, .kind = .{
+            .scissor_start = .{ .horizontal = true, .vertical = true },
+        } },
+        .{ .box = .{ .x = 24, .y = 20, .width = 32, .height = 20 }, .kind = .{
+            .custom = .{ .composer_hill = .{ .scale = 1, .hot = true } },
+        } },
+        .{ .box = .{}, .kind = .scissor_end },
+    };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 100, .height = 100 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), CLEAR);
+    try std.testing.expectEqualStrings(
+        \\clip 13,38 13x4
+        \\fill 17,38 1x1 #ffffff01
+        \\fill 18,38 1x1 #ffffff03
+        \\fill 19,38 1x1 #ffffff05
+        \\fill 20,38 1x1 #ffffff07
+        \\fill 21,38 1x1 #ffffff0a
+        \\fill 22,38 4x1 #ffffff0c
+        \\fill 15,39 11x1 #ffffff0c
+        \\clip none
+        \\
+    , recorder.written());
+
+    commands[1].kind.custom.composer_hill.hot = false;
+    commands[0].box = .{ .x = 39, .y = 19, .width = 2, .height = 2 };
+    var normal: Recorder = .init();
+    defer normal.deinit();
+    try paint.paint(&frame, &normal, fixture.resources(), scale_of(1), CLEAR);
+    try std.testing.expectEqualStrings("clip 39,19 2x2\nfill 39,20 2x1 #ffffff06\nclip none\n", normal.written());
+}
+
 test "popup drag: the GUI shadow paints outside the card before the fill" {
     const box: ymui.metrics.Rect = .{ .x = 30, .y = 30, .width = 30, .height = 20 };
     const commands = [_]Command{

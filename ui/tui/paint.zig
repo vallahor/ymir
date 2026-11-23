@@ -345,7 +345,7 @@ const Painter = struct {
         effect: @FieldType(Command.Kind, "custom"),
     ) Error!void {
         switch (effect) {
-            .color, .shimmer => {},
+            .color, .shimmer, .composer_hill => {},
             .popup_shadow => |shadow| {
                 // Leave the terminal palette and its unknown default background alone.
                 if (frame.source == .terminal) return;
