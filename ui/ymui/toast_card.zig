@@ -15,6 +15,7 @@ pub fn pixels(
     std.debug.assert(ctx.metrics.unit == .pixel);
     const scale = ctx.metrics.line / 20;
     const available = @max(0, ctx.metrics.size.width - 2 * ctx.metrics.gap(.xl));
+    const override = if (border == .success) ctx.options.theme.notice_success_border else null;
     return .{
         .key = key,
         .tag = "toast",
@@ -25,6 +26,7 @@ pub fn pixels(
         .fill = .surface,
         .border = .thin,
         .border_color = border,
+        .border_override = override,
         .overlay_border = true,
         .popup_shadow = true,
         .radius = .card,

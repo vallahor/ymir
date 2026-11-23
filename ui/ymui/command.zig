@@ -112,6 +112,8 @@ pub const Theme = struct {
     diff_remove_gutter: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
+    /// When unset, a success notice uses the global success color.
+    notice_success_border: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
     /// The theme of a window: Targino.
