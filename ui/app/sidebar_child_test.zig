@@ -114,7 +114,8 @@ test "sidebar children: a modal opening on the same frame consumes the child cli
     s.app.palette.skill_rows = false;
     try s.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "review" }} }, .{}, &.{});
     try s.frame();
-    try s.click("status_skills");
+    try s.click("status_more");
+    try s.click("status_more_skills");
     try T.expect(s.app.skills.shown);
     try s.t.press_key(.end, .{});
     try s.t.press_key(.enter, .{});

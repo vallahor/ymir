@@ -331,7 +331,8 @@ pub const Status = struct {
     }
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
-    /// "Skills (N)" button at the right end. Both entries use the same session catalog.
+    /// terminal's "Skills (N)" button at the right end; the window reaches the skills through
+    /// the More bar. Both entries use the same session catalog.
     pub fn draw(
         status: *Status,
         ctx: *Context,
@@ -403,11 +404,6 @@ pub const Status = struct {
             totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
             count += 1;
         }
-        var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
-        const skills_text = if (skills) |button|
-            std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills"
-        else
-            "";
         var percent_buffer: [4]u8 = undefined;
         const percent_text = if (status.weekly_percent) |percent|
             std.mem.print(&percent_buffer, "{d}%", .{percent}) catch unreachable
@@ -418,9 +414,6 @@ pub const Status = struct {
         if (more_skills != null) {
             const room = StatusMore.flank(width, line / 20);
             var right: f32 = 2 * gap; // the grow spacer and the next field
-            if (skills != null) {
-                right += ctx.text_size(.small, skills_text).width + 12 * line / 20 + gap;
-            }
             if (status.weekly_percent != null) {
                 right += ctx.text_size(.small, "wk").width + 24 * line / 20 +
                     ctx.text_size(.small, percent_text).width + 3 * gap;
@@ -455,15 +448,16 @@ pub const Status = struct {
             leading += widths[i];
         }
         try ymui.spacer(ctx, @src(), .none);
-        if (skills) |button| {
-            if (pixels) {
-                if (try skills_control(ctx, skills_text, button.open)) action = .skills;
-            } else if (try ymui.button(ctx, @src(), skills_text, .{
+        if (skills) |button| if (!pixels) {
+            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
+            const skills_text =
+                std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills";
+            if (try ymui.button(ctx, @src(), skills_text, .{
                 .tag = "status_skills",
                 .style = .subtle,
                 .on = button.open,
             })) action = .skills;
-        }
+        };
         if (status.weekly_percent) |percent| {
             const meter_width = if (pixels) 24 * line / 20 else line * 3;
             const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
@@ -499,33 +493,6 @@ pub const Status = struct {
         return action;
     }
 };
-
-/// The Skills chip belongs to the status baseline, not to the larger toolbar controls.
-fn skills_control(ctx: *Context, label: []const u8, on: bool) Error!bool {
-    const id = try ctx.make_id(@src(), .none);
-    const hit = try ymui.element.interact(ctx, @src(), id, .{});
-    try ymui.element.box_open(ctx, id, .{
-        .tag = "status_skills",
-        .semantic = .button,
-        .accessible_label = label,
-        .states = hit.states(on, false),
-        .padding_x = .toolbar_pad,
-        .height = .{ .fixed = ctx.metrics.line },
-        .align_y = .center,
-        .fill = if (on) .selection else if (hit.hovered) .hover else .none,
-        .border = if (hit.ring) .thin else .none,
-        .border_color = .focus,
-        .overlay_border = true,
-        .radius = .inner,
-    });
-    defer ymui.box_end(ctx);
-    _ = try ymui.label(ctx, @src(), label, .{
-        .role = .small,
-        .color = if (hit.hovered or on) .strong else .faint_text,
-        .wrap = .none,
-    });
-    return hit.fired();
-}
 
 /// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.
 fn model_usable(state: wire.Value) bool {

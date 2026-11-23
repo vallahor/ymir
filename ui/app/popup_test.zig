@@ -316,12 +316,15 @@ test "app slash menu: the rows above the prompt, Manage skills opens the navigat
 
 /// Manage skills opens the settings navigation without changing the draft. The sidebar gear
 /// opens the settings window instead. The skills button shows only when skills are not
-/// palette rows.
+/// palette rows; the window has it in the More bar.
 fn open_settings(screen: *Screen) !void {
     screen.app.palette.skill_rows = false;
     defer screen.app.palette.skill_rows = true;
     try screen.settle();
-    try screen.t.click_tag(screen.ctx, "status_skills");
+    if (screen.t.frame_metrics.unit == .pixel) {
+        try open_more(screen);
+        try screen.t.click_tag(screen.ctx, "status_more_skills");
+    } else try screen.t.click_tag(screen.ctx, "status_skills");
     try screen.settle();
     try testing.expect(screen.app.skills.shown);
     try screen.t.press_key(.end, .{});
@@ -976,10 +979,9 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const opener = screen.ctx.box_of(screen.ctx.find_tag("status_more").?).?;
     const menu = screen.ctx.box_of(screen.ctx.find_tag("status_more_menu").?).?;
     try testing.expect(!opener.contains(wide));
-    const skill = screen.ctx.box_of(screen.ctx.find_tag("status_skills").?).?;
+    // The window's skills are in the More bar only, not on the row.
+    try testing.expect(screen.ctx.find_tag("status_skills") == null);
     const baseline = screen.ctx.box_of(screen.app.status.row_id).?;
-    try testing.expectEqual(baseline.y, skill.y);
-    try testing.expectEqual(baseline.height, skill.height);
     const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     for (frame.commands) |cmd| {
         if (cmd.kind == .rectangle and baseline.contains(cmd.box.center()) and
@@ -995,7 +997,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const x = std.math.clamp(opener.center().x - menu.width / 2, row.x, x_max);
     try testing.expectApproxEqAbs(x, menu.x, 0.01);
     try testing.expectEqual(opener.y - 4, menu.y + menu.height);
-    const tags = [_][]const u8{ "timeline", "status", "status_more", "status_skills", "prompt" };
+    const tags = [_][]const u8{ "timeline", "status", "status_more", "prompt" };
     var centers: [tags.len]ymui.metrics.Point = undefined;
     for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
     for ([_][]const u8{ "10/100", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
@@ -1144,6 +1146,7 @@ fn more_pixels(scale: f32) !void {
     screen.app.status.input = 123456;
     screen.app.status.output = 123456;
     screen.app.status.cost = 1234567.89;
+    screen.app.status.weekly_percent = 42;
     try screen.settle();
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();
