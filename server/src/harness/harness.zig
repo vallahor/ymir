@@ -47,7 +47,7 @@ const Call = struct {
     arena: std.heap.ArenaAllocator = undefined,
     kind: catalog.Kind = .read,
     args_json: []const u8 = "",
-    structured: bool = false,
+    options: catalog.StartOptions = .{},
     stop: *const std.atomic.Value(bool) = undefined,
 };
 
@@ -103,6 +103,19 @@ pub fn run(
     stop: *const std.atomic.Value(bool),
     presentation: bash.Presentation,
 ) Result {
+    return run_with(harness, arena, kind, args_json, .{ .structured = structured }, stop, presentation);
+}
+
+fn run_with(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    kind: catalog.Kind,
+    args_json: []const u8,
+    options: catalog.StartOptions,
+    stop: *const std.atomic.Value(bool),
+    presentation: bash.Presentation,
+) Result {
+    const structured = options.structured;
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
     const args = files.Args.parse(arena, args_json);
     const context = &harness.context;
@@ -134,10 +147,12 @@ pub fn run(
     } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
     // The call was open at the interrupt (01 section 6.9).
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
-    if (kind == .bash) result.nav = harness.bash_hint(arena, args, result.failed) catch return .{
-        .text = OUT_OF_MEMORY,
-        .failed = true,
-    };
+    if (kind == .bash and options.bash_purpose == .tool) {
+        result.nav = harness.bash_hint(arena, args, result.failed) catch return .{
+            .text = OUT_OF_MEMORY,
+            .failed = true,
+        };
+    }
     return result;
 }
 
@@ -186,7 +201,7 @@ fn start(
     context: *anyopaque,
     name: []const u8,
     args_json: []const u8,
-    structured: bool,
+    options: catalog.StartOptions,
     stop: *const std.atomic.Value(bool),
 ) catalog.StartError!catalog.CallId {
     const harness: *Harness = @ptrCast(@alignCast(context));
@@ -204,7 +219,7 @@ fn start(
     const call = &harness.calls[index];
     call.arena = .init(harness.gpa);
     call.kind = kind;
-    call.structured = structured;
+    call.options = options;
     call.stop = stop;
     call.future = null;
     call.args_json = call.arena.allocator().dupe(u8, args_json) catch {
@@ -219,11 +234,11 @@ fn start(
 
 fn run_call(harness: *Harness, index: usize) Result {
     const call = &harness.calls[index];
-    return harness.run(
+    return harness.run_with(
         call.arena.allocator(),
         call.kind,
         call.args_json,
-        call.structured,
+        call.options,
         call.stop,
         .script,
     );

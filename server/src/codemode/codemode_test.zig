@@ -73,9 +73,10 @@ const Fake = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         const fake: *Fake = @ptrCast(@alignCast(context));
         const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
@@ -2342,9 +2343,10 @@ const Disk = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         _ = stop;
         const disk: *Disk = @ptrCast(@alignCast(context));
         const failure = disk.apply(name, args_json) catch return error.OutOfMemory;
@@ -2824,7 +2826,7 @@ const Searches = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        _: bool,
+        _: catalog_module.StartOptions,
         _: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const searches: *Searches = @ptrCast(@alignCast(context));

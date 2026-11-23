@@ -77,7 +77,7 @@ const Empty = struct {
         _: *anyopaque,
         _: []const u8,
         _: []const u8,
-        _: bool,
+        _: catalog_module.StartOptions,
         _: *const std.atomic.Value(bool),
     ) catalog_module.StartError!catalog_module.CallId {
         return error.UnknownTool;

@@ -114,9 +114,10 @@ const Fake = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });

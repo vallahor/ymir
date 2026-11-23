@@ -2263,7 +2263,7 @@ const EmptyCatalog = struct {
         _: *anyopaque,
         _: []const u8,
         _: []const u8,
-        _: bool,
+        _: Catalog.StartOptions,
         _: *const std.atomic.Value(bool),
     ) Catalog.StartError!Catalog.CallId {
         return error.UnknownTool;

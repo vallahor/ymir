@@ -344,6 +344,7 @@ const Runner = struct {
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
+    bash_purpose: catalog_module.BashPurpose = .tool,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -1235,6 +1236,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         read_file,
         read_page,
         tool_error,
+        call_runner_bash,
         amend_record,
         runner.catalog_global,
         runner.options.checks,
@@ -1577,6 +1579,14 @@ fn lua_begin_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
 }
 
 const ToolReturn = enum { value, handle };
+
+fn call_runner_bash(ev: *Eval, bash: Value, args: []const Value) LuaFailure![]const Value {
+    const runner = runner_of(ev);
+    const purpose = runner.bash_purpose;
+    runner.bash_purpose = .test_runner;
+    defer runner.bash_purpose = purpose;
+    return eval.call_value(ev, bash, args);
+}
 
 fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFailure![]const Value {
     const runner = runner_of(ev);
@@ -3076,10 +3086,10 @@ fn start_catalog(
             return .{ .started = call.id };
         }
     }
-    const id = runner.catalog.start(
+    const id = runner.catalog.start_with(
         name,
         args_json,
-        structured,
+        .{ .structured = structured, .bash_purpose = runner.bash_purpose },
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,

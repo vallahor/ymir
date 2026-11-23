@@ -796,12 +796,11 @@ const FakeHarness = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        _: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!catalog_module.CallId {
         _ = name;
         _ = args_json;
-        _ = structured;
         _ = stop;
         const fake: *FakeHarness = @ptrCast(@alignCast(context));
         fake.started += 1;

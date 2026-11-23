@@ -64,12 +64,12 @@ fn start(
     context: *anyopaque,
     name: []const u8,
     args_json: []const u8,
-    structured: bool,
+    options: catalog_module.StartOptions,
     stop: *const std.atomic.Value(bool),
 ) catalog_module.StartError!CallId {
     const check_catalog: *CheckCatalog = @ptrCast(@alignCast(context));
     if (!std.mem.eql(u8, name, NAME)) {
-        const id = try check_catalog.inner.start(name, args_json, structured, stop);
+        const id = try check_catalog.inner.start_with(name, args_json, options, stop);
         assert(@backingInt(id) & CHECK_BIT == 0);
         return id;
     }
@@ -79,7 +79,7 @@ fn start(
         slot.result = if (stop.load(.acquire))
             .{ .text = "interrupted", .failed = true }
         else
-            try check_catalog.tool.call(slot.memory.allocator(), args_json, structured, stop);
+            try check_catalog.tool.call(slot.memory.allocator(), args_json, options.structured, stop);
         slot.used = true;
         return @fromBackingInt(CHECK_BIT | @as(u32, @intCast(index)));
     }

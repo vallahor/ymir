@@ -1309,12 +1309,12 @@ pub const CoordCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const coord: *CoordCatalog = @ptrCast(@alignCast(context));
         const tool = std.meta.stringToEnum(Name, name) orelse {
-            const id = try coord.inner.start(name, args_json, structured, stop);
+            const id = try coord.inner.start_with(name, args_json, options, stop);
             std.debug.assert(@backingInt(id) & COORD_BIT == 0);
             return id;
         };

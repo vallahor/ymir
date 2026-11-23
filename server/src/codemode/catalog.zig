@@ -117,6 +117,8 @@ pub const CallId = enum(u32) { _ };
 
 pub const StartError = error{ OutOfMemory, UnknownTool };
 
+pub const BashPurpose = harness_catalog.BashPurpose;
+pub const StartOptions = harness_catalog.StartOptions;
 pub const Catalog = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -130,7 +132,7 @@ pub const Catalog = struct {
             context: *anyopaque,
             name: []const u8,
             args_json: []const u8,
-            structured: bool,
+            options: StartOptions,
             stop: *const std.atomic.Value(bool),
         ) StartError!CallId,
         /// The result of call `id`, its text in `arena`.
@@ -150,7 +152,17 @@ pub const Catalog = struct {
         structured: bool,
         stop: *const std.atomic.Value(bool),
     ) StartError!CallId {
-        return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
+        return catalog.start_with(name, args_json, .{ .structured = structured }, stop);
+    }
+
+    pub fn start_with(
+        catalog: Catalog,
+        name: []const u8,
+        args_json: []const u8,
+        options: StartOptions,
+        stop: *const std.atomic.Value(bool),
+    ) StartError!CallId {
+        return catalog.vtable.start(catalog.context, name, args_json, options, stop);
     }
 
     pub fn wait(catalog: Catalog, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {

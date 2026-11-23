@@ -433,12 +433,12 @@ const HarnessView = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const view: *HarnessView = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, name, AgentTool.NAME)) return error.UnknownTool;
-        const id = view.inner.start(name, args_json, structured, stop) catch |err| switch (err) {
+        const id = view.inner.start_with(name, args_json, options, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownTool => return error.UnknownTool,
             error.TooManyCalls => return @fromBackingInt(@intCast(REFUSED_BIT)),
@@ -784,12 +784,12 @@ const McpCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const mcp_catalog: *McpCatalog = @ptrCast(@alignCast(context));
         if (!mcp.names.is_mcp(name)) {
-            const id = try mcp_catalog.inner.start(name, args_json, structured, stop);
+            const id = try mcp_catalog.inner.start_with(name, args_json, options, stop);
             assert(@backingInt(id) & MCP_BIT == 0);
             return id;
         }
@@ -938,7 +938,7 @@ const PluginCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
@@ -948,7 +948,7 @@ const PluginCatalog = struct {
             null;
         const host = if (Registry.split_tool_name(name) != null) plugin_catalog.host else null;
         if (skills == null and host == null) {
-            const id = try plugin_catalog.inner.start(name, args_json, structured, stop);
+            const id = try plugin_catalog.inner.start_with(name, args_json, options, stop);
             assert(@backingInt(id) & PLUGIN_BIT == 0);
             return id;
         }
@@ -1169,7 +1169,7 @@ const EchoCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        _: bool,
+        _: catalog_module.StartOptions,
         _: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const echo: *EchoCatalog = @ptrCast(@alignCast(context));
@@ -1884,6 +1884,56 @@ test "session catalog: a settings change of the preference and a tooling change 
         description.DIRECT_CLAUSE));
 }
 
+test "session catalog: tests do not consume the runner hint for direct bash" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const checks: checks_config.Config = .{ .runners = &.{.{
+        .id = "tests",
+        .run = &.{ "printf", "1..0\n" },
+        .format = "tap",
+    }} };
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    harness.checks = checks;
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode_module.Options = .{ .stop = &stop, .checks = checks };
+    const hint = "hint: this is the project's tests runner: tests{}";
+    const ran = try codemode_module.run(gpa, arena, view.catalog(), "text(tests{})", options);
+    try testing.expect(!ran.failed);
+    try testing.expect(std.mem.find(u8, ran.text, "ok 0 tests") != null);
+    try testing.expect(std.mem.find(u8, ran.text, hint) == null);
+
+    const direct = "text(tools.bash{command=\"printf '1..0\\n'\"})";
+    const first = try codemode_module.run(gpa, arena, view.catalog(), direct, options);
+    try testing.expect(!first.failed);
+    try testing.expect(std.mem.find(u8, first.text, hint) != null);
+    const next = try codemode_module.run(gpa, arena, view.catalog(), direct, options);
+    try testing.expect(!next.failed);
+    try testing.expect(std.mem.find(u8, next.text, hint) == null);
+}
+
 test "session catalog: every native tool is a fields tool; another tool is not" {
     const Native = struct {
         const LISTED = harness_catalog.TOOLS ++ [_]harness_catalog.Tool{.{
@@ -1899,7 +1949,7 @@ test "session catalog: every native tool is a fields tool; another tool is not" 
             _: *anyopaque,
             _: []const u8,
             _: []const u8,
-            _: bool,
+            _: harness_catalog.StartOptions,
             _: *const std.atomic.Value(bool),
         ) harness_catalog.StartError!harness_catalog.CallId {
             return error.UnknownTool;

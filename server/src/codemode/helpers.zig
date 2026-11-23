@@ -680,6 +680,9 @@ pub const Amend = *const fn (
 /// names the tool and the call, as for a plain tools.NAME call that failed.
 pub const ToolError = *const fn (ev: *Eval, name: []const u8, text: []const u8) LuaFailure;
 
+/// Calls tools.bash for a test runner, without a hint to use the helper already in use.
+const RunnerBash = *const fn (ev: *Eval, bash: Value, args: []const Value) LuaFailure![]const Value;
+
 /// What the native helpers reach: the script's tools table, the catalog's tools, the read of a
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
 /// built-in state.
@@ -689,6 +692,7 @@ const Context = struct {
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
+    runner_bash: RunnerBash,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
     /// the checks.json files again.
@@ -781,6 +785,7 @@ pub fn setup(
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
+    runner_bash: RunnerBash,
     amend: ?Amend,
     with_catalog: bool,
     checks: checks_config.Config,
@@ -797,6 +802,7 @@ pub fn setup(
         .read_file = read_file,
         .read_page = read_page,
         .tool_error = tool_error,
+        .runner_bash = runner_bash,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
@@ -1307,6 +1313,12 @@ const Call = struct {
     /// tools.NAME(args) or, structured, tools.NAME(args, {structured=true, expect="any"}): the
     /// first value.
     fn call_tool(c: Call, tool_name: []const u8, args: Value, structured: bool) LuaFailure!Value {
+        return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
+    }
+
+    const ToolMode = enum { plain, structured, test_runner };
+
+    fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
         const f = get(ev, c.context.tools, tool_name);
         if (f.kind == .nil) return c.failf(
@@ -1315,14 +1327,17 @@ const Call = struct {
         );
         var argv: [2]Value = .{ args, NIL };
         var count: usize = 1;
-        if (structured) {
+        if (mode != .plain) {
             const options = try new_table(ev);
             try put(ev, options, "structured", value.TRUE);
             try put_text(ev, options, "expect", "any");
             argv[1] = value.table_value(options);
             count = 2;
         }
-        const r = try eval.call_value(ev, f, argv[0..count]);
+        const r = switch (mode) {
+            .plain, .structured => try eval.call_value(ev, f, argv[0..count]),
+            .test_runner => try c.context.runner_bash(ev, f, &argv),
+        };
         return if (r.len > 0) r[0] else NIL;
     }
 
@@ -3453,7 +3468,7 @@ fn run_runner(
             else => value.int_value(default_s),
         },
     );
-    const b = try c.call_tool("bash", value.table_value(bash_args), true);
+    const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
     const ran = try runner_report(c, kind, r, command, b);
     if (c.context.coordination) |coordination| {
         if (coordination.test_record) |record| {

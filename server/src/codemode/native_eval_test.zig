@@ -12,7 +12,7 @@ fn start(
     _: *anyopaque,
     _: []const u8,
     _: []const u8,
-    _: bool,
+    _: catalog.StartOptions,
     _: *const std.atomic.Value(bool),
 ) catalog.StartError!catalog.CallId {
     return error.UnknownTool;
