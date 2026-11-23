@@ -620,6 +620,70 @@ pub fn call_tool(
     return host.call(arena, entry.plugin, operation, args_json);
 }
 
+pub const CONTEXT_BYTES_MAX = 64 * 1024;
+pub const FoldPhase = enum { before_fold, after_fold };
+
+/// Tests the published set under the same lock as the invocation.
+pub fn has_fold_hook(host: *Host, phase: FoldPhase) bool {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    for (host.registry.entries) |entry| {
+        if (is_fold_hook(entry, phase)) return true;
+    }
+    return false;
+}
+
+/// Invokes the phase in plugin id order. On success, `text` is the joined note.
+pub fn fold_context(
+    host: *Host,
+    arena: Allocator,
+    phase: FoldPhase,
+    snapshot: []const u8,
+) Allocator.Error!Outcome {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    var notes: std.ArrayList(u8) = .empty;
+    var size: usize = 0;
+    const operation = switch (phase) {
+        .before_fold => "context.before_fold",
+        .after_fold => "context.after_fold",
+    };
+    for (host.registry.entries) |entry| {
+        if (!is_fold_hook(entry, phase)) continue;
+        const outcome = try host.call(arena, entry.plugin, operation, snapshot);
+        if (outcome.is_error) return outcome;
+        const result = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .is_error = true, .text = "invalid plugin context JSON" },
+            };
+        const note = if (result == .object) result.object.get("note") else null;
+        if (note == null or note.? != .string) return .{
+            .is_error = true,
+            .text = try arena.print("plugin context {t} requires note", .{phase}),
+        };
+        const text = note.?.string;
+        size += text.len + 2;
+        if (size > CONTEXT_BYTES_MAX) return .{
+            .is_error = true,
+            .text = "plugin context contributions exceed 64 KiB",
+        };
+        if (text.len == 0) continue;
+        if (notes.items.len > 0) try notes.appendSlice(arena, "\n\n");
+        try notes.appendSlice(arena, text);
+    }
+    return .{ .is_error = false, .text = notes.items };
+}
+
+fn is_fold_hook(entry: Registry.Entry, phase: FoldPhase) bool {
+    if (entry.descriptor != .context) return false;
+    const hook = entry.descriptor.context.hook;
+    return switch (phase) {
+        .before_fold => hook == .before_fold,
+        .after_fold => hook == .after_fold,
+    };
+}
+
 /// Runs the published command `command` of `plugin` with `args`.
 pub fn command(
     host: *Host,

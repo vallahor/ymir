@@ -14,6 +14,7 @@ const Block = types.Block;
 gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 messages: std.ArrayList(Message) = .empty,
+has_fold: bool = false,
 
 /// The most messages the history holds; a fold runs long before this.
 pub const MESSAGES_MAX: u32 = 100_000;
@@ -49,14 +50,15 @@ pub fn append_text(history: *History, role: types.Role, text: []const u8) error{
     try history.append(.{ .role = role, .blocks = &blocks });
 }
 
-/// Adds `text` as one more text block of the last message (a user message).
-pub fn add_to_last(history: *History, text: []const u8) error{OutOfMemory}!void {
+/// Adds a text block to the last message (a user message).
+pub fn add_to_last(history: *History, block: Block) error{OutOfMemory}!void {
+    assert(block == .text or block == .skill_text);
     assert(history.messages.items.len > 0);
     const arena = history.arena.allocator();
     const last = &history.messages.items[history.messages.items.len - 1];
     const blocks = try arena.alloc(Block, last.blocks.len + 1);
     @memcpy(blocks[0..last.blocks.len], last.blocks);
-    blocks[last.blocks.len] = .{ .text = try arena.dupe(u8, text) };
+    blocks[last.blocks.len] = try clone_block(arena, block);
     last.blocks = blocks;
 }
 
@@ -78,6 +80,7 @@ pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMe
     history.arena.deinit();
     history.messages = list;
     history.arena = next;
+    history.has_fold = true;
 }
 
 /// The messages from `from` on leave the history (a rewind). As with a fold, the kept
@@ -96,6 +99,7 @@ pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
     history.arena.deinit();
     history.messages = list;
     history.arena = next;
+    if (from == 0) history.has_fold = false;
 }
 
 /// The ids of the last assistant message's tool calls that have no result yet.
@@ -141,6 +145,13 @@ pub fn clone_message(arena: std.mem.Allocator, message: Message) error{OutOfMemo
 fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block {
     return switch (block) {
         .text => |text| .{ .text = try arena.dupe(u8, text) },
+        .skill_text => |skill| .{ .skill_text = .{
+            .text = try arena.dupe(u8, skill.text),
+            .provenance = .{
+                .action = skill.provenance.action,
+                .name = try arena.dupe(u8, skill.provenance.name),
+            },
+        } },
         .thinking => |thinking| .{ .thinking = .{
             .text = try arena.dupe(u8, thinking.text),
             .signature = try arena.dupe(u8, thinking.signature),
@@ -157,10 +168,18 @@ fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block 
                 .text => |text| .{ .text = try arena.dupe(u8, text) },
                 .image => |image| .{ .image = try clone_image(arena, image) },
             };
-            break :blk .{ .tool_result = .{ .call_id = try arena.dupe(
-                u8,
-                result.call_id,
-            ), .parts = parts, .is_error = result.is_error } };
+            const file_calls = try arena.alloc(Block, result.file_calls.len);
+            for (result.file_calls, file_calls) |call_block, *out| {
+                assert(call_block == .tool_call);
+                out.* = try clone_block(arena, call_block);
+            }
+            break :blk .{ .tool_result = .{
+                .call_id = try arena.dupe(u8, result.call_id),
+                .parts = parts,
+                .is_error = result.is_error,
+                .script_calls = result.script_calls,
+                .file_calls = file_calls,
+            } };
         },
         .image => |image| .{ .image = try clone_image(arena, image) },
     };
@@ -191,7 +210,7 @@ test "agent history: append, fold and the results of calls that never ran" {
     try testing.expectEqual(@as(usize, 3), history.items().len);
     try testing.expectEqualStrings("[ymir summary] note", history.items()[0].blocks[0].text);
     try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);
-    try history.add_to_last("notice");
+    try history.add_to_last(.{ .text = "notice" });
     try testing.expectEqualStrings("notice", history.items()[2].blocks[1].text);
     // A rewind keeps the messages before its mark, in a new arena.
     try history.truncate(2);

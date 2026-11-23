@@ -18,10 +18,10 @@ const Writer = std.Io.Writer;
 pub const AT_DEFAULT_MAX: u64 = 180_000;
 /// The share of the window where the fold triggers when the window is smaller.
 pub const TRIGGER_PERCENT: u64 = 85;
-/// The chars of a tool result's head and of its tail in the summary input.
-pub const RESULT_CUT_CHARS: usize = 2_000;
-/// The most bytes of the rendered span sent to the summary call.
-pub const RENDER_BYTES_MAX: usize = 4 * 1024 * 1024;
+/// The bytes kept from a tool result in the summary request, split between head and tail.
+pub const SUMMARY_RESULT_MAX: usize = 2_000;
+pub const SUMMARY_SYSTEM =
+    "You summarize a coding agent's conversation for the agent that continues it.";
 
 pub const NOTE_PREFIX =
     "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
@@ -30,11 +30,35 @@ pub const NOTE_PREFIX =
     "Continue the current task.\n\n";
 
 pub const SUMMARY_PROMPT =
-    \\Write a handoff note for the agent that continues this work once the conversation above leaves its context.
-    \\That agent sees only this note and the newest messages, and it has the same tools. State the task in the
-    \\user's words, what is done, the checks that passed, the files changed, what is in progress and the next
-    \\steps. Keep exact names, paths, commands and numbers. Write no greeting.
-;
+    "Write a handoff note for the agent that continues this work once the conversation " ++
+    "above leaves its context. That agent sees only this note and the newest messages, " ++
+    "and it has the same tools.\n" ++
+    "\n" ++
+    "Use these sections in this order; leave out one that would be empty:\n" ++
+    "\n" ++
+    "## Goal\n" ++
+    "What the user wants, in their words, and the current task.\n" ++
+    "## Constraints\n" ++
+    "Rules, corrections and preferences of the user that still hold.\n" ++
+    "## Done\n" ++
+    "Finished work: edits and decisions.\n" ++
+    "## Checks\n" ++
+    "One line per check or test run: the command, its result with counts, and \"stale\" " ++
+    "if a file it covers was edited after it. Then the checks the task still needs.\n" ++
+    "## In progress\n" ++
+    "What was under way when the conversation stopped, and the exact next step. Name a " ++
+    "check as the next step only if it has not passed at the current state.\n" ++
+    "## Open problems\n" ++
+    "Failures not solved yet, with the exact error text.\n" ++
+    "## Files\n" ++
+    "At most 15 files that matter, with line ranges when known.\n" ++
+    "## Facts to keep\n" ++
+    "Names, ids, commands, results and decisions the next agent would otherwise have to " ++
+    "find again.\n" ++
+    "\n" ++
+    "Write short bullets. Copy paths, identifiers, commands and error messages exactly. " ++
+    "Record the state of the work (uncommitted, committed, pushed, merged). Do not " ++
+    "describe this note or how it was made.";
 
 /// The context size in tokens where the next request folds first. `at` (the `context`
 /// setting's `at`; 0: not set) replaces the default; it stays at most the window's share.
@@ -60,6 +84,103 @@ pub fn keep_from(messages: []const Message) usize {
     return 0;
 }
 
+const KEEP_TOKENS = 15_000;
+const RESERVE_TOKENS_MIN = 16_000;
+const RATIO_ESTIMATE_MIN = 20_000;
+
+/// A measured prompt scales estimates only when the estimate is large enough.
+pub fn measure_ratio(real: u64, estimate: i64, prior: f64) f64 {
+    if (real == 0 or estimate < RATIO_ESTIMATE_MIN) return prior;
+    return std.math.clamp(@as(f64, @floatFromInt(real)) / @as(f64, @floatFromInt(estimate)), 1, 3);
+}
+
+pub fn scale_tokens(estimate: i64, ratio: f64) i64 {
+    assert(estimate >= 0);
+    assert(ratio >= 1 and ratio <= 3);
+    return @intFromFloat(@as(f64, @floatFromInt(estimate)) * ratio);
+}
+
+/// The reference limits the request's keep budget before scaling it into estimated tokens.
+pub fn keep_budget(window: u64, at_setting: u64, keep_setting: u64, ratio: f64) u64 {
+    assert(ratio >= 1 and ratio <= 3);
+    const reserve = @max(window * (100 - TRIGGER_PERCENT) / 100, RESERVE_TOKENS_MIN);
+    const limit = @max(window -| reserve, window / 2);
+    const at = if (at_setting == 0)
+        @min(limit, AT_DEFAULT_MAX)
+    else if (limit > 0)
+        @min(at_setting, limit)
+    else
+        at_setting;
+    const keep = if (keep_setting == 0) KEEP_TOKENS else keep_setting;
+    const capped = if (at > 0 and keep >= at) at / 2 else keep;
+    return @intFromFloat(@as(f64, @floatFromInt(@min(at, capped))) / ratio);
+}
+
+/// Keep the requested budget at a step boundary, or at least the newest step.
+pub fn forced_keep(messages: []const Message, from: usize, budget: u64) usize {
+    var kept: u64 = 0;
+    var newest = from;
+    var index = messages.len;
+    while (index > from + 1) {
+        index -= 1;
+        const message = messages[index];
+        kept += message_tokens(message);
+        if (!is_step(message)) continue;
+        if (newest == from) newest = index;
+        if (kept >= budget) return index;
+    }
+    return newest;
+}
+
+fn is_step(message: Message) bool {
+    if (message.role == .assistant) return true;
+    if (message.blocks.len == 0) return true;
+    return message.blocks[0] != .tool_result;
+}
+
+/// The reference estimates model-visible content at four bytes per token, plus message cost.
+pub fn tokens(messages: []const Message) i64 {
+    var total: u64 = 0;
+    for (messages) |message| total += message_tokens(message);
+    return @intCast(total);
+}
+
+fn message_tokens(message: Message) u64 {
+    var bytes: u64 = 0;
+    var results: u64 = 0;
+    var plain = message.blocks.len == 0;
+    for (message.blocks) |block| switch (block) {
+        .text => |value| {
+            plain = true;
+            bytes += value.len;
+        },
+        .skill_text => |skill| {
+            plain = true;
+            bytes += skill.text.len;
+        },
+        .thinking => |value| {
+            bytes += value.text.len;
+        },
+        .redacted_thinking => {},
+        .image => {
+            bytes += 6_000;
+        },
+        .tool_call => |call| {
+            bytes += call.name.len + call.args_json.len + 20;
+        },
+        .tool_result => |result| {
+            var size: u64 = 0;
+            for (result.parts) |part| size += switch (part) {
+                .text => |value| value.len,
+                .image => 6_000,
+            };
+            results += @divFloor(size, 4) + 4;
+        },
+    };
+    if (message.role == .assistant or plain or bytes > 0) results += @divFloor(bytes, 4) + 4;
+    return results;
+}
+
 /// FNV-1a 64 of the rendered span.
 pub fn fold_id(rendered: []const u8) u64 {
     return std.hash.Fnv1a_64.hash(rendered);
@@ -70,49 +191,280 @@ pub fn id_text(buffer: *[13]u8, id: u64) []const u8 {
     return std.mem.print(buffer, "v{x:0>12}", .{id & 0xffff_ffff_ffff}) catch unreachable;
 }
 
-/// Writes `text`, or its first and last RESULT_CUT_CHARS chars with a cut line between them.
-/// The cut never splits a UTF-8 sequence.
-pub fn write_cut(w: *Writer, text: []const u8) Writer.Error!void {
-    if (text.len <= 2 * RESULT_CUT_CHARS) return w.writeAll(text);
-    var head = RESULT_CUT_CHARS;
-    // A continuation byte is 10xxxxxx: step back to the start of its sequence (at most 3).
-    var step: u8 = 0;
-    while (step < 3 and head > 0 and text[head] & 0xC0 == 0x80) : (step += 1) head -= 1;
-    var tail = text.len - RESULT_CUT_CHARS;
-    step = 0;
-    while (step < 3 and tail < text.len and text[tail] & 0xC0 == 0x80) : (step += 1) tail += 1;
-    assert(head < tail);
-    assert(tail <= text.len);
-    try w.writeAll(text[0..head]);
-    try w.print("\n[... {d} bytes cut ...]\n", .{tail - head});
-    try w.writeAll(text[tail..]);
+const SPACE = " \t\r\n\x0b\x0c";
+const Render = enum { full, summary, hook };
+
+pub fn hook_text(arena: Allocator, messages: []const Message) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    render(&out.writer, messages, .hook) catch return error.OutOfMemory;
+    return out.written();
 }
 
-/// The span as plain text, one block per paragraph. `cut`: tool results are cut.
-pub fn render(w: *Writer, messages: []const Message, cut: bool) Writer.Error!void {
+fn write_cut(w: *Writer, text: []const u8) Writer.Error!void {
+    if (text.len <= SUMMARY_RESULT_MAX) return w.writeAll(text);
+    const half = @divExact(SUMMARY_RESULT_MAX, 2);
+    const head = files.utf8_prefix(text, half);
+    var tail = text.len - half;
+    while (tail < text.len and text[tail] & 0xC0 == 0x80) tail += 1;
+    try w.print("{s}\n[… {d} chars cut …]\n{s}", .{ head, tail - head.len, text[tail..] });
+}
+
+/// The id hashes the raw span, without result cuts or skill stubs.
+pub fn span_id(arena: Allocator, span: []const Message) Allocator.Error!u64 {
+    var out: Writer.Allocating = .init(arena);
+    defer out.deinit();
+    render(&out.writer, span, .full) catch return error.OutOfMemory;
+    return fold_id(out.written());
+}
+
+fn render(w: *Writer, messages: []const Message, mode: Render) Writer.Error!void {
+    var calls: []const types.Block = &.{};
     for (messages) |message| {
-        for (message.blocks) |block| {
-            switch (block) {
-                .text => |text| try w.print("{t}: {s}\n\n", .{ message.role, text }),
-                .thinking, .redacted_thinking, .image => {},
-                .tool_call => |call| try w.print(
-                    "tool call {s} {s}: {s}\n\n",
-                    .{ call.id, call.name, call.args_json },
-                ),
-                .tool_result => |result| {
-                    try w.print("tool result {s}{s}:\n", .{ result.call_id, if (result.is_error)
-                        " (error)"
-                    else
-                        "" });
-                    for (result.parts) |part| switch (part) {
-                        .text => |text| if (cut) try write_cut(w, text) else try w.writeAll(text),
-                        .image => try w.writeAll("[image]"),
-                    };
-                    try w.writeAll("\n\n");
-                },
+        if (message.role == .assistant) {
+            calls = message.blocks;
+            try w.writeAll("## assistant\n");
+            for (message.blocks) |block| try render_block(w, block);
+            continue;
+        }
+        var user_head = false;
+        const legacy = if (mode == .summary) legacy_skill(message) else null;
+        if (message.blocks.len == 0) try w.writeAll("## user\n");
+        for (message.blocks, 0..) |block, index| {
+            if (block == .tool_result) {
+                user_head = false;
+                try render_result(w, block.tool_result, calls, mode);
+                continue;
             }
+            if (mode == .summary and block == .skill_text) {
+                try render_skill_stub(w, block.skill_text.provenance.name);
+                user_head = false;
+                continue;
+            }
+            if (legacy) |skill| {
+                if (index == skill.block_index) {
+                    try render_skill_stub(w, skill.name);
+                    try w.writeAll("## user\n");
+                    if (skill.request.len != 0) try w.print("{s}\n", .{skill.request});
+                    user_head = true;
+                    continue;
+                }
+            }
+            if (!user_head) try w.writeAll("## user\n");
+            user_head = true;
+            try render_block(w, block);
         }
     }
+}
+
+fn render_block(w: *Writer, block: types.Block) Writer.Error!void {
+    switch (block) {
+        .text => |text| try w.print("{s}\n", .{text}),
+        .skill_text => |skill| try w.print("{s}\n", .{skill.text}),
+        .thinking, .redacted_thinking => {},
+        .image => try w.writeAll("[image]\n"),
+        .tool_call => |call| try w.print("→ {s} {s}\n", .{ call.name, call.args_json }),
+        .tool_result => unreachable,
+    }
+}
+
+fn render_result(
+    w: *Writer,
+    result: types.ToolResult,
+    calls: []const types.Block,
+    mode: Render,
+) Writer.Error!void {
+    const name = for (calls) |block| {
+        if (block == .tool_call and std.mem.eql(u8, block.tool_call.id, result.call_id))
+            break block.tool_call.name;
+    } else "";
+    try w.print("## result of {s}{s}\n", .{ name, if (result.is_error) " (error)" else "" });
+    for (result.parts) |part| switch (part) {
+        .text => |text| {
+            if (mode == .full) try w.writeAll(text) else try write_cut(w, text);
+            try w.writeByte('\n');
+        },
+        .image => try w.writeAll("[image]\n"),
+    };
+}
+
+fn render_skill_stub(w: *Writer, name: []const u8) Writer.Error!void {
+    try w.print("## user\n[skill {s} loaded]\n", .{name});
+}
+
+const LegacySkill = struct {
+    name: []const u8,
+    request: []const u8,
+    block_index: usize,
+};
+
+/// Old slash loads prefixed the request with a skill envelope in the first text block.
+fn legacy_skill(message: Message) ?LegacySkill {
+    if (message.role != .user) return null;
+    for (message.blocks) |block| {
+        if (block == .tool_result) return null;
+    }
+    for (message.blocks, 0..) |block, index| switch (block) {
+        .text => |value| return legacy_envelope(value, index),
+        .skill_text => return null,
+        else => {},
+    };
+    return null;
+}
+
+fn legacy_envelope(value: []const u8, index: usize) ?LegacySkill {
+    const head = "<skill name=\"";
+    if (!std.mem.startsWith(u8, value, head)) return null;
+    const fields = value[head.len..];
+    const name, const tail = std.mem.cut(u8, fields, "\" location=\"") orelse return null;
+    if (name.len == 0) return null;
+    _, const body = std.mem.cut(u8, tail, "\">") orelse return null;
+    _, const rest = std.mem.cut(u8, body, "\n</skill>") orelse return null;
+    return .{ .name = name, .request = std.mem.trim(u8, rest, SPACE), .block_index = index };
+}
+
+/// A summary by rules when the model gives no usable answer.
+pub fn rule_summary(arena: Allocator, span: []const Message) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    write_rule_summary(arena, &out.writer, span) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn write_rule_summary(
+    arena: Allocator,
+    out: *Writer,
+    span: []const Message,
+) (Allocator.Error || Writer.Error)!void {
+    var asks: [6][]const u8 = undefined;
+    var ask_count: usize = 0;
+    var commands: [8][]const u8 = undefined;
+    var command_count: usize = 0;
+    var changed: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var counts: std.StringArrayHashMapUnmanaged(u32) = .empty;
+    var failures: usize = 0;
+    var answer: []const u8 = "";
+    for (span) |message| {
+        var joined: std.ArrayList(u8) = .empty;
+        const legacy = legacy_skill(message);
+        for (message.blocks, 0..) |block, index| switch (block) {
+            .text => |value| {
+                if (legacy) |skill| {
+                    if (index == skill.block_index) {
+                        try joined.appendSlice(arena, skill.request);
+                        continue;
+                    }
+                }
+                try joined.appendSlice(arena, value);
+            },
+            .skill_text => {},
+            .tool_result => |result| if (result.is_error) {
+                failures += 1;
+            },
+            .tool_call => |call| {
+                const count = try counts.getOrPut(arena, call.name);
+                if (!count.found_existing) count.value_ptr.* = 0;
+                count.value_ptr.* += 1;
+                const kind = std.meta.stringToEnum(enum { write, edit, bash }, call.name);
+                switch (kind orelse continue) {
+                    .write, .edit => {
+                        const path = try tool_arg(arena, call.args_json, "path");
+                        if (path.len > 0) try changed.put(arena, path, {});
+                    },
+                    .bash => if (command_count < commands.len) {
+                        const command = try tool_arg(arena, call.args_json, "command");
+                        commands[command_count] = try cut_first_line(arena, command, 80);
+                        command_count += 1;
+                    },
+                }
+            },
+            .image, .thinking, .redacted_thinking => {},
+        };
+        const value = std.mem.trim(u8, joined.items, SPACE);
+        if (value.len == 0) continue;
+        switch (message.role) {
+            .user => {
+                const first = try cut_first_line(arena, value, 160);
+                if (first.len == 0) continue;
+                asks[ask_count % asks.len] = first;
+                ask_count += 1;
+            },
+            .assistant => answer = value,
+        }
+    }
+    if (ask_count == 0) {
+        try out.writeAll("- (the work of an earlier request, continued)\n");
+    } else {
+        try out.writeAll("- asked: ");
+        const first = ask_count -| asks.len;
+        for (first..ask_count) |index| {
+            if (index != first) try out.writeAll("; ");
+            try out.writeAll(asks[index % asks.len]);
+        }
+        try out.writeByte('\n');
+    }
+    if (counts.count() > 0) {
+        try out.writeAll("- tools: ");
+        for (counts.keys(), counts.values(), 0..) |name, count, index| {
+            if (index != 0) try out.writeAll(", ");
+            try out.print("{s} ×{d}", .{ name, count });
+        }
+        if (failures > 0) try out.print(" · {d} failed", .{failures});
+        try out.writeByte('\n');
+    }
+    if (changed.count() > 0) {
+        try out.print("- changed: {s}\n", .{try std.mem.join(arena, ", ", changed.keys())});
+    }
+    if (command_count > 0) {
+        const text = try std.mem.join(arena, " · ", commands[0..command_count]);
+        try out.print("- ran: {s}\n", .{text});
+    }
+    if (answer.len > 0) try out.print("- answered: {s}\n", .{try cut_rule(arena, answer, 600)});
+}
+
+fn cut_first_line(arena: Allocator, text: []const u8, limit: usize) Allocator.Error![]const u8 {
+    const first = std.mem.findScalar(u8, text, '\n') orelse text.len;
+    return cut_rule(arena, text[0..first], limit);
+}
+
+fn cut_rule(arena: Allocator, text: []const u8, limit: usize) Allocator.Error![]const u8 {
+    if (text.len <= limit) return text;
+    return std.mem.concat(arena, u8, &.{ files.utf8_prefix(text, limit), "…" });
+}
+
+fn tool_arg(arena: Allocator, json: []const u8, field: []const u8) Allocator.Error![]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+    if (value != .object) return "";
+    const item = value.object.get(field) orelse return "";
+    return if (item == .string) item.string else "";
+}
+
+pub fn request_text(
+    arena: Allocator,
+    span: []const Message,
+    previous: []const u8,
+    before: []const u8,
+) Allocator.Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    write_request(&out.writer, span, previous, before) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn write_request(
+    w: *Writer,
+    span: []const Message,
+    previous: []const u8,
+    before: []const u8,
+) Writer.Error!void {
+    if (previous.len > 0) {
+        try w.print("<previous-summary>\n{s}\n</previous-summary>\n\n", .{previous});
+    }
+    try w.writeAll("<conversation>\n");
+    try render(w, span, .summary);
+    try w.writeAll("</conversation>\n\n" ++ SUMMARY_PROMPT);
+    if (before.len > 0) try w.print("\n\n{s}", .{before});
 }
 
 // The codemode digest. A fold note ends with the codemode work of the folded span: the scripts
@@ -151,11 +503,6 @@ const HARNESS_ERRORS = [_][]const u8{
     "no such column",
 };
 
-/// The nested calls of a codemode result, by call id.
-pub const Calls = std.StringHashMapUnmanaged(u32);
-/// The most codemode results whose counts wait for a fold.
-pub const CALLS_KEPT_MAX: u32 = 4096;
-
 pub const Script = struct {
     calls: u32,
     /// Cut to CODEMODE_SCRIPT_MAX.
@@ -172,7 +519,6 @@ pub const Digest = struct {
 pub fn codemode_digest(
     arena: Allocator,
     span: []const Message,
-    calls: *const Calls,
     prev: Digest,
 ) Allocator.Error![]const u8 {
     var scripts: std.ArrayList(Script) = .empty;
@@ -195,7 +541,7 @@ pub fn codemode_digest(
             for (pending.items) |failure|
                 if (!has(errors.items, failure)) try errors.append(arena, failure);
             pending.clearRetainingCapacity();
-            const count = calls.get(block.tool_call.id) orelse 0;
+            const count = result.script_calls;
             if (count >= CODEMODE_MIN_CALLS) try scripts.append(
                 arena,
                 .{ .calls = count, .code = try script_cut(
@@ -252,24 +598,58 @@ pub const Cut = struct {
     prev: Digest,
 };
 
-/// The head of the backlog block: a fold note ends with the project's approved items and open
-/// questions when it has any (workers/backlog.zig), before the codemode digest.
-pub const BACKLOG_HEAD = "[ymir backlog] The project's backlog: an answer here is the user's " ++
-    "and stands; do not ask it again.";
+const ANCHOR_LINE = "Task (verbatim): ";
 
-/// The lines of the backlog block now; "" when the project has none. The text lives in `arena`.
-pub const BlockSource = struct {
-    context: *anyopaque,
-    block: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8,
+/// A note may carry old skill reload advice. The skill messages decide what is loaded.
+pub fn skill_lines_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const head = "skill ";
+    const middle = " was loaded; reload it with skill{load=\"";
+    const tail = "\"} if needed";
+    var output: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, SPACE);
+        if (std.mem.startsWith(u8, trimmed, head) and std.mem.endsWith(u8, trimmed, tail)) {
+            if (std.mem.find(u8, trimmed, middle)) |at| {
+                if (at > head.len) continue;
+            }
+        }
+        if (output.items.len > 0) try output.append(arena, '\n');
+        try output.appendSlice(arena, line);
+    }
+    return std.mem.trim(u8, output.items, SPACE);
+}
+
+pub const Note = struct {
+    body: []const u8,
+    anchor: []const u8 = "",
+    scout: []const u8 = "",
+    outline: []const u8 = "",
+    digest: []const u8 = "",
+    regions: []const u8 = "",
+    before: []const u8 = "",
 };
 
-/// `text` without the backlog block (from its head to the first empty line or the end), trimmed:
-/// each fold writes the block again from the rows, never from a summary.
-pub fn backlog_cut(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    const at = std.mem.find(u8, text, BACKLOG_HEAD) orelse return text;
-    const after = text[at..];
-    const tail = if (std.mem.find(u8, after, "\n\n")) |end| after[end..] else "";
-    return std.mem.trim(u8, try std.mem.concat(arena, u8, &.{ text[0..at], tail }), " \t\r\n");
+pub fn note_text(arena: Allocator, note: Note) Allocator.Error![]const u8 {
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(arena, note.body);
+    const sections = [_][]const u8{ note.scout, note.outline, note.digest, note.regions, note.before };
+    for (sections) |section| {
+        if (section.len == 0) continue;
+        try body.appendSlice(arena, "\n\n");
+        try body.appendSlice(arena, section);
+    }
+    if (note.anchor.len == 0) return std.mem.concat(arena, u8, &.{ NOTE_PREFIX, body.items });
+    var output: std.ArrayList(u8) = .empty;
+    try output.appendSlice(arena, NOTE_PREFIX ++ ANCHOR_LINE);
+    try output.appendSlice(arena, note.anchor);
+    var lines = std.mem.splitScalar(u8, body.items, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0 and lines.index == null) break;
+        if (std.mem.startsWith(u8, std.mem.trim(u8, line, SPACE), ANCHOR_LINE)) continue;
+        try output.print(arena, "\n{s}", .{line});
+    }
+    return output.items;
 }
 
 /// `text` without the digest block (from its head to the first empty line or the end), trimmed,
@@ -457,8 +837,8 @@ test "agent fold: trigger, kept step, id and the head and tail cut" {
     try write_cut(&out.writer, &big);
     const cut = out.written();
     try testing.expect(cut[0] == 'H' and cut[cut.len - 1] == 'T');
-    try testing.expect(std.mem.find(u8, cut, "[... 1000 bytes cut ...]") != null);
-    try testing.expectEqual(@as(usize, 4_000 + "\n[... 1000 bytes cut ...]\n".len), cut.len);
+    try testing.expect(std.mem.find(u8, cut, "[… 3000 chars cut …]") != null);
+    try testing.expectEqual(@as(usize, 2_000 + "\n[… 3000 chars cut …]\n".len), cut.len);
 }
 
 const UNKNOWN = "[script error]\n[string \"codemode\"]:1: tests: unknown field verbose; fields: " ++
@@ -468,7 +848,6 @@ const UNKNOWN = "[script error]\n[string \"codemode\"]:1: tests: unknown field v
 const Span = struct {
     arena: Allocator,
     messages: std.ArrayList(Message) = .empty,
-    calls: Calls = .empty,
 
     fn add(
         span: *Span,
@@ -487,14 +866,18 @@ const Span = struct {
         const parts = try span.arena.alloc(types.ResultPart, 1);
         parts[0] = .{ .text = out };
         const result = try span.arena.alloc(types.Block, 1);
-        result[0] = .{ .tool_result = .{ .call_id = id, .parts = parts, .is_error = failed } };
+        result[0] = .{ .tool_result = .{
+            .call_id = id,
+            .parts = parts,
+            .is_error = failed,
+            .script_calls = count,
+        } };
         try span.messages.append(span.arena, .{ .role = .assistant, .blocks = call });
         try span.messages.append(span.arena, .{ .role = .user, .blocks = result });
-        try span.calls.put(span.arena, id, count);
     }
 };
 
-test "agent fold: the codemode digest keeps the scripts with the most calls and the harness errors a script fixed" {
+test "agent fold: the digest keeps scripts with the most calls and fixed harness errors" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -522,7 +905,7 @@ test "agent fold: the codemode digest keeps the scripts with the most calls and 
         true,
         "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'grep')",
     );
-    const got = try codemode_digest(arena, span.messages.items, &span.calls, .{});
+    const got = try codemode_digest(arena, span.messages.items, .{});
     try testing.expect(got.len <= CODEMODE_MAX);
     // The most calls first; empty lines go.
     try testing.expect(std.mem.startsWith(u8, got, CODEMODE_HEAD ++ "\n- 8 calls:\n  x()\n  " ++
@@ -547,10 +930,10 @@ test "agent fold: the codemode digest keeps the scripts with the most calls and 
     );
 
     // Nothing to keep: no block, no head.
-    try testing.expectEqualStrings("", try codemode_digest(arena, &.{}, &span.calls, .{}));
+    try testing.expectEqualStrings("", try codemode_digest(arena, &.{}, .{}));
     try testing.expectEqualStrings(
         "",
-        try codemode_digest(arena, span.messages.items[2..10], &span.calls, .{}),
+        try codemode_digest(arena, span.messages.items[2..10], .{}),
     );
 
     // The cut: the text around it and the items back; a block from them alone is the same.
@@ -561,7 +944,7 @@ test "agent fold: the codemode digest keeps the scripts with the most calls and 
     try testing.expectEqualStrings("before\n\nafter", cut.rest);
     try testing.expectEqual(@as(usize, 3), cut.prev.scripts.len);
     try testing.expectEqual(@as(usize, 1), cut.prev.errors.len);
-    try testing.expectEqualStrings(got, try codemode_digest(arena, &.{}, &span.calls, cut.prev));
+    try testing.expectEqualStrings(got, try codemode_digest(arena, &.{}, cut.prev));
     try testing.expectEqualStrings(
         "no block here",
         (try codemode_cut(arena, "no block here")).rest,
@@ -570,9 +953,229 @@ test "agent fold: the codemode digest keeps the scripts with the most calls and 
     // A new span's items come first; the previous ones fill the free slots.
     var newer: Span = .{ .arena = arena };
     try newer.add("n1", "fresh()", 20, false, "ok");
-    const mixed = try codemode_digest(arena, newer.messages.items, &newer.calls, cut.prev);
+    const mixed = try codemode_digest(arena, newer.messages.items, cut.prev);
     try testing.expect(std.mem.startsWith(u8, mixed, CODEMODE_HEAD ++
         "\n- 20 calls:\n  fresh()\n- 8 calls:\n  x()\n  y()\n- 5 calls:"));
     try testing.expect(std.mem.find(u8, mixed, "- 4 calls") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, mixed, "- fixed: "));
+}
+
+test "context/compact uses the reference real-token keep budget" {
+    try testing.expectEqual(15_000, keep_budget(200_000, 0, 0, 1));
+    try testing.expectEqual(1_000, keep_budget(200_000, 4_000, 8_000, 2));
+    try testing.expectEqual(2_000, keep_budget(8_000, 8_000, 0, 1));
+    try testing.expectEqual(0, keep_budget(0, 0, 0, 1));
+    try testing.expectEqual(10_000, keep_budget(200_000, 0, 20_000, 2));
+    try testing.expectEqual(1.5, measure_ratio(100_000, 19_999, 1.5));
+    try testing.expectEqual(2, measure_ratio(40_000, 20_000, 1));
+    try testing.expectEqual(3, measure_ratio(100_000, 20_000, 1));
+    try testing.expectEqual(5, scale_tokens(3, 1.75));
+}
+
+test "fold rule summary uses the reference text for tools, edits, and failures" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const messages: []const Message = &.{
+        .{ .role = .user, .blocks = &.{.{ .text = "  Change a.zig.\nMore detail." }} },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .tool_call = .{ .id = "edit", .name = "edit", .args_json = "{\"path\":\"a.zig\"}" } },
+        } },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+            .call_id = "edit",
+            .parts = &.{.{ .text = "Denied" }},
+            .is_error = true,
+        } }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = "  No change.\nIt was denied.  " }} },
+    };
+    try testing.expectEqualStrings(
+        "- asked: Change a.zig.\n- tools: edit ×1 · 1 failed\n" ++
+            "- changed: a.zig\n- answered: No change.\nIt was denied.\n",
+        try rule_summary(arena, messages),
+    );
+}
+
+test "fold request uses the reference summary prompt and system text" {
+    try testing.expectEqualStrings(@embedFile("testdata/fold_prompt.txt"), SUMMARY_PROMPT);
+    try testing.expectEqualStrings(
+        "You summarize a coding agent's conversation for the agent that continues it.",
+        SUMMARY_SYSTEM,
+    );
+}
+
+test "fold request frames the previous note and puts the instructions after the conversation" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const text = try request_text(arena, &.{}, "prior", "");
+    try testing.expectEqualStrings(
+        "<previous-summary>\nprior\n</previous-summary>\n\n" ++
+            "<conversation>\n</conversation>\n\n" ++ @embedFile("testdata/fold_prompt.txt"),
+        text,
+    );
+    try testing.expectEqualStrings(
+        "<conversation>\n</conversation>\n\n" ++ @embedFile("testdata/fold_prompt.txt"),
+        try request_text(arena, &.{}, "", ""),
+    );
+}
+
+test "fold render writes one result heading per call and keeps text and image blocks" {
+    const messages: []const Message = &.{
+        .{ .role = .user, .blocks = &.{.{ .text = "Go." }} },
+        .{ .role = .assistant, .blocks = &.{
+            .{ .thinking = .{ .text = "hidden" } },
+            .{ .text = "Reading." },
+            .{ .tool_call = .{ .id = "c1", .name = "read", .args_json = "{}" } },
+        } },
+        .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+            .call_id = "c1",
+            .is_error = true,
+            .parts = &.{ .{ .text = "missing" }, .{ .image = .{
+                .media_type = "image/png",
+                .data = "",
+            } } },
+        } }} },
+    };
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try render(&out.writer, messages, .summary);
+    try testing.expectEqualStrings(
+        "## user\nGo.\n## assistant\nReading.\n→ read {}\n## result of read (error)\n" ++
+            "missing\n[image]\n",
+        out.written(),
+    );
+}
+
+test "fold render cuts tool results at 2000 bytes without splitting UTF-8" {
+    const left: [999]u8 = @splat('a');
+    const right: [999]u8 = @splat('z');
+    const text = left ++ "é" ++ "x" ++ "é" ++ right;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write_cut(&out.writer, text);
+    try testing.expectEqualStrings(
+        left ++ "\n[… 5 chars cut …]\n" ++ right,
+        out.written(),
+    );
+    out.clearRetainingCapacity();
+    const limit = left ++ "12" ++ right;
+    try write_cut(&out.writer, limit);
+    try testing.expectEqualStrings(limit, out.written());
+}
+
+test "fold skill provenance: load and again are stubs; removal and user text are literal" {
+    const phrase = "Use the demo skill again: its instructions above apply again.";
+    const removal = "Stop using the demo skill: disregard its instructions from now on, " ++
+        "unless it is loaded again.";
+    const span: []const Message = &.{
+        .{ .role = .user, .blocks = &.{
+            .{ .text = "Go." },
+            .{ .skill_text = .{
+                .text = "private instructions",
+                .provenance = .{ .name = "demo", .action = .load },
+            } },
+        } },
+        .{ .role = .user, .blocks = &.{.{ .text = removal }} },
+        .{ .role = .user, .blocks = &.{
+            .{ .skill_text = .{
+                .text = phrase,
+                .provenance = .{ .name = "demo", .action = .again },
+            } },
+            .{ .text = phrase },
+        } },
+    };
+    try expect_skill_goldens(
+        span,
+        "## user\nGo.\n## user\n[skill demo loaded]\n## user\n" ++ removal ++
+            "\n## user\n[skill demo loaded]\n## user\n" ++ phrase ++ "\n",
+        "- asked: Go.; " ++ removal ++ "; " ++ phrase ++ "\n",
+    );
+}
+
+test "fold skill provenance: legacy envelope only in the first text of a plain user message" {
+    const slash = "<skill name=\"demo\" location=\"/skills/demo/SKILL.md\">\n" ++
+        "instructions\n</skill>\n\nGo.";
+    const span: []const Message = &.{
+        .{ .role = .user, .blocks = &.{
+            .{ .image = .{ .media_type = "image/png", .data = "" } },
+            .{ .text = slash },
+            .{ .text = " Next." },
+        } },
+        .{ .role = .user, .blocks = &.{ .{ .text = "Quote:\n" }, .{ .text = slash } } },
+        .{ .role = .assistant, .blocks = &.{.{ .text = slash }} },
+        .{ .role = .user, .blocks = &.{
+            .{ .tool_result = .{ .call_id = "c1", .parts = &.{} } },
+            .{ .text = slash },
+        } },
+    };
+    try expect_skill_goldens(
+        span,
+        "## user\n[image]\n## user\n[skill demo loaded]\n## user\nGo.\n Next.\n" ++
+            "## user\nQuote:\n\n" ++ slash ++ "\n## assistant\n" ++ slash ++
+            "\n## result of \n## user\n" ++ slash ++ "\n",
+        "- asked: Go. Next.; Quote:; " ++
+            "<skill name=\"demo\" location=\"/skills/demo/SKILL.md\">\n" ++
+            "- answered: " ++ slash ++ "\n",
+    );
+}
+
+fn expect_skill_goldens(
+    span: []const Message,
+    expected_render: []const u8,
+    expected_rule: []const u8,
+) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var out: Writer.Allocating = .init(arena);
+    defer out.deinit();
+    try render(&out.writer, span, .summary);
+    try testing.expectEqualStrings(expected_render, out.written());
+    try testing.expectEqualStrings(expected_rule, try rule_summary(arena, span));
+}
+
+test "fold note puts the anchor first and appends sections in reference order" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    try testing.expectEqualStrings(
+        "[ymir summary] The conversation before this point was compacted; this is its summary. " ++
+            "Finished work and checks that passed stand: do not redo or rerun them unless " ++
+            "you edit a file they cover. Continue the current task.\n\n" ++
+            "Task (verbatim): Fix a.\nDone.\n\nscout\n\noutline\n\ndigest\n\nregions",
+        try note_text(memory.allocator(), .{
+            .body = "Done.\n  Task (verbatim): incorrect",
+            .anchor = "Fix a.",
+            .scout = "scout",
+            .outline = "outline",
+            .digest = "digest",
+            .regions = "regions",
+        }),
+    );
+    try testing.expectEqualStrings(
+        "Done.\n\nNext.",
+        try skill_lines_cut(
+            memory.allocator(),
+            "\nDone.\nskill x was loaded; reload it with skill{load=\"x\"} if needed\n\nNext. \n",
+        ),
+    );
+}
+
+test "fold digest writes scripts before resolved harness errors" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var span: Span = .{ .arena = arena };
+    try span.add("fail", "tests{}", 0, true, "[script error]\nunknown field x");
+    try span.add("pass", "f()\n\ng()", 3, false, "ok");
+    try testing.expectEqualStrings(
+        "[codemode] your scripts before this fold:\n- 3 calls:\n  f()\n  g()\n" ++
+            "- fixed: unknown field x",
+        try codemode_digest(arena, span.messages.items, .{}),
+    );
+}
+
+test {
+    _ = @import("fold_outline.zig");
+    _ = @import("fold_regions.zig");
+    _ = @import("fold_scout.zig");
 }

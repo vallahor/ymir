@@ -144,6 +144,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
+            .compaction => |item| try w.print("compaction {s}\n", .{item.summary}),
             .failure, .ended => |text| {
                 try w.print("failure {s}\n", .{text});
                 return;
@@ -1023,7 +1024,9 @@ test "agent core: a fold summarizes the span before the newest step" {
     try h.native.agent().prompt("two");
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "start\ndelta first\nend first\ndone\nstart\ndelta second\nend second\ndone\n",
+        "start\ndelta first\nend first\ndone\n" ++
+            "compaction " ++ fold.NOTE_PREFIX ++ "the summary\n" ++
+            "start\ndelta second\nend second\ndone\n",
         out.written(),
     );
     try testing.expectEqual(@as(u32, 1), h.native.folds);
@@ -1679,40 +1682,349 @@ test "agent core: a fold note ends with the codemode digest, not a block the sum
     try testing.expect(std.mem.endsWith(u8, note, "the summary\n\n" ++ fold.CODEMODE_HEAD ++
         "\n- 3 calls:\n  first()"));
     try testing.expect(std.mem.find(u8, note, "bogus") == null);
-    // The folded call's count left with it.
-    try testing.expectEqual(@as(u32, 0), h.native.script_calls.count());
     try h.finish();
 }
 
-test "agent core: a fold note gets the backlog block from its source; a block the summary wrote goes" {
+test "agent core: a refused edit does not put file content in the fold note" {
     const replies = [_]fake.Reply{
+        .{ .script = .{ .tool_name = "edit", .tool_args =
+        \\{"path":"blocked.zig","oldText":"marker","newText":"replacement"}
+        } },
         .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
-        .{ .script = .{ .text = "the summary\n\n" ++ fold.BACKLOG_HEAD ++
-            "\n#9 approved: stale" } },
+        .{ .script = .{ .text = "the summary" } },
         .{ .script = .{ .text = "second" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
-    const Lines = struct {
-        fn block(_: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-            return "#1 approved: Use SQLite?; answer: yes";
-        }
-    };
-    var context: u8 = 0;
-    h.native.fold_block = .{ .context = &context, .block = Lines.block };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "blocked.zig",
+        .data = "fn content_only_on_disk() void {\n    // marker\n}\n",
+    });
+    const Policy = @import("../policy/layers.zig").Policy;
+    const policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"file.write **/blocked.zig\"}]}",
+    }, .{ .workspace = root, .project = root });
+    var gate: @import("../policy/gate.zig") = .init(
+        testing.allocator,
+        io,
+        policy,
+        .main,
+        h.clock.clock(),
+    );
+    defer gate.deinit();
+    const full = try std.fs.path.join(arena, &.{ root, "blocked.zig" });
+    try testing.expect(try gate.allows_read(arena, full));
+    h.native.config.parts.cwd = root;
+    h.native.gate = gate.agent_gate();
+    h.native.fold_policy = &gate;
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt("one");
     try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("", t.runs.items);
+    try testing.expect(std.mem.find(u8, out.written(), "Blocked by") != null);
     try h.native.agent().prompt("two");
     try pull(&h.native, &out, null);
-    try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expectEqual(1, h.native.folds);
     const note = h.native.history.items()[0].blocks[0].text;
-    try testing.expect(std.mem.endsWith(u8, note, "the summary\n\n" ++ fold.BACKLOG_HEAD ++
-        "\n#1 approved: Use SQLite?; answer: yes"));
-    try testing.expect(std.mem.find(u8, note, "stale") == null);
+    try testing.expectEqualStrings(fold.NOTE_PREFIX ++ "the summary", note);
     try h.finish();
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[3], "content_only_on_disk") == null);
+}
+
+test "agent core: context/compact forces the same fold while idle" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = "brief" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const agent = h.native.agent();
+    try testing.expectEqual(.none, try agent.compact(arena));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt("Ship it.");
+    try pull(&h.native, &out, null);
+    const result = try agent.compact(arena);
+    try testing.expect(result == .changed);
+    const note = fold.NOTE_PREFIX ++ "brief";
+    try testing.expectEqualStrings(note, result.changed.summary);
+    try testing.expectEqual(11, result.changed.tokens_before);
+    try testing.expectEqual(@as(i64, 9 + @divFloor(note.len, 4)), result.changed.tokens_after);
+    try testing.expectEqual(.none, try agent.compact(arena));
+    try agent.prompt("Next.");
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const call = h.server.bodies.items[1];
+    const framed = "<conversation>\\n## user\\nShip it.\\n</conversation>";
+    try testing.expect(std.mem.find(u8, call, framed) != null);
+    const escaped = try std.json.Stringify.valueAlloc(arena, note, .{});
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[2], escaped) != null);
+}
+
+test "agent core: context/compact keeps steps within the configured budget" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first" } },
+        .{ .script = .{ .text = "second" } },
+        .{ .script = .{ .text = "brief" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    for ([_][]const u8{ "First.", "Next." }) |prompt_text| {
+        try agent.prompt(prompt_text);
+        try pull(&h.native, &out, null);
+    }
+    h.native.set_fold_keep(10);
+    const result = try agent.compact(memory.allocator());
+    try testing.expect(result == .changed);
+    try testing.expectEqual(20, result.changed.tokens_before);
+    const kept = h.native.history.items();
+    try testing.expectEqual(3, kept.len);
+    try testing.expectEqualStrings("Next.", kept[1].blocks[0].text);
+    try testing.expectEqualStrings("second", kept[2].blocks[0].text);
+    try h.finish();
+    const expected = "<conversation>\\n## user\\nFirst.\\n## assistant\\nfirst\\n</conversation>";
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[2], expected) != null);
+}
+
+test "agent core: context/compact during approval folds before the next request" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "brief" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    h.native.tools = tools.tools();
+    h.native.gate = .{ .context = null, .check_fn = Gate.check };
+    const agent = h.native.agent();
+    try agent.prompt("Ship it.");
+    const call_id = wait: for (0..10_000) |_| {
+        const output = agent.next() orelse return error.TestUnexpectedResult;
+        if (output == .approval) break :wait output.approval.call_id;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    try testing.expectEqual(.none, try agent.compact(memory.allocator()));
+    agent.answer(call_id, true);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    const expected = "compaction " ++ fold.NOTE_PREFIX ++ "brief\nstart\n";
+    try testing.expect(std.mem.find(u8, out.written(), expected) != null);
+    try testing.expectEqual(1, h.native.folds);
+    try h.finish();
+}
+
+test "agent core: fold hook notes reach the summary request and the next turn" {
+    const Host = @import("../plugin/host.zig");
+    const io = testing.io;
+    var directory = testing.tmpDir(.{});
+    defer directory.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try directory.dir.realPathFileAlloc(io, ".", arena);
+    try directory.dir.createDirPath(io, "source");
+    try directory.dir.writeFile(io, .{ .sub_path = "source/plugin.json", .data =
+        \\{"id":"demo","version":"1","contract":1,"experimental":true,
+        \\"runtime":"lua","entry":"plugin.lua","roles":"server"}
+    });
+    try directory.dir.writeFile(io, .{ .sub_path = "source/plugin.lua", .data =
+        \\return function(operation, input)
+        \\  if operation == "register" then
+        \\    return ymir.json.encode(ymir.json.array({
+        \\      {kind = "context", id = "before_fold"}, {kind = "context", id = "after_fold"}}))
+        \\  end
+        \\  local call = ymir.json.decode(input)
+        \\  assert(call.hook == operation:sub(9))
+        \\  assert(call.model == "fake/m" and call.message_count == 3 and call.fold_count == 0)
+        \\  if operation == "context.before_fold" then
+        \\    assert(call.note == "" and call.conversation:find("## user\nNext.\n", 1, true))
+        \\    return ymir.json.encode({note = "Before note."})
+        \\  end
+        \\  assert(call.note:find("brief\n\nBefore note.", 1, true))
+        \\  if call.conversation:find("Refuse.", 1, true) then return "{}" end
+        \\  return ymir.json.encode({note = "After note."})
+        \\end
+    });
+    var host: Host = try .init(testing.allocator, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+        .root = root,
+    });
+    defer host.deinit();
+    try host.install(arena, try std.fs.path.join(arena, &.{ root, "source" }), null);
+    try host.set(arena, "demo", .trust, null);
+    try host.set(arena, "demo", .enable, null);
+    try host.reload(arena, null);
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "brief" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    for ([_]bool{ false, true }) |refuse| {
+        var h: Harness = undefined;
+        try h.start(if (refuse) replies[0..2] else &replies, false);
+        defer h.close();
+        h.native.fold_plugins = &host;
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(if (refuse) "Refuse." else "Start.");
+        try pull(&h.native, &out, null);
+        try h.native.agent().prompt("Next.");
+        try pull(&h.native, &out, null);
+        if (refuse) {
+            const message = "failure plugin context after_fold requires note\n";
+            try testing.expect(std.mem.endsWith(u8, out.written(), message));
+            try testing.expectEqual(0, h.native.folds);
+            try testing.expect(!h.native.history.has_fold);
+        } else {
+            try testing.expectEqual(1, h.native.folds);
+            const note = fold.NOTE_PREFIX ++ "brief\n\nBefore note.\n\nAfter note.";
+            try testing.expectEqualStrings(note, h.native.history.items()[0].blocks[0].text);
+        }
+        try h.finish();
+        const request = h.server.bodies.items[1];
+        try testing.expect(std.mem.find(u8, request, "\\n\\nBefore note.\"") != null);
+        if (refuse) try testing.expectEqual(2, h.server.bodies.items.len) else {
+            const next = h.server.bodies.items[2];
+            const suffix = "brief\\n\\nBefore note.\\n\\nAfter note.\"";
+            try testing.expect(std.mem.find(u8, next, suffix) != null);
+        }
+    }
+}
+
+test "agent core: a blank fold answer uses the reference rule summary on the next turn" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "  " } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("Ship it.");
+    try pull(&h.native, &out, null);
+    try h.native.agent().prompt("Next.");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(1, h.native.folds);
+    const golden = "[ymir summary] The conversation before this point was compacted; " ++
+        "this is its summary. Finished work and checks that passed stand: do not redo or rerun " ++
+        "them unless you edit a file they cover. Continue the current task.\n\n- asked: Ship it.";
+    try testing.expectEqualStrings(golden, h.native.history.items()[0].blocks[0].text);
+    try h.finish();
+    const next = h.server.bodies.items[2];
+    const escaped = try std.json.Stringify.valueAlloc(testing.allocator, golden, .{});
+    defer testing.allocator.free(escaped);
+    try testing.expect(std.mem.find(u8, next, escaped) != null);
+}
+
+test "agent core: a second fold separates the old note from the new span" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "  prior summary  " } },
+        .{ .script = .{ .text = "second", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "next summary" } },
+        .{ .script = .{ .text = "third" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for ([_][]const u8{ fold.NOTE_PREFIX ++ "one", "two", "three" }) |input| {
+        try h.native.agent().prompt(input);
+        try pull(&h.native, &out, null);
+    }
+    try testing.expectEqual(@as(u32, 2), h.native.folds);
+    try h.finish();
+    const first_fold = h.server.bodies.items[1];
+    try testing.expect(std.mem.find(u8, first_fold, "<previous-summary>") == null);
+    const first_heading = "<conversation>\\n## user\\n[ymir summary]";
+    try testing.expect(std.mem.find(u8, first_fold, first_heading) != null);
+    const body = h.server.bodies.items[3];
+    const previous = "prior summary\\n</previous-summary>\\n\\n";
+    const span = "<conversation>\\n## assistant\\nfirst\\n## user\\ntwo\\n</conversation>";
+    try testing.expect(std.mem.find(u8, body, previous ++ span) != null);
+    try testing.expect(std.mem.find(u8, body, fold.SUMMARY_SYSTEM) != null);
+}
+
+test "agent core: a fold reads the latest live focus anchor" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    var clock: FakeClock = .{};
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = testing.io, .root = "/p" },
+        .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/p"),
+        .focus = .{
+            .state = .init(testing.allocator, .worker, 0),
+            .clock = clock.clock(),
+            .io = testing.io,
+            .cwd = "/p",
+            .notes = false,
+        },
+    };
+    defer sources.deinit();
+    try sources.focus.?.state.set_anchor("Original task.");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "first", .prompt_tokens = 190_000 } },
+        .{ .script = .{ .text = "summary" } },
+        .{ .script = .{ .text = "second" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt("First prompt.");
+    try pull(&h.native, &out, null);
+    // Join the task before replacing the focus state it borrows.
+    h.native.halt();
+    try sources.focus.?.state.set_anchor("Replacement task.");
+    try h.native.agent().prompt("Ordinary follow-up.");
+    try pull(&h.native, &out, null);
+    try testing.expectEqual(1, h.native.folds);
+    try h.finish();
+    try testing.expect(std.mem.find(
+        u8,
+        out.written(),
+        "compaction " ++ fold.NOTE_PREFIX ++ "Task (verbatim): Replacement task.\nsummary\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Task (verbatim): Original task.") == null);
 }
 
 test "agent core: a fold after a policy change sends the new block and no notice" {

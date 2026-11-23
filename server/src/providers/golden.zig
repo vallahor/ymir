@@ -213,6 +213,33 @@ test "providers golden 1: the same request gives the same bytes" {
     }
 }
 
+test "providers golden: skill provenance does not change wire bytes" {
+    const gpa = testing.allocator;
+    const plain: Block = .{ .text = "Use the demo skill." };
+    const tagged: Block = .{ .skill_text = .{
+        .text = plain.text,
+        .provenance = .{ .name = "not on wire", .action = .again },
+    } };
+    const image: Block = .{ .image = .{ .media_type = "image/png", .data = PNG } };
+    const plain_blocks = [_]Block{ plain, image };
+    const tagged_blocks = [_]Block{ tagged, image };
+    for (&descriptor.BUILT_IN) |*entry| {
+        for (1..plain_blocks.len + 1) |count| {
+            const expected = try body_of(gpa, .{
+                .model = model_of(entry.id),
+                .messages = &.{.{ .role = .user, .blocks = plain_blocks[0..count] }},
+            }, entry);
+            defer gpa.free(expected);
+            const actual = try body_of(gpa, .{
+                .model = model_of(entry.id),
+                .messages = &.{.{ .role = .user, .blocks = tagged_blocks[0..count] }},
+            }, entry);
+            defer gpa.free(actual);
+            try testing.expectEqualStrings(expected, actual);
+        }
+    }
+}
+
 // 2. Prefix stability
 
 const TURNS_MAX = 8;

@@ -1432,6 +1432,35 @@ fn publish_warning_item(runner: *Runner, text: []const u8) !void {
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
 }
 
+/// Both item events describe the same fold. The counts are not known in the running item.
+fn publish_compaction(runner: *Runner, compaction: agent_module.Compaction) !void {
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    const id = runner.new_id(&id_buffer, "i");
+    const turn = runner.turn_or_null();
+    var time_buffer: [24]u8 = undefined;
+    var item: protocol.ItemOf(protocol.CompactionData) = .{
+        .id = id,
+        .turn = turn,
+        .kind = .compaction,
+        .status = .running,
+        .at = runner.now_text(&time_buffer),
+        .data = .{
+            .summary = "",
+            .tokens_before = -1,
+            .tokens_after = -1,
+            .@"x-ymir/reason" = "threshold",
+        },
+    };
+    _ = try runner.publish(.@"item.started", turn, id, null, item, item);
+    item.status = .completed;
+    item.at = runner.now_text(&time_buffer);
+    item.data.summary = compaction.summary;
+    item.data.tokens_before = compaction.tokens_before;
+    item.data.tokens_after = compaction.tokens_after;
+    item.data.@"x-ymir/reduction_kind" = "history_summary";
+    _ = try runner.publish(.@"item.completed", turn, id, null, item, item);
+}
+
 fn publish_user_item(
     runner: *Runner,
     id: []const u8,
@@ -1795,6 +1824,7 @@ pub fn step(runner: *Runner) !void {
         .tool_end => |end| try runner.tool_ended(end),
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
+        .compaction => |compaction| try runner.publish_compaction(compaction),
         .failure, .ended => |text| {
             runner.last_text.clearRetainingCapacity();
             try runner.last_text.appendSlice(runner.gpa, text);
@@ -2671,6 +2701,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"session/policy_log" => runner.policy_log(arena, message),
         .@"command/exec" => runner.command_exec(arena, message, caller),
         .@"command/interrupt" => runner.command_interrupt(arena, message),
+        .@"context/compact" => runner.context_compact(arena, message),
         .@"queue/list" => runner.queue_list(arena, message),
         .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
         .@"queue/clear" => runner.queue_clear(arena, message),
@@ -2977,6 +3008,19 @@ fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     try runner.reply(message.id, runner.stats());
+}
+
+fn context_compact(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    _ = try runner.params_of(protocol.MutateParams, arena, message) orelse return;
+    const compacted = runner.agent.compact(arena) catch |err| switch (err) {
+        error.OutOfMemory => return runner.reply_kind(message.id, .internal, "out of memory"),
+    };
+    switch (compacted) {
+        .none => {},
+        .changed => |compaction| try runner.publish_compaction(compaction),
+        .failed => |reason| return runner.reply_kind(message.id, .internal, reason),
+    }
+    try runner.reply(message.id, protocol.ItemResult{ .item = "", .seq = runner.last_seq() });
 }
 
 /// The rename is the runner's own event: its author is `LOCAL_AUTHOR`, whoever asked.
@@ -3878,7 +3922,13 @@ fn skill_command(
         };
         break :load try skills_module.load_text(arena, skill.name, skill.path, file);
     };
-    try runner.agent.notice(text);
+    try runner.agent.send_notice(.{
+        .text = text,
+        .skill = if (off) null else .{
+            .action = if (state == .pending) .again else .load,
+            .name = skill.name,
+        },
+    });
     const entry = try runner.skill_states.getOrPut(runner.gpa, skill.name);
     if (!entry.found_existing) {
         entry.key_ptr.* = runner.gpa.dupe(u8, skill.name) catch |err| {

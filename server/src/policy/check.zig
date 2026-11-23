@@ -463,6 +463,28 @@ pub fn check_call(
     return check(arena, policy, call, session, resolver, grants);
 }
 
+/// Check the exact path a background read will open. Do not parse or rewrite the target.
+pub fn allows_canonical_read(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    target: []const u8,
+    resolver: Resolver,
+    grants: Grants,
+) Error!bool {
+    const item: Action = .{ .kind = .file_read, .target = target };
+    const home = try resolver.resolve(arena, policy.roots.home);
+    if (try path_lock(arena, home, .read, item) != null) return false;
+    if (policy.roots.account_home.len > 0) {
+        const account = try resolver.resolve(arena, policy.roots.account_home);
+        if (try path_lock(arena, account, .read, item) != null) return false;
+    }
+    return switch (policy.decide(item).decision) {
+        .allow => true,
+        .deny => false,
+        .ask => grants.granted(item),
+    };
+}
+
 /// The decision on one call by the rules. Texts live in `arena`.
 pub fn check(
     arena: std.mem.Allocator,

@@ -111,7 +111,8 @@ fn write_item(
     block: types.Block,
     count: *u32,
 ) BuildError!void {
-    switch (block) {
+    switch (block.wire_text()) {
+        .skill_text => unreachable,
         .thinking => |thinking| {
             // The encrypted reasoning item goes back byte for byte as it came: a re-encode
             // would move its members. Thinking of another provider has none and is dropped.

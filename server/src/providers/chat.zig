@@ -169,7 +169,7 @@ fn write_user(w: *Writer, message: types.Message, images: bool) Writer.Error!voi
     if (!has_image or !images) {
         try w.writeAll("{\"role\":\"user\",\"content\":\"");
         for (message.blocks) |block| {
-            switch (block) {
+            switch (block.wire_text()) {
                 .text => |text| try codec.write_string_inner(w, text),
                 else => {},
             }
@@ -181,7 +181,7 @@ fn write_user(w: *Writer, message: types.Message, images: bool) Writer.Error!voi
     try w.writeAll("{\"role\":\"user\",\"content\":[");
     var parts: u32 = 0;
     for (message.blocks) |block| {
-        switch (block) {
+        switch (block.wire_text()) {
             .text => |text| {
                 if (parts > 0) try w.writeByte(',');
                 try w.writeAll("{\"type\":\"text\",\"text\":");

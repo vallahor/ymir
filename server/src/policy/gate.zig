@@ -222,6 +222,24 @@ pub fn prerun(
     return result.text;
 }
 
+/// Background file reads must not ask for approval or create an unanswered audit row.
+pub fn allows_read(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    path: []const u8,
+) std.mem.Allocator.Error!bool {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    return check_module.allows_canonical_read(
+        arena,
+        &gate.policy,
+        path,
+        gate.resolver,
+        list.grants(),
+    );
+}
+
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
@@ -655,6 +673,21 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: fold file reads skip denied paths and paths that require approval" {
+    var clock: FakeClock = .{};
+    const policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"ask\":\"file.read /p/ask\"},{\"deny\":\"file.read /p/deny\"}]}",
+    }, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try testing.expect(try gate.allows_read(arena, "/p/ok"));
+    try testing.expect(!try gate.allows_read(arena, "/p/ask"));
+    try testing.expect(!try gate.allows_read(arena, "/p/deny"));
 }
 
 test "policy gate: inline code is refused before the rules, one audit row of layer inline_code" {

@@ -1676,6 +1676,7 @@ test "runner: the agent's notice is stored once as a session item; the fake agen
 const ScriptCallsAgent = struct {
     fake: *FakeAgent,
     outputs: []const agent_seam.Output = &OUTPUTS,
+    compact_result: agent_seam.Compact = .none,
     /// The outputs given so far in this turn.
     given: u32 = std.math.maxInt(u32),
     /// A clock that each of `outputs` moves on by `step_ns`; null: none moves.
@@ -1709,7 +1710,12 @@ const ScriptCallsAgent = struct {
         .next = next,
         .answer = answer,
         .stats = stats,
+        .compact = compact,
     };
+
+    fn compact(context: *anyopaque, _: std.mem.Allocator) error{OutOfMemory}!agent_seam.Compact {
+        return of(context).compact_result;
+    }
 
     fn of(context: *anyopaque) *ScriptCallsAgent {
         return @ptrCast(@alignCast(context));
@@ -1746,6 +1752,170 @@ const ScriptCallsAgent = struct {
         return of(context).fake.agent().stats();
     }
 };
+
+const COMPACT_REQUEST =
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"context/compact\"," ++
+    "\"params\":{\"session\":\"s_1\"}}";
+const COMPACTION: agent_seam.Compaction = .{
+    .summary = "Previous work summarized.",
+    .tokens_before = 900,
+    .tokens_after = 250,
+};
+
+fn expect_compact_reply(line: []const u8, seq: i64) !void {
+    var buffer: [80]u8 = undefined;
+    const expected = try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"item\":\"\",\"seq\":{d}}}}}",
+        .{seq},
+    );
+    try testing.expectEqualStrings(expected, line);
+}
+
+fn expect_compaction_events(
+    lines: *std.mem.SplitIterator(u8, .scalar),
+    seq: i64,
+    turn: ?[]const u8,
+) !void {
+    const Item = protocol.ItemOf(protocol.CompactionData);
+    const Note = struct { method: []const u8, params: protocol.EventOf(Item) };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const start = try std.json.parseFromSliceLeaky(Note, arena, lines.next().?, options);
+    const end = try std.json.parseFromSliceLeaky(Note, arena, lines.next().?, options);
+    try testing.expectEqualStrings("event", start.method);
+    try testing.expectEqualStrings("event", end.method);
+    try testing.expectEqual(.@"item.started", start.params.type);
+    try testing.expectEqual(.@"item.completed", end.params.type);
+    try testing.expectEqual(seq + 1, start.params.seq.?);
+    try testing.expectEqual(seq + 2, end.params.seq.?);
+    try testing.expectEqualStrings(start.params.item.?, end.params.item.?);
+    for ([_]Note{ start, end }) |note| {
+        try testing.expectEqualDeep(turn, note.params.turn);
+        try testing.expectEqualDeep(turn, note.params.data.turn);
+        try testing.expectEqualStrings(note.params.item.?, note.params.data.id);
+        try testing.expectEqual(.compaction, note.params.data.kind);
+        try testing.expectEqualStrings("threshold", note.params.data.data.@"x-ymir/reason");
+    }
+    try testing.expectEqual(.running, start.params.data.status);
+    try testing.expectEqual(.completed, end.params.data.status);
+    const before = start.params.data.data;
+    try testing.expectEqualStrings("", before.summary);
+    try testing.expectEqual(-1, before.tokens_before);
+    try testing.expectEqual(-1, before.tokens_after);
+    try testing.expectEqualStrings("", before.@"x-ymir/reduction_kind");
+    const after = end.params.data.data;
+    try testing.expectEqualStrings(COMPACTION.summary, after.summary);
+    try testing.expectEqual(COMPACTION.tokens_before, after.tokens_before);
+    try testing.expectEqual(COMPACTION.tokens_after, after.tokens_after);
+    try testing.expectEqualStrings("history_summary", after.@"x-ymir/reduction_kind");
+}
+
+fn open_script_agent(fixture: *Fixture, script_agent: *ScriptCallsAgent) !Runner {
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    return Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+}
+
+test "runner: context/compact publishes the fold before the reference reply" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .compact_result = .{ .changed = COMPACTION },
+    };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    const seq = runner.last_seq();
+    const output = try send(fixture, &runner, COMPACT_REQUEST);
+    defer testing.allocator.free(output);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, output, "\n"), '\n');
+    try expect_compaction_events(&lines, seq, null);
+    try testing.expectEqual(seq + 2, runner.last_seq());
+    try expect_compact_reply(lines.next().?, seq + 2);
+    try testing.expectEqual(null, lines.next());
+}
+
+test "runner: context/compact without a seam hook is a no-op" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const seq = runner.last_seq();
+    const output = try send(fixture, &runner, COMPACT_REQUEST);
+    defer testing.allocator.free(output);
+    try expect_compact_reply(std.mem.trimEnd(u8, output, "\n"), seq);
+    try testing.expectEqual(seq, runner.last_seq());
+}
+
+test "runner: context/compact returns Internal without publishing a failed fold" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .compact_result = .{ .failed = "Could not summarize." },
+    };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    const seq = runner.last_seq();
+    const output = try send(fixture, &runner, COMPACT_REQUEST);
+    defer testing.allocator.free(output);
+    try testing.expectEqual(1, count(output, "\n"));
+    try testing.expect(std.mem.find(u8, output, "\"id\":2,\"error\":") != null);
+    try testing.expect(std.mem.find(u8, output, "\"code\":-32603") != null);
+    try testing.expect(std.mem.find(u8, output, "\"kind\":\"internal\"") != null);
+    try testing.expect(std.mem.find(u8, output, "\"message\":\"Could not summarize.\"") != null);
+    try testing.expectEqual(seq, runner.last_seq());
+}
+
+test "runner: context/compact rejects missing and wrong sessions before folding" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .compact_result = .{ .changed = COMPACTION },
+    };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    const seq = runner.last_seq();
+    const prefix = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"context/compact\",\"params\":";
+    const missing = try send(fixture, &runner, prefix ++ "{}}");
+    defer testing.allocator.free(missing);
+    try testing.expect(std.mem.find(u8, missing, "\"kind\":\"invalid_params\"") != null);
+    const wrong = try send(fixture, &runner, prefix ++ "{\"session\":\"s_other\"}}");
+    defer testing.allocator.free(wrong);
+    try testing.expect(std.mem.find(u8, wrong, "\"kind\":\"not_found\"") != null);
+    try testing.expectEqual(seq, runner.last_seq());
+}
+
+test "runner: context/compact publishes the deferred fold on the active turn" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var script_agent: ScriptCallsAgent = .{
+        .fake = &fixture.fake,
+        .outputs = &.{.{ .compaction = COMPACTION }},
+    };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try testing.expect(runner.busy());
+    const seq = runner.last_seq();
+    const reply = try send(fixture, &runner, COMPACT_REQUEST);
+    defer testing.allocator.free(reply);
+    try expect_compact_reply(std.mem.trimEnd(u8, reply, "\n"), seq);
+    try testing.expectEqual(seq, runner.last_seq());
+    try runner.step();
+    const output = try fixture.take();
+    defer testing.allocator.free(output);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, output, "\n"), '\n');
+    try expect_compaction_events(&lines, seq, runner.turn.items);
+    try testing.expectEqual(null, lines.next());
+    try testing.expect(runner.busy());
+    try run_turn(&runner);
+}
 
 test "runner: nested script call: a script's call is its own tool item under the script's item" {
     const fixture = try Fixture.init();
@@ -2146,9 +2316,9 @@ const ListAgent = struct {
         .notice = notice,
     };
 
-    fn notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn notice(context: *anyopaque, value: agent_seam.Notice) error{OutOfMemory}!void {
         const notices = of(context).notices orelse return;
-        try notices.appendSlice(testing.allocator, text);
+        try notices.appendSlice(testing.allocator, value.text);
     }
 
     fn of(context: *anyopaque) *ListAgent {

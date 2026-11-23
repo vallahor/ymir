@@ -736,8 +736,21 @@ comptime {
 /// merge field by field: the most specific layer with a positive integer `at` gives it. A
 /// layer that may not set the key, or whose value is not an object, gives nothing.
 pub fn context_at(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
+    return context_size(gpa, stack, .at);
+}
+
+/// The `context` setting's keep budget in tokens; 0: not set.
+pub fn context_keep(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator.Error!u64 {
+    return context_size(gpa, stack, .keep);
+}
+
+fn context_size(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+    key: enum { at, keep },
+) std.mem.Allocator.Error!u64 {
     const allowed = table.layers_of("context");
-    var at: u64 = 0;
+    var size: u64 = 0;
     for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
         if (!allowed.contains(layer)) continue;
         const text = stack.get(layer).get("context") orelse continue;
@@ -747,12 +760,12 @@ pub fn context_at(gpa: std.mem.Allocator, stack: *const Stack) std.mem.Allocator
         };
         defer document.deinit(gpa);
         if (document.tag(.root) != .object) continue;
-        const field = document.find(.root, "at") orelse continue;
+        const field = document.find(.root, @tagName(key)) orelse continue;
         if (document.tag(field) != .integer) continue;
         const value = document.integer(field);
-        if (value > 0) at = @intCast(value);
+        if (value > 0) size = @intCast(value);
     }
-    return at;
+    return size;
 }
 
 /// The `codemode_preferred` setting: true unless the layer in force sets false.
@@ -1379,6 +1392,7 @@ test "settings merge: context at merges field by field; a bad value gives nothin
     try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));
     stack.set(.session, .{ .members = &.{.{ .key = "context", .value = "{\"at\":24000}" }} });
     try testing.expectEqual(@as(u64, 24_000), try context_at(gpa, &stack));
+    try testing.expectEqual(8_000, try context_keep(gpa, &stack));
     // Not an object, not an integer, 0 or negative: nothing from that layer.
     stack.set(.session, .{ .members = &.{.{ .key = "context", .value = "24000" }} });
     try testing.expectEqual(@as(u64, 90_000), try context_at(gpa, &stack));

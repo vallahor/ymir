@@ -184,6 +184,16 @@ fn write_result(
     try w.writeAll(",\"toolName\":");
     try codec.write_string(w, name);
     try w.writeAll(if (result.is_error) ",\"isError\":true" else ",\"isError\":false");
+    if (result.script_calls > 0) try w.print(",\"ymirScriptCalls\":{d}", .{result.script_calls});
+    if (result.file_calls.len > 0) {
+        try w.writeAll(",\"ymirFileCalls\":[");
+        for (result.file_calls, 0..) |block, index| {
+            if (index > 0) try w.writeByte(',');
+            assert(block == .tool_call);
+            try write_block(w, block);
+        }
+        try w.writeByte(']');
+    }
     try write_tail(w, mark, at_ms);
 }
 
@@ -199,6 +209,15 @@ fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
 fn write_block(w: *Writer, block: Block) Writer.Error!void {
     switch (block) {
         .text => |text| try write_text(w, text),
+        .skill_text => |skill| {
+            try w.writeAll("{\"type\":\"text\",\"text\":");
+            try codec.write_string(w, skill.text);
+            try w.writeAll(",\"ymirSkillAction\":");
+            try codec.write_string(w, @tagName(skill.provenance.action));
+            try w.writeAll(",\"ymirSkillName\":");
+            try codec.write_string(w, skill.provenance.name);
+            try w.writeByte('}');
+        },
         .image => |image| try write_image(w, image),
         .thinking => |thinking| {
             try w.writeAll("{\"type\":\"thinking\",\"thinking\":");
@@ -279,6 +298,8 @@ pub const RowProblem = enum {
     not_string,
     not_flag,
     not_integer,
+    skill_action_unknown,
+    skill_name_missing,
 
     pub fn describe(problem: RowProblem) []const u8 {
         return switch (problem) {
@@ -289,6 +310,8 @@ pub const RowProblem = enum {
             .not_string => "a text is not a string",
             .not_flag => "a flag is not true or false",
             .not_integer => "a row number is not an integer",
+            .skill_action_unknown => "the skill action is not load or again",
+            .skill_name_missing => "the skill name is missing",
         };
     }
 };
@@ -306,6 +329,8 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     var blocks: []const Block = &.{};
     var call_id: []const u8 = "";
     var is_error = false;
+    var script_calls: u32 = 0;
+    var file_calls: []const Block = &.{};
     var apart = false;
     var fold_keep: ?i64 = null;
     var first = true;
@@ -324,6 +349,12 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
             .content => blocks = try reader.content(),
             .tool_call_id => call_id = try reader.string(),
             .is_error => is_error = try reader.boolean(),
+            .script_calls => script_calls = std.math.cast(u32, try reader.integer()) orelse
+                return reader.fail(.not_integer),
+            .file_calls => {
+                file_calls = try reader.content();
+                for (file_calls) |block| if (block != .tool_call) return reader.fail(.not_json);
+            },
             .apart => apart = try reader.boolean(),
             .fold_keep => fold_keep = try reader.integer(),
         }
@@ -340,13 +371,28 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     };
     const result = try arena.alloc(Block, 1);
     result[0] = .{
-        .tool_result = .{ .call_id = call_id, .parts = parts.items, .is_error = is_error },
+        .tool_result = .{
+            .call_id = call_id,
+            .parts = parts.items,
+            .is_error = is_error,
+            .script_calls = script_calls,
+            .file_calls = file_calls,
+        },
     };
     return .{ .kind = .tool_result, .blocks = result, .apart = apart };
 }
 
 /// The members of a row that the reader keeps; it skips the others.
-const RowKey = enum { role, content, tool_call_id, is_error, apart, fold_keep };
+const RowKey = enum {
+    role,
+    content,
+    tool_call_id,
+    is_error,
+    apart,
+    fold_keep,
+    script_calls,
+    file_calls,
+};
 
 const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "role", .role },
@@ -355,6 +401,8 @@ const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "isError", .is_error },
     .{ "ymirApart", .apart },
     .{ "ymirFoldKeep", .fold_keep },
+    .{ "ymirScriptCalls", .script_calls },
+    .{ "ymirFileCalls", .file_calls },
 });
 
 const ROLES = std.StaticStringMap(Kind).initComptime(.{
@@ -369,6 +417,8 @@ const ROLES = std.StaticStringMap(Kind).initComptime(.{
 const BlockKey = enum {
     kind,
     text,
+    skill_action,
+    skill_name,
     thinking,
     signature,
     thinking_signature,
@@ -383,6 +433,8 @@ const BlockKey = enum {
 const BLOCK_KEYS = std.StaticStringMap(BlockKey).initComptime(.{
     .{ "type", .kind },
     .{ "text", .text },
+    .{ "ymirSkillAction", .skill_action },
+    .{ "ymirSkillName", .skill_name },
     .{ "thinking", .thinking },
     .{ "signature", .signature },
     .{ "thinkingSignature", .thinking_signature },
@@ -507,6 +559,8 @@ const Reader = struct {
         try reader.take('{');
         var kind: ?BlockType = null;
         var text: []const u8 = "";
+        var skill_action: ?types.SkillProvenance.Action = null;
+        var skill_name: []const u8 = "";
         var thinking: []const u8 = "";
         var signature: []const u8 = "";
         var thinking_signature: []const u8 = "";
@@ -528,6 +582,11 @@ const Reader = struct {
                 // An unknown type leaves the block out.
                 .kind => kind = BLOCK_TYPES.get(try reader.string()),
                 .text => text = try reader.string(),
+                .skill_action => skill_action = std.meta.stringToEnum(
+                    types.SkillProvenance.Action,
+                    try reader.string(),
+                ) orelse return reader.fail(.skill_action_unknown),
+                .skill_name => skill_name = try reader.string(),
                 .thinking => thinking = try reader.string(),
                 .signature => signature = try reader.string(),
                 .thinking_signature => thinking_signature = try reader.string(),
@@ -545,7 +604,13 @@ const Reader = struct {
             }
         } else return reader.fail(.not_json);
         return switch (kind orelse return null) {
-            .text => .{ .text = text },
+            .text => if (skill_action) |action| tagged: {
+                if (skill_name.len == 0) return reader.fail(.skill_name_missing);
+                break :tagged .{ .skill_text = .{
+                    .text = text,
+                    .provenance = .{ .action = action, .name = skill_name },
+                } };
+            } else .{ .text = text },
             .image => .{ .image = .{ .media_type = mime, .data = data } },
             .tool_call => .{ .tool_call = .{ .id = id, .name = name, .args_json = arguments } },
             .thinking => if (redacted.len > 0)
@@ -715,6 +780,39 @@ fn load_rows(loader: *Loader, rows: []const []const u8) void {
     }
 }
 
+test "agent transcript: skill provenance survives reload and history clone" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const rows: []const []const u8 = &.{
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Go.\"}]," ++
+            "\"timestamp\":7,\"ymirNotice\":false}",
+        "{\"role\":\"user\",\"content\":[" ++
+            "{\"type\":\"text\",\"text\":\"secret\",\"ymirSkillAction\":\"load\"," ++
+            "\"ymirSkillName\":\"demo\"},{\"type\":\"text\",\"text\":\"stop\"}," ++
+            "{\"type\":\"text\",\"text\":\"reuse it\",\"ymirSkillAction\":\"again\"," ++
+            "\"ymirSkillName\":\"demo\"}],\"timestamp\":7,\"ymirNotice\":false}",
+    };
+    var loader: Loader = .{ .arena = arena };
+    load_rows(&loader, rows);
+    try testing.expect(loader.failure == null);
+    const loaded = try loader.finish();
+    try testing.expectEqual(1, loaded.messages.len);
+
+    const History = @import("history.zig");
+    var history: History = .init(testing.allocator);
+    defer history.deinit();
+    try history.append(loaded.messages[0]);
+    try history.fold("summary", 0);
+    const kept = history.items()[1];
+    try testing.expectEqual(.load, kept.blocks[1].skill_text.provenance.action);
+    try testing.expectEqual(.text, std.meta.activeTag(kept.blocks[2]));
+    try testing.expectEqual(.again, kept.blocks[3].skill_text.provenance.action);
+    const saved = try rows_of(arena, .{ .role = .user, .blocks = kept.blocks[1..] }, null, .{}, 7);
+    try testing.expectEqual(1, saved.len);
+    try testing.expectEqualStrings(rows[1], saved[0]);
+}
+
 test "agent transcript: each block kind and the results come back as they were stored" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -812,4 +910,27 @@ test "agent transcript: a fold row keeps its kept rows; an older note goes; a ba
         "the role is not user, assistant or toolResult",
         diagnostics.problem.describe(),
     );
+}
+
+test "agent transcript: a fold can recover codemode call counts and file calls" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const result: Message = .{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = "script",
+        .parts = &.{.{ .text = "ok" }},
+        .script_calls = 3,
+        .file_calls = &.{.{ .tool_call = .{
+            .id = "",
+            .name = "read",
+            .args_json = "{\"path\":\"abc\"}",
+        } }},
+    } }} };
+    const rows = try rows_of(arena, result, null, .{}, 0);
+    const read = try parse_row(arena, rows[0], null);
+    const loaded = read.blocks[0].tool_result;
+    try testing.expectEqual(@as(u32, 3), loaded.script_calls);
+    try testing.expectEqual(1, loaded.file_calls.len);
+    try testing.expectEqualStrings("read", loaded.file_calls[0].tool_call.name);
+    try testing.expectEqualStrings("{\"path\":\"abc\"}", loaded.file_calls[0].tool_call.args_json);
 }
