@@ -76,6 +76,56 @@ fn expect_radius(image: Image, x: f32, y: f32, points: u32, strip: Color, fill: 
     };
 }
 
+/// Font measurement only: this frame needs no window, atlas or SDL initialization.
+const StatusMeasure = struct {
+    fonts: gui.font.Fonts,
+    scale: gui.paint.Scale,
+
+    pub fn measure_text(m: *StatusMeasure, role: ymui.metrics.TextRole, bytes: []const u8) ymui.metrics.Size {
+        return gui.paint.measure(&m.fonts, role, bytes, m.scale);
+    }
+
+    pub fn measure_label(m: *StatusMeasure, kind: ymui.metrics.LabelType, bytes: []const u8) ymui.metrics.Size {
+        return gui.paint.measure_label(&m.fonts, kind, bytes, m.scale);
+    }
+
+    pub fn cap_ink(m: *StatusMeasure, role: ymui.metrics.TextRole, slot: Rect) ?ymui.context.InkBand {
+        return gui.paint.cap_ink(&m.fonts, role, slot, m.scale);
+    }
+};
+
+test "status ink: the timeline ends one painted cap gap above the status" {
+    const size: ymui.metrics.Size = .{ .width = 490, .height = 601 };
+    var m: StatusMeasure = .{ .fonts = try .init(), .scale = .{ .logical = size, .density = 1 } };
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("cap");
+    app.status.cost = 1.37;
+    app.timeline.turn_status = .running;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    const events: ymui.EventList = .empty;
+    for ([_]f32{ 1, 2 }) |density| {
+        var metrics = ymui.Metrics.pixels(size, 1);
+        metrics.density = density;
+        m.scale.density = density;
+        try ymui.context.begin(ctx, .{ .metrics = metrics, .events = &events, .measure = .of(&m) });
+        try app.run(ctx);
+        const frame = try ymui.context.end(ctx);
+        const row = try box(ctx, "status");
+        const field = try caption(ctx, row, "$1.37");
+        const ink = m.cap_ink(.small, field).?;
+        const prompt = try box(ctx, "prompt_card");
+        const timeline = try box(ctx, "timeline");
+        for (frame.commands) |cmd| {
+            if (cmd.kind == .scissor_start and std.meta.eql(cmd.box, timeline)) break;
+        } else return error.MissingTimelineClip;
+        const gap = prompt.y - (field.y + ink.bottom);
+        try expect(gap > 0);
+        try std.testing.expectApproxEqAbs(gap, field.y + ink.top - timeline.y - timeline.height, 0.01);
+    }
+}
+
 const State = enum { active, hover, idle };
 
 fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) !Color {
