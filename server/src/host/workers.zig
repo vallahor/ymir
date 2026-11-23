@@ -43,7 +43,7 @@ pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (Actor.Config{}).slots_max;
 const STDOUT_LINE_MAX: u32 = 256 * 1024;
 /// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
 /// line stays until it exits. A child with `stdout_flow` reads only while one more burst fits.
-const STDOUT_MAX: u32 = STDOUT_LINE_MAX + Child.STDOUT_BURST_MAX;
+const STDOUT_MAX: u32 = STDOUT_LINE_MAX + wire.TOOL_SNAPSHOT_BYTES_MAX + Child.STDOUT_BURST_MAX;
 comptime {
     std.debug.assert(STDOUT_MAX > Child.STDOUT_BURST_MAX);
 }
@@ -940,7 +940,7 @@ fn finish(h: *Host, proc: *Proc) void {
         .failed_start => unreachable,
     };
     const output = child.stdout.data.items;
-    const msg: Actor.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
+    var msg: Actor.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
         .completed => .{ .turn_ended = .{
             .run = index,
             .end = .{ .done = line.text },
@@ -975,6 +975,7 @@ fn finish(h: *Host, proc: *Proc) void {
         } }
     else
         .{ .exited = .{ .run = index, .code = code, .why = exit_why(arena, child) } };
+    if (msg == .exited) msg.exited.tool = wire.last_tool(arena, output);
     project.scheduler.send_end(msg);
 }
 
@@ -1033,9 +1034,12 @@ fn take_usage(h: *Host, proc: *Proc) void {
     });
     data.shrinkRetainingCapacity(kept);
     // One line fills the capture and stdout waits: that line is not kept.
-    if (child.stdout_paused and std.mem.findScalar(u8, data.items, '\n') == null) {
-        data.clearRetainingCapacity();
-        proc.skip_line = true;
+    if (child.stdout_paused) {
+        const complete = if (std.mem.findScalarLast(u8, data.items, '\n')) |at| at + 1 else 0;
+        if (data.items.len - complete >= STDOUT_LINE_MAX) {
+            data.shrinkRetainingCapacity(complete);
+            proc.skip_line = true;
+        }
     }
     // Reads stdout again when it waits and has room now.
     child.take_stdout(0);

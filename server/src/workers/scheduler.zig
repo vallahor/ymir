@@ -997,14 +997,6 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
         try scheduler.actor.entries.append(gpa, .{ .run = run });
         live_taken += 1;
     }
-    for (first..first + live.len) |index| {
-        if (scheduler.actor.get(@intCast(index)).state == .running) {
-            scheduler.send_end(.{ .exited = .{
-                .run = @intCast(index),
-                .why = run_module.HOST_GONE,
-            } });
-        }
-    }
     for (held) |*run| {
         // A run whose cleanup waits is live too: it is loaded once.
         if (scheduler.actor.find(run.id)) |index| {
@@ -1018,12 +1010,40 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
         held_taken += 1;
         try scheduler.held.append(gpa, @intCast(scheduler.actor.entries.items.len - 1));
     }
+    for (first..first + live.len) |index| {
+        const run = scheduler.actor.get(@intCast(index));
+        if (run.state != .running) continue;
+        scheduler.send_end(.{ .exited = .{
+            .run = @intCast(index),
+            .why = run_module.HOST_GONE,
+            .held_review = try scheduler.recovers_review(run),
+        } });
+    }
     var effects: Effects = .{};
     try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
     try scheduler.run_effects(&effects);
     assert(live_taken == live.len);
     assert(held_taken == held.len);
     return @intCast(live.len + held.len);
+}
+
+/// A held review resumes after host loss, but its temporary reviewer still never retries
+/// a failed turn or a runner crash.
+fn recovers_review(scheduler: *Scheduler, run: *const Run) Error!bool {
+    if (!risk_review.is_reviewer(run)) return false;
+    const parent = scheduler.actor.find(run.parent) orelse return false;
+    const target = scheduler.actor.get(parent);
+    if (target.state != .done or target.told or target.risk_review_state != .running) return false;
+    var scratch: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer scratch.deinit();
+    const review = risk_review.Review.decode(
+        scratch.allocator(),
+        target.risk_review,
+    ) catch |err| switch (err) {
+        error.BadReview => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return std.mem.eql(u8, review.run, run.id);
 }
 
 const testing = std.testing;

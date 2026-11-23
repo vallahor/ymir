@@ -133,7 +133,7 @@ pub const Msg = union(enum) {
     turn_ended: struct { run: u32, end: TurnEnd, usage: run_module.Usage = .{} },
     /// The runner went away before its turn ended. Code -1 means the status is unknown.
     /// The end cause comes from the raw reason, before the exit code goes into the notice.
-    exited: struct { run: u32, code: i64 = -1, why: []const u8 = "" },
+    exited: Exit,
     cancel: struct { run: u32 },
     /// A person pauses a live run: its process ends and it sleeps until a resume.
     pause: struct { run: u32 },
@@ -166,6 +166,15 @@ pub const Msg = union(enum) {
     /// its process and it sleeps until a resume or a `release`; `release` wakes a held run.
     /// `reason` goes in its `error`.
     limit: struct { run: u32, act: LimitAct, reason: []const u8 },
+};
+
+pub const Exit = struct {
+    run: u32,
+    code: i64 = -1,
+    why: []const u8 = "",
+    tool: ?@import("wire.zig").Tool = null,
+    /// The old host stopped during a review that still holds its parent's end notice.
+    held_review: bool = false,
 };
 
 pub const LimitAct = enum { stop, hold, release };
@@ -307,7 +316,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         .exited => |e| {
             const run = actor.get(e.run);
             if (run.state != .running) return;
-            try actor.died(e.run, e.code, e.why, now_ms, out);
+            try actor.died(e, now_ms, out);
         },
         .cancel => |c| {
             const run = actor.get(c.run);
@@ -565,22 +574,38 @@ fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
 
 fn died(
     actor: *Actor,
-    index: u32,
-    code: i64,
-    why: []const u8,
+    exit: Exit,
     now_ms: i64,
     out: *Effects,
 ) Error!void {
+    const index = exit.run;
     const run = actor.get(index);
+    const why = exit.why;
+    const code = exit.code;
     const cause = run_module.cause_of_death(why);
-    if (run.restart == .transient and !run.released) {
-        if (cause == .host_restart) {
+    if (run.resume_text.len == 0) {
+        if (exit.tool) |tool| {
+            const tail = trim_tool_output(tool.output);
+            const text = try actor.gpa.print(
+                RETRY_TEXT ++
+                    " Your last command ({s}) was interrupted when your process died; " ++
+                    "its output so far: {s}. It was not run again.",
+                .{ tool.name, if (tail.len > 0) tail else "(none)" },
+            );
+            actor.gpa.free(run.resume_text);
+            run.resume_text = text;
+            run.resume_task = false;
+        }
+    }
+    if (exit.held_review) assert(cause == .host_restart);
+    if (!run.released) {
+        if (cause == .host_restart and (run.restart == .transient or exit.held_review)) {
             const spent = run.retries.counts[@backingInt(cause)];
             if (run_module.retry_delay_ms(cause, spent) != null) {
                 try actor.retry_run(index, cause, out);
                 return;
             }
-        } else {
+        } else if (run.restart == .transient) {
             if (now_ms - run.window_at > actor.config.restart_window_ms) {
                 run.window_at = now_ms;
                 run.window_n = 0;
@@ -602,6 +627,37 @@ fn died(
         try actor.gpa.print("the agent exited (code {d}) before finishing", .{code});
     defer actor.gpa.free(message);
     try actor.end(index, .died, cause, message, now_ms, out);
+}
+
+/// Trim the Unicode whitespace around the worker's output, without changing its contents.
+fn trim_tool_output(output: []const u8) []const u8 {
+    const view = std.unicode.Utf8View.init(output) catch return output;
+    var iterator = view.iterator();
+    var start = output.len;
+    var end_byte: usize = 0;
+    // Each pass consumes a code point in the bounded tool snapshot.
+    while (iterator.nextCodepoint()) |point| {
+        switch (point) {
+            '\t'...'\r',
+            ' ',
+            0x85,
+            0xa0,
+            0x1680,
+            0x2000...0x200a,
+            0x2028,
+            0x2029,
+            0x202f,
+            0x205f,
+            0x3000,
+            => {},
+            else => {
+                const width = std.unicode.utf8CodepointSequenceLength(point) catch unreachable;
+                start = @min(start, iterator.i - width);
+                end_byte = iterator.i;
+            },
+        }
+    }
+    return output[@min(start, end_byte)..end_byte];
 }
 
 /// A failure that will resume gives up its slot, but does not tell its parent or clean up.
