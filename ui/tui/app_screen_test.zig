@@ -78,7 +78,19 @@ const Tui = struct {
         else
             null;
         const argv = [_:null]?[*:0]const u8{ program.ptr, folder_z };
-        const envp = [_:null]?[*:0]const u8{ home.ptr, state.ptr, "PATH=/usr/bin:/bin", "TERM=xterm-256color" };
+        // A host that ymir-tui starts ends with the test process too.
+        var harness_buffer: [64]u8 = undefined;
+        const harness = try std.mem.printSentinel(&harness_buffer, "{s}={d}", .{
+            ymir_client.fixture.HARNESS_ENV,
+            ymir_client.fixture.self_pid(),
+        }, 0);
+        const envp = [_:null]?[*:0]const u8{
+            home.ptr,
+            state.ptr,
+            harness.ptr,
+            "PATH=/usr/bin:/bin",
+            "TERM=xterm-256color",
+        };
         const terminal = pty.path();
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
