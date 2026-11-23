@@ -353,6 +353,103 @@ test "queue controls: stop restores acknowledged texts and clears before interru
     try s.requests(&.{ &.{"queue/clear"}, &.{"turn/interrupt"} });
 }
 
+test "queue controls: a lost send reply holds the prompt for review instead of retrying" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("check delivery");
+    try s.reply(0, "\"result\":{}");
+    try s.click("queue_send");
+    const q = s.app.local_queue().?;
+    try t.expectEqual(.send, q.hold.kind);
+    try t.expectEqual(0, q.count);
+    try t.expectEqualStrings("check delivery", q.hold.bytes.items);
+    _ = try s.event(END);
+    try s.dispatch();
+    try s.click("queue_review");
+    try t.expectEqualStrings("check delivery", s.app.composer.text());
+    try s.requests(&.{&.{ "turn/start", "client_request_id", "check delivery" }});
+}
+
+test "queue controls: unconfirmed cancel and clear never adopt or automatically resend text" {
+    for ([_]bool{ false, true }) |clear| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        try s.pending();
+        try s.reply(0, "\"result\":{}");
+        if (clear) try s.key(.escape, .{}) else try s.click("steer_edit");
+        const q = s.app.local_queue().?;
+        try t.expect(q.hold.kind == (if (clear) .clear else .cancel));
+        try t.expectEqualStrings("steer text", q.hold.bytes.items);
+        try t.expectEqual(0, q.count);
+        try t.expectEqual(.none, s.app.composer.editing);
+        try s.dispatch();
+        const method = if (clear) "queue/clear" else "queue/cancel";
+        try s.requests(&.{&.{ method, "client_request_id" }});
+    }
+}
+
+test "queue controls: item delivery before the shorter list prevents duplicate exit recovery" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.pending();
+    _ = try s.event(
+        \\{"session":"s_1","seq":6,"type":"item.started","item":"u_42",
+        \\"data":{"id":"u_42","kind":"user_message","status":"completed","data":{"text":"steer text"}}}
+    );
+    _ = try s.event(EXIT);
+    try t.expect(!s.app.turn_running());
+    try t.expectEqual(0, s.app.pending.count);
+    try t.expectEqualStrings("", s.app.composer.text());
+}
+
+test "queue controls: pulled steer stays first and exit keeps the unsaved edit and draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("later");
+    try s.pending();
+    s.app.composer.set_text("draft");
+    try s.reply(0, CANCELLED);
+    try s.click("steer_edit");
+    s.app.composer.set_text("unsaved change");
+    _ = try s.event(EXIT);
+    try t.expectEqualStrings("draft\n\nunsaved change\n\nlater", s.app.composer.text());
+    try s.requests(&.{&.{ "queue/cancel", "u_42" }});
+}
+
+test "queue controls: ordinary text stays local while the user's shell command runs" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.timeline.turn_status = null;
+    s.app.set_shell_item("c");
+    _ = try s.event(
+        \\{"session":"s_1","seq":1,"type":"item.started","item":"c",
+        \\"data":{"id":"c","kind":"command","status":"running","data":{"command":"pwd"}}}
+    );
+    try s.enqueue("after shell");
+    try s.requests(&.{});
+}
+
+test "queue controls: a recovery continuation does not insert a paragraph inside a prompt" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("abcdefgh");
+    const draft: [@import("composer.zig").TEXT_BYTES_MAX - 6]u8 = @splat('x');
+    s.app.composer.set_text(&draft);
+    _ = try s.event(EXIT);
+    try t.expect(std.mem.endsWith(u8, s.app.composer.text(), "\n\nabcd"));
+    // Make room without removing the recovered prefix.
+    s.app.composer.set_text("abcd");
+    try s.frame();
+    try s.click("queue_restore");
+    try t.expectEqualStrings("abcdefgh", s.app.composer.text());
+}
+
 test "queue controls: runner exit recovers once; switching does not mix session queues" {
     var s: Screen = undefined;
     try s.init();

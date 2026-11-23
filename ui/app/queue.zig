@@ -12,9 +12,29 @@ pub const Source = enum { local, remote };
 pub const Action = struct { source: Source, key: Key, kind: enum { remove, send, back, edit } };
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 const Span = struct { at: u32, len: u32 };
-pub const Error = Allocator.Error || error{ InvalidQueue, QueueTooLarge, QueueSessionsFull };
+pub const Error = Allocator.Error || error{ InvalidQueue, QueueTooLarge, QueueSessionsFull, CheckDelivery };
+
+/// When a mutation reply is lost the host may already have applied it. Keep the known
+/// text outside the runnable list until the user checks the session. Never retry on timeout.
+const Hold = struct {
+    kind: enum { none, send, cancel, clear } = .none,
+    bytes: std.ArrayList(u8) = .empty,
+    request: [32]u8 = undefined,
+    continuing: bool = false,
+
+    pub fn begin(h: *Hold, io: std.Io, gpa: Allocator, bytes: usize) Error!void {
+        if (h.kind != .none) return error.CheckDelivery;
+        try h.bytes.ensureTotalCapacity(gpa, bytes);
+        h.bytes.clearRetainingCapacity();
+        h.continuing = false;
+        var random: [16]u8 = undefined;
+        io.random(&random);
+        h.request = std.fmt.bytesToHex(random, .lower);
+    }
+};
 
 pub const Queue = struct {
+    hold: Hold = .{},
     keys: [ROWS_MAX]Key = undefined,
     ids: [ROWS_MAX]Span = undefined,
     texts: [ROWS_MAX]Span = undefined,
@@ -24,6 +44,7 @@ pub const Queue = struct {
     bytes: std.ArrayList(u8) = .empty,
     pieces: std.ArrayList(Piece) = .empty,
     recovered: std.ArrayList(u8) = .empty,
+    continuation: bool = false,
     count: u32 = 0,
     next: u32 = 1,
     due: bool = false,
@@ -33,6 +54,7 @@ pub const Queue = struct {
     line: f32 = 0,
 
     pub fn deinit(q: *Queue, gpa: Allocator) void {
+        q.hold.bytes.deinit(gpa);
         q.bytes.deinit(gpa);
         q.pieces.deinit(gpa);
         q.recovered.deinit(gpa);
@@ -126,6 +148,25 @@ pub const Queue = struct {
         q.expanded[i] = false;
         q.count += 1;
         q.width = -1;
+        return key;
+    }
+
+    /// A withdrawn steer precedes the ordinary follow-ups. Keep their byte order too.
+    pub fn push_first(q: *Queue, body: []const u8) Key {
+        const key = q.push(body);
+        const last = q.count - 1;
+        const size: u32 = @intCast(body.len);
+        const prior = q.texts[last].at;
+        @memmove(q.bytes.items[size..][0..prior], q.bytes.items[0..prior]);
+        @memcpy(q.bytes.items[0..size], body);
+        for (q.texts[0..last]) |*span| span.at += size;
+        inline for (.{ "keys", "ids", "texts", "modes", "expanded" }) |field| {
+            const items = @field(q, field)[0..q.count];
+            const first = items[last];
+            @memmove(items[1..], items[0..last]);
+            items[0] = first;
+        }
+        q.texts[0].at = 0;
         return key;
     }
 
@@ -306,7 +347,9 @@ pub const Sessions = struct {
     pub fn get(s: *Sessions, gpa: Allocator, id: []const u8) Error!*Queue {
         if (s.find(id)) |q| return q;
         const slot = for (s.slots.items) |*slot| {
-            if (slot.queue.count == 0 and slot.queue.recovered.items.len == 0) {
+            if (slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
+                slot.queue.hold.kind == .none)
+            {
                 slot.queue.reset();
                 slot.queue.due = false;
                 break slot;

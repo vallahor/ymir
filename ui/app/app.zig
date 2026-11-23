@@ -445,11 +445,23 @@ pub const App = struct {
         for (app.views.items[0].order.items) |*tab| app.workers.restore(tab.id.text(), tab.pinned);
     }
 
+    /// An involuntary leave is not Cancel. Keep the edited row before restoring its draft.
+    pub fn keep_queue_edit(app: *App) queue_file.Error!void {
+        const key = switch (app.composer.editing) {
+            .none => return,
+            .queue, .steer => |value| value,
+        };
+        const q = app.local_queue() orelse return error.InvalidQueue;
+        const i = q.find(key) orelse return error.InvalidQueue;
+        try q.replace(app.gpa, i, app.composer.text());
+        app.composer.end_edit();
+    }
+
     /// Marks `id` as the open session and selects it; the timeline view starts again.
     pub fn set_current(
         app: *App,
         id: []const u8,
-    ) (Allocator.Error || error{SessionIdTooLong})!void {
+    ) (queue_file.Error || error{SessionIdTooLong})!void {
         return app.switch_session(id, .existing);
     }
 
@@ -457,13 +469,13 @@ pub const App = struct {
         app: *App,
         id: []const u8,
         kind: SessionKind,
-    ) (Allocator.Error || error{SessionIdTooLong})!void {
+    ) (queue_file.Error || error{SessionIdTooLong})!void {
         if (id.len == 0 or id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
             if (app.intent == .queue_action) app.intent = .none;
-            app.composer.end_edit();
+            try app.keep_queue_edit();
             app.pending.reset();
             const at = app.view_index(id);
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
@@ -509,10 +521,12 @@ pub const App = struct {
         id: []const u8,
         snapshot: *const wire.Snapshot,
         session_kind: SessionKind,
-    ) (ymir_client.timeline.Error || error{ SessionIdTooLong, WrongSession })!void {
+    ) (ymir_client.timeline.Error || queue_file.Error ||
+        error{ SessionIdTooLong, WrongSession })!void {
         if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
-        try app.timeline.load(scratch, snapshot.*);
+        // An edited queue row is kept for the old session before the new timeline loads.
         try app.switch_session(id, session_kind);
+        try app.timeline.load(scratch, snapshot.*);
         app.crumb_title_len = 0;
         app.keep_crumb_title(snapshot.session.title);
         for (app.timeline.rows.items(.kind), 0..) |kind, index| {
@@ -1088,7 +1102,7 @@ pub const App = struct {
         const local = app.local_queue();
         const rows = if (local) |q| try q.prepare(app.gpa, ctx, center.width) else 0;
         const steers = try app.pending.prepare(app.gpa, ctx, center.width);
-        const restore = if (local) |q| q.recovered.items.len != 0 else false;
+        const restore = if (local) |q| q.recovered.items.len != 0 or q.hold.kind != .none else false;
         const room = center.timeline_lines -| center.flow_lines;
         const available = room / 2;
         const recover_lines: u16 = @intFromBool(restore and available > 0);
@@ -1112,12 +1126,26 @@ pub const App = struct {
             if (try q.draw(ctx, @src(), session, .local, rows, queue_lines)) |action|
                 app.ask(.{ .queue_action = action });
             if (recover_lines != 0) {
-                if (try queue_file.control(ctx, @src(), "Restore more text", "queue_restore")) {
-                    if (app.composer.editing == .none) app.composer.restore(&q.recovered);
+                if (q.hold.kind != .none) {
+                    const hint = switch (q.hold.kind) {
+                        .clear => "Clear unconfirmed. Check host history; recover last known texts",
+                        .cancel => "Withdrawal unconfirmed. Check host history; recover saved text",
+                        .send => "Delivery unconfirmed. Check host history; recover saved text",
+                        .none => unreachable,
+                    };
+                    if (try queue_file.control(ctx, @src(), hint, "queue_review")) {
+                        if (app.composer.editing == .none) {
+                            app.composer.restore(&q.hold.bytes, &q.hold.continuing);
+                            if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
+                        }
+                        ctx.refresh(@src());
+                    }
+                } else if (try queue_file.control(ctx, @src(), "Restore more text", "queue_restore")) {
+                    if (app.composer.editing == .none) app.composer.restore(&q.recovered, &q.continuation);
                     ctx.refresh(@src());
                 }
             }
-            if (q.due and !app.turn_running() and q.count != 0 and popup == .none and
+            if (q.due and q.hold.kind == .none and !app.turn_running() and q.count != 0 and popup == .none and
                 app.composer.editing == .none and !app.command_running())
                 app.ask(.{ .queue_action = .{ .source = .local, .key = q.keys[0], .kind = .send } });
         }

@@ -274,21 +274,13 @@ fn submit(
     if (app.composer.editing != .none) return queue_link.save(app, client, arena);
     // Opening the first session clears draft options. Capture this submission first.
     const exclude = app.composer.exclude;
-    const text = try app.composer.send_text(arena);
     if (app.current() == null) try create(app, client, arena, project);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
-    if (mode == .queue and app.turn_running()) return queue_link.enqueue(app, session);
-    const params: wire.Params(.@"turn/start") = .{
-        .session = session,
-        .input = .{ .text = text },
-        .mode = mode,
-    };
-    const started = client.call(arena, .@"turn/start", params) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
-        else => |other| return other,
-    };
-    app.composer.sent(started.queued);
+    if (mode == .queue and (app.turn_running() or app.command_running())) {
+        return queue_link.enqueue(app, session);
+    }
+    try queue_link.submit(app, client, arena, mode);
 }
 
 /// `command/exec` of a `!cmd` or `!!cmd` line; the item is kept for Escape.
@@ -622,13 +614,16 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     if (event.type == .@"status.updated") {
         const status = decode(wire.StatusUpdatedData, scratch, event.data) orelse return .ignored;
         if (status.@"x-ymir/exit" != null and !status.busy) {
-            try queue_link.exited(app);
+            app.timeline.turn_status = .failed;
+            if (app.local_queue()) |q| q.due = false;
+            queue_link.exited(app) catch |err| {
+                app.composer.set_notice(.failure, "Recovery held: {t}. Rows remain here.", .{err});
+            };
             _ = try app.timeline.apply(scratch, event);
             return .applied;
         }
     }
     if (event.type == .@"worker.updated") {
-        if (event.seq) |seq| if (seq <= app.timeline.last_seq) return .ignored;
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
         app.workers.update(data) catch
             app.composer.set_notice(.info, "Worker list is partial", .{});
@@ -637,8 +632,26 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     const before = app.timeline.revision;
     const change = try app.timeline.apply(scratch, event);
+    if (change == .applied and (event.type == .@"item.started" or event.type == .@"item.completed")) {
+        if (event.item) |item| {
+            for (0..app.pending.count) |i| {
+                const index: u32 = @intCast(i);
+                if (std.mem.eql(u8, app.pending.id(index), item)) {
+                    app.pending.remove(index, .remote);
+                    break;
+                }
+            }
+        }
+    }
     if (change == .applied and event.type == .@"turn.completed") {
         if (app.local_queue()) |q| q.due = true;
+    }
+    if (change == .applied and event.type == .@"item.completed") {
+        if (event.item) |item| {
+            if (std.mem.eql(u8, app.shell_item(), item)) {
+                if (app.local_queue()) |q| q.due = true;
+            }
+        }
     }
     if (change == .applied) {
         app.set_status(id, app.timeline.session_status);
