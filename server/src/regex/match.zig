@@ -40,7 +40,8 @@ pub const MatchState = struct {
     /// The subject and the pattern: input slices that live for the call (skill rule 4).
     src: []const u8,
     pat: []const u8,
-    level: usize = 0,
+    /// At most CAPTURES_MAX (start_capture checks it).
+    level: u32 = 0,
     depth: u32 = 0,
     capture: [CAPTURES_MAX]struct { init: isize, len: isize } = undefined,
     steps: u64 = 0,

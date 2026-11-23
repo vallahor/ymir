@@ -116,7 +116,8 @@ fn send_out(ev: *Eval, kind: Kind, s: []const u8) Error!void {
         @branchHint(.cold);
         return eval.throw(ev, try ev.arena.print("output limit (4 MiB): {s} went out in {d} outputs before this one of {s}; print counts, pick fields or a part (s:sub(i, j)), or write the rest to a file", .{ try size_text(ev, ev.output), ev.outputs, try size_text(ev, s.len) }));
     }
-    ev.output += s.len + 1;
+    // The check above keeps output at most OUTPUT_LIMIT, so the sum fits u32.
+    ev.output += @intCast(s.len + 1);
     ev.outputs += 1;
     try ev.host.out(kind, s);
 }

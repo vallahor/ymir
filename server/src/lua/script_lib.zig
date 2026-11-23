@@ -95,7 +95,8 @@ pub const Context = struct {
     /// The sock connections: a connection's table and its socket, null once closed. A closed
     /// slot is used again.
     sockets: [SOCKETS_MAX]SocketSlot = undefined,
-    sockets_len: usize = 0,
+    /// At most SOCKETS_MAX (sock_connect checks it).
+    sockets_len: u32 = 0,
     /// The loop of the children of proc.run and proc.spawn, made at the first one.
     loop: ?Loop = null,
     system_clock: clock.SystemClock = undefined,

@@ -357,12 +357,12 @@ const Junit = struct {
     report: Report = .{},
     failures: std.ArrayList(Failure) = .empty,
     /// The testcase being read: its depth, attributes and outcome.
-    case_depth: usize = 0,
+    case_depth: u32 = 0,
     case_attributes: []const Attribute = &.{},
     bad: bool = false,
     skipped: bool = false,
     /// The failure or error element being read and its text.
-    failure_depth: usize = 0,
+    failure_depth: u32 = 0,
     failure: Failure = .{ .name = "" },
     body: std.ArrayList(u8) = .empty,
 
@@ -452,9 +452,12 @@ const Junit = struct {
 
     fn open(j: *Junit, depth: usize, name: []const u8, attributes: []const Attribute) Allocator.Error!void {
         const element = std.meta.stringToEnum(JunitElement, name);
+        // scan returns TooDeep before a depth past XML_DEPTH_MAX, so the depth fits u32
+        assert(depth <= XML_DEPTH_MAX);
+        const depth_u32: u32 = @intCast(depth);
         if (j.case_depth == 0) {
             if (element != .testcase) return;
-            j.case_depth, j.case_attributes, j.bad, j.skipped = .{ depth, attributes, false, false };
+            j.case_depth, j.case_attributes, j.bad, j.skipped = .{ depth_u32, attributes, false, false };
             return;
         }
         // The first failure or error ends the reading of a testcase's children.
@@ -463,7 +466,7 @@ const Junit = struct {
             j.skipped = true;
         } else if (element == .failure or element == .@"error") {
             j.bad = true;
-            j.failure_depth = depth;
+            j.failure_depth = depth_u32;
             j.body = .empty;
             j.failure = .{
                 .name = attribute(j.case_attributes, "name"),
