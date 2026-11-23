@@ -43,7 +43,7 @@ test "ymui wave7 gallery: the fixture renders all new pages in cells and pixels"
             try std.testing.expect(labels > 0);
         }
         const expected: std.EnumSet(GalleryKit.Page) = .initMany(&.{
-            .editing, .navigation, .arrangement,
+            .editing, .navigation, .arrangement, .dates, .fields,
         });
         try std.testing.expectEqual(expected, seen);
     }
