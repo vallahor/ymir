@@ -101,6 +101,7 @@ pub const Composer = struct {
     /// Session drafts and history store text alone.
     exclude: bool = false,
     exclude_id: ymui.Id = .none,
+    field_menu: @import("field_menu.zig").Menu = .{},
     bytes: [TEXT_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     /// Where the caret goes in the next frame, after a change from outside the box.
@@ -618,7 +619,7 @@ pub const Composer = struct {
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
-        const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+        const input = try composer.field_menu.draw(ctx, @src(), &buffer, .{
             .tag = "prompt",
             .embedded = true,
             .embedded_padding = if (pixels) .text_pad else .none,

@@ -708,6 +708,9 @@ pub const App = struct {
                 owner_choice = app.crumb_menu.input(ctx, app.worker_count());
             }
         }
+        const field_available = !worker_view and !app.panel_maxed and card_row == null and
+            !grammars_shown and !app.palette.shown and !app.skills.shown;
+        if (app.composer.field_menu.take_input(ctx, field_available)) app.focus = .composer;
         // A modal popup that opens in this frame has no box in the last layout, so no occluder
         // keeps the frame's presses from the panes under it. The presses before the first key
         // go first (a press gives a pane the keys); the later ones wait for the keys, because a

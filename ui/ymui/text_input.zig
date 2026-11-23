@@ -312,6 +312,8 @@ pub const InputResult = struct {
     /// Events before this index belonged to a different draft. Replacing the full selection
     /// or changing the leading byte starts a new prefixed draft, even within one input batch.
     prefix_since: u32 = 0,
+    id: Id = .none,
+    anchor: u32 = 0,
     /// The text changed in this frame.
     changed: bool = false,
     /// Enter on one line, or Enter with `enter = .submit`.
@@ -374,6 +376,8 @@ pub fn text_input(
     if (hit.focused) {
         result = keys(ctx, src, buffer, edit, options);
     }
+    result.id = id;
+    result.anchor = edit.anchor;
     result.focused = hit.focused;
     result.caret = edit.caret;
     // The view follows the caret.
