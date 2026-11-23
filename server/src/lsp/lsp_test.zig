@@ -115,6 +115,16 @@ const Fixture = struct {
         });
     }
 
+    fn use_cached_definition_server(fixture: *Fixture) !void {
+        const arena = fixture.arena_state.allocator();
+        const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+        try fixture.tmp.dir.symLink(testing.io, executable, "ols", .{});
+        const alias = try std.fs.path.join(arena, &.{ std.fs.path.dirname(fixture.workspace).?, "ols" });
+        fixture.table = try languages.merge(arena, &.{try arena.print(
+            \\[{{"id":"zig","lsp":{{"id":"known-cache","command":[{f},"serve"]}}}}]
+        , .{std.json.fmt(alias, .{})})});
+    }
+
     fn deinit(fixture: *Fixture) void {
         fixture.client.deinit();
         fixture.servers.deinit();
@@ -480,6 +490,169 @@ fn repeated_text(fixture: *Fixture, row: []const u8, count: u32, tail: []const u
     return out.items;
 }
 
+test "lsp tool D19: a missing symbol follows its unique workspace location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/origin.fk", "fn other() {}\n");
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"origin.fk","symbol":"alpha"}
+    , "(alpha is in a.fk:1, not in origin.fk)\na.fk:1:4: fn alpha() {\n      beta(alpha)\n    }");
+}
+
+test "lsp tool D19: a pathless symbol follows its workspace location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"definition","symbol":"alpha"}
+    , "(alpha is in a.fk:1, found by name)\na.fk:1:4: fn alpha() {\n      beta(alpha)\n    }");
+}
+
+test "lsp tool D20: several declaration files ask for one path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/a.fk", "fn ambig() {}\n");
+    try fixture.write("ws/sub/b.fk", "fn ambig() {}\n");
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","symbol":"ambig"}
+    , "lsp: \"ambig\" is in several files; ask again with one path:\na.fk:1\nsub/b.fk:1");
+}
+
+test "lsp tool D21: a pathless miss suggests close workspace names" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","symbol":"alph"}
+    , "lsp: no symbol \"alph\" in the project. Close names: alpha (a.fk:1). " ++
+        "symbols query=<part of the name> searches it.");
+}
+
+test "lsp tool D22: a file miss offers close names and outline search" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"a.fk","symbol":"alphabet"}
+    , "lsp: \"alphabet\" is not in a.fk. Close names: alpha (a.fk:1). Do not guess names: " ++
+        "symbols path=a.fk lists its names, symbols query=<name> searches the project.");
+}
+
+test "lsp tool D22: a position past the file says which line is missing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"a.fk","line":10}
+    , "lsp: a.fk has no line 10");
+}
+
+test "lsp tool D23: hover also locates the definition on a different line" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","symbol":"beta"}
+    , "fake hover at 1:2 init={\"probe\":7}\n(defined at a.fk:1)");
+}
+
+test "lsp tool D24: hover reports a moved position" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/a.fk", "fn alpha() {\n  beta()\n}\n");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","line":2,"symbol":"alpha"}
+    , "fake hover at 0:3 init={\"probe\":7}\n(\"alpha\" is on line 1 of a.fk, not 2)");
+}
+
+test "lsp tool D25: empty hover is not a tool error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/empty.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"empty.fk","symbol":"alpha"}
+    , "No hover information there.");
+}
+
+test "lsp tool D27: a changed declaration keeps the server position with a warning" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.use_cached_definition_server();
+    try fixture.write("ws/stale.zig", SOURCE);
+    const args =
+        \\{"action":"definition","path":"stale.zig","symbol":"alpha"}
+    ;
+    const first = try fixture.call(args);
+    try testing.expect(!first.failed);
+    try fixture.write("ws/stale.zig", "fn alpha() void {\n  beta(alpha)\n}\n");
+    try fixture.expect_tool_text(args, "stale.zig:1:4: fn alpha() void { (file changed; position may be stale)");
+}
+
+test "lsp tool D27: both outlines prove that the declaration moved" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.use_cached_definition_server();
+    try fixture.write("ws/repaired.zig", SOURCE);
+    const args =
+        \\{"action":"definition","path":"repaired.zig","symbol":"alpha"}
+    ;
+    const first = try fixture.call(args);
+    try testing.expect(!first.failed);
+    try fixture.write("ws/repaired.zig", "\n" ++ SOURCE);
+    try fixture.expect_tool_text(args, "repaired.zig:2:4: fn alpha() {\n      beta(alpha)\n    }");
+}
+
+test "lsp tool D29: an unknown action names the allowed actions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"rename","path":"a.fk"}
+    , "lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
+}
+
+test "lsp tool D30: hover renders marked code with its language fence" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/markup.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"markup.fk","symbol":"alpha"}
+    , "Signature:\n\n```zig\nfn alpha() void\n```");
+}
+
+test "lsp tool D30: blank marked code does not request a definition" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/blank_markup.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"blank_markup.fk","symbol":"beta"}
+    , "```zig\n\n```");
+    // The fake server exits if it receives a definition request for this file.
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
 test "lsp client: a crash is reported, and the next call starts a fresh server" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -609,7 +782,7 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
     try testing.expect(!result.failed);
     try expect_contains(result.text, "server 2 2:8\n");
     try expect_contains(result.text, "alpha (function) :1-3");
-    try expect_contains(result.text, "]:4: lsp: unknown action rename;");
+    try expect_contains(result.text, "]:4: lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
 }
 
 test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spent server gives its row" {
