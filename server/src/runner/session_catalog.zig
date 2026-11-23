@@ -348,8 +348,8 @@ pub const SessionCatalog = struct {
     }
 };
 
-/// The harness catalog as a codemode catalog: the same tools and calls. A call the harness
-/// refuses because too many are open ends failed, with a note, when it is waited for.
+/// The harness catalog as a codemode catalog, plus the recursive call refusal.
+/// A call the harness refuses because too many are open ends failed when it is waited for.
 const HarnessView = struct {
     inner: harness_catalog.Catalog,
     tools: []Tool,
@@ -361,8 +361,8 @@ const HarnessView = struct {
 
     fn init(gpa: Allocator, inner: harness_catalog.Catalog) Allocator.Error!HarnessView {
         const listed = inner.list();
-        const converted = try gpa.alloc(Tool, listed.len);
-        for (listed, converted) |tool, *out| out.* = .{
+        const converted = try gpa.alloc(Tool, listed.len + 1);
+        for (listed, converted[0..listed.len]) |tool, *out| out.* = .{
             .name = tool.name,
             .description = tool.description,
             .schema_json = tool.schema_json,
@@ -377,6 +377,14 @@ const HarnessView = struct {
             // A native tool's schema lists every field it takes (tool_fields.zig).
             .strict = harness_catalog.kind_of(tool.name) != null,
             .nested_refusal = tool.nested_refusal,
+        };
+        // The script can inspect its own entry but cannot dispatch it.
+        converted[listed.len] = .{
+            .name = AgentTool.NAME,
+            .description = AgentTool.DESCRIPTION,
+            .schema_json = AgentTool.SCHEMA,
+            .effect = .process,
+            .nested_refusal = "recursive codemode is not supported",
         };
         return .{ .inner = inner, .tools = converted };
     }
@@ -403,6 +411,7 @@ const HarnessView = struct {
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const view: *HarnessView = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, name, AgentTool.NAME)) return error.UnknownTool;
         const id = view.inner.start(name, args_json, structured, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.UnknownTool => return error.UnknownTool,

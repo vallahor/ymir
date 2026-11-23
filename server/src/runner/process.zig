@@ -5214,6 +5214,28 @@ test "runner process: store and load share values across scripts in only one ses
     try testing.expectEqualStrings("nil", separate.text);
 }
 
+test "runner process: the nested catalog refuses recursive codemode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const result = try rig.run(
+        \\local args = {code='tools.write{path="recursive.txt", content="ran"}'}
+        \\for _, call in ipairs({tools.codemode, tools.mcp__ymir__codemode}) do
+        \\  local ok, reason = pcall(call, args)
+        \\  text(tostring(ok) .. ': ' .. tostring(reason))
+        \\end
+    );
+    try std.testing.expect(!result.failed);
+    const refusal = "false: codemode: recursive codemode is not supported";
+    try std.testing.expectEqualStrings(refusal ++ "\n" ++ refusal, result.text);
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        std.testing.io,
+        "root/recursive.txt",
+        .{},
+    ));
+}
+
 test "runner process: streamed cleanup after an uncaught error runs once" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
