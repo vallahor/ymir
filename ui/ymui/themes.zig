@@ -100,6 +100,8 @@ pub const Preset = struct {
     source: command.ColorSource = .rgb,
     panel_fill: ColorToken = .surface,
     title_fill: ColorToken = .code,
+    diff_add_gutter: ?Rgba = null,
+    diff_remove_gutter: ?Rgba = null,
     diff_selection_gutter: ?Rgba = null,
     colors: Colors,
     code: Code,
@@ -183,6 +185,8 @@ pub fn theme(id: ThemeId) Theme {
         .source = chosen.source,
         .panel_fill = chosen.panel_fill,
         .title_fill = chosen.title_fill,
+        .diff_add_gutter = chosen.diff_add_gutter,
+        .diff_remove_gutter = chosen.diff_remove_gutter,
         .diff_selection_gutter = chosen.diff_selection_gutter,
     };
 }
@@ -370,6 +374,8 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
+    .diff_add_gutter = hex("#213f1c"),
+    .diff_remove_gutter = hex("#502533"),
     .diff_selection_gutter = hex("#3c2e3c"),
     .colors = semantic_colors(.{
         .none = Rgba{},
