@@ -12,10 +12,11 @@ This page tells how to get ymir, check it, start it, update it and remove it.
 
 The OS sandbox needs `/usr/bin/sandbox-exec` on macOS (part of the system) and `/usr/bin/bwrap` on Linux.
 
-On Linux, ymir-server links glibc dynamically, so native plugins (`.so`) load. A build for
-`x86_64-linux-gnu` or `aarch64-linux-gnu` with Zig's default glibc needs glibc 2.29 or later
-(`pow` in libm). On glibc 2.28 (Debian 10) it stops at the start: "version `GLIBC_2.29' not
-found". A build on a host with a later glibc can need that later version.
+On Linux, ymir-server links glibc dynamically, so native plugins (`.so`) load. The Linux releases
+need glibc 2.29 or later: `tools/release.lua` builds them for `x86_64-linux-gnu.2.29` and
+`aarch64-linux-gnu.2.29`, the lowest version their symbols need (`pow` in libm). On glibc 2.28
+(Debian 10) ymir-server stops at the start: "version `GLIBC_2.29' not found". A build from source
+for the native target can need the glibc of the build machine.
 
 ## The release folder
 

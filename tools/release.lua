@@ -2,8 +2,10 @@
 --
 --   ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]
 --                                        [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]
+--                                        [--target ARCH-linux]
 --
--- Run it from the repository root. It builds ymir-server and ymir-tui for the host target with ReleaseFast
+-- Run it from the repository root. It builds ymir-server and ymir-tui for the host target, or
+-- the Linux target that --target names, with ReleaseFast
 -- (`zig build --prefix OUT/stage`), then makes OUT/ymir-VERSION-OS-ARCH with:
 --   ymir-server, ymir-tui          the binaries (no ymir-tui on Windows yet)
 --   ymir                           with --gui: the GUI; licenses/ then also holds the licences of SDL,
@@ -31,12 +33,21 @@
 --   --fff      the fff library to ship (default: the YMIR_FFF_LIB variable). --no-fff ships none.
 --   --repo     the GitHub repository whose releases `ymir-server update --check` reads (-Drelease_repo).
 --   --jobs N   passes -jN to zig build.
+--   --target   aarch64-linux or x86_64-linux: the Linux release, also from another system.
+--              A Linux release, also one for the host, links glibc 2.29 (LINUX_TARGETS), not the
+--              glibc of the host.
 -- Exit 0 when the plan holds (--dry) or the folder is made, 1 when an input or a step fails, 2 on a usage error.
 
 local FFF_VERSION = "0.11.0"
 local BUILD_SECONDS = 3600
 local USAGE = "usage: ymir-server script tools/release.lua [--dry] [--debug] [--gui] [--zig ZIG] [--version V] [--out DIR]\n"
   .. "                                             [--fff FILE | --no-fff] [--repo OWNER/REPO] [--jobs N]\n"
+  .. "                                             [--target ARCH-linux]\n"
+
+-- The zig target of each Linux release. The glibc version is the lowest one that the symbols of
+-- the binaries need (pow in libm, GLIBC_2.29; docs/install.md). Without it, Zig links the glibc of
+-- the build machine, and a release built on a newer system does not start on an older one.
+local LINUX_TARGETS = { aarch64 = "aarch64-linux-gnu.2.29", x86_64 = "x86_64-linux-gnu.2.29" }
 
 -- The licences of the packages linked into the binaries, one entry per licence file. `package` is a
 -- dependency of build.zig.zon (a path "ghostty/uucode" is a dependency of that package's build.zig.zon).
@@ -130,7 +141,9 @@ local function usage(why)
 end
 
 local FLAGS = { dry = true, debug = true, gui = true, ["no-fff"] = true }
-local VALUES = { zig = true, version = true, out = true, fff = true, repo = true, jobs = true }
+local VALUES = {
+  zig = true, version = true, out = true, fff = true, repo = true, jobs = true, target = true,
+}
 local opts = {}
 local i = 1
 while arg[i] ~= nil do
@@ -149,6 +162,9 @@ end
 if opts.fff and opts["no-fff"] then usage("--fff and --no-fff exclude each other") end
 if opts.jobs and not opts.jobs:match("^%d+$") then usage("--jobs takes a number") end
 if opts.repo and not opts.repo:match("^[%w%-%._]+/[%w%-%._]+$") then usage("--repo takes OWNER/REPO") end
+if opts.target and not opts.target:match("^[%w_]+%-linux$") then
+  usage("--target takes ARCH-linux")
+end
 if opts.version and not opts.version:match("^[%w%.%-%+]+$") then usage("--version takes letters, digits and . - +") end
 local zig = opts.zig or "zig"
 local out = opts.out or path.join("zig-out", "release")
@@ -273,8 +289,15 @@ local function check_dependencies()
 end
 
 local version = version_of()
-local target, why = host_target()
-if not target then stop(why) end
+local target, why
+if opts.target then
+  target = { arch = opts.target:match("^([%w_]+)%-linux$"), os = "linux" }
+else
+  target, why = host_target()
+  if not target then stop(why) end
+end
+local zig_target = target.os == "linux" and LINUX_TARGETS[target.arch]
+if target.os == "linux" and not zig_target then stop("no Linux release for " .. target.arch) end
 local windows = target.os == "windows"
 local exe = windows and ".exe" or ""
 local fff_name = ({ macos = "libfff_c.dylib", windows = "libfff_c.dll" })[target.os] or "libfff_c.so"
@@ -293,6 +316,7 @@ if opts.gui then
 end
 if opts.repo then build[#build + 1] = "-Drelease_repo=" .. opts.repo end
 if opts.jobs then build[#build + 1] = "-j" .. opts.jobs end
+if zig_target then build[#build + 1] = "-Dtarget=" .. zig_target end
 
 -- The files of the folder: `dest` from `src`. `built`: the build makes src; `needs`: an input the run must get.
 local files = {}
