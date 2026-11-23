@@ -442,7 +442,10 @@ test "ymui component: medium text and icon targets do not move on keyboard focus
             const id = try probe.id_of("control");
             const box = probe.ctx.box_of(id).?;
             try std.testing.expectEqual(28, box.height);
-            const label = if (control == .button) "button" else @import("command.zig").Icon.close.glyph();
+            const label = if (control == .button)
+                "button"
+            else
+                @import("command.zig").Icon.close.glyph();
             const face = shown(&probe, label) orelse return error.MissingFace;
             if (control == .button) {
                 try std.testing.expectEqual(12, face.x - box.x);
@@ -458,11 +461,20 @@ test "ymui component: medium text and icon targets do not move on keyboard focus
             try std.testing.expectEqual(box, probe.ctx.box_of(id).?);
             try std.testing.expectEqual(face, shown(&probe, label).?);
             try std.testing.expectEqual(@as(u8, 0), (try control_fill(&probe)).a);
+            const theme = &probe.ctx.options.theme;
+            const expected_text = theme.rgba(if (control == .button) .text else .muted);
             for (probe.ctx.commands.items) |item| {
-                if (item.kind != .border or item.box.x != box.x) continue;
+                if (item.kind == .text) {
+                    try std.testing.expectEqual(expected_text, item.kind.text.color);
+                }
+            }
+            for (probe.ctx.commands.items) |item| {
+                if (item.kind != .border or item.data == .none) continue;
+                if (probe.ctx.data.items[@backingInt(item.data)].id != id) continue;
                 try std.testing.expectEqual(box, item.box);
                 try std.testing.expectEqual(1, item.kind.border.width.left);
-                try std.testing.expectEqual(probe.ctx.options.theme.rgba(.focus), item.kind.border.color);
+                const focus = probe.ctx.options.theme.rgba(.focus);
+                try std.testing.expectEqual(focus, item.kind.border.color);
                 break;
             } else return error.MissingRing;
         }

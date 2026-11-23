@@ -152,7 +152,8 @@ fn cap_axis(axis: *clay.SizingAxis, extent: f32) void {
 /// Opens a layer; the elements until `layer_end` are in its card. Returns the card's id.
 pub fn layer_begin(ctx: *Context, src: SourceLocation, options: LayerOptions) Error!Id {
     if (options.backdrop) assert(on_frame(options.placement));
-    const shadow = options.shadow orelse (options.layer == .menu or options.layer == .modal);
+    const shadow = options.shadow orelse
+        (options.card.popup_shadow or options.layer == .menu or options.layer == .modal);
     const trap = options.trap orelse (options.layer == .modal);
     var floating: clay.FloatingElementConfig = .{
         .z_index = options.layer.z(),

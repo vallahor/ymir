@@ -367,6 +367,12 @@ pub const Resolved = struct {
     border: metrics.BorderKind,
     radius: metrics.Radius,
 
+    /// A one-cell line has no room for a frame. Underline its label instead.
+    pub fn focus_mark(resolved: Resolved, frame: *const Metrics) metrics.Modifiers {
+        return .{ .underline = frame.unit == .cell and resolved.states.focus and
+            resolved.border == .none };
+    }
+
     pub fn text(resolved: Resolved) ColorToken {
         return if (resolved.look.text == .none) .text else resolved.look.text;
     }
@@ -508,6 +514,7 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     _ = try label(ctx, src, text, .{
         .role = options.role,
         .color = resolved.text(),
+        .mods = resolved.focus_mark(&ctx.metrics),
         .wrap = .none,
     });
     ctx.close();

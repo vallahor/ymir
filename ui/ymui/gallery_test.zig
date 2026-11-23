@@ -176,6 +176,50 @@ fn label_box(ctx: *Context, label: []const u8) !metrics.Rect {
     return error.LabelNotFound;
 }
 
+fn rectangle(
+    ctx: *Context,
+    area: metrics.Rect,
+    width: f32,
+    color: @import("command.zig").ColorToken,
+) !metrics.Rect {
+    for (ctx.commands.items) |item| {
+        if (item.kind != .rectangle or item.data == .none) continue;
+        if (!area.contains(item.box.center()) or item.box.width != width) continue;
+        if (ctx.data.items[@backingInt(item.data)].color == color) return item.box;
+    }
+    return error.RectangleNotFound;
+}
+
+test "ymui gallery: the knob moves inside its track and the selected segment fits its label" {
+    const equal = std.testing.expectEqual;
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, pixel_metrics.with_density(density));
+        defer t.deinit();
+        var gallery: Gallery = .{};
+        for ([_]bool{ true, false }) |on| {
+            gallery.wrap = on;
+            _ = try t.settle(ctx, &gallery);
+            const row = try tagged_box(ctx, "wrap");
+            const track = try rectangle(ctx, row, 36, if (on) .accent else .border);
+            const knob = try rectangle(ctx, track, 16, .strong);
+            try equal(20, track.height);
+            try equal(16, knob.height);
+            try equal(if (on) @as(f32, 18) else 2, knob.x - track.x);
+            try equal(2, knob.y - track.y);
+        }
+        const frame = try tagged_box(ctx, "mode");
+        const label = try label_box(ctx, "List");
+        const segment = try rectangle(ctx, frame, label.width + 20, .selection);
+        try equal(28, frame.height);
+        try equal(24, segment.height);
+        try equal(2, segment.y - frame.y);
+        try equal(2, segment.x - frame.x);
+        try equal(10, label.x - segment.x);
+    }
+}
+
 test "ymui gallery: list, checkbox, menu, and modal at both densities" {
     const equal = std.testing.expectEqual;
     for ([_]f32{ 1, 2 }) |density| {
