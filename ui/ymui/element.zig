@@ -50,6 +50,14 @@ pub const Sides = packed struct(u8) {
     pub const all: Sides = .{};
 };
 
+/// Optional per-edge padding. The other edges keep the box's symmetric padding.
+pub const Insets = struct {
+    left: ?metrics.Space = null,
+    right: ?metrics.Space = null,
+    top: ?metrics.Space = null,
+    bottom: ?metrics.Space = null,
+};
+
 pub const BoxOptions = struct {
     key: Key = .none,
     /// The test tag (G9): tests find the element by it.
@@ -69,6 +77,7 @@ pub const BoxOptions = struct {
     padding_bottom: ?metrics.Space = null,
     /// A decorative pixel border leaves the content rect unchanged. Cell borders need room.
     overlay_border: bool = false,
+    insets: Insets = .{},
     gap: metrics.Space = .none,
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
@@ -96,6 +105,7 @@ pub const LabelOptions = struct {
     wrap: Wrap = .words,
     text_width: command.TextWidth = .label,
     icon: command.Icon = .none,
+    icon_size: command.IconSize = .normal,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
     link: []const u8 = "",
@@ -139,22 +149,22 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
             .padding = .{
                 .left = box_padding(
                     frame_metrics,
-                    options.padding_left orelse horizontal,
+                    options.insets.left orelse options.padding_left orelse horizontal,
                     if (sides.left) border else .none,
                 ),
                 .right = box_padding(
                     frame_metrics,
-                    options.padding_right orelse horizontal,
+                    options.insets.right orelse options.padding_right orelse horizontal,
                     if (sides.right) border else .none,
                 ),
                 .top = box_padding(
                     frame_metrics,
-                    options.padding_top orelse vertical,
+                    options.insets.top orelse options.padding_top orelse vertical,
                     if (sides.top) border else .none,
                 ),
                 .bottom = box_padding(
                     frame_metrics,
-                    options.padding_bottom orelse vertical,
+                    options.insets.bottom orelse options.padding_bottom orelse vertical,
                     if (sides.bottom) border else .none,
                 ),
             },
@@ -242,6 +252,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .color = options.color,
         .code = options.code,
         .icon = options.icon,
+        .icon_size = options.icon_size,
         .file_icon = options.file_icon,
         .link = link,
         .tag = tag,
