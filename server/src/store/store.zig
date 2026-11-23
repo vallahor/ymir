@@ -28,7 +28,12 @@ const TestDir = struct {
 
     /// A path to `name` inside the folder, relative to the working directory.
     fn path(t: *TestDir, name: []const u8) [:0]const u8 {
-        return std.mem.printSentinel(&t.buffer, ".zig-cache/tmp/{s}/{s}", .{ &t.tmp.sub_path, name }, 0) catch
+        return std.mem.printSentinel(
+            &t.buffer,
+            ".zig-cache/tmp/{s}/{s}",
+            .{ &t.tmp.sub_path, name },
+            0,
+        ) catch
             unreachable;
     }
 };
@@ -47,7 +52,10 @@ fn expect_schema_rows(db: Db, objects: []const schema.Object) !void {
             try testing.expect(!sequence_seen);
             try testing.expect(index > 0);
             try testing.expect(std.mem.find(u8, objects[index - 1].sql, "AUTOINCREMENT") != null);
-            try testing.expectEqualStrings("CREATE TABLE sqlite_sequence(name,seq)", statement.column_text(1));
+            try testing.expectEqualStrings(
+                "CREATE TABLE sqlite_sequence(name,seq)",
+                statement.column_text(1),
+            );
             sequence_seen = true;
             continue;
         }
@@ -60,7 +68,12 @@ fn expect_schema_rows(db: Db, objects: []const schema.Object) !void {
 }
 
 fn file_digest(path: []const u8) ![32]u8 {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 24));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        path,
+        testing.allocator,
+        .limited(1 << 24),
+    );
     defer testing.allocator.free(bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -112,10 +125,19 @@ test "store: a newer and an older file are refused with their text and stay unch
     var dir: TestDir = .init();
     defer dir.deinit();
     const cases = [_]struct { name: []const u8, version: u32, err: OpenError, text: []const u8 }{
-        .{ .name = "newer.db", .version = 5, .err = error.VersionNewer, .text = "schema version 5 is newer " ++
-            "than this ymir knows (4); a newer ymir wrote it. Update ymir; the file was not changed." },
-        .{ .name = "older.db", .version = 3, .err = error.VersionOlder, .text = "schema version 3 is older " ++
-            "than this ymir knows (4); the file was not changed." },
+        .{
+            .name = "newer.db",
+            .version = 5,
+            .err = error.VersionNewer,
+            .text = "schema version 5 is newer than this ymir knows (4); a newer ymir wrote it. " ++
+                "Update ymir; the file was not changed.",
+        },
+        .{
+            .name = "older.db",
+            .version = 3,
+            .err = error.VersionOlder,
+            .text = "schema version 3 is older than this ymir knows (4); the file was not changed.",
+        },
     };
     for (cases) |case| {
         const file_path = dir.path(case.name);
@@ -231,7 +253,10 @@ test "store: a read-only open of a missing file creates nothing" {
     const path = dir.path("missing.db");
     var refusal: Refusal = .{};
     try testing.expectError(error.CantOpen, open(.project, path, .read_only, &refusal));
-    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "missing.db", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        dir.tmp.dir.statFile(testing.io, "missing.db", .{}),
+    );
 }
 
 test "store: a run session file opens again with its tables and no version" {
@@ -269,7 +294,11 @@ test "store: tables made on first use keep the version and their text" {
         try ensure(db, object, &refusal);
     }
     // FTS5 is optional in SQLite: when it is missing the table is not made.
-    ensure(db, schema.in_place.search_fts, &refusal) catch |err| try testing.expectEqual(error.Sqlite, err);
+    ensure(
+        db,
+        schema.in_place.search_fts,
+        &refusal,
+    ) catch |err| try testing.expectEqual(error.Sqlite, err);
     try testing.expectEqual(@as(u32, 6), try db.user_version());
     var statement = try db.prepare("SELECT sql FROM sqlite_schema WHERE name = ?1");
     defer statement.finalize();
@@ -351,7 +380,9 @@ test "store: two threads write one connection without a crash" {
             write(conn, author) catch failed.store(true, .monotonic);
         }
         fn write(conn: Db, author: []const u8) !void {
-            var insert = try conn.prepare("INSERT INTO event (type, author, at, data) VALUES ('t', ?1, ?2, '{}')");
+            var insert = try conn.prepare(
+                "INSERT INTO event (type, author, at, data) VALUES ('t', ?1, ?2, '{}')",
+            );
             defer insert.finalize();
             var count = try conn.prepare("SELECT count(*) FROM event WHERE author = ?1");
             defer count.finalize();

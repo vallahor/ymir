@@ -33,7 +33,11 @@ pub const OpenError = store.OpenError || error{
 };
 
 /// Opens a consent store after the owner checks; a missing file is made private first.
-pub fn open_consent(consent: Consent, path: [:0]const u8, refusal: *store.Refusal) OpenError!sqlite.Db {
+pub fn open_consent(
+    consent: Consent,
+    path: [:0]const u8,
+    refusal: *store.Refusal,
+) OpenError!sqlite.Db {
     try ensure_private(path);
     return store.open(consent.kind(), path, .read_write, refusal);
 }
@@ -46,13 +50,24 @@ pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
     const c = std.c;
     const uid = c.getuid();
     var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const folder_z = std.mem.printSentinel(&folder_buffer, "{s}", .{folder}, 0) catch return error.Unsafe;
+    const folder_z = std.mem.printSentinel(
+        &folder_buffer,
+        "{s}",
+        .{folder},
+        0,
+    ) catch return error.Unsafe;
     const parent = meta_of(folder_z) orelse return error.Unsafe;
-    if (parent.mode & c.S.IFMT != c.S.IFDIR or parent.uid != uid or parent.mode & 0o022 != 0) return error.Unsafe;
+    if (parent.mode & c.S.IFMT != c.S.IFDIR or parent.uid != uid or
+        parent.mode & 0o022 != 0) return error.Unsafe;
     if (meta_of(path)) |file| {
-        if (file.mode & c.S.IFMT != c.S.IFREG or file.uid != uid or file.mode & 0o077 != 0) return error.Unsafe;
+        if (file.mode & c.S.IFMT != c.S.IFREG or file.uid != uid or
+            file.mode & 0o077 != 0) return error.Unsafe;
     } else {
-        const fd = c.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+        const fd = c.open(
+            path,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            @as(c.mode_t, 0o600),
+        );
         if (fd < 0) return error.Unsafe;
         _ = c.close(fd);
     }
@@ -63,7 +78,8 @@ pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
 pub fn own_closed_folder(path: [*:0]const u8) bool {
     comptime assert(!IS_WINDOWS);
     const meta = meta_of(path) orelse return false;
-    return meta.mode & std.c.S.IFMT == std.c.S.IFDIR and meta.uid == std.c.getuid() and meta.mode & 0o077 == 0;
+    return meta.mode & std.c.S.IFMT == std.c.S.IFDIR and meta.uid == std.c.getuid() and
+        meta.mode & 0o077 == 0;
 }
 
 const Meta = struct { mode: u32, uid: u32 };
@@ -122,7 +138,10 @@ test "store private (Windows): each new consent store passes the owner and DACL 
     }
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
     var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    try testing.expectError(error.Unsafe, ensure_private(try temp_path(&folder_buffer, &tmp, "folder")));
+    try testing.expectError(
+        error.Unsafe,
+        ensure_private(try temp_path(&folder_buffer, &tmp, "folder")),
+    );
 }
 
 test "store private: a link, or a file open to others, is refused" {
@@ -132,7 +151,11 @@ test "store private: a link, or a file open to others, is refused" {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     var refusal: store.Refusal = .{};
     const open_path = try temp_path(&buffer, &tmp, "open.db");
-    const fd = std.c.open(open_path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+    const fd = std.c.open(
+        open_path,
+        .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true },
+        @as(std.c.mode_t, 0o644),
+    );
     try testing.expect(fd >= 0);
     _ = std.c.close(fd);
     _ = std.c.chmod(open_path, 0o644);
