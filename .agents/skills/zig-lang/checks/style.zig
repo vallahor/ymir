@@ -549,7 +549,11 @@ const LoadError = PortError || error{MissingKey};
 const LoadDiagnostics = struct { line: u32 = 0, port: PortDiagnostics = .{} };
 const load_text_size_max = 96;
 
-fn load_ports(lines: []const []const u8, ports: []u16, diagnostics: ?*LoadDiagnostics) LoadError!void {
+fn load_ports(
+    lines: []const []const u8,
+    ports: []u16,
+    diagnostics: ?*LoadDiagnostics,
+) LoadError!void {
     assert(lines.len == ports.len);
     for (lines, ports, 0..) |line, *port, i| {
         if (diagnostics) |d| d.line = @intCast(i + 1);
@@ -569,7 +573,7 @@ fn load_error_text(
         else => |port_err| port_error_text(port_err),
     };
     // The longest text: "line " + 10 digits + ": " + the longest port text (24 bytes).
-    return std.fmt.bufPrint(buffer, "line {d}: {s}", .{ diagnostics.line, what }) catch unreachable;
+    return std.mem.print(buffer, "line {d}: {s}", .{ diagnostics.line, what }) catch unreachable;
 }
 
 test "error forms" {

@@ -3,7 +3,7 @@
 This list holds the work that the Zig ymir does not need to be usable. Each item names its size (S, M, L)
 and the decision or the default that is on file. Do these items with the Zig ymir itself.
 
-Last update: 2026-11-22.
+Last update: 2026-11-23.
 
 ## User interface
 
@@ -66,6 +66,13 @@ Last update: 2026-11-22.
   lines. A pipe shows all of them.
 - **Gate without `YMIR_FFF_LIB`** (S). The gate does not test the fff search backend.
 - **libfff copy on another volume** (S). No test covers it.
+- **Deprecated `std.StringArrayHashMapUnmanaged`** (S). The Zig 0.17.1 std marks this alias "Deprecated;
+  use `array_hash_map.String`" (`lib/std/std.zig:43`; line 44 defines it as `array_hash_map.String`). On
+  2026-11-23, `git grep` finds 7 uses, all in `server/` and none in `ui/`:
+  `server/src/agent/file_undo.zig` (3), `server/src/codemode/codemode_test.zig` (1),
+  `server/src/codemode/revert.zig` (1), `server/src/scout/query.zig` (1) and
+  `server/src/syntax/census.zig` (1). Replace each with `std.array_hash_map.String`. The two names are the
+  same type, so there is no behavior change.
 - **`zig-pkg` per worktree** (S). The default is B: leave it as it is. Each worktree fetches about 260 MB.
 - **Old worktrees and `/tmp`**. `yw_46b5c27d003cf985` is not merged and has 7 uncommitted files.
   `yw_5898a29a23a006af` has no unique work and can go. `/tmp/aud`, `/tmp/yp0` and `/tmp/p9probe-o` hold

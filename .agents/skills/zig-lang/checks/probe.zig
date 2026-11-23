@@ -4,7 +4,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
-// Containers: unmanaged, allocator per call, .empty decl literal.
+// Containers: unmanaged, allocator per call, .empty decl literal. The managed hash map is
+// supported and is not deprecated; new code uses the unmanaged form.
 test "array list and hash map" {
     const gpa = std.testing.allocator;
     var list: std.ArrayList(u32) = .empty;
@@ -23,6 +24,11 @@ test "array list and hash map" {
     var names: std.StringHashMapUnmanaged(u32) = .empty;
     defer names.deinit(gpa);
     try names.put(gpa, "a", 1);
+
+    var managed = std.AutoHashMap(u32, u32).init(gpa); // it stores the allocator
+    defer managed.deinit();
+    try managed.put(7, 70);
+    try std.testing.expectEqual(70, managed.get(7));
 
     var buffer: [4]u8 = undefined;
     var fixed: std.ArrayList(u8) = .initBuffer(&buffer);
@@ -233,4 +239,25 @@ test "io sleep, random, branchHint (SKILL.md table rows)" {
     if (bytes.len == 0) {
         @branchHint(.cold);
     }
+}
+
+test "find, path per OS form, @Tuple, @splat for `**` (SKILL.md table rows)" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(4, std.mem.findLast(u8, "ab ab", "b"));
+    try std.testing.expectEqual(3, std.mem.findPos(u8, "ab ab", 1, "ab"));
+    try std.testing.expectEqual(2, std.mem.findAny(u8, "ab ab", " ,"));
+    const posix = try std.fs.path.resolveAllocPosix(gpa, &.{ "/a/b", "../c" });
+    defer gpa.free(posix);
+    try std.testing.expectEqualStrings("/a/c", posix);
+    const windows = try std.fs.path.resolveAllocWindows(gpa, &.{ "C:\\a\\b", "..\\c" });
+    defer gpa.free(windows);
+    try std.testing.expectEqualStrings("C:\\a\\c", windows);
+    try std.testing.expect(std.fs.path.isAbsoluteWindows("C:\\a"));
+    try std.testing.expectEqualStrings("/a", std.fs.path.dirnamePosix("/a/b").?);
+    const Pair = @Tuple(&.{ u8, bool });
+    const pair: Pair = .{ 1, true };
+    try std.testing.expect(pair[1]);
+    const zeros: [4]u8 = @splat(0); // `[_]u8{0} ** 4` is a compile error: `**` is removed
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00", &zeros);
+    _ = std.Io.Dir.cwd();
 }

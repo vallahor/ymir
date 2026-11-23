@@ -167,6 +167,11 @@ measured hot path. The second allowed stored pointer is an opaque handle given t
 - **Side table for rare data:** keep the item small with one flag, and store the rare payload
   in a table keyed by the offset or id of the item. Only flagged items pay. A move of the item
   must move its entry.
+- **Hash maps:** managed `std.AutoHashMap` (also `StringHashMap`, `HashMap`) is supported
+  and is not deprecated. Prefer `std.AutoHashMapUnmanaged` for new code: it starts as
+  `.empty`, takes the allocator per call and stores none. Do not rewrite an existing managed
+  map, unless a measurement shows that the unmanaged form is faster there (`checks/probe.zig`,
+  "array list and hash map").
 - **Dense maps and small sets:** `std.array_hash_map.Auto(K, V)` (also `.String(V)`,
   `.Custom`) when you iterate the entries: keys and values are arrays, in insertion order.
   `std.EnumSet(E)` or `std.bit_set.Static(n)` for a set over a small domain: one integer, no

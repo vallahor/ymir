@@ -261,7 +261,7 @@ const Channel = struct {
 };
 
 fn consume(io: Io, channel: *Channel, sum: *u64) Io.Cancelable!void {
-    while (true) {
+    while (true) { // no count limit: the loop ends at `closed` or at cancelation
         const seen = channel.wakeup.load(.acquire); // before the drain
         const closed = channel.closed.load(.acquire);
         while (channel.queue.pop()) |v| sum.* += v;

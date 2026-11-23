@@ -22,7 +22,8 @@ each error.
     compile time from the tag names.
   - the names differ from the tags, or there are aliases: one
     `std.StaticStringMap(E).initComptime(.{ .{ "read-only", .read_only }, ... })`.
-  - case-insensitive keys: `std.StaticStringMapWithEql(E, std.static_string_map.eqlAsciiIgnoreCase)`.
+  - case-insensitive keys:
+    `std.StaticStringMapWithEql(E, std.static_string_map.eqlAsciiIgnoreCase)`.
 - Encode once, where the value leaves: `@tagName(e)` when the tags are the names; otherwise a
   `std.EnumArray(E, []const u8).init(.{ ... })`, whose `init` needs one field per tag, so a new
   tag without a name does not compile (ct 2).
@@ -114,9 +115,11 @@ this way (`zig/tokenizer.zig`, `keywords`).
   contract: `std.meta.hasFn(T, "write")`, then compare the whole signature (`@TypeOf(T.write)
   != fn (*T, []const u8) void`); the message names the type, the declaration and the expected
   signature (ct 11).
-- `comptime T: type` when the caller names the type; `anytype` only when the type comes from
-  the argument and the function inspects it (`std.meta.eql`, `print`). Write the needed
-  property in the doc comment, because `anytype` has none in the signature.
+- `comptime T: type` when the caller names the type. `anytype` fits only when the type comes
+  from the argument and the function inspects it (`std.meta.eql`, `print`): the signature
+  then states no contract, so write the needed property in the doc comment. Project rule: a
+  new API has no `anytype` parameter, and an exception has a TODO comment with the reason
+  and the possible fix (style-safety.md section 5; ct 7, ct 8).
 - Optional hooks: `if (comptime std.meta.hasMethod(T, "name"))` or `@hasDecl(T, "name")` (ct
   7). std looks for `jsonParse`, `jsonStringify` and `format` this way. A hook name is part of
   the contract: write it in the doc comment of the generic code.

@@ -1,9 +1,10 @@
 > Verbatim copy of https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md,
 > retrieved 2026-11-18 (identical to the `main` branch on that date). License: Apache-2.0,
-> verified on the same date in the `LICENSE` file at the root of that repository. The text
-> below the line is unchanged, so some lines are longer than 100 columns. The rules that this
-> skill applies are the adapted ones in [style-safety.md](style-safety.md); cite this file by
-> section name, because line numbers drift.
+> verified on the same date in the `LICENSE` file at the root of that repository. The words
+> below the line are unchanged and in the same order. The prose is wrapped at 100 columns;
+> three lines that hold a long URL stay longer. The rules that this skill applies are the
+> adapted ones in [style-safety.md](style-safety.md); cite this file by section name, because
+> line numbers drift.
 
 ---
 
@@ -176,9 +177,10 @@ Code](https://spinroot.com/gerard/pdf/P10.pdf) will change the way you code fore
     type, and a lot of meaty logic between the braces.
   * Centralize control flow. When splitting a large function, try to keep all switch/if
     statements in the "parent" function, and move non-branchy logic fragments to helper
-    functions. Divide responsibility. All control flow should be handled by _one_ function, the rest shouldn't
-    care about control flow at all. In other words,
-    ["push `if`s up and `for`s down"](https://matklad.github.io/2023/11/15/push-ifs-up-and-fors-down.html).
+    functions. Divide responsibility. All control flow should be handled by _one_ function, the
+    rest shouldn't care about control flow at all. In other words,
+    ["push `if`s up and `for`s
+    down"](https://matklad.github.io/2023/11/15/push-ifs-up-and-fors-down.html).
   * Similarly, centralize state manipulation. Let the parent function keep all relevant state in
     local variables, and use helpers to compute what needs to change, rather than applying the
     change directly. Keep leaf functions pure.
