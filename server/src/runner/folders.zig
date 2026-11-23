@@ -42,7 +42,10 @@ pub fn resolve(
     probe: paths.Probe,
     start: SessionStart,
 ) paths.Error!Folders {
-    const launch = if (given) |path| try paths.absolute(gpa, os, current, path) else try paths.normalize(gpa, os, current);
+    const launch = if (given) |path|
+        try paths.absolute(gpa, os, current, path)
+    else
+        try paths.normalize(gpa, os, current);
     errdefer gpa.free(launch);
     const root = try paths.project_root(gpa, os, launch, probe);
     errdefer gpa.free(root);
@@ -69,7 +72,14 @@ const ListProbe = struct {
     }
 };
 
-fn expect_folders(probe: paths.Probe, current: []const u8, given: ?[]const u8, start: SessionStart, root: []const u8, work: []const u8) !void {
+fn expect_folders(
+    probe: paths.Probe,
+    current: []const u8,
+    given: ?[]const u8,
+    start: SessionStart,
+    root: []const u8,
+    work: []const u8,
+) !void {
     var folders = try resolve(testing.allocator, .linux, current, given, probe, start);
     defer folders.deinit(testing.allocator);
     try testing.expectEqualStrings(root, folders.root);
@@ -78,28 +88,87 @@ fn expect_folders(probe: paths.Probe, current: []const u8, given: ?[]const u8, s
 
 test "runner folders: a nested launch folder in a git repository, each session_start value" {
     const list: ListProbe = .{ .entries = &.{"/code/repo/.git"} };
-    try expect_folders(list.probe(), "/code/repo/src/deep", null, .launch_folder, "/code/repo", "/code/repo/src/deep");
-    try expect_folders(list.probe(), "/code/repo/src/deep", null, .git_root, "/code/repo", "/code/repo");
+    try expect_folders(
+        list.probe(),
+        "/code/repo/src/deep",
+        null,
+        .launch_folder,
+        "/code/repo",
+        "/code/repo/src/deep",
+    );
+    try expect_folders(
+        list.probe(),
+        "/code/repo/src/deep",
+        null,
+        .git_root,
+        "/code/repo",
+        "/code/repo",
+    );
 }
 
 test "runner folders: a git worktree has a .git file" {
     // The probe sees an entry; a worktree's `.git` is a file, a repository's a folder.
-    const list: ListProbe = .{ .entries = &.{ "/code/repo/.git", "/code/repo/.ymir/local/worktrees/w1/.git" } };
-    try expect_folders(list.probe(), "/code/repo/.ymir/local/worktrees/w1/server", null, .git_root, "/code/repo/.ymir/local/worktrees/w1", "/code/repo/.ymir/local/worktrees/w1");
-    try expect_folders(list.probe(), "/code/repo/.ymir/local/worktrees/w1/server", null, .launch_folder, "/code/repo/.ymir/local/worktrees/w1", "/code/repo/.ymir/local/worktrees/w1/server");
+    const list: ListProbe = .{ .entries = &.{
+        "/code/repo/.git",
+        "/code/repo/.ymir/local/worktrees/w1/.git",
+    } };
+    try expect_folders(
+        list.probe(),
+        "/code/repo/.ymir/local/worktrees/w1/server",
+        null,
+        .git_root,
+        "/code/repo/.ymir/local/worktrees/w1",
+        "/code/repo/.ymir/local/worktrees/w1",
+    );
+    try expect_folders(
+        list.probe(),
+        "/code/repo/.ymir/local/worktrees/w1/server",
+        null,
+        .launch_folder,
+        "/code/repo/.ymir/local/worktrees/w1",
+        "/code/repo/.ymir/local/worktrees/w1/server",
+    );
 }
 
 test "runner folders: no git up to the volume root" {
     const list: ListProbe = .{ .entries = &.{} };
-    try expect_folders(list.probe(), "/tmp/notes", null, .launch_folder, "/tmp/notes", "/tmp/notes");
+    try expect_folders(
+        list.probe(),
+        "/tmp/notes",
+        null,
+        .launch_folder,
+        "/tmp/notes",
+        "/tmp/notes",
+    );
     try expect_folders(list.probe(), "/tmp/notes", null, .git_root, "/tmp/notes", "/tmp/notes");
 }
 
 test "runner folders: a launch folder given as a path" {
     const list: ListProbe = .{ .entries = &.{"/code/repo/.git"} };
-    try expect_folders(list.probe(), "/home/ana", "/code/repo/docs", .launch_folder, "/code/repo", "/code/repo/docs");
-    try expect_folders(list.probe(), "/code/repo", "docs/api", .launch_folder, "/code/repo", "/code/repo/docs/api");
-    try expect_folders(list.probe(), "/code/repo", "docs/api", .git_root, "/code/repo", "/code/repo");
+    try expect_folders(
+        list.probe(),
+        "/home/ana",
+        "/code/repo/docs",
+        .launch_folder,
+        "/code/repo",
+        "/code/repo/docs",
+    );
+    try expect_folders(
+        list.probe(),
+        "/code/repo",
+        "docs/api",
+        .launch_folder,
+        "/code/repo",
+        "/code/repo/docs/api",
+    );
+    try expect_folders(
+        list.probe(),
+        "/code/repo",
+        "docs/api",
+        .git_root,
+        "/code/repo",
+        "/code/repo",
+    );
 }
 
 test "runner folders: the session_start setting text" {

@@ -182,7 +182,13 @@ skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
 calls_seen: agent_module.Stats = .{},
 /// The model calls of the last usage report, and the reports so far (a worker runner sends
 /// each one to the host).
-last_call: protocol.UsageCount = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .calls = 0 },
+last_call: protocol.UsageCount = .{
+    .input = 0,
+    .output = 0,
+    .cache_read = 0,
+    .cache_write = 0,
+    .calls = 0,
+},
 call_reports: u32 = 0,
 /// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
 limit_held: bool = false,
@@ -227,7 +233,8 @@ pub const SESSION_ID_BYTES_MAX = 128;
 pub const WORK_DIR_KEY = "x-ymir/work_dir";
 pub const PROJECT_ROOT_KEY = "x-ymir/project_root";
 /// session.db settings row of the session's agent backend, a JSON string: the first open of a
-/// new session stores it, later opens keep it; a session with events and no row runs ymir. The app reads the same row to pick a session's agent.
+/// new session stores it, later opens keep it; a session with events and no row runs ymir. The app
+/// reads the same row to pick a session's agent.
 pub const BACKEND_KEY = "backend";
 /// The author of what the runner does on its own (and of requests without a host author).
 pub const LOCAL_AUTHOR: protocol.Author = .{ .id = "local", .name = "", .via = "local" };
@@ -241,7 +248,9 @@ const ORACLE_CALLS_MAX = 32;
 /// `sup:<session>`: the mail recipient of a session.
 const RECIPIENT_BYTES = SESSION_PREFIX.len + SESSION_ID_BYTES_MAX;
 /// The head of an oracle's turn: what it is and how it answers.
-pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its workers from this conversation with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only the user can decide. No edits or new workers. Main receives your answers.";
+pub const ORACLE_INTRO = "[ymir oracle] Main is busy; answer its workers from this conversation " ++
+    "with msg reply (id=#number). Use the user's words, plan and decisions; ask_user if only " ++
+    "the user can decide. No edits or new workers. Main receives your answers.";
 /// The client of an item that the agent itself puts in the user role.
 const NOTICE_CLIENT = "ymir";
 const PROJECT_FILE_BYTES_MAX = 4096;
@@ -287,7 +296,8 @@ const TRUST_COMMAND = "/ymir-trust";
 /// `/reload_settings` as a whole `turn/start` text, idle only: the settings files and
 /// checks.json are read again, as `x-ymir/settings/reload` does. No turn and no user item.
 const RELOAD_COMMAND = "/reload_settings";
-const SKILL_OFF_TEXT = "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
+const SKILL_OFF_TEXT =
+    "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
 const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
 /// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
 /// stop text, but its text is still in the context. A skill with no state is not in it.
@@ -304,7 +314,17 @@ pub const HostNote = enum {
     @"host/worker.updated",
 };
 /// Words of an x-ymir/start environment name that may hold a credential.
-const START_SECRET_WORDS = [_][]const u8{ "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "SESSION_ID" };
+const START_SECRET_WORDS = [_][]const u8{
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "AUTH",
+    "COOKIE",
+    "SESSION_ID",
+};
 /// x-ymir/start environment names that the host sets for a runner.
 const START_HOST_OWNED = [_][]const u8{"YMIR_WORKERS_DIR"};
 
@@ -337,7 +357,8 @@ fn command_rest(text: []const u8, command: []const u8) ?[]const u8 {
 
 /// An agent wrote the text: a worker's task, or a message of another session.
 fn agent_author(author: protocol.Author) bool {
-    return std.mem.eql(u8, author.via, AGENT_VIA) or std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
+    return std.mem.eql(u8, author.via, AGENT_VIA) or
+        std.mem.startsWith(u8, author.via, SESSION_VIA_PREFIX);
 }
 
 pub const OpenError = error{
@@ -459,20 +480,41 @@ pub fn valid_session_id(id: []const u8) bool {
 }
 
 /// The text of an open failure, for `runner/failed` and the log.
-pub fn open_error_text(buffer: []u8, session_id: []const u8, err: OpenError, holder_pid: u32) []const u8 {
+pub fn open_error_text(
+    buffer: []u8,
+    session_id: []const u8,
+    err: OpenError,
+    holder_pid: u32,
+) []const u8 {
     const result = switch (err) {
         error.Busy => if (holder_pid > 0)
-            std.mem.print(buffer, "session {s} is busy: another ymir process (pid {d}) writes its session.db", .{ session_id, holder_pid })
+            std.mem.print(
+                buffer,
+                "session {s} is busy: another ymir process (pid {d}) writes its session.db",
+                .{ session_id, holder_pid },
+            )
         else
-            std.mem.print(buffer, "session {s} is busy: another ymir process writes its session.db", .{session_id}),
-        error.Backend => std.mem.print(buffer, "the session runner did not open: this build has no such backend", .{}),
+            std.mem.print(
+                buffer,
+                "session {s} is busy: another ymir process writes its session.db",
+                .{session_id},
+            ),
+        error.Backend => std.mem.print(
+            buffer,
+            "the session runner did not open: this build has no such backend",
+            .{},
+        ),
         else => std.mem.print(buffer, "the session runner did not open: {s}", .{@errorName(err)}),
     };
     return result catch buffer[0..0];
 }
 
 /// Writes the `runner/failed` line (with its LF).
-pub fn write_failed(out: *std.Io.Writer, session_id: []const u8, message: []const u8) std.Io.Writer.Error!void {
+pub fn write_failed(
+    out: *std.Io.Writer,
+    session_id: []const u8,
+    message: []const u8,
+) std.Io.Writer.Error!void {
     try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":");
     try codec.write_string(out, session_id);
     try out.writeAll(",\"message\":");
@@ -573,13 +615,21 @@ const OPEN_TOOLS_MAX = 64;
 pub const TOOL_INTERRUPTED = "interrupted";
 
 /// Opens the session. `out` takes every line the runner writes.
-pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) OpenError!Runner {
+pub fn open(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out: *std.Io.Writer,
+    options: Options,
+) OpenError!Runner {
     assert(valid_session_id(options.session));
     const now_ms = options.clock.wall_ms();
-    const db_path = if (options.db_path) |path| try gpa.dupeSentinel(u8, path, 0) else session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Session,
-    };
+    const db_path = if (options.db_path) |path|
+        try gpa.dupeSentinel(u8, path, 0)
+    else
+        session.db_path(gpa, options.root, options.session) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Session,
+        };
     defer gpa.free(db_path);
 
     var project_db = try open_project_db(gpa, io, options.root);
@@ -632,18 +682,34 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Op
     errdefer runner.settings_arena.deinit();
     errdefer runner.settings_set_arena.deinit();
     errdefer runner.languages_arena.deinit();
-    runner.settings_files = try copy_files(runner.settings_arena.allocator(), options.settings_files);
+    runner.settings_files = try copy_files(
+        runner.settings_arena.allocator(),
+        options.settings_files,
+    );
     {
-        const checks_files = try runner.settings_arena.allocator().alloc([]const u8, options.checks_files.len);
-        for (checks_files, options.checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
+        const checks_files = try runner.settings_arena.allocator().alloc(
+            []const u8,
+            options.checks_files.len,
+        );
+        for (checks_files, options.checks_files) |*to, from| to.* =
+            try runner.settings_arena.allocator().dupe(u8, from);
         runner.checks_files = checks_files;
     }
-    if (options.untrusted_root) |tree| runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
-    if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(runner.settings_arena.allocator(), hosts);
+    if (options.untrusted_root) |tree|
+        runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
+    if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(
+        runner.settings_arena.allocator(),
+        hosts,
+    );
     {
         var read_arena: std.heap.ArenaAllocator = .init(gpa);
         defer read_arena.deinit();
-        const raw = files.read_all(read_arena.allocator(), io, std.Io.Dir.cwd(), runner.settings_files) catch |err| switch (err) {
+        const raw = files.read_all(
+            read_arena.allocator(),
+            io,
+            std.Io.Dir.cwd(),
+            runner.settings_files,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Session,
         };
@@ -689,7 +755,12 @@ fn open_oracle(runner: *Runner) error{OutOfMemory}!void {
     if (!valid_session_id(source)) return;
     var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
     // A failure leaves main's calls with main: the oracle has nothing to answer.
-    if (worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, source), runner.session_id, "")) |_| {} else |err| {
+    if (worker_db.oracle_set(
+        runner.project_db,
+        recipient_of(&recipient_buffer, source),
+        runner.session_id,
+        "",
+    )) |_| {} else |err| {
         std.log.warn("runner: main's calls stay with main: {t}", .{err});
     }
 }
@@ -705,7 +776,12 @@ fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenErr
     };
     defer gpa.free(state);
     std.Io.Dir.cwd().createDirPath(io, state) catch return error.Project;
-    const path = paths.project_file(gpa, paths.Os.native, root, .project_db) catch |err| switch (err) {
+    const path = paths.project_file(
+        gpa,
+        paths.Os.native,
+        root,
+        .project_db,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Project,
     };
@@ -720,7 +796,13 @@ fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenErr
 }
 
 /// Takes the writer lock first: a second writer must never read MAX(seq) (lesson 275).
-fn open_writer(gpa: std.mem.Allocator, io: std.Io, db_path: [:0]const u8, options: Options, now_ms: i64) OpenError!session.Writer {
+fn open_writer(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    db_path: [:0]const u8,
+    options: Options,
+    now_ms: i64,
+) OpenError!session.Writer {
     const tries_max = @divFloor(options.lock_wait_ms, LOCK_RETRY_MS) + 1;
     for (0..tries_max) |attempt| {
         const writer = session.Writer.open(gpa, io, db_path, options.session, now_ms);
@@ -744,7 +826,11 @@ fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{O
         else => return gpa.dupe(u8, ""),
     };
     defer gpa.free(state);
-    const path = paths.join(gpa, paths.Os.native, &.{ state, "project.json" }) catch |err| switch (err) {
+    const path = paths.join(
+        gpa,
+        paths.Os.native,
+        &.{ state, "project.json" },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return gpa.dupe(u8, ""),
     };
@@ -752,13 +838,21 @@ fn read_project_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8) error{O
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(PROJECT_FILE_BYTES_MAX)) catch return gpa.dupe(u8, "");
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(PROJECT_FILE_BYTES_MAX),
+    ) catch return gpa.dupe(u8, "");
     const File = struct { id: []const u8 = "" };
     const file = codec.decode(File, arena, text, null) catch return gpa.dupe(u8, "");
     return gpa.dupe(u8, file.id);
 }
 
-fn dupe_all(arena: std.mem.Allocator, from: []const []const u8) error{OutOfMemory}![]const []const u8 {
+fn dupe_all(
+    arena: std.mem.Allocator,
+    from: []const []const u8,
+) error{OutOfMemory}![]const []const u8 {
     const out = try arena.alloc([]const u8, from.len);
     for (out, from) |*to, text| to.* = try arena.dupe(u8, text);
     return out;
@@ -784,7 +878,11 @@ fn settle_folders(runner: *Runner, launch_folder: []const u8) OpenError![]u8 {
         if (layers.plain_string(text)) |path| return runner.gpa.dupe(u8, path);
     }
     if (runner.writer.last_seq > 0) return runner.gpa.dupe(u8, runner.root);
-    const start = Folders.SessionStart.of((try layers.merge(arena, &runner.settings.stack, "session_start")).value);
+    const start = Folders.SessionStart.of((try layers.merge(
+        arena,
+        &runner.settings.stack,
+        "session_start",
+    )).value);
     const work = if (start == .git_root) runner.root else launch_folder;
     runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
     runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;
@@ -816,10 +914,17 @@ fn setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8) !?[]c
     return try arena.dupe(u8, statement.column_text(0));
 }
 
-fn store_setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8, path: []const u8) !void {
+fn store_setting_row(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    key: []const u8,
+    path: []const u8,
+) !void {
     var text: std.Io.Writer.Allocating = .init(arena);
     try codec.write_string(&text.writer, path);
-    var statement = try runner.writer.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)");
+    var statement = try runner.writer.db.prepare(
+        "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
+    );
     defer statement.finalize();
     try statement.bind_text(1, key);
     try statement.bind_text(2, text.written());
@@ -828,7 +933,9 @@ fn store_setting_row(runner: *Runner, arena: std.mem.Allocator, key: []const u8,
 }
 
 fn count_turns(runner: *Runner) !i64 {
-    var statement = try runner.writer.db.prepare("SELECT COUNT(*) FROM event WHERE type = 'turn.started'");
+    var statement = try runner.writer.db.prepare(
+        "SELECT COUNT(*) FROM event WHERE type = 'turn.started'",
+    );
     defer statement.finalize();
     _ = try statement.step();
     return statement.column_int(0);
@@ -839,7 +946,8 @@ fn end_stale_turn(runner: *Runner) !void {
     const turn = try runner.writer.stale_turn(&buffer) orelse return;
     var copy: [256]u8 = undefined;
     @memcpy(copy[0..turn.len], turn);
-    _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol.TurnCompletedData{
+    _ = try runner.publish(.@"turn.completed", copy[0..turn.len], null, null, protocol
+        .TurnCompletedData{
         .status = .interrupted,
         .usage = zero_usage,
     }, null);
@@ -858,12 +966,21 @@ pub fn end_jobs(runner: *Runner) void {
 pub fn close(runner: *Runner) void {
     if (runner.turn.items.len > 0) {
         _ = runner.agent.abort();
-        runner.cancel_approval() catch |err| std.log.warn("runner: the approval was not cancelled at close: {t}", .{err});
-        runner.end_turn(.interrupted, false) catch |err| std.log.warn("runner: the turn did not end at close: {t}", .{err});
+        runner.cancel_approval() catch |err| std.log.warn(
+            "runner: the approval was not cancelled at close: {t}",
+            .{err},
+        );
+        runner.end_turn(.interrupted, false) catch |err| std.log.warn(
+            "runner: the turn did not end at close: {t}",
+            .{err},
+        );
     }
     if (runner.user_command) |command| {
         if (command.slot) |id| runner.shells.?.cancel(id, .kill);
-        runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn("runner: the shell line did not end at close: {t}", .{err});
+        runner.finish_command(.failed, TOOL_INTERRUPTED, null) catch |err| std.log.warn(
+            "runner: the shell line did not end at close: {t}",
+            .{err},
+        );
     }
     // The finds and the grammar jobs end before the root and the searcher go.
     runner.end_jobs();
@@ -877,7 +994,12 @@ pub fn close(runner: *Runner) void {
     // A closing oracle gives main's calls back; it cannot end a later oracle.
     if (runner.oracle_source.len > 0 and valid_session_id(runner.oracle_source)) {
         var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
-        if (worker_db.oracle_set(runner.project_db, recipient_of(&recipient_buffer, runner.oracle_source), "", runner.session_id)) |_| {} else |err| {
+        if (worker_db.oracle_set(
+            runner.project_db,
+            recipient_of(&recipient_buffer, runner.oracle_source),
+            "",
+            runner.session_id,
+        )) |_| {} else |err| {
             std.log.warn("runner: main's calls were not given back: {t}", .{err});
         }
     }
@@ -938,8 +1060,15 @@ pub fn oracle_check(runner: *Runner) !void {
     var ids: [ORACLE_CALLS_MAX]i64 = undefined;
     const waiting = worker_db.calls_waiting(db, recipient, &ids) catch return;
     var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
-    const handler = (worker_db.oracle_handler(db, &handler_buffer, recipient) catch return) orelse "";
-    const routed: u32 = if (handler.len > 0) worker_db.oracle_routed_open(db, recipient, handler) catch return else 0;
+    const handler = (worker_db.oracle_handler(
+        db,
+        &handler_buffer,
+        recipient,
+    ) catch return) orelse "";
+    const routed: u32 = if (handler.len > 0)
+        worker_db.oracle_routed_open(db, recipient, handler) catch return
+    else
+        0;
     runner.oracle_open = handler.len > 0;
     const input: oracle_module.Input = .{
         .busy = oracle_module.busy(runner.busy(), .disabled),
@@ -960,12 +1089,18 @@ pub fn oracle_check(runner: *Runner) !void {
             // ORACLE_AGAIN_MS.
             const row = runner.agent.capture();
             var seed_buffer: [oracle_seed.SEED_PATH_BYTES_MAX]u8 = undefined;
-            const seed_file: ?[]const u8 = if (row > 0) try runner.oracle_seed_file(&seed_buffer, generation, row) else null;
+            const seed_file: ?[]const u8 = if (row > 0)
+                try runner.oracle_seed_file(&seed_buffer, generation, row)
+            else
+                null;
             if (seed_file) |seed| {
                 runner.drop_seed_file();
                 @memcpy(runner.oracle_seed_path[0..seed.len], seed);
                 runner.oracle_seed_path_len = @intCast(seed.len);
-                try oracle_seed.write_note(runner.out, .{ .seed = seed, .generation = generation, .row = row });
+                try oracle_seed.write_note(
+                    runner.out,
+                    .{ .seed = seed, .generation = generation, .row = row },
+                );
                 _ = try runner.publish(.@"x-ymir/oracle", null, null, null, protocol.XOracleData{
                     .end = false,
                     .session = runner.session_id,
@@ -997,20 +1132,33 @@ pub fn oracle_check(runner: *Runner) !void {
 /// Removes main's newest seed file, if any.
 fn drop_seed_file(runner: *Runner) void {
     if (runner.oracle_seed_path_len == 0) return;
-    oracle_seed.remove_seed_file(runner.io, runner.oracle_seed_path[0..runner.oracle_seed_path_len]);
+    oracle_seed.remove_seed_file(
+        runner.io,
+        runner.oracle_seed_path[0..runner.oracle_seed_path_len],
+    );
     runner.oracle_seed_path_len = 0;
 }
 
 /// Writes the seed file of capture row `row` for the ask of `generation`, with a new
 /// capture id. Returns its path in `buffer`; null: no state folder, or the history or the
 /// file failed (logged).
-fn oracle_seed_file(runner: *Runner, buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u8, generation: u32, row: i64) error{OutOfMemory}!?[]const u8 {
+fn oracle_seed_file(
+    runner: *Runner,
+    buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u8,
+    generation: u32,
+    row: i64,
+) error{OutOfMemory}!?[]const u8 {
     assert(row > 0);
     if (runner.state_root.len == 0) return null;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const rows = oracle_seed.capture_rows(arena, runner.writer.db, row, runner.clock.wall_ms()) catch |err| switch (err) {
+    const rows = oracle_seed.capture_rows(
+        arena,
+        runner.writer.db,
+        row,
+        runner.clock.wall_ms(),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |rest| {
             std.log.warn("oracle: the capture of row {d} was not read: {t}", .{ row, rest });
@@ -1022,8 +1170,19 @@ fn oracle_seed_file(runner: *Runner, buffer: *[oracle_seed.SEED_PATH_BYTES_MAX]u
     runner.io.random(&random);
     const id = oracle_seed.capture_id(random[0..16].*);
     var text: std.Io.Writer.Allocating = .init(arena);
-    oracle_seed.encode_seed(&text, .{ .source = runner.session_id, .generation = generation, .id = &id, .cache_key = runner.session_id }, rows) catch return error.OutOfMemory;
-    return oracle_seed.write_seed_file(runner.io, buffer, runner.state_root, oracle_seed.capture_id(random[16..32].*), text.written()) catch |err| {
+    oracle_seed.encode_seed(&text, .{
+        .source = runner.session_id,
+        .generation = generation,
+        .id = &id,
+        .cache_key = runner.session_id,
+    }, rows) catch return error.OutOfMemory;
+    return oracle_seed.write_seed_file(
+        runner.io,
+        buffer,
+        runner.state_root,
+        oracle_seed.capture_id(random[16..32].*),
+        text.written(),
+    ) catch |err| {
         std.log.warn("oracle: the seed file was not written: {t}", .{err});
         return null;
     };
@@ -1036,7 +1195,13 @@ fn oracle_answer(runner: *Runner) !void {
     if (!valid_session_id(runner.oracle_source)) return;
     var recipient_buffer: [RECIPIENT_BYTES]u8 = undefined;
     const recipient = recipient_of(&recipient_buffer, runner.oracle_source);
-    const mails = worker_db.oracle_take(runner.project_db, runner.gpa, recipient, runner.session_id, ORACLE_CALLS_MAX) catch |err| switch (err) {
+    const mails = worker_db.oracle_take(
+        runner.project_db,
+        runner.gpa,
+        recipient,
+        runner.session_id,
+        ORACLE_CALLS_MAX,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -1069,9 +1234,18 @@ pub fn mail_watch(runner: *Runner) !void {
     const recipient = recipient_of(&recipient_buffer, runner.session_id);
     // The handler row of an oracle that opened after the last oracle check.
     var handler_buffer: [SESSION_ID_BYTES_MAX]u8 = undefined;
-    const handler = worker_db.oracle_handler(runner.project_db, &handler_buffer, recipient) catch return;
+    const handler = worker_db.oracle_handler(
+        runner.project_db,
+        &handler_buffer,
+        recipient,
+    ) catch return;
     if (handler != null and handler.?.len > 0) return;
-    const mails = worker_db.mail_take(runner.project_db, runner.gpa, recipient, ORACLE_CALLS_MAX) catch |err| switch (err) {
+    const mails = worker_db.mail_take(
+        runner.project_db,
+        runner.gpa,
+        recipient,
+        ORACLE_CALLS_MAX,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -1110,18 +1284,30 @@ pub fn open_request(runner: *const Runner) []const u8 {
 
 /// Writes the `runner/ready` line.
 pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
-    try runner.out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":");
+    try runner.out.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":",
+    );
     try codec.write_string(runner.out, runner.session_id);
     try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
 }
 
 // Events
 
-const zero_usage: protocol.Usage = .{ .input = 0, .output = 0, .cache_read = 0, .cache_write = 0, .cost = 0 };
+const zero_usage: protocol.Usage = .{
+    .input = 0,
+    .output = 0,
+    .cache_read = 0,
+    .cache_write = 0,
+    .cost = 0,
+};
 
 fn new_id(runner: *Runner, buffer: *[ID_BYTES]u8, prefix: []const u8) []const u8 {
     runner.id_count += 1;
-    return std.mem.print(buffer, "{s}{d}.{d}", .{ prefix, runner.id_epoch, runner.id_count }) catch unreachable;
+    return std.mem.print(
+        buffer,
+        "{s}{d}.{d}",
+        .{ prefix, runner.id_epoch, runner.id_count },
+    ) catch unreachable;
 }
 
 fn now_text(runner: *Runner, buffer: *[24]u8) []const u8 {
@@ -1163,7 +1349,8 @@ fn publish(
             try runner.out.writeAll(session.EVENT_PREFIX);
             try codec.encode(runner.out, params);
             try runner.out.writeAll("}\n");
-            _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
+            _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
+                .StatusUpdatedData{
                 .busy = runner.busy(),
                 .status_line = "session.db: an event was not stored",
                 .@"x-ymir/level" = .@"error",
@@ -1188,7 +1375,14 @@ fn turn_or_null(runner: *const Runner) ?[]const u8 {
 }
 
 fn publish_queue(runner: *Runner, arena: std.mem.Allocator) !i64 {
-    return runner.publish(.@"queue.updated", runner.turn_or_null(), null, null, try runner.queue.view(arena), null);
+    return runner.publish(
+        .@"queue.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        try runner.queue.view(arena),
+        null,
+    );
 }
 
 /// The user's text as an item of the running turn: item.started, then item.completed. The
@@ -1206,7 +1400,12 @@ fn publish_notice_item(runner: *Runner, text: []const u8) !void {
         .kind = .user_message,
         .status = .completed,
         .at = runner.now_text(&time_buffer),
-        .data = .{ .text = text, .mode = .steer, .client = NOTICE_CLIENT, .@"x-ymir/notice" = true },
+        .data = .{
+            .text = text,
+            .mode = .steer,
+            .client = NOTICE_CLIENT,
+            .@"x-ymir/notice" = true,
+        },
     };
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
 }
@@ -1229,7 +1428,13 @@ fn publish_warning_item(runner: *Runner, text: []const u8) !void {
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, null, item, item);
 }
 
-fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
+fn publish_user_item(
+    runner: *Runner,
+    id: []const u8,
+    text: []const u8,
+    mode: protocol.TurnMode,
+    author: protocol.Author,
+) !void {
     var time_buffer: [24]u8 = undefined;
     const Item = protocol.ItemOf(protocol.UserMessageData);
     const item: Item = .{
@@ -1247,18 +1452,41 @@ fn publish_user_item(runner: *Runner, id: []const u8, text: []const u8, mode: pr
 
 /// The agent's run ended; the turn is still busy until `end_turn` completes it.
 fn publish_run_ended(runner: *Runner) !void {
-    _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{ .busy = runner.busy(), .@"x-ymir/running" = false }, null);
+    _ = try runner.publish(
+        .@"status.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.StatusUpdatedData{ .busy = runner.busy(), .@"x-ymir/running" = false },
+        null,
+    );
 }
 
 fn publish_busy(runner: *Runner) !void {
-    _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{ .busy = runner.busy() }, null);
+    _ = try runner.publish(
+        .@"status.updated",
+        runner.turn_or_null(),
+        null,
+        null,
+        protocol.StatusUpdatedData{ .busy = runner.busy() },
+        null,
+    );
 }
 
-fn publish_agent_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus) !void {
+fn publish_agent_item(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+) !void {
     return runner.publish_agent_item_error(event_type, status, "");
 }
 
-fn publish_agent_item_error(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, error_text: []const u8) !void {
+fn publish_agent_item_error(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+    error_text: []const u8,
+) !void {
     var time_buffer: [24]u8 = undefined;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
@@ -1282,7 +1510,14 @@ fn publish_agent_item_error(runner: *Runner, comptime event_type: protocol.Event
             .@"x-ymir/highlight" = highlights,
         },
     };
-    _ = try runner.publish(event_type, runner.turn.items, runner.message_id.items, null, item, item);
+    _ = try runner.publish(
+        event_type,
+        runner.turn.items,
+        runner.message_id.items,
+        null,
+        item,
+        item,
+    );
 }
 
 /// The spans of the streaming agent message's fenced blocks, at most once per
@@ -1416,7 +1651,13 @@ fn fail_open_tools(runner: *Runner) !void {
 
 // Turns
 
-fn begin_turn(runner: *Runner, user_id: []const u8, text: []const u8, mode: protocol.TurnMode, author: protocol.Author) !void {
+fn begin_turn(
+    runner: *Runner,
+    user_id: []const u8,
+    text: []const u8,
+    mode: protocol.TurnMode,
+    author: protocol.Author,
+) !void {
     assert(!runner.busy());
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
@@ -1446,7 +1687,11 @@ fn begin_turn(runner: *Runner, user_id: []const u8, text: []const u8, mode: prot
     // The model sees the user's shell lines first, in the user message; the user item
     // keeps the user's own text.
     defer runner.command_context.clearRetainingCapacity();
-    try runner.agent.prompt(try std.mem.concat(arena_state.allocator(), u8, &.{ runner.command_context.items, text }));
+    try runner.agent.prompt(try std.mem.concat(
+        arena_state.allocator(),
+        u8,
+        &.{ runner.command_context.items, text },
+    ));
 }
 
 /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
@@ -1455,7 +1700,10 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     runner.agent_waiting = false;
     try runner.fail_open_tools();
     if (runner.message_id.items.len > 0) {
-        try runner.publish_agent_item(.@"item.completed", if (status == .completed) .completed else .failed);
+        try runner.publish_agent_item(
+            .@"item.completed",
+            if (status == .completed) .completed else .failed,
+        );
         runner.message_id.clearRetainingCapacity();
         runner.message_text.clearRetainingCapacity();
     }
@@ -1464,7 +1712,14 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     @memcpy(turn, runner.turn.items);
     runner.turn.clearRetainingCapacity();
     runner.last_status = status;
-    _ = try runner.publish(.@"turn.completed", turn, null, null, protocol.TurnCompletedData{ .status = status, .usage = runner.turn_usage() }, null);
+    _ = try runner.publish(
+        .@"turn.completed",
+        turn,
+        null,
+        null,
+        protocol.TurnCompletedData{ .status = status, .usage = runner.turn_usage() },
+        null,
+    );
     try runner.publish_busy();
     if (!drain) return;
     var entry = runner.queue.take(null) orelse return;
@@ -1508,7 +1763,8 @@ pub fn step(runner: *Runner) !void {
         .delta => |text| {
             const offset: i64 = @intCast(runner.message_text.items.len);
             try runner.message_text.appendSlice(runner.gpa, text);
-            _ = try runner.publish(.@"item.delta", runner.turn.items, runner.message_id.items, null, protocol.ItemDeltaData{
+            _ = try runner.publish(.@"item.delta", runner.turn.items, runner.message_id
+                .items, null, protocol.ItemDeltaData{
                 .item = runner.message_id.items,
                 .field = "text",
                 .offset = offset,
@@ -1575,7 +1831,8 @@ pub fn report_calls(runner: *Runner) !void {
     runner.call_reports += 1;
     const now = runner.clock.wall_ms();
     var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
-    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
+    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++
+        "{s}", .{runner.session_id}) catch unreachable;
     // The runner sees its own calls only: the session's tree total is its own.
     const total = count_of(of);
     const data: protocol.UsageData = .{
@@ -1602,7 +1859,8 @@ fn recheck_limit(runner: *Runner) !void {
     const of = runner.agent.stats();
     const now = runner.clock.wall_ms();
     var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
-    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
+    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++
+        "{s}", .{runner.session_id}) catch unreachable;
     const total = count_of(of);
     const data: protocol.UsageData = .{
         .run = run_id,
@@ -1634,9 +1892,19 @@ fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
     const arena = arena_state.allocator();
     const answers = try hook.ask(arena, try limit_module.input_of(arena, .usage, null, data));
     for (answers) |answer| {
-        limit_module.audit_write(runner.project_db, arena, now, data.run, .usage, answer) catch |err| switch (err) {
+        limit_module.audit_write(
+            runner.project_db,
+            arena,
+            now,
+            data.run,
+            .usage,
+            answer,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => std.log.warn("limit: the audit row of {s} was not written: {t}", .{ data.run, err }),
+            else => std.log.warn(
+                "limit: the audit row of {s} was not written: {t}",
+                .{ data.run, err },
+            ),
         };
     }
     const decision = limit_module.strictest(answers);
@@ -1647,7 +1915,10 @@ fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
     }
     if (!runner.busy() or !runner.agent.abort()) return;
     try runner.cancel_approval();
-    const text = try arena.print("[ymir limit] {s}", .{try limit_module.reasons_text(arena, answers)});
+    const text = try arena.print(
+        "[ymir limit] {s}",
+        .{try limit_module.reasons_text(arena, answers)},
+    );
     try runner.publish_notice_item(text);
     runner.last_text.clearRetainingCapacity();
     try runner.last_text.appendSlice(runner.gpa, text);
@@ -1660,7 +1931,12 @@ const TITLE_BYTES_MAX = 128;
 /// The mode's card: the call runs once or not.
 const APPROVAL_DECISIONS = [_]protocol.ApprovalDecision{ .once, .deny };
 /// A policy rule's card: a select of these options, each with its decision.
-const POLICY_OPTIONS = [_][]const u8{ "Allow once", "Allow for this session", "Always in this project", "Deny" };
+const POLICY_OPTIONS = [_][]const u8{
+    "Allow once",
+    "Allow for this session",
+    "Always in this project",
+    "Deny",
+};
 const POLICY_DECISIONS = [_]protocol.ApprovalDecision{ .once, .session, .project, .deny };
 comptime {
     assert(POLICY_OPTIONS.len == POLICY_DECISIONS.len);
@@ -1682,7 +1958,8 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
     runner.approval_audit = approval.audit_id;
     runner.approval_dialog = approval.policy.len > 0;
     runner.approval_asked.clearRetainingCapacity();
-    if (approval.asked.len <= ASKED_BYTES_MAX) try runner.approval_asked.appendSlice(runner.gpa, approval.asked);
+    if (approval.asked.len <= ASKED_BYTES_MAX)
+        try runner.approval_asked.appendSlice(runner.gpa, approval.asked);
     runner.rpc_count += 1;
     runner.approval_rpc = runner.rpc_count;
     // The card's title names the tool, as clients show it ("Allow write?").
@@ -1704,12 +1981,22 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
             .message = approval.what,
             .available_decisions = &APPROVAL_DECISIONS,
         };
-        _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
+        _ = try runner.publish(
+            .@"request.opened",
+            runner.turn_or_null(),
+            item,
+            null,
+            request,
+            null,
+        );
         try event.write_request(runner.out, runner.approval_rpc, "request/approval", request);
         try runner.out.writeByte('\n');
         return;
     }
-    const text = try runner.gpa.print("{s}\n\n{s}\n\n{s}", .{ title, approval.what, approval.policy });
+    const text = try runner.gpa.print(
+        "{s}\n\n{s}\n\n{s}",
+        .{ title, approval.what, approval.policy },
+    );
     defer runner.gpa.free(text);
     const request: protocol.Request = .{
         .request = runner.approval_request.items,
@@ -1735,7 +2022,12 @@ fn option_decision(option: []const u8) ?protocol.ApprovalDecision {
 /// The answer to a policy card: a `DialogResult` (a cancelled select is a deny) or a
 /// decision name. Null: neither.
 fn dialog_decision(arena: std.mem.Allocator, json: []const u8) ?protocol.ApprovalDecision {
-    if (codec.decode(protocol.ApprovalDecision, arena, json, null)) |decision| return decision else |_| {}
+    if (codec.decode(
+        protocol.ApprovalDecision,
+        arena,
+        json,
+        null,
+    )) |decision| return decision else |_| {}
     const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false };
     const answer = codec.decode(Answer, arena, json, null) catch return null;
     if (answer.cancelled) return .deny;
@@ -1744,7 +2036,12 @@ fn dialog_decision(arena: std.mem.Allocator, json: []const u8) ?protocol.Approva
 
 /// Resolves the open approval: `request.resolved`, the audit answer, then the agent goes
 /// on. Returns the event's seq.
-fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author, answer_agent: bool) !i64 {
+fn resolve_approval(
+    runner: *Runner,
+    decision: protocol.ApprovalDecision,
+    author: protocol.Author,
+    answer_agent: bool,
+) !i64 {
     assert(runner.approval_request.items.len > 0);
     if (!runner.approval_dialog) assert(decision != .session and decision != .project);
     // An approval resolves with the decision's name, a dialog with its `DialogResult`.
@@ -1754,15 +2051,26 @@ fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author
     else if (decision == .cancel)
         "{\"cancelled\":true}"
     else
-        std.mem.print(&decision_buffer, "{{\"value\":\"{s}\"}}", .{dialog_option(decision)}) catch unreachable;
-    const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
+        std.mem.print(
+            &decision_buffer,
+            "{{\"value\":\"{s}\"}}",
+            .{dialog_option(decision)},
+        ) catch unreachable;
+    const seq = try runner.publish(.@"request.resolved", runner
+        .turn_or_null(), null, author, protocol.RequestResolvedData{
         .request = runner.approval_request.items,
         .decision = .{ .json = decision_json },
         .author = author,
     }, null);
     if (runner.approval_audit != 0) {
         // Best effort, as every audit write: a lost answer loses nothing else.
-        audit.write_answer(runner.writer.db, runner.approval_audit, audit_answer(decision), author.id, runner.clock.wall_ms()) catch |err| std.log.warn("runner: the audit answer was not written: {t}", .{err});
+        audit.write_answer(
+            runner.writer.db,
+            runner.approval_audit,
+            audit_answer(decision),
+            author.id,
+            runner.clock.wall_ms(),
+        ) catch |err| std.log.warn("runner: the audit answer was not written: {t}", .{err});
     }
     runner.resolved_request.clearRetainingCapacity();
     try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
@@ -1777,7 +2085,10 @@ fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author
     const allow = decision == .once or decision == .session or decision == .project;
     // A user's shell line waits for this card: it runs, or it ends denied.
     if (runner.user_command) |command| if (command.slot == null) {
-        if (allow) try runner.start_command() else try runner.end_command(.failed, COMMAND_DENIED, null);
+        if (allow)
+            try runner.start_command()
+        else
+            try runner.end_command(.failed, COMMAND_DENIED, null);
         return seq;
     };
     if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
@@ -1787,7 +2098,11 @@ fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author
 /// A session or project answer: the asked actions go to the policy check at once, then to
 /// `policy_grants` in the session or the project local settings file, so a later runner
 /// keeps them. A file that does not load or write keeps the grants for this runner only.
-fn store_grants(runner: *Runner, decision: protocol.ApprovalDecision, author: protocol.Author) !void {
+fn store_grants(
+    runner: *Runner,
+    decision: protocol.ApprovalDecision,
+    author: protocol.Author,
+) !void {
     assert(decision == .session or decision == .project);
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
@@ -1826,7 +2141,8 @@ fn store_grants(runner: *Runner, decision: protocol.ApprovalDecision, author: pr
         .written => |members| try runner.settings_written(layer, path, members, false),
     }
     runner.settings_rev += 1;
-    _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
+    _ = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol
+        .SettingsUpdatedData{
         .scope = if (layer == .project) .project else .session,
         .key = GRANTS_KEY,
         .value = .{ .json = json.written() },
@@ -1852,10 +2168,29 @@ fn answer_row(runner: *Runner, decision: protocol.ApprovalDecision) void {
     const holder = recipient_of(&holder_buffer, runner.session_id);
     const done = switch (decision) {
         .cancel => approval_module.release(runner.project_db, id, holder),
-        .once => approval_module.answer(runner.project_db, runner.clock.wall_ms(), id, holder, .allow_once, "", .user),
-        .deny, .session, .project => approval_module.answer(runner.project_db, runner.clock.wall_ms(), id, holder, .deny, "", .user),
+        .once => approval_module.answer(
+            runner.project_db,
+            runner.clock.wall_ms(),
+            id,
+            holder,
+            .allow_once,
+            "",
+            .user,
+        ),
+        .deny, .session, .project => approval_module.answer(
+            runner.project_db,
+            runner.clock.wall_ms(),
+            id,
+            holder,
+            .deny,
+            "",
+            .user,
+        ),
     };
-    if (done) |_| {} else |err| std.log.warn("runner: the answer to approval {d} was not written: {t}", .{ id, err });
+    if (done) |_| {} else |err| std.log.warn(
+        "runner: the answer to approval {d} was not written: {t}",
+        .{ id, err },
+    );
 }
 
 /// Serves the worker approvals this session holds, at most once per `ORACLE_CHECK_MS`:
@@ -1865,23 +2200,44 @@ pub fn approval_watch(runner: *Runner) !void {
     const server = runner.approvals orelse return;
     if (runner.oracle_source.len > 0 or runner.approval_request.items.len > 0) return;
     const now = runner.clock.wall_ms();
-    if (runner.approval_checked_ms != 0 and now - runner.approval_checked_ms < ORACLE_CHECK_MS) return;
+    if (runner.approval_checked_ms != 0 and
+        now - runner.approval_checked_ms < ORACLE_CHECK_MS) return;
     runner.approval_checked_ms = now;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A worker holds as its run id under its parent; a session as `sup:<id>`, at the top.
     var parent_buffer: [approval_module.ID_BYTES_MAX]u8 = undefined;
-    const parent = approval_module.parent_of(runner.project_db, &parent_buffer, runner.session_id) catch return;
+    const parent = approval_module.parent_of(
+        runner.project_db,
+        &parent_buffer,
+        runner.session_id,
+    ) catch return;
     var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
-    const holder = if (parent != null) runner.session_id else recipient_of(&holder_buffer, runner.session_id);
-    const for_user = server.serve_rows(runner.project_db, arena, now, holder, parent orelse "") catch |err| switch (err) {
+    const holder = if (parent != null)
+        runner.session_id
+    else
+        recipient_of(&holder_buffer, runner.session_id);
+    const for_user = server.serve_rows(
+        runner.project_db,
+        arena,
+        now,
+        holder,
+        parent orelse "",
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
     if (for_user.len == 0) return;
     for (for_user[1..]) |item| {
-        if (approval_module.release(runner.project_db, item.row.id, holder)) |_| {} else |err| std.log.warn("runner: approval {d} was not given back: {t}", .{ item.row.id, err });
+        if (approval_module.release(
+            runner.project_db,
+            item.row.id,
+            holder,
+        )) |_| {} else |err| std.log.warn(
+            "runner: approval {d} was not given back: {t}",
+            .{ item.row.id, err },
+        );
     }
     const first = for_user[0];
     try runner.open_approval(.{
@@ -1920,14 +2276,26 @@ fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     }
     if (runner.approval_dialog) {
         // A select's answer: an option; any other value is a deny, as a cancelled select.
-        const Answer = struct { value: ?[]const u8 = null, cancelled: bool = false, author: ?protocol.Author = null };
-        const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .cancelled = true };
+        const Answer = struct { value: ?[]const u8 = null, cancelled: bool =
+            false,
+            author: ?protocol.Author = null };
+        const answer = codec.decode(
+            Answer,
+            arena,
+            message.result.json,
+            null,
+        ) catch Answer{ .cancelled = true };
         const decision = if (answer.value) |value| option_decision(value) orelse .deny else .deny;
         _ = try runner.resolve_approval(decision, answer.author orelse LOCAL_AUTHOR, true);
         return;
     }
     const Answer = struct { decision: protocol.ApprovalDecision, author: ?protocol.Author = null };
-    const answer = codec.decode(Answer, arena, message.result.json, null) catch Answer{ .decision = .cancel };
+    const answer = codec.decode(
+        Answer,
+        arena,
+        message.result.json,
+        null,
+    ) catch Answer{ .decision = .cancel };
     // The mode's card offers no grant: a session or project answer is a deny.
     const decision: protocol.ApprovalDecision = switch (answer.decision) {
         .session, .project => .deny,
@@ -1946,7 +2314,8 @@ pub fn ask_poll(runner: *Runner) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (card.take_withdrawn()) {
-        if (runner.ask_request.items.len > 0) _ = try runner.resolve_ask(arena, .{ .value = null }, LOCAL_AUTHOR);
+        if (runner.ask_request.items.len > 0)
+            _ = try runner.resolve_ask(arena, .{ .value = null }, LOCAL_AUTHOR);
         return;
     }
     if (runner.ask_request.items.len > 0) return;
@@ -1972,10 +2341,13 @@ const AskAnswer = struct { value: ?[]const u8, author: ?protocol.Author = null }
 
 /// The answer of a `DialogResult`; null: not one.
 fn ask_answer_of(arena: std.mem.Allocator, json: []const u8) ?AskAnswer {
-    const Result = struct { value: codec.Raw = .{}, cancelled: bool = false, author: ?protocol.Author = null };
+    const Result = struct { value: codec.Raw = .{}, cancelled: bool =
+        false,
+        author: ?protocol.Author = null };
     const result = codec.decode(Result, arena, json, null) catch return null;
     const value = result.value.json;
-    if (result.cancelled or value.len == 0 or std.mem.eql(u8, value, "null")) return .{ .value = null, .author = result.author };
+    if (result.cancelled or value.len == 0 or
+        std.mem.eql(u8, value, "null")) return .{ .value = null, .author = result.author };
     if (value[0] != '"') return .{ .value = value, .author = result.author };
     const text = codec.decode([]const u8, arena, value, null) catch return null;
     return .{ .value = text, .author = result.author };
@@ -1990,13 +2362,21 @@ fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
 /// The host's reply to the card's `request/dialog`; an error reply cancels it.
 fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const failed = message.@"error" != null or message.result.json.len == 0;
-    const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(arena, message.result.json) orelse AskAnswer{ .value = null };
+    const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(
+        arena,
+        message.result.json,
+    ) orelse AskAnswer{ .value = null };
     _ = try runner.resolve_ask(arena, answer, answer.author orelse LOCAL_AUTHOR);
 }
 
 /// Resolves the open card: `request.resolved`, then the waiting call gets the answer.
 /// Returns the event's seq.
-fn resolve_ask(runner: *Runner, arena: std.mem.Allocator, answer: AskAnswer, author: protocol.Author) !i64 {
+fn resolve_ask(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    answer: AskAnswer,
+    author: protocol.Author,
+) !i64 {
     assert(runner.ask_request.items.len > 0);
     var decision: std.Io.Writer.Allocating = .init(arena);
     if (answer.value) |value| {
@@ -2004,7 +2384,8 @@ fn resolve_ask(runner: *Runner, arena: std.mem.Allocator, answer: AskAnswer, aut
         try codec.write_string(&decision.writer, value);
         try decision.writer.writeByte('}');
     } else try decision.writer.writeAll("{\"cancelled\":true}");
-    const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
+    const seq = try runner.publish(.@"request.resolved", runner
+        .turn_or_null(), null, author, protocol.RequestResolvedData{
         .request = runner.ask_request.items,
         .decision = .{ .json = decision.written() },
         .author = author,
@@ -2036,23 +2417,42 @@ fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?stor
         try runner.reply_unsupported(id, "x-ymir/backlog", "this runner has no state folder");
         return null;
     }
-    const path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ runner.state_root, "planner.db" }), 0);
+    const path = try arena.dupeSentinel(u8, try std.fs.path.join(
+        arena,
+        &.{ runner.state_root, "planner.db" },
+    ), 0);
     var refusal: store.Refusal = .{};
     runner.backlog_db = store.open(.planner, path, .read_write, &refusal) catch |err| {
-        try runner.reply_kind(id, .internal, try arena.print("backlog: planner.db did not open: {t}", .{err}));
+        try runner.reply_kind(id, .internal, try arena.print(
+            "backlog: planner.db did not open: {t}",
+            .{err},
+        ));
         return null;
     };
     return runner.backlog_db;
 }
 
-fn backlog_failed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, err: backlog_module.Error) !void {
+fn backlog_failed(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    err: backlog_module.Error,
+) !void {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return runner.reply_kind(id, .internal, try arena.print("backlog: {t}", .{err}));
 }
 
-fn backlog_refused(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, refusal: backlog_module.Refusal, item: i64) !void {
+fn backlog_refused(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    refusal: backlog_module.Refusal,
+    item: i64,
+) !void {
     return switch (refusal) {
-        .no_item => runner.reply_kind(id, .not_found, try arena.print("no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked or all)", .{item})),
+        .no_item => runner.reply_kind(id, .not_found, try arena.print("no backlog item #{d}; " ++
+            "x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked " ++
+            "or all)", .{item})),
         .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
     };
 }
@@ -2064,25 +2464,52 @@ fn backlog_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
     const db = try runner.backlog_open(arena, message.id) orelse return;
     const project = runner.backlog_project();
     if (params.id) |item_id| {
-        const found = backlog_module.get(db, arena, project, item_id) catch |err| return runner.backlog_failed(arena, message.id, err);
-        const item = found orelse return runner.backlog_refused(arena, message.id, .no_item, item_id);
+        const found = backlog_module.get(db, arena, project, item_id) catch |err|
+            return runner.backlog_failed(arena, message.id, err);
+        const item = found orelse return runner.backlog_refused(
+            arena,
+            message.id,
+            .no_item,
+            item_id,
+        );
         return runner.reply(message.id, protocol.XBacklogListResult{ .items = &.{item} });
     }
     const asked = params.limit orelse backlog_module.LIST_MAX;
     if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
     const limit: u32 = @intCast(@min(asked, backlog_module.LIST_MAX));
-    const items = backlog_module.list(db, arena, project, params.state, limit) catch |err| return runner.backlog_failed(arena, message.id, err);
+    const items = backlog_module.list(
+        db,
+        arena,
+        project,
+        params.state,
+        limit,
+    ) catch |err| return runner.backlog_failed(arena, message.id, err);
     try runner.reply(message.id, protocol.XBacklogListResult{ .items = items });
 }
 
 /// `x-ymir/backlog/answer`: the user's verdict and answer. Only a client sends it; no agent
 /// tool sets an answer.
 fn backlog_answer(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const params = try runner.params_of(protocol.XBacklogAnswerParams, arena, message) orelse return;
+    const params = try runner.params_of(
+        protocol.XBacklogAnswerParams,
+        arena,
+        message,
+    ) orelse return;
     const db = try runner.backlog_open(arena, message.id) orelse return;
-    const given: backlog_module.Answer = .{ .verdict = params.state, .text = params.answer, .ref = params.answer_ref };
-    const result = backlog_module.answer(db, runner.backlog_project(), params.id, given, runner.clock.wall_ms()) catch |err| return runner.backlog_failed(arena, message.id, err);
-    if (result == .refused) return runner.backlog_refused(arena, message.id, result.refused, params.id);
+    const given: backlog_module.Answer = .{
+        .verdict = params.state,
+        .text = params.answer,
+        .ref = params.answer_ref,
+    };
+    const result = backlog_module.answer(
+        db,
+        runner.backlog_project(),
+        params.id,
+        given,
+        runner.clock.wall_ms(),
+    ) catch |err| return runner.backlog_failed(arena, message.id, err);
+    if (result == .refused)
+        return runner.backlog_refused(arena, message.id, result.refused, params.id);
     return runner.backlog_changed(arena, message.id, .answered, params.id);
 }
 
@@ -2094,8 +2521,13 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
     const now = runner.clock.wall_ms();
     const change: backlog_module.Change = switch (params.op) {
         .add => {
-            const new: backlog_module.New = .{ .kind = params.kind orelse .task, .text = params.text, .source = runner.session_id };
-            const added = backlog_module.add(db, project, new, now) catch |err| return runner.backlog_failed(arena, message.id, err);
+            const new: backlog_module.New = .{
+                .kind = params.kind orelse .task,
+                .text = params.text,
+                .source = runner.session_id,
+            };
+            const added = backlog_module.add(db, project, new, now) catch |err|
+                return runner.backlog_failed(arena, message.id, err);
             return switch (added) {
                 .ok => |item_id| runner.backlog_changed(arena, message.id, .added, item_id),
                 .refused => |refusal| runner.backlog_refused(arena, message.id, refusal, 0),
@@ -2106,9 +2538,15 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
         .blocked => .{ .blocked = params.need },
         .open => .open,
     };
-    const item_id = params.id orelse return runner.reply_path(message.id, "id", "id: required for edit, done, blocked and open");
-    const result = backlog_module.set(db, project, item_id, change, now) catch |err| return runner.backlog_failed(arena, message.id, err);
-    if (result == .refused) return runner.backlog_refused(arena, message.id, result.refused, item_id);
+    const item_id = params.id orelse return runner.reply_path(
+        message.id,
+        "id",
+        "id: required for edit, done, blocked and open",
+    );
+    const result = backlog_module.set(db, project, item_id, change, now) catch |err|
+        return runner.backlog_failed(arena, message.id, err);
+    if (result == .refused)
+        return runner.backlog_refused(arena, message.id, result.refused, item_id);
     return runner.backlog_changed(arena, message.id, .set, item_id);
 }
 
@@ -2116,26 +2554,66 @@ fn backlog_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
 /// every item with `confirm`. Only a client sends it.
 fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.XBacklogClearParams, arena, message) orelse return;
-    if (params.id != null and params.state != null) return runner.reply_path(message.id, "id", "give id or state, not both");
-    const what: backlog_module.Clear = if (params.id) |item_id| .{ .id = item_id } else if (params.state) |state| switch (state) {
-        .all => if (params.confirm) .all else return runner.reply_path(message.id, "confirm", "clear all removes every item of the project: send confirm true"),
+    if (params.id != null and params.state != null)
+        return runner.reply_path(message.id, "id", "give id or state, not both");
+    const what: backlog_module.Clear = if (params.id) |item_id|
+        .{ .id = item_id }
+    else if (params.state) |state| switch (state) {
+        .all => if (params.confirm) .all else return runner.reply_path(
+            message.id,
+            "confirm",
+            "clear all removes every item of the project: send confirm true",
+        ),
         inline else => |tag| .{ .state = @field(backlog_module.State, @tagName(tag)) },
     } else .finished;
     const db = try runner.backlog_open(arena, message.id) orelse return;
-    const removed = backlog_module.clear(db, runner.backlog_project(), what) catch |err| return runner.backlog_failed(arena, message.id, err);
-    if (what == .id and removed == 0) return runner.backlog_refused(arena, message.id, .no_item, what.id);
-    _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = .cleared, .removed = removed }, null);
-    if (removed > 0) try runner.agent.notice(try arena.print("[ymir backlog] The user removed {d} backlog item{s}.", .{ removed, if (removed == 1) "" else "s" }));
+    const removed = backlog_module.clear(
+        db,
+        runner.backlog_project(),
+        what,
+    ) catch |err| return runner.backlog_failed(arena, message.id, err);
+    if (what == .id and
+        removed == 0) return runner.backlog_refused(arena, message.id, .no_item, what.id);
+    _ = try runner.publish(
+        .@"x-ymir/backlog.changed",
+        null,
+        null,
+        null,
+        protocol.XBacklogChangedData{ .change = .cleared, .removed = removed },
+        null,
+    );
+    if (removed > 0) try runner.agent.notice(try arena.print(
+        "[ymir backlog] The user removed {d} backlog item{s}.",
+        .{ removed, if (removed == 1) "" else "s" },
+    ));
     try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
 }
 
 /// After a change of one item: `x-ymir/backlog.changed`, one notice line for the agent, and
 /// the item as the reply.
-fn backlog_changed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, change: protocol.BacklogChange, item_id: i64) !void {
+fn backlog_changed(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    change: protocol.BacklogChange,
+    item_id: i64,
+) !void {
     const db = runner.backlog_db.?;
-    const found = backlog_module.get(db, arena, runner.backlog_project(), item_id) catch |err| return runner.backlog_failed(arena, id, err);
+    const found = backlog_module.get(
+        db,
+        arena,
+        runner.backlog_project(),
+        item_id,
+    ) catch |err| return runner.backlog_failed(arena, id, err);
     const item = found orelse return runner.backlog_refused(arena, id, .no_item, item_id);
-    _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = change, .id = item_id }, null);
+    _ = try runner.publish(
+        .@"x-ymir/backlog.changed",
+        null,
+        null,
+        null,
+        protocol.XBacklogChangedData{ .change = change, .id = item_id },
+        null,
+    );
     try runner.agent.notice(try backlog_module.notice_line(arena, change, item));
     try runner.reply(id, protocol.XBacklogItemResult{ .item = item });
 }
@@ -2170,7 +2648,10 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     if (method.served != .runner or method.side != .client) {
         return runner.reply_unsupported(message.id, message.method, "not served by the runner");
     }
-    const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0) "{}" else message.params.json, null) catch Forwarded{};
+    const forwarded = codec.decode(Forwarded, arena, if (message.params.json.len == 0)
+        "{}"
+    else
+        message.params.json, null) catch Forwarded{};
     const caller: Caller = .{
         .author = forwarded.author orelse LOCAL_AUTHOR,
         .named = forwarded.author != null,
@@ -2210,7 +2691,11 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
         .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
         .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
-        else => runner.reply_unsupported(message.id, message.method, "not served by the fake agent"),
+        else => runner.reply_unsupported(
+            message.id,
+            message.method,
+            "not served by the fake agent",
+        ),
     };
 }
 
@@ -2255,7 +2740,12 @@ fn reply_unsupported(runner: *Runner, id: codec.Raw, method: []const u8, text: [
 }
 
 /// The params as a `T`, or null after an error reply (bad params, another session).
-fn params_of(runner: *Runner, comptime T: type, arena: std.mem.Allocator, message: envelope.Message) !?T {
+fn params_of(
+    runner: *Runner,
+    comptime T: type,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) !?T {
     const params = switch (try envelope.decode_params(T, message, arena)) {
         .failure => |rpc_error| {
             try runner.reply_error(message.id, rpc_error);
@@ -2352,8 +2842,11 @@ fn model_settings(
     try codec.write_string(&model.writer, full);
     var state: std.Io.Writer.Allocating = .init(arena);
     const w = &state.writer;
-    try w.writeAll("{\"continuation\":{\"accepted\":true,\"cause\":\"None\",\"first\":0,\"generation\":1,\"last\":0,\"plan\":0,\"remaining\":0,\"state\":\"Disabled\",\"text\":\"Continuation: Disabled, cause None, plan 0, steps 0\u{2013}0, remaining 0, generation 1\"}");
-    try w.print(",\"display_description\":\"\",\"display_title\":\"\",\"isStreaming\":{},\"model\":{{\"contextWindow\":{d},\"id\":", .{ of.streaming, of.context_window });
+    try w.writeAll("{\"continuation\":{\"accepted\":true,\"cause\":\"None\",\"first\":0,\"genera" ++
+        "tion\":1,\"last\":0,\"plan\":0,\"remaining\":0,\"state\":\"Disabled\",\"text\":\"Contin" ++
+        "uation: Disabled, cause None, plan 0, steps 0\u{2013}0, remaining 0, generation 1\"}");
+    try w.print(",\"display_description\":\"\",\"display_title\":\"\",\"isStreaming\":{},\"model" ++
+        "\":{{\"contextWindow\":{d},\"id\":", .{ of.streaming, of.context_window });
     try codec.write_string(w, of.model);
     try w.writeAll(",\"name\":");
     try codec.write_string(w, of.model);
@@ -2361,12 +2854,16 @@ fn model_settings(
     try codec.write_string(w, of.provider);
     if (!usable) try w.writeAll(",\"x-ymir/usable\":false");
     try w.writeAll("},\"oracleImport\":");
-    if (runner.oracle_import.len > 0) try w.writeAll(runner.oracle_import) else try codec.encode(w, oracle_seed.Import{});
+    if (runner.oracle_import.len > 0)
+        try w.writeAll(runner.oracle_import)
+    else
+        try codec.encode(w, oracle_seed.Import{});
     try w.writeAll(",\"sessionFile\":");
     try codec.write_string(w, runner.session_id);
     try w.writeAll(",\"sessionId\":");
     try codec.write_string(w, runner.session_id);
-    try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTrust\":{\"root\":");
+    try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTr" ++
+        "ust\":{\"root\":");
     try codec.write_string(w, runner.untrusted_root orelse "");
     try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
     const pending = try runner.pending_hosts(arena);
@@ -2421,7 +2918,11 @@ fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
     if (shown.stats.model.len > 0) {
         const values = try runner.model_settings(arena, shown.stats, shown.usable);
         settings[2] = .{ .key = "model", .value = .{ .json = values.model }, .scope = .session };
-        settings[3] = .{ .key = "x-ymir/state", .value = .{ .json = values.state }, .scope = .session };
+        settings[3] = .{
+            .key = "x-ymir/state",
+            .value = .{ .json = values.state },
+            .scope = .session,
+        };
         setting_count = 4;
     }
     try runner.reply(message.id, protocol.SessionReadResult{
@@ -2434,7 +2935,10 @@ fn session_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
 /// What the last request sent, by segment (the app's Payload list).
 fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.XParams, arena, message) orelse return;
-    try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } });
+    try runner.reply(
+        message.id,
+        protocol.XResult{ .value = .{ .json = try runner.agent.payload(arena) } },
+    );
 }
 
 /// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
@@ -2481,16 +2985,33 @@ fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
         const copy = try runner.gpa.dupe(u8, title);
         runner.gpa.free(runner.writer.title);
         runner.writer.title = copy;
-        seq = try runner.publish(.@"session.updated", null, null, LOCAL_AUTHOR, protocol.SessionUpdatedData{ .title = title }, null);
+        seq = try runner.publish(
+            .@"session.updated",
+            null,
+            null,
+            LOCAL_AUTHOR,
+            protocol.SessionUpdatedData{ .title = title },
+            null,
+        );
     }
     var time_buffer: [24]u8 = undefined;
-    try runner.reply(message.id, protocol.SessionUpdateResult{ .session = runner.session_info(&time_buffer), .seq = seq });
+    try runner.reply(
+        message.id,
+        protocol.SessionUpdateResult{ .session = runner.session_info(&time_buffer), .seq = seq },
+    );
 }
 
-fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn turn_start(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
-    if (params.input.text.len == 0) return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
-    if (undo_words(params.input.text)) |words| return runner.undo_command(arena, message, caller, words);
+    if (params.input.text.len == 0)
+        return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
+    if (undo_words(params.input.text)) |words|
+        return runner.undo_command(arena, message, caller, words);
     if (command_rest(params.input.text, SANDBOX_COMMAND)) |rest| {
         return runner.sandbox_command(arena, message, caller, std.mem.trim(u8, rest, " \t\r\n"));
     }
@@ -2502,7 +3023,12 @@ fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
         return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
     }
     if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
-        return runner.skill_command(arena, message, true, params.input.text[SKILL_OFF_COMMAND.len..]);
+        return runner.skill_command(
+            arena,
+            message,
+            true,
+            params.input.text[SKILL_OFF_COMMAND.len..],
+        );
     }
     if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), TRUST_COMMAND)) {
         return runner.trust_command(arena, message);
@@ -2511,7 +3037,10 @@ fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
         return runner.reload_command(arena, message);
     }
     if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
-        return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
+        return runner.reply(
+            message.id,
+            protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+        );
     }
     // A prompt waits for a user's shell line as for a turn.
     const was_busy = runner.busy() or runner.user_command != null;
@@ -2525,19 +3054,39 @@ fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     const mode = params.mode orelse .steer;
     if (was_busy) {
         var time_buffer: [24]u8 = undefined;
-        try runner.queue.push(runner.gpa, user_id, caller.author, params.input.text, mode, runner.now_text(&time_buffer));
+        try runner.queue.push(
+            runner.gpa,
+            user_id,
+            caller.author,
+            params.input.text,
+            mode,
+            runner.now_text(&time_buffer),
+        );
         _ = try runner.publish_queue(arena);
     } else {
         try runner.begin_turn(user_id, params.input.text, mode, caller.author);
     }
-    try runner.reply(message.id, protocol.TurnStartResult{ .item = user_id, .queued = was_busy, .seq = runner.writer.last_seq });
+    try runner.reply(message.id, protocol.TurnStartResult{
+        .item = user_id,
+        .queued = was_busy,
+        .seq = runner.writer.last_seq,
+    });
 }
 
 /// `/ymir-mode WORD`: a session settings write of `mode`, idle or busy; no turn and no
 /// user item. The policy check uses the mode from its next call.
-fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
+fn mode_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    word: []const u8,
+) !void {
     if (SecurityMode.parse(word) == null) {
-        return runner.reply_kind(message.id, .invalid_params, try arena.print("unknown security mode \"{s}\": one of read-only, ask, auto, full", .{word}));
+        return runner.reply_kind(message.id, .invalid_params, try arena.print(
+            "unknown security mode \"{s}\": one of read-only, ask, auto, full",
+            .{word},
+        ));
     }
     var value: std.Io.Writer.Allocating = .init(arena);
     try codec.write_string(&value.writer, word);
@@ -2546,7 +3095,10 @@ fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
         .seq => |seq| {
             try runner.publish_switches(arena);
-            return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq });
+            return runner.reply(
+                message.id,
+                protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+            );
         },
     }
 }
@@ -2554,9 +3106,18 @@ fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
 /// `/ymir-sandbox on|off`: a session settings write of `sandbox`, idle or busy; no turn and
 /// no user item. The shells read it at their next command. Only the user turns the sandbox
 /// off: an agent's text (a worker's task, a session's message) is refused.
-fn sandbox_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
+fn sandbox_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    word: []const u8,
+) !void {
     const value = std.meta.stringToEnum(guard_module.SandboxSwitch, word) orelse {
-        return runner.reply_kind(message.id, .invalid_params, try arena.print("/ymir-sandbox on|off, not \"{s}\"", .{word}));
+        return runner.reply_kind(message.id, .invalid_params, try arena.print(
+            "/ymir-sandbox on|off, not \"{s}\"",
+            .{word},
+        ));
     };
     if (value == .off and agent_author(caller.author)) {
         return runner.reply_kind(message.id, .forbidden, "only the user turns the sandbox off");
@@ -2570,7 +3131,10 @@ fn sandbox_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
         .seq => |seq| {
             try runner.publish_switches(arena);
-            return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq });
+            return runner.reply(
+                message.id,
+                protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+            );
         },
     }
 }
@@ -2583,9 +3147,14 @@ fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
     const mode = SecurityMode.parse(mode_word) orelse .auto;
     const sandbox_value = try layers.merge(arena, &runner.settings.stack, "sandbox");
     var buffer: [guard_module.SWITCH_HEADER_MAX]u8 = undefined;
-    _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
+    _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol
+        .StatusUpdatedData{
         .busy = runner.busy(),
-        .status_line = guard_module.switch_header(&buffer, mode.text(), guard_module.sandbox_on(sandbox_value.value orelse "\"on\"")),
+        .status_line = guard_module.switch_header(
+            &buffer,
+            mode.text(),
+            guard_module.sandbox_on(sandbox_value.value orelse "\"on\""),
+        ),
         .@"x-ymir/status_key" = SWITCHES_STATUS_KEY,
     }, null);
 }
@@ -2596,23 +3165,57 @@ fn publish_switches(runner: *Runner, arena: std.mem.Allocator) !void {
 /// (the trust sink). A trusted tree with no pending hosts changes nothing. The sandbox's
 /// host list is built at the session start: new hosts reach the shell from the next one.
 fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const handled: protocol.TurnStartResult = .{ .item = "", .queued = false, .seq = runner.writer.last_seq };
+    const handled: protocol.TurnStartResult = .{
+        .item = "",
+        .queued = false,
+        .seq = runner.writer.last_seq,
+    };
     const was_untrusted = runner.untrusted_root != null;
-    if (!was_untrusted and (try runner.pending_hosts(arena)).len == 0) return runner.reply(message.id, handled);
-    if (runner.busy() or runner.user_command != null) return runner.reply_kind(message.id, .conflict, "busy: trust the working tree when the agent is idle");
-    if (runner.state_root.len == 0) return runner.reply_kind(message.id, .unsupported, "workspace trust: the session has no state folder");
-    const store_path = try std.fs.path.join(arena, &.{ runner.state_root, trust_module.STORE_FILE });
+    if (!was_untrusted and
+        (try runner.pending_hosts(arena)).len == 0) return runner.reply(message.id, handled);
+    if (runner.busy() or runner.user_command != null) return runner.reply_kind(
+        message.id,
+        .conflict,
+        "busy: trust the working tree when the agent is idle",
+    );
+    if (runner.state_root.len == 0) return runner.reply_kind(
+        message.id,
+        .unsupported,
+        "workspace trust: the session has no state folder",
+    );
+    const store_path = try std.fs.path.join(
+        arena,
+        &.{ runner.state_root, trust_module.STORE_FILE },
+    );
     const folder = runner.untrusted_root orelse runner.root;
-    const recorded = trust_module.trust(arena, runner.io, store_path, folder, runner.clock.wall_ms() * std.time.ns_per_ms) catch |err| switch (err) {
+    const recorded = trust_module.trust(
+        arena,
+        runner.io,
+        store_path,
+        folder,
+        runner.clock.wall_ms() * std.time.ns_per_ms,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |other| return runner.reply_kind(message.id, .internal, try arena.print("workspace trust: the store did not record the tree: {t}", .{other})),
+        else => |other| return runner.reply_kind(message.id, .internal, try arena.print(
+            "workspace trust: the store did not record the tree: {t}",
+            .{other},
+        )),
     };
     runner.untrusted_root = null;
-    runner.trust_hosts = try dupe_all(runner.settings_arena.allocator(), recorded.hosts orelse &.{});
-    const checks_files: []const []const u8 = if (was_untrusted) try runner.trust.trusted() else &.{};
+    runner.trust_hosts = try dupe_all(
+        runner.settings_arena.allocator(),
+        recorded.hosts orelse &.{},
+    );
+    const checks_files: []const []const u8 = if (was_untrusted)
+        try runner.trust.trusted()
+    else
+        &.{};
     if (checks_files.len > 0) {
         const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
-        for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(u8, from);
+        for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(
+            u8,
+            from,
+        );
         runner.checks_files = kept;
     }
     // The shared settings file applies whole from now on; a bad file keeps the set in force.
@@ -2621,12 +3224,19 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         .changed => |changed| if (!changed) {
             runner.settings_rev += 1;
         },
-        .refused => |text| _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
-            .busy = false,
-            .status_line = text,
-            .@"x-ymir/status_key" = "settings",
-            .@"x-ymir/level" = .warning,
-        }, null),
+        .refused => |text| _ = try runner.publish(
+            .@"status.updated",
+            null,
+            null,
+            null,
+            protocol.StatusUpdatedData{
+                .busy = false,
+                .status_line = text,
+                .@"x-ymir/status_key" = "settings",
+                .@"x-ymir/level" = .warning,
+            },
+            null,
+        ),
     }
     try runner.reply(message.id, handled);
 }
@@ -2634,8 +3244,14 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 /// The `net_allow` hosts of the shared settings file that do not apply for want of the
 /// trust: all of them in an untrusted tree, else those not accepted with the trust.
 fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []const u8 {
-    const text = runner.settings.raw.values.get(.project_shared).get("net_allow") orelse return &.{};
-    const hosts = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+    const text = runner.settings.raw.values.get(.project_shared).get("net_allow") orelse
+        return &.{};
+    const hosts = std.json.parseFromSliceLeaky(
+        []const []const u8,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return &.{},
     };
@@ -2660,14 +3276,21 @@ fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []con
 fn files_find(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.XFilesFindParams, arena, message) orelse return;
     const query = params.query orelse "";
-    if (query.len > search_rank.QUERY_BYTES_MAX) return runner.reply_path(message.id, "query", "query: at most 256 bytes");
+    if (query.len > search_rank.QUERY_BYTES_MAX)
+        return runner.reply_path(message.id, "query", "query: at most 256 bytes");
     const asked = params.limit orelse FIND_LIMIT_DEFAULT;
     if (asked < 1) return runner.reply_path(message.id, "limit", "limit: at least 1");
     const limit: u32 = @intCast(@min(asked, FIND_LIMIT_MAX));
     const finds = try runner.finds_of();
-    finds.start(.{ .id = message.id.json, .query = query, .limit = limit }, runner.find_wake) catch |err| switch (err) {
+    finds.start(
+        .{ .id = message.id.json, .query = query, .limit = limit },
+        runner.find_wake,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Busy => return runner.reply_find_overloaded(message.id, "Too many file searches run: ask again."),
+        error.Busy => return runner.reply_find_overloaded(
+            message.id,
+            "Too many file searches run: ask again.",
+        ),
     };
 }
 
@@ -2737,8 +3360,13 @@ pub fn find_poll(runner: *Runner) !void {
         defer finds.release(index);
         const id: codec.Raw = .{ .json = finds.request_of(index).id };
         switch (finds.outcome_of(index)) {
-            .out_of_memory => try runner.reply_kind(id, .internal, "The file search ran out of memory."),
-            .stopped => try runner.reply_find_overloaded(id, "The file search did not end in time (the first scan of a large project): ask again."),
+            .out_of_memory => try runner.reply_kind(
+                id,
+                .internal,
+                "The file search ran out of memory.",
+            ),
+            .stopped => try runner.reply_find_overloaded(id, "The file search did not end in " ++
+                "time (the first scan of a large project): ask again."),
             .symbols => |found| {
                 const rows = try runner.gpa.alloc(protocol.XSymbol, found.entries.len);
                 defer runner.gpa.free(rows);
@@ -3043,7 +3671,11 @@ fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const undo = runner.undo orelse return runner.reply(message.id, off);
     const entries = switch (try undo.history(arena, limit)) {
         .off => return runner.reply(message.id, off),
-        .failed => |reason| return runner.reply_kind(message.id, .internal, try arena.print("File history not read: {s}", .{reason})),
+        .failed => |reason| return runner.reply_kind(
+            message.id,
+            .internal,
+            try arena.print("File history not read: {s}", .{reason}),
+        ),
         .entries => |entries| entries,
     };
     const out = try arena.alloc(protocol.HistoryEntry, entries.len);
@@ -3072,10 +3704,23 @@ fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 }
 
 /// `files/undo`: the newest turn's files go back (see `Undo.undo_files`).
-fn files_undo(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn files_undo(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.FilesUndoParams, arena, message) orelse return;
-    if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
-    const request: Undo.Request = .{ .redo = params.redo, .force = params.force, .files = params.files };
+    if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(
+        message.id,
+        "files",
+        std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}),
+    );
+    const request: Undo.Request = .{
+        .redo = params.redo,
+        .force = params.force,
+        .files = params.files,
+    };
     return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
 }
 
@@ -3083,7 +3728,13 @@ fn files_undo(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 const UndoWord = enum { force, redo };
 
 /// `/ymir-undo [force] [redo] [FILE...]`: `files/undo` with the reply of a `turn/start`.
-fn undo_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, words: []const u8) !void {
+fn undo_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    words: []const u8,
+) !void {
     var request: Undo.Request = .{};
     var names: std.ArrayList([]const u8) = .empty;
     var tokens = std.mem.tokenizeAny(u8, words, " \t\r\n");
@@ -3092,7 +3743,11 @@ fn undo_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
             .force => request.force = true,
             .redo => request.redo = true,
         } else {
-            if (names.items.len >= UNDO_FILES_MAX) return runner.reply_path(message.id, "files", std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}));
+            if (names.items.len >= UNDO_FILES_MAX) return runner.reply_path(
+                message.id,
+                "files",
+                std.fmt.comptimePrint("files: at most {d}", .{UNDO_FILES_MAX}),
+            );
             try names.append(arena, word);
         }
     }
@@ -3104,13 +3759,23 @@ const UndoReply = enum { files_undo, turn_start };
 
 /// Runs an undo between turns; its report goes to the log as a note. An error restores
 /// nothing.
-fn run_undo(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, request: Undo.Request, reply_as: UndoReply, author: protocol.Author) !void {
+fn run_undo(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    request: Undo.Request,
+    reply_as: UndoReply,
+    author: protocol.Author,
+) !void {
     if (runner.busy() or runner.user_command != null) {
         var rpc_error = errors.rpc_error(.conflict, "a turn is running; undo after it ends");
         rpc_error.data.?.reason = .busy;
         return runner.reply_error(id, rpc_error);
     }
-    const outcome: Undo.Outcome = if (runner.undo) |undo| try undo.undo_files(arena, request) else .off;
+    const outcome: Undo.Outcome = if (runner.undo) |undo|
+        try undo.undo_files(arena, request)
+    else
+        .off;
     const done = switch (outcome) {
         .done => |done| done,
         .off => {
@@ -3119,7 +3784,11 @@ fn run_undo(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, request: U
             return runner.reply_error(id, rpc_error);
         },
         .no_turn, .no_undo => return runner.reply_kind(id, .not_found, try outcome.refusal(arena)),
-        .redo_with_files, .not_uncertain => return runner.reply_path(id, "files", try outcome.refusal(arena)),
+        .redo_with_files, .not_uncertain => return runner.reply_path(
+            id,
+            "files",
+            try outcome.refusal(arena),
+        ),
         .changed_outside => |conflict| {
             var rpc_error = errors.rpc_error(.conflict, try outcome.refusal(arena));
             rpc_error.data.?.reason = .changed_outside;
@@ -3130,8 +3799,16 @@ fn run_undo(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, request: U
     };
     const seq = try runner.publish_undo_note(done.text, author);
     switch (reply_as) {
-        .files_undo => try runner.reply(id, protocol.FilesUndoResult{ .restored = done.restored, .left = done.left, .text = done.text, .seq = seq }),
-        .turn_start => try runner.reply(id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq }),
+        .files_undo => try runner.reply(id, protocol.FilesUndoResult{
+            .restored = done.restored,
+            .left = done.left,
+            .text = done.text,
+            .seq = seq,
+        }),
+        .turn_start => try runner.reply(
+            id,
+            protocol.TurnStartResult{ .item = "", .queued = false, .seq = seq },
+        ),
     }
 }
 
@@ -3155,19 +3832,43 @@ fn publish_undo_note(runner: *Runner, text: []const u8, author: protocol.Author)
 /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A
 /// skill already active adds nothing; a skill taken out adds only a short text when it is
 /// loaded again (its text is still in the context); an off of a skill not active adds nothing.
-fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, off: bool, value: []const u8) !void {
+fn skill_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    off: bool,
+    value: []const u8,
+) !void {
     const Skill = struct { name: []const u8 = "", path: []const u8 = "" };
     const skill = codec.decode(Skill, arena, value, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return runner.reply_kind(message.id, .invalid_params, "the skill command takes {\"name\",\"path\"}"),
+        else => return runner.reply_kind(
+            message.id,
+            .invalid_params,
+            "the skill command takes {\"name\",\"path\"}",
+        ),
     };
     if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
     const state = runner.skill_states.get(skill.name);
     const unchanged = if (off) state != .active else state == .active;
-    if (unchanged) return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
-    const text = if (off) try arena.print(SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending) try arena.print(SKILL_AGAIN_TEXT, .{skill.name}) else load: {
-        const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
-            return runner.reply_kind(message.id, .invalid_params, try arena.print("cannot read the skill {s}", .{skill.name}));
+    if (unchanged) return runner.reply(
+        message.id,
+        protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+    );
+    const text = if (off) try arena.print(SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending)
+        try arena.print(SKILL_AGAIN_TEXT, .{skill.name})
+    else load: {
+        const file = std.Io.Dir.cwd().readFileAlloc(
+            runner.io,
+            skill.path,
+            arena,
+            .limited(skills_module.FILE_BYTES_MAX),
+        ) catch {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                try arena.print("cannot read the skill {s}", .{skill.name}),
+            );
         };
         break :load try skills_module.load_text(arena, skill.name, skill.path, file);
     };
@@ -3180,10 +3881,18 @@ fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         };
     }
     entry.value_ptr.* = if (off) .pending else .active;
-    try runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
+    try runner.reply(
+        message.id,
+        protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+    );
 }
 
-fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn turn_interrupt(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.TurnInterruptParams, arena, message) orelse return;
     if (!runner.busy() or !runner.agent.abort()) {
         return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
@@ -3207,7 +3916,12 @@ fn turn_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
 /// session's sandbox profile, whose network goes through the allowlist proxy. A deny ends
 /// the item failed with the rule and its layer; an ask opens the card first. Refused while
 /// a turn or another line runs.
-fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn command_exec(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.CommandExecParams, arena, message) orelse return;
     const bypass = params.@"x-ymir/bypass";
     // A share must not give an unsandboxed shell on the host; a line with no author is
@@ -3218,23 +3932,39 @@ fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
     if (bypass and !std.mem.eql(u8, caller.author.via, LOCAL_AUTHOR.via)) {
         return runner.reply_kind(message.id, .forbidden, "a !! shell line needs a local client");
     }
-    if (runner.busy()) return runner.reply_kind(message.id, .conflict, "a turn runs: a shell line waits for its end");
-    if (runner.user_command != null) return runner.reply_kind(message.id, .conflict, "a shell line runs: interrupt it first");
-    if (std.mem.trim(u8, params.command, " \t\r\n").len == 0) return runner.reply_kind(message.id, .invalid_params, "command: empty");
-    if (runner.shells == null) return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
+    if (runner.busy()) return runner.reply_kind(
+        message.id,
+        .conflict,
+        "a turn runs: a shell line waits for its end",
+    );
+    if (runner.user_command != null)
+        return runner.reply_kind(message.id, .conflict, "a shell line runs: interrupt it first");
+    if (std.mem.trim(u8, params.command, " \t\r\n").len == 0)
+        return runner.reply_kind(message.id, .invalid_params, "command: empty");
+    if (runner.shells == null)
+        return runner.reply_unsupported(message.id, message.method, "this runner has no shell");
     var id_buffer: [ID_BYTES]u8 = undefined;
     const item = runner.new_id(&id_buffer, "c");
     // Fail closed: no audit row, no run.
-    const bypass_row = if (bypass) runner.audit_bypass(item, params.command, caller.author) catch |err| {
-        const text = try arena.print("the !! line did not run: its user_bypass audit row was not written ({t})", .{err});
-        return runner.reply_kind(message.id, .internal, text);
-    } else 0;
+    const bypass_row = if (bypass)
+        runner.audit_bypass(item, params.command, caller.author) catch |err| {
+            const text = try arena.print(
+                "the !! line did not run: its user_bypass audit row was not written ({t})",
+                .{err},
+            );
+            return runner.reply_kind(message.id, .internal, text);
+        }
+    else
+        0;
     try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
     runner.user_command.?.bypass_row = bypass_row;
     try runner.publish_command_item(.@"item.started", .running, "", null);
     if (bypass) {
         try runner.start_command();
-        return runner.reply(message.id, protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq });
+        return runner.reply(
+            message.id,
+            protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq },
+        );
     }
     var args: std.Io.Writer.Allocating = .init(arena);
     try args.writer.writeAll("{\"command\":");
@@ -3245,14 +3975,22 @@ fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
         .deny => |text| try runner.end_command(.failed, text, null),
         .ask => |approval| try runner.open_approval(approval),
     }
-    try runner.reply(message.id, protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq });
+    try runner.reply(
+        message.id,
+        protocol.ItemResult{ .item = item, .seq = runner.writer.last_seq },
+    );
 }
 
 /// `command/interrupt`: the running line ends interrupted at its next poll; a line whose
 /// card waits ends at once (the card resolves as cancelled).
 fn command_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const params = try runner.params_of(protocol.CommandInterruptParams, arena, message) orelse return;
-    if (runner.busy()) return runner.reply_kind(message.id, .conflict, "a turn runs: no shell line to interrupt");
+    const params = try runner.params_of(
+        protocol.CommandInterruptParams,
+        arena,
+        message,
+    ) orelse return;
+    if (runner.busy())
+        return runner.reply_kind(message.id, .conflict, "a turn runs: no shell line to interrupt");
     const command = if (runner.user_command) |*command| command else null;
     if (command == null or !std.mem.eql(u8, command.?.item, params.item)) {
         return runner.reply_kind(message.id, .not_found, "no shell line with this item runs");
@@ -3265,10 +4003,25 @@ fn command_interrupt(runner: *Runner, arena: std.mem.Allocator, message: envelop
     try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
 }
 
-fn begin_command(runner: *Runner, item: []const u8, command: []const u8, exclude: bool, bypass: bool, author: protocol.Author) !void {
+fn begin_command(
+    runner: *Runner,
+    item: []const u8,
+    command: []const u8,
+    exclude: bool,
+    bypass: bool,
+    author: protocol.Author,
+) !void {
     assert(runner.user_command == null);
     const gpa = runner.gpa;
-    var taken: UserCommand = .{ .item = &.{}, .command = &.{}, .author_id = &.{}, .author_name = &.{}, .author_via = &.{}, .exclude = exclude, .bypass = bypass };
+    var taken: UserCommand = .{
+        .item = &.{},
+        .command = &.{},
+        .author_id = &.{},
+        .author_name = &.{},
+        .author_via = &.{},
+        .exclude = exclude,
+        .bypass = bypass,
+    };
     errdefer taken.free(gpa);
     taken.item = try gpa.dupe(u8, item);
     taken.command = try gpa.dupe(u8, command);
@@ -3283,7 +4036,13 @@ fn drop_command(runner: *Runner) void {
     runner.user_command = null;
 }
 
-fn publish_command_item(runner: *Runner, comptime event_type: protocol.EventType, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
+fn publish_command_item(
+    runner: *Runner,
+    comptime event_type: protocol.EventType,
+    status: protocol.ItemStatus,
+    output: []const u8,
+    exit: ?i64,
+) !void {
     const command = &runner.user_command.?;
     var time_buffer: [24]u8 = undefined;
     const Item = protocol.ItemOf(protocol.CommandData);
@@ -3293,7 +4052,13 @@ fn publish_command_item(runner: *Runner, comptime event_type: protocol.EventType
         .author = command.author(),
         .status = status,
         .at = runner.now_text(&time_buffer),
-        .data = .{ .command = command.command, .exclude = command.exclude, .output = output, .exit = exit, .@"x-ymir/bypass" = command.bypass },
+        .data = .{
+            .command = command.command,
+            .exclude = command.exclude,
+            .output = output,
+            .exit = exit,
+            .@"x-ymir/bypass" = command.bypass,
+        },
     };
     _ = try runner.publish(event_type, null, command.item, command.author(), item, item);
 }
@@ -3306,10 +4071,21 @@ fn start_command(runner: *Runner) !void {
     const shells = runner.shells.?;
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
-    const text = if (std.mem.eql(u8, runner.work, shells.root)) command.command else try in_folder(arena_state.allocator(), runner.work, command.command);
-    command.slot = shells.submit(.{ .command = text, .timeout_ns = @as(u64, COMMAND_TIMEOUT_S) * std.time.ns_per_s, .plain = command.bypass }) catch |err| switch (err) {
+    const text = if (std.mem.eql(u8, runner.work, shells.root))
+        command.command
+    else
+        try in_folder(arena_state.allocator(), runner.work, command.command);
+    command.slot = shells.submit(.{
+        .command = text,
+        .timeout_ns = @as(u64, COMMAND_TIMEOUT_S) * std.time.ns_per_s,
+        .plain = command.bypass,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Busy => return runner.end_command(.failed, "the shells are busy: too many shells and jobs run", null),
+        error.Busy => return runner.end_command(
+            .failed,
+            "the shells are busy: too many shells and jobs run",
+            null,
+        ),
         error.CommandTooLong => return runner.end_command(.failed, "the command is too long", null),
         error.BadCommand => return runner.end_command(.failed, "the command has a NUL byte", null),
         // A shell line is no background job.
@@ -3329,12 +4105,18 @@ fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8,
 
 /// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
 /// then the line is gone even when the publish failed.
-fn finish_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
+fn finish_command(
+    runner: *Runner,
+    status: protocol.ItemStatus,
+    output: []const u8,
+    exit: ?i64,
+) !void {
     defer runner.drop_command();
     const bypass_row = runner.user_command.?.bypass_row;
     if (bypass_row != 0) {
         // Best effort, as every audit write: the row of the start is there.
-        audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err| std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
+        audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err|
+            std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
     }
     try runner.keep_command_context(output);
     try runner.publish_command_item(.@"item.completed", status, output, exit);
@@ -3359,7 +4141,12 @@ fn keep_command_context(runner: *Runner, output: []const u8) !void {
 
 /// Writes the `user_bypass` row of a `!!` line before it starts, and makes the table at
 /// the session's first one. The id of the row.
-fn audit_bypass(runner: *Runner, item: []const u8, command: []const u8, author: protocol.Author) store.OpenError!i64 {
+fn audit_bypass(
+    runner: *Runner,
+    item: []const u8,
+    command: []const u8,
+    author: protocol.Author,
+) store.OpenError!i64 {
     const db = runner.writer.db;
     var refusal: store.Refusal = .{};
     try store.ensure(db, @import("../store/schema.zig").in_place.user_bypass, &refusal);
@@ -3406,7 +4193,10 @@ pub fn command_poll(runner: *Runner) !void {
     const finished = try shells.take(id, arena);
     var spill: Spill = .{ .io = runner.io, .dir = shells.spill_dir, .run = shells.spill_run };
     const end = try bash_tool.user_end(arena, &spill, finished, COMMAND_TIMEOUT_S, shells.root);
-    try runner.end_command(if (end.failed) .failed else .completed, end.text, if (end.exit) |code| code else null);
+    try runner.end_command(if (end.failed)
+        .failed
+    else
+        .completed, end.text, if (end.exit) |code| code else null);
 }
 
 fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
@@ -3414,14 +4204,23 @@ fn queue_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.reply(message.id, protocol.QueueResult{ .queue = try runner.queue.view(arena) });
 }
 
-fn queue_cancel(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn queue_cancel(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.QueueCancelParams, arena, message) orelse return;
     const index = runner.queue.find(params.id) orelse {
         return runner.reply_kind(message.id, .not_found, "no queued prompt with this id");
     };
     const entry = &runner.queue.entries.items[index];
     if (!std.mem.eql(u8, entry.author.id, caller.author.id) and !caller.admin()) {
-        return runner.reply_kind(message.id, .forbidden, "only its author or an admin cancels a queued prompt");
+        return runner.reply_kind(
+            message.id,
+            .forbidden,
+            "only its author or an admin cancels a queued prompt",
+        );
     }
     runner.queue.remove(runner.gpa, index);
     const seq = try runner.publish_queue(arena);
@@ -3450,29 +4249,53 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
 }
 
 /// An answer by `request/respond`: the open request resolves; a resolved one gets conflict.
-fn request_respond(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn request_respond(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.RespondParams, arena, message) orelse return;
-    if (runner.ask_request.items.len > 0 and std.mem.eql(u8, params.request, runner.ask_request.items)) {
+    if (runner.ask_request.items.len > 0 and
+        std.mem.eql(u8, params.request, runner.ask_request.items))
+    {
         const answer = ask_answer_of(arena, params.decision.json) orelse {
-            return runner.reply_kind(message.id, .invalid_params, "decision: {\"value\": the answers} or {\"cancelled\": true}");
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "decision: {\"value\": the answers} or {\"cancelled\": true}",
+            );
         };
         const seq = try runner.resolve_ask(arena, answer, caller.author);
         return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }
-    if (runner.approval_request.items.len == 0 or !std.mem.eql(u8, params.request, runner.approval_request.items)) {
-        if (std.mem.eql(u8, params.request, runner.resolved_request.items) and params.request.len > 0) {
+    if (runner.approval_request.items.len == 0 or
+        !std.mem.eql(u8, params.request, runner.approval_request.items))
+    {
+        if (std.mem.eql(u8, params.request, runner.resolved_request.items) and
+            params.request.len > 0)
+        {
             return runner.reply_kind(message.id, .conflict, "the request is resolved");
         }
         return runner.reply_kind(message.id, .not_found, "no such open request");
     }
     if (runner.approval_dialog) {
         const decision = dialog_decision(arena, params.decision.json) orelse {
-            return runner.reply_kind(message.id, .invalid_params, "decision: an option of the select, or once, session, project, deny or cancel");
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "decision: an option of the select, or once, session, project, deny or cancel",
+            );
         };
         const seq = try runner.resolve_approval(decision, caller.author, true);
         return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }
-    const decision = codec.decode(protocol.ApprovalDecision, arena, params.decision.json, null) catch {
+    const decision = codec.decode(
+        protocol.ApprovalDecision,
+        arena,
+        params.decision.json,
+        null,
+    ) catch {
         return runner.reply_kind(message.id, .invalid_params, "decision: once, deny or cancel");
     };
     if (decision == .session or decision == .project) {
@@ -3562,9 +4385,19 @@ const LanguagesNext = struct {
 
 /// Builds the set of `raw` in `set_arena` with its language table: a new table only when
 /// the `languages` values changed (or `first`). Nothing is in force yet.
-fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *const files.Raw, first: bool) !Built {
+fn build_settings(
+    runner: *Runner,
+    set_arena: *std.heap.ArenaAllocator,
+    raw: *const files.Raw,
+    first: bool,
+) !Built {
     const arena = set_arena.allocator();
-    const loaded = try files.build(arena, try raw.copy(arena), runner.settings_files, runner.shared_trust());
+    const loaded = try files.build(
+        arena,
+        try raw.copy(arena),
+        runner.settings_files,
+        runner.shared_trust(),
+    );
     const texts = try languages_module.texts_of(arena, &loaded.stack);
     if (!first and same_texts(&texts, &runner.languages_texts)) return .{ .loaded = loaded };
     var next: std.heap.ArenaAllocator = .init(runner.gpa);
@@ -3573,7 +4406,10 @@ fn build_settings(runner: *Runner, set_arena: *std.heap.ArenaAllocator, raw: *co
     var kept: languages_module.Texts = .{ .len = texts.len };
     for (texts.slice(), 0..) |text, index| kept.items[index] = try languages_arena.dupe(u8, text);
     const table_of = try languages_module.merge(languages_arena, kept.slice());
-    return .{ .loaded = loaded, .languages_next = .{ .arena = next, .table = table_of, .texts = kept } };
+    return .{
+        .loaded = loaded,
+        .languages_next = .{ .arena = next, .table = table_of, .texts = kept },
+    };
 }
 
 fn commit_languages(runner: *Runner, built: *Built) void {
@@ -3610,7 +4446,13 @@ fn install_settings(runner: *Runner, raw: *const files.Raw, mode_written: bool) 
 }
 
 /// The file of `layer` now holds `members`: the set in force takes them, with no file read.
-fn settings_written(runner: *Runner, layer: table.Layer, path: []const u8, members: []const layers.Member, mode_written: bool) !void {
+fn settings_written(
+    runner: *Runner,
+    layer: table.Layer,
+    path: []const u8,
+    members: []const layers.Member,
+    mode_written: bool,
+) !void {
     var raw = runner.settings.raw;
     raw.values.set(layer, .{ .members = members });
     raw.failures.set(layer, null);
@@ -3649,7 +4491,11 @@ fn same_raw(a: *const files.Raw, b: *const files.Raw) bool {
 /// Runs no plugin code.
 fn plugin_inspect(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-    const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+    const host = runner.plugins orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no plugins",
+    );
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
 }
 
@@ -3657,12 +4503,24 @@ fn plugin_inspect(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
 /// only. A failed reload keeps the old set and names why.
 fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
-    const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
-    if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
+    const host = runner.plugins orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no plugins",
+    );
+    if (runner.turn.items.len > 0) return runner.reply_kind(
+        message.id,
+        .conflict,
+        "a plugin reload waits for an idle point: a turn runs",
+    );
     var refused: Host.Diagnostics = .{};
     host.reload(arena, &refused) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |refusal| return runner.reply_kind(message.id, .invalid_params, try Host.describe(arena, refusal, refused)),
+        else => |refusal| return runner.reply_kind(
+            message.id,
+            .invalid_params,
+            try Host.describe(arena, refusal, refused),
+        ),
     };
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
 }
@@ -3671,11 +4529,16 @@ fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 /// JSON text is the value.
 fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
-    const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
+    const host = runner.plugins orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no plugins",
+    );
     const args = if (params.args.json.len == 0) "{}" else params.args.json;
     const outcome = try host.command(arena, params.plugin, params.command, args);
     if (outcome.is_error) return runner.reply_kind(message.id, .internal, outcome.text);
-    if (!try std.json.validate(arena, outcome.text)) return runner.reply_kind(message.id, .internal, "the command result is not JSON");
+    if (!try std.json.validate(arena, outcome.text))
+        return runner.reply_kind(message.id, .internal, "the command result is not JSON");
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
 }
 
@@ -3727,12 +4590,19 @@ fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const checks = try checks_config.load(arena, runner.io, runner.checks_files);
     switch (try runner.reload_checked(arena)) {
-        .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks.problems.len > 0) try arena.print("{s}\n{s}", .{ text, checks.problems }) else text),
+        .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks
+            .problems.len > 0) try arena.print("{s}\n{s}", .{ text, checks.problems }) else text),
         .changed => |changed| {
             const value = if (checks.problems.len > 0)
-                try arena.print("{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}", .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) })
+                try arena.print(
+                    "{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}",
+                    .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) },
+                )
             else
-                try arena.print("{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
+                try arena.print(
+                    "{{\"rev\":{d},\"changed\":{}}}",
+                    .{ runner.settings_rev, changed },
+                );
             try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
         },
     }
@@ -3783,7 +4653,8 @@ fn refresh_settings(runner: *Runner, arena: std.mem.Allocator) !void {
     }
     switch (try runner.reload_checked(arena)) {
         .changed => {},
-        .refused => |text| _ = try runner.publish(.@"status.updated", runner.turn_or_null(), null, null, protocol.StatusUpdatedData{
+        .refused => |text| _ = try runner.publish(.@"status.updated", runner
+            .turn_or_null(), null, null, protocol.StatusUpdatedData{
             .busy = runner.busy(),
             .status_line = text,
             .@"x-ymir/status_key" = "settings",
@@ -3808,7 +4679,10 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         var members: std.ArrayList(layers.Member) = .empty;
         if (scope == .default) {
             for (table.SETTINGS) |setting| {
-                if (setting.default.len > 0) try members.append(arena, .{ .key = setting.name, .value = setting.default });
+                if (setting.default.len > 0) try members.append(
+                    arena,
+                    .{ .key = setting.name, .value = setting.default },
+                );
             }
         } else {
             const layer: table.Layer = switch (scope) {
@@ -3827,7 +4701,10 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         }.less);
         for (members.items) |member| {
             if (!wanted(params.keys, member.key)) continue;
-            try out.append(arena, .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope });
+            try out.append(
+                arena,
+                .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },
+            );
         }
     } else {
         const values = try layers.merge_all(arena, &loaded.stack);
@@ -3836,10 +4713,19 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
             var chain: std.ArrayList(protocol.SettingLayerValue) = .empty;
             for (std.enums.values(table.Layer)) |layer| {
                 const text = value.chain.get(layer) orelse continue;
-                try chain.append(arena, .{ .scope = api_layer(layer), .value = .{ .json = text }, .refused = value.refused.contains(layer) });
+                try chain.append(arena, .{
+                    .scope = api_layer(layer),
+                    .value = .{ .json = text },
+                    .refused = value.refused.contains(layer),
+                });
             }
             if (value.value == null and chain.items.len == 0) continue;
-            try out.append(arena, .{ .key = value.key, .value = raw_or_null(value.value), .scope = api_layer(value.from), .chain = chain.items });
+            try out.append(arena, .{
+                .key = value.key,
+                .value = raw_or_null(value.value),
+                .scope = api_layer(value.from),
+                .chain = chain.items,
+            });
         }
     }
     try runner.reply(message.id, protocol.SettingsReadResult{ .settings = out.items });
@@ -3852,7 +4738,12 @@ fn settings_schema(runner: *Runner, arena: std.mem.Allocator, message: envelope.
     try runner.reply(message.id, protocol.SettingsSchemaResult{ .settings = &SETTINGS_SCHEMA });
 }
 
-fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller) !void {
+fn settings_write(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.SettingsWriteParams, arena, message) orelse return;
     if (params.scope != .session and !caller.drives()) {
         var rpc_error = errors.rpc_error(.forbidden, "project and global settings need admin");
@@ -3862,20 +4753,41 @@ fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     var pairs: std.ArrayList(files.Pair) = .empty;
     if (params.values.json.len > 0) {
         switch (try files.parse_members(arena, params.values.json)) {
-            .failed => return runner.reply_kind(message.id, .invalid_params, "values: an object of key to value (null removes)"),
+            .failed => return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "values: an object of key to value (null removes)",
+            ),
             .members => |members| {
-                if (members.len == 0) return runner.reply_kind(message.id, .invalid_params, "values: an object of key to value (null removes)");
-                for (members) |member| try pairs.append(arena, .{ .key = member.key, .value = member.value });
+                if (members.len == 0) return runner.reply_kind(
+                    message.id,
+                    .invalid_params,
+                    "values: an object of key to value (null removes)",
+                );
+                for (members) |member| try pairs.append(
+                    arena,
+                    .{ .key = member.key, .value = member.value },
+                );
             },
         }
     } else if (params.key.len > 0) {
         const value = if (params.value.json.len == 0) "null" else params.value.json;
         try pairs.append(arena, .{ .key = params.key, .value = value });
     } else {
-        return runner.reply_kind(message.id, .invalid_params, "values (or key and value): the settings to write");
+        return runner.reply_kind(
+            message.id,
+            .invalid_params,
+            "values (or key and value): the settings to write",
+        );
     }
     if (pairs.items.len == 1 and std.mem.eql(u8, pairs.items[0].key, START_KEY)) {
-        return runner.start_write(arena, message, params.scope, pairs.items[0].value, caller.author);
+        return runner.start_write(
+            arena,
+            message,
+            params.scope,
+            pairs.items[0].value,
+            caller.author,
+        );
     }
     const layer = write_layer(params.scope);
     for (pairs.items) |*pair| {
@@ -3883,7 +4795,11 @@ fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
             if (std.mem.eql(u8, text, "null")) pair.value = null;
         }
         if (table.is_own_key(pair.key)) {
-            return runner.reply_kind(message.id, .setting_scope, try arena.print("{s}: the runner's own key", .{pair.key}));
+            return runner.reply_kind(
+                message.id,
+                .setting_scope,
+                try arena.print("{s}: the runner's own key", .{pair.key}),
+            );
         }
         // Compact once: the file, the set in force and the event take this text. A text that
         // does not compact is not JSON, so only a known setting's value needs its check.
@@ -3892,7 +4808,8 @@ fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
             if (pair.value) |text| {
                 if (files.compact(arena, text)) |compact_text| {
                     pair.value = compact_text;
-                    if (table.find(pair.key) != null) check = try layers.write_check(arena, layer, pair.key, compact_text);
+                    if (table.find(pair.key) != null)
+                        check = try layers.write_check(arena, layer, pair.key, compact_text);
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => check = .bad_value,
@@ -3902,11 +4819,17 @@ fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
         if (check == .ok) continue;
         var text: std.Io.Writer.Allocating = .init(arena);
         try layers.write_refusal(&text.writer, layer, pair.key, check);
-        return runner.reply_kind(message.id, if (check == .scope) .setting_scope else .invalid_params, text.written());
+        return runner.reply_kind(message.id, if (check == .scope)
+            .setting_scope
+        else
+            .invalid_params, text.written());
     }
     switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-        .seq => |seq| return runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq }),
+        .seq => |seq| return runner.reply(
+            message.id,
+            protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
+        ),
     }
 }
 
@@ -3921,20 +4844,36 @@ const StartValue = struct {
 /// notice, when the agent cannot run `model` (or the model that it is set to run). A session
 /// with no `model` setting keeps the model as its own. The value stays in no file and no
 /// event: `env` can hold credentials. This runner does not apply `thinking`.
-fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, scope: protocol.WriteScope, text: ?[]const u8, author: protocol.Author) !void {
+fn start_write(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    scope: protocol.WriteScope,
+    text: ?[]const u8,
+    author: protocol.Author,
+) !void {
     const bad = "value: the session's start settings (an object, scope session)";
     if (scope != .session) return runner.reply_kind(message.id, .invalid_params, bad);
-    const start = std.json.parseFromSliceLeaky(StartValue, arena, text orelse "null", .{ .ignore_unknown_fields = true }) catch {
+    const start = std.json.parseFromSliceLeaky(
+        StartValue,
+        arena,
+        text orelse "null",
+        .{ .ignore_unknown_fields = true },
+    ) catch {
         return runner.reply_kind(message.id, .invalid_params, bad);
     };
-    if (start.env == .object) if (runner.shells) |shells| try start_env(arena, shells, start.env.object);
+    if (start.env == .object)
+        if (runner.shells) |shells| try start_env(arena, shells, start.env.object);
     var model = start.model orelse "";
     const fallback = start.fallback orelse "";
     const current = if (model.len > 0) model else try runner.agent.selected(arena);
     if (fallback.len > 0 and !std.mem.eql(u8, fallback, current) and
         !try runner.agent.usable(arena, current) and try runner.agent.usable(arena, fallback))
     {
-        try runner.publish_warning(try arena.print("{s} is not available here: this session runs {s}", .{ current, fallback }));
+        try runner.publish_warning(try arena.print(
+            "{s} is not available here: this session runs {s}",
+            .{ current, fallback },
+        ));
         model = fallback;
     }
     const slash = std.mem.findScalar(u8, model, '/') orelse 0;
@@ -3948,7 +4887,10 @@ fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
         }
     }
     runner.settings_rev += 1;
-    try runner.reply(message.id, protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq });
+    try runner.reply(
+        message.id,
+        protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = runner.writer.last_seq },
+    );
 }
 
 /// Sets x-ymir/start's `env` in the shells: a string sets a name, null unsets it. A name
@@ -4000,14 +4942,25 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.select_idle(arena);
     var models: std.ArrayList(protocol.ModelInfo) = .empty;
     for (try runner.agent.models(arena)) |model| {
-        try models.append(arena, .{ .provider = model.provider, .id = model.id, .name = model.name, .context_window = model.context_window });
+        try models.append(arena, .{
+            .provider = model.provider,
+            .id = model.id,
+            .name = model.name,
+            .context_window = model.context_window,
+        });
     }
     const of = runner.agent.stats();
     if (of.provider.len > 0 and of.model.len > 0) {
         const listed = for (models.items) |model| {
-            if (std.mem.eql(u8, model.provider, of.provider) and std.mem.eql(u8, model.id, of.model)) break true;
+            if (std.mem.eql(u8, model.provider, of.provider) and
+                std.mem.eql(u8, model.id, of.model)) break true;
         } else false;
-        if (!listed) try models.append(arena, .{ .provider = of.provider, .id = of.model, .name = of.model, .context_window = @intCast(of.context_window) });
+        if (!listed) try models.append(arena, .{
+            .provider = of.provider,
+            .id = of.model,
+            .name = of.model,
+            .context_window = @intCast(of.context_window),
+        });
     }
     try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
 }
@@ -4021,7 +4974,8 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         .source = "extension",
     }, .{
         .name = UNDO_COMMAND[1..],
-        .description = "put back the files the last turn changed (force: even over changes made outside ymir; FILE: an uncertain file too; redo: undo the last undo)",
+        .description = "put back the files the last turn changed (force: even over changes made " ++
+            "outside ymir; FILE: an uncertain file too; redo: undo the last undo)",
         .source = "extension",
     }, .{
         .name = RELOAD_COMMAND[1..],
@@ -4029,7 +4983,8 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         .source = "extension",
     }, .{
         .name = TRUST_COMMAND[1..],
-        .description = "Trust this working tree: its instruction files, skills, checks and settings reach the agent",
+        .description = "Trust this working tree: its instruction files, skills, checks and " ++
+            "settings reach the agent",
         .source = "extension",
     } };
     // The trust command (the last) only while the tree is not trusted or has hosts to accept.
@@ -4038,7 +4993,10 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const shown: usize = if (trusted) commands.len - 1 else commands.len;
     const work = if (runner.untrusted_root == null) runner.work else "";
     const skills = try skills_module.list(arena, runner.io, work, runner.home);
-    try runner.reply(message.id, protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills });
+    try runner.reply(
+        message.id,
+        protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills },
+    );
 }
 
 const Stored = union(enum) {
@@ -4051,14 +5009,30 @@ const Stored = union(enum) {
 /// that are already there write nothing. The new set and its policy go in force in one
 /// swap. A `mode` pair puts the merged mode in force, also when the file had it: the start
 /// may have taken another one (YMIR_SECURITY).
-fn store_settings(runner: *Runner, arena: std.mem.Allocator, scope: protocol.WriteScope, pairs: []const files.Pair, author: protocol.Author) !Stored {
+fn store_settings(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    scope: protocol.WriteScope,
+    pairs: []const files.Pair,
+    author: protocol.Author,
+) !Stored {
     const layer = write_layer(scope);
     var has_mode = false;
     for (pairs) |pair| has_mode = has_mode or std.mem.eql(u8, pair.key, "mode");
     const path = runner.settings_files.of(layer) orelse {
-        return .{ .refused = .{ .kind = .unsupported, .text = "no settings file of this scope here" } };
+        return .{ .refused = .{
+            .kind = .unsupported,
+            .text = "no settings file of this scope here",
+        } };
     };
-    switch (try files.write_checked(arena, runner.io, std.Io.Dir.cwd(), path, pairs, try runner.layer_in_force(layer, path))) {
+    switch (try files.write_checked(
+        arena,
+        runner.io,
+        std.Io.Dir.cwd(),
+        path,
+        pairs,
+        try runner.layer_in_force(layer, path),
+    )) {
         .refused => |refusal| return .{ .refused = .{ .kind = .internal, .text = refusal } },
         .unchanged => {
             if (has_mode) try runner.policy.swap(&runner.settings.stack, true);
@@ -4069,7 +5043,8 @@ fn store_settings(runner: *Runner, arena: std.mem.Allocator, scope: protocol.Wri
     var seq = runner.writer.last_seq;
     for (pairs) |pair| {
         runner.settings_rev += 1;
-        seq = try runner.publish(.@"settings.updated", runner.turn_or_null(), null, author, protocol.SettingsUpdatedData{
+        seq = try runner.publish(.@"settings.updated", runner
+            .turn_or_null(), null, author, protocol.SettingsUpdatedData{
             .scope = scope,
             .key = pair.key,
             .value = raw_or_null(pair.value),

@@ -146,9 +146,19 @@ pub const SessionCatalog = struct {
             .path_env = inputs.path_env,
             .net_mode = inputs.net_mode,
             .allowlist = inputs.allowlist,
-            .rules = if (inputs.policy) |gate| .{ .context = gate, .decide = gate_net_rule } else null,
+            .rules = if (inputs.policy) |gate| .{
+                .context = gate,
+                .decide = gate_net_rule,
+            } else null,
         };
-        try session.store.init(.{ .gpa = gpa, .io = io, .root = inputs.grammar_root, .network = session.install.network(), .compiler = session.install.compiler(), .auto_download = inputs.auto_download });
+        try session.store.init(.{
+            .gpa = gpa,
+            .io = io,
+            .root = inputs.grammar_root,
+            .network = session.install.network(),
+            .compiler = session.install.compiler(),
+            .auto_download = inputs.auto_download,
+        });
         errdefer session.store.deinit();
         session.trees = .{ .io = io, .store = &session.store };
         errdefer session.trees.deinit();
@@ -157,7 +167,14 @@ pub const SessionCatalog = struct {
         session.disk = .{ .io = io, .root = session.root_dir };
         session.recalls = .init(gpa, tag[0..RecallStore.TAG_BYTES].*);
         errdefer session.recalls.deinit();
-        try session.servers.start(.{ .gpa = gpa, .io = io, .clock = inputs.clock, .guard = inputs.guard, .profile = inputs.profile, .env = inputs.env });
+        try session.servers.start(.{
+            .gpa = gpa,
+            .io = io,
+            .clock = inputs.clock,
+            .guard = inputs.guard,
+            .profile = inputs.profile,
+            .env = inputs.env,
+        });
         errdefer session.servers.deinit();
         session.client = .init(.{
             .gpa = gpa,
@@ -197,10 +214,24 @@ pub const SessionCatalog = struct {
         errdefer session.plugin_catalog.deinit();
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
-        const top = if (inputs.coordination) |coordination| try coordination.catalog(inner) else inner;
-        session.codemode = .{ .gpa = gpa, .io = io, .catalog = top, .gate = inputs.gate, .mode = inputs.stream_mode, .checks = inputs.checks, .log_dir = inputs.harness.spill.dir, .secrets = inputs.harness.spill.secrets, .workspace = .{ .io = io, .root = inputs.root } };
+        const top = if (inputs.coordination) |coordination|
+            try coordination.catalog(inner)
+        else
+            inner;
+        session.codemode = .{
+            .gpa = gpa,
+            .io = io,
+            .catalog = top,
+            .gate = inputs.gate,
+            .mode = inputs.stream_mode,
+            .checks = inputs.checks,
+            .log_dir = inputs.harness.spill.dir,
+            .secrets = inputs.harness.spill.secrets,
+            .workspace = .{ .io = io, .root = inputs.root },
+        };
         session.codemode.explore.finder = session.trees.finder();
-        if (inputs.coordination) |coordination| session.codemode.coordination = coordination.helpers();
+        if (inputs.coordination) |coordination|
+            session.codemode.coordination = coordination.helpers();
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
             session.codemode.prerun = session.policy_hooks.prerun();
@@ -251,7 +282,11 @@ pub const SessionCatalog = struct {
 
     /// The code tooling block of the files under `root` now; "" when no tool covers a type.
     /// The files are listed at the first call only; each call checks the tools again.
-    pub fn tooling_block(session: *SessionCatalog, arena: Allocator, root: []const u8) Allocator.Error![]const u8 {
+    pub fn tooling_block(
+        session: *SessionCatalog,
+        arena: Allocator,
+        root: []const u8,
+    ) Allocator.Error![]const u8 {
         const file_types = session.file_types orelse listed: {
             const kept = session.file_types_arena.allocator();
             const walked = try files.walk(arena, session.io, root);
@@ -301,7 +336,10 @@ pub const SessionCatalog = struct {
         const session: *SessionCatalog = @ptrCast(@alignCast(context));
         const file_types = session.file_types orelse &.{};
         const probe = session.probe.probe();
-        try session.agent_tools.retool(tooling.covers_any(file_types, probe, .lsp), tooling.covers_any(file_types, probe, .tree_sitter));
+        try session.agent_tools.retool(
+            tooling.covers_any(file_types, probe, .lsp),
+            tooling.covers_any(file_types, probe, .tree_sitter),
+        );
         return tooling.section(arena, file_types, probe);
     }
 };
@@ -353,7 +391,13 @@ const HarnessView = struct {
         return view.tools;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const view: *HarnessView = @ptrCast(@alignCast(context));
         const id = view.inner.start(name, args_json, structured, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -368,7 +412,12 @@ const HarnessView = struct {
         const view: *HarnessView = @ptrCast(@alignCast(context));
         if (@backingInt(id) & REFUSED_BIT != 0) return .{ .text = REFUSED_TEXT, .failed = true };
         const result = try view.inner.wait(@fromBackingInt(@intCast(@backingInt(id))), arena);
-        return .{ .text = result.text, .details_json = result.details_json, .failed = result.failed, .nav = result.nav };
+        return .{
+            .text = result.text,
+            .details_json = result.details_json,
+            .failed = result.failed,
+            .nav = result.nav,
+        };
     }
 };
 
@@ -405,7 +454,14 @@ const AgentTools = struct {
     /// Holds `codemode_text`.
     texts: std.heap.ArenaAllocator,
 
-    const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream, .folded = folded, .request = request };
+    const VTABLE: Tools.VTable = .{
+        .schemas = schemas_of,
+        .lane = lane,
+        .run = run,
+        .stream = stream,
+        .folded = folded,
+        .request = request,
+    };
 
     fn init(
         gpa: Allocator,
@@ -504,7 +560,10 @@ const AgentTools = struct {
 
     /// The harness schemas, the plugin tools of `entries`, the MCP schemas, then codemode's.
     /// The pin holds `PIN_TOOLS_MAX` tools at most: plugin tools past it are left out.
-    fn make_schemas(agent_tools: *AgentTools, entries: []const Registry.Entry) Allocator.Error!void {
+    fn make_schemas(
+        agent_tools: *AgentTools,
+        entries: []const Registry.Entry,
+    ) Allocator.Error!void {
         var next: std.heap.ArenaAllocator = .init(agent_tools.gpa);
         errdefer next.deinit();
         const arena = next.allocator();
@@ -513,10 +572,16 @@ const AgentTools = struct {
         const mcp_at = inner.len - agent_tools.mcp_count;
         const last = agent_tools.codemode.tools().schemas();
         const room = @as(usize, prompt.PIN_TOOLS_MAX) -| (inner.len + last.len);
-        var out: std.ArrayList(types.ToolSchema) = try .initCapacity(arena, inner.len + @min(entries.len, room) + last.len);
+        var out: std.ArrayList(types.ToolSchema) = try .initCapacity(
+            arena,
+            inner.len + @min(entries.len, room) + last.len,
+        );
         out.appendSliceAssumeCapacity(inner[0..mcp_at]);
         if (agent_tools.bash_preferred) for (out.items) |*schema| {
-            if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try arena.print("{s} {s}", .{ schema.description, description.BASH_PREFERENCE });
+            if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try arena.print(
+                "{s} {s}",
+                .{ schema.description, description.BASH_PREFERENCE },
+            );
         };
         var plugin_tools: usize = 0;
         for (entries) |entry| {
@@ -533,7 +598,8 @@ const AgentTools = struct {
         out.appendSliceAssumeCapacity(inner[mcp_at..]);
         out.appendSliceAssumeCapacity(last);
         assert(last.len == 1);
-        if (agent_tools.codemode_text.len > 0) out.items[out.items.len - 1].description = agent_tools.codemode_text;
+        if (agent_tools.codemode_text.len > 0)
+            out.items[out.items.len - 1].description = agent_tools.codemode_text;
         errdefer comptime unreachable;
         agent_tools.memory.deinit();
         agent_tools.memory = next;
@@ -563,7 +629,12 @@ const AgentTools = struct {
         return agent_tools.inner.lane(kind);
     }
 
-    fn run(context: *anyopaque, arena: Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {
+    fn run(
+        context: *anyopaque,
+        arena: Allocator,
+        call: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+    ) tools_module.Result {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
         if (std.meta.stringToEnum(OwnTool, call.name)) |own| switch (own) {
             .codemode => return agent_tools.codemode.tools().run(arena, call, stop),
@@ -571,7 +642,10 @@ const AgentTools = struct {
         if (agent_tools.host) |host| {
             // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
             if (Registry.split_tool_name(call.name) != null) {
-                const outcome = host.call_tool(arena, call.name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
+                const outcome = host.call_tool(arena, call.name, call.args_json) catch return .{
+                    .text = "out of memory",
+                    .is_error = true,
+                };
                 return .{ .text = outcome.text, .is_error = outcome.is_error };
             }
         }
@@ -632,9 +706,20 @@ const McpCatalog = struct {
         @memcpy(out_tools[0..inner_tools.len], inner_tools);
         for (remote, out_tools[inner_tools.len..]) |schema, *tool| {
             // A server's tool may change anything: it counts as an effect.
-            tool.* = .{ .name = schema.name, .description = schema.description, .schema_json = schema.schema, .effect = .process };
+            tool.* = .{
+                .name = schema.name,
+                .description = schema.description,
+                .schema_json = schema.schema,
+                .effect = .process,
+            };
         }
-        var out: McpCatalog = .{ .gpa = gpa, .inner = inner, .set = set, .tools = out_tools, .slots = undefined };
+        var out: McpCatalog = .{
+            .gpa = gpa,
+            .inner = inner,
+            .set = set,
+            .tools = out_tools,
+            .slots = undefined,
+        };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
     }
@@ -654,7 +739,13 @@ const McpCatalog = struct {
         return mcp_catalog.tools;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const mcp_catalog: *McpCatalog = @ptrCast(@alignCast(context));
         if (!mcp.names.is_mcp(name)) {
             const id = try mcp_catalog.inner.start(name, args_json, structured, stop);
@@ -664,7 +755,11 @@ const McpCatalog = struct {
         for (&mcp_catalog.slots, 0..) |*slot, index| {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
-            const ran = mcp_catalog.set.tools().run(slot.memory.allocator(), .{ .id = "", .name = name, .args_json = args_json }, stop);
+            const ran = mcp_catalog.set.tools().run(
+                slot.memory.allocator(),
+                .{ .id = "", .name = name, .args_json = args_json },
+                stop,
+            );
             slot.result = .{ .text = ran.text, .failed = ran.is_error };
             slot.used = true;
             return @fromBackingInt(MCP_BIT | @as(u32, @intCast(index)));
@@ -716,7 +811,14 @@ const PluginCatalog = struct {
     const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
     fn init(gpa: Allocator, inner: Catalog, mcp_count: u32, host: ?*Host) PluginCatalog {
-        var out: PluginCatalog = .{ .gpa = gpa, .inner = inner, .mcp_count = mcp_count, .host = host, .memory = .init(gpa), .slots = undefined };
+        var out: PluginCatalog = .{
+            .gpa = gpa,
+            .inner = inner,
+            .mcp_count = mcp_count,
+            .host = host,
+            .memory = .init(gpa),
+            .slots = undefined,
+        };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
     }
@@ -757,7 +859,10 @@ const PluginCatalog = struct {
             if (entry.descriptor != .tool) continue;
             const tool = entry.descriptor.tool;
             out.appendAssumeCapacity(.{
-                .name = try arena.print("{s}{s}{s}{s}", .{ Registry.TOOL_PREFIX, entry.plugin, Registry.SEPARATOR, tool.id }),
+                .name = try arena.print(
+                    "{s}{s}{s}{s}",
+                    .{ Registry.TOOL_PREFIX, entry.plugin, Registry.SEPARATOR, tool.id },
+                ),
                 .description = try arena.dupe(u8, tool.description),
                 .schema_json = try arena.dupe(u8, tool.input_schema),
                 // A plugin tool is not read-only: it counts as an effect.
@@ -771,9 +876,20 @@ const PluginCatalog = struct {
         return out.items;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
-        const host = plugin_catalog.host orelse return plugin_catalog.inner.start(name, args_json, structured, stop);
+        const host = plugin_catalog.host orelse return plugin_catalog.inner.start(
+            name,
+            args_json,
+            structured,
+            stop,
+        );
         if (Registry.split_tool_name(name) == null) {
             const id = try plugin_catalog.inner.start(name, args_json, structured, stop);
             assert(@backingInt(id) & PLUGIN_BIT == 0);
@@ -818,7 +934,11 @@ const PolicyHooks = struct {
         return .{ .context = hooks, .layered = layered };
     }
 
-    fn prerun_check(context: *anyopaque, arena: Allocator, calls: []const prerun_module.LiteralCall) Allocator.Error![]const u8 {
+    fn prerun_check(
+        context: *anyopaque,
+        arena: Allocator,
+        calls: []const prerun_module.LiteralCall,
+    ) Allocator.Error![]const u8 {
         const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
         return hooks.gate.prerun(arena, calls, CALL_ID);
     }
@@ -851,7 +971,14 @@ const testing = std.testing;
 test "session catalog: each catalog layer marks its call ids with its own bit" {
     // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
     // view: a shared bit sends one layer's call to another layer's slots.
-    const bits = [_]u32{ scout_tool.SCOUT_BIT, HarnessView.REFUSED_BIT, MCP_BIT, PLUGIN_BIT, lsp_tool.LSP_BIT, @import("../workers/tools.zig").COORD_BIT };
+    const bits = [_]u32{
+        scout_tool.SCOUT_BIT,
+        HarnessView.REFUSED_BIT,
+        MCP_BIT,
+        PLUGIN_BIT,
+        lsp_tool.LSP_BIT,
+        @import("../workers/tools.zig").COORD_BIT,
+    };
     var seen: u32 = 0;
     for (bits) |bit| {
         try testing.expect(std.math.isPowerOfTwo(bit));
@@ -870,7 +997,12 @@ const EchoCatalog = struct {
 
     const TOOLS = [_]Tool{
         .{ .name = "mcp__notes__list", .description = "", .schema_json = "{}", .effect = .process },
-        .{ .name = "mcp__files__write", .description = "", .schema_json = "{}", .effect = .process },
+        .{
+            .name = "mcp__files__write",
+            .description = "",
+            .schema_json = "{}",
+            .effect = .process,
+        },
         .{ .name = "mcp__web__fetch", .description = "", .schema_json = "{}", .effect = .process },
     };
     const VTABLE: Catalog.VTable = .{ .list = echo_list, .start = echo_start, .wait = echo_wait };
@@ -883,10 +1015,19 @@ const EchoCatalog = struct {
         return &TOOLS;
     }
 
-    fn echo_start(context: *anyopaque, name: []const u8, args_json: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn echo_start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        _: bool,
+        _: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const echo: *EchoCatalog = @ptrCast(@alignCast(context));
         if (echo.count == PENDING_MAX) return error.OutOfMemory;
-        echo.results[echo.count] = try echo.arena.allocator().print("ran {s} {s}", .{ name, args_json });
+        echo.results[echo.count] = try echo.arena.allocator().print(
+            "ran {s} {s}",
+            .{ name, args_json },
+        );
         echo.count += 1;
         return @fromBackingInt(echo.count - 1);
     }
@@ -899,25 +1040,60 @@ const EchoCatalog = struct {
 
 test "session catalog: a grammar download host meets the session's net policy rules" {
     var clock: FakeClock = .{ .wall = 5 };
-    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"net raw.githubusercontent.com:*\"},{\"allow\":\"net mirror.example:443\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"net raw.githubusercontent.com:*\"}," ++
+            "{\"allow\":\"net mirror.example:443\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     // A deny rule refuses the default download host, though the default list allows it.
-    try testing.expectEqual(@as(net.RuleDecision, .deny), gate_net_rule(&gate, "raw.githubusercontent.com", 443));
+    try testing.expectEqual(
+        @as(net.RuleDecision, .deny),
+        gate_net_rule(&gate, "raw.githubusercontent.com", 443),
+    );
     var list: net.Allowlist = try .init_default(testing.allocator);
     defer list.deinit(testing.allocator);
-    var install: InstallTools = .{ .gpa = testing.allocator, .io = testing.io, .clock = clock.clock(), .guard = .{ .kind = .passthrough, .available = false }, .profile = null, .env = &.{}, .path_env = "", .allowlist = &list, .rules = .{ .context = &gate, .decide = gate_net_rule } };
+    var install: InstallTools = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .env = &.{},
+        .path_env = "",
+        .allowlist = &list,
+        .rules = .{ .context = &gate, .decide = gate_net_rule },
+    };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try install.refusal(arena_state.allocator(), "https://raw.githubusercontent.com/o/r/v/src/parser.c")).?);
+    try testing.expectEqualStrings(
+        "ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.",
+        (try install.refusal(
+            arena_state.allocator(),
+            "https://raw.githubusercontent.com/o/r/v/src/parser.c",
+        )).?,
+    );
     // An allow rule decides; no rule leaves the mode preset, which is no rule.
-    try testing.expectEqual(@as(net.RuleDecision, .allow), gate_net_rule(&gate, "mirror.example", 443));
-    try testing.expectEqual(@as(net.RuleDecision, null), gate_net_rule(&gate, "other.example", 443));
+    try testing.expectEqual(
+        @as(net.RuleDecision, .allow),
+        gate_net_rule(&gate, "mirror.example", 443),
+    );
+    try testing.expectEqual(
+        @as(net.RuleDecision, null),
+        gate_net_rule(&gate, "other.example", 443),
+    );
 }
 
 test "session catalog: MCP calls in a codemode script pass the policy gate on their final arguments" {
     var clock: FakeClock = .{ .wall = 5 };
-    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp notes/*\"},{\"ask\":\"mcp files/write\"},{\"deny\":\"mcp web/*\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"mcp notes/*\"},{\"ask\":\"mcp files/write\"}," ++
+            "{\"deny\":\"mcp web/*\",\"why\":\"no web tools\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
@@ -936,9 +1112,21 @@ test "session catalog: MCP calls in a codemode script pass the policy gate on th
     const Case = struct { code: []const u8, failed: bool, part: []const u8 };
     const cases = [_]Case{
         // The script builds the arguments; the gate and the server see the same JSON.
-        .{ .code = "local n = 2; return tools.mcp__notes__list{limit=n}", .failed = false, .part = "ran mcp__notes__list {\"limit\":2}" },
-        .{ .code = "local p = \"a\" .. \".txt\"; return tools.mcp__files__write{path=p}", .failed = true, .part = "Blocked: the policy asks before mcp__files__write a.txt" },
-        .{ .code = "return tools.mcp__web__fetch{url=\"https://a\"}", .failed = true, .part = "no web tools" },
+        .{
+            .code = "local n = 2; return tools.mcp__notes__list{limit=n}",
+            .failed = false,
+            .part = "ran mcp__notes__list {\"limit\":2}",
+        },
+        .{
+            .code = "local p = \"a\" .. \".txt\"; return tools.mcp__files__write{path=p}",
+            .failed = true,
+            .part = "Blocked: the policy asks before mcp__files__write a.txt",
+        },
+        .{
+            .code = "return tools.mcp__web__fetch{url=\"https://a\"}",
+            .failed = true,
+            .part = "no web tools",
+        },
     };
     for (cases) |case| {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
@@ -956,7 +1144,9 @@ test "session catalog: MCP calls in a codemode script pass the policy gate on th
     // Only the allowed call reached the catalog.
     try testing.expectEqual(@as(u32, 1), echo.count);
 }
-const PLUGIN_MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+const PLUGIN_MANIFEST =
+    "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\"" ++
+    ",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 /// Three tools; each call answers with its operation and its arguments.
 const PLUGIN_ENTRY =
     \\return function(operation, input)
@@ -979,7 +1169,10 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     const arena = arena_state.allocator();
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, "source");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST },
+    );
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
     var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
@@ -993,12 +1186,22 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     try host.reload(arena, null);
 
     var clock: FakeClock = .{ .wall = 5 };
-    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"}," ++
+            "{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var plugins: PluginCatalog = .init(testing.allocator, echo.catalog(), EchoCatalog.TOOLS.len, &host);
+    var plugins: PluginCatalog = .init(
+        testing.allocator,
+        echo.catalog(),
+        EchoCatalog.TOOLS.len,
+        &host,
+    );
     defer plugins.deinit();
     var tool: AgentTool = .{
         .gpa = testing.allocator,
@@ -1011,13 +1214,33 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     const Case = struct { code: []const u8, failed: bool, part: []const u8, absent: []const u8 };
     const cases = [_]Case{
         // Allow: the script builds the arguments; the gate and the plugin see the same JSON.
-        .{ .code = "local n = \"A\" .. \"da\"; return tools.plugin__demo__greet{name=n}", .failed = false, .part = "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}", .absent = "Blocked" },
+        .{
+            .code = "local n = \"A\" .. \"da\"; return tools.plugin__demo__greet{name=n}",
+            .failed = false,
+            .part = "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}",
+            .absent = "Blocked",
+        },
         // Ask: a script cannot ask, so the call is blocked before it runs.
-        .{ .code = "local p = \"a\" .. \".txt\"; return tools.plugin__demo__write{path=p}", .failed = true, .part = "Blocked: the policy asks before plugin__demo__write", .absent = "tool.write" },
+        .{
+            .code = "local p = \"a\" .. \".txt\"; return tools.plugin__demo__write{path=p}",
+            .failed = true,
+            .part = "Blocked: the policy asks before plugin__demo__write",
+            .absent = "tool.write",
+        },
         // Deny: the rule's reason, and the plugin does not run.
-        .{ .code = "return tools.plugin__demo__fetch{url=\"https://a\"}", .failed = true, .part = "no web tools", .absent = "tool.fetch" },
+        .{
+            .code = "return tools.plugin__demo__fetch{url=\"https://a\"}",
+            .failed = true,
+            .part = "no web tools",
+            .absent = "tool.fetch",
+        },
         // An inner tool still goes to the inner catalog.
-        .{ .code = "return tools.mcp__notes__list{limit=2}", .failed = false, .part = "ran mcp__notes__list {\"limit\":2}", .absent = "Blocked" },
+        .{
+            .code = "return tools.mcp__notes__list{limit=2}",
+            .failed = false,
+            .part = "ran mcp__notes__list {\"limit\":2}",
+            .absent = "Blocked",
+        },
     };
     for (cases) |case| {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
@@ -1027,8 +1250,13 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
             &stop,
         );
         try testing.expectEqual(case.failed, result.is_error);
-        if (std.mem.find(u8, result.text, case.part) == null or std.mem.find(u8, result.text, case.absent) != null) {
-            std.debug.print("expected \"{s}\" and no \"{s}\" in:\n{s}\n", .{ case.part, case.absent, result.text });
+        if (std.mem.find(u8, result.text, case.part) == null or
+            std.mem.find(u8, result.text, case.absent) != null)
+        {
+            std.debug.print(
+                "expected \"{s}\" and no \"{s}\" in:\n{s}\n",
+                .{ case.part, case.absent, result.text },
+            );
             return error.TestUnexpectedResult;
         }
     }
@@ -1045,7 +1273,10 @@ test "session catalog: the plugin tool list follows a reload" {
     const arena = arena_state.allocator();
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, "source");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST },
+    );
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
     var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
@@ -1056,7 +1287,12 @@ test "session catalog: the plugin tool list follows a reload" {
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
     // The first echo tool stands for a harness tool; the other two are MCP tools.
-    var plugins: PluginCatalog = .init(testing.allocator, echo.catalog(), EchoCatalog.TOOLS.len - 1, &host);
+    var plugins: PluginCatalog = .init(
+        testing.allocator,
+        echo.catalog(),
+        EchoCatalog.TOOLS.len - 1,
+        &host,
+    );
     defer plugins.deinit();
     const catalog = plugins.catalog();
     try testing.expectEqual(EchoCatalog.TOOLS.len, catalog.list().len);
@@ -1082,14 +1318,20 @@ test "session catalog: tool order: the codemode catalog lists harness, then plug
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
     // The first echo tool stands for a harness tool; the other two are MCP tools.
-    var plugins: PluginCatalog = .init(testing.allocator, echo.catalog(), EchoCatalog.TOOLS.len - 1, host);
+    var plugins: PluginCatalog = .init(
+        testing.allocator,
+        echo.catalog(),
+        EchoCatalog.TOOLS.len - 1,
+        host,
+    );
     defer plugins.deinit();
     var names: std.ArrayList(u8) = .empty;
     for (plugins.catalog().list()) |tool| {
         try names.appendSlice(arena, tool.name);
         try names.append(arena, ' ');
     }
-    try testing.expectEqualStrings("mcp__notes__list plugin__demo__greet plugin__demo__write plugin__demo__fetch mcp__files__write mcp__web__fetch ", names.items);
+    try testing.expectEqualStrings("mcp__notes__list plugin__demo__greet plugin__demo__write " ++
+        "plugin__demo__fetch mcp__files__write mcp__web__fetch ", names.items);
 }
 
 test "session catalog: tool order: the model's tools are harness, then plugin, then MCP, then codemode" {
@@ -1111,20 +1353,32 @@ test "session catalog: tool order: the model's tools are harness, then plugin, t
     defer codemode.deinit();
     var set: mcp.tools.Set = .{
         .inner = Tools.none,
-        .schemas = &.{ .{ .name = "read", .description = "", .schema = "{}" }, .{ .name = "mcp__notes__list", .description = "", .schema = "{}" } },
-        .entries = &.{.{ .name = "mcp__notes__list", .remote = "list", .server = "notes", .client = undefined }},
+        .schemas = &.{
+            .{ .name = "read", .description = "", .schema = "{}" },
+            .{ .name = "mcp__notes__list", .description = "", .schema = "{}" },
+        },
+        .entries = &.{.{
+            .name = "mcp__notes__list",
+            .remote = "list",
+            .server = "notes",
+            .client = undefined,
+        }},
         .refused = &.{},
     };
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, host);
     defer agent_tools.deinit(testing.allocator);
-    try testing.expectEqualStrings("read plugin__demo__greet plugin__demo__write plugin__demo__fetch mcp__notes__list codemode ", try schema_names(arena, agent_tools.tools().schemas()));
+    try testing.expectEqualStrings("read plugin__demo__greet plugin__demo__write plugin__demo__f" ++
+        "etch mcp__notes__list codemode ", try schema_names(arena, agent_tools.tools().schemas()));
 }
 
 /// A host with the demo plugin installed, trusted, enabled and published.
 fn demo_host(tmp: *std.testing.TmpDir, arena: Allocator) !*Host {
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, "source");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST },
+    );
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
     const host = try arena.create(Host);
     host.* = try .init(testing.allocator, testing.io, .{
@@ -1158,7 +1412,10 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     const arena = arena_state.allocator();
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, "source");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST },
+    );
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
     var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
@@ -1168,7 +1425,12 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     defer host.deinit();
 
     var clock: FakeClock = .{ .wall = 5 };
-    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"}," ++
+            "{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
@@ -1180,7 +1442,12 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
         .gate = gate.agent_gate(),
     };
     defer codemode.deinit();
-    var no_mcp: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{}, .entries = &.{}, .refused = &.{} };
+    var no_mcp: mcp.tools.Set = .{
+        .inner = Tools.none,
+        .schemas = &.{},
+        .entries = &.{},
+        .refused = &.{},
+    };
     var agent_tools: AgentTools = try .init(testing.allocator, &no_mcp, &codemode, &host);
     defer agent_tools.deinit(testing.allocator);
     const tools = agent_tools.tools();
@@ -1191,18 +1458,36 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try host.set(arena, "demo", .trust, null);
     try host.set(arena, "demo", .enable, null);
     try host.reload(arena, null);
-    try testing.expectEqualStrings("plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode ", try schema_names(arena, tools.schemas()));
+    try testing.expectEqualStrings(
+        "plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode ",
+        try schema_names(arena, tools.schemas()),
+    );
 
     var stop: std.atomic.Value(bool) = .init(false);
     const agent_gate = gate.agent_gate();
     // Allow: the call runs with the arguments the gate checked.
-    const greet: tools_module.Call = .{ .id = "d1", .name = "plugin__demo__greet", .args_json = "{\"name\":\"Ada\"}" };
-    try testing.expect(agent_gate.check(.{ .id = greet.id, .name = greet.name, .args = greet.args_json }) == .allow);
+    const greet: tools_module.Call = .{
+        .id = "d1",
+        .name = "plugin__demo__greet",
+        .args_json = "{\"name\":\"Ada\"}",
+    };
+    try testing.expect(agent_gate.check(.{
+        .id = greet.id,
+        .name = greet.name,
+        .args = greet.args_json,
+    }) == .allow);
     const ran = tools.run(arena, greet, &stop);
     try testing.expect(!ran.is_error);
-    try testing.expectEqualStrings("{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}", ran.text);
+    try testing.expectEqualStrings(
+        "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}",
+        ran.text,
+    );
     // Ask: the approval names the action mcp demo/write.
-    const asked = agent_gate.check(.{ .id = "d2", .name = "plugin__demo__write", .args = "{\"path\":\"a.txt\"}" });
+    const asked = agent_gate.check(.{
+        .id = "d2",
+        .name = "plugin__demo__write",
+        .args = "{\"path\":\"a.txt\"}",
+    });
     try testing.expectEqualStrings("mcp demo/write\x00", asked.ask.asked);
     // Deny: the rule's reason.
     const denied = agent_gate.check(.{ .id = "d3", .name = "plugin__demo__fetch", .args = "{}" });
@@ -1229,7 +1514,11 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
         \\{"codemode": ["zig build check -> check{}", "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}"]}
     });
     var with_lines = options;
-    with_lines.project_lines = try description.project_lines(arena, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+    with_lines.project_lines = try description.project_lines(
+        arena,
+        testing.io,
+        try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    );
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
     var codemode: AgentTool = .{
@@ -1238,7 +1527,11 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
         .catalog = echo.catalog(),
     };
     defer codemode.deinit();
-    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{ .name = "bash", .description = "Runs a command.", .schema = "{}" }}, .entries = &.{}, .refused = &.{} };
+    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{
+        .name = "bash",
+        .description = "Runs a command.",
+        .schema = "{}",
+    }}, .entries = &.{}, .refused = &.{} };
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
     defer agent_tools.deinit(testing.allocator);
     try testing.expectEqualStrings(
@@ -1248,33 +1541,52 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
     try agent_tools.describe(with_lines);
     const sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings("bash codemode ", try schema_names(arena, sent));
-    try testing.expectEqualStrings(if (options.preferred) "Runs a command. " ++ description.BASH_PREFERENCE else "Runs a command.", sent[0].description);
+    try testing.expectEqualStrings(if (options.preferred) "Runs a command. " ++
+        description.BASH_PREFERENCE else "Runs a command.", sent[0].description);
     try testing.expectEqualStrings(expected, sent[1].description);
 }
 
 test "session catalog: the codemode description of the main form equals the testdata" {
-    try expect_described(.{ .form = .main, .tree_sitter = true }, @embedFile("../codemode/testdata/description_main.txt"));
+    try expect_described(
+        .{ .form = .main, .tree_sitter = true },
+        @embedFile("../codemode/testdata/description_main.txt"),
+    );
 }
 
 test "session catalog: the codemode description of the supervisor form equals the main testdata" {
-    try expect_described(.{ .form = .supervisor, .tree_sitter = true }, @embedFile("../codemode/testdata/description_main.txt"));
+    try expect_described(
+        .{ .form = .supervisor, .tree_sitter = true },
+        @embedFile("../codemode/testdata/description_main.txt"),
+    );
 }
 
 test "session catalog: the codemode description of a worker that files a report equals the testdata" {
-    try expect_described(.{ .form = .worker, .tree_sitter = true, .report = true }, @embedFile("../codemode/testdata/description_worker.txt"));
+    try expect_described(
+        .{ .form = .worker, .tree_sitter = true, .report = true },
+        @embedFile("../codemode/testdata/description_worker.txt"),
+    );
 }
 
 test "session catalog: the codemode description of a worker with no report equals the oracle testdata" {
-    try expect_described(.{ .form = .worker, .tree_sitter = true }, @embedFile("../codemode/testdata/description_oracle.txt"));
+    try expect_described(
+        .{ .form = .worker, .tree_sitter = true },
+        @embedFile("../codemode/testdata/description_oracle.txt"),
+    );
 }
 
 test "session catalog: the codemode description of the oracle form equals the testdata" {
-    try expect_described(.{ .form = .oracle, .tree_sitter = true }, @embedFile("../codemode/testdata/description_oracle.txt"));
+    try expect_described(
+        .{ .form = .oracle, .tree_sitter = true },
+        @embedFile("../codemode/testdata/description_oracle.txt"),
+    );
 }
 
 test "session catalog: the preference off leaves bash's description and drops codemode's first line" {
     const main = @embedFile("../codemode/testdata/description_main.txt");
-    try expect_described(.{ .form = .main, .preferred = false, .tree_sitter = true }, main[std.mem.findScalar(u8, main, '\n').? + 1 ..]);
+    try expect_described(
+        .{ .form = .main, .preferred = false, .tree_sitter = true },
+        main[std.mem.findScalar(u8, main, '\n').? + 1 ..],
+    );
 }
 
 test "session catalog: a settings change of the preference and a tooling change rebuild the descriptions" {
@@ -1287,7 +1599,11 @@ test "session catalog: a settings change of the preference and a tooling change 
         .catalog = echo.catalog(),
     };
     defer codemode.deinit();
-    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{ .name = "bash", .description = "Runs a command.", .schema = "{}" }}, .entries = &.{}, .refused = &.{} };
+    var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{
+        .name = "bash",
+        .description = "Runs a command.",
+        .schema = "{}",
+    }}, .entries = &.{}, .refused = &.{} };
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
     defer agent_tools.deinit(testing.allocator);
     // Not described yet: a retool and a preference change keep codemode's own text.
@@ -1299,18 +1615,24 @@ test "session catalog: a settings change of the preference and a tooling change 
     );
     agent_tools.preferred_next.store(0, .release);
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true });
-    const without_lines = try std.mem.replaceOwned(u8, testing.allocator, main, "\nShell to codemode in this project:\n  zig build check -> check{}\n  rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}", "");
+    const without_lines = try std.mem.replaceOwned(u8, testing.allocator, main, "\nShell to " ++
+        "codemode in this project:\n  zig build check -> check{}\n  rg PATTERN src -> " ++
+        "tools.grep{pattern=\"PATTERN\",path=\"src\"}", "");
     defer testing.allocator.free(without_lines);
     try testing.expectEqualStrings(without_lines, agent_tools.tools().schemas()[1].description);
     // The preference off: the next schema read drops the head and bash's line.
     agent_tools.set_preferred(false);
     var sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings("Runs a command.", sent[0].description);
-    try testing.expectEqualStrings(without_lines[std.mem.findScalar(u8, without_lines, '\n').? + 1 ..], sent[1].description);
+    try testing.expectEqualStrings(
+        without_lines[std.mem.findScalar(u8, without_lines, '\n').? + 1 ..],
+        sent[1].description,
+    );
     // On again: both come back.
     agent_tools.set_preferred(true);
     sent = agent_tools.tools().schemas();
-    try testing.expectEqualStrings("Runs a command. " ++ description.BASH_PREFERENCE, sent[0].description);
+    try testing.expectEqualStrings("Runs a command. " ++
+        description.BASH_PREFERENCE, sent[0].description);
     try testing.expectEqualStrings(without_lines, sent[1].description);
     // The tooling: no grammar covers a type now, an LSP server does.
     try agent_tools.retool(true, false);
@@ -1320,30 +1642,53 @@ test "session catalog: a settings change of the preference and a tooling change 
     // The tools mode codemode: the head leaves out the direct-call clause; all brings it back.
     agent_tools.set_tools_only(true);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++ description.PREFERENCE_TAIL ++ "\n"));
+    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
+        description.PREFERENCE_TAIL ++ "\n"));
     try testing.expect(std.mem.find(u8, sent[1].description, description.DIRECT_CLAUSE) == null);
     agent_tools.set_tools_only(false);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++ description.DIRECT_CLAUSE));
+    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
+        description.DIRECT_CLAUSE));
 }
 
 test "session catalog: every native tool is a fields tool; another tool is not" {
     const Native = struct {
-        const LISTED = harness_catalog.TOOLS ++ [_]harness_catalog.Tool{.{ .name = "mcp__notes__list", .description = "", .schema_json = "{}", .effect = .process }};
+        const LISTED = harness_catalog.TOOLS ++ [_]harness_catalog.Tool{.{
+            .name = "mcp__notes__list",
+            .description = "",
+            .schema_json = "{}",
+            .effect = .process,
+        }};
         fn list(_: *anyopaque) []const harness_catalog.Tool {
             return &LISTED;
         }
-        fn start(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *const std.atomic.Value(bool)) harness_catalog.StartError!harness_catalog.CallId {
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: bool,
+            _: *const std.atomic.Value(bool),
+        ) harness_catalog.StartError!harness_catalog.CallId {
             return error.UnknownTool;
         }
-        fn wait(_: *anyopaque, _: harness_catalog.CallId, _: Allocator) error{OutOfMemory}!harness_catalog.Result {
+        fn wait(
+            _: *anyopaque,
+            _: harness_catalog.CallId,
+            _: Allocator,
+        ) error{OutOfMemory}!harness_catalog.Result {
             return .{ .text = "" };
         }
     };
     var context: u8 = 0;
-    var view: HarnessView = try .init(testing.allocator, .{ .context = &context, .vtable = &.{ .list = Native.list, .start = Native.start, .wait = Native.wait } });
+    var view: HarnessView = try .init(testing.allocator, .{
+        .context = &context,
+        .vtable = &.{ .list = Native.list, .start = Native.start, .wait = Native.wait },
+    });
     defer view.deinit(testing.allocator);
-    for (view.tools) |tool| try testing.expectEqual(harness_catalog.kind_of(tool.name) != null, tool.strict);
+    for (view.tools) |tool| try testing.expectEqual(
+        harness_catalog.kind_of(tool.name) != null,
+        tool.strict,
+    );
     try testing.expect(view.tools[0].strict);
     try testing.expect(!view.tools[view.tools.len - 1].strict);
 }

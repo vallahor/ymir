@@ -37,11 +37,15 @@ pub const REMEMBER_MS: i64 = 90 * 24 * 3600 * 1000;
 pub const REMEMBER_PREFIX = "remember:";
 
 pub const STOPPED = "The user stopped the run before answering.";
-pub const DISMISSED = "The user dismissed the questions without answering. Do not ask again right away: go on with what you can, or say what you need.";
-pub const TIMED_OUT = "The user did not answer within 24 h; the card closed. Go on with what you can, or say what you need.";
+pub const DISMISSED = "The user dismissed the questions without answering. Do not ask again " ++
+    "right away: go on with what you can, or say what you need.";
+pub const TIMED_OUT = "The user did not answer within 24 h; the card closed. Go on with what " ++
+    "you can, or say what you need.";
 pub const BUSY = "ask_user: another question card is open; wait for its answer.";
-pub const UNREADABLE = "ask_user: the questions could not be read (each needs question and options or a kind)";
-pub const NO_CARD = "ask_user: this run has no user card; a worker asks its parent: msg{call=true, text=...}";
+pub const UNREADABLE =
+    "ask_user: the questions could not be read (each needs question and options or a kind)";
+pub const NO_CARD =
+    "ask_user: this run has no user card; a worker asks its parent: msg{call=true, text=...}";
 pub const DELEGATED = "(left to you: choose, and say what you chose and why)";
 
 pub const State = enum {
@@ -89,7 +93,13 @@ pub const Card = struct {
 
     /// The call's side: posts `questions_json` and waits for the answer, a stop or
     /// `wait_ms_max`.
-    pub fn ask(card: *Card, arena: Allocator, questions_json: []const u8, stop: *const std.atomic.Value(bool), wait_ms_max: i64) Allocator.Error!Outcome {
+    pub fn ask(
+        card: *Card,
+        arena: Allocator,
+        questions_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+        wait_ms_max: i64,
+    ) Allocator.Error!Outcome {
         assert(questions_json.len <= QUESTIONS_BYTES_MAX);
         assert(wait_ms_max >= 0);
         if (stop.load(.acquire)) return .stopped;
@@ -213,9 +223,15 @@ pub fn read_question(arena: Allocator, value: std.json.Value) Allocator.Error!?Q
     if (text.len == 0) return null;
     const kind_value = object.get("kind");
     const has_kind = kind_value != null and kind_value.? == .string;
-    const options: []const std.json.Value = if (object.get("options")) |list| (if (list == .array) list.array.items else &.{}) else &.{};
+    const options: []const std.json.Value = if (object.get("options")) |list| (if (list == .array)
+        list.array.items
+    else
+        &.{}) else &.{};
     if (!has_kind and options.len == 0) return null;
-    var kind: Kind = if (has_kind) std.meta.stringToEnum(Kind, kind_value.?.string) orelse .choice else .choice;
+    var kind: Kind = if (has_kind)
+        std.meta.stringToEnum(Kind, kind_value.?.string) orelse .choice
+    else
+        .choice;
     const multi = bool_of(object.get("multi"));
     const count = @min(options.len, OPTIONS_MAX);
     var labels: std.ArrayList([]const u8) = try .initCapacity(arena, @max(count, 2));
@@ -228,7 +244,8 @@ pub fn read_question(arena: Allocator, value: std.json.Value) Allocator.Error!?Q
             .string => |plain| plain,
             else => "",
         };
-        const pick = option == .object and bool_of(option.object.get("recommended")) and (multi or !picked_one);
+        const pick = option == .object and bool_of(option.object.get("recommended")) and (multi or
+            !picked_one);
         picked_one = picked_one or pick;
         labels.appendAssumeCapacity(std.mem.trim(u8, label, " \t\r\n"));
         recommended.appendAssumeCapacity(pick);
@@ -263,8 +280,17 @@ pub const Reply = struct {
 };
 
 /// The model's text of an answer value; null: the value does not answer each question.
-pub fn reply_of(arena: Allocator, questions: []const Question, answer_json: []const u8) Allocator.Error!?Reply {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, answer_json, .{}) catch |err| switch (err) {
+pub fn reply_of(
+    arena: Allocator,
+    questions: []const Question,
+    answer_json: []const u8,
+) Allocator.Error!?Reply {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        answer_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -304,7 +330,11 @@ fn write_field(w: *std.Io.Writer, prefix: []const u8, text: []const u8) std.Io.W
 }
 
 /// The user's own text, else the picked labels (", " between; a rank " > "), else a number.
-fn answer_text(arena: Allocator, question: Question, fields: std.json.ObjectMap) Allocator.Error![]const u8 {
+fn answer_text(
+    arena: Allocator,
+    question: Question,
+    fields: std.json.ObjectMap,
+) Allocator.Error![]const u8 {
     const typed = std.mem.trim(u8, string_of(fields.get("text")), " \t\r\n");
     if (typed.len > 0) return typed;
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -341,7 +371,8 @@ fn answer_text(arena: Allocator, question: Question, fields: std.json.ObjectMap)
                 recommended = recommended or question.recommended[index];
                 count += 1;
             }
-            if (recommended and count == 1) w.writeAll(" (your recommendation)") catch return error.OutOfMemory;
+            if (recommended and
+                count == 1) w.writeAll(" (your recommendation)") catch return error.OutOfMemory;
         },
     }
     return out.written();
@@ -393,15 +424,31 @@ pub const Place = struct {
 
 /// ask_user{questions}: the remembered answers first; the other questions go on one card and
 /// the call waits for the user's answer.
-pub fn ask_user(arena: Allocator, place: Place, args_json: []const u8, stop: *const std.atomic.Value(bool)) Allocator.Error!catalog_module.Result {
-    const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+pub fn ask_user(
+    arena: Allocator,
+    place: Place,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const args = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .text = "ask_user: arguments are not JSON", .failed = true },
     };
-    const list = questions_of(args) orelse return .{ .text = "ask_user: no questions", .failed = true };
-    if (list.len > QUESTIONS_MAX) return .{ .text = "ask_user: at most 20 questions on one card", .failed = true };
+    const list = questions_of(args) orelse return .{
+        .text = "ask_user: no questions",
+        .failed = true,
+    };
+    if (list.len > QUESTIONS_MAX)
+        return .{ .text = "ask_user: at most 20 questions on one card", .failed = true };
     var questions: std.ArrayList(Question) = try .initCapacity(arena, list.len);
-    for (list) |value| questions.appendAssumeCapacity(try read_question(arena, value) orelse return .{ .text = UNREADABLE, .failed = true });
+    for (list) |value| questions.appendAssumeCapacity(
+        try read_question(arena, value) orelse return .{ .text = UNREADABLE, .failed = true },
+    );
     // The user answered these in the backlog already: no card asks them again.
     var known: std.Io.Writer.Allocating = .init(arena);
     var asked_values: std.ArrayList(std.json.Value) = try .initCapacity(arena, list.len);
@@ -409,13 +456,21 @@ pub fn ask_user(arena: Allocator, place: Place, args_json: []const u8, stop: *co
     for (questions.items, list) |question, value| {
         if (try backlog_answer(arena, place, question.text)) |item| {
             write_field(&known.writer, "Q: ", question.text) catch return error.OutOfMemory;
-            write_field(&known.writer, "A: ", try answered_text(arena, item)) catch return error.OutOfMemory;
+            write_field(
+                &known.writer,
+                "A: ",
+                try answered_text(arena, item),
+            ) catch return error.OutOfMemory;
             continue;
         }
         asked_values.appendAssumeCapacity(value);
         asked.appendAssumeCapacity(question);
     }
-    if (asked.items.len == 0) return .{ .text = try std.mem.concat(arena, u8, &.{ "The user answered:\n", known.written() }) };
+    if (asked.items.len == 0) return .{ .text = try std.mem.concat(
+        arena,
+        u8,
+        &.{ "The user answered:\n", known.written() },
+    ) };
     const card = place.card orelse return .{ .text = NO_CARD, .failed = true };
     if (stop.load(.acquire)) return .{ .text = STOPPED, .failed = true };
 
@@ -425,16 +480,29 @@ pub fn ask_user(arena: Allocator, place: Place, args_json: []const u8, stop: *co
     for (asked.items, asked_values.items) |question, value| {
         if (try remembered(arena, place, question.key, now)) |answer| {
             write_field(&known.writer, "Q: ", question.text) catch return error.OutOfMemory;
-            write_field(&known.writer, "A: ", try std.mem.concat(arena, u8, &.{ answer, " (remembered: the user asked ymir to keep this answer)" })) catch return error.OutOfMemory;
+            write_field(&known.writer, "A: ", try std.mem.concat(
+                arena,
+                u8,
+                &.{ answer, " (remembered: the user asked ymir to keep this answer)" },
+            )) catch return error.OutOfMemory;
             continue;
         }
         left_values.appendAssumeCapacity(value);
         left.appendAssumeCapacity(question);
     }
-    if (left.items.len == 0) return .{ .text = try std.mem.concat(arena, u8, &.{ "The user answered:\n", known.written() }) };
+    if (left.items.len == 0) return .{ .text = try std.mem.concat(
+        arena,
+        u8,
+        &.{ "The user answered:\n", known.written() },
+    ) };
 
-    const questions_json = std.json.Stringify.valueAlloc(arena, .{ .questions = left_values.items }, .{}) catch return error.OutOfMemory;
-    if (questions_json.len > QUESTIONS_BYTES_MAX) return .{ .text = "ask_user: the questions are larger than 256 KiB", .failed = true };
+    const questions_json = std.json.Stringify.valueAlloc(
+        arena,
+        .{ .questions = left_values.items },
+        .{},
+    ) catch return error.OutOfMemory;
+    if (questions_json.len > QUESTIONS_BYTES_MAX)
+        return .{ .text = "ask_user: the questions are larger than 256 KiB", .failed = true };
     const answer = switch (try card.ask(arena, questions_json, stop, place.wait_ms_max)) {
         .answered => |given| given,
         .dismissed => return .{ .text = DISMISSED },
@@ -442,7 +510,10 @@ pub fn ask_user(arena: Allocator, place: Place, args_json: []const u8, stop: *co
         .stopped => return .{ .text = STOPPED, .failed = true },
         .busy => return .{ .text = BUSY, .failed = true },
     };
-    const reply = try reply_of(arena, left.items, answer) orelse return .{ .text = "ask_user: the answer could not be read", .failed = true };
+    const reply = try reply_of(arena, left.items, answer) orelse return .{
+        .text = "ask_user: the answer could not be read",
+        .failed = true,
+    };
     log_answers(arena, place, left.items, reply.given, now);
     return .{ .text = try std.mem.concat(arena, u8, &.{ reply.text, known.written() }) };
 }
@@ -461,7 +532,10 @@ fn backlog_answer(arena: Allocator, place: Place, text: []const u8) Allocator.Er
 
 /// "yes, do it (already answered (#3): approved)": the user's answer and verdict of a backlog item.
 fn answered_text(arena: Allocator, item: backlog.Item) Allocator.Error![]const u8 {
-    if (item.answer.len == 0) return arena.print("{t} (already answered (#{d}))", .{ item.state, item.id });
+    if (item.answer.len == 0) return arena.print(
+        "{t} (already answered (#{d}))",
+        .{ item.state, item.id },
+    );
     return arena.print("{s} (already answered (#{d}): {t})", .{ item.answer, item.id, item.state });
 }
 
@@ -473,7 +547,12 @@ fn questions_of(args: std.json.Value) ?[]const std.json.Value {
 }
 
 /// The answer the user asked to keep for `key` in this folder, if it is recent enough.
-fn remembered(arena: Allocator, place: Place, key: []const u8, now: i64) Allocator.Error!?[]const u8 {
+fn remembered(
+    arena: Allocator,
+    place: Place,
+    key: []const u8,
+    now: i64,
+) Allocator.Error!?[]const u8 {
     if (key.len == 0) return null;
     const db = place.answers orelse return null;
     const stored_key = try std.mem.concat(arena, u8, &.{ REMEMBER_PREFIX, key });
@@ -494,7 +573,13 @@ fn remembered(arena: Allocator, place: Place, key: []const u8, now: i64) Allocat
 
 /// Each answer goes to the log; a kept one also under its remember key. Best effort: a lost
 /// row loses only the record.
-fn log_answers(arena: Allocator, place: Place, questions: []const Question, given: []const Given, now: i64) void {
+fn log_answers(
+    arena: Allocator,
+    place: Place,
+    questions: []const Question,
+    given: []const Given,
+    now: i64,
+) void {
     assert(questions.len == given.len);
     const db = place.answers orelse return;
     for (questions, given) |question, answer| {
@@ -510,7 +595,11 @@ fn log_answers(arena: Allocator, place: Place, questions: []const Question, give
             continue;
         };
         if (!answer.remember or question.key.len == 0) continue;
-        const stored_key = std.mem.concat(arena, u8, &.{ REMEMBER_PREFIX, question.key }) catch continue;
+        const stored_key = std.mem.concat(
+            arena,
+            u8,
+            &.{ REMEMBER_PREFIX, question.key },
+        ) catch continue;
         ymir_db.ask_log_put(db, .{
             .at = now,
             .cwd = place.cwd,
@@ -539,8 +628,17 @@ test "ask card: a question needs its text and options or a kind; confirm, rank a
     const arena = arena_state.allocator();
     const none: std.json.Value = .null;
     try testing.expectEqual(@as(?Question, null), try read_question(arena, none));
-    const bad = try std.json.parseFromSliceLeaky(std.json.Value, arena, "[{\"question\":\"  \",\"kind\":\"text\"},{\"question\":\"Why?\"},{\"question\":\"Why?\",\"options\":[]}]", .{});
-    for (bad.array.items) |item| try testing.expectEqual(@as(?Question, null), try read_question(arena, item));
+    const bad = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "[{\"question\":\"  \",\"kind\":\"text\"},{\"question\":\"Why?\"}," ++
+            "{\"question\":\"Why?\",\"options\":[]}]",
+        .{},
+    );
+    for (bad.array.items) |item| try testing.expectEqual(
+        @as(?Question, null),
+        try read_question(arena, item),
+    );
 
     const questions = try questions_of_text(arena,
         \\{"questions":[
@@ -621,8 +719,14 @@ test "ask card: the answer text names the picks, the typed text, a number, an or
     try testing.expect(reply.given[8].remember);
     // Too few answers, an empty answer or no answers list: not an answer.
     try testing.expectEqual(@as(?Reply, null), try reply_of(arena, questions, "{\"answers\":[]}"));
-    try testing.expectEqual(@as(?Reply, null), try reply_of(arena, questions[0..1], "{\"answers\":[{\"picked\":[],\"text\":\" \"}]}"));
-    try testing.expectEqual(@as(?Reply, null), try reply_of(arena, questions[0..1], "{\"cancelled\":true}"));
+    try testing.expectEqual(
+        @as(?Reply, null),
+        try reply_of(arena, questions[0..1], "{\"answers\":[{\"picked\":[],\"text\":\" \"}]}"),
+    );
+    try testing.expectEqual(
+        @as(?Reply, null),
+        try reply_of(arena, questions[0..1], "{\"cancelled\":true}"),
+    );
     try testing.expectEqual(@as(?Reply, null), try reply_of(arena, questions[0..1], "not json"));
 }
 
@@ -635,7 +739,12 @@ const Asker = struct {
     result: catalog_module.Result = .{ .text = "" },
 
     fn run(asker: *Asker) void {
-        asker.result = ask_user(asker.arena.allocator(), asker.place, asker.args, &asker.stop) catch .{ .text = "out of memory", .failed = true };
+        asker.result = ask_user(
+            asker.arena.allocator(),
+            asker.place,
+            asker.args,
+            &asker.stop,
+        ) catch .{ .text = "out of memory", .failed = true };
     }
 };
 
@@ -663,9 +772,19 @@ test "ask card: the call waits for the answer, logs it, and a kept answer answer
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const place: Place = .{ .card = &card, .answers = db, .cwd = "/here", .session = "s_1", .clock = fake_clock.clock() };
+    const place: Place = .{
+        .card = &card,
+        .answers = db,
+        .cwd = "/here",
+        .session = "s_1",
+        .clock = fake_clock.clock(),
+    };
 
-    var asker: Asker = .{ .place = place, .args = DATABASE_ARGS, .arena = .init(testing.allocator) };
+    var asker: Asker = .{
+        .place = place,
+        .args = DATABASE_ARGS,
+        .arena = .init(testing.allocator),
+    };
     defer asker.arena.deinit();
     const thread = try std.Thread.spawn(.{}, Asker.run, .{&asker});
     const questions = (try take_posted_wait(&card, arena)) orelse {
@@ -673,11 +792,16 @@ test "ask card: the call waits for the answer, logs it, and a kept answer answer
         thread.join();
         return error.TestUnexpectedResult;
     };
-    try testing.expectEqualStrings("{\"questions\":[{\"question\":\"Which database?\",\"key\":\"db\",\"options\":[{\"label\":\"SQLite\",\"recommended\":true},{\"label\":\"Postgres\"}]}]}", questions);
+    try testing.expectEqualStrings("{\"questions\":[{\"question\":\"Which database?\",\"key\":\"" ++
+        "db\",\"options\":[{\"label\":\"SQLite\",\"recommended\":true},{\"label\":\"Postgres\"}]" ++
+        "}]}", questions);
     try card.resolve("{\"answers\":[{\"picked\":[0],\"text\":\"\",\"remember\":true}]}");
     thread.join();
     try testing.expect(!asker.result.failed);
-    try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n", asker.result.text);
+    try testing.expectEqualStrings(
+        "The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n",
+        asker.result.text,
+    );
     // The answer and its kept copy are in the log.
     const logged = try ymir_db.ask_log_find(db, arena, "/here", "", 10);
     try testing.expectEqual(@as(usize, 2), logged.len);
@@ -691,17 +815,24 @@ test "ask card: the call waits for the answer, logs it, and a kept answer answer
     var stop: std.atomic.Value(bool) = .init(false);
     const again = try ask_user(arena, place, DATABASE_ARGS, &stop);
     try testing.expect(!again.failed);
-    try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your recommendation) (remembered: the user asked ymir to keep this answer)\n", again.text);
+    try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your " ++
+        "recommendation) (remembered: the user asked ymir to keep this answer)\n", again.text);
     try testing.expectEqual(State.idle, card.state);
     // Another folder, or after 90 days, the card asks again: here it times out at once.
     var other = place;
     other.cwd = "/there";
     other.wait_ms_max = 0;
-    try testing.expectEqualStrings(TIMED_OUT, (try ask_user(arena, other, DATABASE_ARGS, &stop)).text);
+    try testing.expectEqualStrings(
+        TIMED_OUT,
+        (try ask_user(arena, other, DATABASE_ARGS, &stop)).text,
+    );
     fake_clock.wall += REMEMBER_MS;
     var late = place;
     late.wait_ms_max = 0;
-    try testing.expectEqualStrings(TIMED_OUT, (try ask_user(arena, late, DATABASE_ARGS, &stop)).text);
+    try testing.expectEqualStrings(
+        TIMED_OUT,
+        (try ask_user(arena, late, DATABASE_ARGS, &stop)).text,
+    );
     try testing.expectEqual(State.idle, card.state);
 }
 
@@ -712,11 +843,21 @@ test "ask card: a dismissal, a stop while open and a stop before the card" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var fake_clock: clock_module.FakeClock = .{ .wall = 1 };
-    const place: Place = .{ .card = &card, .answers = null, .cwd = "/here", .session = "s_1", .clock = fake_clock.clock() };
+    const place: Place = .{
+        .card = &card,
+        .answers = null,
+        .cwd = "/here",
+        .session = "s_1",
+        .clock = fake_clock.clock(),
+    };
 
     // A dismissal is no failure: the model goes on.
     {
-        var asker: Asker = .{ .place = place, .args = DATABASE_ARGS, .arena = .init(testing.allocator) };
+        var asker: Asker = .{
+            .place = place,
+            .args = DATABASE_ARGS,
+            .arena = .init(testing.allocator),
+        };
         defer asker.arena.deinit();
         const thread = try std.Thread.spawn(.{}, Asker.run, .{&asker});
         const posted = try take_posted_wait(&card, arena);
@@ -729,7 +870,11 @@ test "ask card: a dismissal, a stop while open and a stop before the card" {
     // A stop while the card is open: the call ends, the runner closes the card once, and a
     // late answer changes nothing.
     {
-        var asker: Asker = .{ .place = place, .args = DATABASE_ARGS, .arena = .init(testing.allocator) };
+        var asker: Asker = .{
+            .place = place,
+            .args = DATABASE_ARGS,
+            .arena = .init(testing.allocator),
+        };
         defer asker.arena.deinit();
         const thread = try std.Thread.spawn(.{}, Asker.run, .{&asker});
         const posted = try take_posted_wait(&card, arena);
@@ -758,7 +903,14 @@ test "ask card: a second card while one is open, a run with no card and bad ques
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var fake_clock: clock_module.FakeClock = .{ .wall = 1 };
-    var place: Place = .{ .card = &card, .answers = null, .cwd = "/here", .session = "s_1", .clock = fake_clock.clock(), .wait_ms_max = 0 };
+    var place: Place = .{
+        .card = &card,
+        .answers = null,
+        .cwd = "/here",
+        .session = "s_1",
+        .clock = fake_clock.clock(),
+        .wait_ms_max = 0,
+    };
     var stop: std.atomic.Value(bool) = .init(false);
     card.state = .open;
     const busy = try ask_user(arena, place, DATABASE_ARGS, &stop);
@@ -790,22 +942,59 @@ test "ask card: a question that names an answered backlog item gets its answer a
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const approved = (try backlog.add(planner_db, "p1", .{ .kind = .question, .text = "Use SQLite?" }, 1)).ok;
-    _ = try backlog.answer(planner_db, "p1", approved, .{ .verdict = .approved, .text = "yes, do it" }, 2);
-    const rejected = (try backlog.add(planner_db, "p1", .{ .kind = .question, .text = "Drop Windows?" }, 3)).ok;
+    const approved = (try backlog.add(
+        planner_db,
+        "p1",
+        .{ .kind = .question, .text = "Use SQLite?" },
+        1,
+    )).ok;
+    _ = try backlog.answer(
+        planner_db,
+        "p1",
+        approved,
+        .{ .verdict = .approved, .text = "yes, do it" },
+        2,
+    );
+    const rejected = (try backlog.add(
+        planner_db,
+        "p1",
+        .{ .kind = .question, .text = "Drop Windows?" },
+        3,
+    )).ok;
     _ = try backlog.answer(planner_db, "p1", rejected, .{ .verdict = .rejected }, 4);
-    const open = (try backlog.add(planner_db, "p1", .{ .kind = .question, .text = "Ship Friday?" }, 5)).ok;
+    const open = (try backlog.add(
+        planner_db,
+        "p1",
+        .{ .kind = .question, .text = "Ship Friday?" },
+        5,
+    )).ok;
     var fake_clock: clock_module.FakeClock = .{ .wall = 10 };
     // No card at all: the answers come from the backlog, so the call needs none.
-    const place: Place = .{ .card = null, .answers = null, .cwd = "/here", .session = "s_1", .clock = fake_clock.clock(), .backlog = .{ .db = planner_db, .project = "p1" } };
+    const place: Place = .{
+        .card = null,
+        .answers = null,
+        .cwd = "/here",
+        .session = "s_1",
+        .clock = fake_clock.clock(),
+        .backlog = .{ .db = planner_db, .project = "p1" },
+    };
     var stop: std.atomic.Value(bool) = .init(false);
-    const args = try arena.print("{{\"questions\":[{{\"question\":\"Use SQLite (#{d})?\",\"kind\":\"confirm\"}},{{\"question\":\"Drop it, #{d}?\",\"kind\":\"confirm\"}}]}}", .{ approved, rejected });
+    const args = try arena.print("{{\"questions\":[{{\"question\":\"Use SQLite (#{d})?\",\"kind" ++
+        "\":\"confirm\"}},{{\"question\":\"Drop it, #{d}?\",\"kind\":\"confirm\"}}]}}", .{
+        approved,
+        rejected,
+    });
     const result = try ask_user(arena, place, args, &stop);
     try testing.expect(!result.failed);
-    const expected = try arena.print("The user answered:\nQ: Use SQLite (#{d})?\nA: yes, do it (already answered (#{d}): approved)\nQ: Drop it, #{d}?\nA: rejected (already answered (#{d}))\n", .{ approved, approved, rejected, rejected });
+    const expected = try arena.print("The user answered:\nQ: Use SQLite (#{d})?\nA: yes, do it " ++
+        "(already answered (#{d}): approved)\nQ: Drop it, #{d}?\nA: rejected (already answered " ++
+        "(#{d}))\n", .{ approved, approved, rejected, rejected });
     try testing.expectEqualStrings(expected, result.text);
     // An open item, or another project's id, has no answer: the card is needed (none here).
-    const open_args = try arena.print("{{\"questions\":[{{\"question\":\"Ship #{d}?\",\"kind\":\"confirm\"}}]}}", .{open});
+    const open_args = try arena.print(
+        "{{\"questions\":[{{\"question\":\"Ship #{d}?\",\"kind\":\"confirm\"}}]}}",
+        .{open},
+    );
     try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, place, open_args, &stop)).text);
     var other = place;
     other.backlog = .{ .db = planner_db, .project = "p2" };

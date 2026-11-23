@@ -41,8 +41,20 @@ pub const Workers = struct {
     planner_db: sqlite.Db,
     push: Push,
 
-    pub fn init(gpa: Allocator, clock: Clock, db: sqlite.Db, planner_db: sqlite.Db, me: []const u8) Workers {
-        return .{ .gpa = gpa, .clock = clock, .db = db, .planner_db = planner_db, .push = .{ .gpa = gpa, .me = me } };
+    pub fn init(
+        gpa: Allocator,
+        clock: Clock,
+        db: sqlite.Db,
+        planner_db: sqlite.Db,
+        me: []const u8,
+    ) Workers {
+        return .{
+            .gpa = gpa,
+            .clock = clock,
+            .db = db,
+            .planner_db = planner_db,
+            .push = .{ .gpa = gpa, .me = me },
+        };
     }
 };
 
@@ -70,7 +82,13 @@ fn from(context: *anyopaque) *NoteSources {
 }
 
 fn lesson(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
-    return from(context).lesson_hints.hint(arena, call.name, call.args_json, call.text, call.is_error);
+    return from(context).lesson_hints.hint(
+        arena,
+        call.name,
+        call.args_json,
+        call.text,
+        call.is_error,
+    );
 }
 
 fn project(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
@@ -89,16 +107,28 @@ fn live_children(context: *anyopaque) u32 {
     };
 }
 
-fn focus_note(context: *anyopaque, arena: Allocator, calls: []const notes.Call) Allocator.Error![]const u8 {
+fn focus_note(
+    context: *anyopaque,
+    arena: Allocator,
+    calls: []const notes.Call,
+) Allocator.Error![]const u8 {
     const focus = if (from(context).focus) |*focus| focus else return "";
-    const always = if (focus.notes) try project_notes.load_focus(arena, focus.io, focus.cwd) else &.{};
+    const always = if (focus.notes)
+        try project_notes.load_focus(arena, focus.io, focus.cwd)
+    else
+        &.{};
     return focus.state.note(arena, focus.cwd, calls, always, focus.clock.wall_ms());
 }
 
 /// A failed read pushes no line; the next push compares with the last one that worked.
 fn status(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
     const workers = if (from(context).workers) |*workers| workers else return "";
-    return workers.push.lines(arena, workers.db, workers.planner_db, workers.clock.wall_ms()) catch |err| switch (err) {
+    return workers.push.lines(
+        arena,
+        workers.db,
+        workers.planner_db,
+        workers.clock.wall_ms(),
+    ) catch |err| switch (err) {
         error.OutOfMemory => |oom| return oom,
         else => |other| {
             std.log.warn("notes: the worker status was not read: {t}", .{other});
@@ -129,13 +159,25 @@ test "note sources: with workers the sleep hint counts the live children and the
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try workers_db.run_put(db, testing.allocator, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
+    try workers_db.run_put(
+        db,
+        testing.allocator,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
     try testing.expectEqual(1, agent_sources.vtable.live_children(agent_sources.context));
     try testing.expectEqualStrings(
         "",
         try agent_sources.vtable.status(agent_sources.context, arena),
     );
-    try workers_db.run_put(db, testing.allocator, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .sleeping }, "s_1", null);
+    try workers_db.run_put(
+        db,
+        testing.allocator,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .sleeping },
+        "s_1",
+        null,
+    );
     clock.wall += Push.PUSH_MS;
     try testing.expectEqualStrings(
         "[ymir status] yw_1: sleeping",
@@ -152,25 +194,43 @@ test "note sources: a worker's focus state gives the focus note of a batch; with
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     // The project keeps docs/ on every task: its reads are not outside the task.
     try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = project_notes.FILE, .data = "{\"focus\":[\"docs/\"]}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = project_notes.FILE, .data = "{\"focus\":[\"docs/\"]}" },
+    );
     var clock: FakeClock = .{ .wall = 10_000 };
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = cwd },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, cwd),
-        .focus = .{ .state = .init(testing.allocator, .worker, clock.wall), .clock = clock.clock(), .io = testing.io, .cwd = cwd },
+        .focus = .{ .state = .init(
+            testing.allocator,
+            .worker,
+            clock.wall,
+        ), .clock = clock.clock(), .io = testing.io, .cwd = cwd },
     };
     defer note_sources.deinit();
     try note_sources.focus.?.state.set_anchor("Fix a.zig.");
     const agent_sources = note_sources.sources();
-    const docs: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"docs/x.md\"}", .text = "", .is_error = false };
-    const other: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"src/b.zig\"}", .text = "", .is_error = false };
+    const docs: notes.Call = .{
+        .name = "grep",
+        .args_json = "{\"path\":\"docs/x.md\"}",
+        .text = "",
+        .is_error = false,
+    };
+    const other: notes.Call = .{
+        .name = "grep",
+        .args_json = "{\"path\":\"src/b.zig\"}",
+        .text = "",
+        .is_error = false,
+    };
     for (0..FocusState.NOTE_GAP) |_| try testing.expectEqualStrings(
         "",
         try agent_sources.vtable.focus(agent_sources.context, arena, &.{docs}),
     );
     var line: []const u8 = "";
     for (0..24) |_| line = try agent_sources.vtable.focus(agent_sources.context, arena, &.{other});
-    try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names since your last edit, test or commit; task: Fix a.zig.", line);
+    try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names " ++
+        "since your last edit, test or commit; task: Fix a.zig.", line);
 }
 
 test "note sources: without coordination no worker counts and no status line" {
