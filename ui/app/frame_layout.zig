@@ -124,6 +124,46 @@ pub const Panels = struct {
     /// Shown anyway: toggled on while the width hides it; cleared once it fits.
     forced: std.EnumArray(Side, bool) = .initFill(false),
 
+    /// Width preferences use scale-one pixels. A smaller window clamps only the live width.
+    preferred: std.EnumArray(Side, ?f32) = .initFill(null),
+    grab_width: f32 = 0,
+
+    /// The GUI has a six-point grip centered on each gap. Cells keep fixed-width panels.
+    pub fn splitters(panels: *Panels, ctx: *Context, sizes: *Sizes, enabled: bool) Error!void {
+        if (ctx.metrics.unit != .pixel) return;
+        const scale = ctx.metrics.line / PIXEL_LINE;
+        const window = ctx.metrics.size;
+        if (panels.preferred.get(.left)) |w| sizes.sidebar = w * scale;
+        if (panels.preferred.get(.right)) |w| sizes.right = w * scale;
+        if (!enabled) return;
+        const live = widths(sizes.*, panels, window.width);
+        for (std.enums.values(Side)) |side| {
+            const current = if (side == .left) live.sidebar else live.right;
+            if (current <= 0 or live.center <= 0) continue;
+            const id = try ctx.make_id(@src(), .{ .number = @backingInt(side) });
+            const edge = if (side == .left) current + 1.5 * sizes.gap else window.width - current - 1.5 * sizes.gap;
+            const target: ymui.context.Target = .{ .id = id, .box = .{
+                .x = edge - 3 * scale,
+                .width = 6 * scale,
+                .y = sizes.title + sizes.gap,
+                .height = @max(0, window.height - sizes.title - sizes.gap),
+            } };
+            const captured = ctx.capture == id;
+            _ = ymui.drag.source(ctx, @src(), target, .splitter, .horizontal);
+            if (ctx.hovered(target) or ctx.capture == id) ctx.extras.pointer = .resize_horizontal;
+            if (ctx.drag.owner != id) continue;
+            if (!captured) panels.grab_width = current;
+            if (ctx.drag.phase == .armed) continue;
+            const delta = ctx.drag.position.x - ctx.drag.origin.x;
+            switch (side) {
+                .left => sizes.sidebar = panels.grab_width + delta,
+                .right => sizes.right = panels.grab_width - delta,
+            }
+            const actual = widths(sizes.*, panels, window.width);
+            panels.preferred.set(side, (if (side == .left) actual.sidebar else actual.right) / scale);
+        }
+    }
+
     /// Sets the sides the frame's `width` is too narrow for: the right pane goes when the
     /// center would get less than `center_narrow` beside it and the narrowest sidebar, the
     /// sidebar when the center would beside it alone.

@@ -384,6 +384,7 @@ pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool 
             else => continue,
         };
         if (mouse.button != .left) continue;
+        if (mouse.action == .release and ctx.capture != target.id) continue;
         if (ctx.match(event, target) != .yes) continue;
         ctx.handle(event, src);
         switch (mouse.action) {

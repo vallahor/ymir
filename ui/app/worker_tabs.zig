@@ -112,7 +112,42 @@ pub const Tabs = struct {
         for (0..self.open_count) |i| {
             if (i == tab or self.pinned[i]) continue;
             self.close(@intCast(i));
+            const shifted = tab - @intFromBool(i < tab);
+            self.move(shifted, self.open_count - 1);
             return;
+        }
+        self.move(tab, self.open_count - 1);
+    }
+
+    /// Convert an insertion slot into a final index. A tab cannot cross the pin boundary.
+    pub fn destination(self: *const Tabs, from: u32, slot: u32) u32 {
+        std.debug.assert(from < self.open_count);
+        std.debug.assert(slot <= self.open_count);
+        // All pinned tabs come first. At most one preview follows them.
+        if (!self.pinned[from]) return from;
+        const last = self.open_count - 1;
+        return @min(slot -| @intFromBool(from < slot), last - @intFromBool(!self.pinned[last]));
+    }
+
+    pub fn move(self: *Tabs, from: u32, to: u32) void {
+        if (from == to) return;
+        std.debug.assert(to < self.open_count);
+        // Pin changes can move the sole preview to the end of the strip.
+        const worker = self.opened[from];
+        const pin = self.pinned[from];
+        if (from < to) {
+            @memmove(self.opened[from..to], self.opened[from + 1 .. to + 1]);
+            @memmove(self.pinned[from..to], self.pinned[from + 1 .. to + 1]);
+        } else {
+            @memmove(self.opened[to + 1 .. from + 1], self.opened[to..from]);
+            @memmove(self.pinned[to + 1 .. from + 1], self.pinned[to..from]);
+        }
+        self.opened[to] = worker;
+        self.pinned[to] = pin;
+        if (self.active) |active| {
+            if (active == from) self.active = to else if (active > from and active <= to)
+                self.active = active - 1
+            else if (active >= to and active < from) self.active = active + 1;
         }
     }
 
