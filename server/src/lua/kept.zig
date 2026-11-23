@@ -79,7 +79,10 @@ pub fn run(
     on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void,
 ) Error!engine.End {
     _ = kept.run_arena.reset(.{ .retain_with_limit = RUN_RETAIN_BYTES });
-    var guard: engine.MemGuard = .{ .inner = kept.run_arena.allocator(), .limit = engine.MEM_BOUND_FACTOR * mem_limit };
+    var guard: engine.MemGuard = .{
+        .inner = kept.run_arena.allocator(),
+        .limit = engine.MEM_BOUND_FACTOR * mem_limit,
+    };
     var ev = try copy(&kept.template, guard.allocator());
     ev.host = h;
     ev.lib_ctx = lib_ctx;

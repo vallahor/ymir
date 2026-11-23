@@ -6,6 +6,15 @@ const ymui = @import("ymui");
 const Renderer = gui.window.Renderer;
 const Phase = enum { background, hidden, restored };
 const RESTORE_LIMIT_MS = 250;
+const ControlError = error{
+    HideFailed,
+    NotHidden,
+    QueueRejected,
+    ExposeNotDrained,
+    HiddenBuild,
+    HiddenPresent,
+    RestoreFailed,
+};
 
 const Screen = struct {
     r: *Renderer,
@@ -19,7 +28,7 @@ const Screen = struct {
     hide_ms: u64 = 0,
     restore_ms: u64 = 0,
     restore_delay: ?u64 = null,
-    fail: ?anyerror = null,
+    fail: ?ControlError = null,
     finished: std.atomic.Value(bool) = .init(false),
 
     pub fn run(s: *Screen, ctx: *ymui.Context) !void {
@@ -56,7 +65,7 @@ const Screen = struct {
         if (!c.SDL_PushEvent(&event)) return error.QueueRejected;
     }
 
-    fn control(s: *Screen, action: Action) !void {
+    fn control(s: *Screen, action: Action) ControlError!void {
         switch (action) {
             .hide => {
                 if (!c.SDL_HideWindow(s.r.window)) return error.HideFailed;

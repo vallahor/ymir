@@ -107,7 +107,8 @@ pub fn poll(
 ) error{SystemResources}!usize {
     var raw: [BATCH_MAX]win32.OVERLAPPED_ENTRY = undefined;
     const want: u32 = @intCast(@min(out.len, BATCH_MAX));
-    const timeout_ms: win32.DWORD = if (timeout_ns) |ns| timeout_round_up_ms(ns) else win32.INFINITE;
+    const timeout_ms: win32.DWORD =
+        if (timeout_ns) |ns| timeout_round_up_ms(ns) else win32.INFINITE;
     var removed: win32.ULONG = 0;
     if (win32.GetQueuedCompletionStatusEx(self.port, &raw, want, &removed, timeout_ms, 0) == 0) {
         return switch (win32.GetLastError()) {

@@ -257,7 +257,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             // A start that a limit plugin holds stays queued, with no process, until a
             // re-check answers `continue` or the user resumes it.
             owned.state = .queued;
-            if (owned.wait_kind == .limit) owned.wait_until = now_ms + actor.config.limit_recheck_ms;
+            if (owned.wait_kind == .limit) {
+                owned.wait_until = now_ms + actor.config.limit_recheck_ms;
+            }
             if (owned.created_ms == 0) owned.created_ms = now_ms;
             actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
                 owned.deinit(actor.gpa);
@@ -351,10 +353,18 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             const wakes = switch (run.wait_kind) {
                 .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
                 // A wait argument that is not a call id matches no reply.
-                .reply => m.reply_to != 0 and if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call| m.reply_to == call else |_| false,
+                .reply => m.reply_to != 0 and
+                    if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call|
+                        m.reply_to == call
+                    else |_|
+                        false,
                 .none, .worker, .children, .timer, .paused, .limit => false,
             };
-            if (wakes) try actor.wake(m.run, if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message, out);
+            if (wakes) try actor.wake(
+                m.run,
+                if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message,
+                out,
+            );
         },
         .told => |t| {
             const run = actor.get(t.run);
@@ -381,7 +391,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 // What it waited on, so a time-limit wake needs no status call.
                 const named = if (run.wait_kind == .reply) null else actor.find(run.wait_arg);
                 const state: ?State = if (named) |other| actor.get(other).state else null;
-                try actor.wake(@intCast(index), .{ .time_limit = .{ .kind = run.wait_kind, .arg = run.wait_arg, .state = state } }, out);
+                try actor.wake(@intCast(index), .{
+                    .time_limit = .{ .kind = run.wait_kind, .arg = run.wait_arg, .state = state },
+                }, out);
             }
         },
         .cleaned => |c| {
@@ -437,7 +449,9 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
         .done => |text| {
             try run.set(actor.gpa, "result", Run.first_line(text));
             // Only a run that should end with report{} gets the nudge (04 §2.4).
-            if (actor.config.nudge_report and run.report == .none and !run.nudged and run.cleanup == .none and report_expected(run)) {
+            if (actor.config.nudge_report and run.report == .none and !run.nudged and
+                run.cleanup == .none and report_expected(run))
+            {
                 run.nudged = true;
                 try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
                 run.resume_task = false;
@@ -467,18 +481,29 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             run.wait_until = w.until_ms;
             try out.add(.{ .persist = index });
             // A wait for something that already happened ends at once.
-            if (w.kind == .children and actor.live_children(index) == 0) try actor.wake(index, .children_ended, out);
+            if (w.kind == .children and actor.live_children(index) == 0) {
+                try actor.wake(index, .children_ended, out);
+            }
             if (w.kind == .worker) {
                 if (actor.find(w.arg)) |other| {
                     const target = actor.get(other);
-                    if (target.state.terminal() and target.told) try actor.wake(index, .{ .worker_ended = w.arg }, out);
+                    if (target.state.terminal() and target.told) {
+                        try actor.wake(index, .{ .worker_ended = w.arg }, out);
+                    }
                 }
             }
         },
     }
 }
 
-fn limit(actor: *Actor, index: u32, act: LimitAct, reason: []const u8, now_ms: i64, out: *Effects) Error!void {
+fn limit(
+    actor: *Actor,
+    index: u32,
+    act: LimitAct,
+    reason: []const u8,
+    now_ms: i64,
+    out: *Effects,
+) Error!void {
     const run = actor.get(index);
     if (run.state.terminal()) return;
     switch (act) {
@@ -487,7 +512,9 @@ fn limit(actor: *Actor, index: u32, act: LimitAct, reason: []const u8, now_ms: i
             try actor.end(index, .cancelled, .limit, reason, now_ms, out);
         },
         .hold => {
-            if (run.wait_kind == .limit and (run.state == .sleeping or run.state == .queued)) return;
+            if (run.wait_kind == .limit and (run.state == .sleeping or run.state == .queued)) {
+                return;
+            }
             if (run.state == .running) try out.add(.{ .kill = index });
             run.state = .sleeping;
             run.wait_kind = .limit;
@@ -524,7 +551,14 @@ fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
     try run.set(actor.gpa, "error", "");
 }
 
-fn died(actor: *Actor, index: u32, cause: EndCause, why: []const u8, now_ms: i64, out: *Effects) Error!void {
+fn died(
+    actor: *Actor,
+    index: u32,
+    cause: EndCause,
+    why: []const u8,
+    now_ms: i64,
+    out: *Effects,
+) Error!void {
     const run = actor.get(index);
     if (run.restart == .transient) {
         if (now_ms - run.window_at > actor.config.restart_window_ms) {
@@ -547,7 +581,8 @@ fn died(actor: *Actor, index: u32, cause: EndCause, why: []const u8, now_ms: i64
 pub fn transient(cause: EndCause) bool {
     return switch (cause) {
         .connection, .overload, .host_restart => true,
-        .none, .done, .login, .context_limit, .start, .tool, .crash, .cancelled, .provider, .quota, .other, .limit => false,
+        .none, .done, .login, .context_limit, .start, .tool, .crash => false,
+        .cancelled, .provider, .quota, .other, .limit => false,
     };
 }
 
@@ -571,7 +606,15 @@ fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
 
 /// Ends a run: its state, cause, end time, the end notice, and what the end does to
 /// its group and its children.
-fn end(actor: *Actor, index: u32, state: State, cause: EndCause, message: []const u8, now_ms: i64, out: *Effects) Error!void {
+fn end(
+    actor: *Actor,
+    index: u32,
+    state: State,
+    cause: EndCause,
+    message: []const u8,
+    now_ms: i64,
+    out: *Effects,
+) Error!void {
     assert(state.terminal());
     const run = actor.get(index);
     run.previous_ended_ms = run.ended_ms;
@@ -609,11 +652,13 @@ fn group_fallout(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!vo
         if (i == index) continue;
         const member = actor.get(@intCast(i));
         if (!member.state.live()) continue;
-        if (!std.mem.eql(u8, member.group, ended.group) or !std.mem.eql(u8, member.parent, ended.parent)) continue;
+        if (!std.mem.eql(u8, member.group, ended.group) or
+            !std.mem.eql(u8, member.parent, ended.parent)) continue;
         const hit = switch (ended.strategy) {
             .one_for_all => true,
             .rest_for_one => member.created_ms > ended.created_ms or
-                (member.created_ms == ended.created_ms and std.mem.order(u8, member.id, ended.id) == .gt),
+                (member.created_ms == ended.created_ms and
+                    std.mem.order(u8, member.id, ended.id) == .gt),
         };
         if (!hit) continue;
         if (member.state == .running) try out.add(.{ .kill = @intCast(i) });
@@ -650,7 +695,14 @@ fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
         .children => actor.live_children(parent) == 0,
         .none, .message, .reply, .timer, .paused, .limit => false,
     };
-    if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = waiting.wait_arg } else .children_ended, out);
+    if (wakes) try actor.wake(
+        parent,
+        if (waiting.wait_kind == .worker)
+            .{ .worker_ended = waiting.wait_arg }
+        else
+            .children_ended,
+        out,
+    );
 }
 
 /// The session at the root of a run's tree: the text after `sup:`, or "" when unknown.

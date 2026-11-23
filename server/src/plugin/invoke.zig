@@ -8,7 +8,12 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 context: *anyopaque,
-invoke_fn: *const fn (context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome,
+invoke_fn: *const fn (
+    context: *anyopaque,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome,
 
 /// The most bytes of one operation's input or output.
 pub const PAYLOAD_BYTES_MAX: u32 = 1 << 20;
@@ -24,7 +29,14 @@ pub const Outcome = struct {
 };
 
 /// Calls `operation` with `input`; the outcome's text lives in `arena`.
-pub fn invoke(plugin: Plugin, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Outcome {
-    if (input.len > PAYLOAD_BYTES_MAX) return .{ .is_error = true, .text = "the input is over 1 MiB" };
+pub fn invoke(
+    plugin: Plugin,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!Outcome {
+    if (input.len > PAYLOAD_BYTES_MAX) {
+        return .{ .is_error = true, .text = "the input is over 1 MiB" };
+    }
     return plugin.invoke_fn(plugin.context, arena, operation, input);
 }

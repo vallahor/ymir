@@ -29,7 +29,13 @@ fn display_text(value: wire.Value) []const u8 {
     const view = std.unicode.Utf8View.init(field.string) catch return "";
     var it = view.iterator();
     while (it.nextCodepoint()) |r| switch (r) {
-        0...0x1f, 0x7f...0x9f, 0x61c, 0x200e...0x200f, 0x2028...0x202e, 0x2066...0x2069 => return "",
+        0...0x1f,
+        0x7f...0x9f,
+        0x61c,
+        0x200e...0x200f,
+        0x2028...0x202e,
+        0x2066...0x2069,
+        => return "",
         else => {},
     };
     return field.string;
@@ -96,7 +102,9 @@ pub const Tabs = struct {
 
     pub fn find(self: *const Tabs, id: []const u8) ?Worker {
         for (0..self.count) |i| {
-            if (std.mem.eql(u8, self.session_id(@intCast(i)), id)) return @fromBackingInt(@intCast(i));
+            if (std.mem.eql(u8, self.session_id(@intCast(i)), id)) {
+                return @fromBackingInt(@intCast(i));
+            }
         }
         return null;
     }

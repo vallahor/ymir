@@ -63,7 +63,12 @@ pub fn watch_fd(
 ) error{SystemResources}!void {
     var changes: [2]c.Kevent = undefined;
     changes[0] = fd_change(fd, c.EVFILT.READ, if (interest.read) c.EV.ADD else c.EV.DELETE, token);
-    changes[1] = fd_change(fd, c.EVFILT.WRITE, if (interest.write) c.EV.ADD else c.EV.DELETE, token);
+    changes[1] = fd_change(
+        fd,
+        c.EVFILT.WRITE,
+        if (interest.write) c.EV.ADD else c.EV.DELETE,
+        token,
+    );
     // A DELETE of a filter that was never added fails with ENOENT: apply one at a time.
     for (changes) |change| {
         apply(self.kq, &.{change}) catch |err| {
