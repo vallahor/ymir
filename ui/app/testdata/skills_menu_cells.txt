@@ -67,6 +67,7 @@ rectangle 90,19 10x1 color=selection radius=round tag=status_skills
 text 90,19 10x1 role=ui color=strong "Skills (1)"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 29,10 71x5 z=10
 rectangle 29,10 71x5 z=10 color=raised radius=round tag=skills
 text 30,11 4x1 z=10 role=ui color=text "lint"
 rectangle 30,12 34x1 z=10 color=selection radius=round tag=skills_available_selected
