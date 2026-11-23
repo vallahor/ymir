@@ -2982,15 +2982,16 @@ fn stats(runner: *const Runner) protocol.SessionStats {
     var out: protocol.SessionStats = .{
         .tokens = input +| output +| cache_read +| cache_write,
         .cost = of.cost + (saved.cost.reported + saved.cost.estimated),
-        .context_tokens = of.context_tokens orelse saved.context_tokens,
-        .context_window = if (of.context_window > 0) of.context_window else saved.context_window,
+        // Saved answers restore totals, not a measurement of the current context.
+        .context_tokens = of.context_tokens,
+        .context_window = of.context_window,
         .input = input,
         .output = output,
         .cache_read = cache_read,
         .cache_write = cache_write,
         .turns = runner.turns,
     };
-    if (of.model.len > 0 or saved.context_tokens != null) out.cost_accounting = .{
+    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = .{
         .reported = of.cost - of.estimated + saved.cost.reported,
         .estimated = of.estimated + saved.cost.estimated,
         .known = of.reported +| saved.cost.known,

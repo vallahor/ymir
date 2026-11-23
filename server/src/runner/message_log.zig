@@ -126,11 +126,10 @@ pub const SavedUsage = struct {
     output: i64 = 0,
     cache_read: i64 = 0,
     cache_write: i64 = 0,
-    context_tokens: ?i64 = null,
-    context_window: i64 = 0,
+    has_answers: bool = false,
     cost: SavedCost = .{},
 
-    fn add(usage: *SavedUsage, answer: SavedAnswer, window: i64) void {
+    fn add(usage: *SavedUsage, answer: SavedAnswer) void {
         const input = @max(0, answer.input);
         const output = @max(0, answer.output);
         const cache_read = @max(0, answer.cacheRead);
@@ -139,8 +138,7 @@ pub const SavedUsage = struct {
         usage.output +|= output;
         usage.cache_read +|= cache_read;
         usage.cache_write +|= cache_write;
-        usage.context_tokens = input +| output +| cache_read +| cache_write;
-        usage.context_window = @max(0, window);
+        usage.has_answers = true;
         const cost = answer.accounting();
         usage.cost.reported += cost.reported;
         usage.cost.estimated += cost.estimated;
@@ -158,7 +156,7 @@ pub fn restore_usage(
 ) (sqlite.Error || error{ UsageLimit, OutOfMemory })!SavedUsage {
     if (!try has_table(db)) return .{};
     var statement = try db.prepare(
-        \\SELECT json_extract(data, '$.usage'), ctx_window FROM agent_message
+        \\SELECT json_extract(data, '$.usage') FROM agent_message
         \\WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') = 'assistant'
         \\  AND json_type(data, '$.usage') = 'object' ELSE 0 END ORDER BY n
     );
@@ -180,7 +178,7 @@ pub fn restore_usage(
                 continue;
             },
         };
-        usage.add(answer, statement.column_int(1));
+        usage.add(answer);
         _ = arena_state.reset(.retain_capacity);
     }
     if (try statement.step()) return error.UsageLimit;
@@ -240,8 +238,7 @@ test "message log: saved usage counts folded answers and ignores other rows" {
     try testing.expectEqual(46, saved.input);
     try testing.expectEqual(2, saved.output);
     try testing.expectEqual(9, saved.cache_write);
-    try testing.expectEqual(@as(?i64, 17), saved.context_tokens);
-    try testing.expectEqual(100, saved.context_window);
+    try testing.expect(saved.has_answers);
     try testing.expectEqual(0.5, saved.cost.reported);
     try testing.expectEqual(2, saved.cost.known);
     try testing.expectEqual(0, saved.cost.unknown);
