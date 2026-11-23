@@ -13,12 +13,15 @@ const FRAMES = [_]metrics.Metrics{
 };
 
 const Date = @import("calendar.zig").Date;
+const DateRange = @import("calendar.zig").DateRange;
 const INITIAL_DATE: Date = .{ .year = 2024, .month = 2, .day = 28 };
 
 const Probe = struct {
     ctx: *context.Context,
     testing: Testing,
     date: ?Date = null,
+    range_mode: bool = false,
+    range: ?DateRange = null,
     options: widget.DatePickerOptions = .{
         .tag = "date",
         .popup_tag = "popup",
@@ -39,7 +42,10 @@ const Probe = struct {
     }
 
     pub fn run(probe: *Probe, ctx: *context.Context) context.Error!void {
-        const result = try widget.date_picker(ctx, @src(), &probe.date, probe.options);
+        const result = if (probe.range_mode)
+            try widget.date_picker_range(ctx, @src(), &probe.range, probe.options)
+        else
+            try widget.date_picker(ctx, @src(), &probe.date, probe.options);
         probe.opens += @intFromBool(result.opened);
         probe.closes += @intFromBool(result.closed);
         probe.changes += @intFromBool(result.changed);
@@ -159,4 +165,30 @@ test "ymui wave7 date picker gallery: draw at the body origin" {
         try expect(ctx.find_tag("wave7_date_picker") != null);
         try expect(ctx.find_tag("wave7_time_field") != null);
     }
+}
+
+test "ymui wave8 date picker: multi-month range commits only after both picks" {
+    var probe: Probe = try .init(.cells(60, 20));
+    defer probe.deinit();
+    probe.range_mode = true;
+    probe.options.calendar.months = .two;
+    try probe.settle();
+    try probe.click("date");
+    try expect_equal(45, (try probe.box("popup")).width);
+    try probe.click("grid.2024-03-02");
+    try expect_equal(null, probe.range);
+    try probe.key(.escape);
+    try expect_equal(null, probe.range);
+    try expect_equal(probe.ctx.find_tag("date").?, probe.ctx.focus);
+    try probe.click("date");
+    try probe.key(.enter);
+    try expect_equal(null, probe.range);
+    try probe.click("grid.2024-03-03");
+    try expect_equal(1, probe.changes);
+    try expect_equal(INITIAL_DATE, probe.range.?.start);
+    try expect_equal(Date{ .year = 2024, .month = 3, .day = 3 }, probe.range.?.end);
+    try expect(probe.has("2024-02-28 - 2024-03-03"));
+    try expect_equal(probe.ctx.find_tag("date").?, probe.ctx.focus);
+    try probe.key(.delete);
+    try expect_equal(null, probe.range);
 }
