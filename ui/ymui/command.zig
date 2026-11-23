@@ -110,6 +110,7 @@ pub const Theme = struct {
     title_fill: ColorToken = .code,
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
+    diff_line_number: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
@@ -400,6 +401,7 @@ pub const UserData = struct {
     fill_alpha_max: u8 = 255,
     /// Between hover endpoints, the fill lies between two theme colors.
     fill_override: ?Rgba = null,
+    ink_override: ?Rgba = null,
     border_override: ?Rgba = null,
     shine: ?Sweep = null,
     image: ?ImageLayout = null,
