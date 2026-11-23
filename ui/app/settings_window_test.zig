@@ -151,6 +151,23 @@ test "settings window: gear replaces the center column and keeps each region ins
     }
 }
 
+test "settings window: the gear returns to the last page without losing the draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("appearance");
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+    try s.click("side_settings");
+    try testing.expect(!s.has("settings_window"));
+    try testing.expect(s.has("composer"));
+    try testing.expect(s.shows("Keep my draft"));
+    try testing.expectEqual(.none, s.app.take_intent());
+    try s.click("side_settings");
+    try testing.expect(s.has("settings_window"));
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+    try testing.expectEqual(.palette_load, s.app.take_intent());
+}
+
 test "settings window: the nav lists every page in its group; narrow shows the icons" {
     var s: Screen = undefined;
     try s.init();

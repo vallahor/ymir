@@ -215,6 +215,8 @@ pub const App = struct {
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
     contrast: i32 = 100,
+    window_themes: @import("WindowThemes.zig") = .{},
+    theme_preview_shown: bool = false,
     theme_shown: ?ymui.themes.ThemeId = null,
     contrast_shown: i32 = 100,
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
@@ -245,7 +247,9 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.files.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
+        app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
@@ -786,13 +790,22 @@ pub const App = struct {
 
     /// The theme of the palette's preview, else the theme in force, into the context.
     fn show_theme(app: *App, ctx: *Context) void {
-        const wanted = app.palette.preview(&app.status) orelse app.status.theme();
+        const preview = app.palette.preview(&app.status);
+        const wanted = preview orelse app.status.theme();
+        const local = &app.window_themes;
         if (app.theme_shown) |shown| {
-            if (shown == wanted and app.contrast_shown == app.contrast) return;
+            if (shown == wanted and app.contrast_shown == app.contrast and !local.changed and
+                app.theme_preview_shown == (preview != null)) return;
         }
         app.theme_shown = wanted;
+        app.theme_preview_shown = preview != null;
         app.contrast_shown = app.contrast;
-        const chosen = ymui.themes.theme_at_contrast(wanted, app.contrast);
+        local.changed = false;
+        const use_local = preview == null and ctx.metrics.unit == .pixel;
+        const chosen = if (use_local)
+            local.apply(wanted, app.contrast)
+        else
+            ymui.themes.theme_at_contrast(wanted, app.contrast);
         const theme = &ctx.options.theme;
         theme.colors = chosen.colors;
         theme.code = chosen.code;
@@ -880,6 +893,7 @@ pub const App = struct {
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
         if (frame_metrics.unit == .pixel) {
+            if (app.window_themes.reload_pending) try app.window_themes.reload(app.gpa);
             ctx.shadows = app.shadows;
             // A startup flag applies until the user makes a choice in Settings.
             if (ctx.options.reduce_motion and !app.reduce_motion_changed) {
@@ -893,6 +907,7 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
         const edit = &app.composer.undo;
@@ -917,12 +932,16 @@ pub const App = struct {
                     0;
                 if (side > 0) {
                     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+                }
+                defer if (side > 0) ymui.row_end(ctx);
+                if (side > 0) {
                     try sidebar.draw(app, ctx, .{
                         .width = side,
                         .height = frame_metrics.size.height,
                         .focused = false,
                     });
                 }
+                if (!app.settings_window.shown) return;
                 const rich_before = app.view.chat_rich_blocks;
                 var motion: settings_file.Motion = .{
                     .enabled = ctx.reduce_motion,
@@ -939,13 +958,13 @@ pub const App = struct {
                     &app.status_format,
                     &app.spacing,
                     &app.code_font,
+                    &app.window_themes,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
                     app.reduce_motion_changed = true;
                     ctx.refresh(@src());
                 }
-                if (side > 0) ymui.row_end(ctx);
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
                 if (action) |chosen| app.palette_action(chosen);
                 if (app.intent == .open) {
@@ -1010,6 +1029,8 @@ pub const App = struct {
             if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
         } else if (image_menu) {
             // The chip menu takes the frame input when it draws.
+        } else if (app.files.finder_shown) {
+            // The file finder takes its input when it draws.
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
@@ -1194,14 +1215,29 @@ pub const App = struct {
                     });
                 },
                 .files => files: {
-                    const strip = try diff_view.draw_strip(
+                    _ = try ymui.column_begin(ctx, @src(), .{
+                        .tag = "diff_view",
+                        .width = .grow,
+                        .height = .grow,
+                    });
+                    defer ymui.column_end(ctx);
+                    const strip = try diff_view.panel_strip(
                         &app.diff,
                         ctx,
                         .of(frame_metrics),
                         app.panel_maxed,
+                        &app.files,
                     );
-                    try app.files.draw(ctx, app.files_session());
-                    if (app.files.result == .loading and app.diff.surface == .files) {
+                    try app.files.draw(ctx, cards.right, .{
+                        .session = app.files_session(),
+                        .font = app.code_font,
+                        .focused = app.focus == .diff_view,
+                        .composer = ctx.find_tag("prompt_card") orelse .none,
+                    });
+                    if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
+                    if (app.files.backend == .host and app.files.result == .loading and
+                        app.diff.surface == .files)
+                    {
                         if (app.files.owner) |owner| app.ask(.{ .list_paths = owner });
                     }
                     break :files strip;
@@ -1214,10 +1250,17 @@ pub const App = struct {
                 .close => app.toggle_side(.right),
                 .maximize => app.panel_maxed = true,
                 .restore => app.panel_maxed = false,
+                .add_selection => try app.add_diff_selection(ctx),
+                .open_file => |file| {
+                    if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
+                        app.show_files();
+                    }
+                },
             }
             frame_layout.card_end(ctx);
         } else app.files.owner = null;
         frame_layout.cards_end(ctx);
+        try app.files.draw_finder(ctx);
         // The storage view comes with the settings.
         _ = try toasts_file.draw(&app.toasts, ctx);
         frame_layout.frame_end(ctx);
@@ -1485,6 +1528,12 @@ pub const App = struct {
                 .spacing = app.spacing,
                 .width = center.width,
             });
+            if (app.view.take_source()) |target| {
+                if (app.files.open(target)) {
+                    app.show_files();
+                    ctx.refresh(@src());
+                }
+            }
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
@@ -1528,18 +1577,28 @@ pub const App = struct {
             }
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {
+                    const same_draft = q.hold.kind == .draft_send and
+                        std.mem.eql(u8, q.hold.bytes.items, app.composer.text());
                     const hint = switch (q.hold.kind) {
                         .gap => "Queue history incomplete. Review last known text before sending",
                         .clear => "Clear unconfirmed. Unseen rows may be missing. " ++
                             "Review last known text",
                         .cancel => "Withdrawal unconfirmed. Check host history; recover saved text",
                         .send => "Delivery unconfirmed. Check host history; recover saved text",
+                        .draft_send => if (same_draft)
+                            "Delivery unconfirmed. Check host history; unlock draft"
+                        else
+                            "Delivery unconfirmed. Check host history; recover saved text",
                         .none => unreachable,
                     };
                     const key: ymui.id.Key = .{ .text = session };
                     if (try queue_file.keyed_control(ctx, @src(), key, hint, "queue_review")) {
                         if (app.composer.editing == .none) {
-                            app.composer.restore(&q.hold.bytes, &q.hold.continuing);
+                            if (same_draft) {
+                                q.hold.bytes.clearRetainingCapacity();
+                            } else {
+                                app.composer.restore(&q.hold.bytes, &q.hold.continuing);
+                            }
                             if (q.hold.bytes.items.len == 0) q.hold.kind = .none;
                         }
                         ctx.refresh(@src());
@@ -1591,8 +1650,10 @@ pub const App = struct {
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
-            .focused = !app.view.find.shown and app.focus == .composer and
-                !app.status.more.focused(ctx) and app.status.more.card == .none and
+            .focused = !app.files.finder_shown and !app.view.find.shown and
+                app.focus == .composer and
+                !app.diff.body.comment_open and !app.status.more.focused(ctx) and
+                app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
             .height = center.prompt_height,
@@ -1947,6 +2008,18 @@ pub const App = struct {
         app.show_settings_window(ctx, null);
     }
 
+    /// The sidebar gear closes Settings or returns to its last page.
+    pub fn toggle_settings_window(app: *App, ctx: *Context) void {
+        if (ctx.metrics.unit != .pixel) return app.open_settings_window(ctx);
+        if (app.settings_window.shown) {
+            app.settings_window.close(ctx, &app.palette);
+            return;
+        }
+        const previous = app.settings_window.schema_page;
+        app.open_settings_window(ctx);
+        if (app.settings_window.shown) app.settings_window.schema_page = previous;
+    }
+
     fn show_settings_window(
         app: *App,
         ctx: *Context,
@@ -2037,6 +2110,51 @@ pub const App = struct {
         }
     }
 
+    fn show_files(app: *App) void {
+        app.diff.surface = .files;
+        app.diff.launcher = .closed;
+        app.composer.image_preview.shown = false;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+    }
+
+    fn add_file_mention(app: *App, ctx: *Context, path: []const u8) Error!void {
+        if (try app.composer.append_file(app.gpa, path, ctx.now_ms)) {
+            app.panel_maxed = false;
+            app.focus = .composer;
+            ctx.focus = .none;
+        } else {
+            app.composer.set_notice(.info, "Cannot add this path to the draft", .{});
+        }
+        ctx.refresh(@src());
+    }
+
+    fn add_diff_selection(app: *App, ctx: *Context) Error!void {
+        const selection = app.diff.body.selection orelse return;
+        const added = app.composer.append_diff(
+            app.gpa,
+            &app.diff.rows,
+            selection,
+            app.diff.path(selection.file),
+            app.diff.body.comment(),
+            ctx.now_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {
+                app.composer.set_notice(.failure, "Cannot add selected lines", .{});
+                return;
+            },
+        };
+        if (added) {
+            app.diff.body.clear_selection();
+            app.panel_maxed = false;
+            app.focus = .composer;
+            ctx.focus = .none;
+        } else {
+            app.composer.set_notice(.info, "Make room in the draft to add these lines", .{});
+        }
+        ctx.refresh(@src());
+    }
+
     /// The keys no element took: Shift+Escape expands the right pane over the frame or gives
     /// the place back, Escape gives it back; else Escape interrupts the running shell line or
     /// turn.
@@ -2090,9 +2208,26 @@ pub const App = struct {
                 app.open_settings_window(ctx);
                 return;
             }
+            if (app.files.backend == .local and key.action == .press and key.code == .codepoint) {
+                var mods = key.mods;
+                mods.shift = false;
+                if (key.codepoint == 'e' and key.mods.shift and mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.show_files();
+                    app.files.open_len = 0;
+                    app.focus = .diff_view;
+                    ctx.focus = .none;
+                    ctx.refresh(@src());
+                    continue;
+                }
+            }
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());
-                app.open_command_palette(ctx);
+                if (app.files.backend == .local and app.diff.surface == .files and
+                    app.panels.shown(.right) and app.active_worker_tab() == null)
+                {
+                    app.files.open_finder(ctx);
+                } else app.open_command_palette(ctx);
                 return;
             }
             if (key.action == .press and key.code == .codepoint and key.codepoint == 'n') {

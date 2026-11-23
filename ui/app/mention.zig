@@ -415,8 +415,6 @@ pub fn format_drop(scratch: []u8, path: []const u8, text: []const u8, caret: u32
         separator(path[2]);
     const root: u32 = if (drive) 2 else if (path[0] == '/') 0 else return null;
     if (path.len > root + 1 and separator(path[root + 1])) return null;
-    if (!path_representable(path)) return null;
-    for (path) |byte| if (std.ascii.isControl(byte)) return null;
     // Classify the suffix, not the full name: a special icon for a basename must not hide
     // its image suffix. A directory and a suffixless file are both just path text here.
     const name = std.fs.path.basenameWindows(path);
@@ -427,6 +425,15 @@ pub fn format_drop(scratch: []u8, path: []const u8, text: []const u8, caret: u32
             if (std.ascii.eqlIgnoreCase(ext, extra)) return null;
         }
     }
+    return format_path(scratch, path, text, caret);
+}
+
+/// Appends a path from the project list, including images as mentions rather than attachments.
+pub fn format_path(scratch: []u8, path: []const u8, text: []const u8, caret: u32) ?[]const u8 {
+    assert(caret <= text.len);
+    if (path.len == 0 or path.len > PATH_BYTES_MAX) return null;
+    if (!path_representable(path)) return null;
+    for (path) |byte| if (std.ascii.isControl(byte)) return null;
     const need_space = caret > 0 and !is_space(code_point_before(text, caret));
     const lead: []const u8 = if (need_space) " " else "";
     const quote: []const u8 = if (path_needs_quotes(path)) "\"" else "";
@@ -1184,6 +1191,12 @@ pub const Tokens = struct {
     const Token = struct {
         text: Span,
         body: Span,
+        source: union(enum) { text, diff: DiffSource },
+    };
+
+    const DiffSource = struct {
+        path: Span,
+        lines: @import("diff_selection.zig").LineRange,
     };
 
     pub fn deinit(tokens: *Tokens, gpa: Allocator) void {
@@ -1207,7 +1220,18 @@ pub const Tokens = struct {
         var label_buffer: [64]u8 = undefined;
         const label = std.mem.print(&label_buffer, "Pasted" ++ NBSP ++ "text" ++ NBSP ++ "·" ++
             NBSP ++ "{d}" ++ NBSP ++ "lines", .{lines}) catch unreachable;
-        return tokens.add(gpa, label, body);
+        return tokens.add(gpa, label, body, null, "");
+    }
+
+    pub fn add_diff(
+        tokens: *Tokens,
+        gpa: Allocator,
+        label: []const u8,
+        body: []const u8,
+        path: []const u8,
+        lines: @import("diff_selection.zig").LineRange,
+    ) Allocator.Error!?[]const u8 {
+        return tokens.add(gpa, label, body, lines, path);
     }
 
     /// The chip of `body`: the known one, or a new one; a label that another chip has takes a
@@ -1217,13 +1241,17 @@ pub const Tokens = struct {
         gpa: Allocator,
         label: []const u8,
         body: []const u8,
+        lines: ?@import("diff_selection.zig").LineRange,
+        path: []const u8,
     ) Allocator.Error!?[]const u8 {
         assert(label.len <= LABEL_BYTES_MAX - 8);
         for (tokens.entries.items) |entry| {
+            if ((entry.source == .diff) != (lines != null)) continue;
             if (std.mem.eql(u8, tokens.slice(entry.body), body)) return tokens.slice(entry.text);
         }
         if (tokens.entries.items.len == TOKENS_MAX) return null;
-        if (tokens.bytes.items.len + body.len + CHIP_BYTES_MAX > TOKEN_BYTES_MAX) return null;
+        const need = body.len + path.len + CHIP_BYTES_MAX;
+        if (need > TOKEN_BYTES_MAX - tokens.bytes.items.len) return null;
         var text_buffer: [CHIP_BYTES_MAX]u8 = undefined;
         for (1..TOKENS_MAX + 2) |number| {
             const text = if (number == 1)
@@ -1235,16 +1263,22 @@ pub const Tokens = struct {
                 }) catch unreachable;
             if (tokens.find(text) != null) continue;
             try tokens.entries.ensureUnusedCapacity(gpa, 1);
-            try tokens.bytes.ensureUnusedCapacity(gpa, text.len + body.len);
+            try tokens.bytes.ensureUnusedCapacity(gpa, need);
             const text_start: u32 = @intCast(tokens.bytes.items.len);
             tokens.bytes.appendSliceAssumeCapacity(text);
             tokens.bytes.appendSliceAssumeCapacity(body);
+            const path_start: u32 = @intCast(tokens.bytes.items.len);
+            tokens.bytes.appendSliceAssumeCapacity(path);
             tokens.entries.appendAssumeCapacity(.{
                 .text = .{ .start = text_start, .len = @intCast(text.len) },
                 .body = .{
                     .start = text_start + @as(u32, @intCast(text.len)),
                     .len = @intCast(body.len),
                 },
+                .source = if (lines) |range| .{ .diff = .{
+                    .path = .{ .start = path_start, .len = @intCast(path.len) },
+                    .lines = range,
+                } } else .text,
             });
             return tokens.slice(tokens.entries.getLast().text);
         }
@@ -1298,7 +1332,7 @@ pub const Tokens = struct {
             try put_print(&out, arena, "  {d},", .{ref});
             const label = chip_label(tokens.slice(entry.text));
             const spaced = try std.mem.replaceOwned(u8, arena, label, NBSP, " ");
-            try put_cell(&out, arena, spaced);
+            try put_cell(&out, arena, spaced, false);
             try put_print(&out, arena, ",{d},", .{entry.body.len});
             for (marks.items, 0..) |mark, index| {
                 if (index > 0) try out.append(arena, ' ');
@@ -1308,7 +1342,17 @@ pub const Tokens = struct {
         }
         for (used.items, 1..) |token, ref| {
             const entry = tokens.entries.items[token];
-            try put_print(&out, arena, "ref {d} text:\n", .{ref});
+            switch (entry.source) {
+                .text => try put_print(&out, arena, "ref {d} text:\n", .{ref}),
+                .diff => |diff| {
+                    try put_print(&out, arena, "ref {d} diff ", .{ref});
+                    try put_cell(&out, arena, tokens.slice(diff.path), true);
+                    const range = diff.lines;
+                    try put_print(&out, arena, " {d}-{d}{s}:\n", .{
+                        range.first, range.last, if (range.old) " old" else "",
+                    });
+                },
+            }
             try out.appendSlice(arena, tokens.slice(entry.body));
             try out.append(arena, '\n');
         }
@@ -1335,11 +1379,16 @@ fn put_print(
 }
 
 /// A table cell: bare when it is safe, else quoted with JSON escapes.
-fn put_cell(out: *std.ArrayList(u8), arena: Allocator, cell: []const u8) Allocator.Error!void {
+fn put_cell(
+    out: *std.ArrayList(u8),
+    arena: Allocator,
+    cell: []const u8,
+    quote_spaces: bool,
+) Allocator.Error!void {
     var quote = cell.len == 0 or cell[0] == ' ' or cell[cell.len - 1] == ' ';
     for (cell) |byte| {
         const special = byte < 0x20 or byte == 0x7f or byte == ',' or byte == ':' or
-            byte == '"' or byte == '\\';
+            byte == '"' or byte == '\\' or (quote_spaces and byte == ' ');
         if (special) quote = true;
     }
     if (!quote) return out.appendSlice(arena, cell);

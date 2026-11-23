@@ -658,6 +658,7 @@ fn app_screen(
         // No state root means there is no default host socket either. Keep the window usable.
         var offline: App = .init(gpa);
         defer offline.deinit();
+        try offline.window_themes.start(gpa, io, init.environ_map.get("HOME"));
         offline.focus = .composer;
         offline.composer.set_notice(.failure, "No state folder. Offline; state not saved.", .{});
         return show(gpa, io, err_out, out, &offline, options, memory);
@@ -700,6 +701,7 @@ fn app_screen(
     var app: App = .init(gpa);
     defer app.deinit();
     app.composer.image_io = io;
+    app.files.backend = .local;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
         persistence.state.settings.chat_rich_blocks;
     app.view.rich_export_enabled = true;
@@ -709,6 +711,7 @@ fn app_screen(
     app.focus = .composer;
     app.palette.skill_rows = false;
     app.system_reduce_motion = gui.settings.system_reduce_motion();
+    try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {
@@ -739,6 +742,24 @@ const Loop = struct {
     report: ?*gui.frame_stats.Report,
     project_folder: []const u8,
 };
+
+fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
+    if (builtin.os.tag != .macos) return;
+    const path = @import("files_local.zig").reveal_path(io, arena, root, relative) catch |err| {
+        std.log.warn("Cannot reveal project file: {t}", .{err});
+        return;
+    };
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/open", "-R", "--", path },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = @import("ymir_client").discover.timeout_of(io, 1000),
+    }) catch |err| {
+        std.log.warn("Cannot start Finder: {t}", .{err});
+        return;
+    };
+    if (!result.term.success()) std.log.warn("Finder did not reveal the project file", .{});
+}
 
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
 /// changed the app; after each frame it does what the frame asked (`link.perform`); before each
@@ -788,7 +809,17 @@ fn app_loop(
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
-            pending = if (app.intent != .none or export_request != null or image_opened)
+            if (app.files.take_reveal()) |relative| {
+                reveal_file(renderer.io, arena, loop.project_folder, relative);
+            }
+            const files_changed = @import("files_local.zig").perform(
+                app,
+                renderer.io,
+                arena,
+                loop.project_folder,
+            );
+            pending = if (app.intent != .none or export_request != null or
+                image_opened or files_changed)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
