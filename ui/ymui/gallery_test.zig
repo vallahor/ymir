@@ -274,6 +274,48 @@ test "ymui gallery chat: the command card frames the right action and result" {
     }
 }
 
+test "ymui gallery chat: upload glyphs and track share the card insets" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var chat: ChatGallery = .{ .page = .chat };
+        _ = try setup.settle(ctx, &chat);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+        const card = try tagged_box(ctx, "chat_attachment");
+        const remove = try tagged_box(ctx, "attachment_remove");
+        const bar = try tagged_box(ctx, "attachment_progress");
+        const name = try label_box(ctx, "notes.txt");
+        const size = try label_box(ctx, "4096");
+        const unit = try label_box(ctx, "B");
+        var file: ?metrics.Rect = null;
+        var close: ?metrics.Rect = null;
+        for (frame.commands) |item| {
+            if (item.kind != .text or !card.contains(item.box.center())) continue;
+            const data = frame.user_data(&item) orelse continue;
+            if (data.icon == .file) file = item.box;
+            if (data.icon == .close) close = item.box;
+        }
+        const leading = file orelse return error.LabelNotFound;
+        const trailing = close orelse return error.LabelNotFound;
+        const inset = ctx.metrics.gap(.md);
+        const right = card.x + card.width;
+        try std.testing.expectEqual(inset, leading.x - card.x);
+        try std.testing.expectEqual(inset, right - trailing.x - trailing.width);
+        try std.testing.expectEqual(inset, right - remove.x - remove.width);
+        try std.testing.expect(leading.x + leading.width < name.x);
+        try std.testing.expect(name.x + name.width < remove.x);
+        try std.testing.expect(size.y >= remove.y + remove.height);
+        const center = (size.x + unit.x + unit.width) / 2;
+        try std.testing.expectApproxEqAbs(card.center().x, center, 1);
+        try std.testing.expect(bar.y >= size.y + size.height);
+        try std.testing.expectEqual(inset, bar.x - card.x);
+        try std.testing.expectEqual(inset, right - bar.x - bar.width);
+    }
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;
