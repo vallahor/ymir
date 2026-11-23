@@ -344,6 +344,27 @@ test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     try harness.expect_marked("x |");
 }
 
+test "ymui field: a disabled input with text settles" {
+    const Screen = struct {
+        buffer: *text_input.TextBuffer,
+
+        pub fn run(screen: @This(), ctx: *Context) Error!void {
+            _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .disabled = true });
+        }
+    };
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(40, 6));
+    defer t.deinit();
+    var bytes: [16]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&bytes);
+    try buffer.set("Read only");
+    const screen: Screen = .{ .buffer = &buffer };
+    _ = try renderer.run_frame(ctx, &t, screen);
+    const frame = try renderer.run_frame(ctx, &t, screen);
+    try testing.expectEqual(null, frame.refresh);
+}
+
 test "ymui field: two densities preserve the inset, frame, placeholder and IME anchor" {
     const Screen = struct {
         focused: bool,

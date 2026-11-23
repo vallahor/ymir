@@ -505,7 +505,7 @@ pub fn text_input(
     } else {
         edit.scroll_x = 0;
         // The first frame has no width yet: the next one places the view.
-        if (buffer.len > 0) ctx.refresh(src);
+        if (buffer.len > 0 and !options.disabled) ctx.refresh(src);
     }
 
     const resolved = element.resolve(ctx, .input, .xs, .{
