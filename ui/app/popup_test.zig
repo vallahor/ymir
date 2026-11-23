@@ -851,7 +851,7 @@ test "status More: the outside press dismisses without sending the draft" {
     try testing.expectEqualStrings("keep this", screen.app.composer.text());
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
-    try testing.expectEqual(Intent.submit, screen.app.take_intent());
+    try testing.expectEqual(Intent{ .submit = .queue }, screen.app.take_intent());
 }
 
 test "status More: bare Tab cycles through panes without stopping on the ellipsis" {
