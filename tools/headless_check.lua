@@ -382,7 +382,9 @@ local function start(job, index, vars, work)
     argv[#argv + 1] = job.fixture
     for _, a in ipairs(job.fixture_args) do argv[#argv + 1] = a end
   end
-  if job.name == "real_continue" then argv[#argv + 1] = "-c" end
+  if job.name == "real_continue" or job.name == "real_new_chat" then
+    argv[#argv + 1] = "-c"
+  end
   if job.project then argv[#argv + 1] = job.project end
   local paths = { job.fixture }
   guard(job.project or work, work, vars, table.unpack(paths))

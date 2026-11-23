@@ -900,7 +900,7 @@ pub const App = struct {
         else
             null;
         if (app.settings_window.shown) {
-            if (card_row != null or worker_view or app.current() == null) {
+            if (card_row != null or worker_view) {
                 app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
@@ -1571,6 +1571,7 @@ pub const App = struct {
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
+            .project_draft = pixels and app.current() == null,
             .focused = !app.view.find.shown and app.focus == .composer and
                 !app.status.more.focused(ctx) and app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette)),
@@ -1586,10 +1587,15 @@ pub const App = struct {
         ymui.row_end(ctx);
         switch (typed.action) {
             .none => {},
-            .model, .access => if (app.current() != null) {
-                app.palette.open_footer(if (typed.action == .model) .model else .access);
-                if (typed.action == .model or !app.palette.loaded) app.ask(.palette_load);
-                ctx.refresh(@src());
+            .model, .access => {
+                const has_session = app.current() != null;
+                if (has_session or (pixels and typed.action == .access)) {
+                    app.palette.open_footer(if (typed.action == .model) .model else .access);
+                    if (has_session and (typed.action == .model or !app.palette.loaded)) {
+                        app.ask(.palette_load);
+                    }
+                    ctx.refresh(@src());
+                }
             },
             .pick_files => app.composer.pick_files = true,
             .send => app.ask(.{ .submit = .queue }),
@@ -1913,14 +1919,11 @@ pub const App = struct {
     }
 
     pub fn open_settings_window(app: *App, ctx: *Context) void {
-        if (app.current() == null or app.active_worker_tab() != null) {
-            app.composer.set_notice(.info, "Open a main session to change its settings", .{});
-        } else {
-            app.palette.close();
-            app.settings_window.open();
-            if (!app.palette.loaded) app.ask(.palette_load);
-            ctx.focus = .none;
-        }
+        if (app.active_worker_tab() != null) return;
+        app.palette.close();
+        app.settings_window.open();
+        if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
+        ctx.focus = .none;
         ctx.refresh(@src());
     }
 

@@ -697,6 +697,9 @@ pub const GrammarsInstalledData = struct {
 /// The values of `keys` (all when empty); `scope` reads only that layer.
 pub const SettingsReadParams = struct {
     session: []const u8,
+    /// With no session, the project whose launch settings the composer shows.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
     scope: ?SettingLayer = null,
     keys: []const []const u8 = &.{},
 };
@@ -708,6 +711,9 @@ pub const SettingsReadResult = struct {
 /// `values` (an object of keys) or `key` and `value`.
 pub const SettingsWriteParams = struct {
     session: []const u8,
+    /// With no session, the project whose launch mode changes.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
     scope: WriteScope,
     key: ?[]const u8 = null,
     value: ?Value = null,

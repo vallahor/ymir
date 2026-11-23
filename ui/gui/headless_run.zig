@@ -2441,6 +2441,16 @@ pub fn run(
             try runner.open_session(index, .created);
         }
     }
+    if (app.current() == null) {
+        if (runner.real) |real| {
+            try link.load_project_access(
+                &app,
+                real.client,
+                runner.arena_state.allocator(),
+                real.project,
+            );
+        }
+    }
     try runner.settle();
     const commands = script.entries.items(.command);
     const lines = script.entries.items(.line);
