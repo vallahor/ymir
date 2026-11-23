@@ -620,7 +620,7 @@ pub const App = struct {
         const key = setting.key;
         const value = setting.value;
         app.status.set_setting(setting);
-        app.palette.schema.take(key, value);
+        app.palette.schema.take_layer(key, value, setting.scope);
         const Setting = enum { worker_bar_bottom, theme };
         switch (std.meta.stringToEnum(Setting, key) orelse return) {
             .worker_bar_bottom => {
