@@ -2,9 +2,14 @@
 //! reason in that phase. The host computes it from the run row and the facts only it has
 //! (a planned retry, a call to the parent, the start's git work). Pure: no store, no clock.
 
+const Status = @This();
+
 const std = @import("std");
 const run_module = @import("run.zig");
 const Run = run_module.Run;
+
+phase: Phase,
+reason: Reason,
 
 pub const Phase = enum { queued, running, idle, blocked, done, failed };
 
@@ -76,8 +81,6 @@ pub const Facts = struct {
     /// Sleeping on the reply to a call it sent its parent.
     asks_parent: bool = false,
 };
-
-pub const Status = struct { phase: Phase, reason: Reason };
 
 /// A run that should end with report{}: a plan step's worker, or a task that asks for it.
 /// A consultant answers its caller instead.
