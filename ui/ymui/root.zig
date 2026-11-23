@@ -178,6 +178,10 @@ pub const toolbar_begin = toolbar.toolbar_begin;
 pub const toolbar_end = toolbar.toolbar_end;
 pub const diffs = @import("diff.zig");
 pub const diff = diffs.diff;
+pub const docks = @import("dock.zig");
+pub const dock = docks.dock;
+pub const settings_pages = @import("settings_page.zig");
+pub const settings_page = settings_pages.settings_page;
 
 pub const lists = @import("list.zig");
 pub const list_begin = lists.list_begin;
@@ -251,4 +255,6 @@ test {
     _ = @import("status_bar_test.zig");
     _ = @import("title_bar_test.zig");
     _ = @import("diff_test.zig");
+    _ = @import("dock_test.zig");
+    _ = @import("settings_page_test.zig");
 }

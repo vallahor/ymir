@@ -40,6 +40,7 @@ pub const Page = enum(u8) {
     images,
     data,
     shell,
+    panels,
 };
 
 page: Page = .none,
@@ -152,6 +153,18 @@ shell_details: bool = false,
 shell_maximized: bool = false,
 shell_action: @import("title_bar.zig").Action = .none,
 
+// panels: mode, selection, dock layout and settings values belong to the caller.
+panels_mode: PanelDiff.Mode = .unified,
+panels_diff_selection: ?PanelDiff.Selection = null,
+panels_layout: PanelDock.Layout = .{},
+panels_settings_selection: PanelSettings.Selection = .{},
+panels_settings_content: PanelSettings.Content = .{ .draw = panels_setting_control },
+panels_query_bytes: [64]u8 = undefined,
+panels_query_len: u32 = 0,
+panels_wrap: bool = true,
+panels_numbers: bool = true,
+panels_restore: bool = false,
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -199,6 +212,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .images => try kit.images_page(ctx),
         .data => try kit.data_page(ctx),
         .shell => try kit.shell_page(ctx),
+        .panels => try kit.panels_page(ctx),
     }
     component.column_end(ctx);
 }
@@ -1688,5 +1702,175 @@ test "ymui gallery: shell composes four kit components and keeps its state" {
         try t.click_tag(ctx, "shell_info");
         _ = try t.settle(ctx, &kit);
         try std.testing.expect(kit.shell_details);
+    }
+}
+
+const PanelDiff = @import("diff.zig");
+const PanelDock = @import("dock.zig");
+const PanelSettings = @import("settings_page.zig");
+const PANEL_PATCH = "--- a/welcome.txt\n+++ b/welcome.txt\n@@ -1,5 +1,6 @@\n" ++
+    " Getting started\n Create a project\n Open a workspace\n-Use the old command\n" ++
+    "+Run the new command\n+Check the result\n Enjoy your work\n";
+
+fn panels_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    try kit.panels_actions(ctx);
+    var lines: [7]PanelDiff.Line = undefined;
+    var hunks: [1]PanelDiff.Hunk = undefined;
+    const patch = PanelDiff.parse(PANEL_PATCH, &lines, &hunks) catch unreachable;
+    var rows: [lines.len]PanelDiff.DisplayRow = undefined;
+    var indices: [lines.len]u32 = undefined;
+    const view = PanelDiff.prepare(&patch, &rows, &indices, .{
+        .mode = kit.panels_mode,
+        .fold_context = 2,
+    }) catch unreachable;
+    _ = try PanelDiff.diff(ctx, @src(), &patch, &kit.panels_diff_selection, .{
+        .tag = "panels.diff",
+        .key = .{ .number = @backingInt(kit.panels_mode) },
+        .visible_rows = 4,
+        .presentation = view,
+    });
+    var dock_content: PanelDock.Content = .{ .draw = panels_dock_content };
+    _ = try PanelDock.dock(ctx, @src(), &kit.panels_layout, .{
+        .left = &.{"Files"},
+        .center = &.{ "Editor", "Preview" },
+        .right = &.{"Outline"},
+        .bottom = &.{"Log"},
+    }, &dock_content, .{
+        .tag = "panels.dock",
+        .height = .{ .fixed = 6 * ctx.metrics.control_height(.compact) },
+    });
+    try kit.panels_settings(ctx);
+}
+
+fn panels_actions(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .width = .grow, .clip_x = true });
+    defer ctx.close();
+    if (try buttons.button(ctx, @src(), "Split diff", .{
+        .tag = "panels.split",
+        .size = .compact,
+        .on = kit.panels_mode == .split,
+    })) {
+        kit.panels_mode = if (kit.panels_mode == .split) .unified else .split;
+    }
+    for (std.enums.values(PanelDock.Edge)) |edge| {
+        const text, const tag, const dock = switch (edge) {
+            .left => .{ "Files", "panels.files", &kit.panels_layout.left },
+            .right => .{ "Outline", "panels.outline", &kit.panels_layout.right },
+            .bottom => .{ "Log", "panels.log", &kit.panels_layout.bottom },
+        };
+        if (try buttons.button(ctx, @src(), text, .{
+            .key = .{ .number = @backingInt(edge) },
+            .tag = tag,
+            .size = .compact,
+            .on = dock.visible,
+        })) kit.panels_layout.set_visible(edge, !dock.visible);
+    }
+}
+
+fn panels_dock_content(
+    _: *PanelDock.Content,
+    ctx: *Context,
+    region: PanelDock.Region,
+    index: u32,
+    _: bool,
+) Error!void {
+    const text = switch (region) {
+        .center => if (index == 0) "Edit welcome.txt" else "Preview welcome.txt",
+        .left => "welcome.txt",
+        .right => "Getting started",
+        .bottom => "Project loaded",
+    };
+    _ = try element.label(ctx, @src(), text, .{ .color = .muted, .wrap = .none });
+}
+
+fn panels_settings(kit: *GalleryKit, ctx: *Context) Error!void {
+    var query: text_input.TextBuffer = .{
+        .bytes = &kit.panels_query_bytes,
+        .len = kit.panels_query_len,
+    };
+    const result = try PanelSettings.settings_page(ctx, @src(), &.{
+        .pages = &.{
+            .{ .title = "Editor", .icon = .settings, .groups = .{ .end = 1 } },
+            .{ .title = "Startup", .icon = .folders, .groups = .{ .first = 1, .end = 2 } },
+        },
+        .groups = &.{
+            .{
+                .title = "Display",
+                .description = "These settings apply to text files.",
+                .footer = "Changes take effect immediately.",
+                .items = .{ .end = 2 },
+            },
+            .{
+                .title = "Workspace",
+                .variant = .surface,
+                .items = .{ .first = 2, .end = 3 },
+            },
+        },
+        .items = &.{
+            .{ .title = "Wrap text", .dirty = !kit.panels_wrap },
+            .{ .title = "Line numbers", .dirty = !kit.panels_numbers },
+            .{ .title = "Restore last project", .dirty = kit.panels_restore },
+        },
+    }, &kit.panels_settings_selection, &query, &kit.panels_settings_content, .{
+        .tag = "panels.settings",
+    });
+    kit.panels_query_len = query.len;
+    for (result.slice()) |event| {
+        switch (event) {
+            .page, .select_item => {},
+            .reset => |index| {
+                panels_setting_value(kit, index).* = index != 2;
+                ctx.refresh(@src());
+            },
+        }
+    }
+}
+
+fn panels_setting_value(kit: *GalleryKit, index: u32) *bool {
+    return switch (index) {
+        0 => &kit.panels_wrap,
+        1 => &kit.panels_numbers,
+        2 => &kit.panels_restore,
+        else => unreachable,
+    };
+}
+
+fn panels_setting_control(
+    content: *PanelSettings.Content,
+    ctx: *Context,
+    index: u32,
+    disabled: bool,
+) Error!void {
+    const kit: *GalleryKit = @fieldParentPtr("panels_settings_content", content);
+    _ = try checkbox_file.checkbox(ctx, @src(), "Enabled", panels_setting_value(kit, index), .{
+        .disabled = disabled,
+    });
+}
+
+test "ymui gallery: panels shows the diff, dock and settings at both densities" {
+    const gpa = std.testing.allocator;
+    for ([_]metrics.Metrics{ .cells(90, 30), .pixels(.{ .width = 900, .height = 620 }, 1) }) |m| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: @import("testing.zig").Testing = .init(gpa, m);
+        defer t.deinit();
+        var kit: GalleryKit = .{ .page = .panels };
+        _ = try t.settle(ctx, &kit);
+        const tags = [_][]const u8{
+            "panels.diff.fold.0", "panels.dock.center", "panels.settings.item.0",
+        };
+        for (tags) |tag| {
+            try std.testing.expect(ctx.find_tag(tag) != null);
+        }
+        try t.click_tag(ctx, "panels.split");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expectEqual(.split, kit.panels_mode);
+        try t.click_tag(ctx, "panels.files");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expectEqual(null, ctx.find_tag("panels.dock.left"));
+        try t.click_tag(ctx, "panels.settings.search");
+        try t.paste("project");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expect(ctx.find_tag("panels.settings.match.2") != null);
     }
 }
