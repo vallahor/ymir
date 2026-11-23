@@ -120,6 +120,51 @@ test "app sidebar: a narrow pixel card keeps its allocated width" {
     try testing.expectEqual(32, (try box_of(ctx, "side_new_session")).width);
 }
 
+test "app sidebar: the search row follows the list's edges, its top gap equals its side gap" {
+    var app: App = undefined;
+    try fixed_app(&app);
+    defer app.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+    var search_icon: ?ymui.metrics.Rect = null;
+    var pen_icon: ?ymui.metrics.Rect = null;
+    var folder_icon: ?ymui.metrics.Rect = null;
+    var chevron_icon: ?ymui.metrics.Rect = null;
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        const data = frame.user_data(cmd) orelse continue;
+        switch (data.icon) {
+            .oct_search => search_icon = cmd.box,
+            .square_pen => if (pen_icon == null) {
+                pen_icon = cmd.box;
+            },
+            .oct_folder => if (folder_icon == null) {
+                folder_icon = cmd.box;
+            },
+            .oct_chevron_down, .oct_chevron_right => if (chevron_icon == null) {
+                chevron_icon = cmd.box;
+            },
+            else => {},
+        }
+    }
+    // The painted sidebar card, the field and the first project's header ("Sessions").
+    const body = try box_of(ctx, "sidebar");
+    const field = try box_of(ctx, "side_search");
+    const project = try box_of(ctx, "project_0");
+    try testing.expectEqual(project.x, field.x);
+    try testing.expectEqual(folder_icon.?.x, search_icon.?.x);
+    try testing.expectEqual(
+        chevron_icon.?.x + chevron_icon.?.width,
+        pen_icon.?.x + pen_icon.?.width,
+    );
+    try testing.expectEqual(field.x - body.x, field.y - body.y);
+    try testing.expectEqual(12, field.y - body.y);
+}
+
 test "app sidebar: Up and Down select in range, Enter opens, n makes a session" {
     var app: App = undefined;
     try fixed_app(&app);
@@ -418,7 +463,8 @@ test "app frame: three cards, breadcrumb and toggles" {
     const right_card = try box_of(ctx, "right_card");
     try testing.expectEqual(256, sidebar_card.width);
     const search = try box_of(ctx, "side_search");
-    try testing.expectEqual(sidebar_card.y + 2, search.y);
+    // The search row is 12 px under the card's top, as far as the list's rows from its sides.
+    try testing.expectEqual(sidebar_card.y + 2 + 12, search.y);
     try testing.expectEqual(32, search.height);
     const selected = try box_of(ctx, "session_1");
     try testing.expectEqual(sidebar_card.x + 8 + 4, selected.x);
