@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const notes = @import("../agent/notes.zig");
 const project_notes = @import("../harness/project_notes.zig");
 const Hints = @import("../lessons/hints.zig");
-const status_push = @import("../workers/status_push.zig");
+const Push = @import("../workers/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
 const focus_module = @import("../agent/focus.zig");
@@ -29,7 +29,7 @@ pub const Workers = struct {
     clock: Clock,
     db: sqlite.Db,
     planner_db: sqlite.Db,
-    push: status_push.Push,
+    push: Push,
 
     pub fn init(gpa: Allocator, clock: Clock, db: sqlite.Db, planner_db: sqlite.Db, me: []const u8) Workers {
         return .{ .gpa = gpa, .clock = clock, .db = db, .planner_db = planner_db, .push = .{ .gpa = gpa, .me = me } };
@@ -82,7 +82,7 @@ pub const NoteSources = struct {
         const workers = if (from(context).workers) |*workers| workers else return 0;
         var arena: std.heap.ArenaAllocator = .init(workers.gpa);
         defer arena.deinit();
-        return status_push.live_children(arena.allocator(), workers.db, workers.push.me) catch |err| {
+        return Push.live_children(arena.allocator(), workers.db, workers.push.me) catch |err| {
             std.log.warn("notes: the workers were not counted: {t}", .{err});
             return 0;
         };
@@ -133,7 +133,7 @@ test "note sources: with workers the sleep hint counts the live children and the
     try testing.expectEqual(1, sources.vtable.live_children(sources.context));
     try testing.expectEqualStrings("", try sources.vtable.status(sources.context, arena));
     try workers_db.run_put(db, testing.allocator, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .sleeping }, "s_1", null);
-    clock.wall += status_push.PUSH_MS;
+    clock.wall += Push.PUSH_MS;
     try testing.expectEqualStrings("[ymir status] yw_1: sleeping", try sources.vtable.status(sources.context, arena));
 }
 

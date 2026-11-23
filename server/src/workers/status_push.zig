@@ -3,6 +3,10 @@
 //! state, what it waits for, its limit hold, its plan step, an unanswered call to this agent,
 //! idle too long). A child seen for the first time gets no line: its start told it. An ended
 //! child gets none: its end mail tells it.
+//!
+//! The push state of one agent.
+
+const Push = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,6 +15,15 @@ const planner = @import("planner.zig");
 const Run = @import("run.zig").Run;
 
 const Db = db_module.Db;
+
+gpa: Allocator,
+/// The agent: its run id, or `sup:<session>`.
+me: []const u8,
+/// Wall ms of the last read; null: none yet.
+pushed_at_ms: ?i64 = null,
+/// The signature of each live child at the last push; the keys are owned.
+pushed: std.StringHashMapUnmanaged(u64) = .empty,
+
 pub const Error = db_module.Error || planner.Error;
 
 /// A push reads the rows at most this often.
@@ -126,76 +139,71 @@ fn step_of(arena: Allocator, planner_db: ?Db, plans: *std.AutoHashMapUnmanaged(i
     return plan.steps[run.step - 1].state;
 }
 
-/// The push state of one agent.
-pub const Push = struct {
-    gpa: Allocator,
-    /// The agent: its run id, or `sup:<session>`.
-    me: []const u8,
-    /// Wall ms of the last read; null: none yet.
-    pushed_at_ms: ?i64 = null,
-    /// The signature of each live child at the last push; the keys are owned.
-    pushed: std.StringHashMapUnmanaged(u64) = .empty,
+pub fn deinit(push: *Push) void {
+    var keys = push.pushed.keyIterator();
+    while (keys.next()) |key| push.gpa.free(key.*);
+    push.pushed.deinit(push.gpa);
+    push.* = undefined;
+}
 
-    pub fn deinit(push: *Push) void {
-        var keys = push.pushed.keyIterator();
-        while (keys.next()) |key| push.gpa.free(key.*);
-        push.pushed.deinit(push.gpa);
-        push.* = undefined;
+/// The status lines of the children that changed since the last push; "" when none
+/// changed or the last read is less than PUSH_MS ago.
+pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64) Error![]const u8 {
+    if (push.pushed_at_ms) |at| {
+        if (now_ms - at < PUSH_MS) return "";
     }
-
-    /// The status lines of the children that changed since the last push; "" when none
-    /// changed or the last read is less than PUSH_MS ago.
-    pub fn lines(push: *Push, arena: Allocator, db: Db, planner_db: ?Db, now_ms: i64) Error![]const u8 {
-        if (push.pushed_at_ms) |at| {
-            if (now_ms - at < PUSH_MS) return "";
-        }
-        push.pushed_at_ms = now_ms;
-        const runs = try children(arena, db, push.me);
-        if (runs.len == 0 and push.pushed.count() == 0) return "";
-        const calls = try db_module.calls_open(db, arena, push.me);
-        var plans: std.AutoHashMapUnmanaged(i64, ?planner.Plan) = .empty;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        var out: std.ArrayList(u8) = .empty;
-        var shown: u32 = 0;
-        var more: u32 = 0;
-        for (runs) |*run| {
-            try seen.put(arena, run.id, {});
-            const child = try child_status(arena, run, try step_of(arena, planner_db, &plans, run), open_call_of(calls, run.id), now_ms);
-            const slot = try push.pushed.getOrPut(push.gpa, run.id);
-            if (!slot.found_existing) {
-                slot.key_ptr.* = push.gpa.dupe(u8, run.id) catch |err| {
-                    _ = push.pushed.remove(run.id);
-                    return err;
-                };
-                slot.value_ptr.* = child.signature;
-                continue;
-            }
-            if (slot.value_ptr.* == child.signature) continue;
+    push.pushed_at_ms = now_ms;
+    const runs = try children(arena, db, push.me);
+    if (runs.len == 0 and push.pushed.count() == 0) return "";
+    const calls = try db_module.calls_open(db, arena, push.me);
+    var plans: std.AutoHashMapUnmanaged(i64, ?planner.Plan) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList(u8) = .empty;
+    var shown: u32 = 0;
+    var more: u32 = 0;
+    for (runs) |*run| {
+        try seen.put(arena, run.id, {});
+        const child = try child_status(
+            arena,
+            run,
+            try step_of(arena, planner_db, &plans, run),
+            open_call_of(calls, run.id),
+            now_ms,
+        );
+        const slot = try push.pushed.getOrPut(push.gpa, run.id);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = push.gpa.dupe(u8, run.id) catch |err| {
+                _ = push.pushed.remove(run.id);
+                return err;
+            };
             slot.value_ptr.* = child.signature;
-            if (shown == PUSH_LINES) {
-                more += 1;
-                continue;
-            }
-            shown += 1;
-            if (out.items.len > 0) try out.append(arena, '\n');
-            try out.appendSlice(arena, try status_line(arena, run, child.text));
+            continue;
         }
-        var gone: std.ArrayList([]const u8) = .empty;
-        var keys = push.pushed.keyIterator();
-        while (keys.next()) |key| {
-            if (!seen.contains(key.*)) try gone.append(arena, key.*);
+        if (slot.value_ptr.* == child.signature) continue;
+        slot.value_ptr.* = child.signature;
+        if (shown == PUSH_LINES) {
+            more += 1;
+            continue;
         }
-        for (gone.items) |key| {
-            _ = push.pushed.remove(key);
-            push.gpa.free(key);
-        }
-        if (more > 0) {
-            if (out.items.len > 0) try out.append(arena, '\n');
-            try out.print(arena, "[ymir status] {d} more changed: children{{}} lists them", .{more});
-        }
-        return out.items;
+        shown += 1;
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.appendSlice(arena, try status_line(arena, run, child.text));
     }
-};
+    var gone: std.ArrayList([]const u8) = .empty;
+    var keys = push.pushed.keyIterator();
+    while (keys.next()) |key| {
+        if (!seen.contains(key.*)) try gone.append(arena, key.*);
+    }
+    for (gone.items) |key| {
+        _ = push.pushed.remove(key);
+        push.gpa.free(key);
+    }
+    if (more > 0) {
+        if (out.items.len > 0) try out.append(arena, '\n');
+        try out.print(arena, "[ymir status] {d} more changed: children{{}} lists them", .{more});
+    }
+    return out.items;
+}
 
 // ---- tests --------------------------------------------------------------------------------
 
