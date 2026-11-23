@@ -12,6 +12,7 @@
 const Scheduler = @This();
 
 const std = @import("std");
+const assert = std.debug.assert;
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
 const actor_module = @import("actor.zig");
@@ -266,12 +267,14 @@ pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 /// of a UTF-8 character.
 fn answer_kept_len(answer: []const u8) usize {
     if (answer.len <= ANSWER_KEPT_BYTES_MAX) return answer.len;
+    comptime assert(ANSWER_KEPT_BYTES_MAX >= 3);
     var len: usize = ANSWER_KEPT_BYTES_MAX;
     // A UTF-8 character has at most 3 continuation bytes.
     for (0..3) |_| {
         if ((answer[len] & 0xC0) != 0x80) break;
         len -= 1;
     }
+    assert(len <= ANSWER_KEPT_BYTES_MAX);
     return len;
 }
 
@@ -322,6 +325,7 @@ pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, 
 
 /// The reasons of the last start that a limit refused.
 pub fn refused(scheduler: *const Scheduler) []const u8 {
+    assert(scheduler.refused_len <= scheduler.refused_buffer.len);
     return scheduler.refused_buffer[0..scheduler.refused_len];
 }
 
@@ -403,6 +407,7 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
 /// one log line until a write reaches project.db: `persist` writes it with the row, so the
 /// row's `ended` and its answer arrive together. A newer answer replaces a kept one.
 fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
+    assert(index < scheduler.actor.entries.items.len);
     const gpa = scheduler.actor.gpa;
     const entry = &scheduler.actor.entries.items[index];
     const logged = entry.answer_unsaved != null or entry.unsaved;
@@ -432,8 +437,12 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
 /// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
 /// the row's; null when there is no row.
 pub fn answer_read(scheduler: *Scheduler, gpa: std.mem.Allocator, index: u32) Error!?[]u8 {
+    assert(index < scheduler.actor.entries.items.len);
     const entry = &scheduler.actor.entries.items[index];
-    if (entry.answer_unsaved) |answer| return try gpa.dupe(u8, answer);
+    if (entry.answer_unsaved) |answer| {
+        assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
+        return try gpa.dupe(u8, answer);
+    }
     return db_module.run_answer(scheduler.db, gpa, entry.run.id);
 }
 
@@ -469,6 +478,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
         }
         return err;
     };
+    assert(index < scheduler.actor.entries.items.len);
     return index;
 }
 
@@ -676,7 +686,9 @@ fn release_claims(scheduler: *Scheduler, index: u32) Error!void {
 /// the run unsaved, with one log line until a write reaches project.db again; the caller
 /// gets the error.
 pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
+    assert(index < scheduler.actor.entries.items.len);
     const entry = &scheduler.actor.entries.items[index];
+    if (entry.answer_unsaved) |answer| assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
     db_module.run_put(
         scheduler.db,
         scheduler.gpa,
@@ -895,6 +907,8 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
             .exited = .{ .run = index, .why = LOST },
         });
     }
+    assert(taken == rows.len);
+    assert(adopted <= taken);
     if (adopted == 0) return 0;
     // Queued runs take free slots; timers that passed end.
     var effects: Effects = .{};
@@ -942,6 +956,8 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
     var effects: Effects = .{};
     try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
     try scheduler.run_effects(&effects);
+    assert(live_taken == live.len);
+    assert(held_taken == held.len);
     return @intCast(live.len + held.len);
 }
 

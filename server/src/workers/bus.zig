@@ -16,6 +16,7 @@
 const Bus = @This();
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 arena: Allocator,
@@ -117,12 +118,14 @@ pub fn claim(
     const queued = bus.want_of(who, pattern) != null;
     if (!queued) {
         if (bus.holds.items.len + bus.wants.items.len >= CLAIMS_MAX) return error.TooManyClaims;
+        const previous_count = bus.wants.items.len;
         try bus.wants.append(bus.arena, .{
             .pattern = try bus.arena.dupe(u8, pattern),
             .who = try bus.arena.dupe(u8, who),
             .prio = prio,
             .since = now_ms,
         });
+        assert(bus.wants.items.len == previous_count + 1);
         // The holder learns that someone waits.
         if (bus.held_by_other(who, pattern)) |holder| {
             try bus.note(holder, try bus.arena.print(
@@ -136,7 +139,9 @@ pub fn claim(
     for (bus.holds.items) |h| {
         if (eql(h.who, who) and eql(h.pattern, pattern)) return .{ .granted = true };
     }
-    const mine = bus.wants.items[bus.want_of(who, pattern).?];
+    const position = bus.want_of(who, pattern);
+    assert(position != null);
+    const mine = bus.wants.items[position.?];
     var result: ClaimResult = .{
         .granted = false,
         .holder = bus.held_by_other(who, pattern) orelse "",
@@ -160,7 +165,8 @@ pub fn claim(
 /// holds let go.
 pub fn release(bus: *Bus, who: []const u8, pattern: []const u8, now_ms: i64) Allocator.Error!u32 {
     var n: u32 = 0;
-    var i = bus.holds.items.len;
+    const holds_before = bus.holds.items.len;
+    var i = holds_before;
     while (i > 0) {
         i -= 1;
         const h = bus.holds.items[i];
@@ -173,6 +179,7 @@ pub fn release(bus: *Bus, who: []const u8, pattern: []const u8, now_ms: i64) All
             n += 1;
         }
     }
+    assert(bus.holds.items.len + n == holds_before);
     i = bus.wants.items.len;
     while (i > 0) {
         i -= 1;
@@ -198,6 +205,8 @@ fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
         wants: []const Want,
         now_ms: i64,
         fn before(r: @This(), a: usize, b: usize) bool {
+            assert(a < r.wants.len);
+            assert(b < r.wants.len);
             const ra = rank(r.wants[a], r.now_ms);
             const rb = rank(r.wants[b], r.now_ms);
             return ra > rb or ra == rb and r.wants[a].since < r.wants[b].since;
@@ -211,6 +220,7 @@ fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
     const done = try bus.arena.alloc(bool, count);
     @memset(done, false);
     for (order) |i| {
+        assert(i < count);
         const w = bus.wants.items[i];
         const ahead = for (blocked.items) |k| {
             if (!eql(bus.wants.items[k].who, w.who) and overlap(
@@ -232,6 +242,7 @@ fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
             ), true);
         }
     }
+    assert(bus.wants.items.len == count);
     var i = count;
     while (i > 0) {
         i -= 1;
@@ -357,6 +368,8 @@ fn match(p: []const u8, s: []const u8) bool {
         }
         // Back to the last star: it takes one more byte, never a `/`.
         const at = star orelse return false;
+        assert(at < p.len);
+        assert(star_s <= si);
         if (s[star_s] == '/') return false;
         star_s += 1;
         si = star_s;
@@ -368,6 +381,8 @@ fn match(p: []const u8, s: []const u8) bool {
 
 /// The index of the `]` that ends the class at `start`; null: no end.
 fn class_end(p: []const u8, start: usize) ?usize {
+    assert(start < p.len);
+    assert(p[start] == '[');
     var i = start + 1;
     if (i < p.len and p[i] == '^') i += 1;
     // A `]` first is a member.

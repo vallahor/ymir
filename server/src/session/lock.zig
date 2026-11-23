@@ -100,16 +100,20 @@ pub fn file_holder(gpa: std.mem.Allocator, lock_path: []const u8) u32 {
 fn holder_of_name(gpa: std.mem.Allocator, name: [:0]const u8) u32 {
     var buffer: [HOLDER_BYTES - 1]u8 = undefined;
     const count = if (is_windows) windows_part.read_holder(gpa, name, &buffer) else posix_part.read_holder(name, &buffer);
+    assert(count <= buffer.len);
     const text = std.mem.trim(u8, buffer[0..count], " \n\r\t");
     return std.fmt.parseInt(u32, text, 10) catch 0;
 }
 
 /// "\n", the pid padded with spaces, "\n"; pid 0 leaves the middle blank.
 pub fn holder_record(pid: u32) [HOLDER_BYTES]u8 {
+    comptime assert(HOLDER_BYTES >= 10 + 2);
     var record: [HOLDER_BYTES]u8 = @splat(' ');
     record[0] = '\n';
     record[HOLDER_BYTES - 1] = '\n';
     if (pid > 0) _ = std.mem.print(record[1 .. HOLDER_BYTES - 1], "{d}", .{pid}) catch unreachable;
+    assert(record[0] == '\n');
+    assert(record[HOLDER_BYTES - 1] == '\n');
     return record;
 }
 
@@ -141,7 +145,9 @@ fn resolved_through_parent(gpa: std.mem.Allocator, io: std.Io, db_path: []const 
 
 fn current_pid() u32 {
     if (is_windows) return windows_part.GetCurrentProcessId();
-    return @intCast(std.c.getpid());
+    const pid = std.c.getpid();
+    assert(pid > 0);
+    return @intCast(pid);
 }
 
 const posix_part = struct {
@@ -198,6 +204,7 @@ const posix_part = struct {
     }
 
     fn fd_id(fd: c.fd_t) ?FileId {
+        assert(fd >= 0);
         if (IS_LINUX) return statx_id(fd, "", std.os.linux.AT.EMPTY_PATH);
         var status: c.Stat = undefined;
         if (c.fstat(fd, &status) != 0) return null;
@@ -212,6 +219,7 @@ const posix_part = struct {
     }
 
     fn release(fd: c.fd_t) void {
+        assert(fd >= 0);
         // A child forked before close may share this open file description: unlock first.
         var tries: u32 = 0;
         while (c.flock(fd, LOCK_UN) != 0) : (tries += 1) {
@@ -223,6 +231,8 @@ const posix_part = struct {
     }
 
     fn write_at_zero(fd: c.fd_t, record: []const u8) void {
+        assert(fd >= 0);
+        assert(record.len == HOLDER_BYTES);
         _ = c.pwrite(fd, record.ptr, record.len, 0);
     }
 
@@ -233,6 +243,7 @@ const posix_part = struct {
         defer _ = c.close(fd);
         const count = c.pread(fd, buffer.ptr, buffer.len, 1);
         if (count <= 0) return 0;
+        assert(@as(usize, @intCast(count)) <= buffer.len);
         return @intCast(count);
     }
 };
@@ -335,12 +346,15 @@ const windows_part = struct {
     }
 
     fn release(handle: HANDLE) void {
+        assert(handle != windows.INVALID_HANDLE_VALUE);
         var overlapped: OVERLAPPED = .{};
         _ = UnlockFileEx(handle, 0, 1, 0, &overlapped);
         _ = CloseHandle(handle);
     }
 
     fn write_at_zero(handle: HANDLE, record: []const u8) void {
+        assert(handle != windows.INVALID_HANDLE_VALUE);
+        assert(record.len == HOLDER_BYTES);
         var overlapped: OVERLAPPED = .{};
         var written: DWORD = 0;
         _ = WriteFile(handle, record.ptr, @intCast(record.len), &written, &overlapped);
@@ -352,6 +366,7 @@ const windows_part = struct {
         var overlapped: OVERLAPPED = .{ .Offset = 1 };
         var count: DWORD = 0;
         if (ReadFile(handle, buffer.ptr, @intCast(buffer.len), &count, &overlapped) == 0) return 0;
+        assert(count <= buffer.len);
         return count;
     }
 };

@@ -6,6 +6,7 @@
 //! keeps ids unique, so an old id never names a new plan.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
 
 pub const Db = sqlite.Db;
@@ -70,6 +71,7 @@ pub const Plan = struct {
 
     /// The steps that `n` needs and that have not ended, as a bit set of step numbers.
     pub fn waits_for(plan: *const Plan, n: u32) u32 {
+        comptime assert(PLAN_STEPS_MAX < @bitSizeOf(u32));
         var set: u32 = 0;
         for (plan.steps[n - 1].needs) |b| {
             if (!ended(plan.steps[b - 1].state)) set |= @as(u32, 1) << @intCast(b);
@@ -183,7 +185,8 @@ fn exec_plan(db: Db, sql: []const u8, id: i64) Error!void {
     var statement = try db.prepare(sql);
     defer statement.finalize();
     if (std.mem.find(u8, sql, "?1") != null) try statement.bind_int(1, id);
-    _ = try statement.step();
+    const has_row = try statement.step();
+    assert(!has_row);
 }
 
 fn one_line(text: []const u8, max: usize) bool {
@@ -224,6 +227,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
             });
         }
     }
+    assert(steps.items.len <= PLAN_STEPS_MAX);
     for (steps.items) |*step| {
         var criteria: std.ArrayList(Criterion) = .empty;
         var statement = try db.prepare("SELECT text, pass, note FROM criterion WHERE plan = ?1 AND n = ?2 ORDER BY k LIMIT ?3");
@@ -238,6 +242,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                 .note = try arena.dupe(u8, statement.column_text(2)),
             });
         }
+        assert(criteria.items.len <= CRITERIA_MAX);
         step.criteria = criteria.items;
         var needs: std.ArrayList(u32) = .empty;
         var links = try db.prepare("SELECT b FROM link WHERE plan = ?1 AND a = ?2 AND kind = 0 ORDER BY b LIMIT ?3");
@@ -249,6 +254,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
             const b: u32 = @intCast(links.column_int(0));
             if (b >= 1 and b <= steps.items.len) try needs.append(arena, b);
         }
+        assert(needs.items.len <= PLAN_STEPS_MAX);
         step.needs = needs.items;
     }
     plan.steps = steps.items;
@@ -361,6 +367,7 @@ pub fn set_step(db: Db, gpa: std.mem.Allocator, id: i64, n: u32, update: StepUpd
     var all_ended = true;
     for (plan.steps) |other| all_ended = all_ended and ended(other.state);
     if (all_ended) {
+        assert(changed.next_active == 0);
         try delete_rows(db, id);
         changed.plan_ended = true;
     } else {
@@ -368,6 +375,7 @@ pub fn set_step(db: Db, gpa: std.mem.Allocator, id: i64, n: u32, update: StepUpd
     }
     try db.commit();
     committed = true;
+    assert(changed.state == step.state);
     return .{ .ok = changed };
 }
 

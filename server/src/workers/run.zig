@@ -482,14 +482,22 @@ pub const Run = struct {
         }
         errdefer out.deinit(gpa);
         inline for (INFO.field_names, INFO.field_types) |name, Field| {
-            if (Field == []const u8) @field(out, name) = try gpa.dupe(u8, @field(run, name));
+            if (Field == []const u8) {
+                const source = @field(run, name);
+                const copy = try gpa.dupe(u8, source);
+                assert(copy.len == source.len);
+                if (source.len > 0) assert(copy.ptr != source.ptr);
+                @field(out, name) = copy;
+            }
         }
         return out;
     }
 
     /// Replaces one owned string field.
     pub fn set(run: *Run, gpa: std.mem.Allocator, comptime field: []const u8, value: []const u8) error{OutOfMemory}!void {
+        comptime assert(@TypeOf(@field(run, field)) == []const u8);
         const copy = try gpa.dupe(u8, value);
+        if (value.len > 0) assert(copy.ptr != value.ptr);
         gpa.free(@field(run, field));
         @field(run, field) = copy;
     }
@@ -527,6 +535,8 @@ pub const Run = struct {
             if (line.len <= RESULT_MAX) return line;
             var cut: usize = RESULT_MAX;
             while (cut > 0 and line[cut] & 0xC0 == 0x80) cut -= 1;
+            assert(cut <= RESULT_MAX);
+            if (cut > 0) assert(line[cut] & 0xC0 != 0x80);
             return line[0..cut];
         }
         return "";
@@ -535,7 +545,9 @@ pub const Run = struct {
 
 /// A run id: `yw_` and 16 hex digits.
 pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {
-    return std.mem.print(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
+    const id = std.mem.print(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
+    assert(id.len == buffer.len);
+    return id;
 }
 
 const testing = std.testing;
