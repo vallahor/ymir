@@ -116,6 +116,9 @@ const Screen = struct {
 
     // B has no pending work, so open reads A and drops B's subscription.
     fn reopen_a(s: *Screen, items: []const u8) !void {
+        // This peer implements the snapshot and session read, not the optional listings.
+        for ([_]wire.Method{ .@"queue/list", .@"settings/read", .@"workers/list" }) |method|
+            s.client.served.remove(method);
         const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":10}";
         try s.reply(0, try s.arena.allocator().print("{s}{s}{s}", .{
             "\"result\":{\"last_seq\":10,\"snapshot\":{\"snapshot_seq\":10,\"session\":" ++ session ++ ",\"items\":[",
@@ -691,12 +694,13 @@ fn serve_reconnect(server: *std.Io.net.Server) !void {
     defer peer.close(io);
     const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":12}";
     const results = [_][]const u8{
-        \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},"client":{"id":"c","level":"drive"}}
-        ,
+        "{\"protocol_version\":1,\"server_info\":{\"name\":\"test\",\"version\":\"1\"}," ++
+            "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
+            "\"capabilities\":{\"methods\":[\"initialize\",\"session/subscribe\",\"session/read\"]}}",
         \\{"last_seq":12}
         ,
         "{\"last_seq\":12,\"snapshot\":{\"session\":" ++ session ++ ",\"snapshot_seq\":12," ++
-            \\"items":[{"id":"delivered","kind":"user_message","status":"completed","data":{"text":"seen"}}],
+            "\"items\":[{\"id\":\"delivered\",\"kind\":\"user_message\",\"status\":\"completed\",\"data\":{\"text\":\"seen\"}}]," ++
             \\"queue":[{"id":"waiting","mode":"steer","text":"still pending"}]}}
         ,
         "{\"session\":" ++ session ++ "}",
