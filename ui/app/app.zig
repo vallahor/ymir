@@ -880,7 +880,10 @@ pub const App = struct {
         const available = @max(0, pane_height - bottom);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
-        const status_height = @as(f32, @floatFromInt(status_lines)) * frame_metrics.line;
+        // In the window the notice is one line above the status row.
+        const notice_row = pixels and status_lines > 0 and app.composer.notice_len > 0;
+        const status_height = @as(f32, @floatFromInt(status_lines + @intFromBool(notice_row))) *
+            frame_metrics.line;
         const width = composer_file.Composer.card_width(frame_metrics, cards.center);
         const prompt = app.composer.extent(ctx, pane_height, width);
         const prompt_height = @min(prompt.height, available - status_height);
@@ -926,16 +929,17 @@ pub const App = struct {
         var ink_adjust: f32 = 0;
         if (pixels and status_lines > 0 and cards.center > 0) {
             const flow_height = @as(f32, @floatFromInt(flow_lines)) * frame_metrics.line;
+            const row_height = frame_metrics.line;
             const row_y = frame_metrics.size.height - sizes.gap - bottom - prompt_height -
-                status_height - flow_height;
+                row_height - flow_height;
             // The row stays against the prompt (or the card below it). Only its upper gap
             // changes. Without fonts use the entire slot: the adjustment is zero.
             if (ctx.cap_ink(.small, .{
                 .x = 0,
                 .y = row_y,
                 .width = width,
-                .height = status_height,
-            })) |ink| ink_adjust = ink.top - (status_height - ink.bottom);
+                .height = row_height,
+            })) |ink| ink_adjust = ink.top - (row_height - ink.bottom);
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
             .width = cards.center,
@@ -945,6 +949,7 @@ pub const App = struct {
             .prompt_height = prompt_height,
             .visible_lines = prompt.visible_lines,
             .status_lines = status_lines,
+            .notice = notice_row,
             .flow_lines = flow_lines,
             .popup = popup,
             .above = above,
@@ -1102,6 +1107,8 @@ pub const App = struct {
         prompt_height: f32,
         visible_lines: u16,
         status_lines: u16,
+        /// The window draws the composer's notice line above the status row.
+        notice: bool,
         flow_lines: u16,
         popup: Popup,
         above: bool,
@@ -1265,6 +1272,7 @@ pub const App = struct {
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
         if (pixels) {
             ymui.column_end(ctx);
+            if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
@@ -1320,6 +1328,25 @@ pub const App = struct {
         frame_layout.card_end(ctx);
     }
 
+    /// The status row's width in the window: the composer card's, inset 12 px on each side.
+    fn status_width(ctx: *const Context, center_width: f32) f32 {
+        const card = composer_file.Composer.card_width(&ctx.metrics, center_width);
+        return @max(0, card - 24 * ctx.metrics.line / 20);
+    }
+
+    /// The notice line above the status row: aligned with the row, its close at the right.
+    fn draw_notice(app: *App, ctx: *Context, center: Center) Error!void {
+        const width = status_width(ctx, center.width);
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        defer ymui.row_end(ctx);
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "notice_row",
+            .width = .{ .fixed = width },
+        });
+        defer ymui.column_end(ctx);
+        try app.composer.draw_notice(ctx, width);
+    }
+
     fn draw_status(app: *App, ctx: *Context, center: Center) Error!void {
         const button = app.skills_button();
         const eligible = ctx.metrics.unit == .pixel and
@@ -1337,8 +1364,7 @@ pub const App = struct {
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
         if (pixels) {
-            const card = composer_file.Composer.card_width(&ctx.metrics, width);
-            width = @max(0, card - 24 * ctx.metrics.line / 20);
+            width = status_width(ctx, width);
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
