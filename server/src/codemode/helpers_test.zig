@@ -893,6 +893,13 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
                 "1): read missing; 0 ok; 1 not run (1 read-only)",
         },
+        // load and lines only read: their statements are counted, not listed
+        .{
+            .source = "text(read_lines{path='missing', lines=1}) text(load('k')) " ++
+                "text(lines('a.txt'))",
+            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
+                "1): read missing; 0 ok; 2 not run (2 read-only)",
+        },
         .{
             .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, " ++
                 "pcall(read_lines, t))",
