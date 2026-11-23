@@ -1,0 +1,341 @@
+//! Retain the children of a single row. The caller opens and closes the same root on every
+//! frame. A clean row has one Clay marker instead of its children. Clay still places the
+//! root among its siblings; at the marker we insert the recorded commands at that position.
+//! The key includes constraints supplied by the parent. Keep floating layers, scroll offsets
+//! and effects needed by the rest of the application outside a view.
+const std = @import("std");
+const clay = @import("clay.zig");
+const context = @import("context.zig");
+const cmd = @import("command.zig");
+const metrics = @import("metrics.zig");
+const focus = @import("focus.zig");
+const Id = @import("id.zig").Id;
+const Context = context.Context;
+const Rect = metrics.Rect;
+const Span = @import("event.zig").Span;
+const assert = std.debug.assert;
+
+pub const VIEWS_MAX = 8;
+const ELEMENTS_MAX = 128;
+const COMMANDS_MAX = 256;
+const TEXT_BYTES_MAX = 16384;
+const Slot = enum(u8) { _ };
+const Mode = enum { absent, build, replay, compare };
+const Indexes = struct {
+    data: u32,
+    stops: u32,
+    text: u32,
+    fn at(ctx: *const Context) Indexes {
+        return .{ .data = @intCast(ctx.data.items.len), .stops = @intCast(ctx.tabs.stops.items.len), .text = @intCast(ctx.text.items.len) };
+    }
+};
+const Hit = struct { id: Id, box: Rect };
+const Snapshot = struct {
+    data: [ELEMENTS_MAX]cmd.UserData = undefined,
+    hits: [ELEMENTS_MAX]Hit = undefined,
+    stops: [ELEMENTS_MAX]focus.TabStop = undefined,
+    commands: [COMMANDS_MAX]cmd.Command = undefined,
+    text: [TEXT_BYTES_MAX]u8 = undefined,
+    count: Indexes = .{ .data = 0, .stops = 0, .text = 0 },
+    hits_len: u16 = 0,
+    commands_len: u16 = 0,
+};
+const Row = struct {
+    id: Id = .none,
+    source: std.lang.SourceLocation = undefined,
+    key: u64 = 0,
+    valid: bool = false,
+    live: bool = false,
+    wake: ?struct { time: u64, source: std.lang.SourceLocation } = null,
+    mode: Mode = .absent,
+    first: Indexes = undefined,
+    limit: Indexes = undefined,
+    box: Rect = .{},
+    intrinsic: [2]clay.Dimensions = .{ .{}, .{} },
+    path: [focus.group_depth_max]u16 = @splat(0),
+    traps: [focus.group_depth_max]u16 = @splat(0),
+    depth: u8 = 0,
+    layer: @import("layer.zig").Layer = .page,
+    reduce_motion: bool = false,
+    snapshot: Snapshot = .{},
+};
+pub const Counts = struct { builds: u64 = 0, replays: u64 = 0, compares: u64 = 0, mismatches: u64 = 0 };
+pub const Store = struct {
+    rows: []Row,
+    boxes: std.AutoHashMapUnmanaged(Id, Rect) = .empty,
+    active: ?Slot = null,
+    closing: ?Slot = null,
+    last_theme: cmd.Theme = .default,
+    total: Counts = .{},
+
+    pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Store {
+        var store: Store = .{ .rows = try gpa.alloc(Row, VIEWS_MAX) };
+        errdefer gpa.free(store.rows);
+        for (store.rows) |*row| row.* = .{};
+        try store.boxes.ensureTotalCapacity(gpa, VIEWS_MAX * ELEMENTS_MAX);
+        return store;
+    }
+    pub fn deinit(store: *Store, gpa: std.mem.Allocator) void {
+        store.boxes.deinit(gpa);
+        gpa.free(store.rows);
+    }
+    pub fn begin_frame(store: *Store, ctx: *const Context, input: *const context.Input) void {
+        const changed = ctx.measure_generation != input.measure.generation or
+            !std.meta.eql(input.metrics, ctx.metrics) or !std.meta.eql(store.last_theme, ctx.options.theme);
+        if (changed) store.last_theme = ctx.options.theme;
+        for (store.rows) |*row| {
+            if (row.mode == .absent) row.id = .none;
+            row.valid = row.valid and row.mode != .absent and !changed;
+            row.mode = .absent;
+        }
+        store.active = null;
+        store.closing = null;
+    }
+    pub fn mark_live(store: *Store) void {
+        if (store.active) |slot| store.rows[@backingInt(slot)].live = true;
+    }
+    pub fn wake_at(store: *Store, time: u64, source: std.lang.SourceLocation) void {
+        const slot = store.active orelse return;
+        const row = &store.rows[@backingInt(slot)];
+        if (row.wake) |wake| if (wake.time <= time) return;
+        row.wake = .{ .time = time, .source = source };
+    }
+    pub fn cancel(store: *Store) void {
+        for (store.rows) |*row| row.valid = false;
+        store.active = null;
+        store.closing = null;
+    }
+};
+
+/// Call immediately after opening the root. Build its children only on true, then call end.
+/// Views do not nest. Oversized recordings never replace immediate frame output.
+pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) context.Error!bool {
+    const store = &ctx.views;
+    assert(store.active == null and store.closing == null);
+    const id = ctx.scope.items[ctx.scope.items.len - 1];
+    var available: ?usize = null;
+    const index = for (store.rows, 0..) |*row, i| {
+        if (row.id == id) break i;
+        if (row.mode == .absent and (row.id == .none or available == null)) available = i;
+    } else available orelse return error.ViewsFull;
+    const row = &store.rows[index];
+    assert(row.mode == .absent);
+    const slot: Slot = @fromBackingInt(@as(u8, @intCast(index)));
+    const interactive = row.box.contains(ctx.pointer) or ctx.events.items.len != 0 or
+        owns_input(row, ctx.focus, ctx.capture);
+    const clean = row.valid and row.id == id and row.key == input_hash and !row.live and !interactive and
+        (row.wake == null or ctx.now_ms < row.wake.?.time) and
+        row.layer == ctx.layer and row.depth == ctx.tabs.depth and row.reduce_motion == ctx.reduce_motion and
+        std.mem.eql(u16, &row.path, &ctx.tabs.path) and std.mem.eql(u16, &row.traps, &ctx.tabs.traps);
+    row.source = src;
+    row.key = input_hash;
+    row.id = id;
+    row.depth = ctx.tabs.depth;
+    row.path = ctx.tabs.path;
+    row.traps = ctx.tabs.traps;
+    row.layer = ctx.layer;
+    row.reduce_motion = ctx.reduce_motion;
+    row.first = .at(ctx);
+    row.live = interactive;
+    store.closing = slot;
+    if (clean and !ctx.options.view_compare) {
+        row.mode = .replay;
+        row.valid = false; // Only a marker reached by the solver can renew the record.
+        try replay_declarations(ctx, row, slot);
+        if (row.wake) |wake| ctx.wake_at(wake.time, wake.source);
+        store.total.replays += 1;
+        return false;
+    }
+    row.wake = null;
+    store.active = slot;
+    row.mode = if (clean) .compare else .build;
+    if (!clean) store.total.builds += 1;
+    return true;
+}
+
+pub fn end(ctx: *Context) void {
+    const slot = ctx.views.active.?;
+    ctx.views.rows[@backingInt(slot)].limit = .at(ctx);
+    ctx.views.active = null;
+}
+
+fn owns_input(row: *const Row, focused: Id, capture_id: Id) bool {
+    if (!row.valid or (focused == .none and capture_id == .none)) return false;
+    for (row.snapshot.data[0..row.snapshot.count.data]) |data| {
+        if (data.id == focused or data.id == capture_id) return true;
+    }
+    return false;
+}
+
+extern fn ymui_clay_intrinsic(id: u32, sizes: *[2]clay.Dimensions, restore: bool) void;
+pub fn closed(ctx: *Context, id: Id) void {
+    const slot = ctx.views.closing orelse return;
+    const row = &ctx.views.rows[@backingInt(slot)];
+    if (row.id != id) return;
+    assert(ctx.views.active == null);
+    if (ctx.clay_error == null) ymui_clay_intrinsic(id.clay_id().id, &row.intrinsic, row.mode == .replay);
+    ctx.views.closing = null;
+}
+
+fn shift_span(span: Span, from: u32, to: u32) Span {
+    if (span.len == 0) return .empty;
+    return .{ .start = span.start - from + to, .len = span.len };
+}
+fn shift_data(data: cmd.UserData, from: u32, to: u32) cmd.UserData {
+    var out = data;
+    inline for (.{ "contents", "link", "tag" }) |field| @field(out, field) = shift_span(@field(data, field), from, to);
+    return out;
+}
+fn moved(box: Rect, x: f32, y: f32) Rect {
+    return .{ .x = box.x + x, .y = box.y + y, .width = box.width, .height = box.height };
+}
+fn shift_command(item: cmd.Command, from: Indexes, to: Indexes, x: f32, y: f32) cmd.Command {
+    var out = item;
+    if (item.data != .none) out.data = @fromBackingInt(@backingInt(item.data) - from.data + to.data);
+    if (item.kind == .text) out.kind.text.text = shift_span(item.kind.text.text, from.text, to.text);
+    switch (item.kind) {
+        .scissor_end, .overlay_end => {},
+        else => out.box = moved(item.box, x, y),
+    }
+    return out;
+}
+const ZERO: Indexes = .{ .data = 0, .stops = 0, .text = 0 };
+
+fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error!void {
+    const s = &row.snapshot;
+    if (row.first.data + s.count.data > ctx.options.elements_max or
+        ctx.ids.count() + s.count.data > ctx.options.elements_max or
+        row.first.stops + s.count.stops > ctx.tabs.stops.capacity) return error.ElementsFull;
+    _ = try ctx.add_text(s.text[0..s.count.text]);
+    for (s.data[0..s.count.data]) |local| {
+        const data = shift_data(local, 0, row.first.text);
+        ctx.data.appendAssumeCapacity(data);
+        ctx.ids.putAssumeCapacity(data.id, {});
+        if (data.tag.len > 0) ctx.tags.appendBounded(.{ .id = data.id, .tag = data.tag }) catch return error.ElementsFull;
+    }
+    ctx.tabs.stops.appendSliceAssumeCapacity(s.stops[0..s.count.stops]);
+    const marker = @import("id.zig").make(row.id, @src(), .none);
+    clay.Clay__OpenElementWithId(marker.clay_id());
+    clay.Clay__ConfigureOpenElementPtr(&.{ .custom = .{ .custom_data = @ptrFromInt(@as(usize, @backingInt(slot)) + 1) } });
+    clay.Clay__CloseElement();
+}
+
+/// Expand in Clay order, inside the current clip and before the row's border.
+pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Error!bool {
+    if (source.command_type != .custom or source.user_data != null) return false;
+    const token = @intFromPtr(source.render_data.custom.custom_data);
+    if (token == 0 or token > VIEWS_MAX) return false;
+    const row = &ctx.views.rows[token - 1];
+    assert(row.mode == .replay);
+    const box = Context.clay_box(row.id) orelse return true;
+    const s = &row.snapshot;
+    if (ctx.commands.items.len + s.commands_len > ctx.options.commands_max) return error.CommandsFull;
+    for (s.commands[0..s.commands_len]) |item| {
+        ctx.commands.appendAssumeCapacity(shift_command(item, ZERO, row.first, box.x, box.y));
+    }
+    for (s.hits[0..s.hits_len]) |hit| {
+        ctx.views.boxes.putAssumeCapacity(hit.id, moved(hit.box, box.x, box.y));
+    }
+    if (!std.meta.eql(box, row.box) or box.contains(ctx.pointer)) {
+        row.live = true;
+        ctx.refresh(@src());
+    }
+    row.box = box;
+    row.valid = true;
+    return true;
+}
+
+fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool {
+    const first = row.first;
+    const n = row.limit;
+    out.count = .{ .data = n.data - first.data, .stops = n.stops - first.stops, .text = n.text - first.text };
+    if (out.count.data > ELEMENTS_MAX or out.count.stops > ELEMENTS_MAX or out.count.text > TEXT_BYTES_MAX) return false;
+    @memcpy(out.stops[0..out.count.stops], ctx.tabs.stops.items[first.stops..n.stops]);
+    @memcpy(out.text[0..out.count.text], ctx.text.items[first.text..n.text]);
+    out.hits_len = 0;
+    for (ctx.data.items[first.data..n.data], 0..) |data, i| {
+        // A supplied span into another part of the frame is not replayable.
+        for ([_]Span{ data.contents, data.link, data.tag }) |span| {
+            if (span.len > 0 and (span.start < first.text or span.start + span.len > n.text)) return false;
+        }
+        out.data[i] = shift_data(data, first.text, 0);
+        if (Context.clay_box(data.id)) |target| {
+            out.hits[out.hits_len] = .{ .id = data.id, .box = moved(target, -box.x, -box.y) };
+            out.hits_len += 1;
+        }
+    }
+    out.commands_len = 0;
+    // Closing commands have no user data. Include each close paired with an owned open.
+    var open: u32 = 0;
+    for (ctx.commands.items) |item| {
+        const local = item.data != .none and @backingInt(item.data) >= first.data and @backingInt(item.data) < n.data;
+        const close = item.kind == .scissor_end or item.kind == .overlay_end;
+        if (!local and !(close and open > 0)) continue;
+        if (out.commands_len == COMMANDS_MAX) return false;
+        if (item.kind == .scissor_start or item.kind == .overlay_start) open += 1;
+        if (close) open -= 1;
+        out.commands[out.commands_len] = shift_command(item, first, ZERO, -box.x, -box.y);
+        out.commands_len += 1;
+    }
+    return open == 0;
+}
+
+const Difference = struct {
+    part: enum { command, data, text, hitbox, tab_stop, limit },
+    index: usize,
+};
+
+fn first_diff(comptime T: type, a: []const T, b: []const T) ?usize {
+    const n = @min(a.len, b.len);
+    for (a[0..n], b[0..n], 0..) |left, right, i| if (!std.meta.eql(left, right)) return i;
+    return if (a.len == b.len) null else n;
+}
+
+fn difference(a: *const Snapshot, b: *const Snapshot) ?Difference {
+    const commands = a.commands[0..a.commands_len];
+    const actual = b.commands[0..b.commands_len];
+    for (0..@min(commands.len, actual.len)) |i| {
+        const x = commands[i];
+        const y = actual[i];
+        if (!std.meta.eql(x, y)) return .{ .part = .command, .index = i };
+        if (x.data != .none and !std.meta.eql(a.data[@backingInt(x.data)], b.data[@backingInt(y.data)]))
+            return .{ .part = .command, .index = i };
+        if (x.kind == .text) {
+            const span = x.kind.text.text;
+            if (!std.mem.eql(u8, a.text[span.start..][0..span.len], b.text[span.start..][0..span.len]))
+                return .{ .part = .command, .index = i };
+        }
+    }
+    if (commands.len != actual.len) return .{ .part = .command, .index = @min(commands.len, actual.len) };
+    if (first_diff(cmd.UserData, a.data[0..a.count.data], b.data[0..b.count.data])) |i| return .{ .part = .data, .index = i };
+    if (first_diff(u8, a.text[0..a.count.text], b.text[0..b.count.text])) |i| return .{ .part = .text, .index = i };
+    if (first_diff(Hit, a.hits[0..a.hits_len], b.hits[0..b.hits_len])) |i| return .{ .part = .hitbox, .index = i };
+    if (first_diff(focus.TabStop, a.stops[0..a.count.stops], b.stops[0..b.count.stops])) |i| return .{ .part = .tab_stop, .index = i };
+    return null;
+}
+
+pub fn finish_frame(ctx: *Context) context.Error!void {
+    for (ctx.views.rows) |*row| {
+        if (row.mode != .build and row.mode != .compare) continue;
+        row.valid = false;
+        const box = Context.clay_box(row.id) orelse continue;
+        // A culled row may have an incomplete draw list. Never retain a partial recording.
+        if (box.x < 0 or box.y < 0 or box.x + box.width > ctx.metrics.size.width or
+            box.y + box.height > ctx.metrics.size.height) continue;
+        if (row.mode == .compare) {
+            var actual: Snapshot = undefined;
+            const recorded = capture(&actual, ctx, row, box);
+            const mismatch = if (recorded) difference(&row.snapshot, &actual) else Difference{ .part = .limit, .index = 0 };
+            ctx.views.total.compares += 1;
+            if (mismatch) |diff| {
+                ctx.views.total.mismatches += 1;
+                std.log.warn("{s}:{d}:{d}: view {x} differs at {t} {d}", .{ row.source.file, row.source.line, row.source.column, @backingInt(row.id), diff.part, diff.index });
+            }
+            if (!recorded) continue;
+            row.snapshot = actual;
+        } else if (!capture(&row.snapshot, ctx, row, box)) continue;
+        row.live = row.live or box.contains(ctx.pointer);
+        row.valid = true;
+        row.box = box;
+    }
+}

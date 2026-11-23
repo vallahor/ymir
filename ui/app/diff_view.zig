@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const ymui = @import("ymui");
+const view_key = @import("view_key.zig");
 const App = @import("app.zig").App;
 const frame_layout = @import("frame_layout.zig");
 
@@ -254,7 +255,7 @@ pub const DiffView = struct {
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
 /// strip offers "Restore layout" in place of the expand button.
-pub fn draw(view: *DiffView, ctx: *Context, maxed: bool) Error!Action {
+pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Action {
     const sizes: Sizes = .of(&ctx.metrics);
     const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_view",
@@ -264,7 +265,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool) Error!Action {
     const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
     const action = try draw_strip(view, ctx, sizes, maxed);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
-    if (try draw_toolbar(view, ctx, sizes, pane_width)) ctx.refresh(@src());
+    if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
     if (try draw_files(view, ctx, sizes)) ctx.refresh(@src());
     if (view.tree) try draw_tree(view, ctx, sizes);
@@ -560,7 +561,7 @@ fn view_launcher(
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
-fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) Error!bool {
+fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32, width: f32) Error!bool {
     const before = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "diff_toolbar",
@@ -575,53 +576,69 @@ fn draw_toolbar(view: *DiffView, ctx: *Context, sizes: Sizes, pane_width: f32) E
         .border_sides = .{ .left = false, .right = false, .top = false },
         .clip_x = true,
     });
-    // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the
-    // sources: the data gives the branch changes only.
-    _ = try label_button(ctx, @src(), sizes, "source", "Changes", .ui);
-    if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
-    try ymui.spacer(ctx, @src(), .none);
-    if (view.count > 0) {
-        const totals = view.totals();
+    const totals = view.totals();
+    const key = view_key.hash(.{
+        .width = width,
+        .narrow = pane_width <= sizes.narrow,
+        .head = view.head(),
+        .base = view.base(),
+        .has_files = view.count > 0,
+        .added = totals.add,
+        .deleted = totals.del,
+        .controls = before,
+    });
+    if (try ymui.view.begin(ctx, @src(), key)) {
+        defer ymui.view.end(ctx);
+        // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the
+        // sources: the data gives the branch changes only.
+        _ = try label_button(ctx, @src(), sizes, "source", "Changes", .ui);
+        if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
+        try ymui.spacer(ctx, @src(), .none);
+        if (view.count > 0) {
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .tag = "diff_counts",
+                .gap = .xs,
+                .align_y = .center,
+            });
+            try counts(ctx, totals.add, totals.del);
+            ymui.row_end(ctx);
+        }
+        // Refresh asks git again: no wire method gives the diff yet.
+        _ = try square(ctx, @src(), .refresh, sizes.tool_button, false, false, "refresh");
+        if (view.count > 0) {
+            const open = view.any_open();
+            const icon: Icon = if (open) .collapse_all else .expand_all;
+            if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
+                for (view.files[0..view.count]) |*file| file.open = !open;
+            }
+        }
         _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "diff_counts",
+            .tag = "views",
+            .padding = .xs,
             .gap = .xs,
+            .fill = .background,
+            .radius = .round,
             .align_y = .center,
         });
-        try counts(ctx, totals.add, totals.del);
-        ymui.row_end(ctx);
-    }
-    // Refresh asks git again: no wire method gives the diff yet.
-    _ = try square(ctx, @src(), .refresh, sizes.tool_button, false, false, "refresh");
-    if (view.count > 0) {
-        const open = view.any_open();
-        const icon: Icon = if (open) .collapse_all else .expand_all;
-        if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
-            for (view.files[0..view.count]) |*file| file.open = !open;
+        if (try square(ctx, @src(), .stacked, sizes.segment, !view.split, false, "stacked")) {
+            view.split = false;
         }
-    }
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "views",
-        .padding = .xs,
-        .gap = .xs,
-        .fill = .background,
-        .radius = .round,
-        .align_y = .center,
-    });
-    if (try square(ctx, @src(), .stacked, sizes.segment, !view.split, false, "stacked")) {
-        view.split = false;
-    }
-    if (try square(ctx, @src(), .split, sizes.segment, view.split, false, "split")) {
-        view.split = true;
-    }
-    ymui.row_end(ctx);
-    if (try square(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap")) {
-        view.wrap = !view.wrap;
-    }
-    if (try square(ctx, @src(), .whitespace, sizes.tool_button, view.whitespace, false, "ws")) {
-        view.whitespace = !view.whitespace;
-    }
-    if (try square(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree")) {
-        view.tree = !view.tree;
+        if (try square(ctx, @src(), .split, sizes.segment, view.split, false, "split")) {
+            view.split = true;
+        }
+        ymui.row_end(ctx);
+        if (try square(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap")) {
+            view.wrap = !view.wrap;
+        }
+        if (try square(ctx, @src(), .whitespace, sizes.tool_button, view.whitespace, false, "ws")) {
+            view.whitespace = !view.whitespace;
+        }
+        if (try square(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree")) {
+            view.tree = !view.tree;
+        }
+    } else {
+        ymui.row_end(ctx);
+        return false;
     }
     ymui.row_end(ctx);
     const after = .{ view.split, view.wrap, view.whitespace, view.tree, view.any_open() };

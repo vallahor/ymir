@@ -755,6 +755,7 @@ step 31 click focus=menu ring=false
 "✓"
 "Copy"
 "Open modal"
+"Retained rows"
 step 32 click focus= ring=false
 "Gallery"
 "≡"
