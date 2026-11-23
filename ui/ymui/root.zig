@@ -79,6 +79,14 @@ pub const badge = badges.badge;
 pub const kbd = badges.kbd;
 pub const spinner = progress.spinner;
 pub const progress_bar = progress.progress_bar;
+pub const slider = @import("slider.zig").slider;
+pub const slider_int = @import("slider.zig").slider_int;
+pub const range_slider = @import("slider.zig").range_slider;
+pub const SliderOptions = @import("slider.zig").SliderOptions;
+pub const SliderIntOptions = @import("slider.zig").SliderIntOptions;
+pub const RangeSliderOptions = @import("slider.zig").RangeSliderOptions;
+pub const number_input = @import("number_input.zig").number_input;
+pub const NumberInputOptions = @import("number_input.zig").NumberInputOptions;
 
 test {
     std.testing.refAllDecls(@This());
@@ -96,4 +104,6 @@ test {
     _ = @import("buttons_test.zig");
     _ = @import("badge_test.zig");
     _ = @import("progress_test.zig");
+    _ = @import("slider_test.zig");
+    _ = @import("number_input_test.zig");
 }

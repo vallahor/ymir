@@ -29,6 +29,14 @@ page: Page = .none,
 // forms: fields, settings rows, sections.
 
 // values: sliders and number inputs.
+values_level: f32 = 0.4,
+values_steps: i32 = 3,
+values_low: f32 = 0.2,
+values_high: f32 = 0.7,
+values_frozen: f32 = 0.5,
+values_count: f64 = 42,
+values_ratio: f64 = 0.25,
+values_frozen_count: f64 = 7,
 
 // choices: checkboxes, radio groups, selects and comboboxes.
 check_on: bool = true,
@@ -79,8 +87,68 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
 
 /// Sliders, range sliders and number inputs.
 fn values(kit: *GalleryKit, ctx: *Context) Error!void {
-    _ = kit;
+    const slider_file = @import("slider.zig");
+    const number_file = @import("number_input.zig");
     _ = try element.label(ctx, @src(), "Sliders and number inputs", .{ .color = .muted });
+    const row: element.BoxOptions = .{ .align_y = .center, .gap = .md };
+    var bytes: [32]u8 = undefined;
+
+    _ = try component.row_begin(ctx, @src(), row);
+    _ = try slider_file.slider(ctx, @src(), &kit.values_level, .{
+        .tag = "values_slider",
+        .accessible_label = "Level",
+    });
+    const level = std.mem.print(&bytes, "{d:.2}", .{kit.values_level}) catch unreachable;
+    _ = try element.label(ctx, @src(), level, .{ .tag = "values_slider_label", .wrap = .none });
+    component.row_end(ctx);
+
+    _ = try component.row_begin(ctx, @src(), row);
+    _ = try slider_file.slider_int(ctx, @src(), &kit.values_steps, .{
+        .tag = "values_slider_int",
+        .accessible_label = "Steps",
+        .min = 0,
+        .max = 10,
+    });
+    const steps = std.mem.print(&bytes, "{d}", .{kit.values_steps}) catch unreachable;
+    _ = try element.label(ctx, @src(), steps, .{ .wrap = .none });
+    component.row_end(ctx);
+
+    _ = try component.row_begin(ctx, @src(), row);
+    _ = try slider_file.range_slider(ctx, @src(), &kit.values_low, &kit.values_high, .{
+        .tag = "values_range",
+        .accessible_label = "Range",
+    });
+    const range = std.mem.print(&bytes, "{d:.2} to {d:.2}", .{
+        kit.values_low,
+        kit.values_high,
+    }) catch unreachable;
+    _ = try element.label(ctx, @src(), range, .{ .wrap = .none });
+    component.row_end(ctx);
+
+    _ = try slider_file.slider(ctx, @src(), &kit.values_frozen, .{
+        .tag = "values_slider_disabled",
+        .accessible_label = "Disabled",
+        .disabled = true,
+    });
+
+    _ = try component.row_begin(ctx, @src(), row);
+    _ = try number_file.number_input(ctx, @src(), &kit.values_count, .{
+        .tag = "values_number",
+        .accessible_label = "Count",
+    });
+    _ = try number_file.number_input(ctx, @src(), &kit.values_ratio, .{
+        .tag = "values_number_decimal",
+        .accessible_label = "Ratio",
+        .max = 1,
+        .step = 0.05,
+        .decimals = 2,
+    });
+    _ = try number_file.number_input(ctx, @src(), &kit.values_frozen_count, .{
+        .tag = "values_number_disabled",
+        .accessible_label = "Disabled",
+        .disabled = true,
+    });
+    component.row_end(ctx);
 }
 
 /// Checkboxes, radio groups, selects and comboboxes.
