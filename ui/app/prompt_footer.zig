@@ -87,15 +87,15 @@ pub fn draw(
     });
     var action: Action = .none;
     _ = try control(ctx, .attach, .paperclip, "", d, false);
-    if (pixels) try gap(ctx, .attach_model, scale);
     const mode = status.access_label();
     var access_buffer: [64]u8 = undefined;
     const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-    const model_name = status.model();
-    const name = if (model_name.len == 0) "no model" else model_name;
+    const name = status.model();
     var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
-    const model = if (status.thinking_label(&thinking)) |level|
+    const model = if (name.len == 0)
+        ""
+    else if (status.thinking_label(&thinking)) |level|
         std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, level }) catch unreachable
     else
         std.mem.print(&model_buffer, "{s} ▾", .{name}) catch unreachable;
@@ -103,7 +103,10 @@ pub fn draw(
         .model = ctx.text_size(.small, model).width,
         .access = ctx.text_size(.small, access).width,
     });
-    if (try control(ctx, .model, .none, model, widths.model, true)) action = .model;
+    if (model.len > 0) {
+        if (pixels) try gap(ctx, .attach_model, scale);
+        if (try control(ctx, .model, .none, model, widths.model, true)) action = .model;
+    }
     try ymui.spacer(ctx, @src(), .none);
     if (pixels) try gap(ctx, .hint_access, scale);
     if (try control(ctx, .access, .none, access, widths.access, true)) action = .access;

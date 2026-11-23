@@ -141,6 +141,21 @@ test "app composer: new lines and a refused send, in pixels" {
     try composer_frames(pixels, "composer_lines_pixels.txt", "composer_refused_pixels.txt");
 }
 
+test "prompt footer: only a named model has a chip" {
+    for ([_]Metrics{ cells, pixels }) |metrics| {
+        var screen: Screen = .{};
+        try screen.init(metrics);
+        defer screen.deinit();
+        try testing.expect(screen.ctx.find_tag("model") == null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "no model") == null);
+        try testing.expect(screen.ctx.find_tag("access") != null);
+        screen.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
+        try screen.settle();
+        try testing.expect(screen.ctx.find_tag("model") != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "fake/one ▾") != null);
+    }
+}
+
 test "status row and prompt footer: chips open their lists; send and stop use the session" {
     var screen: Screen = .{};
     try screen.init(cells);
