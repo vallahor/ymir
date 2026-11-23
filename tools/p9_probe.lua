@@ -1,3 +1,10 @@
+-- This harness cannot check the actual child launch paths, and stages a foreign Git marker.
+do
+  local root = arg[3] or "tools/p9_probe.lua"
+  io.stderr:write("safe-root: " .. root .. ": cannot check the external harness launch paths\n")
+  os.exit(2)
+end
+
 -- The P9 probe driver: runs the Odin repository's tools/hostlink_probe.sh with the app on this repository's server.
 --
 --   ymir-server script tools/p9_probe.lua ODIN BUILD OUT [CASE...]

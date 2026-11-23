@@ -39,16 +39,48 @@ local function want(name)
   return next(wanted) == nil or wanted[name]
 end
 
-local base = ("/tmp/hlp-%d"):format(math.floor(time.now() * 1000) % 1000000000)
+local base = assert(safe_root.new())
 local failed = 0
 
+local handles = {}
+local function owned_spawn(argv, cwd)
+  local handle = assert(proc.spawn(argv, { cwd = cwd }))
+  handles[#handles + 1] = handle
+  return handle
+end
+
+local function fixture_paths(home)
+  return path.join(home, "proj"), path.join(home, "state"), path.join(home, "tmp"),
+    path.join(home, "s")
+end
+
+local function guard(home, ...)
+  local project, state, tmp, listen = fixture_paths(home)
+  local socket = path.join(listen, "server.sock")
+  assert(safe_root.check(home, project, project, state, tmp, listen, socket, ...))
+  return project, listen, socket
+end
+
+local function clean(home, pid)
+  local _, state, tmp = fixture_paths(home)
+  return { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1",
+    "YMIR_PROC_HARNESS=" .. (pid or assert(safe_root.harness())),
+    "HOME=" .. home, "YMIR_STATE_DIR=" .. state, "TMPDIR=" .. tmp }
+end
+
+local function append(argv, ...)
+  for _, word in ipairs({ ... }) do argv[#argv + 1] = word end
+  return argv
+end
+
 -- A fake provider with these arguments; its URL.
-local function fake_start(args)
-  local argv = { bin, "fake-provider" }
+local function fake_start(home, args)
+  local project = guard(home)
+  local argv = append(clean(home), bin, "fake-provider")
   for _, a in ipairs(args) do argv[#argv + 1] = a end
-  local fake = assert(proc.spawn(argv))
+  local fake = owned_spawn(argv, project)
   local line = fake:read_line(10000)
-  local url = line and line:match("^listening on (%S+)$")
+  local url = line and line:match("^listening on (http://127%.0%.0%.1:%d+/v1)$")
   assert(url, "the fake provider did not start: " .. tostring(line) .. " " .. fake:stderr())
   return fake, url
 end
@@ -57,21 +89,27 @@ end
 -- environment for the host (nil: none).
 -- `exe`: the host binary (nil: BIN).
 local function host_start(home, url, extra, exe)
-  -- YMIR_TOOLS pinned: a value from the caller's environment would refuse the cases' direct calls.
-  local env = { HOME = home, YMIR_PROVIDER_FAKE_URL = url, YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m",
-    YMIR_TOOLS = "all" }
-  for k, v in pairs(extra or {}) do env[k] = v end
-  local host = assert(proc.spawn({ exe or bin, "--host", "--listen", "unix:" .. path.join(home, "s"),
-    "--state", path.join(home, "state") }, { cwd = home, env = env }))
+  local project, listen, expected_socket
+  if exe then project, listen, expected_socket = guard(home, exe)
+  else project, listen, expected_socket = guard(home) end
+  local pid = extra and assert(extra.YMIR_PROC_HARNESS)
+  if pid then assert(pid:match("^%d+$"), "invalid harness PID") end
+  local argv = append(clean(home, pid), "YMIR_PROVIDER_FAKE_URL=" .. url,
+    "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all")
+  local host = owned_spawn(append(argv, exe or bin, "--host", "--listen",
+    "unix:" .. listen, "--state", path.join(home, "state")), project)
   local ready = host:read_line(10000)
   local socket = ready and ready:match("^ready unix:(%S+)$")
-  assert(socket, "the host did not start: " .. tostring(ready) .. " " .. host:stderr())
+  assert(socket == expected_socket, "the host did not start: " .. tostring(ready)
+    .. " " .. host:stderr())
   return host, socket
 end
 
 -- A wire client: requests with ids, the events and the server's requests kept in order.
 -- `capabilities`: the initialize capabilities (nil: none).
-local function connect(socket, capabilities)
+local function connect(home, socket, capabilities)
+  local _, _, expected_socket = guard(home)
+  assert(socket == expected_socket, "unexpected host socket")
   local c = { conn = assert(sock.connect(socket)), id = 0, events = {}, requests = {} }
   function c:take(line)
     local m = json.decode(line)
@@ -135,13 +173,39 @@ local function completed(c, session, status)
   end)
 end
 
+local function sqlite_run(project, db, sql, readonly)
+  local home = path.dir(project)
+  guard(home, db)
+  local argv = append(clean(home), "/usr/bin/sqlite3", "-batch", "-init", "/dev/null",
+    "-cmd", ".timeout 5000")
+  if readonly then append(argv, "-readonly") end
+  return proc.run(append(argv, db, sql), { cwd = project, timeout = 10 })
+end
+
+-- The dump of a worker session, empty when the case has no matching database.
+local function session_dump(project, run)
+  local state = path.join(project, ".ymir")
+  assert(safe_root.check(path.dir(project), project, state))
+  local found = proc.run({ "/usr/bin/find", state, "-path", "*" .. run .. "*",
+    "-name", "session.db" }, { cwd = project })
+  local db = found.ok and found.stdout:match("^[^\n]+")
+  if not db then return "" end
+  return sqlite_run(project, db, ".dump", true).stdout or ""
+end
+
 -- One case: a fresh HOME with a git project; `body(home, project)` returns nil or the reason it failed.
 local function run_case(name, body)
   local home = path.join(base, name)
-  local project = path.join(home, "proj")
-  assert(fs.mkdir(project))
-  assert(fs.mkdir(path.join(project, ".git")))
+  local project, state, tmp, socket = fixture_paths(home)
+  assert(safe_root.check(base, nil, home))
+  assert(safe_root.check(home, nil, project, state, tmp, socket))
+  for _, dir in ipairs({ project, state, tmp }) do assert(fs.mkdir(dir)) end
+  local init = proc.run(append(clean(home), "/usr/bin/git", "init", "-q", "--template="),
+    { cwd = project, timeout = 10 })
+  assert(init.ok, init.stderr)
   local ok, why = pcall(body, home, project)
+  for i = #handles, 1, -1 do handles[i]:kill() end
+  handles = {}
   if ok and why == nil then
     print("ok   " .. name)
   else
@@ -152,9 +216,9 @@ end
 
 -- turn: a prompt; the answer streams back from the host's runner, and the session names its model.
 local function case_turn(home, project)
-  local fake, url = fake_start({ "--text", "PONG" })
+  local fake, url = fake_start(home, { "--text", "PONG" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   c:call("session/subscribe", { session = session, after_seq = 0 })
   local started = time.now()
@@ -176,9 +240,9 @@ end
 
 -- stop: a slow stream (200 ms between deltas); turn/interrupt ends it before the text is all in.
 local function case_stop(home, project)
-  local fake, url = fake_start({ "--deltas", "100", "--delay", "200", "--text", "tok " })
+  local fake, url = fake_start(home, { "--deltas", "100", "--delay", "200", "--text", "tok " })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   c:call("session/subscribe", { session = session, after_seq = 0 })
   c:call("turn/start", { session = session, input = { text = "talk long" } })
@@ -197,9 +261,9 @@ end
 
 -- reopen: host 1 makes a session; host 2 replays it and runs the next turn in the same session.
 local function case_reopen(home, project)
-  local fake, url = fake_start({ "--text", "PONG" })
+  local fake, url = fake_start(home, { "--text", "PONG" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   c:call("session/subscribe", { session = session, after_seq = 0 })
   c:call("turn/start", { session = session, input = { text = "first prompt alpha" } })
@@ -209,7 +273,7 @@ local function case_reopen(home, project)
   host:wait(5000)
   if not first then fake:kill() return "the first turn did not complete" end
   host, socket = host_start(home, url)
-  c = connect(socket)
+  c = connect(home, socket)
   -- A new host knows the project once a request names its root.
   c:call("session/subscribe", { session = session, after_seq = 0, root = project })
   local replayed = c:wait(function(e) return json.encode(e):find("first prompt alpha", 1, true) ~= nil end)
@@ -228,9 +292,9 @@ end
 -- approve: `/ymir-mode ask` sets the session mode; the model's bash call opens a request; the client's answer
 -- (once) resolves it and the turn ends with the model's text. No tool runtime yet (P6): the call itself does not run.
 local function case_approve(home, project)
-  local fake, url = fake_start({ "--tool", "echo approved > probe.txt", "--text", "DONE" })
+  local fake, url = fake_start(home, { "--tool", "echo approved > probe.txt", "--text", "DONE" })
   local host, socket = host_start(home, url)
-  local c = connect(socket, { requests = { "approval", "dialog" } })
+  local c = connect(home, socket, { requests = { "approval", "dialog" } })
   local session = session_of(c:call("session/create", { root = project }))
   c:call("session/subscribe", { session = session, after_seq = 0 })
   local mode = c:call("turn/start", { session = session, input = { text = "/ymir-mode ask" } })
@@ -275,9 +339,9 @@ end
 -- workers: workers/start admits a run of the session at once; the host starts its runner (`--run --worker`) off
 -- the request path, the runner's turn gets the fake provider's text, and the session gets the end notice as mail.
 local function case_workers(home, project)
-  local fake, url = fake_start({ "--text", "WORKED" })
+  local fake, url = fake_start(home, { "--text", "WORKED" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local started = time.now()
   local run = c:call("workers/start", { session = session, task = "say WORKED" }).session
@@ -321,11 +385,12 @@ end
 -- id>/; the copy is then removed, and the next worker still starts, from the pin.
 local function case_pin(home, project)
   local exe = path.join(home, "ymir-server")
-  local copied = proc.run({ "cp", bin, exe })
+  guard(home, exe)
+  local copied = proc.run({ "/bin/cp", bin, exe }, { cwd = project })
   if not copied.ok then return "cp: " .. tostring(copied.error) end
-  local fake, url = fake_start({ "--text", "PINNED" })
+  local fake, url = fake_start(home, { "--text", "PINNED" })
   local host, socket = host_start(home, url, nil, exe)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local first = c:call("workers/start", { session = session, task = "one" }).session
   local first_state, first_data = run_end(project, first)
@@ -354,9 +419,9 @@ end
 local function case_policy(home, project)
   local victim = path.join(project, "victim.txt")
   assert(fs.write(victim, "keep"))
-  local fake, url = fake_start({ "--tool", "rm -f victim.txt", "--text", "DONE" })
+  local fake, url = fake_start(home, { "--tool", "rm -f victim.txt", "--text", "DONE" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local open = c:call("workers/start", { session = session, task = "remove the file" }).session
   local open_state, open_data = run_end(project, open)
@@ -367,12 +432,12 @@ local function case_policy(home, project)
     task = "remove the file", cwd = project, policy = json.encode({ rules = { { deny = "exec rm *" } } }) } })
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
-  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local inserted = sqlite_run(project, db, sql, false)
   local state, data
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
-  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
-  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  local dumped = session_dump(project, run)
   c.conn:close()
   host:kill()
   fake:kill()
@@ -381,7 +446,7 @@ local function case_policy(home, project)
   if not inserted.ok then return "sqlite3: " .. tostring(inserted.error) end
   if state ~= "done" then return "the run with the policy is " .. tostring(state) .. ": " .. tostring(data) end
   if not kept then return "the run with the policy removed the file" end
-  if not (dumped.stdout or ""):find([[Blocked by the worker policy rule \"deny exec rm *\"]], 1, true) then
+  if not dumped:find([[Blocked by the worker policy rule \"deny exec rm *\"]], 1, true) then
     return "no policy refusal in the worker's session.db " .. tostring(found.stdout)
   end
   if not tostring(data):find("exec rm", 1, true) then return "the run's policy: " .. tostring(data) end
@@ -392,9 +457,9 @@ end
 -- answer, and its end notice is read history: the caller has the answer as its tool result.
 local function case_consult(home, project)
   local victim = path.join(project, "victim.txt")
-  local fake, url = fake_start({ "--tool", "rm -f victim.txt", "--text", "ANSWERED" })
+  local fake, url = fake_start(home, { "--tool", "rm -f victim.txt", "--text", "ANSWERED" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   -- A first worker opens the project's scheduler and project.db.
   run_end(project, c:call("workers/start", { session = session, task = "first" }).session)
@@ -404,7 +469,8 @@ local function case_consult(home, project)
     cwd = project, agent = "consultant", security = "read-only", restart = "temporary" } })
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
     :format(math.floor(time.now() * 1000), session, request:gsub("'", "''"))
-  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local inserted = sqlite_run(project, db, sql, false)
   local state, data
   if inserted.ok then state, data = run_end(project, run) end
   local kept = fs.exists(victim)
@@ -431,8 +497,9 @@ local function parent_script(start, child)
 end
 
 -- A fake provider whose first answer calls codemode with `script`, then says DONE.
-local function fake_codemode(script)
-  return fake_start({ "--tool", script, "--tool-name", "codemode", "--tool-arg", "code", "--text", "DONE" })
+local function fake_codemode(home, script)
+  return fake_start(home, { "--tool", script, "--tool-name", "codemode",
+    "--tool-arg", "code", "--text", "DONE" })
 end
 
 -- The first child run of `parent`: its id once its row exists (nil after WAIT_MS).
@@ -456,12 +523,6 @@ local function mail_about(project, recipient, run)
   end
 end
 
--- The .dump of the session.db of run `run` (empty when it has none).
-local function session_dump(project, run)
-  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
-  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
-  return dumped.stdout or ""
-end
 
 -- The tool results in a session.db dump, for a failure's reason.
 local function tool_lines(dump)
@@ -478,9 +539,10 @@ end
 -- codemode; the host starts the child with the worker as its parent, the child's turn ends done, and the
 -- parent gets the child's end notice.
 local function case_parentstart(home, project)
-  local fake, url = fake_codemode(parent_script('{task="say DONE", name="kid"}', 'return "child"'))
+  local fake, url = fake_codemode(home,
+    parent_script('{task="say DONE", name="kid"}', 'return "child"'))
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local parent = c:call("workers/start", { session = session, task = "start a child" }).session
   local parent_state, parent_data = run_end(project, parent)
@@ -506,9 +568,10 @@ end
 -- helpers: the coordination helpers run in a real runner. A worker from workers/start calls msg{} and me() in
 -- codemode (helpers, not tools.*); the mail reaches its session and the result names the worker's own run.
 local function case_helpers(home, project)
-  local fake, url = fake_codemode('local m = msg{text="HELPER MAIL"} return "sent " .. m.state .. " by " .. me().id')
+  local fake, url = fake_codemode(home,
+    'local m = msg{text="HELPER MAIL"} return "sent " .. m.state .. " by " .. me().id')
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local run = c:call("workers/start", { session = session, task = "mail the session" }).session
   local state, data = run_end(project, run)
@@ -529,11 +592,11 @@ end
 local function case_startpolicy(home, project)
   local victim = path.join(project, "victim.txt")
   assert(fs.write(victim, "keep"))
-  local fake, url = fake_codemode(parent_script(
+  local fake, url = fake_codemode(home, parent_script(
     '{task="remove the file", name="guarded", policy={rules={{deny="exec rm *"}}}}',
     'return tools.bash({command="rm -f victim.txt"}, {expect="any"})'))
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local parent = c:call("workers/start", { session = session, task = "start a guarded child" }).session
   local parent_state, parent_data = run_end(project, parent)
@@ -558,29 +621,31 @@ end
 -- session. The run sleeps on a message wait as a worker's wait{mail=true} leaves it (the sqlite3 command line writes
 -- the row here); a new host keeps it sleeping; a mail row wakes it; the new runner's prompt says why and has the mail.
 local function case_restart(home, project)
-  local fake, url = fake_start({ "--text", "DONE" })
+  local fake, url = fake_start(home, { "--text", "DONE" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local run = c:call("workers/start", { session = session, task = "first turn" }).session
   local first = run_end(project, run)
   c.conn:close()
   host:kill()
   local db = path.join(project, ".ymir", "local", "project.db")
-  local slept = proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, " ..
-    "'$.state', 'sleeping', '$.wait_kind', 'message', '$.wait_arg', '', '$.ended_ms', 0) WHERE id = '%s'"):format(run) })
+  local sleep_sql = ("UPDATE run SET state = 'sleeping', ended = 0, data = json_set(data, "
+    .. "'$.state', 'sleeping', '$.wait_kind', 'message', '$.wait_arg', '', '$.ended_ms', 0) "
+    .. "WHERE id = '%s'"):format(run)
+  local slept = sqlite_run(project, db, sleep_sql, false)
 
   host, socket = host_start(home, url)
-  c = connect(socket)
+  c = connect(home, socket)
   session = session_of(c:call("session/create", { root = project }))
   time.sleep(1.2)
   local kept = project_rows(project, ("SELECT state FROM run WHERE id = '%s'"):format(run))
   local runners = proc.run({ "pgrep", "-f", "--session " .. run })
-  local mailed = proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, ("INSERT INTO mail (at, sender, recipient, text) VALUES (%d, 'sup:%s', '%s', " ..
-    "'please go on')"):format(math.floor(time.now() * 1000), session, run) })
+  local mailed = sqlite_run(project, db, ("INSERT INTO mail (at, sender, recipient, text)"
+    .. " VALUES (%d, 'sup:%s', '%s', " ..
+    "'please go on')"):format(math.floor(time.now() * 1000), session, run), false)
   local state, data = run_end(project, run)
-  local found = proc.run({ "find", path.join(project, ".ymir"), "-path", "*" .. run .. "*", "-name", "session.db" })
-  local dumped = proc.run({ "sqlite3", (found.stdout or ""):match("[^\n]+") or "none", ".dump" })
+  local dumped = session_dump(project, run)
   c.conn:close()
   host:kill()
   fake:kill()
@@ -590,7 +655,7 @@ local function case_restart(home, project)
   if (runners.stdout or ""):find("%d") then return "a sleeping run has a runner process: " .. runners.stdout end
   if not mailed.ok then return "sqlite3 insert: " .. tostring(mailed.error) end
   if state ~= "done" then return "the woken run is " .. tostring(state) .. ": " .. tostring(data) end
-  local out = dumped.stdout or ""
+  local out = dumped
   if not out:find("[ymir wake] a message came", 1, true) then return "no wake text in the run's session.db" end
   if not out:find("please go on", 1, true) then return "no mail in the woken runner's prompt" end
   if not out:find("first turn", 1, true) then return "the woken runner lost the first turn's session" end
@@ -603,9 +668,9 @@ end
 -- file into the tree; a missing one is named in the worker's first prompt.
 local function case_cleanup(home, project)
   local git = function(dir, ...)
-    return proc.run({ "git", "-C", dir, "-c", "user.email=t@t", "-c", "user.name=t", ... })
+    return proc.run(append(clean(home), "/usr/bin/git", "-C", dir,
+      "-c", "user.email=t@t", "-c", "user.name=t", ...), { cwd = project })
   end
-  git(project, "init", "-q")
   assert(fs.write(path.join(project, "README"), "x"))
   assert(fs.write(path.join(project, ".gitignore"), "local.env\n.ymir/\n"))
   assert(fs.write(path.join(project, "local.env"), "KEY=1"))
@@ -613,15 +678,15 @@ local function case_cleanup(home, project)
   assert(fs.write(path.join(project, ".ymir", "worktree-include"), "local.env\nnope.txt\n"))
   git(project, "add", "README", ".gitignore")
   local base = git(project, "commit", "-qm", "init")
-  local fake, url = fake_start({ "--tool", "echo work > made.txt", "--text", "DONE" })
+  local fake, url = fake_start(home, { "--tool", "echo work > made.txt", "--text", "DONE" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local db = path.join(project, ".ymir", "local", "project.db")
   local insert = function(id, request)
     local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, 'sup:%s', 'host', '%s', 1)")
       :format(math.floor(time.now() * 1000), session, json.encode(request):gsub("'", "''"))
-    return proc.run({ "sqlite3", "-cmd", ".timeout 5000", db, sql })
+    return sqlite_run(project, db, sql, false)
   end
   local run = "yw_00000000000000c1"
   -- Opens the project's workers (project.db) before the row goes in.
@@ -648,7 +713,7 @@ local function case_cleanup(home, project)
   local kept = fs.exists(path.join(tree, "made.txt"))
   local copied = fs.exists(path.join(tree, "local.env"))
   local session_db = path.join(project, ".ymir", "local", "runs", run, "session.db")
-  local dumped = proc.run({ "sqlite3", session_db, ".dump" })
+  local dumped = sqlite_run(project, session_db, ".dump", true).stdout or ""
   git(tree, "add", "made.txt")
   local committed = git(tree, "commit", "-qm", "work")
   local approved = insert(run, { kind = "cleanup", id = run, how = "approve" })
@@ -672,7 +737,7 @@ local function case_cleanup(home, project)
   if waiting ~= "waiting" then return "before the approval the cleanup is " .. tostring(waiting) end
   if not kept then return "the tree went before the approval" end
   if not copied then return "local.env was not copied into the tree" end
-  if not (dumped.stdout or ""):find("skipped missing inputs: nope.txt", 1, true) then
+  if not dumped:find("skipped missing inputs: nope.txt", 1, true) then
     return "no copy notice in the worker's prompt"
   end
   if not committed.ok then return "git commit in the tree: " .. tostring(committed.error) end
@@ -694,10 +759,11 @@ end
 -- harness is gone, with no stop from the client, the host exits 0 and its runner ends with it: no ymir-server
 -- process of the case's state root stays.
 local function case_orphan(home, project)
-  local harness = assert(proc.spawn({ "/bin/sleep", "60" }))
-  local fake, url = fake_start({ "--text", "PONG" })
+  guard(home)
+  local harness = owned_spawn(append(clean(home), "/bin/sleep", "60"), project)
+  local fake, url = fake_start(home, { "--text", "PONG" })
   local host, socket = host_start(home, url, { YMIR_PROC_HARNESS = tostring(harness.pid) })
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   c:call("session/subscribe", { session = session, after_seq = 0 })
   c:call("turn/start", { session = session, input = { text = "ping" } })
@@ -728,9 +794,9 @@ end
 -- the handler of main's calls and takes the call. The probe then removes the seed folder, as the app does. An interrupt makes main idle: main
 -- publishes {end true}, the call is main's again (no handler, unread), and the host stops the oracle's runner at once: no process of the oracle session stays.
 local function case_oracle(home, project)
-  local fake, url = fake_start({ "--text", "DONE" })
+  local fake, url = fake_start(home, { "--text", "DONE" })
   local host, socket = host_start(home, url)
-  local c = connect(socket)
+  local c = connect(home, socket)
   local session = session_of(c:call("session/create", { root = project }))
   local run = c:call("workers/start", { session = session, task = "first" }).session
   local first = run_end(project, run)
@@ -740,20 +806,22 @@ local function case_oracle(home, project)
   fake:kill()
   if first ~= "done" then return "the first worker is " .. tostring(first) end
 
-  fake, url = fake_start({ "--deltas", "300", "--delay", "200", "--text", "tok " })
+  fake, url = fake_start(home, { "--deltas", "300", "--delay", "200", "--text", "tok " })
   host, socket = host_start(home, url)
-  c = connect(socket)
+  c = connect(home, socket)
   c:call("session/subscribe", { session = session, after_seq = 0, root = project })
   c:call("turn/start", { session = session, input = { text = "talk long" } })
   local delta = c:wait(function(e) return e.type == "item.delta" end)
   local question = "which db holds the runs?"
   local sql = ("INSERT INTO mail (at, sender, recipient, text, call) VALUES (%d, '%s', 'sup:%s', '%s', 1)")
     :format(math.floor(time.now() * 1000), run, session, question)
-  local inserted = proc.run({ "sqlite3", "-cmd", ".timeout 5000", path.join(project, ".ymir", "local", "project.db"), sql })
+  local db = path.join(project, ".ymir", "local", "project.db")
+  local inserted = sqlite_run(project, db, sql, false)
   local started = time.now()
   local ask = inserted.ok and c:wait(function(e) return e.type == "x-ymir/oracle" and e.data["end"] == false end, 45000)
   local ask_s = time.now() - started
   local seed = ask and ask.data.seed
+  if type(seed) == "string" then guard(home, seed) end
   local seed_text = type(seed) == "string" and fs.read(seed)
   local seed_head = type(seed_text) == "string" and seed_text:match("^[^\n]*") or nil
   local forked = ask and c:call("session/fork", { session = session, side = "oracle", seed = seed, root = project })
@@ -817,7 +885,6 @@ local function case_oracle(home, project)
   print(("oracle: from the call row to the ask %.1f s"):format(ask_s))
 end
 
-assert(fs.mkdir(base))
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
   workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
   cleanup = case_cleanup, consult = case_consult,
@@ -828,5 +895,6 @@ end
 for name, why in pairs(SKIPPED) do
   if wanted[name] then print("skip " .. name .. ": " .. why) end
 end
-fs.remove_tree(base)
+assert(safe_root.check(base, nil))
+assert(fs.remove_tree(base))
 os.exit(failed == 0 and 0 or 1)

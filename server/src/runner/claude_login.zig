@@ -15,6 +15,7 @@ const Document = @import("../wire/document.zig");
 const WriterLock = @import("../session/lock.zig").WriterLock;
 const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
+const safe_root = @import("safe_root");
 
 const Allocator = std.mem.Allocator;
 
@@ -47,6 +48,7 @@ pub const RENEW_FAILED = "Claude Code login renewal failed";
 /// Why the login gives no token. No text holds credential bytes.
 pub const Failure = enum {
     unavailable,
+    test_harness,
     invalid,
     no_login,
     no_token,
@@ -58,6 +60,7 @@ pub const Failure = enum {
         return switch (failure) {
             .unavailable => "Claude Code login is unavailable: sign in with Claude Code, or " ++
                 "set YMIR_CLAUDE_ACCESS_TOKEN in Settings → Providers",
+            .test_harness => safe_root.describe(error.HarnessAccountEffect),
             .invalid => "Claude Code credentials are invalid; sign in again with Claude Code",
             .no_login => "No Claude subscription login found; sign in with Claude Code",
             .no_token => "No Claude subscription access token found; sign in with Claude Code",
@@ -113,6 +116,7 @@ renew_run: RenewRun = .{ .run_fn = run_command },
 path_env: []const u8,
 /// The renewal's working folder and the folder of its lock.
 temp_dir: []const u8,
+account_effect_allowed: bool = true,
 /// One renewal at a time: the agents of one process share the login.
 mutex: std.Io.Mutex = .init,
 /// Milliseconds of the last renewal; 0: none.
@@ -125,6 +129,10 @@ pub fn init(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map)
     const home_env = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
     const temp_env = if (builtin.os.tag == .windows) "TEMP" else "TMPDIR";
     const temp = environ.get(temp_env) orelse "";
+    const account_effect_allowed = if (safe_root.check_account_effect(environ)) |_|
+        true
+    else |_|
+        false;
     return .{
         .gpa = gpa,
         .io = io,
@@ -136,6 +144,7 @@ pub fn init(gpa: Allocator, io: std.Io, environ: *const std.process.Environ.Map)
         .exe = environ.get(EXE_ENV) orelse "",
         .path_env = environ.get("PATH") orelse "",
         .temp_dir = if (temp.len > 0) temp else "/tmp",
+        .account_effect_allowed = account_effect_allowed,
     };
 }
 
@@ -211,6 +220,7 @@ pub fn credential(claude: *ClaudeLogin, scratch: Allocator) Allocator.Error!Read
 }
 
 pub fn read(claude: *ClaudeLogin, scratch: Allocator) Allocator.Error!Read {
+    if (!claude.account_effect_allowed) return .{ .failure = .test_harness };
     return read_from(scratch, claude.io, claude.source, now_ms(claude.io));
 }
 
@@ -226,6 +236,10 @@ fn valid(claude: *ClaudeLogin) bool {
 /// while this one waited, or (`refused` false: the login only expired) by Claude Code itself.
 /// `refused`: the provider refused a token that had not expired yet. Blocks for seconds.
 pub fn renew_login(claude: *ClaudeLogin, refused: bool) bool {
+    if (!claude.account_effect_allowed) {
+        note(Failure.test_harness.text());
+        return false;
+    }
     const io = claude.io;
     const seen = claude.renew_at_ms.load(.acquire);
     claude.mutex.lockUncancelable(io);
@@ -444,6 +458,22 @@ pub fn now_ms(io: std.Io) i64 {
 }
 
 const testing = std.testing;
+
+fn unexpected_secret(_: Allocator, _: std.Io, _: []const u8) []const u8 {
+    @panic("a test harness must not call the Keychain reader");
+}
+
+test "safe-root: a marked runner refuses both Claude account credential effects" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put(safe_root.HARNESS_ENV, "not-a-pid");
+    var claude: ClaudeLogin = .init(testing.allocator, testing.io, &env);
+    claude.source.secret_read = unexpected_secret;
+    const credential_found = try claude.credential(testing.allocator);
+    try testing.expectEqual(Failure.test_harness, credential_found.failure);
+    try testing.expect(!claude.renew_login(true));
+    try testing.expectEqual(0, claude.renew_at_ms.load(.acquire));
+}
 
 const FUTURE = "{\"claudeAiOauth\":{\"accessToken\":\"file-token\",\"expiresAt\":99999999999999}}";
 const PAST = "{\"claudeAiOauth\":{\"accessToken\":\"old-token\",\"expiresAt\":1}}";

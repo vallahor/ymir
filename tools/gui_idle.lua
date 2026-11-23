@@ -7,15 +7,23 @@ assert(server and server:sub(1,1) == '/' and gui and gui:sub(1,1) == '/'
   'usage: gui_idle.lua /abs/ymir-server /abs/ymir [5|60] [STDERR_FILE]')
 assert(fs.exists('/System/Library/Frameworks/ApplicationServices.framework') and fs.exists('/usr/bin/python3'),
   'gui_idle requires macOS with the Command Line Tools Python')
-local prefix = path.join(env.get('TMPDIR') or '/tmp', 'yi.')
-local made = proc.run({'mktemp', '-d', prefix..'XXXXXX'}, {timeout=5})
-assert(made.ok, made.stderr)
-local root = assert(made.stdout:match('^([^\n]+)\n$'))
-assert(root:sub(1,#prefix) == prefix and root:sub(#prefix+1):match('^%w%w%w%w%w%w$'))
+local function check_log()
+  local parent = path.dir(log)
+  assert(safe_root.check(parent, nil, log))
+  assert(not fs.exists(path.join(parent, ".git")), "refuse log in a Git repository")
+  assert(not fs.exists(log), "STDERR_FILE must be new")
+end
+if log then check_log() end
+local root = assert(safe_root.new())
 local state, project = root..'/state', root..'/project'
+local socket = state..'/run/host/server.sock'
+local function guard(repo)
+  assert(safe_root.check(root, repo, project, root..'/home', root..'/tmp', state, socket))
+end
 local host, app
 local function clean(...)
-  return {'/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'HOME='..root..'/home',
+  return {'/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM=1',
+    'YMIR_PROC_HARNESS='..assert(safe_root.harness()), 'HOME='..root..'/home',
     'TMPDIR='..root..'/tmp', 'YMIR_STATE_DIR='..state, ...}
 end
 local function alive(h)
@@ -50,10 +58,17 @@ code = bind(ax, 'AXUIElementSetAttributeValue', C.c_int, ptr, ptr, ptr)(
 if code: sys.exit('Cannot resize test window: AX error %d' % code)
 ]]
 local function run()
+  guard(nil)
   for _, dir in ipairs({root..'/home', root..'/tmp', state, project}) do assert(fs.mkdir(dir)) end
-  host = assert(proc.spawn(clean(server, '--host', '--state', state, '--project', project), {cwd=project}))
+  guard(nil)
+  local init = proc.run(clean('/usr/bin/git', 'init', '-q', '--template='), {cwd=project})
+  assert(init.ok, init.stderr)
+  guard(project)
+  host = assert(proc.spawn(clean(server, '--host', '--state', state, '--project', project),
+    {cwd=project}))
   local ready = host:read_line(10000) or ''
-  assert(ready:find('ready unix:'..state..'/run/', 1, true), ready..' '..host:stderr())
+  assert(ready == 'ready unix:'..socket, ready..' '..host:stderr())
+  guard(project)
   app = assert(proc.spawn(clean('SDL_MAC_BACKGROUND_APP=1', 'SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0',
     gui, '--size', '960x540', '--metrics', project), {cwd=project}))
 
@@ -106,6 +121,7 @@ local function run()
       'unexpected idle work: '..reason..' build='..build..' present='..present)
   until time.clock() - start >= seconds
   print(('idle %.3fs: build=%d present=%d (both unchanged)'):format(time.clock() - start, b, p))
+  guard(project)
   local sent = proc.run(clean('/usr/bin/python3', '-I', '-c', resize,
     tostring(app.pid)), {cwd=project, timeout=5})
   assert(sent.ok, sent.stderr)
@@ -126,6 +142,10 @@ local ok, why = pcall(run)
 local stderr = app and app:stderr() or ''
 if app then app:kill() end
 if host then host:kill() end
+assert(safe_root.check(root, nil))
 assert(fs.remove_tree(root))
-if log then assert(fs.write(log, stderr)) end
+if log then
+  check_log()
+  assert(fs.write(log, stderr))
+end
 assert(ok, tostring(why)..'\n'..stderr:sub(-1000))

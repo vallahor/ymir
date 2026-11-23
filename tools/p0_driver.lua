@@ -1,33 +1,69 @@
 -- P1 process driver: request plus reply, 8-client fan-out and a 3 MiB reply, through a host's socket.
---   ymir-server script p1_driver.lua HOST_BIN FAKE_BIN ROOT
--- HOST_BIN is the server under test; FAKE_BIN runs `fake-provider`; ROOT is a new short folder under /tmp.
-local bin, fakebin, root = arg[1], arg[2], arg[3]
-local N = 2000
-assert(fs.mkdir(root))
-local home = path.join(root, "h")
-local project = path.join(root, "p")
-assert(fs.mkdir(home)); assert(fs.mkdir(project)); assert(fs.mkdir(path.join(project, ".git")))
+--   ymir-server script tools/p0_driver.lua HOST_BIN FAKE_BIN
+-- HOST_BIN is the server under test; FAKE_BIN runs `fake-provider`.
+local bin, fakebin = arg[1], arg[2]
+assert(bin and fakebin and not arg[3],
+  "usage: ymir-server script tools/p0_driver.lua HOST_BIN FAKE_BIN")
+local function absolute(exe)
+  if exe:sub(1, 1) == "/" then return exe end
+  return path.join(fs.cwd(), exe)
+end
+bin, fakebin = absolute(bin), absolute(fakebin)
 
-local function fake_start(args)
-  local argv = { fakebin, "fake-provider" }
-  for _, a in ipairs(args) do argv[#argv + 1] = a end
-  local f = assert(proc.spawn(argv))
-  local url = f:read_line(10000):match("^listening on (%S+)$")
-  return f, assert(url)
+local N = 2000
+local harness = assert(safe_root.harness())
+local root = assert(safe_root.new())
+local home = path.join(root, "h")
+local tmp = path.join(root, "t")
+local state = path.join(root, "state")
+local project = path.join(root, "p")
+
+local function guard(repo, ...)
+  assert(safe_root.check(root, repo, project, home, tmp, state, ...))
 end
 
-local function host_start(url)
-  local h = assert(proc.spawn({ bin, "--host", "--listen", "unix:" .. path.join(root, "s"), "--project", project }, {
-    cwd = project,
-    env = { PATH = "/usr/bin:/bin", HOME = home, TMPDIR = root .. "/", YMIR_PROVIDER_FAKE_URL = url,
-      YMIR_PROVIDER_FAKE_MODELS = "m", YMIR_MODEL = "fake/m" },
-  }))
+local function clean(...)
+  local argv = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1",
+    "HOME=" .. home, "TMPDIR=" .. tmp, "YMIR_STATE_DIR=" .. state,
+    "YMIR_PROC_HARNESS=" .. harness }
+  for _, word in ipairs({ ... }) do argv[#argv + 1] = word end
+  return argv
+end
+
+guard(nil)
+for _, dir in ipairs({ home, tmp, state, project }) do assert(fs.mkdir(dir)) end
+guard(nil)
+local init = proc.run(clean("/usr/bin/git", "init", "-q", "--template="),
+  { cwd = project, timeout = 15 })
+assert(init.ok, "git init: " .. tostring(init.error) .. " " .. tostring(init.stderr))
+
+local function fake_start(args)
+  local argv = clean(fakebin, "fake-provider")
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  guard(project)
+  local f = assert(proc.spawn(argv, { cwd = project }))
+  local line = f:read_line(10000)
+  local url = line and line:match("^listening on (http://127%.0%.0%.1:%d+/v1)$")
+  return f, assert(url, "unexpected fake provider address: " .. tostring(line))
+end
+
+local function host_start(url, name)
+  local listen = path.join(root, name)
+  local zig_socket = path.join(listen, "server.sock")
+  guard(project, listen, zig_socket)
+  local h = assert(proc.spawn(clean("YMIR_PROVIDER_FAKE_URL=" .. url,
+    "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m",
+    bin, "--host", "--listen", "unix:" .. listen, "--project", project, "--state", state),
+    { cwd = project }))
   local ready
   repeat ready = h:read_line(10000) until ready == nil or ready:find("^ready unix:")
-  return h, assert(ready and ready:match("^ready unix:(%S+)$"), "no ready line")
+  local socket = ready and ready:match("^ready unix:(%S+)$")
+  assert(socket == listen or socket == zig_socket, "unexpected host socket: " .. tostring(ready))
+  return h, socket
 end
 
 local function connect(socket)
+  guard(project, socket)
   local c = { conn = assert(sock.connect(socket)), id = 0 }
   function c:call(method, params)
     self.id = self.id + 1
@@ -78,7 +114,7 @@ local function emit(name, value, unit, extra) out[#out + 1] = string.format("%-3
 -- A 1 KiB text, 3,072 deltas: an item of 3 MiB.
 local chunk = string.rep("abcdefghijklmnop", 64)
 local fake, url = fake_start({ "--deltas", "20000", "--text", "t " })
-local host, socket = host_start(url)
+local host, socket = host_start(url, "s1")
 local c = connect(socket)
 local session = session_of(c:call("session/create", { root = project }))
 c:call("session/subscribe", { session = session, after_seq = 0 })
@@ -118,7 +154,7 @@ host:kill(); host:wait(5000); fake:kill()
 
 -- 3 MiB request and reply: a 3 MiB session setting written, then read back (both through the runner).
 local fake2, url2 = fake_start({ "--text", "ok" })
-host, socket = host_start(url2)
+host, socket = host_start(url2, "s2")
 c = connect(socket)
 local s2 = session_of(c:call("session/create", { root = project }))
 -- 960 KiB, not 3 MiB: a script string has a 1 MiB limit.
@@ -143,4 +179,5 @@ else
 end
 host:kill(); host:wait(5000); fake2:kill()
 for _, l in ipairs(out) do print(l) end
+assert(safe_root.check(root, nil))
 fs.remove_tree(root)

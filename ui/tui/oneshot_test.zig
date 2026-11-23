@@ -279,7 +279,13 @@ test "oneshot: ymir-tui -p - reads the prompt on stdin, finds the host of its st
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     try environ_map.put("PATH", "/usr/bin:/bin");
     try environ_map.put("HOME", try std.mem.print(&path_buffer, "{s}/h", .{fixture.root()}));
-    try environ_map.put("YMIR_STATE_DIR", fixture.root());
+    try environ_map.put("YMIR_STATE_DIR", fixture.state_dir());
+    try environ_map.put("TMPDIR", fixture.root());
+    try environ_map.put(ymir_client.fixture.HARNESS_ENV, try std.mem.print(&path_buffer, "{d}", .{ymir_client.fixture.self_pid()}));
+    var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const socket = try ymir_client.discover.default_socket_path(&socket_buffer, &environ_map);
+    const paths: []const []const u8 = &.{ environ_map.get("HOME").?, fixture.state_dir(), socket, fixture.root() };
+    try ymir_client.fixture.safe_root.require(gpa, io, .{ .root = fixture.root(), .project = fixture.project(), .paths = paths });
     var child = try std.process.spawn(io, .{
         .argv = &.{ tui_buffer[0..tui_len], "-p", "-" },
         .environ_map = &environ_map,
