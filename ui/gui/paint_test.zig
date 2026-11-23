@@ -1050,6 +1050,133 @@ test "gui paint: a child at its parent's edge draws over the assembled surface" 
     try std.testing.expectEqualStrings(expected.written(), actual.written());
 }
 
+/// Coverage before source-over blending. Keep the base and stroke separate so a second
+/// translucent pass cannot hide behind a correct final color. No window or SDL texture.
+const StrokeCoverage = struct {
+    const SIDE = 48;
+    const STROKE: Rgba = .{ .r = 39, .g = 66, .b = 93, .a = 128 };
+    pub const Error = error{ WrongColor, OutsideProbe, RepeatedInk, WrongOrder, ScaledMask };
+
+    atlas: *const font.Atlas,
+    base: [SIDE][SIDE]u8 = @splat(@splat(0)),
+    edge: [SIDE][SIDE]u8 = @splat(@splat(0)),
+    started_base: bool = false,
+
+    pub fn clip(_: *StrokeCoverage, _: ?PixelRect) Error!void {}
+    pub fn flush(_: *StrokeCoverage) Error!void {}
+    pub fn upload(_: *StrokeCoverage, _: *const font.Atlas, _: font.Area) Error!void {}
+
+    pub fn fill(c: *StrokeCoverage, target: PixelRect, color: Rgba) Error!void {
+        try c.record(null, target, color);
+    }
+
+    pub fn image(c: *StrokeCoverage, source: font.Area, target: PixelRect, color: Rgba) Error!void {
+        if (source.width != target.width or source.height != target.height) return error.ScaledMask;
+        try c.record(source, target, color);
+    }
+
+    fn record(c: *StrokeCoverage, source: ?font.Area, target: PixelRect, color: Rgba) Error!void {
+        const layer = if (std.meta.eql(color, STROKE)) edge: {
+            if (c.started_base) return error.WrongOrder;
+            break :edge &c.edge;
+        } else if (std.meta.eql(color, RED)) base: {
+            c.started_base = true;
+            break :base &c.base;
+        } else return error.WrongColor;
+        if (target.x < 0 or target.y < 0 or target.x + target.width > SIDE or
+            target.y + target.height > SIDE) return error.OutsideProbe;
+        const x: usize = @intCast(target.x);
+        const y: usize = @intCast(target.y);
+        for (0..@intCast(target.height)) |row| {
+            for (0..@intCast(target.width)) |column| {
+                const alpha = if (source) |s|
+                    c.atlas.pixels[(s.y + row) * font.ATLAS_SIDE + s.x + column]
+                else
+                    255;
+                if (alpha == 0) continue;
+                const cell = &layer[y + row][x + column];
+                if (cell.* != 0) return error.RepeatedInk;
+                cell.* = alpha;
+            }
+        }
+    }
+};
+
+/// Coverage of one rounded box at a pixel center, from distances to the two nearest sides.
+/// The opaque inset obscures the outer color inside its contour.
+fn box_fraction(horizontal: f32, vertical: f32, radius: f32) f32 {
+    if (@min(horizontal, vertical) < 0) return 0;
+    if (@max(horizontal, vertical) >= radius) return 1;
+    const dx = radius - horizontal;
+    const dy = radius - vertical;
+    return std.math.clamp(radius + 0.5 - @sqrt(dx * dx + dy * dy), 0, 1);
+}
+
+test "gui paint: an opaque inset covers one outer surface at integer and fractional origins" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const boxes = [_]ymui.metrics.Rect{
+        .{ .x = 2, .y = 3, .width = 20, .height = 16 },
+        .{ .x = 2.25, .y = 3.75, .width = 20.5, .height = 16.5 },
+    };
+    // Left, top, right, bottom after snapping each edge, not the origin and size.
+    const Case = struct { box: usize, density: f32, bounds: [4]f32 };
+    const cases = [_]Case{
+        .{ .box = 0, .density = 1, .bounds = .{ 2, 3, 22, 19 } },
+        .{ .box = 0, .density = 2, .bounds = .{ 4, 6, 44, 38 } },
+        .{ .box = 1, .density = 1, .bounds = .{ 2, 4, 23, 20 } },
+        .{ .box = 1, .density = 2, .bounds = .{ 5, 8, 46, 41 } },
+    };
+    for (cases) |case| {
+        for ([_]u16{ 1, 2 }) |width| {
+            for ([_]f32{ 0, 6 }) |radius| {
+                const sides: ymui.command.Sides = .{
+                    .left = width,
+                    .right = width,
+                    .top = width,
+                    .bottom = width,
+                };
+                const box = boxes[case.box];
+                const frame: Frame = .{
+                    .metrics = .pixels(.{ .width = 48, .height = 48 }, 1),
+                    .commands = &.{
+                        .{ .box = box, .surface_distance = 1, .kind = .{ .rectangle = .{
+                            .color = RED,
+                            .radius = radius,
+                        } } },
+                        .{ .box = box, .surface_distance = 1, .kind = .{ .border = .{
+                            .color = StrokeCoverage.STROKE,
+                            .width = sides,
+                            .radius = radius,
+                        } } },
+                    },
+                    .data = &.{},
+                    .text = "",
+                };
+                var ink: StrokeCoverage = .{ .atlas = &fixture.atlas };
+                try paint.paint(&frame, &ink, fixture.resources(), scale_of(case.density), CLEAR);
+                const r = radius * case.density;
+                const w = @as(f32, @floatFromInt(width)) * case.density;
+                const left, const top, const right, const bottom = case.bounds;
+                for (0..StrokeCoverage.SIDE) |row| {
+                    const y = @as(f32, @floatFromInt(row)) + 0.5;
+                    const dy = @min(y - top, bottom - y);
+                    for (0..StrokeCoverage.SIDE) |column| {
+                        const x = @as(f32, @floatFromInt(column)) + 0.5;
+                        const dx = @min(x - left, right - x);
+                        const outer = box_fraction(dx, dy, r);
+                        const inner = box_fraction(dx - w, dy - w, @max(0, r - w));
+                        const base: u8 = @intFromFloat(@round(255 * inner));
+                        const edge: u8 = @intFromFloat(@round(255 * outer));
+                        try std.testing.expectEqual(base, ink.base[row][column]);
+                        try std.testing.expectEqual(edge, ink.edge[row][column]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "gui paint: unpaired borders use disjoint square strips, including the corners" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
@@ -1213,6 +1340,31 @@ test "gui paint: one inset stroke at integer and fractional origins" {
             }
         }
     }
+}
+
+test "gui paint: a field hairline insets its fill by one device pixel" {
+    const box: ymui.metrics.Rect = .{ .x = 1.25, .y = 1.25, .width = 20, .height = 16 };
+    const id: ymui.command.DataIndex = @fromBackingInt(0);
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 80, .height = 64 }, 1),
+        .data = &.{.{ .border = .hairline }},
+        .text = "",
+        .commands = &.{
+            .{ .box = box, .data = id, .surface_distance = 1, .kind = .{ .rectangle = .{ .color = RED } } },
+            .{ .box = box, .data = id, .surface_distance = 1, .kind = .{ .border = .{
+                .color = WHITE,
+                .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
+            } } },
+            .{ .box = box, .data = id, .kind = .{ .border = .{ .color = RED, .width = .{ .left = 1 } } } },
+        },
+    };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var r: Recorder = .init();
+    defer r.deinit();
+    try paint.paint(&frame, &r, fixture.resources(), scale_of(2), CLEAR);
+    try std.testing.expectEqualStrings("fill 3,3 40x32 #ffffffff\n" ++
+        "fill 4,4 38x30 #ff0000ff\nfill 3,3 1x32 #ff0000ff\n", r.written());
 }
 
 test "gui paint: a prefix never cuts a codepoint and stops at a NUL" {
