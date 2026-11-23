@@ -202,7 +202,11 @@ test "settings window: nav pages are inset round cards; icons and headings start
             if (general.contains(cmd.box.center())) {
                 if (data.icon != .none) icon_x = cmd.box.x else label_x = cmd.box.x;
             }
-            if (std.mem.eql(u8, bytes, "Agent")) heading_x = cmd.box.x;
+            // The General page also has a row named Agent. Measure the navigation heading.
+            if (nav.contains(cmd.box.center()) and std.mem.eql(u8, bytes, "Agent")) {
+                try testing.expectEqual(null, heading_x);
+                heading_x = cmd.box.x;
+            }
         },
         else => {},
     };
