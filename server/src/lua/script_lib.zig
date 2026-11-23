@@ -146,7 +146,7 @@ pub const PtySlot = struct {
 /// One proc.spawn handle: its table and its child.
 pub const SpawnSlot = struct { live: bool = false, table: TableId = undefined, child: child.Child = undefined };
 
-pub const SocketSlot = struct { table: TableId, socket: ?line_socket.LineSocket };
+pub const SocketSlot = struct { table: TableId, socket: ?line_socket };
 
 fn ctx_of(ev: *Eval) *Context {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
@@ -1194,7 +1194,7 @@ fn sock_connect(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (slot_index == null and c.sockets_len >= SOCKETS_MAX) {
         return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "sock.connect: {d} connections are open; close one first", .{SOCKETS_MAX}));
     }
-    const socket = line_socket.LineSocket.connect(path) catch |e| return fail(ev, path, e);
+    const socket = line_socket.connect(path) catch |e| return fail(ev, path, e);
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     errdefer {
         var s = socket;
@@ -1212,7 +1212,7 @@ fn sock_connect(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 }
 
 /// The open socket of argument i (a method's self).
-fn socket_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!*line_socket.LineSocket {
+fn socket_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!*line_socket {
     const v = lib.arg(args, i);
     if (v.kind == .table) {
         const c = ctx_of(ev);
