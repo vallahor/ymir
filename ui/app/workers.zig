@@ -1,0 +1,441 @@
+//! Settings > Workers: profiles that map each role (the main agent and the workers it
+//! delegates to) to a model, and a fallback used while the model's account is near its usage
+//! limit. Kept in its own file (workers.json next to state.json) and loaded whole into an arena:
+//! edits copy into it, and a save writes it all again.
+
+const std = @import("std");
+
+const Allocator = std.mem.Allocator;
+const Dir = std.Io.Dir;
+
+pub const FILE = "workers.json";
+/// A larger file is not read: the defaults come instead.
+pub const MAX_BYTES = 1024 * 1024;
+/// Profiles past this count in a file are dropped.
+pub const PROFILES_MAX = 64;
+
+pub const Role = enum(u8) { main, worker, scout, researcher, reviewer, planner, oracle };
+
+pub const Route = struct {
+    /// "provider/id"; "": the agent's own choice.
+    model: []const u8 = "",
+    /// Used while the model's account is near its limit; "": none.
+    fallback: []const u8 = "",
+};
+
+pub const Routes = std.enums.EnumArray(Role, Route);
+
+pub const Profile = struct {
+    name: []const u8,
+    routes: Routes,
+};
+
+pub const Scope = enum(u8) { global, project, session };
+
+pub const Pick = struct {
+    index: u32,
+    scope: Scope,
+};
+
+pub const Resolved = struct {
+    model: []const u8 = "",
+    /// The fallback: the model's account is near its limit.
+    fell: bool = false,
+};
+
+pub const Resolution = std.enums.EnumArray(Role, Resolved);
+
+const Names = std.array_hash_map.String([]const u8);
+
+pub const Workers = struct {
+    /// Owns every string, list and map below.
+    arena: std.heap.ArenaAllocator,
+    profiles: std.ArrayList(Profile) = .empty,
+    /// The profile every project uses ("": the first).
+    global: []const u8 = "",
+    /// cwd -> profile name.
+    project: Names = .empty,
+    /// Session file -> profile name.
+    session: Names = .empty,
+    /// Never switch to the fallbacks without the user.
+    manual: bool = false,
+    /// The workers' thinking value ("": inherit the project's or General's).
+    thinking: []const u8 = "",
+    /// The file under the dir given to load; "": not saved.
+    path: []const u8 = "",
+
+    pub fn init(gpa: Allocator) Workers {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(workers: *Workers) void {
+        workers.arena.deinit();
+        workers.* = undefined;
+    }
+};
+
+const ProfileFile = struct {
+    name: []const u8 = "",
+    routes: std.json.ArrayHashMap(Route) = .{},
+};
+
+const WorkersFile = struct {
+    profiles: []const ProfileFile = &.{},
+    global: []const u8 = "",
+    project: std.json.ArrayHashMap([]const u8) = .{},
+    session: std.json.ArrayHashMap([]const u8) = .{},
+    manual: bool = false,
+    thinking: []const u8 = "",
+};
+
+/// Reads path under dir; a missing, unreadable or bad file gives the default profiles.
+pub fn load(workers: *Workers, io: std.Io, dir: Dir, path: []const u8) Allocator.Error!void {
+    var scratch: std.heap.ArenaAllocator = .init(workers.arena.child_allocator);
+    defer scratch.deinit();
+    const data = dir.readFileAlloc(
+        io,
+        path,
+        scratch.allocator(),
+        .limited(MAX_BYTES),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "",
+    };
+    try parse(workers, data);
+    workers.path = try workers.arena.allocator().dupe(u8, path);
+}
+
+/// The profiles of data, the text of workers.json (the default profiles when it is empty or not
+/// a workers file). The path becomes "".
+pub fn parse(workers: *Workers, data: []const u8) Allocator.Error!void {
+    _ = workers.arena.reset(.retain_capacity);
+    workers.* = .{ .arena = workers.arena };
+    const arena = workers.arena.allocator();
+    const options: std.json.ParseOptions = .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    };
+    const file = std.json.parseFromSliceLeaky(
+        WorkersFile,
+        arena,
+        data,
+        options,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return defaults(workers),
+    };
+    if (file.profiles.len == 0) return defaults(workers);
+    for (file.profiles) |profile_file| {
+        if (workers.profiles.items.len >= PROFILES_MAX) break;
+        if (profile_file.name.len == 0 or index_of(workers, profile_file.name) != null) continue;
+        var routes: Routes = .initFill(.{});
+        for (std.enums.values(Role)) |role| {
+            if (profile_file.routes.map.get(@tagName(role))) |route| routes.set(role, route);
+        }
+        try workers.profiles.append(arena, .{ .name = profile_file.name, .routes = routes });
+    }
+    if (workers.profiles.items.len == 0) try defaults(workers);
+    workers.global = file.global;
+    workers.manual = file.manual;
+    workers.thinking = file.thinking;
+    for (file.project.map.keys(), file.project.map.values()) |key, value| {
+        try workers.project.put(arena, key, value);
+    }
+    for (file.session.map.keys(), file.session.map.values()) |key, value| {
+        try workers.session.put(arena, key, value);
+    }
+}
+
+/// Writes the file: a temp file, then a rename. False: not written.
+pub fn save(workers: *const Workers, io: std.Io, dir: Dir) bool {
+    if (workers.path.len == 0) return false;
+    const gpa = workers.arena.child_allocator;
+    const data = marshal(gpa, workers) catch return false;
+    defer gpa.free(data);
+    var temp_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const temp = std.mem.print(&temp_buffer, "{s}.tmp", .{workers.path}) catch return false;
+    dir.writeFile(io, .{ .sub_path = temp, .data = data }) catch return false;
+    dir.rename(temp, dir, workers.path, io) catch return false;
+    return true;
+}
+
+/// The text of workers.json; the caller frees it.
+pub fn marshal(gpa: Allocator, workers: *const Workers) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    write_file(&out.writer, workers) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_file(writer: *std.Io.Writer, workers: *const Workers) std.Io.Writer.Error!void {
+    var w: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_tab } };
+    try w.beginObject();
+    try w.objectField("profiles");
+    try w.beginArray();
+    for (workers.profiles.items) |profile| {
+        try w.beginObject();
+        try w.objectField("name");
+        try w.write(profile.name);
+        try w.objectField("routes");
+        try w.beginObject();
+        for (std.enums.values(Role)) |role| {
+            const route = profile.routes.get(role);
+            if (route.model.len == 0 and route.fallback.len == 0) continue;
+            try w.objectField(@tagName(role));
+            try w.write(route);
+        }
+        try w.endObject();
+        try w.endObject();
+    }
+    try w.endArray();
+    try w.objectField("global");
+    try w.write(workers.global);
+    inline for (.{ "project", "session" }) |name| {
+        try w.objectField(name);
+        const map = &@field(workers, name);
+        try w.beginObject();
+        for (map.keys(), map.values()) |key, value| {
+            try w.objectField(key);
+            try w.write(value);
+        }
+        try w.endObject();
+    }
+    try w.objectField("manual");
+    try w.write(workers.manual);
+    try w.objectField("thinking");
+    try w.write(workers.thinking);
+    try w.endObject();
+}
+
+fn route_of(model: []const u8, fallback: []const u8) Route {
+    return .{ .model = model, .fallback = fallback };
+}
+
+/// The four starting profiles: Claude writes, ChatGPT explores and reviews, and each role falls
+/// back to the other account near a limit.
+pub fn defaults(workers: *Workers) Allocator.Error!void {
+    const OPUS = "anthropic/claude-opus-5-5";
+    const SONNET = "anthropic/claude-sonnet-5-5";
+    const HAIKU = "anthropic/claude-haiku-5-5";
+    const FABLE = "anthropic/claude-fable-5-1";
+    const LUNA = "openai-codex/gpt-6-luna";
+    const SOL = "openai-codex/gpt-6.1-sol";
+    const TERRA = "openai-codex/gpt-6.1-terra";
+    const ASTRA = "openai-codex/gpt-6-astra";
+    const profiles = [_]Profile{
+        .{
+            .name = "Balanced",
+            .routes = .init(.{
+                .main = .{}, // the agent's own default model
+                .worker = route_of(SONNET, SOL),
+                .scout = route_of(LUNA, HAIKU),
+                .researcher = route_of(LUNA, HAIKU),
+                .reviewer = route_of(SOL, SONNET),
+                .planner = route_of(OPUS, SOL),
+                .oracle = route_of(SOL, OPUS),
+            }),
+        },
+        .{ .name = "Save Claude", .routes = .init(.{
+            .main = route_of(SONNET, ""),
+            .worker = route_of(SOL, SONNET),
+            .scout = route_of(LUNA, HAIKU),
+            .researcher = route_of(LUNA, HAIKU),
+            .reviewer = route_of(SOL, SONNET),
+            .planner = route_of(SONNET, SOL),
+            .oracle = route_of(SOL, SONNET),
+        }) },
+        .{ .name = "Max quality", .routes = .init(.{
+            .main = route_of(OPUS, ""),
+            .worker = route_of(OPUS, SOL),
+            .scout = route_of(LUNA, HAIKU),
+            .researcher = route_of(SONNET, LUNA),
+            .reviewer = route_of(ASTRA, OPUS),
+            .planner = route_of(FABLE, OPUS),
+            .oracle = route_of(FABLE, ASTRA),
+        }) },
+        .{ .name = "Fast", .routes = .init(.{
+            .main = route_of(SONNET, ""),
+            .worker = route_of(TERRA, SONNET),
+            .scout = route_of(LUNA, HAIKU),
+            .researcher = route_of(LUNA, HAIKU),
+            .reviewer = route_of(SONNET, TERRA),
+            .planner = route_of(SONNET, TERRA),
+            .oracle = .{},
+        }) },
+    };
+    workers.profiles.clearRetainingCapacity();
+    try workers.profiles.appendSlice(workers.arena.allocator(), &profiles);
+}
+
+pub fn index_of(workers: *const Workers, name: []const u8) ?u32 {
+    for (workers.profiles.items, 0..) |profile, index| {
+        if (std.mem.eql(u8, profile.name, name)) return @intCast(index);
+    }
+    return null;
+}
+
+/// The profile in force for a session of cwd (session may be ""; own_pick: the session's own
+/// choice, not saved yet): the narrowest scope that names a profile wins. Null without profiles.
+pub fn pick(
+    workers: *const Workers,
+    cwd: []const u8,
+    session: []const u8,
+    own_pick: []const u8,
+) ?Pick {
+    if (workers.profiles.items.len == 0) return null;
+    if (own_pick.len > 0) {
+        if (index_of(workers, own_pick)) |index| return .{ .index = index, .scope = .session };
+    }
+    if (session.len > 0) {
+        if (workers.session.get(session)) |name| {
+            if (index_of(workers, name)) |index| return .{ .index = index, .scope = .session };
+        }
+    }
+    if (workers.project.get(cwd)) |name| {
+        if (index_of(workers, name)) |index| return .{ .index = index, .scope = .project };
+    }
+    if (index_of(workers, workers.global)) |index| return .{ .index = index, .scope = .global };
+    return .{ .index = 0, .scope = .global };
+}
+
+/// Names the profile of a scope ("": the scope follows the wider one; global "": the first
+/// profile).
+pub fn set_scope(
+    workers: *Workers,
+    scope: Scope,
+    key: []const u8,
+    name: []const u8,
+) Allocator.Error!void {
+    const arena = workers.arena.allocator();
+    const map = switch (scope) {
+        .global => {
+            workers.global = try arena.dupe(u8, name);
+            return;
+        },
+        .project => &workers.project,
+        .session => &workers.session,
+    };
+    if (name.len == 0) {
+        _ = map.orderedRemove(key);
+        return;
+    }
+    const owned_name = try arena.dupe(u8, name);
+    const entry = try map.getOrPut(arena, key);
+    if (!entry.found_existing) entry.key_ptr.* = try arena.dupe(u8, key);
+    entry.value_ptr.* = owned_name;
+}
+
+/// A copy of profile from named "<name> 2", "<name> 3" and so on; returns its index.
+pub fn profile_copy(workers: *Workers, from: u32) Allocator.Error!u32 {
+    const arena = workers.arena.allocator();
+    var copy = workers.profiles.items[from];
+    // Each profile takes at most one number: one of the next count + 1 numbers is free.
+    const numbers_max = workers.profiles.items.len + 1;
+    for (0..numbers_max) |offset| {
+        const name = try arena.print("{s} {d}", .{ copy.name, offset + 2 });
+        if (index_of(workers, name) != null) continue;
+        copy.name = name;
+        try workers.profiles.append(arena, copy);
+        return @intCast(workers.profiles.items.len - 1);
+    }
+    unreachable;
+}
+
+/// Renames profile index and every scope that names it. False: the name is empty or taken.
+pub fn profile_rename(workers: *Workers, index: u32, to: []const u8) Allocator.Error!bool {
+    const name = std.mem.trim(u8, to, &std.ascii.whitespace);
+    if (name.len == 0) return false;
+    if (index_of(workers, name)) |other| {
+        if (other != index) return false;
+    }
+    const profile = &workers.profiles.items[index];
+    const old = profile.name;
+    const owned = try workers.arena.allocator().dupe(u8, name);
+    profile.name = owned;
+    if (std.mem.eql(u8, workers.global, old)) workers.global = owned;
+    inline for (.{ &workers.project, &workers.session }) |map| {
+        for (map.values()) |*value| {
+            if (std.mem.eql(u8, value.*, old)) value.* = owned;
+        }
+    }
+    return true;
+}
+
+/// Deletes profile index (never the last one); the scopes that name it follow the wider scope.
+pub fn profile_delete(workers: *Workers, index: u32) bool {
+    if (workers.profiles.items.len <= 1) return false;
+    const old = workers.profiles.orderedRemove(index).name;
+    if (std.mem.eql(u8, workers.global, old)) workers.global = "";
+    inline for (.{ &workers.project, &workers.session }) |map| {
+        var at = map.count();
+        while (at > 0) {
+            at -= 1;
+            if (std.mem.eql(u8, map.values()[at], old)) map.orderedRemoveAt(at);
+        }
+    }
+    return true;
+}
+
+/// The provider of "provider/id" ("" when there is none).
+pub fn model_provider(model: []const u8) []const u8 {
+    const slash = std.mem.findScalar(u8, model, '/') orelse return "";
+    return model[0..slash];
+}
+
+/// What each role runs now: the fallback while the model's provider is in near (and a fallback
+/// is set). Not for main, which never changes in the middle of a session.
+pub fn resolve(profile: *const Profile, near: []const []const u8) Resolution {
+    var out: Resolution = .initFill(.{});
+    for (std.enums.values(Role)) |role| {
+        const r = profile.routes.get(role);
+        out.set(role, .{ .model = r.model });
+        if (role == .main or r.fallback.len == 0 or r.model.len == 0) continue;
+        for (near) |provider| {
+            if (!std.mem.eql(u8, provider, model_provider(r.model))) continue;
+            if (std.mem.eql(u8, provider, model_provider(r.fallback))) continue;
+            out.set(role, .{ .model = r.fallback, .fell = true });
+            break;
+        }
+    }
+    return out;
+}
+
+/// The JSON the agent gets (`/ymir-workers` or YMIR_WORKERS):
+/// {"worker":{"model":…,"thinking":…},…}
+/// for the workers with a model or a thinking value (main is not a worker; thinking is the same
+/// for each role). The caller frees it.
+pub fn to_json(gpa: Allocator, resolution: Resolution, thinking: []const u8) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    write_json(&out.writer, resolution, thinking) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_json(
+    writer: *std.Io.Writer,
+    resolution: Resolution,
+    thinking: []const u8,
+) std.Io.Writer.Error!void {
+    var w: std.json.Stringify = .{ .writer = writer };
+    try w.beginObject();
+    for (std.enums.values(Role)) |role| {
+        const resolved = resolution.get(role);
+        if (role == .main or (resolved.model.len == 0 and thinking.len == 0)) continue;
+        try w.objectField(@tagName(role));
+        try w.beginObject();
+        if (resolved.model.len > 0) {
+            try w.objectField("model");
+            try w.write(resolved.model);
+        }
+        if (thinking.len > 0) {
+            try w.objectField("thinking");
+            try w.write(thinking);
+        }
+        try w.endObject();
+    }
+    try w.endObject();
+}
