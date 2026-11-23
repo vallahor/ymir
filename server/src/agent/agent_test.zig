@@ -2182,7 +2182,7 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     );
     try testing.expect(h.native.rewind.mark == .none);
     try testing.expect(h.native.rewind.rewound);
-    try testing.expectEqual(@as(usize, 4), h.native.history.items().len);
+    try testing.expectEqual(@as(usize, 5), h.native.history.items().len);
     // A fresh prefix follows the rewritten history.
     try testing.expectEqual(prompt.Why.rewrite, h.native.pin_why.?);
     try h.finish();
@@ -2193,12 +2193,43 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     try testing.expect(std.mem.find(u8, bodies[2], "explore-cmd") != null);
     try testing.expect(std.mem.find(u8, bodies[3], "explore-cmd") == null);
     try testing.expect(std.mem.find(u8, bodies[3], "Checkpoint set (find the bug).") != null);
-    try testing.expect(std.mem.find(u8, bodies[3], "[ymir rewind] Exploration report (the 4 " ++
-        "messages since the checkpoint left the context):\\nthe bug is at a.zig:7\\n(Rewind " ++
-        "done: do not call rewind again.)") != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (the 4 messages since the checkpoint left " ++
+            "the context):\nthe bug is at a.zig:7\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[3]),
+    );
 }
 
-test "agent core: rewind: the log keeps the exploration; a reopened session has it and the report" {
+test "agent core: rewind keeps the exploration after a fold and sends the reminder" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("r1", "rewind", "{\\\"report\\\":\\\"found it\\\"}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.rewind.mark = .folded;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "keep this exploration" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "keep this exploration") != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (kept):\nfound it\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[1]),
+    );
+}
+
+test "agent core: rewind: the log keeps the exploration but not the reminder" {
     var log: MemoryLog = .{};
     defer log.deinit();
     testing.allocator.free(try run_session(&log, &REWIND_REPLIES, &.{.{ .prompt = "fix it" }}));
@@ -2212,6 +2243,7 @@ test "agent core: rewind: the log keeps the exploration; a reopened session has 
         "the bug is at a.zig:7",
     ) orelse return error.TestUnexpectedResult;
     try testing.expect(explored < report and report < std.mem.find(u8, body, "second question").?);
+    try testing.expect(std.mem.find(u8, body, "<system-reminder>Exploration report") == null);
 }
 
 test "agent core: rewind with files and no file snapshots says so; a rewind with no checkpoint fails" {

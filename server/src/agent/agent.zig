@@ -2581,7 +2581,7 @@ fn rewind_after(native: *Native) TurnError!void {
             native.tools.folded();
             native.rewritten = true;
             native.context_tokens = 0;
-            try native.append_user_text(
+            try native.append_rewind_reminder(
                 try rewind_module.note(arena, dropped_count, report, files),
             );
             try native.push_text(.notice, said);
@@ -2589,12 +2589,28 @@ fn rewind_after(native: *Native) TurnError!void {
             native.run_stats.rewound_messages += @intCast(dropped_count);
         } else {
             // No mark, or a fold after the checkpoint: the messages stay, the report too.
-            try native.append_user_text(try rewind_module.note(arena, null, report, files));
+            try native.append_rewind_reminder(try rewind_module.note(arena, null, report, files));
         }
     }
     if (state.pending) {
         state.pending = false;
         state.mark = .{ .at = @intCast(native.history.items().len) };
+    }
+}
+
+/// A rewind reminder goes to the provider, not to the session log.
+fn append_rewind_reminder(native: *Native, text: []const u8) TurnError!void {
+    const logged = native.log.append_fn != null;
+    if (logged) {
+        try native.save(false);
+        try native.message_rows.ensureUnusedCapacity(native.gpa, 1);
+    }
+    try native.history.append_text(.user, text);
+    if (logged) {
+        native.message_rows.appendAssumeCapacity(transcript.KEEP_NONE);
+        native.saved_messages += 1;
+        native.saved_blocks = 1;
+        assert(native.saved_messages == native.history.items().len);
     }
 }
 
