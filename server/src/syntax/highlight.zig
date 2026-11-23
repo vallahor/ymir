@@ -15,6 +15,7 @@ const ts = @import("ts.zig");
 const grammars = @import("grammars.zig");
 const Store = @import("installer.zig");
 const protocol = @import("../wire/protocol.zig");
+const NestedStatus = @import("../codemode/catalog.zig").Nested.Status;
 const pike = @import("../regex/pike.zig");
 
 pub const Role = protocol.HighlightRole;
@@ -756,7 +757,10 @@ pub fn tool_highlights(
     for (calls[0..@min(calls.len, NESTED_RECORDS_MAX)], 0..) |call, index| {
         if (call != .object) continue;
         const status = string_of(call.object, "status") orelse continue;
-        if (!std.mem.eql(u8, status, "ok")) continue;
+        switch (std.meta.stringToEnum(NestedStatus, status) orelse continue) {
+            .ok => {},
+            .@"error" => continue,
+        }
         const patch = string_of(inner_object(call.object, "details"), "patch") orelse continue;
         const path = string_of(inner_object(call.object, "arguments"), "path") orelse continue;
         const grammar = highlighter.grammar_of_path(path) orelse continue;

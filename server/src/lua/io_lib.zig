@@ -211,9 +211,17 @@ fn io_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 /// "io.lines", it closes the file at the end.
 fn lines_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
-    const fi = @backingInt(f);
-    const vals = ev.o.natives.items(.vals)[ev.o.native_index(fi)];
-    const closes = std.mem.eql(u8, ev.o.natives.items(.name)[ev.o.native_index(fi)], "io.lines");
+    return lines_read(ev, f, false);
+}
+
+fn lines_step_close(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = args;
+    return lines_read(ev, f, true);
+}
+
+fn lines_read(ev: *Eval, f: FuncId, closes: bool) Error![]const Value {
+    const index = ev.o.native_index(@backingInt(f));
+    const vals = ev.o.natives.items(.vals)[index];
     const id = ev.io.ids.get(vals[0].u.t).?;
     if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "file is already closed");
     const r = try read_from(ev, id, vals, 1, "lines");
@@ -226,7 +234,11 @@ fn lines_fn(ev: *Eval, t: TableId, formats: []const Value, closes: bool) Error!V
     const vals = try ev.arena.alloc(Value, formats.len + 1);
     vals[0] = value.table_value(t);
     @memcpy(vals[1..], formats);
-    const native: value.Native = .{ .builtin = lines_step, .name = if (closes) "io.lines" else "lines", .vals = vals };
+    const native: value.Native = .{
+        .builtin = if (closes) lines_step_close else lines_step,
+        .name = if (closes) "io.lines" else "lines",
+        .vals = vals,
+    };
     return value.func_value(try ev.o.new_native(ev.arena, native));
 }
 
@@ -283,8 +295,12 @@ fn file_seek(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     var whence: []const u8 = "cur";
     if (lib.arg(args, 1).kind != .nil) whence = try check_path(ev, args, 1, "seek");
     const offset = try lib.opt_int(ev, args, 2, "seek", 0);
-    switch (cm_io.seek(ev.io.core.get(id), whence, offset)) {
-        .bad_whence => return lib.arg_error(ev, 1, "seek", try ev.arena.print("invalid option '{s}'", .{whence})),
+    const origin = cm_io.SEEK_ORIGINS.get(whence);
+    switch (cm_io.seek(ev.io.core.get(id), origin, offset)) {
+        .bad_whence => {
+            const message = try ev.arena.print("invalid option '{s}'", .{whence});
+            return lib.arg_error(ev, 1, "seek", message);
+        },
         .fail => |fl| return result_fail(ev, fl),
         .pos => |p| return lib.ret1(ev, value.int_value(p)),
     }

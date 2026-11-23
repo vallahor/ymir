@@ -1400,9 +1400,12 @@ fn get_attrib(p: *Parser) Fail!Attrib {
     const tok = try p.check_name();
     try p.check_next(ch('>'));
     const text = p.ast.name_text(@intCast(tok.value));
-    if (std.mem.eql(u8, text, "const")) return .constant;
-    if (std.mem.eql(u8, text, "close")) return .close;
-    return p.sem_error(try p.print("unknown attribute '{s}'", .{text}));
+    const attributes = std.StaticStringMap(Attrib).initComptime(.{
+        .{ "const", .constant },
+        .{ "close", .close },
+    });
+    return attributes.get(text) orelse
+        p.sem_error(try p.print("unknown attribute '{s}'", .{text}));
 }
 
 /// lexp2const without jumps: a literal (folded by the rules of lcode.c, not by the `..`

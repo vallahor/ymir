@@ -195,6 +195,12 @@ const XML_ENTITIES = std.StaticStringMap(u8).initComptime(.{
     .{ "apos", '\'' },
 });
 
+const TapYamlMarker = enum { start, end };
+const TAP_YAML_MARKERS = std.StaticStringMap(TapYamlMarker).initComptime(.{
+    .{ "...", .end },
+    .{ "---", .start },
+});
+
 /// TAP 13/14: `ok` and `not ok` test points, `# SKIP` and `# TODO` directives, a failure's
 /// YAML block (message or error, file, line, at or location) and `# path:line` comments.
 pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
@@ -210,11 +216,17 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var lines = Lines{ .text = text };
     while (lines.next()) |s| {
         const t = std.mem.trimStart(u8, s, WHITESPACE);
-        if (in_yaml) {
-            if (std.mem.eql(u8, t, "...")) {
+        if (TAP_YAML_MARKERS.get(t)) |marker| switch (marker) {
+            .end => if (in_yaml) {
                 in_yaml = false;
                 continue;
-            }
+            },
+            .start => if (!in_yaml) {
+                in_yaml, block = .{ true, null };
+                continue;
+            },
+        };
+        if (in_yaml) {
             const index = current orelse continue;
             const f = &failures.items[index];
             if (f.log_excerpt.len < TAP_EXCERPT_MAX) f.log_excerpt = try arena.print("{s}\n{s}", .{ f.log_excerpt, s });
@@ -247,10 +259,6 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
                     if (parse_line(place)) |d| f.path, f.line = .{ d.path, d.line };
                 },
             };
-            continue;
-        }
-        if (std.mem.eql(u8, t, "---")) {
-            in_yaml, block = .{ true, null };
             continue;
         }
         const not = std.mem.startsWith(u8, t, "not ok");
