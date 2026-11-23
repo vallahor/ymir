@@ -660,6 +660,12 @@ fn add_gui(
     const gui_test = b.addTest(.{ .root_module = gui, .filters = test_filters });
     ui_test.dependOn(&b.addRunArtifact(gui_test).step);
     check.dependOn(&b.addTest(.{ .root_module = gui }).step);
+    const project_paths = b.createModule(.{
+        .root_source_file = b.path("server/src/search/confine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const main_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("ui/gui/main.zig"),
         .target = target,
@@ -668,6 +674,7 @@ fn add_gui(
         .imports = &.{
             .{ .name = "gui", .module = gui },
             .{ .name = "state_store", .module = state_store },
+            .{ .name = "project_paths", .module = project_paths },
             .{ .name = "ymui", .module = modules.ymui },
             .{ .name = "ymir_app", .module = modules.app },
             .{ .name = "ymir_client", .module = modules.client },

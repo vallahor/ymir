@@ -106,6 +106,34 @@ test "diff selection: Add to prompt puts the exact selected lines in the draft" 
     try testing.expectEqualStrings(expected, expanded);
 }
 
+test "file preview: a path click requests the file and draws its received text" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.files.backend = .local;
+    screen.app.diff.surface = .files;
+    screen.app.files.receive(&.{"src/example.zig"});
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "files_path");
+    try screen.settle();
+    try testing.expectEqualStrings("src/example.zig", screen.app.files.wanted_path().?);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+
+    const expected = "// A real comment\r\n  example_call(42);\nlast";
+    var input: [expected.len]u8 = expected.*;
+    try screen.app.files.receive_source(gpa, &input, input.len);
+    @memset(&input, 0);
+    try screen.settle();
+    try testing.expectEqualStrings(expected, screen.app.files.source.items);
+    try testing.expectEqualSlices(u32, &.{ 0, 19, 39, 43 }, screen.app.files.lines.items);
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+    try testing.expect(screen.app.files.wanted_path() == null);
+    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("files_path") != null);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+}
+
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;

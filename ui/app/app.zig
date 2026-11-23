@@ -247,6 +247,7 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.files.deinit(app.gpa);
         app.settings_window.deinit(app.gpa);
         app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
@@ -1217,8 +1218,10 @@ pub const App = struct {
                         .of(frame_metrics),
                         app.panel_maxed,
                     );
-                    try app.files.draw(ctx, app.files_session());
-                    if (app.files.result == .loading and app.diff.surface == .files) {
+                    try app.files.draw(ctx, app.files_session(), app.code_font);
+                    if (app.files.backend == .host and app.files.result == .loading and
+                        app.diff.surface == .files)
+                    {
                         if (app.files.owner) |owner| app.ask(.{ .list_paths = owner });
                     }
                     break :files strip;

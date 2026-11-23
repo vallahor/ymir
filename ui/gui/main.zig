@@ -701,6 +701,7 @@ fn app_screen(
     var app: App = .init(gpa);
     defer app.deinit();
     app.composer.image_io = io;
+    app.files.backend = .local;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
         persistence.state.settings.chat_rich_blocks;
     app.view.rich_export_enabled = true;
@@ -790,7 +791,14 @@ fn app_loop(
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
-            pending = if (app.intent != .none or export_request != null or image_opened)
+            const files_changed = @import("files_local.zig").perform(
+                app,
+                renderer.io,
+                arena,
+                loop.project_folder,
+            );
+            pending = if (app.intent != .none or export_request != null or
+                image_opened or files_changed)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
