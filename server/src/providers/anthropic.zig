@@ -113,8 +113,14 @@ fn is_thinking(block: Block) bool {
 pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Request) BuildError!void {
     const model = request.model;
     const is_adaptive = adaptive(model);
-    const budget: u32 = if (is_adaptive or request.thinking == .off) 0 else budget_of(request.effort);
-    var max_tokens: u32 = request.max_output orelse (if (is_adaptive) OUTPUT_ADAPTIVE else OUTPUT_BUDGET_MODEL);
+    const budget: u32 = if (is_adaptive or request.thinking == .off)
+        0
+    else
+        budget_of(request.effort);
+    var max_tokens: u32 = request.max_output orelse (if (is_adaptive)
+        OUTPUT_ADAPTIVE
+    else
+        OUTPUT_BUDGET_MODEL);
     if (budget > 0) max_tokens = @max(request.max_output orelse 0, budget + OUTPUT_OVER_BUDGET);
 
     try w.writeAll("{\"model\":");
@@ -123,9 +129,13 @@ pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
     const display = if (current(model)) ",\"display\":\"summarized\"" else "";
     if (is_adaptive and request.thinking == .adaptive) {
         try w.print(",\"thinking\":{{\"type\":\"adaptive\"{s}}}", .{display});
-        if (request.effort) |effort| try w.print(",\"output_config\":{{\"effort\":\"{t}\"}}", .{effort});
+        if (request.effort) |effort|
+            try w.print(",\"output_config\":{{\"effort\":\"{t}\"}}", .{effort});
     } else if (budget > 0) {
-        try w.print(",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}{s}}}", .{ budget, display });
+        try w.print(
+            ",\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}{s}}}",
+            .{ budget, display },
+        );
     }
     const cache = if (request.cache_long) CACHE_LONG else CACHE_SHORT;
     try write_system(w, request.system, cache);
@@ -155,7 +165,12 @@ fn write_system(w: *Writer, system: types.System, cache: []const u8) Writer.Erro
     try w.writeByte(']');
 }
 
-fn write_tools(w: *Writer, scratch: std.mem.Allocator, request: *const Request, cache: []const u8) BuildError!void {
+fn write_tools(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    cache: []const u8,
+) BuildError!void {
     if (request.tools.len == 0) return;
     const model_strict = current(request.model);
     const eager = if (current(request.model)) "\"eager_input_streaming\":true," else "";
@@ -187,7 +202,12 @@ fn write_tools(w: *Writer, scratch: std.mem.Allocator, request: *const Request, 
     try w.writeByte(']');
 }
 
-fn write_messages(w: *Writer, scratch: std.mem.Allocator, request: *const Request, cache: []const u8) BuildError!void {
+fn write_messages(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    cache: []const u8,
+) BuildError!void {
     // Lay out the turns first: one message per role turn, so the marks can name a part.
     var parts: std.ArrayList(Part) = .empty;
     defer parts.deinit(scratch);
@@ -199,16 +219,26 @@ fn write_messages(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
     for (request.messages, 0..) |message, message_index| {
         const user = message.role == .user;
         if (turns.items.len == 0 or turns.items[turns.items.len - 1].user != user) {
-            try turns.append(scratch, .{ .user = user, .first = @intCast(parts.items.len), .count = 0 });
+            try turns.append(
+                scratch,
+                .{ .user = user, .first = @intCast(parts.items.len), .count = 0 },
+            );
         }
         const turn = &turns.items[turns.items.len - 1];
         if (message.blocks.len > PARTS_MAX - parts.items.len) return error.TooManyParts;
         for (message.blocks, 0..) |block, block_index| {
             if (!sent(message.role, block)) continue;
-            try parts.append(scratch, .{ .message = @intCast(message_index), .block = @intCast(block_index) });
+            try parts.append(
+                scratch,
+                .{ .message = @intCast(message_index), .block = @intCast(block_index) },
+            );
             turn.count += 1;
         }
-        const marked = std.mem.findScalar(u32, request.cache_marks, @intCast(message_index)) != null;
+        const marked = std.mem.findScalar(
+            u32,
+            request.cache_marks,
+            @intCast(message_index),
+        ) != null;
         if (marked and mark_count < types.CACHE_MARKS_MAX and turn.count > 0) {
             const last = parts.items[parts.items.len - 1];
             // A breakpoint on a thinking block is refused.
@@ -223,7 +253,10 @@ fn write_messages(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
     try w.writeAll(",\"messages\":[");
     for (turns.items, 0..) |turn, turn_index| {
         if (turn_index > 0) try w.writeByte(',');
-        try w.writeAll(if (turn.user) "{\"role\":\"user\",\"content\":[" else "{\"role\":\"assistant\",\"content\":[");
+        try w.writeAll(if (turn.user)
+            "{\"role\":\"user\",\"content\":["
+        else
+            "{\"role\":\"assistant\",\"content\":[");
         const last_turn = turn_index == turns.items.len - 1;
         if (turn.count == 0) {
             try w.writeAll("{\"type\":\"text\",\"text\":\"(empty)\"");
@@ -300,7 +333,8 @@ fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
                     .image => |image| try write_image(w, image),
                 }
             }
-            if (result.parts.len == 0) try w.writeAll("{\"type\":\"text\",\"text\":\"(no output)\"}");
+            if (result.parts.len == 0)
+                try w.writeAll("{\"type\":\"text\",\"text\":\"(no output)\"}");
             try w.writeByte(']');
             if (result.is_error) try w.writeAll(",\"is_error\":true");
         },
@@ -313,7 +347,10 @@ fn write_block(w: *Writer, block: Block, cache: []const u8) Writer.Error!void {
 /// root an object whose properties are all required scalars (or arrays of them), with no
 /// keyword that strict mode refuses. It gets `"additionalProperties":false` by a text edit,
 /// so the same schema gives the same bytes.
-pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.Allocator.Error!?[]const u8 {
+pub fn strict_schema(
+    scratch: std.mem.Allocator,
+    schema: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
     const text = std.mem.trim(u8, schema, " \t\r\n");
     if (text.len < 2 or text[0] != '{') return null;
     var doc = Document.parse(scratch, text) catch |err| switch (err) {
@@ -330,7 +367,8 @@ pub fn strict_schema(scratch: std.mem.Allocator, schema: []const u8) std.mem.All
         for (0..doc.len(properties)) |position| {
             const property = doc.member(properties, @intCast(position));
             if (!listed(&doc, required, property.name)) return null;
-            if (doc.tag(property.value) != .object or !keys_ok(&doc, property.value, false)) return null;
+            if (doc.tag(property.value) != .object or !keys_ok(&doc, property.value, false))
+                return null;
             const kind = schema_type(&doc, property.value);
             if (kind == .array) {
                 const items = stream.get(&doc, property.value, "items") orelse return null;
@@ -366,7 +404,8 @@ fn listed(doc: *const Document, list: ?Document.Index, name: []const u8) bool {
     const index = list orelse return false;
     if (doc.tag(index) != .array) return false;
     for (0..doc.len(index)) |position| {
-        if (std.mem.eql(u8, stream.string(doc, doc.element(index, @intCast(position))), name)) return true;
+        if (std.mem.eql(u8, stream.string(doc, doc.element(index, @intCast(position))), name))
+            return true;
     }
     return false;
 }
@@ -375,19 +414,80 @@ fn listed(doc: *const Document, list: ?Document.Index, name: []const u8) bool {
 const SchemaKey = enum { refused, min_items, nested };
 
 const SCHEMA_KEYS = std.StaticStringMap(SchemaKey).initComptime(.{
-    .{ "minimum", .refused },          .{ "maximum", .refused },               .{ "exclusiveMinimum", .refused },
-    .{ "exclusiveMaximum", .refused }, .{ "multipleOf", .refused },            .{ "maxItems", .refused },
-    .{ "uniqueItems", .refused },      .{ "minContains", .refused },           .{ "maxContains", .refused },
-    .{ "minProperties", .refused },    .{ "maxProperties", .refused },         .{ "minLength", .refused },
-    .{ "maxLength", .refused },        .{ "pattern", .refused },               .{ "format", .refused },
-    .{ "$ref", .refused },             .{ "$defs", .refused },                 .{ "definitions", .refused },
-    .{ "allOf", .refused },            .{ "anyOf", .refused },                 .{ "oneOf", .refused },
-    .{ "not", .refused },              .{ "if", .refused },                    .{ "then", .refused },
-    .{ "else", .refused },             .{ "patternProperties", .refused },     .{ "dependentSchemas", .refused },
-    .{ "dependencies", .refused },     .{ "unevaluatedProperties", .refused }, .{ "propertyNames", .refused },
-    .{ "contains", .refused },         .{ "prefixItems", .refused },           .{ "const", .refused },
-    .{ "default", .refused },          .{ "minItems", .min_items },            .{ "properties", .nested },
-    .{ "required", .nested },          .{ "additionalProperties", .nested },
+    .{
+        "minimum",
+        .refused,
+    },
+    .{ "maximum", .refused },
+    .{ "exclusiveMinimum", .refused },
+    .{
+        "exclusiveMaximum",
+        .refused,
+    },
+    .{ "multipleOf", .refused },
+    .{ "maxItems", .refused },
+    .{
+        "uniqueItems",
+        .refused,
+    },
+    .{ "minContains", .refused },
+    .{ "maxContains", .refused },
+    .{
+        "minProperties",
+        .refused,
+    },
+    .{ "maxProperties", .refused },
+    .{ "minLength", .refused },
+    .{
+        "maxLength",
+        .refused,
+    },
+    .{ "pattern", .refused },
+    .{ "format", .refused },
+    .{
+        "$ref",
+        .refused,
+    },
+    .{ "$defs", .refused },
+    .{ "definitions", .refused },
+    .{
+        "allOf",
+        .refused,
+    },
+    .{ "anyOf", .refused },
+    .{ "oneOf", .refused },
+    .{
+        "not",
+        .refused,
+    },
+    .{ "if", .refused },
+    .{ "then", .refused },
+    .{
+        "else",
+        .refused,
+    },
+    .{ "patternProperties", .refused },
+    .{ "dependentSchemas", .refused },
+    .{
+        "dependencies",
+        .refused,
+    },
+    .{ "unevaluatedProperties", .refused },
+    .{ "propertyNames", .refused },
+    .{
+        "contains",
+        .refused,
+    },
+    .{ "prefixItems", .refused },
+    .{ "const", .refused },
+    .{
+        "default",
+        .refused,
+    },
+    .{ "minItems", .min_items },
+    .{ "properties", .nested },
+    .{ "required", .nested },
+    .{ "additionalProperties", .nested },
 });
 
 /// A schema node that strict mode takes: no refused keyword, nested objects only at the root.
@@ -409,10 +509,24 @@ fn keys_ok(doc: *const Document, node: Document.Index, root: bool) bool {
 // Stream events
 
 /// The stop reasons the parser tells apart; `refusal` and `sensitive` are errors.
-const StopType = enum { end_turn, tool_use, max_tokens, model_context_window_exceeded, refusal, sensitive };
+const StopType = enum {
+    end_turn,
+    tool_use,
+    max_tokens,
+    model_context_window_exceeded,
+    refusal,
+    sensitive,
+};
 
 /// The event types of the stream that the parser reads; it skips the others.
-const EventType = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, @"error" };
+const EventType = enum {
+    message_start,
+    content_block_start,
+    content_block_delta,
+    content_block_stop,
+    message_delta,
+    @"error",
+};
 
 /// The content block types that start an event.
 const BlockType = enum { tool_use, thinking, redacted_thinking };
@@ -439,13 +553,18 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             const block = stream.get(&doc, root, "content_block");
             switch (type_of(BlockType, &doc, block) orelse return) {
                 .tool_use => {
-                    const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
+                    const index = stream.small_index(
+                        &doc,
+                        stream.get(&doc, root, "index"),
+                    ) orelse return;
                     const id = stream.string(&doc, stream.get(&doc, block, "id"));
                     const name = stream.string(&doc, stream.get(&doc, block, "name"));
                     try state.tool_start(index, id, name);
                 },
                 .thinking => try state.emit(.thinking_start),
-                .redacted_thinking => try state.emit(.{ .redacted_thinking = stream.string(&doc, stream.get(&doc, block, "data")) }),
+                .redacted_thinking => try state.emit(
+                    .{ .redacted_thinking = stream.string(&doc, stream.get(&doc, block, "data")) },
+                ),
             }
         },
         .content_block_delta => {
@@ -460,10 +579,18 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
                     const text = stream.string(&doc, stream.get(&doc, delta, "thinking"));
                     if (text.len > 0) try state.emit(.{ .thinking_delta = text });
                 },
-                .signature_delta => try state.emit(.{ .signature = stream.string(&doc, stream.get(&doc, delta, "signature")) }),
+                .signature_delta => try state.emit(
+                    .{ .signature = stream.string(&doc, stream.get(&doc, delta, "signature")) },
+                ),
                 .input_json_delta => {
-                    const index = stream.small_index(&doc, stream.get(&doc, root, "index")) orelse return;
-                    try state.tool_args(index, stream.string(&doc, stream.get(&doc, delta, "partial_json")));
+                    const index = stream.small_index(
+                        &doc,
+                        stream.get(&doc, root, "index"),
+                    ) orelse return;
+                    try state.tool_args(
+                        index,
+                        stream.string(&doc, stream.get(&doc, delta, "partial_json")),
+                    );
                 },
             }
         },
@@ -476,7 +603,10 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             const failure = stream.get(&doc, root, "error");
             const error_kind = stream.string(&doc, stream.get(&doc, failure, "type"));
             const message = stream.string(&doc, stream.get(&doc, failure, "message"));
-            try state.fail(class_of_kind(error_kind), try state.print("{s}: {s}", .{ error_kind, message }));
+            try state.fail(
+                class_of_kind(error_kind),
+                try state.print("{s}: {s}", .{ error_kind, message }),
+            );
         },
     }
 }
@@ -494,16 +624,25 @@ fn message_delta(state: *stream.State, doc: *const Document) stream.Error!void {
     const reason = stream.string(doc, stream.get(doc, delta, "stop_reason"));
     if (reason.len == 0) return;
     // Another reason (stop_sequence, pause_turn) ends the turn.
-    const stop: types.StopReason = switch (std.meta.stringToEnum(StopType, reason) orelse .end_turn) {
+    const stop: types.StopReason = switch (std.meta.stringToEnum(
+        StopType,
+        reason,
+    ) orelse .end_turn) {
         .tool_use => .tool_use,
         .max_tokens, .model_context_window_exceeded => .length,
         // A refusal is an error, not a stop.
         .refusal => {
-            const why = stream.string(doc, stream.get(doc, stream.get(doc, delta, "stop_details"), "explanation"));
+            const why = stream.string(
+                doc,
+                stream.get(doc, stream.get(doc, delta, "stop_details"), "explanation"),
+            );
             const text = if (why.len > 0) why else "the model refused to complete the request";
             return state.fail(.fatal, try state.print("refusal: {s}", .{text}));
         },
-        .sensitive => return state.fail(.fatal, "sensitive: the provider stopped the answer (content flagged by its safety filters)"),
+        .sensitive => return state.fail(
+            .fatal,
+            "sensitive: the provider stopped the answer (content flagged by its safety filters)",
+        ),
         .end_turn => .end_turn,
     };
     try state.tool_end_all();
@@ -528,11 +667,20 @@ pub fn usage_of(doc: *const Document, usage: ?Document.Index) types.Usage {
     out.cache_read = stream.count(doc, stream.get(doc, usage, "cache_read_input_tokens"));
     out.cache_write = stream.count(doc, stream.get(doc, usage, "cache_creation_input_tokens"));
     const creation = stream.get(doc, usage, "cache_creation");
-    out.cache_write_1h = @min(stream.count(doc, stream.get(doc, creation, "ephemeral_1h_input_tokens")), out.cache_write);
+    out.cache_write_1h = @min(
+        stream.count(doc, stream.get(doc, creation, "ephemeral_1h_input_tokens")),
+        out.cache_write,
+    );
     out.reported.input = stream.integer(doc, stream.get(doc, usage, "input_tokens")) != null;
     out.reported.output = stream.integer(doc, stream.get(doc, usage, "output_tokens")) != null;
-    out.reported.cache_read = stream.integer(doc, stream.get(doc, usage, "cache_read_input_tokens")) != null;
-    out.reported.cache_write = stream.integer(doc, stream.get(doc, usage, "cache_creation_input_tokens")) != null;
+    out.reported.cache_read = stream.integer(
+        doc,
+        stream.get(doc, usage, "cache_read_input_tokens"),
+    ) != null;
+    out.reported.cache_write = stream.integer(
+        doc,
+        stream.get(doc, usage, "cache_creation_input_tokens"),
+    ) != null;
     assert(out.cache_write_1h <= out.cache_write);
     return out;
 }

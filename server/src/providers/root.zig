@@ -15,7 +15,18 @@ pub const cli = @import("cli.zig");
 
 test {
     const std = @import("std");
-    inline for (.{ types, descriptor, Framer, stream, anthropic, chat, responses, adapter, transport, fake }) |module| {
+    inline for (.{
+        types,
+        descriptor,
+        Framer,
+        stream,
+        anthropic,
+        chat,
+        responses,
+        adapter,
+        transport,
+        fake,
+    }) |module| {
         std.testing.refAllDecls(module);
     }
     _ = @import("golden.zig");

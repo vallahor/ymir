@@ -198,8 +198,13 @@ pub const Event = union(enum) {
                 try codec.write_string(w, args.text);
             },
             .usage => |usage| {
-                try w.print(" input={d} output={d} cache_read={d} cache_write={d} cache_write_1h={d}", .{
-                    usage.input, usage.output, usage.cache_read, usage.cache_write, usage.cache_write_1h,
+                try w.print(" input={d} output={d} cache_read={d} cache_write={d} " ++
+                    "cache_write_1h={d}", .{
+                    usage.input,
+                    usage.output,
+                    usage.cache_read,
+                    usage.cache_write,
+                    usage.cache_write_1h,
                 });
                 if (usage.cost) |cost| try w.print(" cost={d}", .{cost});
             },

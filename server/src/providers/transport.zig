@@ -29,7 +29,8 @@
 //! connection needs no new TCP connect and no new TLS handshake.
 //!
 //! Cancellation: `Abort.set` may be called from any thread. It sets the flag and shuts the
-//! socket of the call's connection down in both directions, or ends the wait for a connect, from the cancelling thread, so a
+//! socket of the call's connection down in both directions, or ends the wait for a connect, from
+//! the cancelling thread, so a
 //! blocked read or write returns at once. The call then sends one `stop cancelled` and no
 //! event after it, and marks the connection as closing: a connection that was shut down
 //! never goes back to the pool. The flag is also read after every chunk and every event, and
@@ -90,12 +91,24 @@ pub const Addresses = struct {
 /// The DNS lookup of a host name. `system` asks the system resolver; a test passes its own.
 pub const Resolver = struct {
     context: ?*anyopaque,
-    function: *const fn (context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, out: *Addresses) LookupError!void,
+    function: *const fn (
+        context: ?*anyopaque,
+        io: std.Io,
+        host: []const u8,
+        port: u16,
+        out: *Addresses,
+    ) LookupError!void,
 
     pub const system: Resolver = .{ .context = null, .function = system_lookup };
 };
 
-fn system_lookup(context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, out: *Addresses) LookupError!void {
+fn system_lookup(
+    context: ?*anyopaque,
+    io: std.Io,
+    host: []const u8,
+    port: u16,
+    out: *Addresses,
+) LookupError!void {
     _ = context;
     var buffer: [LOOKUP_QUEUE]HostName.LookupResult = undefined;
     var queue: std.Io.Queue(HostName.LookupResult) = .init(&buffer);
@@ -155,7 +168,14 @@ pub const Lookups = struct {
 
     /// The addresses of `host`. Joins the host's lookup in flight, or starts one. A cancel ends
     /// the wait at once; the lookup task ends alone.
-    fn resolve(lookups: *Lookups, io: std.Io, detached: *std.Io.Group, host: []const u8, port: u16, abort: *Abort) error{Canceled}!Resolved {
+    fn resolve(
+        lookups: *Lookups,
+        io: std.Io,
+        detached: *std.Io.Group,
+        host: []const u8,
+        port: u16,
+        abort: *Abort,
+    ) error{Canceled}!Resolved {
         assert(host.len <= HostName.max_len);
         lookups.mutex.lockUncancelable(io);
         var joined: ?u32 = null;
@@ -217,7 +237,13 @@ pub const Lookups = struct {
         const flight = &lookups.flights[index];
         // Only this task ends the flight, so its host stays as it is without the lock.
         var addresses: Addresses = .{};
-        const result: LookupError!Addresses = if (lookups.resolver.function(lookups.resolver.context, io, flight.host(), flight.port, &addresses)) addresses else |err| err;
+        const result: LookupError!Addresses = if (lookups.resolver.function(
+            lookups.resolver.context,
+            io,
+            flight.host(),
+            flight.port,
+            &addresses,
+        )) addresses else |err| err;
         lookups.mutex.lockUncancelable(io);
         defer lookups.mutex.unlock(io);
         for (&lookups.waiters) |*waiter| {
@@ -287,7 +313,10 @@ pub const Abort = struct {
 
     /// Waits `ms` or until the flag is set, whichever comes first.
     fn wait_ms(abort: *Abort, io: std.Io, ms: u32) error{Canceled}!void {
-        abort.event.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch |err| switch (err) {
+        abort.event.waitTimeout(
+            io,
+            .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
+        ) catch |err| switch (err) {
             error.Timeout => {},
             error.Canceled => return error.Canceled,
         };
@@ -367,7 +396,11 @@ pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocato
     std.Uri.ParseError || error{ KeepwarmNotOffered, Canceled };
 
 /// The request as the mode sends it.
-pub fn request_for(request: *const Request, descriptor: *const Descriptor, mode: Mode) error{KeepwarmNotOffered}!Request {
+pub fn request_for(
+    request: *const Request,
+    descriptor: *const Descriptor,
+    mode: Mode,
+) error{KeepwarmNotOffered}!Request {
     var out = request.*;
     if (mode == .ping) {
         if (!descriptor.flags.keepwarm) return error.KeepwarmNotOffered;
@@ -424,7 +457,25 @@ pub fn call(
         outcome.attempts += 1;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        const result = try attempt(client, detached, lookups, arena.allocator(), gpa, &sent, &target, credential, url, uri, options.connect_timeout_ms, options.http_log, body, abort, sink, start, &outcome);
+        const result = try attempt(
+            client,
+            detached,
+            lookups,
+            arena.allocator(),
+            gpa,
+            &sent,
+            &target,
+            credential,
+            url,
+            uri,
+            options.connect_timeout_ms,
+            options.http_log,
+            body,
+            abort,
+            sink,
+            start,
+            &outcome,
+        );
         switch (result) {
             .done => break,
             .failure => |failure| {
@@ -448,7 +499,10 @@ pub fn call(
                     }
                 }
                 outcome.failed = true;
-                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth_renew) .fatal else failure.class, .message = failure.message } });
+                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth_renew)
+                    .fatal
+                else
+                    failure.class, .message = failure.message } });
                 break;
             },
         }
@@ -503,7 +557,15 @@ fn attempt(
     var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
     var times: ConnectTimes = .{};
-    const connection = switch (try connect_timed(client, detached, lookups, url, abort, connect_timeout_ms, &times)) {
+    const connection = switch (try connect_timed(
+        client,
+        detached,
+        lookups,
+        url,
+        abort,
+        connect_timeout_ms,
+        &times,
+    )) {
         .connection => |connection| connection,
         .cancelled => return cancel_early(sink, outcome),
         .failed => |err| {
@@ -558,7 +620,11 @@ fn attempt(
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .receive;
         return switch (err) {
-            error.ReadFailed => transport_failure(arena, "receive", connection.getReadError() orelse error.ReadFailed),
+            error.ReadFailed => transport_failure(
+                arena,
+                "receive",
+                connection.getReadError() orelse error.ReadFailed,
+            ),
             else => transport_failure(arena, "receive", err),
         };
     };
@@ -571,7 +637,10 @@ fn attempt(
     // POST only; only HEAD gets std's const Reader.ending, which a read would write.
     const reader = response.reader(&transfer_buffer);
     if (status != 200) {
-        const text = reader.allocRemaining(arena, .limited(adapter.ERROR_BODY_BYTES_MAX)) catch |err| switch (err) {
+        const text = reader.allocRemaining(
+            arena,
+            .limited(adapter.ERROR_BODY_BYTES_MAX),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed, error.StreamTooLong => "",
         };
@@ -595,7 +664,10 @@ fn attempt(
                 http.rc = .receive;
                 const cause = response.bodyErr() orelse error.ReadFailed;
                 if (forwarded == 0) return transport_failure(arena, "read", cause);
-                sink.send(.{ .@"error" = .{ .class = .fatal, .message = "the connection failed during the stream" } });
+                sink.send(.{ .@"error" = .{
+                    .class = .fatal,
+                    .message = "the connection failed during the stream",
+                } });
                 outcome.failed = true;
                 return .done;
             },
@@ -606,8 +678,10 @@ fn attempt(
         while (try parser.next()) |events| {
             for (events) |event| {
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
-                if (event.is_content() and outcome.first_delta_ns == 0) outcome.first_delta_ns = elapsed(io, start);
-                if (is_delta(event) and outcome.first_data_ns == 0) outcome.first_data_ns = elapsed(io, start);
+                if (event.is_content() and outcome.first_delta_ns == 0)
+                    outcome.first_delta_ns = elapsed(io, start);
+                if (is_delta(event) and outcome.first_data_ns == 0)
+                    outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
                 sink.send(event);
                 forwarded += 1;
@@ -633,12 +707,25 @@ fn attempt(
 fn is_delta(event: Event) bool {
     return switch (event) {
         .text_delta, .thinking_delta, .signature, .tool_args_delta => true,
-        .thinking_start, .redacted_thinking, .tool_start, .tool_end, .usage, .stop, .@"error" => false,
+        .thinking_start,
+        .redacted_thinking,
+        .tool_start,
+        .tool_end,
+        .usage,
+        .stop,
+        .@"error",
+        => false,
     };
 }
 
 /// The attempt's `YMIR_HTTP_LOG` line; a cancel is libcurl's "aborted".
-fn log_http(io: std.Io, path: []const u8, http: *telemetry.Http, attempt_start: std.Io.Timestamp, abort: *const Abort) void {
+fn log_http(
+    io: std.Io,
+    path: []const u8,
+    http: *telemetry.Http,
+    attempt_start: std.Io.Timestamp,
+    abort: *const Abort,
+) void {
     http.total_ns = elapsed(io, attempt_start);
     if (abort.is_set() and http.rc == .ok) http.rc = .aborted;
     telemetry.append_http(io, path, http);
@@ -709,7 +796,8 @@ const Target = struct {
         };
         if (proxy != null) return target;
         const name = HostName.fromUri(uri, &target.host_buffer) catch return target;
-        if (name.bytes.ptr != &target.host_buffer) @memcpy(target.host_buffer[0..name.bytes.len], name.bytes);
+        if (name.bytes.ptr != &target.host_buffer)
+            @memcpy(target.host_buffer[0..name.bytes.len], name.bytes);
         target.host_len = @intCast(name.bytes.len);
         target.port = uri.port orelse switch (protocol) {
             .plain => 80,
@@ -749,20 +837,39 @@ pub const ConnectTimes = struct {
 
 /// Connects for one attempt. A cancel ends the wait at once and leaves the connect task to
 /// end alone (see `ConnectJob`).
-pub fn connect(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32) Error!Connected {
+pub fn connect(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    url: []const u8,
+    abort: *Abort,
+    timeout_ms: u32,
+) Error!Connected {
     var times: ConnectTimes = .{};
     return connect_timed(client, detached, lookups, url, abort, timeout_ms, &times);
 }
 
 /// `connect`, and what it did in `times`.
-pub fn connect_timed(client: *std.http.Client, detached: *std.Io.Group, lookups: *Lookups, url: []const u8, abort: *Abort, timeout_ms: u32, times: *ConnectTimes) Error!Connected {
+pub fn connect_timed(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    url: []const u8,
+    abort: *Abort,
+    timeout_ms: u32,
+    times: *ConnectTimes,
+) Error!Connected {
     const io = client.io;
     assert(url.len <= adapter.URL_BYTES_MAX);
     const target: Target = .of(client, try std.Uri.parse(url));
     times.protocol = target.protocol;
     var addresses: Addresses = .{};
     if (target.host_len > 0) {
-        const criteria: std.http.Client.ConnectionPool.Criteria = .{ .host = .{ .bytes = target.host() }, .port = target.port, .protocol = target.protocol };
+        const criteria: std.http.Client.ConnectionPool.Criteria = .{
+            .host = .{ .bytes = target.host() },
+            .port = target.port,
+            .protocol = target.protocol,
+        };
         if (try client.connection_pool.findConnection(io, criteria)) |connection| {
             times.reused = true;
             return connected(client, abort, connection, false);
@@ -816,7 +923,12 @@ pub fn connect_timed(client: *std.http.Client, detached: *std.Io.Group, lookups:
     return connected(client, abort, job.result, job.timed_out);
 }
 
-fn connected(client: *std.http.Client, abort: *Abort, result: ConnectJob.Result, timed_out: bool) Error!Connected {
+fn connected(
+    client: *std.http.Client,
+    abort: *Abort,
+    result: ConnectJob.Result,
+    timed_out: bool,
+) Error!Connected {
     const connection = result catch |err| switch (err) {
         error.Canceled => return if (timed_out) .{ .failed = error.Timeout } else error.Canceled,
         error.OutOfMemory => return error.OutOfMemory,
@@ -836,7 +948,9 @@ fn connect_task(job: *ConnectJob) void {
     var result: ConnectJob.Result = undefined;
     if (io.concurrent(connect_attempt, .{job})) |started| {
         var future = started;
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(job.timeout_ms), .clock = .awake } };
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
+            job.timeout_ms,
+        ), .clock = .awake } };
         job.returned.waitTimeout(io, timeout) catch |err| switch (err) {
             error.Timeout => job.timed_out = true,
             // The host cancels the group at shutdown: the connect stops too.
@@ -898,12 +1012,19 @@ fn connect_addresses(job: *ConnectJob) ConnectJob.Result {
 /// The address without its port, as text that connects without a lookup.
 fn address_text(buffer: *[ADDRESS_TEXT_MAX]u8, address: IpAddress) []const u8 {
     return switch (address) {
-        .ip4 => |ip4| std.mem.print(buffer, "{d}.{d}.{d}.{d}", .{ ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] }) catch unreachable,
+        .ip4 => |ip4| std.mem.print(
+            buffer,
+            "{d}.{d}.{d}.{d}",
+            .{ ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] },
+        ) catch unreachable,
         .ip6 => |ip6| text: {
             var length: usize = 0;
             for (0..8) |group| {
                 const value = std.mem.readInt(u16, ip6.bytes[group * 2 ..][0..2], .big);
-                const part = std.mem.print(buffer[length..], "{s}{x}", .{ if (group == 0) "" else ":", value }) catch unreachable;
+                const part = std.mem.print(buffer[length..], "{s}{x}", .{ if (group == 0)
+                    ""
+                else
+                    ":", value }) catch unreachable;
                 length += part.len;
             }
             break :text buffer[0..length];
@@ -957,9 +1078,15 @@ fn cancel_early(sink: Sink, outcome: *Outcome) Attempt {
 
 /// `err` is the error of the step: each step has its own std error set.
 /// The errors of one attempt's connect, send, head and body.
-const TransportError = ConnectFailure || std.Io.Writer.Error || std.http.Client.Request.ReceiveHeadError || std.http.Client.Connection.ReadError || std.http.Reader.BodyError;
+const TransportError = ConnectFailure || std.Io.Writer.Error ||
+    std.http.Client.Request.ReceiveHeadError ||
+    std.http.Client.Connection.ReadError || std.http.Reader.BodyError;
 
-fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: TransportError) std.mem.Allocator.Error!Attempt {
+fn transport_failure(
+    arena: std.mem.Allocator,
+    step: []const u8,
+    err: TransportError,
+) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
         .class = .retryable,
         .message = try arena.print("transport failure ({s}): {t}", .{ step, err }),
@@ -977,7 +1104,13 @@ const StallResolver = struct {
         return .{ .context = stall, .function = lookup };
     }
 
-    fn lookup(context: ?*anyopaque, io: std.Io, host: []const u8, port: u16, out: *Addresses) LookupError!void {
+    fn lookup(
+        context: ?*anyopaque,
+        io: std.Io,
+        host: []const u8,
+        port: u16,
+        out: *Addresses,
+    ) LookupError!void {
         _ = host;
         _ = port;
         _ = out;
@@ -1007,10 +1140,16 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
     var futures: [STALL_CALLS]std.Io.Future(Error!Connected) = undefined;
     var started: u32 = 0;
     defer for (futures[0..started]) |*future| {
-        if (future.cancel(io)) |_| {} else |err| std.log.debug("transport test: connect: {t}", .{err});
+        if (future.cancel(io)) |_| {} else |err| std.log.debug(
+            "transport test: connect: {t}",
+            .{err},
+        );
     };
     for (&futures, &aborts) |*future, *abort| {
-        future.* = try io.concurrent(connect, .{ &client, &detached, &lookups, STALL_URL, abort, CONNECT_TIMEOUT_MS });
+        future.* = try io.concurrent(
+            connect,
+            .{ &client, &detached, &lookups, STALL_URL, abort, CONNECT_TIMEOUT_MS },
+        );
         started += 1;
     }
 
@@ -1055,6 +1194,12 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
 
 test "transport: an address connects as text without a lookup" {
     var buffer: [ADDRESS_TEXT_MAX]u8 = undefined;
-    try testing.expectEqualStrings("10.0.0.7", address_text(&buffer, try IpAddress.parse("10.0.0.7", 443)));
-    try testing.expectEqualStrings("2001:db8:0:0:0:0:0:1", address_text(&buffer, try IpAddress.parse("2001:db8::1", 443)));
+    try testing.expectEqualStrings(
+        "10.0.0.7",
+        address_text(&buffer, try IpAddress.parse("10.0.0.7", 443)),
+    );
+    try testing.expectEqualStrings(
+        "2001:db8:0:0:0:0:0:1",
+        address_text(&buffer, try IpAddress.parse("2001:db8::1", 443)),
+    );
 }
