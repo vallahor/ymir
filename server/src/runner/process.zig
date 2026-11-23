@@ -47,7 +47,7 @@ const NoteSources = @import("note_sources.zig").NoteSources;
 const notes_module = @import("../agent/notes.zig");
 const procs_module = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const tools_module = @import("../agent/tools.zig");
 const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
@@ -1332,7 +1332,7 @@ const PolicyFeed = struct {
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
     /// grep's and find's backends: they get the new `search` order.
-    search: ?*backends.Searcher = null,
+    search: ?*Searcher = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
         return .{ .context = feed, .swap_fn = swap };

@@ -55,7 +55,7 @@ const procs_module = @import("../harness/procs.zig");
 const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const finds_module = @import("finds.zig");
@@ -261,7 +261,7 @@ pub const Options = struct {
     /// the session takes no snapshots.
     undo: ?*file_undo.Undo = null,
     /// The backends of `x-ymir/files/find`; null: the walk alone.
-    search: ?*backends.Searcher = null,
+    search: ?*Searcher = null,
     /// Colours the code of the items; null: no item gets highlights.
     highlighter: ?*highlight.Highlighter = null,
     /// The grammar store of the session's tools (`x-ymir/grammars/*`); it outlives the runner.
@@ -455,7 +455,7 @@ pub const Runner = struct {
     shells: ?*procs_module.Procs,
     gate: agent_module.Gate,
     undo: ?*file_undo.Undo,
-    search: ?*backends.Searcher,
+    search: ?*Searcher,
     highlighter: ?*highlight.Highlighter,
     /// When the streaming agent message is highlighted again.
     message_throttle: highlight.Throttle = .{},

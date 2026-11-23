@@ -18,7 +18,7 @@ const hit_role = @import("hit_role.zig");
 const edit_match = @import("edit_match.zig");
 const outcome_pieces = @import("outcome_pieces.zig");
 const line_diff = @import("line_diff.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const ignore_module = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
 const rank = @import("../search/rank.zig");
@@ -76,7 +76,7 @@ const SKIPPED_FOLDERS = [_][]const u8{ "node_modules", "zig-out", "target", "__p
 /// How grep and find pick their files, for one call.
 pub const Search = struct {
     /// The backends before the walk; null: the walk alone.
-    searcher: ?*backends.Searcher = null,
+    searcher: ?*Searcher = null,
     stop: Stop,
 };
 
@@ -619,7 +619,7 @@ pub const Walk = struct {
     files: std.ArrayList([]const u8) = .empty,
     truncated: bool = false,
     /// Who listed the files.
-    backend: backends.Backend = .builtin,
+    backend: Searcher.Backend = .builtin,
 };
 
 pub fn skipped_folder(name: []const u8) bool {
@@ -658,8 +658,14 @@ fn join_relative(arena: std.mem.Allocator, a: []const u8, b: []const u8) error{O
 /// `walk` with the ignore rules of `top` (the project root: rg's and fff's top), checked
 /// against `stop` at each folder. A `start` under `top` gets the `.gitignore` files of the
 /// folders between them too; a `start` outside it is its own top.
-fn walk_until(arena: std.mem.Allocator, io: Io, top: []const u8, start: []const u8, stop: Stop) backends.Error!Walk {
-    const under = backends.scope_of(top, start);
+fn walk_until(
+    arena: std.mem.Allocator,
+    io: Io,
+    top: []const u8,
+    start: []const u8,
+    stop: Stop,
+) Searcher.Error!Walk {
+    const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
     // The rules read paths with `/` separators.
     const scope = if (std.fs.path.sep == '/' or under == null) under orelse "" else try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
@@ -728,7 +734,14 @@ fn walk_until(arena: std.mem.Allocator, io: Io, top: []const u8, start: []const 
 /// The files a search reads under `start` (a folder under `top`, the project root, or outside
 /// it): from the first backend that answers, else from the walk. A backend's files get the
 /// walk's folder rules and order.
-fn search_files(arena: std.mem.Allocator, io: Io, search: Search, top: []const u8, start: []const u8, query: backends.Query) backends.Error!Walk {
+fn search_files(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: Search,
+    top: []const u8,
+    start: []const u8,
+    query: Searcher.Query,
+) Searcher.Error!Walk {
     const searcher = search.searcher orelse return walk_until(arena, io, top, start, search.stop);
     var found = try searcher.files(arena, start, query, WALK_FILES_MAX, search.stop) orelse
         return walk_until(arena, io, top, start, search.stop);
@@ -753,8 +766,15 @@ fn search_files(arena: std.mem.Allocator, io: Io, search: Search, top: []const u
 /// walk's skipped folders) holds the files the walk keeps and no other, and each indexed one it
 /// calls binary grep skips too. A walk or an index past its limit is not covered. The check
 /// costs a walk (no file reads but the binary ones' first bytes), so the searcher keeps its
-/// verdict per folder until the next rescan or `backends.COVER_MS_MAX`.
-fn fff_covers(arena: std.mem.Allocator, io: Io, searcher: *backends.Searcher, top: []const u8, start: []const u8, stop: Stop) backends.Error!bool {
+/// verdict per folder until the next rescan or `Searcher.COVER_MS_MAX`.
+fn fff_covers(
+    arena: std.mem.Allocator,
+    io: Io,
+    searcher: *Searcher,
+    top: []const u8,
+    start: []const u8,
+    stop: Stop,
+) Searcher.Error!bool {
     const rescans = switch (try searcher.cover_get(start)) {
         .kept => |covered| return covered,
         .check => |rescans| rescans,
@@ -806,19 +826,26 @@ pub fn listed_files(
     io: Io,
     search: Search,
     root: []const u8,
-) backends.Error!Walk {
+) Searcher.Error!Walk {
     return search_files(arena, io, search, root, root, .list);
 }
 
 /// A client's file finder: at most `limit` files under `root`, best first for `query`.
-pub const Ranked = struct { paths: []const []const u8, backend: backends.Backend };
+pub const Ranked = struct { paths: []const []const u8, backend: Searcher.Backend };
 
 /// The files of a client's file finder: fff ranks them when it is the first backend and its
 /// index covers the walk's files (the kept verdict, as for a search), else the first backend
 /// that lists them (or the walk) gives them and `rank` orders them. So an ignore rule fff does
 /// not follow (`.git/info/exclude`, a `.gitignore`) hides a file here too. A path with a link at
 /// any part is left out (search/confine.zig): the finder never names a file outside the project.
-pub fn ranked_files(arena: std.mem.Allocator, io: Io, search: Search, root: []const u8, query: []const u8, limit: u32) backends.Error!Ranked {
+pub fn ranked_files(
+    arena: std.mem.Allocator,
+    io: Io,
+    search: Search,
+    root: []const u8,
+    query: []const u8,
+    limit: u32,
+) Searcher.Error!Ranked {
     assert(limit >= 1);
     assert(query.len <= rank.QUERY_BYTES_MAX);
     if (search.searcher) |searcher| {
@@ -850,7 +877,7 @@ fn plain_files(
     root: []const u8,
     paths: []const []const u8,
     stop: Stop,
-) backends.Error![]const []const u8 {
+) Searcher.Error![]const []const u8 {
     var dir = Io.Dir.cwd().openDir(io, root, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return &.{},
@@ -1212,7 +1239,11 @@ pub fn grep(arena: std.mem.Allocator, context: *const Context, args: Args, struc
     var single: [1][]const u8 = undefined;
     const kind = kind_of_path(context.io, full) orelse return fail(arena, "{s}: no such file or folder", .{display(context, full)});
     if (kind == .directory) {
-        const query: backends.Query = .{ .grep = .{ .pattern = pattern, .literal = args.boolean("literal"), .ignore_case = matcher.ignore_case } };
+        const query: Searcher.Query = .{ .grep = .{
+            .pattern = pattern,
+            .literal = args.boolean("literal"),
+            .ignore_case = matcher.ignore_case,
+        } };
         const walked = search_files(arena, context.io, search, context.root, full, query) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
@@ -1796,8 +1827,8 @@ fn expect_backends_agree(fixture: *Fixture, calls: []const ParityCall, walk_text
     const path_env = testing.environ.getAlloc(arena, "PATH") catch "";
     const library: ?[]const u8 = testing.environ.getAlloc(arena, "YMIR_FFF_LIB") catch null;
     var answered: u32 = 0;
-    for ([_]backends.Order{ .rg, .fff }) |order| {
-        var searcher: backends.Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    for ([_]Searcher.Order{ .rg, .fff }) |order| {
+        var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
         defer searcher.deinit();
         // Each order with its own backend alone before the walk.
         try searcher.configure(.{
@@ -1899,7 +1930,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
     try fixture.put("local.txt", "word\n");
     try fixture.put("run.log.txt", "word\n");
     const walked = try ranked_files(arena, testing.io, .{ .stop = Stop.after_ms(testing.io, null, 20_000) }, root, "txt", 10);
-    try testing.expectEqual(backends.Backend.builtin, walked.backend);
+    try testing.expectEqual(Searcher.Backend.builtin, walked.backend);
     try testing.expectEqual(1, walked.paths.len);
     try testing.expectEqualStrings("main.txt", walked.paths[0]);
     // fff's ranked list gets the same rules; the fff part runs only with YMIR_FFF_LIB.
@@ -1907,7 +1938,7 @@ test "harness files: the file finder skips the files an ignore rule excludes, fr
         error.EnvironmentVariableMissing => return error.SkipZigTest,
         else => return err,
     };
-    var searcher: backends.Searcher = .init(testing.allocator, testing.io, root);
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
     defer searcher.deinit();
     try searcher.configure(.{ .order = .fff, .rg = "", .fff = .{ .override = library } });
     const search: Search = .{ .searcher = &searcher, .stop = Stop.after_ms(testing.io, null, 20_000) };

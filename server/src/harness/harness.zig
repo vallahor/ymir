@@ -13,7 +13,7 @@ const Procs = procs_module.Procs;
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
 const checks_config = @import("../codemode/checks_config.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 
 const Result = catalog.Result;
 
@@ -49,7 +49,7 @@ pub const Harness = struct {
     /// strings outlive the harness. Set after `init`.
     checks: checks_config.Config = .{},
     /// The backends of grep and find: the walk alone until `search.configure`.
-    search: backends.Searcher,
+    search: Searcher,
 
     /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
     /// until `deinit`.

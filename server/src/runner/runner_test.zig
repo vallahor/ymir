@@ -18,7 +18,7 @@ const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
 const procs_module = @import("../harness/procs.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const test_options = @import("test_options");
 
 const T0: i64 = 1767323100000;
@@ -3804,7 +3804,7 @@ test "runner: x-ymir/files/find runs off the loop: a slow backend delays no othe
     defer fixture.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "" });
     // The fake rg prints one file and hangs: each find ends at its deadline.
-    var searcher: backends.Searcher = .init(testing.allocator, testing.io, fixture.root);
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.root);
     defer searcher.deinit();
     try searcher.configure(.{ .order = .rg, .rg = test_options.fake_rg });
     var options = fixture.options(fixture.root, null);

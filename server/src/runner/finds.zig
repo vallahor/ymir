@@ -6,7 +6,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const harness_files = @import("../harness/files.zig");
-const backends = @import("../search/backends.zig");
+const Searcher = @import("../search/backends.zig");
 const Stop = @import("../search/stop.zig");
 const Wake = @import("agent.zig").Wake;
 const symbols = @import("symbols.zig");
@@ -57,7 +57,7 @@ const Slot = struct {
 pub const Finds = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    searcher: ?*backends.Searcher,
+    searcher: ?*Searcher,
     /// The project folder; owned.
     root: []const u8,
     /// The outlines of the symbol finds; shared by their threads.
@@ -71,7 +71,7 @@ pub const Finds = struct {
     pub fn create(
         gpa: std.mem.Allocator,
         io: std.Io,
-        searcher: ?*backends.Searcher,
+        searcher: ?*Searcher,
         store: ?*installer.Store,
         root: []const u8,
     ) error{OutOfMemory}!*Finds {
