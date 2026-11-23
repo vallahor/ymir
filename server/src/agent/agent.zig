@@ -1533,6 +1533,7 @@ fn mention_read(
     context: *anyopaque,
     arena: Allocator,
     args_json: []const u8,
+    source_left: *u32,
 ) Allocator.Error!mention.Read {
     const native = from(context);
     if (native.stopped()) return .{ .text = "stopped before mention read", .failed = true };
@@ -1550,6 +1551,7 @@ fn mention_read(
         .id = MENTION_CALL_ID,
         .name = "read",
         .args_json = args_json,
+        .mention_source_left = source_left,
     }, &native.stop);
     return .{ .text = result.text, .failed = result.is_error, .details = result.details };
 }

@@ -26,6 +26,8 @@ const Args = files.Args;
 
 /// Candidate files one name search parses; more makes the search fail as incomplete.
 pub const CANDIDATES_MAX: u32 = 200;
+/// Bytes an eager mention can read from one source file.
+pub const EAGER_FILE_BYTES_MAX: u32 = 1 << 20;
 /// Matches one ambiguous name lists.
 pub const LIST_MAX: u32 = 30;
 /// Files one folder outline shows.
@@ -326,8 +328,28 @@ pub fn read(
     args: Args,
     structured: bool,
 ) Allocator.Error!Result {
-    if (structured or !args.boolean("json")) return read_form(arena, context, args, structured);
-    var result = try read_form(arena, context, args, true);
+    if (structured or !args.boolean("json"))
+        return read_form(arena, context, args, structured, null);
+    return read_json(arena, context, args, null);
+}
+
+/// A gated eager mention reads exact paths and shares one source budget with its prompt.
+pub fn read_mention(
+    arena: Allocator,
+    context: *const files.Context,
+    args: Args,
+    source_left: *u32,
+) Allocator.Error!Result {
+    return read_json(arena, context, args, source_left);
+}
+
+fn read_json(
+    arena: Allocator,
+    context: *const files.Context,
+    args: Args,
+    source_left: ?*u32,
+) Allocator.Error!Result {
+    var result = try read_form(arena, context, args, true, source_left);
     if (result.details_json.len > 0) {
         result.text = result.details_json;
         result.details_json = "";
@@ -340,6 +362,7 @@ fn read_form(
     context: *const files.Context,
     args: Args,
     structured: bool,
+    source_left: ?*u32,
 ) Allocator.Error!Result {
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
@@ -372,17 +395,20 @@ fn read_form(
             bodies,
             callers,
             structured,
+            source_left,
         );
         if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; " ++
             "outline=true lists its files' definitions, symbol= searches it", .{shown});
         return folder_outline(arena, context, finder, full, kinds, structured);
     }
-    const data = files.load(
-        arena,
-        context,
-        full,
-        files.FILE_BYTES_MAX,
-    ) catch |err| return files.file_error(arena, shown, err);
+    const data = if (source_left) |left| switch (try read_source(arena, context, full, left)) {
+        .bytes => |bytes| bytes,
+        .failure => |failure| return if (bodies.count() > 0)
+            files.fail(arena, "incomplete kind scope: {s}", .{failure.text})
+        else
+            failure,
+    } else files.load(arena, context, full, files.FILE_BYTES_MAX) catch |err|
+        return files.file_error(arena, shown, err);
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
@@ -406,12 +432,42 @@ fn read_form(
             shown,
             callers,
             structured,
+            source_left != null,
         );
     }
     if (region) |line| return region_answer(arena, source, line, structured);
     var outline = source;
     outline.entries = try keep_kinds(arena, source.entries, kinds);
     return outline_file(arena, outline, structured);
+}
+
+const EagerSource = union(enum) { bytes: []const u8, failure: Result };
+
+fn read_source(
+    arena: Allocator,
+    context: *const files.Context,
+    full: []const u8,
+    left: *u32,
+) Allocator.Error!EagerSource {
+    if (left.* == 0) return .{ .failure = .{
+        .text = "aggregate source-byte budget exhausted; source not supplied",
+        .failed = true,
+    } };
+    const limit = @min(EAGER_FILE_BYTES_MAX, left.*);
+    const data = files.load(arena, context, full, limit) catch |err| switch (err) {
+        error.StreamTooLong => {
+            left.* -|= limit + 1;
+            return .{ .failure = try files.fail(
+                arena,
+                "large source {s} exceeds {d} byte read budget; source not supplied",
+                .{ files.display(context, full), limit },
+            ) };
+        },
+        else => return .{ .failure = try files.open_error(arena, context, "read", full, err) },
+    };
+    assert(data.len <= limit);
+    left.* -= @intCast(data.len);
+    return .{ .bytes = data };
 }
 
 // outline -------------------------------------------------------------------------------------
@@ -647,6 +703,7 @@ fn name_search(
     bodies: KindSet,
     callers: bool,
     structured: bool,
+    source_left: ?*u32,
 ) Allocator.Error!Result {
     const walked = try files.walk(arena, context.io, full);
     const prefix = try files.walk_prefix(arena, context, full);
@@ -657,22 +714,25 @@ fn name_search(
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
-        const probe = files.load(
-            scratch,
-            context,
-            file_full,
-            files.GREP_FILE_BYTES_MAX,
-        ) catch continue;
-        if (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe)) {
-            // A kind search reads every file: one it cannot read makes it incomplete.
-            if (bodies.count() > 0) return files.fail(
-                arena,
-                "incomplete search: {s} is binary or over {d} bytes; narrow the path",
-                .{ relative, files.GREP_FILE_BYTES_MAX },
-            );
-            continue;
-        }
-        if (bodies.count() == 0 and !holds_any(probe, names)) continue;
+        const probe = if (source_left == null or bodies.count() == 0) probe: {
+            // Discovery nominates paths only. The bounded read supplies the eager snapshot.
+            const bytes = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
+            if (source_left == null and
+                (bytes.len > files.GREP_FILE_BYTES_MAX or files.has_nul(bytes)))
+            {
+                if (bodies.count() > 0) return files.fail(
+                    arena,
+                    "incomplete search: {s} is binary or over {d} bytes; narrow the path",
+                    .{ relative, files.GREP_FILE_BYTES_MAX },
+                );
+                continue;
+            }
+            if (bodies.count() == 0 and !holds_any(bytes, names)) continue;
+            break :probe bytes;
+        } else probe: {
+            if (finder.language(file_full) == null) continue;
+            break :probe &.{};
+        };
         if (sources.items.len >= CANDIDATES_MAX) {
             return files.fail(
                 arena,
@@ -680,8 +740,23 @@ fn name_search(
                 .{CANDIDATES_MAX},
             );
         }
-        const data = try arena.dupe(u8, probe);
         const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
+        const data = if (source_left) |left| switch (try read_source(arena, context, file_full, left)) {
+            .bytes => |bytes| data: {
+                if (files.has_nul(bytes)) {
+                    const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
+                    if (bodies.count() > 0) return .{ .text = why, .failed = true };
+                    return eager_search_failure(arena, why);
+                }
+                break :data bytes;
+            },
+            .failure => |failure| {
+                if (bodies.count() > 0)
+                    return files.fail(arena, "incomplete kind scope: {s}", .{failure.text});
+                const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
+                return eager_search_failure(arena, why);
+            },
+        } else try arena.dupe(u8, probe);
         const source = (try source_of(
             arena,
             finder,
@@ -711,7 +786,13 @@ fn name_search(
         where.written(),
         callers,
         structured,
+        source_left != null,
     );
+}
+
+fn eager_search_failure(arena: Allocator, why: []const u8) Allocator.Error!Result {
+    return files.fail(arena, "incomplete symbol search: {s}; absence is not established; " ++
+        "narrow the path or use LSP/text search", .{why});
 }
 
 fn holds_any(data: []const u8, names: []const []const u8) bool {
@@ -765,6 +846,7 @@ fn answer(
     where: []const u8,
     callers: bool,
     structured: bool,
+    eager: bool,
 ) Allocator.Error!Result {
     var picks: std.ArrayList(Pick) = .empty;
     var many: std.ArrayList(Miss) = .empty;
@@ -811,6 +893,7 @@ fn answer(
             many.items,
             missing.items,
             caller_list,
+            eager,
         );
 
     var out: Io.Writer.Allocating = .init(arena);
@@ -989,6 +1072,7 @@ fn answer_json(
     many: []const Miss,
     missing: []const Miss,
     callers: ?Callers,
+    eager: bool,
 ) Allocator.Error!Result {
     var items: std.ArrayList(Item) = .empty;
     var more: std.ArrayList(Item) = .empty;
@@ -996,17 +1080,20 @@ fn answer_json(
     for (picks) |pick| {
         const entry = pick.entry;
         const source = sources[entry.source];
-        const bytes = body_bytes(source, entry);
-        if (items.items.len > 0 and used + bytes > files.READ_TEXT_MAX) {
+        const end: u32 = @intCast(@min(entry.last, source.lines.len));
+        const lines = if (entry.first >= 1 and entry.first <= end)
+            source.lines[entry.first - 1 .. end]
+        else
+            &.{};
+        const first = items.items.len == 0;
+        const capture = if (eager) eager_capture(lines, first) else lines.len;
+        const bytes = if (eager) raw_body_bytes(lines[0..capture]) else body_bytes(source, entry);
+        if ((!first and used + bytes > files.READ_TEXT_MAX) or (eager and more.items.len > 0)) {
             try more.append(arena, item_of(entry, null));
             continue;
         }
         used += bytes;
-        const end: u32 = @intCast(@min(entry.last, source.lines.len));
-        const text = if (entry.first >= 1 and entry.first <= end)
-            try std.mem.join(arena, "\n", source.lines[entry.first - 1 .. end])
-        else
-            "";
+        const text = try std.mem.join(arena, "\n", lines[0..capture]);
         try items.append(arena, item_of(entry, text));
     }
     const Named = struct { name: []const u8, items: []const Item };
@@ -1031,6 +1118,23 @@ fn answer_json(
     ) catch return error.OutOfMemory;
     return .{ .text = summary.written(), .details_json = details, .failed = picks.len == 0 and
         many.len == 0 };
+}
+
+fn raw_body_bytes(lines: []const []const u8) usize {
+    var bytes = lines.len -| 1;
+    for (lines) |line| bytes += line.len;
+    return bytes;
+}
+
+/// The first body can cross the cap by one line. Keep its full declared range in metadata.
+fn eager_capture(lines: []const []const u8, first: bool) usize {
+    if (!first) return lines.len;
+    var bytes: usize = 0;
+    for (lines, 0..) |line, index| {
+        if (bytes > files.READ_TEXT_MAX) return index;
+        bytes += line.len + @intFromBool(index > 0);
+    }
+    return lines.len;
 }
 
 fn picked(arena: Allocator, all: []const Entry, at: []const u32) Allocator.Error![]const Item {

@@ -93,6 +93,23 @@ pub fn shells(harness: *Harness) ?*Procs {
     return null;
 }
 
+/// Reads the exact path with the byte limits of an eager mention.
+pub fn run_mention(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    source_left: *u32,
+    stop: *const std.atomic.Value(bool),
+) Result {
+    if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+    const read_defs = @import("read_defs.zig");
+    const args = files.Args.parse(arena, args_json);
+    const result = read_defs.read_mention(arena, &harness.context, args, source_left) catch
+        return .{ .text = OUT_OF_MEMORY, .failed = true };
+    if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
+    return result;
+}
+
 /// Runs one call here. A call that a cancel reached ends failed with "interrupted".
 pub fn run(
     harness: *Harness,

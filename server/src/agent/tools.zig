@@ -42,6 +42,8 @@ pub const Call = struct {
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
+    /// Only an eager mention sets this. The synchronous read borrows its prompt budget.
+    mention_source_left: ?*u32 = null,
     /// True once a message came for the agent while the call runs: a script stops at its next
     /// call. Null: no steer reaches the call.
     steered: ?*const std.atomic.Value(bool) = null,
