@@ -9,7 +9,7 @@
 //! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes.
 const std = @import("std");
 
-const Mode = enum { serve, crash, hang, settle, pull, pull_fail, drop_open, end_on_open };
+const Mode = enum { serve, crash, hang, settle, pull, pull_fail, drop_open, end_on_open, block_write, slow_reply };
 
 const MESSAGES_MAX: u32 = 100_000;
 const HEADER_LINES_MAX: u32 = 16;
@@ -47,6 +47,15 @@ pub fn main(init: std.process.Init) !u8 {
         const params = message.object.get("params") orelse .null;
         if (std.mem.eql(u8, method, "exit")) return 0;
         if (mode == .drop_open and std.mem.eql(u8, method, "initialized")) return 0;
+        if (mode == .slow_reply and std.mem.eql(u8, method, "initialized")) {
+            try io.sleep(.fromMilliseconds(800), .awake);
+            continue;
+        }
+        if (mode == .block_write and std.mem.eql(u8, method, "initialized")) {
+            // Keep the socket open but unread until the client stops this fixture.
+            try io.sleep(.fromMilliseconds(10_000), .awake);
+            return 0;
+        }
         if (std.mem.eql(u8, method, "initialize")) {
             try root_uri.appendSlice(init.gpa, params.object.get("rootUri").?.string);
             const options = params.object.get("initializationOptions") orelse .null;
@@ -93,7 +102,14 @@ pub fn main(init: std.process.Init) !u8 {
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open => {},
+            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply => {},
+        }
+        if (mode == .slow_reply and std.mem.eql(u8, method, "workspace/symbol")) {
+            try io.sleep(.fromMilliseconds(800), .awake);
+            const uri = try arena.print("{s}/a.fk", .{root_uri.items});
+            const hit = try workspace_hit(arena, "alpha", uri);
+            try reply(arena, out, request_id, try arena.print("[{s}]", .{hit}));
+            continue;
         }
         if (std.mem.eql(u8, method, "textDocument/diagnostic") and mode == .pull) {
             try reply(arena, out, request_id, "{\"kind\":\"full\",\"items\":[{\"range\":{\"start" ++
