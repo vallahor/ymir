@@ -1174,7 +1174,14 @@ fn more_composition(width: f32, density: f32) !void {
         if (cmd.kind != .text or !row.contains(cmd.box.center())) continue;
         const bytes = frame.bytes(cmd.kind.text.text);
         if (std.mem.eql(u8, bytes, "⋯")) continue;
-        if (fields == 0) try testing.expectEqual(row.x, cmd.box.x);
+        if (fields == 0) {
+            try testing.expectEqual(row.x, cmd.box.x);
+            const timeline = ctx.box_of(ctx.find_tag("timeline").?).?;
+            const end = timeline.y + timeline.height;
+            // The recorder supplies centered font boxes; a fractional line must not become
+            // a second gap at the bottom of the timeline.
+            try testing.expectApproxEqAbs(prompt.y - cmd.box.y - cmd.box.height, cmd.box.y - end, 0.01);
+        }
         try testing.expect(cmd.box.x + cmd.box.width <= hit.x - 12 or
             cmd.box.x >= hit.x + hit.width + 12);
         fields += 1;

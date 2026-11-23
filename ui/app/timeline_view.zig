@@ -1162,6 +1162,8 @@ fn first_line_len(text: []const u8) u32 {
 pub const DrawOptions = struct {
     /// The text lines in view.
     lines: u16,
+    /// Pixel clips meet the status row; rounding the viewport to lines leaves an extra gap.
+    height: ?f32 = null,
     diff: ?*DiffView = null,
     /// The timeline takes the keys: the cursor's row shows.
     focused: bool,
@@ -1287,11 +1289,14 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     const width = @max(1, options.width - 2 * inset);
     const empty = timeline.row_count() == 0 and timeline.turn_status != .running;
     const top = if (cells or empty) @as(f32, 0) else ctx.metrics.line * 0.8;
-    var row_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
+    const outer_height = options.height orelse @as(f32, @floatFromInt(options.lines)) *
+        ctx.metrics.line;
+    const full_budget = options.lines - @as(u16, @intFromBool(top > 0 and options.lines > 1));
+    var row_budget = full_budget;
     _ = try ymui.column_begin(ctx, @src(), .{
         .width = .grow,
         .align_x = .center,
-        .height = .{ .fixed = @as(f32, @floatFromInt(options.lines)) * ctx.metrics.line },
+        .height = .{ .fixed = outer_height },
     });
     defer ymui.column_end(ctx);
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
@@ -1306,6 +1311,12 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             row_budget -= 1;
         }
     }
+    // A supplied height keeps the fractional line at the end. The find bar takes its row.
+    const taken = @as(f32, @floatFromInt(full_budget - row_budget)) * ctx.metrics.line;
+    const height = if (options.height != null)
+        @max(0, outer_height - top - taken)
+    else
+        @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
     // Fold against the layout the user pressed, before computing the visible range.
     if (view.last_list != .none and view.starts_valid == view.rows.items.len) {
         if (ctx.target_of(view.last_list)) |target| {
@@ -1339,7 +1350,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         _ = try ymui.box_begin(ctx, @src(), .{
             .tag = "timeline",
             .width = .grow,
-            .height = .{ .fixed = @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line },
+            .height = .{ .fixed = height },
         });
         const hint = if (options.open)
             "Send a prompt to start"
@@ -1362,7 +1373,6 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
         ymui.box_end(ctx);
         return;
     }
-    const height = @as(f32, @floatFromInt(row_budget)) * ctx.metrics.line;
     const finding = view.find.shown;
     const force = finding and view.find.go;
     const reveal = if (force) view.find.reveal(view, ctx, timeline) else if (finding)
@@ -1372,6 +1382,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     var window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
         .tag = "timeline",
         .rows = row_budget,
+        .row_height = height / @as(f32, @floatFromInt(row_budget)),
         .width = .{ .fixed = width },
         .force_reveal = view.follow_requested or force,
         .reveal = reveal,
