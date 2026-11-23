@@ -7,9 +7,9 @@ citations, then when to use the pattern and its pitfall. The examples are compil
 `checks/interface.zig` ("interface 2"), and in the other check files by their short names.
 
 A citation such as `Io/Reader.zig:16` is a file and a line under the std folder of 0.17.1
-(`std_dir` in `zig env`). The counts come from `grep` over the 563 `.zig` files of that
-folder; the commands are at the end. Read the cited lines before you copy a pattern: they are
-the reference, and this file is the index.
+(`std_dir` in `zig env`). The counts come from a scan of the lines of the 563 `.zig` files of
+that folder; the commands for the main ones are at the end. Read the cited lines before you
+copy a pattern: they are the reference, and this file is the index.
 
 Take the structure from the std, not the case of its function names. The std writes
 `camelCase` functions; the case convention is the one of the project (style-safety.md
@@ -22,7 +22,7 @@ section 6).
   `pub const Reader = @import("Io/Reader.zig");`, so the user writes `std.Io.Reader`. The same
   form: `mem/Allocator.zig:2` with `mem.zig:22`, `zig/Ast.zig:12` with `zig.zig:30`, and
   `Build.zig:1` with `std.zig:4`.
-- Counts: 143 files have a `TitleCase` name. 133 of them have top-level fields, and 134 give
+- Counts: 143 files have a `TitleCase` name. 134 of them have top-level fields, and 134 give
   `@This()` a name at the top level. The name is the file name in 123 of the 135 lines of the
   form `const Name = @This();` (`SemanticVersion.zig:6` is `const Version = @This();`). No
   file with a `snake_case` name has a top-level field. No file `X.zig` has a
@@ -39,7 +39,9 @@ section 6).
 - Use it when a file has one main type with fields. At the use:
   `const Source = @import("Source.zig");`, then `var source: Source = .empty;`.
 - Pitfall: a `pub const Source = struct { ... }` wrapper inside `Source.zig`. Every use then
-  reads `source.Source`, and the whole body takes one more indent. A generic type cannot be a
+  reads `source.Source`, and the whole body takes one more indent. The langref ("Avoid
+  Redundant Names in Fully-Qualified Namespaces") says to "avoid redundant name segments", and
+  that "files also act as part of the fully-qualified namespace". A generic type cannot be a
   file, because a file takes no parameters: see section 4.
 - Compiled: `checks/Source.zig`, interface 1.
 
@@ -52,7 +54,7 @@ section 6).
   @This();`).
 - A generic type is in a namespace file, because it is a function: `array_list.zig:632`,
   which `std.zig:52` gives the name `std.ArrayList`.
-- 10 files with a `TitleCase` name have no field. They are a type with no state
+- 9 files with a `TitleCase` name have no field. They are a type with no state
   (`heap/PageAllocator.zig:15` is its constant vtable) or a set of constants.
 - Use it when a file holds several types of the same weight, free functions or generic types.
 - Pitfall: a namespace file that holds one type and nothing else: make the file the type.
@@ -62,14 +64,14 @@ section 6).
 ## 3. The name of the type, not `Self`
 
 - The std names the receiver for the type. `Io/Reader.zig:181` is `pub fn discard(r: *Reader,
-  limit: Limit) Error!usize`: 57 of the 66 public functions of that file start with
-  `r: *Reader` or `r: *const Reader`. `Io/Writer.zig` has `w: *Writer` in 60 of 76,
-  `zig/Ast.zig` has `tree` in 90 of 94 (`zig/Ast.zig:329`), and `Io/File.zig` has
-  `file: File` in 29 of 34.
+  limit: Limit) Error!usize`: 70 of the 72 public functions at the top level of that file
+  have `r: *Reader` or `r: *const Reader` as the first parameter. `Io/Writer.zig` has
+  `w: *Writer` in 73 of 80, `zig/Ast.zig` has `tree` in 91 of 94 (`zig/Ast.zig:329`), and
+  `Io/File.zig` has `file: File` in 30 of 34.
 - `const Self = @This();` is in the std 102 times. 3 are at the top level of a file
-  (`Random/ChaCha.zig:8`). 99 are inside a struct, and at least 79 of these are in the struct
-  that a generic function returns, where the type has no other name (`array_list.zig:639`,
-  `hash_map.zig:516`, `mem.zig:3229`). Most of the others are in older crypto and hash code.
+  (`Random/ChaCha.zig:8`). 99 are inside a struct, and 83 of these are in a struct that a
+  function returns, where the type has no other name (`array_list.zig:639`,
+  `hash_map.zig:516`, `mem.zig:3229`). 11 of the other 16 are in crypto and hash code.
 - Use it: a file that is a type and a named struct use their name
   (`fn take_line(source: *Source)`). Write `const Self = @This();` only inside
   `fn List(comptime T: type) type { return struct { ... }; }`.
@@ -172,7 +174,7 @@ the rules for each form).
   `heap/ArenaAllocator.zig:51` is the `deinit` of the pair.
 - `deinit` frees, then makes the value undefined: `zig/Ast.zig:133` to `zig/Ast.zig:139`
   ends with `tree.* = undefined;` at `zig/Ast.zig:138`, and `array_list.zig:693` is
-  `self.* = undefined;`. The std has 93 such lines.
+  `self.* = undefined;`. 100 lines of the std end with `.* = undefined;`.
 - A function that builds in steps releases the earlier steps on failure:
   `zig/Ast.zig:168` is `errdefer tokens_slice.deinit(gpa);`, and `json/static.zig:115` is
   `errdefer parsed.arena.deinit();`.
@@ -294,6 +296,9 @@ only capital letters:
 - Type files: `grep -rlE '^const [A-Z][A-Za-z0-9_]* = @This\(\);' . | wc -l`.
 - `Self`: `grep -rn 'const Self = @This();' . | wc -l`.
 - Options structs: `grep -rnE 'pub const [A-Za-z]*Options = struct' . | wc -l`.
+- The end of a `deinit`: `grep -rnE '\.\* = undefined;$' . | wc -l`.
+- A receiver count takes each `pub fn` at column 0 of the file and its first parameter, which
+  is on the same line or on the next one.
 - Doctests: `grep -rnE '^test [A-Za-z_][A-Za-z0-9_.]* \{' . | wc -l`.
 
 ## Sources
