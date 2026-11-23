@@ -30,6 +30,7 @@ const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const History = @import("history.zig");
 const prompt = @import("prompt.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const transcript = @import("transcript.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
@@ -1541,6 +1542,44 @@ test "agent core: file undo: a turn whose bash call writes is undone: the edit, 
     try testing.expectEqualStrings("gone\n", read_or_none(tmp.dir, arena, "gone.txt"));
     try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
     try testing.expect(try undo.undo_files(arena, .{}) == .no_turn);
+}
+
+/// The system message text of a chat body: the first message's content.
+fn system_text_of(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const first = value.object.get("messages").?.array.items[0].object;
+    try testing.expectEqualStrings("system", first.get("role").?.string);
+    return first.get("content").?.string;
+}
+
+test "agent core: the provider gets the system text of each role byte-equal to the reference" {
+    const Role = prompt.Role;
+    const cases = [_]struct { role: Role, golden: []const u8 }{
+        .{ .role = .main, .golden = @embedFile("testdata/system_main.txt") },
+        .{ .role = .supervisor, .golden = @embedFile("testdata/system_supervisor.txt") },
+        .{ .role = .worker, .golden = @embedFile("testdata/system_worker.txt") },
+        .{ .role = .reviewer, .golden = @embedFile("testdata/system_reviewer.txt") },
+        .{ .role = .oracle, .golden = @embedFile("testdata/system_oracle.txt") },
+    };
+    const instructions = [_]prompt.Instruction{.{ .path = "/h/AGENTS.md", .text = "rule" }};
+    for (cases) |case| {
+        const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.config.head = prompt.head_of(case.role, outcome_pieces.DEFAULT);
+        h.native.config.parts.instructions = &instructions;
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "one" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 1), h.server.bodies.items.len);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const system = try system_text_of(arena_state.allocator(), h.server.bodies.items[0]);
+        try testing.expectEqualStrings(case.golden, system);
+    }
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {

@@ -408,6 +408,14 @@ fn jobs_running(context: *anyopaque) bool {
     return shells.jobs_running();
 }
 
+/// The prompt role of a runner's agent: a worker run's by its agent kind and target (a
+/// consultant is a worker), else an oracle's or main's.
+fn prompt_role_of(worker_run: ?WorkerRun, oracle: bool) prompt.Role {
+    const run_row = worker_run orelse return if (oracle) .oracle else .main;
+    if (run_row.agent == .reviewer or run_row.of.len > 0) return .reviewer;
+    return .worker;
+}
+
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
 /// session.db does not open yet.
 fn oracle_source_of(
@@ -925,11 +933,16 @@ pub fn run(
     // The Claude subscription reads Claude Code's login and asks Claude Code to renew it.
     var claude_login: ClaudeLogin = .init(gpa, io, init.environ_map);
     const run_thinking = if (worker_run) |row| row.thinking.level_of() else null;
+    const prompt_role = prompt_role_of(
+        worker_run,
+        oracle_source_of(arena, root, session_id) != null,
+    );
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
         .session = session_id,
         .skills = &skills,
+        .head = prompt.head_of(prompt_role, outcome),
         .parts = .{
             .cwd = launch,
             .skills = try skill_catalog.prompt(arena, installed_skills),
@@ -1125,11 +1138,7 @@ pub fn run(
         models.set_tooling_source(session_catalog.tooling_source());
         // The codemode description of this agent's form (docs 03b section 1).
         try session_catalog.describe(.{
-            .form = if (worker_run != null) .worker else if (oracle_source_of(
-                scratch.allocator(),
-                root,
-                session_id,
-            ) != null) .oracle else .main,
+            .form = prompt_role.form(),
             .report = if (worker_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
             .project_lines = if (loads.notes)
@@ -3052,6 +3061,20 @@ const Input = struct {
         }
     }
 };
+
+test "runner process: the prompt role: a review run is a reviewer; a consultant a worker" {
+    const testing = std.testing;
+    try testing.expectEqual(prompt.Role.main, prompt_role_of(null, false));
+    try testing.expectEqual(prompt.Role.oracle, prompt_role_of(null, true));
+    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .agent = .worker }, false));
+    try testing.expectEqual(prompt.Role.worker, prompt_role_of(.{ .agent = .consultant }, false));
+    try testing.expectEqual(prompt.Role.reviewer, prompt_role_of(.{ .agent = .reviewer }, false));
+    // Started with of=: a review of that run.
+    try testing.expectEqual(
+        prompt.Role.reviewer,
+        prompt_role_of(.{ .agent = .worker, .of = "yw_a" }, false),
+    );
+}
 
 test "runner process: the coordination caller has the role of the run's agent; a session's is main" {
     const testing = std.testing;

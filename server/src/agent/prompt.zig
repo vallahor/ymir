@@ -17,6 +17,7 @@ const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const codec = @import("../wire/codec.zig");
 const description = @import("../codemode/description.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -60,8 +61,82 @@ pub const PROMPT_STYLE =
     \\
 ;
 
-/// The head of the main role: fixed text only.
-pub const HEAD_MAIN = PROMPT_HEAD ++ PROMPT_MAIN ++ "\n\n" ++ PROMPT_STYLE;
+/// The role texts of the agents a run starts: fixed text in the cached head, not a change of
+/// tool authority. Each ends with the scratch rule.
+pub const PROMPT_SUPERVISOR = "\n\n" ++ @embedFile("roles/supervisor.txt") ++ PROMPT_SCRATCH;
+pub const PROMPT_ORACLE = "\n\n" ++ @embedFile("roles/oracle.txt");
+pub const PROMPT_WORKER = "\n\n" ++ @embedFile("roles/worker.txt") ++ PROMPT_SCRATCH;
+pub const PROMPT_REVIEWER = "\n\n" ++ @embedFile("roles/reviewer.txt") ++ PROMPT_SCRATCH;
+
+/// Where a run's scratch files go: its folder, which its cleanup removes.
+pub const PROMPT_SCRATCH = "\nScratch files, tree copies and builds go to $YMIR_SCRATCH " ++
+    "(removed with the run), never /tmp; durable results go to .ymir/local/runs/<run-id>/.";
+
+/// The guide's line after the role text (the outcome piece `guide`).
+pub const PROMPT_GUIDE = "\nBefore the first edit, write one line `Done when: <call>`: the " ++
+    "check the request names, or the narrowest one that covers the changed files.";
+
+/// The verify-and-read template line (the outcome piece `tpl` without `guide`): after the
+/// common head, before the role text.
+pub const OUTCOME_TPL = "One call: verify, and in the same script read the failing lines if " ++
+    "it fails: local r=tests{...}; if not r.ok then <read the failure ranges with " ++
+    "offset/limit> end";
+
+/// The agent a head is written for.
+pub const Role = enum {
+    main,
+    supervisor,
+    worker,
+    reviewer,
+    oracle,
+
+    /// The codemode description's form: a reviewer's tools are a worker's.
+    pub fn form(role: Role) description.Form {
+        return switch (role) {
+            .main => .main,
+            .supervisor => .supervisor,
+            .worker, .reviewer => .worker,
+            .oracle => .oracle,
+        };
+    }
+};
+
+/// The outcome line of a head: the guide's, the template's when the guide is off, or none.
+const OutcomeLine = enum { none, tpl, guide };
+
+fn role_text(comptime role: Role) []const u8 {
+    return switch (role) {
+        .main => PROMPT_MAIN,
+        .supervisor => PROMPT_SUPERVISOR,
+        .worker => PROMPT_WORKER,
+        .reviewer => PROMPT_REVIEWER,
+        .oracle => PROMPT_ORACLE,
+    };
+}
+
+fn head_text(comptime role: Role, comptime line: OutcomeLine) []const u8 {
+    const tpl = if (line == .tpl) "\n" ++ OUTCOME_TPL else "";
+    const guide = if (line == .guide) PROMPT_GUIDE else "";
+    return PROMPT_HEAD ++ tpl ++ role_text(role) ++ guide ++ "\n\n" ++ PROMPT_STYLE;
+}
+
+/// The fixed head of `role` with the outcome pieces in force.
+pub fn head_of(role: Role, pieces: outcome_pieces.Pieces) []const u8 {
+    const line: OutcomeLine = if (pieces.contains(.guide))
+        .guide
+    else if (pieces.contains(.tpl))
+        .tpl
+    else
+        .none;
+    return switch (role) {
+        inline else => |known_role| switch (line) {
+            inline else => |known_line| comptime head_text(known_role, known_line),
+        },
+    };
+}
+
+/// The head of the main role with the default outcome pieces: fixed text only.
+pub const HEAD_MAIN = head_text(.main, .guide);
 
 /// The most instruction files in the tail.
 pub const INSTRUCTIONS_MAX: u32 = 32;
@@ -96,7 +171,7 @@ pub const UNTRUSTED_NOTICE = "\n<workspace_trust>\nThe working tree {s} is not t
 /// instruction file once.
 pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
     assert(parts.instructions.len <= INSTRUCTIONS_MAX);
-    try w.print("Working directory: {s}\nDate: {s}\n", .{ parts.cwd, parts.date });
+    try w.print("\n\nWorking directory: {s}\nDate: {s}\n", .{ parts.cwd, parts.date });
     if (parts.untrusted_root.len > 0) try w.print(UNTRUSTED_NOTICE, .{parts.untrusted_root});
     for (parts.instructions, 0..) |instruction, index| {
         var seen = false;
@@ -332,7 +407,8 @@ test "agent prompt: tail parts, user digest and the head holds no session text" 
     const parts: Parts = .{ .cwd = "/p", .date = "2026-11-21", .instructions = &instructions };
     try write_tail(&out.writer, parts);
     try testing.expectEqualStrings(
-        "Working directory: /p\nDate: 2026-11-21\n\n<project_instructions path=\"/h/AGENTS.md\">" ++
+        "\n\nWorking directory: /p\nDate: 2026-11-21\n\n<project_instructions " ++
+            "path=\"/h/AGENTS.md\">" ++
             "\nrule\n</project_instructions>\n",
         out.written(),
     );
@@ -343,6 +419,69 @@ test "agent prompt: tail parts, user digest and the head holds no session text" 
     try testing.expectEqual(user_digest(parts), user_digest(next));
     next.cwd = "/q";
     try testing.expect(!std.mem.eql(u8, &user_digest(parts), &user_digest(next)));
+}
+
+/// The whole system text of `role` with the default pieces and the golden's session parts.
+fn expect_golden(role: Role, golden: []const u8) !void {
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const instructions = [_]Instruction{.{ .path = "/h/AGENTS.md", .text = "rule" }};
+    try out.writer.writeAll(head_of(role, outcome_pieces.DEFAULT));
+    try write_tail(&out.writer, .{
+        .cwd = "/p",
+        .date = "2026-11-21",
+        .instructions = &instructions,
+    });
+    try testing.expectEqualStrings(golden, out.written());
+}
+
+test "agent prompt: the main system text equals the reference bytes" {
+    try expect_golden(.main, @embedFile("testdata/system_main.txt"));
+}
+
+test "agent prompt: the supervisor system text equals the reference bytes" {
+    try expect_golden(.supervisor, @embedFile("testdata/system_supervisor.txt"));
+}
+
+test "agent prompt: the worker system text equals the reference bytes" {
+    try expect_golden(.worker, @embedFile("testdata/system_worker.txt"));
+}
+
+test "agent prompt: the reviewer system text equals the reference bytes" {
+    try expect_golden(.reviewer, @embedFile("testdata/system_reviewer.txt"));
+}
+
+test "agent prompt: the oracle system text equals the reference bytes" {
+    try expect_golden(.oracle, @embedFile("testdata/system_oracle.txt"));
+}
+
+test "agent prompt: the outcome line: the guide's after the role, else the template before it" {
+    try testing.expectEqualStrings(HEAD_MAIN, head_of(.main, outcome_pieces.DEFAULT));
+    const tpl_only = outcome_pieces.DEFAULT.differenceWith(.initOne(.guide));
+    try testing.expectEqualStrings(
+        PROMPT_HEAD ++ "\n" ++ OUTCOME_TPL ++ PROMPT_WORKER ++ "\n\n" ++ PROMPT_STYLE,
+        head_of(.worker, tpl_only),
+    );
+    try testing.expectEqualStrings(
+        PROMPT_HEAD ++ PROMPT_REVIEWER ++ "\n\n" ++ PROMPT_STYLE,
+        head_of(.reviewer, .empty),
+    );
+    // The guide alone: its line, no template.
+    try testing.expectEqualStrings(
+        PROMPT_HEAD ++ PROMPT_ORACLE ++ PROMPT_GUIDE ++ "\n\n" ++ PROMPT_STYLE,
+        head_of(.oracle, .initOne(.guide)),
+    );
+    // Only the roles a run starts get the scratch rule.
+    try testing.expect(!std.mem.endsWith(u8, PROMPT_MAIN, PROMPT_SCRATCH));
+    try testing.expect(!std.mem.endsWith(u8, PROMPT_ORACLE, PROMPT_SCRATCH));
+}
+
+test "agent prompt: a reviewer's codemode form is a worker's; main and supervisor plan" {
+    try testing.expectEqual(description.Form.worker, Role.reviewer.form());
+    try testing.expectEqual(description.Form.worker, Role.worker.form());
+    try testing.expectEqual(description.Form.supervisor, Role.supervisor.form());
+    try testing.expectEqual(description.Form.main, Role.main.form());
+    try testing.expectEqual(description.Form.oracle, Role.oracle.form());
 }
 
 test "agent prompt: an untrusted tree's tail has one notice with its root and how to trust it" {
