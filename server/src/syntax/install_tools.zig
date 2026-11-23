@@ -2,6 +2,9 @@
 //! bash. A download is one `curl` process with the fetch limits, to a host that the session's
 //! network allows. A compile is one compiler process in the OS sandbox: the network is off and
 //! only the install's `<version>.tmp` folder is writable.
+
+const InstallTools = @This();
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -15,6 +18,24 @@ const Output = @import("../process/root.zig").child.Output;
 const paths = @import("../platform/paths.zig");
 
 const Profile = profile_module.Profile;
+
+gpa: Allocator,
+io: Io,
+clock: Clock,
+guard: guard_module.Guard,
+/// The session's sandbox profile; null: the user turned the sandbox off, and the compile
+/// runs as it is.
+profile: ?*const Profile,
+/// The environment of the processes.
+env: []const []const u8,
+/// The PATH the compilers are looked for in.
+path_env: []const u8,
+/// The session's network (`sandbox_net` and its allowlist): a download host must pass it.
+net_mode: profile_module.NetMode = .allowlist,
+/// Null: an empty list.
+allowlist: ?*const net.Allowlist = null,
+/// The session's `net` policy rules; null: none.
+rules: ?NetRules = null,
 
 /// Seconds a download may take to connect, and in all.
 pub const FETCH_CONNECT_S: u32 = 20;
@@ -38,97 +59,130 @@ pub const NetRules = struct {
     decide: *const fn (context: *anyopaque, host: []const u8, port: u16) net.RuleDecision,
 };
 
-pub const InstallTools = struct {
-    gpa: Allocator,
-    io: Io,
-    clock: Clock,
-    guard: guard_module.Guard,
-    /// The session's sandbox profile; null: the user turned the sandbox off, and the compile
-    /// runs as it is.
-    profile: ?*const Profile,
-    /// The environment of the processes.
-    env: []const []const u8,
-    /// The PATH the compilers are looked for in.
-    path_env: []const u8,
-    /// The session's network (`sandbox_net` and its allowlist): a download host must pass it.
-    net_mode: profile_module.NetMode = .allowlist,
-    /// Null: an empty list.
-    allowlist: ?*const net.Allowlist = null,
-    /// The session's `net` policy rules; null: none.
-    rules: ?NetRules = null,
+const COMPILER_VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
 
-    const COMPILER_VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
+pub fn network(tools: *InstallTools) installer.Network {
+    return .{ .context = tools, .fetch = fetch };
+}
 
-    pub fn network(tools: *InstallTools) installer.Network {
-        return .{ .context = tools, .fetch = fetch };
-    }
+pub fn compiler(tools: *InstallTools) installer.Compiler {
+    return .{ .context = tools, .vtable = &COMPILER_VTABLE };
+}
 
-    pub fn compiler(tools: *InstallTools) installer.Compiler {
-        return .{ .context = tools, .vtable = &COMPILER_VTABLE };
-    }
+/// The refusal line of a download from `url`; null: the session's network allows its host.
+pub fn refusal(
+    tools: *const InstallTools,
+    arena: Allocator,
+    url: []const u8,
+) Allocator.Error!?[]const u8 {
+    const empty: net.Allowlist = .{};
+    const host = host_of(url);
+    // The proxy's order: a net rule decides first, then the list. No card can ask here:
+    // an ask is a refusal.
+    const rule: net.RuleDecision = if (tools.rules) |rules| rules.decide(
+        rules.context,
+        host,
+        443,
+    ) else null;
+    const verdict = net.decide(tools.allowlist orelse &empty, .{
+        .mode = tools.net_mode,
+        .rule = rule,
+        .ask_mode = false,
+    }, host, 443);
+    if (verdict.decision == .allow) return null;
+    var line: Io.Writer.Allocating = .init(arena);
+    net.write_refusal(&line.writer, host, 443, verdict.reason) catch return error.OutOfMemory;
+    return std.mem.trimEnd(u8, line.written(), "\n");
+}
 
-    /// The refusal line of a download from `url`; null: the session's network allows its host.
-    pub fn refusal(tools: *const InstallTools, arena: Allocator, url: []const u8) Allocator.Error!?[]const u8 {
-        const empty: net.Allowlist = .{};
-        const host = host_of(url);
-        // The proxy's order: a net rule decides first, then the list. No card can ask here:
-        // an ask is a refusal.
-        const rule: net.RuleDecision = if (tools.rules) |rules| rules.decide(rules.context, host, 443) else null;
-        const verdict = net.decide(tools.allowlist orelse &empty, .{ .mode = tools.net_mode, .rule = rule, .ask_mode = false }, host, 443);
-        if (verdict.decision == .allow) return null;
-        var line: Io.Writer.Allocating = .init(arena);
-        net.write_refusal(&line.writer, host, 443, verdict.reason) catch return error.OutOfMemory;
-        return std.mem.trimEnd(u8, line.written(), "\n");
-    }
+fn fetch(
+    context: *anyopaque,
+    arena: Allocator,
+    url: []const u8,
+    path: []const u8,
+    bytes_max: u32,
+    diagnostics: ?*installer.ToolDiagnostics,
+) installer.ToolCallError!void {
+    const tools: *InstallTools = @ptrCast(@alignCast(context));
+    if (try tools.refusal(arena, url)) |line| return failed(diagnostics, line, error.Refused);
+    const argv = try fetch_argv(arena, url, path, bytes_max);
+    var missing: guard_module.Capabilities = .empty;
+    // No profile: the server's own download, like any server request; the host check above
+    // is the network rule.
+    var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
+        .profile = null,
+        .options = .{ .argv = argv, .env = tools.env, .capture_max = OUTPUT_BYTES_MAX },
+    }, @as(u64, FETCH_TOTAL_S + 10) * std.time.ns_per_s, &missing) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return failed(diagnostics, try std.fmt.allocPrint(
+            arena,
+            "curl did not run: {t}",
+            .{err},
+        ), error.NotRun),
+    };
+    defer output.deinit(tools.gpa);
+    return check_output(arena, &output, "curl", FETCH_TOTAL_S, diagnostics);
+}
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
-        const tools: *InstallTools = @ptrCast(@alignCast(context));
-        if (try tools.refusal(arena, url)) |line| return failed(diagnostics, line, error.Refused);
-        const argv = try fetch_argv(arena, url, path, bytes_max);
-        var missing: guard_module.Capabilities = .empty;
-        // No profile: the server's own download, like any server request; the host check above
-        // is the network rule.
-        var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
-            .profile = null,
-            .options = .{ .argv = argv, .env = tools.env, .capture_max = OUTPUT_BYTES_MAX },
-        }, @as(u64, FETCH_TOTAL_S + 10) * std.time.ns_per_s, &missing) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return failed(diagnostics, try std.fmt.allocPrint(arena, "curl did not run: {t}", .{err}), error.NotRun),
-        };
-        defer output.deinit(tools.gpa);
-        return check_output(arena, &output, "curl", FETCH_TOTAL_S, diagnostics);
-    }
+fn found(context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool {
+    const tools: *InstallTools = @ptrCast(@alignCast(context));
+    return try lsp_config.find_program(arena, tools.io, tools.path_env, program) != null;
+}
 
-    fn found(context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool {
-        const tools: *InstallTools = @ptrCast(@alignCast(context));
-        return try lsp_config.find_program(arena, tools.io, tools.path_env, program) != null;
-    }
-
-    fn run(context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
-        const tools: *InstallTools = @ptrCast(@alignCast(context));
-        const cwd = Io.Dir.cwd();
-        const build = try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER });
-        cwd.createDirPath(tools.io, build) catch |err| return failed(diagnostics, try std.fmt.allocPrint(arena, "cannot create {s}: {t}", .{ build, err }), error.NotRun);
-        defer cwd.deleteTree(tools.io, build) catch |err| std.log.debug("syntax install: remove {s}: {t}", .{ build, err });
-        // The kernel matches real paths (profile.zig).
-        const real = paths.real_path(arena, tools.io, writable) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return failed(diagnostics, try std.fmt.allocPrint(arena, "cannot resolve {s}: {t}", .{ writable, err }), error.NotRun),
-        };
-        const profile = if (tools.profile) |base| try compile_profile(arena, base, real) else null;
-        var missing: guard_module.Capabilities = .empty;
-        var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
-            .profile = profile,
-            .options = .{ .argv = argv, .env = try compile_env(arena, tools.env, build), .cwd = writable, .capture_max = OUTPUT_BYTES_MAX },
-        }, @as(u64, COMPILE_TIMEOUT_S) * std.time.ns_per_s, &missing) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.CapabilityMissing => return failed(diagnostics, try std.fmt.allocPrint(arena, "the sandbox cannot confine the compile here (it lacks {d} of the needed capabilities)", .{missing.count()}), error.NotRun),
-            else => return failed(diagnostics, try std.fmt.allocPrint(arena, "the compiler did not run: {t}", .{err}), error.NotRun),
-        };
-        defer output.deinit(tools.gpa);
-        return check_output(arena, &output, argv[0], COMPILE_TIMEOUT_S, diagnostics);
-    }
-};
+fn run(
+    context: *anyopaque,
+    arena: Allocator,
+    argv: []const []const u8,
+    writable: []const u8,
+    diagnostics: ?*installer.ToolDiagnostics,
+) installer.ToolCallError!void {
+    const tools: *InstallTools = @ptrCast(@alignCast(context));
+    const cwd = Io.Dir.cwd();
+    const build = try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER });
+    cwd.createDirPath(tools.io, build) catch |err| return failed(
+        diagnostics,
+        try std.fmt.allocPrint(arena, "cannot create {s}: {t}", .{ build, err }),
+        error.NotRun,
+    );
+    defer cwd.deleteTree(tools.io, build) catch |err| std.log.debug(
+        "syntax install: remove {s}: {t}",
+        .{ build, err },
+    );
+    // The kernel matches real paths (profile.zig).
+    const real = paths.real_path(arena, tools.io, writable) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return failed(diagnostics, try std.fmt.allocPrint(
+            arena,
+            "cannot resolve {s}: {t}",
+            .{ writable, err },
+        ), error.NotRun),
+    };
+    const profile = if (tools.profile) |base| try compile_profile(arena, base, real) else null;
+    var missing: guard_module.Capabilities = .empty;
+    var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
+        .profile = profile,
+        .options = .{
+            .argv = argv,
+            .env = try compile_env(arena, tools.env, build),
+            .cwd = writable,
+            .capture_max = OUTPUT_BYTES_MAX,
+        },
+    }, @as(u64, COMPILE_TIMEOUT_S) * std.time.ns_per_s, &missing) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.CapabilityMissing => return failed(diagnostics, try std.fmt.allocPrint(
+            arena,
+            "the sandbox cannot confine the compile here (it lacks {d} of the needed capabilities)",
+            .{missing.count()},
+        ), error.NotRun),
+        else => return failed(diagnostics, try std.fmt.allocPrint(
+            arena,
+            "the compiler did not run: {t}",
+            .{err},
+        ), error.NotRun),
+    };
+    defer output.deinit(tools.gpa);
+    return check_output(arena, &output, argv[0], COMPILE_TIMEOUT_S, diagnostics);
+}
 
 /// Records the reason line of a failed tool call and gives its error.
 fn failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8, err: installer.ToolError) installer.ToolError {
@@ -323,15 +377,28 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         .env = &.{try std.fmt.allocPrint(arena, "PATH={s}", .{path_env})},
         .path_env = path_env,
     };
-    const compiler = tools.compiler();
-    try testing.expect(try compiler.vtable.found(compiler.context, arena, "zig"));
+    const host_cc = tools.compiler();
+    try testing.expect(try host_cc.vtable.found(host_cc.context, arena, "zig"));
     const library = try std.fs.path.join(arena, &.{ writable, "grammar.dylib" });
-    try compiler.vtable.run(compiler.context, arena, &.{ "zig", "cc", "-shared", "-o", library, parser }, writable, null);
+    try host_cc.vtable.run(host_cc.context, arena, &.{
+        "zig",
+        "cc",
+        "-shared",
+        "-o",
+        library,
+        parser,
+    }, writable, null);
     Io.Dir.cwd().access(io, library, .{}) catch return error.TestExpectedLibrary;
     // The caches went to the build folder, which is gone.
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER }), .{}));
     // An output outside the writable folder (the workspace) is refused.
     const outside = try std.fs.path.join(arena, &.{ work, "grammar.dylib" });
-    try testing.expectError(error.Failed, compiler.vtable.run(compiler.context, arena, &.{ "zig", "cc", "-shared", "-o", outside, parser }, writable, null));
+    try testing.expectError(error.Failed, host_cc.vtable.run(
+        host_cc.context,
+        arena,
+        &.{ "zig", "cc", "-shared", "-o", outside, parser },
+        writable,
+        null,
+    ));
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, outside, .{}));
 }
