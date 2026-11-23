@@ -4,6 +4,7 @@ const std = @import("std");
 const calendar_file = @import("calendar.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const buttons = @import("buttons.zig");
 const popover = @import("popover.zig");
 const metrics = @import("metrics.zig");
 const id_file = @import("id.zig");
@@ -13,6 +14,14 @@ const Date = calendar_file.Date;
 const DateRange = calendar_file.DateRange;
 
 pub const DateFormat = enum { iso, month_first, day_first };
+
+pub const PRESETS_MAX = 6;
+
+pub const Preset = struct {
+    label: []const u8,
+    tag: []const u8 = "",
+    value: union(enum) { date: Date, range: DateRange },
+};
 
 pub const DatePickerOptions = struct {
     key: id_file.Key = .none,
@@ -27,6 +36,8 @@ pub const DatePickerOptions = struct {
     cleanable: bool = false,
     side: popover.Side = .below,
     calendar: calendar_file.CalendarOptions = .{},
+    /// Only presets that match the picker kind appear. At most PRESETS_MAX entries.
+    presets: []const Preset = &.{},
 };
 
 pub const Result = struct {
@@ -89,31 +100,118 @@ fn picker(
     const grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
     const edges: f32 = @floatFromInt(2 * padding);
+    const layout = preset_layout(Value, ctx, grid, edges, options.presets);
     const popup = try popover.popover_begin(ctx, @src(), id, &state.open, .{
         .key = .{ .number = @backingInt(id) },
         .tag = options.popup_tag,
         .side = options.side,
-        .width = grid.width + edges,
-        .height = grid.height + edges,
+        .width = layout.size.width + edges,
+        .height = layout.size.height + edges,
     });
     result.opened = popup.opened;
     result.closed = popup.closed != null;
     if (popup.card != null) {
         defer popover.popover_end(ctx);
+        if (layout.show) _ = try element.box_begin(ctx, @src(), .{
+            .direction = if (layout.beside) .row else .column,
+            .gap = .sm,
+        });
+        defer if (layout.show) ctx.close();
+        const preset = try draw_presets(Value, ctx, &options);
         var settings = options.calendar;
         settings.focus_on_open = popup.opened;
         const picked = if (Value == DateRange)
             try calendar_file.calendar_range(ctx, @src(), value, settings)
         else
             try calendar_file.calendar(ctx, @src(), value, settings);
-        result.changed = picked.changed;
-        if (picked.picked != null) {
+        result.changed = result.changed or picked.changed;
+        if (preset) |chosen| {
+            result.changed = result.changed or !std.meta.eql(value.*, @as(?Value, chosen));
+            value.* = chosen;
+        }
+        if (picked.picked != null or preset != null) {
             state.open = false;
             ctx.focus = id;
             ctx.refresh(src);
         }
     }
     return result;
+}
+
+fn preset_value(comptime Value: type, preset: Preset) ?Value {
+    if (Value == DateRange) return switch (preset.value) {
+        .date => null,
+        .range => |range| range,
+    };
+    return switch (preset.value) {
+        .date => |date| date,
+        .range => null,
+    };
+}
+
+const PresetLayout = struct { size: metrics.Size, show: bool, beside: bool };
+
+fn preset_layout(
+    comptime Value: type,
+    ctx: *Context,
+    grid: metrics.Size,
+    edges: f32,
+    presets: []const Preset,
+) PresetLayout {
+    std.debug.assert(presets.len <= PRESETS_MAX);
+    var width: f32 = 0;
+    var count: u32 = 0;
+    for (presets) |preset| {
+        if (preset_value(Value, preset) == null) continue;
+        std.debug.assert(preset.label.len > 0);
+        width = @max(width, ctx.text_advance(.ui, preset.label));
+        count += 1;
+    }
+    if (count == 0) return .{ .size = grid, .show = false, .beside = false };
+    const gap = ctx.metrics.gap(.sm);
+    width += 2 * gap;
+    const height = @as(f32, @floatFromInt(count)) * ctx.metrics.control_height(.compact) +
+        @as(f32, @floatFromInt(count - 1)) * ctx.metrics.gap(.xs);
+    const beside = grid.width + gap + width + edges <= ctx.metrics.size.width;
+    return .{
+        .size = if (beside)
+            .{ .width = grid.width + gap + width, .height = @max(grid.height, height) }
+        else
+            .{ .width = @max(grid.width, width), .height = grid.height + gap + height },
+        .show = true,
+        .beside = beside,
+    };
+}
+
+fn draw_presets(
+    comptime Value: type,
+    ctx: *Context,
+    options: *const DatePickerOptions,
+) Error!?Value {
+    var chosen: ?Value = null;
+    // Do not add a layout item when no preset applies to this picker.
+    var column = false;
+    defer if (column) ctx.close();
+    for (options.presets, 0..) |preset, index| {
+        const value = preset_value(Value, preset) orelse continue;
+        if (!column) {
+            _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .xs });
+            column = true;
+        }
+        const allowed = if (Value == DateRange)
+            options.calendar.allows_range(value)
+        else
+            options.calendar.allows(value);
+        if (try buttons.button(ctx, @src(), preset.label, .{
+            .key = .{ .number = index },
+            .tag = preset.tag,
+            .variant = .subtle,
+            .size = .compact,
+            .full_width = true,
+            .disabled = options.calendar.disabled or !allowed,
+        })) chosen = value;
+    }
+    return chosen;
 }
 
 fn try_clear(ctx: *Context, src: std.lang.SourceLocation) bool {
