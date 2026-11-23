@@ -6,24 +6,30 @@ const application = @import("app.zig");
 const palette = @import("palette.zig");
 const testing = std.testing;
 const gpa = testing.allocator;
-const wide: ymui.Metrics = .pixels(.{ .width = 1000, .height = 550 }, 1);
-const narrow: ymui.Metrics = .pixels(.{ .width = 360, .height = 240 }, 1);
+const WIDE: ymui.Metrics = .pixels(.{ .width = 1000, .height = 550 }, 1);
+const NARROW: ymui.Metrics = .pixels(.{ .width = 360, .height = 240 }, 1);
 
 const Screen = struct {
     app: application.App,
     ctx: *ymui.Context,
     renderer: ymui.testing.Testing,
 
-    fn init(s: *Screen) !void {
+    fn workspace(s: *Screen) !void {
         s.app = .init(gpa);
         errdefer s.app.deinit();
+        s.ctx = try ymui.Context.create(gpa, .{});
+        errdefer s.ctx.destroy(gpa);
+        s.renderer = .init(gpa, WIDE);
+        errdefer s.renderer.deinit();
+        try s.settle();
+    }
+
+    fn init(s: *Screen) !void {
+        try s.workspace();
+        errdefer s.deinit();
         try s.app.set_sessions(&.{.{ .id = "s_settings", .title = "Draft", .status = .idle }});
         try s.app.set_current("s_settings");
         s.app.composer.set_text("Keep my draft");
-        s.ctx = try ymui.Context.create(gpa, .{});
-        errdefer s.ctx.destroy(gpa);
-        s.renderer = .init(gpa, wide);
-        errdefer s.renderer.deinit();
         try s.settle();
         try s.click("side_settings");
         try testing.expect(s.has("settings_window"));
@@ -89,7 +95,7 @@ test "settings window: gear replaces the workspace and keeps every shell region 
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    for ([_]ymui.Metrics{ wide, narrow }) |metrics| {
+    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
         s.renderer.frame_metrics = metrics;
         try s.settle();
         const root = try s.rect("settings_window");
@@ -97,10 +103,10 @@ test "settings window: gear replaces the workspace and keeps every shell region 
         try testing.expectEqual(metrics.size.height, root.height);
         for ([_][]const u8{
             "settings_header",  "settings_close", "settings_search", "settings_nav",
-            "settings_content", "settings_page",  "settings_rows",   "model",
+            "settings_content", "settings_page",  "settings_rows",   "thinking",
         }) |tag| try s.on_screen(tag);
         try testing.expect(!s.has("sidebar") and !s.has("composer") and !s.has("palette_body"));
-        try testing.expect(s.shows("Session model"));
+        try testing.expect(s.shows("Thinking level"));
     }
 }
 
@@ -108,18 +114,84 @@ test "settings window: grouped page buttons and narrow icons select only live fi
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    try testing.expect(s.shows("\"Agent\"") and s.shows("\"Environment\""));
+    try testing.expect(s.shows("\"Agent\"") and !s.shows("\"Workspace\""));
+    const pages = [_][]const u8{ "general", "appearance", "models", "security", "workers" };
+    var bottom: f32 = (try s.rect("settings_nav")).y;
+    for (pages) |page| {
+        const box = try s.rect(page);
+        try testing.expect(box.y >= bottom);
+        bottom = box.y + box.height;
+    }
+    try testing.expect(!s.has("github") and !s.has("providers") and !s.has("tools"));
     try testing.expect(!s.has("advanced"));
     try s.click("appearance");
     try testing.expect(s.has("theme") and !s.has("model"));
     const before = try s.rect("settings_nav");
-    s.renderer.frame_metrics = narrow;
+    s.renderer.frame_metrics = NARROW;
     try s.settle();
     try testing.expect((try s.rect("settings_nav")).width < before.width);
-    try testing.expect(s.shows("icon=eye") and !s.shows("\"Environment\""));
-    try s.click("access");
+    try testing.expect(s.shows("icon=eye") and !s.shows("\"Agent\""));
+    try s.click("security");
     try testing.expect(s.has("mode") and !s.has("theme"));
     try testing.expectEqual(.none, s.app.take_intent());
+}
+
+test "settings window: search lands on security and worker fields in their actual pages" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const destinations = .{
+        .{ "Approval mode", "Security", "mode" },
+        .{ "Enable sandbox", "Security", "sandbox" },
+        .{ "Sandbox network access", "Security", "sandbox_net" },
+        .{ "Review risky changes", "Workers", "review_risky" },
+    };
+    inline for (destinations) |place| {
+        try s.query(place[0]);
+        try s.press(.enter);
+        try testing.expect(s.shows("\"" ++ place[1] ++ "\" tag=settings_page"));
+        try testing.expect(s.shows("\"" ++ place[0] ++ "\" tag=settings_anchor"));
+        try s.on_screen(place[2]);
+        try testing.expect(!s.has("palette_body"));
+        try testing.expectEqual(.none, s.app.take_intent());
+    }
+}
+
+test "settings window: sparse schemas keep the workspace boundary and final spacer" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.app.palette.fill(gpa, .{}, .{}, &.{
+        .{ .key = "roots_file", .type = .string, .scopes = &.{.global} },
+        .{ .key = "grammar_offer", .type = .string, .scopes = &.{.global} },
+    });
+    try s.settle();
+    try testing.expect(!s.has("general") and !s.has("models") and !s.shows("\"Agent\""));
+    try testing.expect(s.shows("\"Workspace\"") and !s.shows("\"Environment\""));
+    const projects = try s.rect("projects");
+    const advanced = try s.rect("advanced");
+    try testing.expect(advanced.y > projects.y + projects.height);
+    try testing.expect(s.has("roots_file"));
+    try s.click("advanced");
+    try testing.expect(s.has("grammar_offer") and !s.has("roots_file"));
+}
+
+test "settings window: gear needs a main session before it offers writable fields" {
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    try s.click("side_settings");
+    try testing.expect(!s.has("settings_window") and !s.has("palette_body"));
+    try testing.expectEqual(.none, s.app.intent);
+    try s.app.set_current("s_main");
+    try s.app.workers.update(.{ .session = "s_worker", .state = "running" });
+    s.app.workers.open(0);
+    try s.settle();
+    try testing.expect(s.app.active_worker_tab() != null);
+    try s.click("side_settings");
+    try testing.expect(!s.has("settings_window") and !s.has("palette_body"));
+    // Check before take_intent: it suppresses worker writes and would mask a routing defect.
+    try testing.expectEqual(.none, s.app.intent);
 }
 
 test "settings window: slash focuses navigation search and does not edit the prompt" {
@@ -207,7 +279,7 @@ test "settings window: hovering a clipped hit shows its complete title and page 
     try s.renderer.move_to(s.ctx, "settings_hit_selected");
     try s.settle();
     try s.on_screen("settings_hit_detail");
-    try testing.expect(s.shows("Increase effort after a failure") and s.shows("Models"));
+    try testing.expect(s.shows("Increase effort after a failure") and s.shows("General"));
     try s.renderer.move_to(s.ctx, "settings_close");
     try s.settle();
     try testing.expect(!s.has("settings_hit_detail"));
@@ -280,11 +352,12 @@ test "settings window: page edits keep boolean number text model theme and choic
         .{ .key = "mode", .type = .string, .scopes = &.{.session} },
     });
     try s.settle();
-    try s.click("tools");
+    try s.click("general");
     try s.click("codemode_preferred");
     const toggle = try s.take_write();
     try testing.expectEqual(.project, toggle.scope);
     try testing.expect(toggle.value.bool);
+    try s.click("workers");
     try s.click("review_timeout");
     try s.renderer.type_char('0');
     try s.press(.enter);
@@ -314,7 +387,7 @@ test "settings window: page edits keep boolean number text model theme and choic
     const theme = try s.take_write();
     try testing.expectEqualStrings("theme", theme.key);
     try testing.expectEqual(.project, theme.scope);
-    try s.click("access");
+    try s.click("security");
     try s.click("mode");
     try s.press(.down);
     try s.press(.enter);

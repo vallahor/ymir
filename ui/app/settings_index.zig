@@ -5,20 +5,37 @@ const ymui = @import("ymui");
 const schema_file = @import("schema.zig");
 const Schema = schema_file.Schema;
 
-pub const Group = enum { Agent, Environment };
+pub const Group = enum {
+    preferences,
+    agent,
+    workspace,
+    system,
+
+    pub fn heading(group: Group) ?[]const u8 {
+        return switch (group) {
+            .agent => "Agent",
+            .workspace => "Workspace",
+            .preferences, .system => null,
+        };
+    }
+};
 
 pub const Page = enum(u8) {
-    models,
-    access,
-    tools,
+    general,
     appearance,
+    models,
+    security,
+    workers,
+    projects,
     advanced,
 
     pub fn title(page: Page) []const u8 {
         return switch (page) {
             .models => "Models",
-            .access => "Access",
-            .tools => "Tools",
+            .general => "General",
+            .security => "Security",
+            .workers => "Workers",
+            .projects => "Projects",
             .appearance => "Appearance",
             .advanced => "Advanced",
         };
@@ -27,8 +44,10 @@ pub const Page = enum(u8) {
     pub fn icon(page: Page) ymui.command.Icon {
         return switch (page) {
             .models => .message_square,
-            .access => .check,
-            .tools => .tree,
+            .general => .oct_gear,
+            .security => .check,
+            .workers => .pyramid,
+            .projects => .folder,
             .appearance => .eye,
             .advanced => .oct_gear,
         };
@@ -36,35 +55,47 @@ pub const Page = enum(u8) {
 
     pub fn group(page: Page) Group {
         return switch (page) {
-            .models, .access, .tools => .Agent,
-            .appearance, .advanced => .Environment,
+            .general, .appearance => .preferences,
+            .models, .security, .workers => .agent,
+            .projects => .workspace,
+            .advanced => .system,
         };
     }
 };
 
 const Section = enum(u8) {
+    defaults,
     inference,
     reasoning,
+    model_tools,
     permissions,
     isolation,
     invocation,
     files,
     reviews,
     colors,
+    libraries,
+    grammars,
     host,
 
     fn page(section: Section) Page {
         return switch (section) {
-            .inference, .reasoning => .models,
-            .permissions, .isolation => .access,
-            .invocation, .files, .reviews => .tools,
+            .defaults, .reasoning, .invocation, .files => .general,
+            .inference, .model_tools => .models,
+            .permissions, .isolation => .security,
+            .reviews => .workers,
+            .libraries => .projects,
             .colors => .appearance,
-            .host => .advanced,
+            .grammars, .host => .advanced,
         };
     }
 
     fn title(section: Section) []const u8 {
         return switch (section) {
+            .defaults => "Session defaults",
+            .model_tools => "Model capabilities",
+            .libraries => "Project libraries",
+            .grammars => "Language grammars",
             .inference => "Model selection",
             .reasoning => "Reasoning",
             .permissions => "Permissions",
@@ -95,6 +126,8 @@ const Field = enum {
     review_model,
     review_timeout,
     theme,
+    session_start,
+    roots_file,
     auto_download,
     grammar_offer,
     other,
@@ -105,8 +138,12 @@ const Field = enum {
             .thinking, .effort_escalate => .reasoning,
             .mode => .permissions,
             .sandbox, .sandbox_net, .sandbox_bash => .isolation,
-            .tools_mode, .codemode_preferred, .codemode_stream => .invocation,
-            .search, .auto_download, .grammar_offer => .files,
+            .session_start => .defaults,
+            .roots_file => .libraries,
+            .tools_mode => .model_tools,
+            .codemode_preferred, .codemode_stream => .invocation,
+            .search => .files,
+            .auto_download, .grammar_offer => .grammars,
             .review_risky, .review_model, .review_timeout => .reviews,
             .theme => .colors,
             .other => .host,
@@ -127,6 +164,8 @@ const Field = enum {
             .codemode_preferred => "Prefer codemode",
             .codemode_stream => "Stream codemode calls",
             .search => "File search backend",
+            .session_start => "Starting folder",
+            .roots_file => "Library roots file",
             .auto_download => "Download missing grammars",
             .grammar_offer => "Offer grammar installation",
             .review_risky => "Review risky changes",
@@ -139,9 +178,9 @@ const Field = enum {
 };
 
 pub const Location = union(enum) { page: Page, section: Section, row: u8 };
-const page_count = std.enums.values(Page).len;
-const section_count = std.enums.values(Section).len;
-pub const COUNT_MAX = page_count + section_count + schema_file.ENTRIES_MAX;
+const PAGE_COUNT = std.enums.values(Page).len;
+const SECTION_COUNT = std.enums.values(Section).len;
+pub const COUNT_MAX = PAGE_COUNT + SECTION_COUNT + schema_file.ENTRIES_MAX;
 pub const Catalog = struct {
     fields: [schema_file.ENTRIES_MAX]Field = undefined,
     items: [COUNT_MAX]Location = undefined,
