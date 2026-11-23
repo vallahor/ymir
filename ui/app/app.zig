@@ -339,14 +339,18 @@ pub const App = struct {
     pub fn load_workers(app: *App, rows: []const wire.WorkerInfo) bool {
         const partial = app.workers.load(rows);
         app.restore_worker_order();
-        app.views.items[0].dismissed.load(&app.workers, !partial);
+        const dismissed = &app.views.items[0].dismissed;
+        dismissed.load(&app.workers, !partial);
+        for (0..app.worker_count()) |i| app.workers.adopt(dismissed, @intCast(i));
         return partial;
     }
 
     pub fn update_worker(app: *App, row: wire.WorkerUpdatedData) worker_tabs.Error!void {
         try app.workers.update(row);
         const worker = app.workers.find(row.session).?;
-        app.views.items[0].dismissed.update(&app.workers, worker);
+        const dismissed = &app.views.items[0].dismissed;
+        dismissed.update(&app.workers, worker);
+        app.workers.adopt(dismissed, @backingInt(worker));
     }
 
     fn sweep_workers(app: *App, ctx: *Context) Allocator.Error!void {
@@ -374,7 +378,7 @@ pub const App = struct {
                 error.OutOfMemory => return error.OutOfMemory,
             };
             list.hide(app.workers.session_id(worker), state);
-            app.close_worker_tab(tab);
+            app.workers.close(tab);
             deadline.* = null;
         }
     }
@@ -393,7 +397,7 @@ pub const App = struct {
     }
 
     pub fn worker_tab_pinned(app: *const App, index: u32) bool {
-        return index < app.worker_tab_count() and app.workers.pinned[index];
+        return app.workers.is_pinned(index);
     }
 
     pub fn toggle_worker_tab_pin(app: *App, index: u32) void {
@@ -411,6 +415,15 @@ pub const App = struct {
     }
 
     pub fn close_worker_tab(app: *App, index: u32) void {
+        if (index >= app.worker_tab_count()) return;
+        if (app.current() != null) {
+            const list = &app.views.items[0].dismissed;
+            list.reserve(app.gpa, 1) catch {
+                app.composer.set_notice(.info, "Cannot close the worker tab", .{});
+                return;
+            };
+            list.close_tab(app.worker_tab_id(index));
+        }
         app.workers.close(index);
     }
 
@@ -570,7 +583,7 @@ pub const App = struct {
         app.order_pending = false;
         const view = &app.views.items[0];
         for (view.order.items) |*tab| {
-            if (!view.dismissed.hidden(tab.id.text())) {
+            if (!view.dismissed.blocks_tab(tab.id.text())) {
                 app.workers.restore(tab.id.text(), tab.pinned);
             }
         }

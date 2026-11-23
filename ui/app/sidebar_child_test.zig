@@ -270,7 +270,7 @@ test "dismiss workers: the menu hides only this owner's rows and tabs, not its r
     try s.app.side.background.append("other", &.{OTHER});
     try s.load_workers(&.{ RUNNING, DONE });
     try s.click("child_0_1");
-    s.app.toggle_worker_tab_pin(0);
+    s.app.toggle_worker_tab_pin(s.app.active_worker_tab().?);
     try s.click("child_0_0");
     try T.expect(s.shown("worker_tab_0"));
     try T.expect(s.shown("worker_tab_1"));
@@ -414,6 +414,39 @@ test "dismiss workers: cleanup waits for the transcript to close and skips live 
     try T.expect(s.shown("child_0_1"));
     try T.expect(s.shown("worker_tab_1"));
     try T.expectEqual(null, s.app.active_worker_tab());
+}
+
+test "worker tabs: the running roster adds tabs without taking focus or replacing a preview" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try dismiss_owner(&s);
+    try s.load_workers(&.{ RUNNING, DONE });
+    try T.expectEqual(1, s.app.worker_tab_count());
+    try T.expectEqualStrings("work", s.app.worker_tab_id(0));
+    try T.expect(!s.app.worker_tab_pinned(0));
+    try T.expectEqual(null, s.app.active_worker_tab());
+    try T.expectEqual(.none, s.app.take_intent());
+
+    try s.click("child_0_1");
+    try T.expectEqualStrings("review", s.app.worker_tab_id(s.app.active_worker_tab().?));
+    try T.expectEqual(.worker_read, s.app.take_intent());
+    try s.worker_update("{\"session\":\"second\",\"state\":\"running\"}");
+    try T.expectEqual(3, s.app.worker_tab_count());
+    try T.expectEqualStrings("second", s.app.worker_tab_id(1));
+    try T.expectEqualStrings("review", s.app.worker_tab_id(s.app.active_worker_tab().?));
+    try T.expectEqual(.none, s.app.take_intent());
+
+    s.app.close_worker_tab(0);
+    try s.worker_update("{\"session\":\"work\",\"state\":\"running\"}");
+    try T.expectEqual(2, s.app.worker_tab_count());
+    try T.expect(s.shown("child_0_0"));
+    try s.app.set_current("other");
+    try s.app.set_current("root");
+    try s.load_workers(&.{ DONE, RUNNING, .{ .session = "second", .state = "running" } });
+    try T.expectEqual(2, s.app.worker_tab_count());
+    try T.expect(s.shown("child_0_1"));
+    try s.click("child_0_1");
+    try T.expectEqualStrings("work", s.app.worker_tab_id(s.app.active_worker_tab().?));
 }
 
 test "dismiss workers: a worker tooltip appears on hover but not through the menu" {
