@@ -17,6 +17,8 @@ const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
 const prep_module = @import("prep.zig");
 const Token = @import("../loop/loop.zig").Token;
+const retained = @import("retained_tree.zig");
+const paths = @import("../platform/paths.zig");
 
 const Run = run_module.Run;
 const Cleanup = run_module.Cleanup;
@@ -24,7 +26,7 @@ const How = run_module.CleanupHow;
 const Why = run_module.CleanupWhy;
 const Scheduler = scheduler_module;
 
-pub const OUTPUT_MAX = 64 * 1024;
+pub const OUTPUT_MAX = retained.OUTPUT_BYTES_MAX;
 pub const ERROR_MAX = 300;
 /// The sender of a person's decision (the app or the command line writes the request row).
 pub const PERSON = "user";
@@ -133,31 +135,7 @@ pub const Outcome = union(enum) {
     refused: Refused,
 };
 
-/// What one git command did: its stdout on exit 0, else its stderr.
-const Git = union(enum) {
-    succeeded: []const u8,
-    failed: []const u8,
-};
-
-/// Runs `git` with `args` in `root`. Output lives in `memory`.
-fn git(io: Io, memory: []u8, root: []const u8, args: []const []const u8) !Git {
-    var fixed: std.heap.FixedBufferAllocator = .init(memory);
-    var argv: [12][]const u8 = undefined;
-    argv[0] = "git";
-    argv[1] = "-C";
-    argv[2] = root;
-    @memcpy(argv[3..][0..args.len], args);
-    const result = try std.process.run(fixed.allocator(), io, .{
-        .argv = argv[0 .. 3 + args.len],
-        .stdout_limit = .limited(OUTPUT_MAX),
-        .stderr_limit = .limited(OUTPUT_MAX),
-        .timeout = prep_module.git_deadline(io),
-    });
-    return if (result.term.success())
-        .{ .succeeded = result.stdout }
-    else
-        .{ .failed = result.stderr };
-}
+const git = retained.git;
 
 /// Reads the facts of a tree (on a pool thread). `base` empty: HEAD of the root.
 pub fn facts_of(
@@ -175,7 +153,7 @@ pub fn facts_of(
             "HEAD"
         else
             base })) == .succeeded;
-    const status = switch (try git(io, memory, path, &.{ "status", "--porcelain" })) {
+    const status = switch (try git(io, memory, path, &.{ "status", "--porcelain", "--untracked-files=all", "--ignored=matching" })) {
         .succeeded => |stdout| stdout,
         .failed => return error.GitFailed,
     };
@@ -229,11 +207,20 @@ pub fn remove(
 
 /// One check of a run's tree on a pool thread; the run's fields are copied in.
 const Job = struct {
+    const Phase = enum { check, remove };
+
     used: bool = false,
     io: Io = undefined,
     index: u32 = 0,
     memory: []u8 = &.{},
     root: []const u8 = "",
+    phase: Phase = .check,
+    before: Run = .{},
+    before_buffer: [8 * prep_module.PATH_MAX]u8 = undefined,
+    source: retained.Generation = .{},
+    retained: bool = false,
+    worktree_removed: bool = false,
+    branch_removed: bool = false,
     /// The run as the check began.
     from: Cleanup = .none,
     state: run_module.State = .done,
@@ -332,12 +319,14 @@ pub const Cleaner = struct {
         for (scheduler.actor.entries.items, 0..) |*entry, i| {
             const run = &entry.run;
             if (!run.state.terminal() or run.wt_path.len == 0 or run.needs_you()) continue;
+            if (run.retry_at != 0 or run.wt_restoring) continue;
             switch (run.cleanup) {
                 .waiting, .asked, .approved => {},
                 .none, .done, .deleted => continue,
             }
             const index: u32 = @intCast(i);
             if (cleaner.reserves(index)) continue;
+            if (cleaner.reserves_artifacts(run.wt_path, run.wt_branch)) continue;
             const slot = for (cleaner.jobs, 0..) |job, s| {
                 if (!job.used) break s;
             } else return;
@@ -363,6 +352,22 @@ pub const Cleaner = struct {
         job.path = copy(&job.path_buffer, run.wt_path);
         job.branch = copy(&job.branch_buffer, run.wt_branch);
         job.base = copy(&job.base_buffer, run.wt_base);
+        var fixed: std.heap.FixedBufferAllocator = .init(&job.before_buffer);
+        job.before = .{
+            .wt_path = job.path,
+            .wt_branch = job.branch,
+            .wt_base = job.base,
+            .state = run.state,
+            .cleanup = run.cleanup,
+            .attempts = run.attempts,
+            .cleanup_asks = run.cleanup_asks,
+        };
+        inline for (.{ "id", "parent", "cleanup_why", "wt_ref", "wt_tip", "wt_repo", "wt_saved_path", "wt_identity", "wt_admin_identity" }) |field| {
+            @field(job.before, field) = fixed.allocator().dupe(u8, @field(run, field)) catch {
+                job.* = .{};
+                return;
+            };
+        }
         // A full or stopping executor frees the job: the next sweep tries again.
         cleaner.executor.submit(.{
             .run = run_job,
@@ -373,16 +378,42 @@ pub const Cleaner = struct {
         };
     }
 
-    /// On the scheduler's thread, after the executor gave `token` back: sends `cleaned`.
+    /// The same reservation spans the check, the owner-side commit and the removal job.
     pub fn finish(cleaner: *Cleaner, scheduler: *Scheduler, token: Token) Scheduler.Error!void {
         const job = &cleaner.jobs[@intCast(token - cleaner.token_base)];
         std.debug.assert(job.used);
-        defer job.* = .{};
-        if (job.index >= scheduler.actor.entries.items.len) return;
-        // Not a result of the check: the next sweep, of this host or the next one, checks again.
-        if (job.canceled) return;
-        // A decision or a resume came while git ran: look again with the new state.
-        if (scheduler.actor.get(job.index).cleanup != job.from) cleaner.kick();
+        var submitted = false;
+        defer if (!submitted) {
+            job.* = .{};
+        };
+        if (job.index >= scheduler.actor.entries.items.len or job.canceled) return;
+        const run = scheduler.actor.get(job.index);
+        if (!same_owner(run, &job.before)) {
+            cleaner.kick();
+            return;
+        }
+        if (job.phase == .check and job.retained) {
+            const refusal = cleaner.confirm(scheduler, job) catch |err| switch (err) {
+                error.Canceled => return,
+                else => retained.Refusal.save_failed,
+            };
+            if (refusal) |why| {
+                job.why = why.cleanup_text();
+            } else {
+                job.phase = .remove;
+                cleaner.executor.submit(.{
+                    .run = run_job,
+                    .context = job,
+                    .token = token,
+                }) catch return;
+                submitted = true;
+                return;
+            }
+        }
+        if (job.worktree_removed) {
+            try run.set(scheduler.actor.gpa, "wt_path", "");
+            if (job.branch_removed) try run.set(scheduler.actor.gpa, "wt_branch", "");
+        }
         try scheduler.send(.{ .cleaned = .{
             .run = job.index,
             .from = job.from,
@@ -391,7 +422,104 @@ pub const Cleaner = struct {
             .ask_parent = job.ask_parent,
         } });
     }
+
+    fn confirm(cleaner: *Cleaner, scheduler: *Scheduler, job: *const Job) !?retained.Refusal {
+        const source = job.source.fields(job.branch);
+        if (!try save_source(scheduler, job, &source)) return .owner_changed;
+        var scratch: std.heap.ArenaAllocator = .init(cleaner.gpa);
+        defer scratch.deinit();
+        const rows = db_module.run_cleanup_owners(scheduler.db, scratch.allocator()) catch
+            return .owner_changed;
+        if (rows.len > db_module.ROWS_MAX) return .owner_changed;
+        var found = false;
+        for (rows) |*row| {
+            if (std.mem.eql(u8, row.id, job.before.id)) {
+                if (!same_owner(row, &job.before) or !same_source(row, &source)) return .owner_changed;
+                found = true;
+            } else if (try blocks_source(cleaner.io, row, &job.before, source.wt_saved_path)) {
+                return .owner_changed;
+            }
+        }
+        if (!found) return .owner_changed;
+        for (scheduler.actor.entries.items) |*entry| {
+            if (try blocks_source(cleaner.io, &entry.run, &job.before, source.wt_saved_path))
+                return .owner_changed;
+        }
+        var buffer: [prep_module.PATH_MAX]u8 = undefined;
+        const cwd_size = std.process.currentPath(cleaner.io, &buffer) catch return .owner_changed;
+        if (paths.is_inside(.native, buffer[0..cwd_size], source.wt_saved_path)) return .owner_changed;
+        if (try uses_path(cleaner.io, cleaner.root, source.wt_saved_path, true)) return .owner_changed;
+        return null;
+    }
 };
+
+fn same_owner(current: *const Run, before: *const Run) bool {
+    if (current.state != before.state or current.cleanup != before.cleanup or
+        current.cleanup_asks != before.cleanup_asks or current.attempts != before.attempts or
+        current.retry_at != 0 or current.wt_restoring) return false;
+    inline for (.{ "id", "parent", "wt_path", "wt_branch", "wt_base", "cleanup_why" }) |field| {
+        if (!std.mem.eql(u8, @field(current, field), @field(before, field))) return false;
+    }
+    return true;
+}
+
+const SOURCE_FIELDS = .{ "wt_ref", "wt_tip", "wt_repo", "wt_saved_path", "wt_identity", "wt_admin_identity" };
+
+fn same_source(current: *const Run, saved: *const Run) bool {
+    inline for (SOURCE_FIELDS) |field| {
+        if (!std.mem.eql(u8, @field(current, field), @field(saved, field))) return false;
+    }
+    return true;
+}
+
+/// Save against the durable original row, not a stale pool snapshot. Publish the owned
+/// strings to the actor only after SQLite confirms the transaction; keep the existing answer.
+fn save_source(scheduler: *Scheduler, job: *const Job, source: *const Run) db_module.Error!bool {
+    const gpa = scheduler.actor.gpa;
+    const run = scheduler.actor.get(job.index);
+    if (!same_source(run, &job.before)) return false;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var staged = try run.clone(gpa);
+    defer staged.deinit(gpa);
+    inline for (SOURCE_FIELDS) |field| try staged.set(gpa, field, @field(source, field));
+    const db = scheduler.db;
+    try db.begin_immediate();
+    var committed = false;
+    defer if (!committed) db.rollback();
+    const rows = try db_module.run_cleanup_owners(db, scratch.allocator());
+    if (rows.len > db_module.ROWS_MAX) return false;
+    for (rows) |*row| {
+        if (std.mem.eql(u8, row.id, run.id)) {
+            if (!same_owner(row, &job.before) or !same_source(row, &job.before)) return false;
+            break;
+        }
+    } else return false;
+    try db_module.run_put(db, gpa, &staged, scheduler.actor.session_of(job.index), null);
+    try db.commit();
+    committed = true;
+    inline for (SOURCE_FIELDS) |field| std.mem.swap([]const u8, &@field(run, field), &@field(staged, field));
+    return true;
+}
+
+fn uses_path(io: Io, path: []const u8, tree: []const u8, hold_if_unknown: bool) retained.Error!bool {
+    if (path.len == 0) return false;
+    var buffer: [prep_module.PATH_MAX]u8 = undefined;
+    const resolved = (try retained.canonical(io, path, &buffer)) orelse return hold_if_unknown;
+    return paths.is_inside(.native, resolved, tree);
+}
+
+fn blocks_source(io: Io, run: *const Run, owner: *const Run, tree: []const u8) retained.Error!bool {
+    if (std.mem.eql(u8, run.id, owner.id)) return false;
+    const live = !run.state.terminal();
+    if (live and (std.mem.eql(u8, run.id, owner.parent) or std.mem.eql(u8, run.of, owner.id)))
+        return true;
+    if (live and try uses_path(io, run.cwd, tree, true)) return true;
+    if (live and run.wt_branch.len != 0 and std.mem.eql(u8, run.wt_branch, owner.wt_branch))
+        return true;
+    if (!live and std.mem.eql(u8, run.of, owner.id)) return false;
+    return uses_path(io, run.wt_path, tree, live);
+}
 
 fn copy(buffer: []u8, text: []const u8) []const u8 {
     @memcpy(buffer[0..text.len], text);
@@ -401,6 +529,10 @@ fn copy(buffer: []u8, text: []const u8) []const u8 {
 /// Runs on a pool thread: touches only the job, git and the files.
 fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
+    if (job.phase == .remove) {
+        remove_retained(job);
+        return;
+    }
     job.cleanup = job.from;
     if (job.force) {
         const outcome = remove(
@@ -447,6 +579,17 @@ fn run_job(context: *anyopaque) void {
             return;
         },
         else => {
+            if (job.from == .approved) {
+                var buffer: [prep_module.PATH_MAX]u8 = undefined;
+                const decision = retained.repository(job.io, job.memory, job.path, &buffer) catch {
+                    job.canceled = true;
+                    return;
+                };
+                if (decision) |why| {
+                    job.why = why.cleanup_text();
+                    return;
+                }
+            }
             job.why = std.mem.print(
                 &job.why_buffer,
                 Why.PENDING ++ "git status failed in {s}: {t}",
@@ -466,46 +609,61 @@ fn run_job(context: *anyopaque) void {
     job.why = step.why;
     job.ask_parent = step.ask_parent;
     if (step.cleanup != .approved or facts.dirty) return;
-    const outcome = remove(
-        job.io,
-        job.memory,
-        job.root,
-        job.path,
-        job.branch,
-        false,
-    ) catch |err| switch (err) {
+    const refused = retained.retain(job.io, job.memory, job.root, &job.before, &job.source) catch {
+        job.canceled = true;
+        return;
+    };
+    if (refused) |why| {
+        job.why = why.cleanup_text();
+    } else {
+        job.retained = true;
+    }
+}
+
+fn remove_retained(job: *Job) void {
+    const saved = job.source.fields(job.branch);
+    const refused = retained.ready_to_remove(job.io, job.memory, &saved) catch {
+        job.canceled = true;
+        return;
+    };
+    if (refused) |why| {
+        job.why = why.cleanup_text();
+        return;
+    }
+    const outcome = git(job.io, job.memory, saved.wt_repo, &.{
+        "worktree", "remove", "--", saved.wt_saved_path,
+    }) catch |err| switch (err) {
         error.Canceled => {
             job.canceled = true;
             return;
         },
         else => {
-            job.why = std.mem.print(
-                &job.why_buffer,
-                Why.PENDING ++ "git did not run: {t}",
-                .{err},
-            ) catch Why.PENDING ++ "git did not run";
+            job.why = Why.PENDING ++ "git did not run";
             return;
         },
     };
-    switch (outcome) {
-        .removed => |branch_deleted| {
-            job.cleanup = .done;
-            job.why = if (branch_deleted)
-                std.mem.print(
-                    &job.why_buffer,
-                    "removed: {s} and the branch {s}",
-                    .{ job.path, job.branch },
-                ) catch "removed"
-            else
-                std.mem.print(
-                    &job.why_buffer,
-                    "removed: {s}; the branch {s} stays",
-                    .{ job.path, job.branch },
-                ) catch "removed";
-        },
-        .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.PENDING ++
-            "{s}", .{refused.text(&job.error_buffer)}) catch Why.PENDING ++ "git refused",
+    if (outcome == .failed) {
+        const refusal: Refused = .{ .git = std.mem.sliceTo(outcome.failed, '\n') };
+        job.why = std.mem.print(&job.why_buffer, Why.PENDING ++ "{s}", .{
+            refusal.text(&job.error_buffer),
+        }) catch Why.PENDING ++ "git refused";
+        return;
     }
+    const absent = retained.registry_absent(job.io, job.memory, saved.wt_repo, saved.wt_saved_path) catch {
+        job.canceled = true;
+        return;
+    };
+    if (!absent) {
+        job.why = Why.PENDING ++ "removal not verified in filesystem and Git registry";
+        return;
+    }
+    job.worktree_removed = true;
+    job.branch_removed = retained.remove_merged_branch(job.io, job.memory, &saved, job.before.id, job.base) catch false;
+    job.cleanup = .done;
+    job.why = if (job.branch_removed)
+        std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
+    else
+        std.mem.print(&job.why_buffer, "removed: {s}; the branch {s} stays", .{ job.path, job.branch }) catch "removed";
 }
 
 const testing = std.testing;
@@ -678,6 +836,8 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     cleaner.sweep(&s, 12);
     try testing.expectEqual(@as(usize, 2), inline_executor.count);
     try cleaner.finish(&s, inline_executor.tokens[1]);
+    try testing.expectEqual(@as(usize, 3), inline_executor.count);
+    try cleaner.finish(&s, inline_executor.tokens[2]);
     try testing.expectEqual(Cleanup.done, s.actor.get(index).cleanup);
     try testing.expectEqual(run_module.State.done, s.actor.get(index).state);
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, tree, .{}));
@@ -695,7 +855,7 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     // Done: no more checks.
     cleaner.kick();
     cleaner.sweep(&s, 13);
-    try testing.expectEqual(@as(usize, 2), inline_executor.count);
+    try testing.expectEqual(@as(usize, 3), inline_executor.count);
 }
 
 test "workers cleanup: a person's cleanup_resolve request row keeps or discards; a reply row answers" {

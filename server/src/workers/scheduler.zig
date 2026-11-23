@@ -139,6 +139,8 @@ pub const Options = struct {
     updated: ?UpdateSink = null,
     /// The limit plugins. Null: there is none, and nothing stops for usage.
     limit: ?limit_module.Hook = null,
+    /// The host holds this reservation until the last cleanup job returns.
+    cleaner: ?*const cleanup_module.Cleaner = null,
 };
 
 /// The most bytes the usage arena keeps between two usage events.
@@ -387,7 +389,9 @@ pub fn deinit(scheduler: *Scheduler) void {
     scheduler.* = undefined;
 }
 
-pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected };
+pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected, CleanupBusy };
+
+pub const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
 
 /// The reasons of the last start that a limit refused.
 pub fn refused(scheduler: *const Scheduler) []const u8 {
@@ -399,6 +403,16 @@ pub fn refused(scheduler: *const Scheduler) []const u8 {
 /// notice), which run before this returns. A tick first writes again the rows that did
 /// not reach project.db, and adopts the lost live rows when the check is due.
 pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
+    const changes_cleanup: ?u32 = switch (msg) {
+        .@"resume" => |value| value.run,
+        .cleanup_decide => |decision| decision.run,
+        else => null,
+    };
+    if (changes_cleanup) |index| {
+        if (scheduler.options.cleaner) |cleaner| {
+            if (cleaner.reserves(index)) return error.CleanupBusy;
+        }
+    }
     if (msg == .tick) {
         scheduler.save_unsaved();
         scheduler.adopt_due();
@@ -1008,6 +1022,27 @@ pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {
     if (scheduler.actor.find(id)) |index| return index;
     _ = try scheduler.adopt();
     return scheduler.actor.find(id);
+}
+
+/// An explicit resume can find an ended run after its retained checkout was removed.
+/// A tick does not adopt these rows or start them on its own.
+pub fn find_for_resume(scheduler: *Scheduler, id: []const u8) Error!?u32 {
+    if (try scheduler.find_or_adopt(id)) |index| return index;
+    var row = try scheduler.db.prepare(
+        "SELECT data FROM run WHERE id = ?1 AND state IN ('done','failed','cancelled','died') " ++
+            "AND json_extract(data, '$.cleanup') <> 'deleted' " ++
+            "AND (json_extract(data, '$.wt_ref') <> '' OR " ++
+            "json_extract(data, '$.wt_saved_path') <> '' OR json_extract(data, '$.wt_restoring') = 1)",
+    );
+    defer row.finalize();
+    try row.bind_text(1, id);
+    if (!try row.step()) return null;
+    if (scheduler.actor.entries.items.len >= actor_module.RUNS_MAX) return error.RunsFull;
+    var run = try Run.decode(scheduler.gpa, row.column_text(0));
+    errdefer run.deinit(scheduler.gpa);
+    const index: u32 = @intCast(scheduler.actor.entries.items.len);
+    try scheduler.actor.entries.append(scheduler.gpa, .{ .run = run });
+    return index;
 }
 
 /// Adopts each live row (`queued`, `running`, `sleeping`) that no entry holds: an entry

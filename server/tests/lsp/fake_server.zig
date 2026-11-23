@@ -6,10 +6,25 @@
 //! - `hang` answers `initialize` and nothing after it;
 //! - `settle` serves, and publishes a second diagnostic 100 ms after the first;
 //! - `pull` serves as a pull server: `textDocument/diagnostic` answers, nothing is published;
-//! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes.
+//! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes;
+//! - `reject_init` answers `initialize` with an error;
+//! - `close_after_init` sends a successful `initialize` reply and exits.
 const std = @import("std");
 
-const Mode = enum { serve, crash, hang, settle, pull, pull_fail, drop_open, end_on_open, block_write, slow_reply };
+const Mode = enum {
+    serve,
+    crash,
+    hang,
+    settle,
+    pull,
+    pull_fail,
+    drop_open,
+    end_on_open,
+    block_write,
+    slow_reply,
+    reject_init,
+    close_after_init,
+};
 
 const MESSAGES_MAX: u32 = 100_000;
 const HEADER_LINES_MAX: u32 = 16;
@@ -57,12 +72,21 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (std.mem.eql(u8, method, "initialize")) {
+            if (mode == .reject_init) {
+                try send(arena, out, try arena.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32002,\"message\":\"fixture failure\"}}}}",
+                    .{std.json.fmt(id.?, .{})},
+                ));
+                continue;
+            }
             try root_uri.appendSlice(init.gpa, params.object.get("rootUri").?.string);
             const options = params.object.get("initializationOptions") orelse .null;
             try init_options.appendSlice(
                 init.gpa,
                 try std.json.Stringify.valueAlloc(arena, options, .{}),
             );
+            if (mode == .close_after_init)
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "init-response", .data = "" });
             const pull = mode == .pull or mode == .pull_fail;
             try reply(arena, out, id.?, if (pull)
                 "{\"capabilities\":{\"definitionProvider\":true,\"diagnosticProvider\":{\"interF" ++
@@ -72,6 +96,7 @@ pub fn main(init: std.process.Init) !u8 {
                 "{\"capabilities\":{\"definitionProvider\":true,\"referencesProvider\":true," ++
                     "\"hoverProvider\":true,\"documentSymbolProvider\":true}," ++
                     "\"serverInfo\":{\"name\":\"fake\"}}");
+            if (mode == .close_after_init) return 0;
             continue;
         }
         if (std.mem.eql(
@@ -102,7 +127,7 @@ pub fn main(init: std.process.Init) !u8 {
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply => {},
+            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open, .block_write, .slow_reply, .reject_init, .close_after_init => {},
         }
         if (mode == .slow_reply and std.mem.eql(u8, method, "workspace/symbol")) {
             try io.sleep(.fromMilliseconds(800), .awake);

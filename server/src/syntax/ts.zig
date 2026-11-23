@@ -117,6 +117,12 @@ pub extern fn ts_node_is_null(self: Node) bool;
 pub extern fn ts_node_is_named(self: Node) bool;
 pub extern fn ts_node_parent(self: Node) Node;
 pub extern fn ts_node_child_count(self: Node) u32;
+pub extern fn ts_node_child(self: Node, child_index: u32) Node;
+pub extern fn ts_node_child_by_field_name(
+    self: Node,
+    field_name: [*]const u8,
+    length: u32,
+) Node;
 pub extern fn ts_node_named_child_count(self: Node) u32;
 pub extern fn ts_node_named_child(self: Node, child_index: u32) Node;
 pub extern fn ts_node_prev_sibling(self: Node) Node;

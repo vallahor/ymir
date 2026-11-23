@@ -61,7 +61,9 @@ const DOC_COMMENT_LINES_MAX: u32 = 8;
 const WORKSPACE_SYMBOLS_MAX: u32 = 50;
 const PROBE_ENTRIES_MAX: u32 = 2048;
 const PROBE_DEPTH_MAX: u32 = 2;
+const PREFERENCES_MAX: u32 = 1024;
 const WORKSPACE_SYMBOL_METHOD = "workspace/symbol";
+const FALLBACK_PATH_BYTES_MAX: u32 = 512;
 const FOLDER_ENTRIES_MAX: u32 = 2048;
 const SymbolView = enum { document, folder_member, symbol_home };
 /// Hover text kept.
@@ -77,8 +79,6 @@ const ROOT_DEPTH_MAX: u32 = 64;
 const SYMBOL_DEPTH_MAX: u32 = 32;
 const READ_CHUNK: u32 = 64 * 1024;
 /// After a read error, the wait for the server's end, to name it.
-const END_WAIT_MS: u32 = 1000;
-
 /// The request kinds of `lsp{}`.
 pub const Kind = enum { definition, references, hover, symbols, diagnostics };
 
@@ -177,6 +177,8 @@ pub const Answer = struct {
     outcome: Outcome = .answered,
     /// Unavailable: why no server answers, in a few words.
     reason: []const u8 = "",
+    /// The file to suggest for syntax-only navigation, on eligible server failures only.
+    fallback_path: []const u8 = "",
 };
 
 pub const Options = struct {
@@ -250,6 +252,8 @@ const Broken = error{ Closed, Timeout, WriteTimeout, BadMessage, NonJson, Missin
 pub const Client = struct {
     options: Options,
     sessions: std.ArrayList(Session) = .empty,
+    // The client belongs to one session; keep copies across calls and settings reloads.
+    preferences: std.array_hash_map.String([]const u8) = .empty,
     mutex: Io.Mutex = .init,
 
     pub fn init(options: Options) Client {
@@ -263,7 +267,13 @@ pub const Client = struct {
             client.options.servers.free(session.id);
             session.deinit(client.options.gpa);
         }
-        client.sessions.deinit(client.options.gpa);
+        const gpa = client.options.gpa;
+        client.sessions.deinit(gpa);
+        for (client.preferences.keys(), client.preferences.values()) |extension, server| {
+            gpa.free(extension);
+            gpa.free(server);
+        }
+        client.preferences.deinit(gpa);
         client.* = undefined;
     }
 
@@ -344,46 +354,22 @@ pub const Client = struct {
             ),
             else => return fail(arena, "lsp: cannot read {s}: {t}", .{ request.path, err }),
         };
-        const probe = search: {
-            if (absolute.len == 0) {
-                const inferred = try client.infer_workspace_server(arena, table) orelse
-                    return no_workspace_server();
-                if (request.server.len == 0) break :search inferred;
-            }
-            if (request.server.len > 0) switch (try client.explicit_probe(arena, table, absolute, request.server)) {
-                .probe => |selected| break :search selected,
-                .refused => |answer| return answer,
-            };
-            const config = switch (try config_module.of_path(arena, table, absolute)) {
-                .missing => |why| {
-                    if (data) |source| return client.fallback(arena, request, absolute, source, why);
-                    return client.no_file(arena, absolute);
-                },
-                .config => |config| config,
-            };
-            const program = try client.find_program(arena, config) orelse {
-                if (data) |source| return client.fallback(arena, request, absolute, source, try arena.print(
-                    "the language server {s} is not installed ({s} is not on PATH)",
-                    .{ config.server, config.command[0] },
-                ));
-                return client.no_file(arena, absolute);
-            };
-            break :search Probe{ .config = config, .program = program, .priority = 0 };
+        const path = if (absolute.len > 0) absolute else try client.infer_workspace_path(arena, table) orelse return no_workspace_server();
+        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+            .probe => |selected| selected,
+            .refused => |answer| return answer,
+            .missing => |absence| {
+                if (data == null and absolute.len > 0) return client.no_file(arena, absolute);
+                return client.unavailable(arena, table, request, path, data, absence);
+            },
         };
         const config = probe.config;
-        const root = if (absolute.len == 0) client.options.workspace else try root_of(
-            arena,
-            client.options.io,
-            client.options.workspace,
-            absolute,
-            config.markers,
-        );
         var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             config,
             probe.program,
-            root,
+            probe.root,
             deadline,
             &notes,
         ) orelse {
@@ -399,6 +385,10 @@ pub const Client = struct {
                 .failed = true,
                 .outcome = .startup,
                 .reason = if (request.kind == .diagnostics) notes.reason else "",
+                .fallback_path = if (request.kind != .diagnostics and !notes.timed_out)
+                    try client.fallback_file(arena, absolute)
+                else
+                    "",
             };
         };
         const position = if (is_positional(request.kind) and data != null)
@@ -446,7 +436,10 @@ pub const Client = struct {
     ) (Allocator.Error || Broken)!Answer {
         if (data) |source| {
             const uri = try uri_of(arena, absolute);
-            _ = try client.sync(arena, index, config.language, uri, source, navigation_deadline);
+            _ = client.sync(arena, index, config.language, uri, source, navigation_deadline) catch |err| switch (err) {
+                error.Closed => return client.sync_failed(arena, index, config.server, request.path),
+                else => |other| return other,
+            };
         }
         const name = last_part(request.symbol);
         const params = try arena.print("{{\"query\":{f}}}", .{json_string(name)});
@@ -471,9 +464,11 @@ pub const Client = struct {
             const path = client.shown_path(home.path);
             var next = request;
             next.path = path;
+            next.server = ""; // The target file uses its own extension preference.
             next.line = home.line;
             next.column = 0;
             var answer = try client.ask_file(arena, table, next, home.path, .symbol_home, navigation_deadline);
+            answer.fallback_path = "";
             const from = if (request.path.len == 0) "found by name" else try arena.print("not in {s}", .{request.path});
             answer.text = try arena.print("({s} is in {s}:{d}, {s})\n{s}", .{
                 request.symbol, path, home.line, from, answer.text,
@@ -648,40 +643,21 @@ pub const Client = struct {
         const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
         if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
         const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
-        const probe = probe: {
-            if (use_workspace) {
-                const inferred = try client.infer_workspace_server(arena, table) orelse
-                    return no_workspace_server();
-                if (request.server.len == 0) break :probe inferred;
-            }
-            if (request.server.len > 0) switch (try client.explicit_probe(arena, table, absolute, request.server)) {
-                .probe => |selected| break :probe selected,
-                .refused => |answer| return answer,
-            };
-            const config = switch (try config_module.of_path(arena, table, absolute)) {
-                .missing => |why| return fail(arena, "lsp: {s}", .{why}),
-                .config => |config| config,
-            };
-            const program = try client.find_program(arena, config) orelse
-                return fail(arena, "lsp: the language server {s} is not installed ({s} is not on PATH)", .{
-                    config.server, config.command[0],
-                });
-            break :probe Probe{ .config = config, .program = program, .priority = 0 };
+        const path = if (use_workspace)
+            try client.infer_workspace_path(arena, table) orelse return no_workspace_server()
+        else
+            absolute;
+        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+            .probe => |selected| selected,
+            .refused => |answer| return answer,
+            .missing => |absence| return client.unavailable(arena, table, request, path, null, absence),
         };
-        const workspace = client.options.workspace;
-        const root = if (use_workspace) workspace else try root_of(
-            arena,
-            client.options.io,
-            workspace,
-            absolute,
-            probe.config.markers,
-        );
         var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             probe.config,
             probe.program,
-            root,
+            probe.root,
             navigation_deadline,
             &notes,
         ) orelse return .{ .text = notes.text.items, .failed = true, .outcome = .startup };
@@ -714,16 +690,151 @@ pub const Client = struct {
         return answer;
     }
 
-    const Probe = struct { config: config_module.Config, program: []const u8, priority: usize };
+    const Probe = struct { config: config_module.Config, program: []const u8, root: []const u8 };
 
-    const ExplicitProbe = union(enum) {
+    const AbsentCandidate = struct { server: []const u8, detail: []const u8 };
+
+    const Absence = struct {
+        missing: std.ArrayList(AbsentCandidate) = .empty,
+        skipped: std.ArrayList(AbsentCandidate) = .empty,
+    };
+
+    const Selection = union(enum) {
         probe: Probe,
         refused: Answer,
+        missing: Absence,
 
-        fn refuse(message: []const u8) ExplicitProbe {
+        fn refuse(message: []const u8) Selection {
             return .{ .refused = .{ .text = message, .failed = true } };
         }
     };
+
+    fn select_probe(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+        want: []const u8,
+    ) Allocator.Error!Selection {
+        if (want.len > 0) return client.explicit_probe(arena, table, path, want);
+        const workspace = client.options.workspace;
+        const io = client.options.io;
+        const extension = std.fs.path.extension(path);
+        const preferred = client.preferences.get(extension) orelse "";
+        var best: ?Probe = null;
+        var nearest: usize = 0;
+        var tied: std.ArrayList([]const u8) = .empty;
+        var absence: Absence = .{};
+        for (try config_module.candidates(arena, table, path)) |candidate| {
+            const config = candidate.config;
+            if (skipped_folder(workspace, path, config.skip)) |folder| {
+                try absence.skipped.append(arena, .{ .server = config.server, .detail = folder });
+                continue;
+            }
+            const program = try client.find_program(arena, config) orelse {
+                try absence.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
+                continue;
+            };
+            const marker = try marked_root(arena, io, workspace, path, config.markers);
+            const probe: Probe = .{ .config = config, .program = program, .root = marker orelse workspace };
+            if (std.mem.eql(u8, config.server, preferred)) return .{ .probe = probe };
+            // All roots are ancestors of the same path. No marker ranks below any marker.
+            const marker_rank = if (marker) |dir| dir.len else 0;
+            if (best == null or marker_rank > nearest) {
+                best = probe;
+                nearest = marker_rank;
+                tied.clearRetainingCapacity();
+            }
+            if (marker_rank == nearest) try tied.append(arena, config.server);
+        }
+        if (best) |probe| {
+            if (tied.items.len == 1) return .{ .probe = probe };
+            return .refuse(try arena.print(
+                "lsp: {d} servers take {s} with equally near root markers: {s}. " ++
+                    "Name one: lsp{{..., server={f}}} (kept for *{s} this session), " ++
+                    "or set \"enabled\": false for the other in {s}.",
+                .{ tied.items.len, std.fs.path.basename(path), try std.mem.join(arena, ", ", tied.items), json_string(tied.items[0]), extension, try client.user_checks_path(arena) },
+            ));
+        }
+        return .{ .missing = absence };
+    }
+
+    fn skipped_folder(workspace: []const u8, path: []const u8, skip: []const []const u8) ?[]const u8 {
+        if (skip.len == 0) return null;
+        assert(inside(path, workspace));
+        const relative = path[workspace.len..];
+        const parent = std.fs.path.dirname(relative) orelse return null;
+        var parts = std.mem.tokenizeAny(u8, parent, if (IS_WINDOWS) "/\\" else "/");
+        while (parts.next()) |part| {
+            for (skip) |folder| {
+                if (std.mem.eql(u8, part, folder)) return part;
+            }
+        }
+        return null;
+    }
+
+    fn unavailable(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        path: []const u8,
+        source: ?[]const u8,
+        absence: Absence,
+    ) Allocator.Error!Answer {
+        const miss = try client.no_installed_text(arena, path, absence);
+        // Keep the short detail used by the semantic receiver for a single missing program.
+        const reason = if (absence.missing.items.len == 1 and absence.skipped.items.len == 0)
+            try arena.print("the language server {s} is not installed ({s} is not on PATH)", .{
+                absence.missing.items[0].server, absence.missing.items[0].detail,
+            })
+        else if (miss.len > 0)
+            miss["lsp: ".len..]
+        else
+            "";
+        if (source) |data| {
+            if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
+                if (try outline_fallback(arena, request, path, client.shown_path(path), data, reason)) |answer|
+                    return answer;
+            }
+        }
+        const message = if (miss.len > 0) miss else try arena.print(
+            "lsp: no language server for {s} (servers: {s}; Settings → Code checks, {s}). " ++
+                "grep pattern=<name> path={s} finds names.",
+            .{
+                std.fs.path.basename(path),
+                try config_module.server_list(arena, client.options.io, client.options.path_env, table),
+                try client.user_checks_path(arena),
+                if (request.path.len > 0) request.path else ".",
+            },
+        );
+        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = reason };
+    }
+
+    fn no_installed_text(client: *Client, arena: Allocator, path: []const u8, absence: Absence) Allocator.Error![]const u8 {
+        const missing = absence.missing.items;
+        const skipped = absence.skipped.items;
+        if (missing.len == 0 and skipped.len == 0) return "";
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "lsp: no language server for {s}:", .{std.fs.path.basename(path)});
+        for (missing, 0..) |entry, index| {
+            try out.print(arena, "{s} {s} ({s} not found on PATH)", .{
+                if (index == 0) "" else ",", entry.server, entry.detail,
+            });
+        }
+        for (skipped, 0..) |entry, index| {
+            try out.print(arena, "{s} {s} skips {s}/", .{
+                if (index == 0 and missing.len == 0) "" else ",", entry.server, entry.detail,
+            });
+        }
+        try out.print(
+            arena,
+            ". Install one, or add another in {s}: {{\"servers\": [{{\"id\": \"<name>\", " ++
+                "\"include\": [\"*{s}\"], \"command\": [\"<program>\"]}}]}}.",
+            .{ try client.user_checks_path(arena), std.fs.path.extension(path) },
+        );
+        return out.items;
+    }
 
     fn explicit_probe(
         client: *Client,
@@ -731,7 +842,7 @@ pub const Client = struct {
         table: *const languages.Table,
         path: []const u8,
         server: []const u8,
-    ) Allocator.Error!ExplicitProbe {
+    ) Allocator.Error!Selection {
         const config = switch (try config_module.of_server(arena, table, path, server)) {
             .config => |config| config,
             .disabled => return .refuse(try arena.print(
@@ -747,7 +858,35 @@ pub const Client = struct {
             "lsp: server {f} is not installed ({s} not found on PATH)",
             .{ json_string(server), config.command[0] },
         ));
-        return .{ .probe = .{ .config = config, .program = program, .priority = 0 } };
+        const root = try root_of(arena, client.options.io, client.options.workspace, path, config.markers);
+        try client.remember_server(std.fs.path.extension(path), config.server);
+        return .{ .probe = .{ .config = config, .program = program, .root = root } };
+    }
+
+    fn remember_server(client: *Client, extension: []const u8, server: []const u8) Allocator.Error!void {
+        if (extension.len == 0) return;
+        const gpa = client.options.gpa;
+        const preferences = &client.preferences;
+        if (preferences.getPtr(extension)) |saved| {
+            if (std.mem.eql(u8, saved.*, server)) return;
+            const replacement = try gpa.dupe(u8, server);
+            gpa.free(saved.*);
+            saved.* = replacement;
+            return;
+        }
+        const key = try gpa.dupe(u8, extension);
+        errdefer gpa.free(key);
+        const value = try gpa.dupe(u8, server);
+        errdefer gpa.free(value);
+        if (preferences.count() == PREFERENCES_MAX) {
+            // Bound storage even when explicit calls name files with arbitrary extensions.
+            const oldest_key = preferences.keys()[0];
+            const oldest_server = preferences.values()[0];
+            preferences.orderedRemoveAt(0);
+            gpa.free(oldest_key);
+            gpa.free(oldest_server);
+        } else try preferences.ensureUnusedCapacity(gpa, 1);
+        preferences.putAssumeCapacity(key, value);
     }
 
     fn user_checks_path(client: *Client, arena: Allocator) Allocator.Error![]const u8 {
@@ -760,9 +899,12 @@ pub const Client = struct {
         return arena.print("{s}/.ymir/checks.json", .{home});
     }
 
-    fn infer_workspace_server(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?Probe {
+    fn infer_workspace_path(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?[]const u8 {
         var count: u32 = 0;
-        return client.workspace_probe(arena, table, client.options.workspace, 0, &count);
+        const workspace = client.options.workspace;
+        const sample = try client.workspace_probe(arena, table, workspace, 0, &count) orelse return null;
+        // A workspace search ranks root markers from the workspace, not the sampled subfolder.
+        return try std.fs.path.join(arena, &.{ workspace, sample.name });
     }
 
     fn no_workspace_server() Answer {
@@ -773,7 +915,9 @@ pub const Client = struct {
         return config_module.find_program(arena, client.options.io, client.options.path_env, config.command[0]);
     }
 
-    /// Choose the first installed server in table order that reads a project file.
+    const WorkspaceProbe = struct { name: []const u8, priority: usize };
+
+    /// Find a file name read by the first installed server in table order.
     fn workspace_probe(
         client: *Client,
         arena: Allocator,
@@ -781,38 +925,36 @@ pub const Client = struct {
         folder: []const u8,
         depth: u32,
         count: *u32,
-    ) Allocator.Error!?Probe {
+    ) Allocator.Error!?WorkspaceProbe {
         assert(depth <= PROBE_DEPTH_MAX);
         const io = client.options.io;
         var dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true, .follow_symlinks = false }) catch return null;
         defer dir.close(io);
         var it = dir.iterate();
-        var best: ?Probe = null;
+        var best: ?WorkspaceProbe = null;
         while (count.* < PROBE_ENTRIES_MAX) {
             const item = (it.next(io) catch break) orelse break;
             count.* += 1;
             if (std.mem.startsWith(u8, item.name, ".")) continue;
-            const found: Probe = switch (item.kind) {
+            const found: WorkspaceProbe = switch (item.kind) {
                 .directory => child: {
                     if (depth == PROBE_DEPTH_MAX) continue;
                     const path = try std.fs.path.join(arena, &.{ folder, item.name });
                     break :child try client.workspace_probe(arena, table, path, depth + 1, count) orelse continue;
                 },
                 .file => file: {
-                    const entry = try config_module.entry_of_path(arena, table, item.name) orelse continue;
-                    const priority = @divExact(
-                        @intFromPtr(entry) - @intFromPtr(table.entries.ptr),
-                        @sizeOf(languages.Entry),
-                    );
-                    if (best) |current| {
-                        if (priority >= current.priority) continue;
+                    for (try config_module.candidates(arena, table, item.name)) |candidate| {
+                        if (best) |current| {
+                            if (candidate.priority >= current.priority) break;
+                        }
+                        if (try client.find_program(arena, candidate.config) == null) continue;
+                        const name = if (candidate.suffix.len > 0)
+                            try arena.print("x{s}", .{candidate.suffix})
+                        else
+                            try arena.dupe(u8, item.name);
+                        break :file .{ .name = name, .priority = candidate.priority };
                     }
-                    const config = switch (try config_module.of_entry(arena, table, entry)) {
-                        .missing => continue,
-                        .config => |config| config,
-                    };
-                    const program = try client.find_program(arena, config) orelse continue;
-                    break :file .{ .config = config, .program = program, .priority = priority };
+                    continue;
                 },
                 else => continue,
             };
@@ -833,7 +975,11 @@ pub const Client = struct {
         return absolute;
     }
 
-    const StartupNotes = struct { text: std.ArrayList(u8) = .empty, reason: []const u8 = "" };
+    const StartupNotes = struct {
+        text: std.ArrayList(u8) = .empty,
+        reason: []const u8 = "",
+        timed_out: bool = false,
+    };
 
     /// The session of (server, root), started and initialized when there is none. Null: it
     /// did not start; `notes` says why. A server that ended since the last call adds a line.
@@ -868,6 +1014,24 @@ pub const Client = struct {
         const launched = servers.launch(argv, root);
         const started = switch (launched) {
             .failure => |failure| {
+                switch (failure) {
+                    .socket => |step| {
+                        notes.reason = switch (step) {
+                            .create => "pipe failed",
+                            .nonblocking => "cannot make language server stdin nonblocking",
+                        };
+                    },
+                    .start => |status| {
+                        if (posix_status_name(status.code)) |name| {
+                            notes.reason = try arena.print("cannot start {s}: E{s}", .{ config.command[0], name });
+                        }
+                    },
+                    else => {},
+                }
+                if (notes.reason.len > 0) {
+                    try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+                    return null;
+                }
                 const detail: FailureText = .{ .failure = failure };
                 notes.reason = try arena.print("cannot start {s}: {f}", .{ config.command[0], detail });
                 try notes.text.print(arena, "lsp: {s} did not start: {f}\n", .{ config.server, detail });
@@ -896,9 +1060,10 @@ pub const Client = struct {
             },
         );
         const index = client.sessions.items.len - 1;
-        client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
+        const initialized = client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |broken_err| {
+                notes.timed_out = broken_outcome(broken_err) == .timeout;
                 const line = try client.broken(arena, index, broken_err, "initialize", client.options.init_ns);
                 if (try request_failure(arena, broken_err, "initialize", client.options.init_ns)) |cause|
                     notes.reason = try arena.print("{s} did not start: {s}", .{ config.server, cause });
@@ -906,8 +1071,31 @@ pub const Client = struct {
                 return null;
             },
         };
-        return index;
+        switch (initialized) {
+            .accepted => return index,
+            .rejected => |message| {
+                client.drop(index);
+                notes.reason = try arena.print("{s} did not start: initialize: {s}", .{ config.server, message });
+            },
+            .input_closed, .notify_failed => {
+                if (initialized == .notify_failed) notes.timed_out = initialized.notify_failed;
+                client.drop(index);
+                notes.reason = if (initialized == .input_closed)
+                    "the server ended (cannot send initialized notification)"
+                else
+                    "cannot send initialized notification";
+            },
+        }
+        try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+        return null;
     }
+
+    const Initialize = union(enum) {
+        accepted,
+        rejected: []const u8,
+        input_closed,
+        notify_failed: bool,
+    };
 
     fn initialize(
         client: *Client,
@@ -915,7 +1103,7 @@ pub const Client = struct {
         index: usize,
         config: config_module.Config,
         deadline: u64,
-    ) (Allocator.Error || Broken)!void {
+    ) (Allocator.Error || Broken)!Initialize {
         const session = &client.sessions.items[index];
         const root_uri = try uri_of(arena, session.root);
         const params = try arena.print(
@@ -927,7 +1115,10 @@ pub const Client = struct {
             json_string(std.fs.path.basename(session.root)),
             config.init_json,
         });
-        const result = try client.call(arena, index, "initialize", params, deadline, client.options.init_ns);
+        const result = switch (try client.call_reply(arena, index, "initialize", params, deadline, client.options.init_ns)) {
+            .result => |value| value,
+            .rejected => |message| return .{ .rejected = message },
+        };
         if (field(result, "capabilities")) |capabilities| {
             if (field(capabilities, "diagnosticProvider")) |provider|
                 client.sessions.items[index].pull = switch (provider) {
@@ -936,7 +1127,12 @@ pub const Client = struct {
                     else => true,
                 };
         }
-        try client.notify(arena, index, "initialized", "{}", deadline);
+        client.notify(arena, index, "initialized", "{}", deadline) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Closed => .input_closed,
+            else => |broken_err| .{ .notify_failed = broken_outcome(broken_err) == .timeout },
+        };
+        return .accepted;
     }
 
     /// Sends the file (open or changed), then asks the request's question.
@@ -959,7 +1155,10 @@ pub const Client = struct {
         }
         if (client.sessions.items[index].repair_definitions and request.kind == .definition)
             try client.refresh_definitions(index, config.language, uri, navigation_deadline);
-        _ = try client.sync(arena, index, config.language, uri, data, navigation_deadline);
+        _ = client.sync(arena, index, config.language, uri, data, navigation_deadline) catch |err| switch (err) {
+            error.Closed => return client.sync_failed(arena, index, config.server, request.path),
+            else => |other| return other,
+        };
         const shown = client.shown_path(absolute);
         var rows: Rows = .{ .client = client, .arena = arena };
         try rows.files.append(
@@ -974,17 +1173,10 @@ pub const Client = struct {
                     .{json_string(uri)},
                 );
                 const method = METHODS.get(.symbols);
-                const reply = try client.call_reply(
-                    arena,
-                    index,
-                    method,
-                    params,
-                    navigation_deadline,
-                    client.options.request_ns,
-                );
+                const reply = try client.navigation_reply(arena, index, method, params, absolute, navigation_deadline);
                 return switch (reply) {
                     .result => |value| rows.symbols(shown, request.path, value, view),
-                    .rejected => |message| rpc_rejected(arena, method, message),
+                    .failure => |answer| answer,
                 };
             },
             .definition, .references, .hover => {
@@ -999,17 +1191,10 @@ pub const Client = struct {
                     .{ json_string(uri), position.line, position.character, context },
                 );
                 const method = METHODS.get(request.kind);
-                const reply = try client.call_reply(
-                    arena,
-                    index,
-                    method,
-                    params,
-                    navigation_deadline,
-                    client.options.request_ns,
-                );
+                const reply = try client.navigation_reply(arena, index, method, params, absolute, navigation_deadline);
                 const result = switch (reply) {
                     .result => |value| value,
-                    .rejected => |message| return rpc_rejected(arena, method, message),
+                    .failure => |answer| return answer,
                 };
                 if (request.kind == .hover) {
                     return client.hover_answer(arena, index, .{
@@ -1023,6 +1208,72 @@ pub const Client = struct {
                 return rows.navigation(result, request, config.server, position.line, index, navigation_deadline);
             },
         }
+    }
+
+    const NavigationReply = union(enum) { result: JsonValue, failure: Answer };
+
+    fn navigation_reply(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        absolute: []const u8,
+        deadline: u64,
+    ) Allocator.Error!NavigationReply {
+        const wait_ns = client.options.request_ns;
+        const reply = client.call_reply(arena, index, method, params, deadline, wait_ns) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |broken_err| {
+                const line = try client.broken(arena, index, broken_err, method, wait_ns);
+                const outcome = broken_outcome(broken_err);
+                return .{ .failure = .{
+                    .text = line,
+                    .failed = true,
+                    .outcome = outcome,
+                    .fallback_path = if (outcome == .failed) try client.fallback_file(arena, absolute) else "",
+                } };
+            },
+        };
+        switch (reply) {
+            .result => |value| return .{ .result = value },
+            .rejected => |message| {
+                var answer = try rpc_rejected(arena, method, message);
+                answer.fallback_path = try client.fallback_file(arena, absolute);
+                return .{ .failure = answer };
+            },
+        }
+    }
+
+    fn fallback_file(client: *const Client, arena: Allocator, absolute: []const u8) Allocator.Error![]const u8 {
+        if (absolute.len == 0) return "";
+        const io = client.options.io;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, absolute, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+        if (real.len > FALLBACK_PATH_BYTES_MAX) return "";
+        const info = Io.Dir.cwd().statFile(io, real, .{}) catch return "";
+        return if (info.kind == .file) real else "";
+    }
+
+    fn sync_failed(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        server: []const u8,
+        path: []const u8,
+    ) Allocator.Error!Answer {
+        client.drop(index);
+        return .{
+            .text = try arena.print(
+                "lsp: {s} did not take {s} (the server stopped or is busy; it restarts on the next call). " ++
+                    "read path={s} works meanwhile.",
+                .{ server, path, path },
+            ),
+            .failed = true,
+            .outcome = .failed,
+        };
     }
 
     fn diagnostic_answer(
@@ -1553,20 +1804,13 @@ pub const Client = struct {
         method: []const u8,
         wait_ns: u64,
     ) Allocator.Error![]const u8 {
-        const session = &client.sessions.items[index];
-        const server = try arena.dupe(u8, session.server);
+        const server = client.sessions.items[index].server;
         const line = switch (err) {
             error.Timeout => try arena.print("lsp: {s}: no answer in {d} s", .{
                 method, @divFloor(wait_ns, std.time.ns_per_s),
             }),
             error.WriteTimeout => "lsp: language server write deadline reached",
-            error.Closed => blk: {
-                const end = client.end_of(session.id);
-                break :blk try arena.print(
-                    "lsp: {s} ended during {s} ({f}); the next call starts a fresh server.\n",
-                    .{ server, method, EndText{ .end = end } },
-                );
-            },
+            error.Closed => "lsp: the server ended",
             error.NonJson => "lsp: a reply that is not JSON",
             error.MissingResult => "lsp: a reply without a result or error",
             error.BadMessage => try arena.print("lsp: {s} sent a message that is not valid " ++
@@ -1577,14 +1821,6 @@ pub const Client = struct {
         };
         client.drop(index);
         return line;
-    }
-
-    /// The end of a server whose output closed, after a short wait for its exit.
-    fn end_of(client: *Client, id: ServerId) ?End {
-        return client.options.servers.wait_end(id, .{ .duration = .{
-            .raw = .fromMilliseconds(END_WAIT_MS),
-            .clock = .awake,
-        } });
     }
 
     fn drop(client: *Client, index: usize) void {
@@ -1799,6 +2035,12 @@ const EndText = struct {
     }
 };
 
+fn posix_status_name(code: u32) ?[]const u8 {
+    if (IS_WINDOWS or code == 0 or code > std.math.maxInt(u16)) return null;
+    const status: std.c.E = @fromBackingInt(@as(u16, @intCast(code)));
+    return std.enums.tagName(std.c.E, status);
+}
+
 const FailureText = struct {
     failure: Servers.Failure,
 
@@ -1811,6 +2053,7 @@ const FailureText = struct {
                 var it = missing.iterator();
                 while (it.next()) |capability| try w.print(" {t}", .{capability});
             },
+            .socket => unreachable, // The caller reports the setup step directly.
             .start => |failure| try w.print("{t} (code {d})", .{ failure.reason, failure.code }),
         }
     }
@@ -1860,7 +2103,18 @@ pub fn root_of(
     file: []const u8,
     markers: []const []const u8,
 ) Allocator.Error![]const u8 {
-    var folder = std.fs.path.dirname(file) orelse return workspace;
+    return try marked_root(arena, io, workspace, file, markers) orelse workspace;
+}
+
+fn marked_root(
+    arena: Allocator,
+    io: Io,
+    workspace: []const u8,
+    file: []const u8,
+    markers: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    if (markers.len == 0) return null;
+    var folder = std.fs.path.dirname(file) orelse return null;
     var depth: u32 = 0;
     while (depth < ROOT_DEPTH_MAX and inside(folder, workspace)) : (depth += 1) {
         for (markers) |marker| {
@@ -1872,7 +2126,7 @@ pub fn root_of(
         if (folder.len <= workspace.len) break;
         folder = std.fs.path.dirname(folder) orelse break;
     }
-    return workspace;
+    return null;
 }
 
 const Position = definition_snapshot.Position;

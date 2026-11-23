@@ -488,10 +488,16 @@ pub const Reader = struct {
         context: *anyopaque,
         arena: Allocator,
         args_json: []const u8,
+        source_left: *u32,
     ) Allocator.Error!Read,
 
-    pub fn read(reader: Reader, arena: Allocator, args_json: []const u8) Allocator.Error!Read {
-        return reader.read_fn(reader.context, arena, args_json);
+    pub fn read(
+        reader: Reader,
+        arena: Allocator,
+        args_json: []const u8,
+        source_left: *u32,
+    ) Allocator.Error!Read {
+        return reader.read_fn(reader.context, arena, args_json, source_left);
     }
 };
 
@@ -510,6 +516,7 @@ const Budget = struct {
     count: u32 = 0,
     repo: u32 = 0,
     inline_left: usize = INLINE_BYTES_MAX,
+    source_left: u32 = 4 * @import("../harness/read_defs.zig").EAGER_FILE_BYTES_MAX,
 };
 
 fn expand_into(
@@ -615,7 +622,7 @@ fn expand_one(
             "repository search budget exhausted; source not supplied",
         );
     }
-    const read = try reader.read(arena, args);
+    const read = try reader.read(arena, args, &budget.source_left);
     if (read.failed) return read_failure(arena, w, original, read.text, read, null, names.items, kinds.items);
     const diagnostic = try read_diagnostic(arena, read);
     // An invalid or unavailable outline cannot establish a declaration's location.
@@ -1024,7 +1031,12 @@ const Fixture = struct {
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 
-    fn read_fn(context: *anyopaque, arena: Allocator, args_json: []const u8) Allocator.Error!Read {
+    fn read_fn(
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+        _: *u32,
+    ) Allocator.Error!Read {
         const fixture: *Fixture = @ptrCast(@alignCast(context));
         fixture.reads += 1;
         if (fixture.refusal) |why| return .{ .text = why, .failed = true };

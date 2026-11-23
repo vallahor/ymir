@@ -83,6 +83,17 @@ pub fn run_load(db: Db, gpa: std.mem.Allocator, live_only: bool) Error![]Run {
     return runs_read(&statement, gpa);
 }
 
+/// Rows that can own or be using a worktree. One extra row lets cleanup detect truncation.
+pub fn run_cleanup_owners(db: Db, arena: std.mem.Allocator) Error![]Run {
+    var statement = try db.prepare(
+        \\SELECT data FROM run WHERE state IN ('queued', 'running', 'sleeping')
+        \\ OR coalesce(json_extract(data, '$.wt_path'), '') != '' LIMIT ?1
+    );
+    defer statement.finalize();
+    try statement.bind_int(1, ROWS_MAX + 1);
+    return runs_read(&statement, arena);
+}
+
 /// The ended runs whose end notice a risk review holds: done, not told, with a review that
 /// runs or that ended before the host stopped (it had not released the notice yet). In
 /// creation order, at most `ROWS_MAX`; owned by `gpa`, as the runs of `run_load`.

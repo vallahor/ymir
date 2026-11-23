@@ -20,6 +20,8 @@ const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
 const actor_module = @import("actor.zig");
 const Pool = @import("../loop/pool.zig");
+const restore = @import("restore.zig");
+const retained = @import("retained_tree.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
@@ -108,11 +110,42 @@ const Job = struct {
     notice: []const u8 = "",
     /// Null until the job ends; its texts live in the job's buffers.
     outcome: ?actor_module.Prepared = null,
+    /// Restore uses its own snapshot, not pointers into the scheduler's run table.
+    recovery: ?Recovery = null,
     /// The host's stop cancelled git: the job has no outcome.
     canceled: bool = false,
 
     fn id(job: *const Job) []const u8 {
         return job.id_buffer[0..job.id_len];
+    }
+};
+
+const Recovery = struct {
+    source: Run = .{},
+    step: restore.Step = .inspect,
+    result: restore.Result = undefined,
+    identities: retained.Identities = undefined,
+    buffer: [4 * PATH_MAX + restore.REF_BYTES_MAX + 3 * restore.IDENTITY_BYTES_MAX]u8 = undefined,
+
+    fn read(recovery: *Recovery, run: *const Run) error{OutOfMemory}!void {
+        var fixed: std.heap.FixedBufferAllocator = .init(&recovery.buffer);
+        const scratch = fixed.allocator();
+        const fields = .{
+            .{ "wt_path", PATH_MAX },
+            .{ "wt_saved_path", PATH_MAX },
+            .{ "wt_repo", PATH_MAX },
+            .{ "wt_branch", PATH_MAX },
+            .{ "wt_ref", restore.REF_BYTES_MAX },
+            .{ "wt_tip", restore.IDENTITY_BYTES_MAX },
+            .{ "wt_identity", restore.IDENTITY_BYTES_MAX },
+            .{ "wt_admin_identity", restore.IDENTITY_BYTES_MAX },
+        };
+        inline for (fields) |field| {
+            const value = @field(run, field[0]);
+            if (value.len > field[1]) return error.OutOfMemory;
+            @field(recovery.source, field[0]) = try scratch.dupe(u8, value);
+        }
+        recovery.source.wt_restoring = run.wt_restoring;
     }
 };
 
@@ -186,16 +219,30 @@ fn begin(prep: *Prep, index: u32, run: *const Run) void {
         job.base_len = @intCast(run.worktree_base.len);
         @memcpy(job.base_buffer[0..job.base_len], run.worktree_base);
     }
-    prep.executor.submit(.{
-        .run = run_job,
-        .context = job,
-        .token = prep.token_base + slot,
-    }) catch |err| switch (err) {
+    if (has_recovery(run)) {
+        job.recovery = .{};
+        const recovery = &job.recovery.?;
+        recovery.read(run) catch |err| switch (err) {
+            error.OutOfMemory => job.outcome = .{ .failed = "retained source identity is incomplete" },
+        };
+        job.path = recovery.source.wt_saved_path;
+        job.branch = recovery.source.wt_branch;
+    }
+    if (!prep.submit_job(job, prep.token_base + slot)) prep.wait(index);
+}
+
+fn submit_job(prep: *Prep, job: *Job, token: Token) bool {
+    prep.executor.submit(.{ .run = run_job, .context = job, .token = token }) catch |err| switch (err) {
         error.QueueFull, error.Stopping => {
             job.* = .{};
-            prep.wait(index);
+            return false;
         },
     };
+    return true;
+}
+
+fn has_recovery(run: *const Run) bool {
+    return run.wt_ref.len != 0 or run.wt_saved_path.len != 0 or run.wt_restoring;
 }
 
 /// Puts run `index` in the wait list. Without memory for it the run stays queued with no
@@ -215,16 +262,86 @@ pub fn owns(prep: *const Prep, token: Token) bool {
 pub fn finish(prep: *Prep, scheduler: *Scheduler, token: Token) Scheduler.Error!void {
     const job = &prep.jobs[@intCast(token - prep.token_base)];
     std.debug.assert(job.used);
-    defer job.* = .{};
+    const index = job.index;
     if (job.canceled) {
-        // Not the run's failure: it stays queued with no tree and waits for a job again.
-        // After the host's stop, the next host prepares it.
-        prep.wait(job.index);
+        job.* = .{};
+        // The next host can continue from the last saved restore step.
+        prep.wait(index);
         return;
     }
-    // `run_job` sets the outcome on every other path.
-    try scheduler.send(.{ .prepared = .{ .run = job.index, .outcome = job.outcome.? } });
+    if (job.outcome == null) {
+        const run = scheduler.actor.get(index);
+        if (!may_finish(run)) {
+            scheduler.actor.entries.items[index].preparing = false;
+            job.* = .{};
+            prep.retry(scheduler);
+            return;
+        }
+        const recovery = &job.recovery.?;
+        switch (recovery.result) {
+            .save => |step| {
+                if (save_recovery(scheduler, index, recovery, step)) |_| {
+                    if (!prep.submit_job(job, token)) prep.wait(index);
+                    return;
+                } else |_| {
+                    job.outcome = .{ .failed = restore.save_failure(step) };
+                }
+            },
+            .failed => |why| job.outcome = .{ .failed = why },
+            .ready => unreachable,
+        }
+    }
+    const sent = scheduler.send(.{ .prepared = .{ .run = index, .outcome = job.outcome.? } });
+    job.* = .{};
+    try sent;
     prep.retry(scheduler);
+}
+
+fn may_finish(run: *const Run) bool {
+    return run.state == .queued or (run.state == .sleeping and run.wait_kind == .paused);
+}
+
+/// Keep the old intent in memory if this write fails. No later job may act on an unsaved owner.
+fn save_recovery(scheduler: *Scheduler, index: u32, recovery: *Recovery, save: restore.Save) Scheduler.Error!void {
+    const run = scheduler.actor.get(index);
+    const before = run.*;
+    var proposed = before;
+    const source = &recovery.source;
+    switch (save) {
+        .intent => {
+            proposed.wt_restoring = true;
+            proposed.wt_path = "";
+        },
+        .owner => {
+            proposed.wt_path = source.wt_saved_path;
+            proposed.wt_identity = recovery.identities.tree();
+            proposed.wt_admin_identity = recovery.identities.admin();
+        },
+        .completion => proposed.wt_restoring = false,
+    }
+    run.* = try proposed.clone(scheduler.gpa);
+    errdefer {
+        run.deinit(scheduler.gpa);
+        run.* = before;
+    }
+    try scheduler.persist(index);
+    var old = before;
+    old.deinit(scheduler.gpa);
+
+    source.wt_restoring = proposed.wt_restoring;
+    recovery.step = switch (save) {
+        .intent => step: {
+            source.wt_path = "";
+            break :step .add;
+        },
+        .owner => step: {
+            source.wt_path = source.wt_saved_path;
+            source.wt_identity = recovery.identities.tree();
+            source.wt_admin_identity = recovery.identities.admin();
+            break :step .unlock;
+        },
+        .completion => .include,
+    };
 }
 
 /// Starts the waiting runs that still need a tree, while jobs are free.
@@ -237,7 +354,11 @@ pub fn retry(prep: *Prep, scheduler: *Scheduler) void {
         if (!free) return;
         const index = prep.waiting.orderedRemove(0);
         const run = scheduler.actor.get(index);
-        if (run.state != .queued or run.wt_path.len != 0) continue;
+        if (!may_finish(run)) {
+            scheduler.actor.entries.items[index].preparing = false;
+            continue;
+        }
+        if (run.wt_path.len != 0 and !has_recovery(run)) continue;
         prep.begin(index, run);
     }
 }
@@ -273,6 +394,12 @@ pub fn private_list_path(
 fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     if (job.outcome != null) return;
+    if (job.recovery) |*recovery| {
+        run_recovery(job, recovery) catch |err| switch (err) {
+            error.Canceled => job.canceled = true,
+        };
+        return;
+    }
     const sep = std.fs.path.sep_str;
     job.path = std.mem.print(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++
         "{s}", .{ job.root, job.id() }) catch |err| switch (err) {
@@ -288,6 +415,20 @@ fn run_job(context: *anyopaque) void {
     // git refused: an add of this run that a stop ended can have left its branch or tree.
     const adopted = leftover_adopt(job) catch |err| return job_stopped(job, err);
     if (adopted) job_ready(job);
+}
+
+fn run_recovery(job: *Job, recovery: *Recovery) Io.Cancelable!void {
+    const source = &recovery.source;
+    recovery.result = switch (recovery.step) {
+        .inspect => try restore.inspect(job.io, job.memory, source, &recovery.identities),
+        .add => try restore.add(job.io, job.memory, source, &recovery.identities),
+        .unlock => try restore.unlock(job.io, job.memory, source),
+        .include => try restore.confirm_owner(job.io, job.memory, source),
+    };
+    if (recovery.result == .ready) {
+        try job.io.checkCancel();
+        job_ready(job);
+    }
 }
 
 /// `git worktree add` of the run's tree on its new branch. False: git refused, and the
@@ -1118,6 +1259,371 @@ const Harness = struct {
         return h.scheduler.actor.get(index).*;
     }
 };
+
+test "workers retained restore: the saved intent and owner bracket Git add and unlock" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try retained_restore_fixture(.restore);
+}
+
+test "workers retained restore K08: an unowned replacement is preserved and refused" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try retained_restore_fixture(.replacement);
+}
+
+test "workers retained restore K12: a failed intent save prevents Git add" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try retained_restore_fixture(.refuse_intent);
+}
+
+test "workers retained restore K19: a failed owner save leaves the restore locked" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try retained_restore_fixture(.refuse_owner);
+}
+
+test "workers retained restore K22: a refused Git unlock keeps the restore pending" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    try retained_restore_fixture(.blocked_unlock);
+}
+
+test "workers retained restore K23: an unreadable lock keeps the restore pending" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    try retained_restore_fixture(.unreadable_lock);
+}
+
+test "workers retained restore K24: a failed completion save prevents spawn" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try retained_restore_fixture(.refuse_completion);
+}
+
+test "workers retained restore: exact early refusals preserve source" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    for ([_]RestoreCase{
+        .incomplete,       .changed_ref,     .interrupted_branch, .relative_path, .aliased_parent,
+        .unknown_checkout, .unknown_absence, .absent_branch,      .listed_path,   .busy_branch,
+        .dirty_restore,    .lock_link,       .foreign_lock,       .replaced_lock, .changed_lock,
+    }) |scenario| try retained_restore_fixture(scenario);
+}
+
+const RestoreCase = enum {
+    restore,
+    incomplete,
+    changed_ref,
+    interrupted_branch,
+    relative_path,
+    aliased_parent,
+    unknown_checkout,
+    replacement,
+    unknown_absence,
+    absent_branch,
+    listed_path,
+    refuse_intent,
+    busy_branch,
+    dirty_restore,
+    lock_link,
+    foreign_lock,
+    refuse_owner,
+    replaced_lock,
+    changed_lock,
+    blocked_unlock,
+    unreadable_lock,
+    refuse_completion,
+
+    fn expected(scenario: RestoreCase) ?[]const u8 {
+        const prefix = "could not recreate requested worktree: ";
+        return switch (scenario) {
+            .restore, .replacement, .refuse_intent, .refuse_owner, .refuse_completion => null,
+            .incomplete => "retained source identity is incomplete",
+            .changed_ref => "retained source ref is missing or changed",
+            .interrupted_branch => "retained source branch is missing or changed; no replacement was adopted",
+            .relative_path => prefix ++ "source path is not absolute",
+            .aliased_parent => prefix ++ "parent identity changed",
+            .unknown_checkout => prefix ++ "existing path has uncertain repository identity",
+            .unknown_absence => prefix ++ "path absence is uncertain",
+            .absent_branch => prefix ++ "retained source branch is missing or changed; no replacement was adopted",
+            .listed_path => prefix ++ "registry absence is uncertain",
+            .busy_branch => prefix ++ "Git refused restoration; partial artifacts remain held",
+            .dirty_restore => prefix ++ "interrupted restore source changed or checkout is incomplete; preserved it",
+            .lock_link => prefix ++ "restore lock identity is uncertain",
+            .foreign_lock => prefix ++ "interrupted restore identity is not proven",
+            .replaced_lock => prefix ++ "restore lock is not regular owned metadata",
+            .changed_lock => prefix ++ "foreign worktree lock remains held",
+            .blocked_unlock => prefix ++ "restore lock could not be released",
+            .unreadable_lock => prefix ++ "restore lock state is uncertain",
+        };
+    }
+};
+
+fn retained_restore_fixture(scenario: RestoreCase) !void {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try test_repository(io, root, tmp.dir);
+    const branch = "ymir/yw_restore";
+    const relative = TREES_DIR ++ "/yw_restore";
+    const path = try std.fs.path.join(arena, &.{ root, relative });
+    const repo = try std.fs.path.join(arena, &.{ root, ".git" });
+    const ref = "refs/ymir/retained/yw_restore/1";
+    try git(io, root, &.{ "worktree", "add", "-b", branch, path });
+    const result = try git_run(io, arena, path, &.{ "rev-parse", "HEAD" }, OUTPUT_MAX);
+    const tip = std.mem.trimEnd(u8, result.succeeded, "\r\n");
+    try git(io, root, &.{ "update-ref", ref, tip });
+    try git(io, root, &.{ "worktree", "remove", path });
+    const interrupted = switch (scenario) {
+        .interrupted_branch, .dirty_restore, .lock_link, .foreign_lock => true,
+        else => false,
+    };
+    if (interrupted) try git(io, root, &.{ "worktree", "add", "--lock", "--reason", "other owner", path, branch });
+    if (scenario == .replacement) try git(io, root, &.{ "worktree", "add", path, branch });
+    if (scenario == .unknown_checkout) try tmp.dir.createDirPath(io, relative);
+    if (scenario == .replacement or scenario == .unknown_checkout or scenario == .dirty_restore)
+        try tmp.dir.writeFile(io, .{ .sub_path = relative ++ "/leave.txt", .data = "keep" });
+    if (scenario == .lock_link) try replace_restore_lock(tmp.dir, arena, path, true);
+    var saved_path: []const u8 = path;
+    switch (scenario) {
+        .relative_path => saved_path = relative,
+        .aliased_parent => {
+            try tmp.dir.symLink(io, TREES_DIR, "alias", .{ .is_directory = true });
+            saved_path = try std.fs.path.join(arena, &.{ root, "alias", "yw_restore" });
+        },
+        .unknown_absence => {
+            try tmp.dir.writeFile(io, .{ .sub_path = "plain", .data = "keep" });
+            saved_path = try std.fs.path.join(arena, &.{ root, "plain", "yw_restore" });
+        },
+        .changed_ref => try git(io, root, &.{ "update-ref", "-d", ref }),
+        .listed_path => {
+            try git(io, root, &.{ "worktree", "add", path, branch });
+            try tmp.dir.rename(relative, tmp.dir, "held", io);
+        },
+        .busy_branch => try git(io, root, &.{ "worktree", "add", "elsewhere", branch }),
+        else => {},
+    }
+    const project_db = try arena.printSentinel("{s}/project.db", .{root}, 0);
+    const planner_db = try arena.printSentinel("{s}/planner.db", .{root}, 0);
+    const Coordination = @import("../runner/coordination.zig");
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var receiver: Coordination = undefined;
+    try receiver.open(testing.allocator, io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s1", .session = "s1", .cwd = root, .policy = "" },
+    });
+    defer receiver.deinit();
+    var h: Harness = undefined;
+    try h.init(root);
+    defer h.deinit();
+    h.scheduler.db = receiver.db;
+    const source: Run = .{
+        .id = "yw_restore",
+        .parent = "sup:s1",
+        .state = .done,
+        .cleanup = .done,
+        .worktree = true,
+        .wt_branch = if (scenario == .absent_branch or scenario == .interrupted_branch) "ymir/missing" else branch,
+        .wt_ref = ref,
+        .wt_tip = if (scenario == .incomplete) "" else tip,
+        .wt_repo = repo,
+        .wt_saved_path = saved_path,
+        .wt_restoring = interrupted,
+        .attempts = 1,
+        .told = true,
+    };
+    try db_module.run_put(receiver.db, testing.allocator, &source, "s1", "last answer");
+    _ = try h.scheduler.recover();
+    try testing.expectEqual(@as(usize, 0), h.inline_executor.count);
+    const index = (try h.scheduler.find_for_resume(source.id)).?;
+    const owner_saved = "json_extract(NEW.data, '$.wt_path') <> ''";
+    const restoring = "json_extract(NEW.data, '$.wt_restoring') = 1";
+    const fail_write = switch (scenario) {
+        .refuse_intent => restoring ++ " AND NOT (" ++ owner_saved ++ ")",
+        .refuse_owner => restoring ++ " AND " ++ owner_saved,
+        .refuse_completion => "NOT (" ++ restoring ++ ") AND " ++ owner_saved,
+        else => null,
+    };
+    if (fail_write) |condition| try receiver.db.exec(try arena.printSentinel(
+        "CREATE TRIGGER refuse_restore BEFORE UPDATE ON run WHEN NEW.state = 'queued' AND " ++
+            "({s}) BEGIN SELECT RAISE(ABORT,'restore write refused'); END",
+        .{condition},
+        0,
+    ));
+    try h.scheduler.send(.{ .@"resume" = .{ .run = index, .text = "work again" } });
+    try testing.expectEqual(run_module.State.queued, h.scheduler.actor.get(index).state);
+    try testing.expectEqual(@as(usize, 1), h.inline_executor.count);
+    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[0]);
+    switch (scenario) {
+        .incomplete,
+        .changed_ref,
+        .interrupted_branch,
+        .relative_path,
+        .aliased_parent,
+        .unknown_checkout,
+        .unknown_absence,
+        .absent_branch,
+        .listed_path,
+        .dirty_restore,
+        .lock_link,
+        .foreign_lock,
+        => {
+            try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), scenario.expected().?);
+            try testing.expectEqual(@as(usize, 1), h.inline_executor.count);
+            if (interrupted or scenario == .unknown_checkout) {
+                const kept = try tmp.dir.statFile(io, relative, .{ .follow_symlinks = false });
+                try testing.expectEqual(.directory, kept.kind);
+            }
+            return;
+        },
+        .replacement => {
+            try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), "could not recreate requested worktree: path exists without matching owner identity; preserved it");
+            var buffer: [12]u8 = undefined;
+            const bytes = try tmp.dir.readFile(io, relative ++ "/leave.txt", &buffer);
+            try testing.expectEqualStrings("keep", bytes);
+            return;
+        },
+        .refuse_intent => {
+            try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), "could not recreate requested worktree: restoration intent could not be saved");
+            const failed = try restore_row(receiver.db, arena, source.id);
+            try testing.expect(!failed.wt_restoring);
+            try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative, .{}));
+            try testing.expectEqual(@as(usize, 1), h.inline_executor.count);
+            return;
+        },
+        else => {},
+    }
+    const intent = try restore_row(receiver.db, arena, source.id);
+    try testing.expect(intent.wt_restoring);
+    try testing.expectEqualStrings("", intent.wt_path);
+    try testing.expectEqual(run_module.State.queued, intent.state);
+    try testing.expectEqual(@as(usize, 2), h.inline_executor.count);
+
+    if (scenario == .busy_branch) {
+        try h.prep.finish(&h.scheduler, h.inline_executor.tokens[1]);
+        try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), scenario.expected().?);
+        try testing.expect((try restore_row(receiver.db, arena, source.id)).wt_restoring);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative, .{}));
+        return;
+    }
+    const locked = try git_run(io, arena, repo, &.{ "worktree", "list", "--porcelain" }, OUTPUT_MAX);
+    try testing.expect(std.mem.find(u8, locked.succeeded, "locked ymir restore ") != null);
+    if (scenario == .replaced_lock or scenario == .changed_lock)
+        try replace_restore_lock(tmp.dir, arena, path, scenario == .replaced_lock);
+    const denied = switch (scenario) {
+        .blocked_unlock, .unreadable_lock => try deny_lock_operation(tmp.dir, arena, path, scenario),
+        else => null,
+    };
+    defer if (denied) |guard| guard.reset(io);
+    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[1]);
+    const owner = try restore_row(receiver.db, arena, source.id);
+    if (scenario == .refuse_owner) {
+        try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), "could not recreate requested worktree: restored owner identity could not be saved");
+        try testing.expect(owner.wt_restoring);
+        try testing.expectEqualStrings("", owner.wt_path);
+        try testing.expectEqual(@as(usize, 2), h.inline_executor.count);
+        const after = try git_run(io, arena, repo, &.{ "worktree", "list", "--porcelain" }, OUTPUT_MAX);
+        try testing.expect(std.mem.find(u8, after.succeeded, "locked ymir restore ") != null);
+        return;
+    }
+    try testing.expectEqualStrings(path, owner.wt_path);
+    try testing.expect(owner.wt_identity.len != 0);
+    try testing.expect(owner.wt_admin_identity.len != 0);
+    try testing.expect(owner.wt_restoring);
+    try testing.expectEqual(run_module.State.queued, owner.state);
+    try testing.expectEqual(@as(usize, 3), h.inline_executor.count);
+
+    if (scenario == .replaced_lock or scenario == .changed_lock or denied != null) {
+        try h.prep.finish(&h.scheduler, h.inline_executor.tokens[2]);
+        try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), scenario.expected().?);
+        try testing.expect((try restore_row(receiver.db, arena, source.id)).wt_restoring);
+        try testing.expectEqual(@as(usize, 3), h.inline_executor.count);
+        return;
+    }
+    const unlocked = try git_run(io, arena, repo, &.{ "worktree", "list", "--porcelain" }, OUTPUT_MAX);
+    try testing.expect(std.mem.find(u8, unlocked.succeeded, "locked ymir restore ") == null);
+    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[2]);
+    const completed = try restore_row(receiver.db, arena, source.id);
+    if (scenario == .refuse_completion) {
+        try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), "could not recreate requested worktree: restoration completion could not be saved");
+        try testing.expect(completed.wt_restoring);
+        try testing.expectEqualStrings(path, completed.wt_path);
+        try testing.expectEqual(@as(usize, 3), h.inline_executor.count);
+        return;
+    }
+    try testing.expect(!completed.wt_restoring);
+    try testing.expectEqual(run_module.State.queued, completed.state);
+    try testing.expectEqual(@as(usize, 4), h.inline_executor.count);
+    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[3]);
+    try testing.expectEqual(run_module.State.running, h.scheduler.actor.get(index).state);
+    try testing.expectEqualStrings(tip, h.scheduler.actor.get(index).wt_tip);
+}
+
+const PermissionGuard = struct {
+    file: Io.File,
+    original: Io.File.Permissions,
+
+    fn reset(guard: PermissionGuard, io: Io) void {
+        defer guard.file.close(io);
+        guard.file.setPermissions(io, guard.original) catch |err|
+            std.debug.panic("could not restore fixture permissions: {t}", .{err});
+    }
+};
+
+fn deny_lock_operation(dir: Io.Dir, arena: std.mem.Allocator, tree: []const u8, scenario: RestoreCase) !PermissionGuard {
+    const io = testing.io;
+    const admin = try restore_admin(arena, tree);
+    const filename = if (scenario == .blocked_unlock) admin else try std.fs.path.join(arena, &.{ admin, "locked" });
+    const file = try dir.openFile(io, filename, .{ .follow_symlinks = false });
+    errdefer file.close(io);
+    const original = (try file.stat(io)).permissions;
+    try file.setPermissions(io, .fromMode(if (scenario == .blocked_unlock) 0o555 else 0));
+    return .{ .file = file, .original = original };
+}
+
+fn restore_admin(arena: std.mem.Allocator, tree: []const u8) ![]const u8 {
+    const result = try git_run(testing.io, arena, tree, &.{ "rev-parse", "--absolute-git-dir" }, OUTPUT_MAX);
+    return std.mem.trimEnd(u8, result.succeeded, "\r\n");
+}
+
+fn replace_restore_lock(dir: Io.Dir, arena: std.mem.Allocator, tree: []const u8, link: bool) !void {
+    const io = testing.io;
+    const admin = try restore_admin(arena, tree);
+    const lock = try std.fs.path.join(arena, &.{ admin, "locked" });
+    if (link) {
+        const foreign = try std.fs.path.join(arena, &.{ admin, "foreign-lock" });
+        try dir.writeFile(io, .{ .sub_path = foreign, .data = "other owner" });
+        try dir.deleteFile(io, lock);
+        try dir.symLink(io, foreign, lock, .{});
+    } else {
+        try dir.writeFile(io, .{ .sub_path = lock, .data = "other owner" });
+    }
+}
+
+fn expect_restore_refusal(receiver: *@import("../runner/coordination.zig"), arena: std.mem.Allocator, run: *const Run, why: []const u8) !void {
+    try testing.expectEqualStrings(why, run.@"error");
+    try testing.expectEqual(run_module.State.failed, run.state);
+    const helper = receiver.helpers();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const notice = try helper.call(helper.context, arena, .wait, "{\"mail\":true,\"seconds\":0}", &stop);
+    try testing.expect(!notice.failed);
+    const line = try arena.print(
+        "[ymir_worker FAILED] **worker** (runId `yw_restore`, exit 1) (failed: {s}) · cause start",
+        .{why},
+    );
+    var lines = std.mem.splitScalar(u8, notice.text, '\n');
+    _ = lines.next(); // The transport adds the mail id and sender.
+    try testing.expectEqualStrings(line, lines.next() orelse notice.text);
+}
+
+fn restore_row(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) !Run {
+    var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try testing.expect(try statement.step());
+    return Run.decode(arena, statement.column_text(0));
+}
 
 test "workers prep: no folder at the path and the run's branch there: the tree checks the branch out as it is" {
     const io = testing.io;
