@@ -1010,7 +1010,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
         },
         .border => |border| if (tip) |box| {
             if (std.meta.eql(box, cmd.box)) {
-                try testing.expectEqual(ctx.options.theme.rgba(.raised), border.color);
+                try testing.expectEqual(ctx.options.theme.rgba(.border_hot), border.color);
                 try testing.expectEqual(@as(u16, @intFromFloat(scale)), border.width.left);
                 try testing.expectEqual(4 * scale, border.radius);
                 borders += 1;
