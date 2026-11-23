@@ -29,8 +29,7 @@ text 4,3 14x1 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
 text 23,3 4x1 role=small color=faint "idle"
 scissor_end 0,0 0x0
-rectangle 0,19 1x1 color=hover radius=round tag=side_settings
-text 0,19 1x1 role=ui color=strong "⚙" icon=oct_gear
+text 0,19 1x1 role=ui color=muted "⚙" icon=oct_gear
 border 0,1 28x19 color=border kind=thin radius=none width=0,1,0,0 tag=sidebar_card
 scissor_end 0,0 0x0
 scissor_start 28,1 72x19

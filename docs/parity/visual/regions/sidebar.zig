@@ -148,7 +148,8 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
         try click(d, app, ctx, 166, 50);
         r.flag("eye.click-restores", !app.side.active_only);
     }
-    const closed = !app.palette.shown;
+    // The gear opens the settings window, not the settings navigation in the palette.
+    const closed = !app.settings_window.shown;
     try click(d, app, ctx, 26, 876);
-    r.flag("gear.click-settings", closed and app.palette.shown and app.palette.level == .settings);
+    r.flag("gear.click-settings", closed and app.settings_window.shown and !app.palette.shown);
 }

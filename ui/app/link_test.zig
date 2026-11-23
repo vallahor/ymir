@@ -95,7 +95,7 @@ test "paste origin: native paste and field paste both submit a prompt" {
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.intent);
         try writer.interface.print(
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":" ++
-                "{{\"item\":\"i\",\"seq\":1,\"queued\":true}}}}\n",
+                "{{\"item\":\"i\",\"seq\":1,\"queued\":false}}}}\n",
             .{id},
         );
         try link.perform(&app, &client, arena.allocator(), .{ .id = "p" });

@@ -306,17 +306,26 @@ fn palette_frames(
     try testing.expectEqual(chosen, app.take_intent());
 }
 
-test "app slash menu: the rows above the prompt, the gear opens the navigation, in cells" {
+test "app slash menu: the rows above the prompt, Manage skills opens the navigation, in cells" {
     try palette_frames(cells, "slash_menu_cells.txt", "palette_values_cells.txt");
 }
 
-test "app slash menu: the rows above the prompt, the gear opens the navigation, in pixels" {
+test "app slash menu: the rows above the prompt, Manage skills opens the navigation, in pixels" {
     try palette_frames(pixels, "slash_menu_pixels.txt", "palette_values_pixels.txt");
 }
 
-/// The sidebar gear opens settings without changing the draft.
+/// Manage skills opens the settings navigation without changing the draft. The sidebar gear
+/// opens the settings window instead. The skills button shows only when skills are not
+/// palette rows.
 fn open_settings(screen: *Screen) !void {
-    try screen.t.click_tag(screen.ctx, "side_settings");
+    screen.app.palette.skill_rows = false;
+    defer screen.app.palette.skill_rows = true;
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    try screen.t.press_key(.end, .{});
+    try screen.t.press_key(.enter, .{});
     try screen.settle();
     try testing.expect(screen.app.palette.shown);
     try testing.expectEqual(.settings, screen.app.palette.level);
