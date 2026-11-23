@@ -5093,6 +5093,8 @@ fn providers_of(
             .shell => .shell,
             .file => .file,
         },
+        .sign_in = runner.signin != null and
+            std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER),
     };
     var signin: protocol.XSignin = .{};
     if (runner.signin) |own| {

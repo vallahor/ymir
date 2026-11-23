@@ -573,9 +573,12 @@ test "chatgpt signin: the callback gives its values; another request gives none"
         &decoded,
     ).?;
     try testing.expectEqualStrings("access_denied: no thanks", refused.failure);
-    const bare = callback_parse("GET /auth/callback?error_description=x&error=e HTTP/1.1", &decoded);
-    try testing.expectEqualStrings("e", bare.?.failure);
-    try testing.expectEqualStrings("%4", callback_parse("GET /auth/callback?code=%4 H", &decoded).?.code);
+    // A description before its error does not join it.
+    const bare = "GET /auth/callback?error_description=x&error=e HTTP/1.1";
+    try testing.expectEqualStrings("e", callback_parse(bare, &decoded).?.failure);
+    // A broken escape stays as it is.
+    const broken = callback_parse("GET /auth/callback?code=%4 H", &decoded).?;
+    try testing.expectEqualStrings("%4", broken.code);
     try testing.expectEqual(null, callback_parse("GET /favicon.ico HTTP/1.1", &decoded));
     try testing.expectEqual(null, callback_parse("GET /auth/callback HTTP/1.1", &decoded));
     try testing.expectEqual(null, callback_parse("POST /auth/callback?code=c HTTP/1.1", &decoded));
@@ -748,7 +751,8 @@ test "chatgpt signin: a wrong state, a refused token or no answer in time fails"
     signin.task.?.await(io);
     signin.task = null;
     const timed_out = try signin.status(arena);
-    try testing.expectEqualStrings("The provider refused it (" ++ TIMED_OUT ++ ")", timed_out.message);
+    const timeout_text = "The provider refused it (" ++ TIMED_OUT ++ ")";
+    try testing.expectEqualStrings(timeout_text, timed_out.message);
     // Nothing was saved.
     const values = try env_file.load(arena, io, signin.env_path);
     try testing.expectEqual(null, values.get(ChatgptLogin.ACCESS_ENV));

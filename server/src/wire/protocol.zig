@@ -1173,6 +1173,8 @@ pub const XProvider = struct {
     /// The variable of its key.
     key_env: []const u8,
     key: XKeySource,
+    /// It signs in in the browser (`x-ymir/providers/signin`).
+    sign_in: bool = false,
 };
 
 /// The state of the browser sign-in (`x-ymir/providers/signin`).
