@@ -1221,8 +1221,10 @@ fn worker(
         ) };
     }
     const cleanup = if (found.deleted_why) |why|
-        deleted_status(arena, coordination.db, found.id, why) catch |err|
-            return failed(arena, "worker", err)
+        deleted_status(arena, coordination.db, found.id, why) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |store_error| return failed(arena, "worker", store_error),
+        }
     else
         "";
     const text = try arena.print(

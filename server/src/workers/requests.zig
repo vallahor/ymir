@@ -447,10 +447,12 @@ test "worker model change: scheduler rejects another session and keeps the run" 
     try db_module.run_put(t.db, gpa, &worker, "s_1", "keep this answer");
     const pick =
         "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"fake/new\",\"thinking\":\"high\"}";
-    const refused = try handle(&scheduler, arena, "sup:s_2", pick);
+    const refused = (try dispatch(&scheduler, arena, .{ .sender = "sup:s_2", .text = pick }, null)) orelse
+        return error.NoReply;
     try testing.expect(!refused.ok);
     try testing.expectEqualStrings("fake/old", scheduler.actor.get(0).model);
-    const accepted = try handle(&scheduler, arena, "sup:s_1", pick);
+    const accepted = (try dispatch(&scheduler, arena, .{ .sender = "sup:s_1", .text = pick }, null)) orelse
+        return error.NoReply;
     try testing.expect(accepted.ok);
     const rows = try db_module.run_load(t.db, arena, false);
     try testing.expectEqual(@as(usize, 1), rows.len);

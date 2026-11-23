@@ -1272,7 +1272,7 @@ const DeleteReceiver = struct {
         fixture: *DeleteReceiver,
         arena: std.mem.Allocator,
         input: []const u8,
-        finish: bool,
+        finish_delete: bool,
     ) !Answer {
         var call = try io.concurrent(tool_call, .{ &fixture.runner, arena, input });
         errdefer if (call.cancel(io)) |_| {} else |err| {
@@ -1280,7 +1280,7 @@ const DeleteReceiver = struct {
         };
         try fixture.event(BELL_TOKEN);
         on_bell(&fixture.h);
-        if (finish) try fixture.finish_job();
+        if (finish_delete) try fixture.finish_job();
         return call.await(io);
     }
 

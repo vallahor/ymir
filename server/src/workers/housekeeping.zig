@@ -682,7 +682,7 @@ fn recheck(
 ) Error![]const u8 {
     if (row.state != null) {
         if (scheduler.actor.find(row.id)) |index| {
-            const run = scheduler.actor.get(index);
+            const run: *const Run = &scheduler.actor.entries.items[index].run;
             if (!run.state.terminal()) return arena.print("it is {t}: only ended runs are deleted", .{run.state});
             if (cleaner.reserves(index)) return CLEANUP_BUSY;
         }
