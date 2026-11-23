@@ -505,6 +505,102 @@ pub fn text_input(
     buffer: *TextBuffer,
     options: InputOptions,
 ) Error!InputResult {
+    return draw_input(ctx, src, buffer, options, null);
+}
+
+pub const AutoGrow = struct {
+    min_lines: u16 = 1,
+    max_lines: u16,
+};
+
+pub const CharacterCount = union(enum) {
+    total,
+    /// A display limit, not an edit or paste limit. The count turns red above it.
+    limit: u32,
+};
+
+pub const TextareaOptions = struct {
+    /// Always multiline. With auto-grow, leave `height` null and use `wrap_width` to wrap.
+    input: InputOptions = .{},
+    auto_grow: ?AutoGrow = null,
+    /// Count Unicode code points in the committed buffer. Newlines count as one each.
+    counter: ?CharacterCount = null,
+};
+
+pub fn textarea(
+    ctx: *Context,
+    src: SourceLocation,
+    buffer: *TextBuffer,
+    options: TextareaOptions,
+) Error!InputResult {
+    var input = options.input;
+    input.multiline = true;
+    if (options.auto_grow) |grow| {
+        assert(grow.min_lines > 0);
+        assert(grow.min_lines <= grow.max_lines);
+        assert(input.height == null);
+    }
+    const counter = options.counter orelse
+        return draw_input(ctx, src, buffer, input, options.auto_grow);
+    _ = try element.box_begin(ctx, src, .{
+        .key = input.key,
+        .direction = .column,
+        .width = input.width,
+    });
+    defer element.box_end(ctx);
+    if (input.width != .fit) input.width = .grow;
+    const result = try draw_input(ctx, src, buffer, input, options.auto_grow);
+    try draw_counter(ctx, buffer.text(), counter, input.disabled);
+    return result;
+}
+
+fn draw_counter(
+    ctx: *Context,
+    bytes: []const u8,
+    counter: CharacterCount,
+    disabled: bool,
+) Error!void {
+    // Buffers are normally UTF-8. A byte count still gives a useful display for raw input.
+    const count: u32 = @intCast(std.unicode.utf8CountCodepoints(bytes) catch bytes.len);
+    // Two u32 values use at most 10 digits each, plus the three separator bytes.
+    var storage: [23]u8 = undefined;
+    const label = switch (counter) {
+        .total => std.mem.print(&storage, "{d}", .{count}) catch unreachable,
+        .limit => |limit| std.mem.print(&storage, "{d} / {d}", .{ count, limit }) catch unreachable,
+    };
+    const over = counter == .limit and count > counter.limit;
+    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .end });
+    defer element.box_end(ctx);
+    _ = try element.label(ctx, @src(), label, .{
+        .role = .small,
+        .wrap = .none,
+        .color = if (over and !disabled) .danger else .muted,
+    });
+}
+
+fn fitted_lines(
+    ctx: *Context,
+    bytes: []const u8,
+    view: InputOptions,
+    grow: AutoGrow,
+    caret: u32,
+) u16 {
+    var rows = Rows.projected(bytes, view, caret);
+    var count: u16 = 0;
+    for (0..grow.max_lines) |_| {
+        _ = rows.next(ctx, bytes, view.role, view.wrap_width) orelse break;
+        count += 1;
+    }
+    return @max(count, grow.min_lines);
+}
+
+fn draw_input(
+    ctx: *Context,
+    src: SourceLocation,
+    buffer: *TextBuffer,
+    options: InputOptions,
+    grow: ?AutoGrow,
+) Error!InputResult {
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
     if (options.wrap_width != null) assert(options.multiline);
@@ -570,27 +666,29 @@ pub fn text_input(
     result.focused = hit.focused;
     result.caret = edit.caret;
     // The view follows the caret.
-    const view = if (result.changed) unfolded(options) else options;
+    var view = if (result.changed) unfolded(options) else options;
+    if (grow) |bounds| view.lines = fitted_lines(ctx, buffer.text(), view, bounds, edit.caret);
+    const lines = view.lines;
     const visual = if (view.wrap_width != null or has_folds(view))
         locate(ctx, buffer.text(), edit.*, view)
     else
         null;
     const caret_line = if (visual) |v| v.index else line_index(buffer.text(), edit.caret);
     if (caret_line < edit.top_line) edit.top_line = caret_line;
-    if (caret_line >= edit.top_line + options.lines) edit.top_line = caret_line + 1 - options.lines;
+    if (caret_line >= edit.top_line + lines) edit.top_line = caret_line + 1 - lines;
     // A view that grew shows the lines above it again.
     const last_line = if (visual) |v| last: {
         // Only count rows below the caret until the current viewport is full.
         var remaining = v.remaining;
         var last = v.index;
-        while (edit.top_line > 0 and last + 1 < edit.top_line + options.lines) {
+        while (edit.top_line > 0 and last + 1 < edit.top_line + lines) {
             _ = remaining.next(ctx, buffer.text(), options.role, options.wrap_width) orelse break;
             last += 1;
         }
         break :last last;
     } else line_index(buffer.text(), buffer.len);
-    if (last_line + 1 < edit.top_line + options.lines) {
-        edit.top_line = (last_line + 1) -| options.lines;
+    if (last_line + 1 < edit.top_line + lines) {
+        edit.top_line = (last_line + 1) -| lines;
     }
     // One line: the view moves sideways with the caret, in the width of the last layout.
     edit.first = 0;
@@ -621,7 +719,7 @@ pub fn text_input(
         .invalid = options.invalid,
     });
     if (options.fill) |fill| resolved.look.fill = fill;
-    const height = line_height * @as(f32, @floatFromInt(options.lines)) + padding * 2;
+    const height = line_height * @as(f32, @floatFromInt(lines)) + padding * 2;
     const box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .text_field,
