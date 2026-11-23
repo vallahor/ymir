@@ -85,8 +85,11 @@ pub const BoxOptions = struct {
     border: metrics.BorderKind = .none,
     border_color: ColorToken = .border,
     border_sides: Sides = .all,
+    /// False for a separator painted over an otherwise centered pixel row.
+    reserve_border: bool = true,
     radius: metrics.Radius = .none,
     square_bottom: bool = false,
+    snap_fill_origin: bool = false,
     join: command.BottomJoin = .none,
     align_x: Align = .start,
     align_y: Align = .start,
@@ -101,6 +104,7 @@ pub const LabelOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
     color: ColorToken = .text,
     /// The code role of the text: the theme's code color replaces `color`'s.
     code: command.CodeRole = .none,
@@ -135,7 +139,8 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
     const frame_metrics = &ctx.metrics;
     const horizontal = options.padding_x orelse options.padding;
     const vertical = options.padding_y orelse options.padding;
-    const border: metrics.BorderKind = if (options.overlay_border and frame_metrics.unit == .pixel)
+    const border: metrics.BorderKind = if (!options.reserve_border or
+        (options.overlay_border and frame_metrics.unit == .pixel))
         .none
     else
         options.border;
@@ -227,6 +232,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .border = options.border,
         .radius = options.radius,
         .join = options.join,
+        .snap_fill_origin = options.snap_fill_origin,
         .tag = tag,
     });
 }
@@ -260,6 +266,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .semantic = if (link.len > 0) .link else .text,
         .label = try ctx.add_text(options.accessible_label),
         .role = options.role,
+        .type_style = options.type_style,
         .mods = options.mods,
         // Only a complete, unwrapped label can round its final advance.
         .text_width = if (options.wrap == .none) options.text_width else .advance,

@@ -187,6 +187,14 @@ const Screen = struct {
         return screen.inner.measure_text(role, text);
     }
 
+    pub fn measure_label(
+        screen: *Screen,
+        kind: ymui.metrics.LabelType,
+        text: []const u8,
+    ) ymui.metrics.Size {
+        return screen.inner.measure_label(kind, text);
+    }
+
     pub fn measure_generation(screen: *const Screen) u32 {
         return screen.inner.measure_generation();
     }
@@ -721,6 +729,7 @@ const Runner = struct {
             .none,
             .create,
             .write_setting,
+            .load_diff,
             .find_files,
             .find_symbols,
             .grammars_status,
@@ -750,7 +759,7 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .grammars_status, .grammars_install, .grammars_never => {},
-            .write_setting, .interrupt => {},
+            .write_setting, .interrupt, .load_diff => {},
             .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
             .find_files => {
                 app.mention.asked = true;

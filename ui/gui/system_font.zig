@@ -12,6 +12,8 @@ pub extern fn ym_fonts_metrics(
     px: c_uint,
     ascent: *f32,
     line: *f32,
+    cap: *f32,
+    x_height: *f32,
 ) bool;
 pub extern fn ym_fonts_advance(set: *Faces, key: u32, px: c_uint) f32;
 pub extern fn ym_fonts_pair(set: *Faces, left: u32, right: u32, a: u32, b: u32, px: c_uint) f32;
@@ -20,5 +22,7 @@ pub extern fn ym_fonts_draw(
     key: u32,
     px: c_uint,
     limit: c_uint,
+    phase: c_uint,
+    outlined: *bool,
     box: *[4]i16,
 ) ?[*]const u8;

@@ -2426,14 +2426,14 @@ fn code_of(line: Line, row: RowView) []const CodeSpan {
 /// theme's color of its role, the other parts in `color`. `text` starts at byte `offset` of
 /// the text whose spans are `spans`, so a line moved sideways keeps its colors. Spaces before
 /// a span go with it: a label of only spaces has no height.
-fn draw_code(
+pub fn draw_code(
     ctx: *Context,
     text: []const u8,
     from: u32,
     offset: u32,
     spans: []const CodeSpan,
     color: ColorToken,
-) Error!void {
+) ymui.context.Error!void {
     assert(from <= text.len);
     const end = offset + @as(u32, @intCast(text.len));
     // The first span that ends after the line's start.
