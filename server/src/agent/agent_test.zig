@@ -72,9 +72,12 @@ const Harness = struct {
             .model = "m",
             .session = "s_test",
             .parts = .{ .cwd = "/p", .date = "2026-11-21" },
-            .transport = .{ .backoff_ms_first = 1, .backoff_ms_max = 2 },
+            .transport = .{ .wait = .{ .wait_fn = no_wait } },
         });
     }
+
+    /// A retry's wait: none, so a test does not sleep through the backoff.
+    fn no_wait(_: ?*anyopaque, _: u32) void {}
 
     /// Ends the agent and waits for the server, which keeps the bodies it got until `close`.
     fn finish(h: *Harness) !void {
