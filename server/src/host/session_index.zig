@@ -751,24 +751,24 @@ test "session index: a backfill adds the rows of older session folders once" {
 
 /// An executor that holds its one job until the test runs it.
 const HoldExecutor = struct {
-    job: ?pool_module.Job = null,
+    job: ?Pool.Job = null,
 
     fn executor(hold: *HoldExecutor) Executor {
         return .{ .context = hold, .submit_fn = submit };
     }
 
-    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const hold: *HoldExecutor = @ptrCast(@alignCast(context));
         if (hold.job != null) return error.QueueFull;
         hold.job = job;
     }
 
-    fn run(job: pool_module.Job) void {
+    fn run(job: Pool.Job) void {
         job.run(job.context);
     }
 };
 
-const pool_module = @import("../loop/pool.zig");
+const Pool = @import("../loop/pool.zig");
 
 /// `count` older session folders `s_b<n>` under `root` and the project.db of `root`.
 fn backfill_fixture(io: std.Io, tmp: *testing.TmpDir, root: []const u8, count: u32) !Db {

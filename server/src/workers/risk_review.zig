@@ -843,7 +843,7 @@ const testing = std.testing;
 const db_module = @import("db.zig");
 const requests = @import("requests.zig");
 const clock_module = @import("../clock.zig");
-const pool_module = @import("../loop/pool.zig");
+const Pool = @import("../loop/pool.zig");
 
 fn has_reason(found: []const []const u8, prefix: []const u8) bool {
     for (found) |reason| if (std.mem.startsWith(u8, reason, prefix)) return true;
@@ -1036,14 +1036,14 @@ fn reviewer_of(s: *Scheduler, arena: Allocator, index: u32) !u32 {
 /// An executor that holds each job until the test runs it: a head read as slow as the test
 /// wants.
 const HoldExecutor = struct {
-    jobs: [HEAD_READS_MAX * 2]pool_module.Job = undefined,
+    jobs: [HEAD_READS_MAX * 2]Pool.Job = undefined,
     count: u32 = 0,
 
     fn reads(hold: *HoldExecutor) HeadReads {
         return .init(testing.allocator, testing.io, .{ .context = hold, .submit_fn = submit }, 100);
     }
 
-    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const hold: *HoldExecutor = @ptrCast(@alignCast(context));
         if (hold.count >= hold.jobs.len) return error.QueueFull;
         hold.jobs[hold.count] = job;

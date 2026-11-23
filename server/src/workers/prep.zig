@@ -17,7 +17,7 @@ const Io = std.Io;
 const run_module = @import("run.zig");
 const scheduler_module = @import("scheduler.zig");
 const actor_module = @import("actor.zig");
-const pool_module = @import("../loop/pool.zig");
+const Pool = @import("../loop/pool.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
@@ -54,19 +54,19 @@ pub const BRANCH_PREFIX = "ymir/";
 /// Runs a job on another thread; its token comes back to the owner, who calls `finish`.
 pub const Executor = struct {
     context: *anyopaque,
-    submit_fn: *const fn (context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void,
+    submit_fn: *const fn (context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void,
 
-    pub fn submit(executor: Executor, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    pub fn submit(executor: Executor, job: Pool.Job) error{ QueueFull, Stopping }!void {
         return executor.submit_fn(executor.context, job);
     }
 
     /// The host's pool.
-    pub fn of_pool(pool: *pool_module.Pool) Executor {
+    pub fn of_pool(pool: *Pool) Executor {
         return .{ .context = pool, .submit_fn = pool_submit };
     }
 
-    fn pool_submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
-        const pool: *pool_module.Pool = @ptrCast(@alignCast(context));
+    fn pool_submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
+        const pool: *Pool = @ptrCast(@alignCast(context));
         return pool.submit(job);
     }
 };
@@ -756,7 +756,7 @@ const InlineExecutor = struct {
         return .{ .context = inline_executor, .submit_fn = submit };
     }
 
-    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const self: *InlineExecutor = @ptrCast(@alignCast(context));
         if (self.full) return error.QueueFull;
         job.run(job.context);
@@ -780,7 +780,7 @@ const CancelExecutor = struct {
         return .{ .context = cancel_executor, .submit_fn = submit };
     }
 
-    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const self: *CancelExecutor = @ptrCast(@alignCast(context));
         if (self.count >= self.tokens.len) return error.QueueFull;
         var task = testing.io.concurrent(run_canceled, .{job}) catch return error.QueueFull;
@@ -789,7 +789,7 @@ const CancelExecutor = struct {
         self.count += 1;
     }
 
-    fn run_canceled(job: pool_module.Job) void {
+    fn run_canceled(job: Pool.Job) void {
         // Never set: only the cancelation ends the wait.
         var never: Io.Event = .unset;
         never.wait(testing.io) catch |err| switch (err) {
