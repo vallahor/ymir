@@ -539,7 +539,7 @@ pub const Statement = struct {
         return @intCast(c.sqlite3_column_count(statement.handle));
     }
 
-    /// The name of a result column, valid until the statement is finalized.
+    /// The name of a result column, valid until reprepare or finalization.
     pub fn column_name(statement: Statement, index: u32) []const u8 {
         const name = c.sqlite3_column_name(statement.handle, statement.column(index)) orelse
             return "";

@@ -66,6 +66,8 @@ spill_number: u64 = 0,
 /// The session's kept run for a resume{} call (resume.zig). The agent runs one codemode
 /// call at a time and folds between batches: no lock.
 kept: resume_module.Slot = .{},
+/// JSON values shared by all codemode calls in this session, including after a fold.
+session_store: codemode.SessionStore = .{},
 /// The outcome pieces on (`YMIR_OUTCOME`); without `resume` no run is kept.
 outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 
@@ -126,6 +128,7 @@ pub fn tools(tool: *AgentTool) agent_tools.Tools {
 pub fn deinit(tool: *AgentTool) void {
     for (&tool.streams) |*slot| tool.end_stream(slot);
     tool.kept.deinit();
+    tool.session_store.deinit(tool.gpa);
     tool.gpa.free(tool.explore.request);
 }
 
@@ -241,6 +244,7 @@ fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
         .root = tool.root(),
         .notes = tool.notes,
         .rewrite_noted = &tool.rewrite_noted,
+        .session_store = &tool.session_store,
         .explore = &tool.explore,
         .outcome = tool.outcome,
     };
@@ -350,6 +354,8 @@ fn run(
         .root = tool.root(),
         .notes = tool.notes,
         .rewrite_noted = &tool.rewrite_noted,
+        .session_store = &tool.session_store,
+        .store_allocator = tool.gpa,
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
         .explore = &tool.explore,
         .outcome = tool.outcome,

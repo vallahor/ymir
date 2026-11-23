@@ -354,8 +354,11 @@ fn authorize(
     const db_name = if (database) |str| std.mem.span(str) else "";
     const allowed = switch (action) {
         21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
-        20 => origin == null and std.mem.eql(u8, db_name, "main") and
-            readable_table(policy.*, a) and readable_column(b), // SQLITE_READ
+        // SQLite omits the database and column for a table-only read, such as count(*).
+        // The connection has no attached sources or temporary tables at this point.
+        20 => origin == null and readable_table(policy.*, a) and
+            (std.mem.eql(u8, db_name, "main") or (database == null and b.len == 0)) and
+            readable_column(b), // SQLITE_READ
         31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
         // Only snapshots can expose raw schema: no source DDL or virtual tables were copied.
         19 => policy.* == .snapshot and b.len != 0 and readable_table(policy.*, b) and
@@ -699,7 +702,7 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     const summary = try db(place, testing.io, arena,
         \\{"sql":"SELECT count(*) AS total FROM run"}
     , &stop);
-    try testing.expect(!summary.failed);
+    try testing.expectEqualStrings("total\n1\n(1 row)", summary.text);
     try testing.expect(std.mem.find(u8, summary.details_json, "\"total\":1") != null);
     const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop);
     try testing.expect(foreign.failed);

@@ -306,7 +306,7 @@ test "codemode description: whole worker text with optional outcome lines" {
     try expect_form(options, expected);
 
     options.outcome.insert(.guide);
-    try expect_form(options, expected[0..std.mem.findLastScalar(u8, expected, '\n').?]);
+    try expect_form(options, expected[0..std.mem.findScalarLast(u8, expected, '\n').?]);
 }
 
 test "codemode description: the oracle form has no delegate lines and no report helper" {

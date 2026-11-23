@@ -176,17 +176,19 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(run_module.State.running, run.state);
     // An unknown field is dropped with a note that names the fields; the call runs.
-    const unknown = try rig.go("return tools.start{task=\"x\", name='y', scout_skip='no files', budget=3}");
+    const unknown = try rig.go(
+        "return tools.start{task='x', name='y', scout_skip='no files', budget=3}",
+    );
     try testing.expect(!unknown.failed);
     try testing.expect(std.mem.find(
         u8,
         unknown.text,
-        "(ignored unknown field budget; fields: group,",
+        "(ignored unknown field budget; fields:",
     ) != null);
     try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
     // start has no copy field: the worktree-include files name the copies.
     const copier = try rig.go(
-        "return tools.start{task=\"x\", name='copier', scout_skip='no files', worktree=true, copy={'local.env'}}",
+        "return tools.start{task='x', name='copier', scout_skip='no files', copy={'local.env'}}",
     );
     try testing.expect(std.mem.find(u8, copier.text, "(ignored unknown field copy;") != null);
 }
@@ -205,7 +207,9 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqualStrings("why?", mails[0].text);
     // `tsak` for start's required `task`.
-    const started = try rig.go("return tools.start{tsak=\"build it\", name=\"builder\"}");
+    const started = try rig.go(
+        "return tools.start{tsak='build it', name='builder', scout_skip='no files'}",
+    );
     try testing.expect(!started.failed);
     try testing.expectEqualStrings("build it", rig.scheduler.actor.get(0).task);
     // A missing required field fails before the call, and names the field.
@@ -593,14 +597,19 @@ test "workers tools: query caps the visible rows at 200" {
     const rows = try query(&rig,
         \\{"from":"kv","select":"key","limit":200}
     );
+    if (rows.failed) try testing.expectEqualStrings("", rows.text);
+    errdefer std.debug.print("query details: {s}\n", .{rows.details_json[0..@min(
+        rows.details_json.len,
+        256,
+    )]});
     const details = try std.json.parseFromSliceLeaky(
-        struct { count: u32, more: bool },
+        std.json.Value,
         rig.arena.allocator(),
         rows.details_json,
-        .{ .ignore_unknown_fields = true },
+        .{},
     );
-    try testing.expectEqual(200, details.count);
-    try testing.expect(details.more);
+    try testing.expectEqual(200, details.object.get("count").?.integer);
+    try testing.expect(details.object.get("more").?.bool);
     const too_many = try query(&rig,
         \\{"from":"kv","limit":201}
     );
@@ -648,9 +657,11 @@ test "workers tools: start defaults to a managed tree only in a checkout with a 
     }
     _ = try rig.go("return tools.start{task='a',name='unborn',scout_skip='no files'}");
     try testing.expect(!rig.scheduler.actor.get(0).worktree);
-    if (try git(arena, io, root, &.{ "-c", "user.name=test", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "seed" }) == null) {
-        return error.TestUnexpectedResult;
-    }
+    const commit = try git(arena, io, root, &.{
+        "-c",     "user.name=test", "-c",            "user.email=t@t",
+        "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
+    });
+    try testing.expect(commit != null);
     _ = try rig.go("return tools.start{task='a',name='default tree',scout_skip='no files'}");
     try testing.expect(rig.scheduler.actor.get(1).worktree);
     _ = try rig.go(

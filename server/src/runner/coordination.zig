@@ -17,6 +17,7 @@ const Bell = @import("../workers/bell.zig");
 const Bus = @import("../workers/bus.zig");
 const requests = @import("../workers/requests.zig");
 const Coordinator = @import("../workers/tools.zig");
+const db_read = @import("db_read.zig");
 const run_module = @import("../workers/run.zig");
 const planner = @import("../workers/planner.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
@@ -181,6 +182,20 @@ fn helper_call(
         .review => coordination.review(arena, args_json),
         .wait => coordination.wait_helper(arena, args_json, stop),
         .query => coordination.query(arena, args_json),
+        .db => db_read.db(
+            coordination.coordinator.query_place(),
+            coordination.io,
+            arena,
+            args_json,
+            stop,
+        ),
+        .transcript => db_read.transcript(
+            coordination.coordinator.query_place(),
+            coordination.io,
+            arena,
+            args_json,
+            stop,
+        ),
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
         .done => coordination.done(arena, args_json),

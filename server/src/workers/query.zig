@@ -1070,7 +1070,11 @@ fn read(place: Place, builder: *Builder, args: Args, sql: []const u8, limit: u32
         if (empty_definition.len != 0 and err == error.Sqlite and
             std.mem.eql(u8, db.error_message(), try arena.print("no such table: main.{s}", .{table})))
         {
-            try db.exec(try arena.print("CREATE TEMP TABLE empty_entity ({s})", .{empty_definition}));
+            try db.exec(try arena.printSentinel(
+                "CREATE TEMP TABLE empty_entity ({s})",
+                .{empty_definition},
+                0,
+            ));
             const source = try arena.print("main.\"{s}\"", .{table});
             const empty = try std.mem.replaceOwned(u8, arena, sql, source, "temp.empty_entity");
             return read_sql(db, builder, empty, limit);
@@ -1181,7 +1185,8 @@ pub fn render(arena: Allocator, statement: sqlite.Statement, limit: u32, scope_t
     if (scope_text.len != 0) try text.writer.print("scope: {s}\n", .{scope_text});
     for (0..columns) |index| {
         if (index != 0) try text.writer.writeByte('\t');
-        header[index] = statement.column_name(@intCast(index));
+        // A first step can reprepare the statement and free its column names.
+        header[index] = try arena.dupe(u8, statement.column_name(@intCast(index)));
         try text.writer.writeAll(header[index]);
     }
     try text.writer.writeByte('\n');
@@ -1211,13 +1216,15 @@ pub fn render(arena: Allocator, statement: sqlite.Statement, limit: u32, scope_t
         @min(limit * 2, 2_000),
     }) else try text.writer.print("({d} row{s})", .{ count, if (count == 1) "" else "s" });
     var details: Writer.Allocating = .init(arena);
-    try details.writer.print("{{\"columns\":{f},\"rows\":{s},\"count\":{d},\"more\":{},", .{
+    try details.writer.writeAll("{\"columns\":");
+    try details.writer.print("{f},\"rows\":{s},\"count\":{d},\"more\":{},", .{
         std.json.fmt(header[0..columns], .{}), rows.written(), count, more,
     });
     if (scope_text.len != 0) try details.writer.print("\"scope\":{f},", .{
         std.json.fmt(try arena.print("scope: {s}", .{scope_text}), .{}),
     });
-    try details.writer.print("\"text\":{f}}}", .{std.json.fmt(text.written(), .{})});
+    try details.writer.print("\"text\":{f}", .{std.json.fmt(text.written(), .{})});
+    try details.writer.writeByte('}');
     return .{ .text = text.written(), .details_json = details.written() };
 }
 

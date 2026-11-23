@@ -673,7 +673,10 @@ test "codemode: a read helper accepts always=true after an outcome stop" {
         \\tools.write{path="skipped"}
         \\print(type(pick({items={}, always=true}, "path")))
     , r.opts());
-    try testing.expect(std.mem.find(u8, r.result.text, "\ntable\n") != null);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{r.result.text});
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "table\n\n[script error]"));
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
 test "codemode: an explicit expect=ok failure stops even when read" {

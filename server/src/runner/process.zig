@@ -4215,7 +4215,14 @@ const CoordinationRig = struct {
 
     /// Runs `script` as the model's one codemode call; its result lives in the rig's arena.
     fn run(rig: *CoordinationRig, script: []const u8) !Output {
+        var output: [1]Output = undefined;
+        try rig.run_scripts(&.{script}, &output);
+        return output[0];
+    }
+
+    fn run_scripts(rig: *CoordinationRig, scripts: []const []const u8, output: []Output) !void {
         const testing = std.testing;
+        std.debug.assert(scripts.len == output.len);
         const io = testing.io;
         const gpa = testing.allocator;
         const fake = @import("../providers/fake.zig");
@@ -4264,13 +4271,21 @@ const CoordinationRig = struct {
         });
         defer session_catalog.deinit();
 
-        const replies = [_]fake.Reply{ .{ .script = .{
-            .tool = script,
-            .tool_name = "codemode",
-            .tool_arg = "code",
-            .text = "done",
-        } }, .{ .script = .{ .text = "done" } } };
-        var provider = try fake.Server.init(io, 0, &replies);
+        const replies = try arena.alloc(fake.Reply, scripts.len + 1);
+        for (scripts, replies[0..scripts.len], 0..) |script, *reply, index| {
+            var stream: std.Io.Writer.Allocating = .init(arena);
+            try fake.write_script(&stream.writer, .{ .tool = script, .tool_name = "codemode", .tool_arg = "code", .text = "done" }, false);
+            const id = try arena.print("call_fake_{d}", .{index + 1});
+            reply.* = .{ .recorded = try std.mem.replaceOwned(
+                u8,
+                arena,
+                stream.written(),
+                "call_fake_1",
+                id,
+            ) };
+        }
+        replies[scripts.len] = .{ .script = .{ .text = "done" } };
+        var provider = try fake.Server.init(io, 0, replies);
         defer provider.deinit(io, gpa);
         var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
         defer serving_provider.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
@@ -4290,7 +4305,7 @@ const CoordinationRig = struct {
         const agent = models.agent();
         try agent.select_model("fake/m");
         try agent.prompt("go");
-        var output: ?Output = null;
+        var ended: u32 = 0;
         var waited: u32 = 0;
         while (waited < 30_000) {
             const next = agent.next() orelse break;
@@ -4299,17 +4314,44 @@ const CoordinationRig = struct {
                     waited += 1;
                     try io.sleep(.fromMilliseconds(1), .awake);
                 },
-                .tool_end => |end| output = .{
-                    .text = try arena.dupe(u8, end.output),
-                    .failed = end.is_error,
+                .tool_end => |end| {
+                    if (ended == output.len) return error.UnexpectedToolEnd;
+                    output[ended] = .{
+                        .text = try arena.dupe(u8, end.output),
+                        .failed = end.is_error,
+                    };
+                    ended += 1;
                 },
                 .done, .failure => break,
                 else => {},
             }
         }
-        return output orelse error.NoToolEnd;
+        if (ended != output.len) return error.NoToolEnd;
     }
 };
+
+test "runner process: store and load share values across scripts in only one session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var first: CoordinationRig = undefined;
+    try first.init(.{ .id = "yw_1", .agent = .worker });
+    defer first.deinit();
+    var results: [3]CoordinationRig.Output = undefined;
+    try first.run_scripts(&.{
+        "store('k', {answer=41})\nreturn 'saved'",
+        "local v = load('k')\nstore('k', {answer=v.answer + 1})\nreturn v.answer",
+        "return load('k').answer",
+    }, &results);
+    try testing.expectEqualStrings("saved", results[0].text);
+    try testing.expectEqualStrings("41", results[1].text);
+    try testing.expectEqualStrings("42", results[2].text);
+
+    var second: CoordinationRig = undefined;
+    try second.init(.{ .id = "yw_2", .agent = .worker });
+    defer second.deinit();
+    const separate = try second.run("return tostring(load('k'))");
+    try testing.expectEqualStrings("nil", separate.text);
+}
 
 /// The trace a coordination script's result ends with: `count` rows, `rows` one per line.
 fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
@@ -4581,18 +4623,17 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
         \\local m, p, c, s = me(), parent(), children(), siblings()
         \\local q = query{from='runs', limit=1}
         \\local all = query{from='runs'}
-        \\local _, e = pcall(query, {from='runs', where={state='done'}})
-        \\local _, f = pcall(query, {from='steps'})
-        \\return m.id .. ' ' .. m.state .. '|' .. p.id .. '|' .. #c .. ' ' .. c[1].name .. ' ' .. c[1].plan .. ' ' .. c[1].step .. '|' .. #s .. ' ' .. s[1].id .. '|' .. q.count .. ' ' .. tostring(q.more) .. ' ' .. #q.rows .. '|' .. all.count .. ' ' .. tostring(all.more) .. '|' .. tostring(e) .. '|' .. tostring(f)
+        \\local done = query{from='runs', where={state='done'}, select='id'}
+        \\local steps = query{from='steps', select={'plan.title', 'n'}}
+        \\return table.concat({m.id, m.state, p.id, #c, c[1].name, c[1].plan, c[1].step,
+        \\  #s, s[1].id, q.count, tostring(q.more), #q.rows, all.count, tostring(all.more),
+        \\  done.rows[1].id, steps.count}, '|')
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    // query reads the worker's run and its child; the limit sets more. A query-map field that
-    // is not built is refused by name, and so is an unknown from.
-    try testing.expectEqualStrings("yw_1 running|yw_p|1 fixer 1 2|1 yw_s|1 true 1|2 false|query:" ++
-        " where is not built in this server yet; fields: from, limit|from is runs, mail or " ++
-        "plans", output.text);
+    // query reads the session tree, including siblings, then applies its filters.
+    try testing.expect(std.mem.startsWith(u8, output.text, "yw_1|running|yw_p|1|fixer|1|2|1|yw_s|1|true|1|4|false|yw_s|0"));
 }
 
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {

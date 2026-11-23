@@ -3751,7 +3751,7 @@ fn gate_row(
         .{ "text", "text" },
         .{ "error", "error" },
     };
-    for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
+    for (FIELDS) |pair| try put(ev, row, pair[0], runner_step_field(ev, t, pair[1]));
     try put_text(
         ev,
         row,
@@ -3759,6 +3759,15 @@ fn gate_row(
         try last_lines(ev.arena, try text_of(ev, get(ev, t, "text")), STEP_TAIL_LINES),
     );
     return row;
+}
+
+// tests{} always gives a string log. A step has a spill field only when there is a file.
+fn runner_step_field(ev: *Eval, result: TableId, field: []const u8) Value {
+    const v = get(ev, result, field);
+    if (std.mem.eql(u8, field, "log") and v.kind == .string) {
+        if (value.as_str(&ev.o, v).len == 0) return NIL;
+    }
+    return v;
 }
 
 /// The text of a steps{} or gate{} result: a head line, a line per row (a failed one with its
@@ -3919,7 +3928,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 .{ "text", "text" },
                 .{ "error", "error" },
             };
-            for (FIELDS) |pair| try put(ev, row, pair[0], get(ev, t, pair[1]));
+            for (FIELDS) |pair| try put(ev, row, pair[0], runner_step_field(ev, t, pair[1]));
             try put_text(
                 ev,
                 row,
@@ -5020,15 +5029,15 @@ fn git_data_rows(c: Call, out: TableId, rows: GitRows, from: []const u8, log: i6
     try put(ev, log_result, "more", bool_value(more));
 
     try git_data_diff(c, out, rows.diff, from);
-    const check_items = try new_list(ev);
+    const check_rows = try new_list(ev);
     var check = std.mem.tokenizeScalar(u8, rows.check, '\n');
     var check_count: i64 = 0;
     while (check.next()) |line| {
         if (std.mem.findScalar(u8, " +-", line[0]) != null) continue;
         check_count += 1;
-        try set_at(ev, check_items, check_count, try value.str_copy(&ev.o, ev.arena, line));
+        try set_at(ev, check_rows, check_count, try value.str_copy(&ev.o, ev.arena, line));
     }
-    const check_result = try git_section(c, out, "check", check_items);
+    const check_result = try git_section(c, out, "check", check_rows);
     try put(ev, check_result, "total", value.int_value(check_count));
 }
 
