@@ -184,7 +184,7 @@ test "env file: a write keeps the other process's keys, sorts them and drops com
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const path = try temp_path(arena, &tmp, "env");
     try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "# mine\nZ_KEY=z\nOLD=o\n" });
@@ -197,12 +197,11 @@ test "env file: a write keeps the other process's keys, sorts them and drops com
     try testing.expectEqualStrings(HEADER ++ "A_KEY=a\nZ_KEY=z\n", written);
     // No temporary file stays; the lock file does.
     var walker = tmp.dir.iterate();
-    var names: u32 = 0;
-    while (try walker.next(io)) |entry| {
+    for (0..2) |_| {
+        const entry = (try walker.next(io)) orelse return error.MissingFile;
         try testing.expect(!std.mem.startsWith(u8, entry.name, ".ymir-env-"));
-        names += 1;
     }
-    try testing.expectEqual(2, names);
+    try testing.expectEqual(null, try walker.next(io));
     if (builtin.os.tag != .windows) {
         const stat = try tmp.dir.statFile(io, "env", .{});
         try testing.expectEqual(0o600, stat.permissions.toMode() & 0o777);

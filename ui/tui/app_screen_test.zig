@@ -46,7 +46,7 @@ const Tui = struct {
         const tui_path = test_options.ymir_tui;
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
-        var tui_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        var tui_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const tui_len = try std.Io.Dir.cwd().realPathFile(testing.io, tui_path, &tui_buffer);
         var program_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const program = try std.mem.printSentinel(
