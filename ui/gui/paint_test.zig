@@ -319,7 +319,10 @@ test "composer hill: one clipped smooth union ends at the composer top" {
     var normal: Recorder = .init();
     defer normal.deinit();
     try paint.paint(&frame, &normal, fixture.resources(), scale_of(1), CLEAR);
-    try std.testing.expectEqualStrings("clip 39,19 2x2\nfill 39,20 2x1 #ffffff06\nclip none\n", normal.written());
+    try std.testing.expectEqualStrings(
+        "clip 39,19 2x2\nfill 39,20 2x1 #ffffff06\nclip none\n",
+        normal.written(),
+    );
 }
 
 test "popup drag: the GUI shadow paints outside the card before the fill" {

@@ -224,9 +224,11 @@ test "ymui style: the ring is a border kind that never moves the content" {
     // A framed style swaps its frame for the ring, in both metric sets.
     try testing.expectEqual(metrics.BorderKind.thin, filled.border_kind(&cells, .xs, .{}));
     try testing.expectEqual(metrics.BorderKind.focus, filled.border_kind(&cells, .xs, .{ .focus = true }));
-    try testing.expectEqual(metrics.BorderKind.thin, filled.border_kind(&pixels, .xs, .{ .focus = true }));
+    const filled_focus = filled.border_kind(&pixels, .xs, .{ .focus = true });
+    try testing.expectEqual(metrics.BorderKind.thin, filled_focus);
     // A style without a frame: a ring in pixels (the padding holds it), its colors only in cells.
-    try testing.expectEqual(metrics.BorderKind.thin, list.border_kind(&pixels, .xs, .{ .focus = true }));
+    const list_focus = list.border_kind(&pixels, .xs, .{ .focus = true });
+    try testing.expectEqual(metrics.BorderKind.thin, list_focus);
     try testing.expectEqual(metrics.BorderKind.none, list.border_kind(&cells, .xs, .{ .focus = true }));
     try testing.expectEqual(metrics.BorderKind.none, list.border_kind(&pixels, .xs, .{}));
 }

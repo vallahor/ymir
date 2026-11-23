@@ -272,7 +272,7 @@ test "composer record: align the live footer controls at both densities" {
         try expect_record(&screen, "color=text radius=pill tag=send");
         try screen.t.click_tag(ctx, "send");
         try screen.settle();
-        try testing.expectEqual(app_file.Intent.submit, app.take_intent());
+        try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.take_intent());
     }
 }
 
