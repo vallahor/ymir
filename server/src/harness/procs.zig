@@ -1455,22 +1455,21 @@ fn send_all(socket: Fd, parts: []const []const u8) bool {
 /// A Unix socket pair: [0] the harness's end (non-blocking), [1] the shell's. Both close on
 /// exec; macOS: no SIGPIPE on the harness's end.
 pub fn socket_pair() ?[2]Fd {
-    if (IS_WINDOWS) return null;
+    return socket_pair_checked() catch null;
+}
+
+pub const SocketPairError = error{ Unsupported, Create, CloseOnExec, Nonblocking };
+
+/// Like `socket_pair`, with the failed setup step for callers that report it.
+pub fn socket_pair_checked() SocketPairError![2]Fd {
+    if (IS_WINDOWS) return error.Unsupported;
     const c = std.c;
     var pair: [2]Fd = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
-    fd_module.set_cloexec(pair[0]) catch {
-        fd_module.close_pair(pair);
-        return null;
-    };
-    fd_module.set_cloexec(pair[1]) catch {
-        fd_module.close_pair(pair);
-        return null;
-    };
-    fd_module.set_nonblock(pair[0]) catch {
-        fd_module.close_pair(pair);
-        return null;
-    };
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.Create;
+    errdefer fd_module.close_pair(pair);
+    fd_module.set_cloexec(pair[0]) catch return error.CloseOnExec;
+    fd_module.set_cloexec(pair[1]) catch return error.CloseOnExec;
+    fd_module.set_nonblock(pair[0]) catch return error.Nonblocking;
     if (builtin.os.tag.isDarwin()) {
         const SO_NOSIGPIPE: c_int = 0x1022;
         const on: c_int = 1;

@@ -1014,6 +1014,24 @@ pub const Client = struct {
         const launched = servers.launch(argv, root);
         const started = switch (launched) {
             .failure => |failure| {
+                switch (failure) {
+                    .socket => |step| {
+                        notes.reason = switch (step) {
+                            .create => "pipe failed",
+                            .nonblocking => "cannot make language server stdin nonblocking",
+                        };
+                    },
+                    .start => |status| {
+                        if (posix_status_name(status.code)) |name| {
+                            notes.reason = try arena.print("cannot start {s}: E{s}", .{ config.command[0], name });
+                        }
+                    },
+                    else => {},
+                }
+                if (notes.reason.len > 0) {
+                    try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+                    return null;
+                }
                 const detail: FailureText = .{ .failure = failure };
                 notes.reason = try arena.print("cannot start {s}: {f}", .{ config.command[0], detail });
                 try notes.text.print(arena, "lsp: {s} did not start: {f}\n", .{ config.server, detail });
@@ -2017,6 +2035,12 @@ const EndText = struct {
     }
 };
 
+fn posix_status_name(code: u32) ?[]const u8 {
+    if (IS_WINDOWS or code == 0 or code > std.math.maxInt(u16)) return null;
+    const status: std.c.E = @fromBackingInt(@as(u16, @intCast(code)));
+    return std.enums.tagName(std.c.E, status);
+}
+
 const FailureText = struct {
     failure: Servers.Failure,
 
@@ -2029,6 +2053,7 @@ const FailureText = struct {
                 var it = missing.iterator();
                 while (it.next()) |capability| try w.print(" {t}", .{capability});
             },
+            .socket => unreachable, // The caller reports the setup step directly.
             .start => |failure| try w.print("{t} (code {d})", .{ failure.reason, failure.code }),
         }
     }

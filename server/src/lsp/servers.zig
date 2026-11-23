@@ -66,6 +66,7 @@ pub const Failure = union(enum) {
     unsupported,
     /// The sandbox lacks these capabilities and the user did not accept their absence.
     sandbox: Capabilities,
+    socket: enum { create, nonblocking },
     start: process.Child.StartFailure,
 };
 
@@ -329,8 +330,12 @@ fn start_server(servers: *Servers, index: usize) void {
 fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
     if (IS_WINDOWS) return .unsupported;
     const slot = &servers.slots[index];
-    const pair = Procs.socket_pair() orelse
-        return .{ .start = .{ .reason = .system_resources, .code = 0 } };
+    const pair = Procs.socket_pair_checked() catch |err| return switch (err) {
+        error.Unsupported => .unsupported,
+        error.Create => .{ .socket = .create },
+        error.Nonblocking => .{ .socket = .nonblocking },
+        error.CloseOnExec => .{ .start = .{ .reason = .system_resources, .code = 0 } },
+    };
     defer fd_module.close(pair[1]);
     var missing: Capabilities = .empty;
     const prepared = guard_module.prepare(arena, &servers.guard, .{

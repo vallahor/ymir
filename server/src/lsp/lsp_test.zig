@@ -1014,6 +1014,26 @@ test "lsp tool E08: a slow write does not shorten the reply wait" {
     try fixture.expect_tool_text(args, "alpha (function) a.fk:1: fn alpha() {");
 }
 
+test "lsp tool E33: the spawn error names the configured command and status" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const missing = try arena.print("{s}/missing-interpreter", .{fixture.workspace});
+    const program = try arena.print("{s}/bad-server", .{fixture.workspace});
+    try fixture.write("ws/bad-server", try arena.print("#!{s}\n", .{missing}));
+    try fixture.tmp.dir.setFilePermissions(testing.io, "ws/bad-server", .fromMode(0o755), .{});
+    const settings = try arena.print(
+        \\[{{"id":"broken","extensions":[".fk"],"lsp":{{"command":[{f}]}}}}]
+    , .{std.json.fmt(program, .{})});
+    fixture.table = try languages.merge(arena, &.{settings});
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"a.fk","server":"broken"}
+    , try arena.print("lsp: cannot start {s}: ENOENT", .{program}));
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
 test "lsp tool E34: a server that stops reading reaches the write deadline" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
