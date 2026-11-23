@@ -352,7 +352,7 @@ pub const Composer = struct {
         } else null;
         try Images.draw_chip(ctx, id, Images.chip_label(chip), .{
             .remove = remove,
-            .kind = kind,
+            .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
             .advance = ctx.text_size(kind.role, chip).width,
             .lead = ctx.text_size(kind.role, mention_file.TOK_PAD).width,
             .ink = .accent,
@@ -699,7 +699,10 @@ pub const Composer = struct {
             .height = @floatFromInt(composer.frame_lines(ctx)),
             .visible_lines = composer.text_lines(),
         };
-        const pitch = ctx.label_size(.{ .style = .editor }, "").height;
+        const pitch = @max(
+            ctx.label_size(.{ .style = .editor }, "").height,
+            composer.min_line_height(ctx),
+        );
         const top: f32 = @floatFromInt(metrics.space(.sm));
         const inner = metrics.gap(.toolbar_pad);
         const minimum = 3 * metrics.line;
@@ -720,6 +723,13 @@ pub const Composer = struct {
             .height = editor + footer_height + composer.shell_lines() * metrics.line,
             .visible_lines = @intFromFloat(@max(1, @floor((editor - top - 2 * inner) / pitch))),
         };
+    }
+
+    fn min_line_height(composer: *const Composer, ctx: *const Context) f32 {
+        if (ctx.metrics.unit == .pixel and composer.images.has_chip(composer.text())) {
+            return ctx.metrics.chat.body_line;
+        }
+        return 0;
     }
 
     /// Cells reserve complete rows for the field and its controls.
@@ -916,6 +926,7 @@ pub const Composer = struct {
             else
                 editing,
             .lines = options.visible_lines,
+            .min_line_height = composer.min_line_height(ctx),
             .undo = &composer.undo,
             .word_scope = mention_file.word_scope,
             .chips = mention_file.chip_next,

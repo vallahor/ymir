@@ -2346,6 +2346,7 @@ fn bubble_text(ctx: *Context, marks: Marks, text: []const u8) Error!void {
         const name_width = ctx.text_size(.ui, name).width;
         const lead = ctx.text_size(.ui, @import("mention.zig").TOK_PAD).width;
         try Images.draw_chip(ctx, id, name, .{
+            .pitch = ctx.metrics.chat.body_line,
             .advance = advance,
             .lead = @min(lead, @max(1, advance - name_width - ctx.metrics.line / 10)),
             .ink = .strong,
