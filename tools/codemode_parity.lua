@@ -206,15 +206,16 @@ add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text
     { id = "tests", run = { "/usr/bin/printf", "parity test passed\n" }, format = "lines" },
   } },
 })
+local RESTART_TASK = "RESTART-WORKER: one effect"
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
 -- the effect: tool_effects 1 and parent_notices 1 on each binary.
 add("cost", "supervisor_restart", {
-  'local r = start{task = "RESTART-WORKER: one effect", name = "restart worker", scout_skip = "parity"}\n' ..
+  ('local r = start{task = %q, name = "restart worker", scout_skip = "parity"}\n'):format(RESTART_TASK) ..
     'store("w", r.run)\ntext(r.text)',
   'pcall(wait, {ids = {load("w")}, seconds = 30})\ntext(query{from = "runs", select = {"id", "state"}}.text)' },
   { kind = "cost", restart = true, wire = { [1] = "restart" }, rules = { "user\tRESTART-WORKER\tcodemode\t" ..
-    json.encode({ language = "lua", code = 'text(tools.bash{command = "echo x >> \\"$HOME/effect.txt\\""})' }) } })
+    json.encode({ language = "lua", code = 'text(tools.bash{command = "echo x >> \\"$TMPDIR/effect.txt\\""})' }) } })
 -- The cost scenario: main discovers once, starts a worker with the scout evidence, the worker runs a focused test and
 -- keeps its log, main queries in one call, the context folds, main resumes. It records cost proxies, not equality.
 add("cost", "worker_flow", {
@@ -420,34 +421,33 @@ end
 -- message once); repeated reads (read calls of a path read before, in the code of the codemode calls); prefix changes
 -- (a request of a conversation whose messages do not start with the messages of the conversation's last request).
 -- A conversation is the requests with the same first user message.
--- With home (the restart scenario) it also counts model switches (a request whose model is not the one before), the
--- tool effects (lines of home/effect.txt) and the parent notices (distinct user messages of main's conversation that
--- name the worker). The fake provider logs requests, not answers: usage and cost are unknown, not zero.
-local function cost_of(log, home)
+-- With an effect file (the restart scenario) it also counts model switches, lines of the effect file and
+-- completion notices in the parent's requests. The fake provider logs requests, not answers: usage and cost
+-- are unknown, not zero.
+local function cost_of(log, effect)
   local m = { requests = 0, tool_result_bytes = 0, repeated_reads = 0, prefix_changes = 0, conversations = 0 }
   local model, notices = nil, {}
-  if home then
+  if effect then
     m.model_switches, m.usage, m.parent_notices = 0, "unknown", 0
-    local effects = fs.read(path.join(home, "effect.txt")) or ""
-    m.tool_effects = select(2, effects:gsub("\n", ""))
+    m.tool_effects = select(2, (fs.read(effect) or ""):gsub("\n", ""))
   end
   local seen_tool, seen_call, read_paths, last = {}, {}, {}, {}
   for line in (fs.read(log) or ""):gmatch("[^\n]+") do
     local ok, body = pcall(json.decode, line)
     if ok and type(body) == "table" and type(body.messages) == "table" then
       m.requests = m.requests + 1
-      if home then
+      if effect then
         if model ~= nil and body.model ~= model then m.model_switches = m.model_switches + 1 end
         model = body.model
       end
-      local encoded, key = {}, nil
+      local encoded, key, request_notices = {}, nil, 0
       for _, msg in ipairs(body.messages) do
         encoded[#encoded + 1] = json.encode(msg)
         if not key and msg.role == "user" then key = content_text(msg.content) or "" end
         local said = msg.role == "user" and content_text(msg.content) or ""
-        if home and key and key:find(PROMPT, 1, true) and said:find("restart worker", 1, true) and not notices[said] then
+        if effect and key and key:find(PROMPT, 1, true) and said:find("[ymir_worker completed]", 1, true) then
+          request_notices = request_notices + 1
           notices[said] = true
-          m.parent_notices = m.parent_notices + 1
         end
         if msg.role == "tool" then
           local t = content_text(msg.content) or ""
@@ -469,6 +469,7 @@ local function cost_of(log, home)
           end
         end
       end
+      if effect then m.parent_notices = math.max(m.parent_notices, request_notices) end
       key = key or ""
       local before = last[key]
       if not before then
@@ -483,6 +484,11 @@ local function cost_of(log, home)
       end
       last[key] = encoded
     end
+  end
+  if effect then
+    local distinct = 0
+    for _ in pairs(notices) do distinct = distinct + 1 end
+    m.parent_notices = math.max(m.parent_notices, distinct)
   end
   return m
 end
@@ -515,6 +521,7 @@ local function run_arm(bin, case, dir)
   local listen = path.join(dir, "l")
   local zig_socket = path.join(listen, "server.sock")
   local rules, log = path.join(dir, "rules.tsv"), path.join(dir, "provider.log")
+  local effect = case.restart and path.join(tmp, "effect.txt") or nil
   local function guard(project, ...)
     assert(safe_root.check(dir, project, repo, home, state, tmp, listen, zig_socket, ...))
   end
@@ -647,12 +654,19 @@ local function run_arm(bin, case, dir)
       end
       local wire = case.wire and case.wire[n]
       if wire == "restart" then
-        -- The interrupt: the host dies once the worker's effect file exists (its tool result is in), before the
-        -- parent can take the completion notice; then it starts again on the same state.
-        local effect = path.join(home, "effect.txt")
+        -- The worker can write in its temp folder, not in HOME. Wait for both its effect and its result.
+        guard(repo, effect)
+        local worker_prompt = { [RESTART_TASK] = true }
         local wait_end = time.now() + TURN_MS / 1000
-        while not fs.exists(effect) and time.now() < wait_end do time.sleep(0.05) end
-        if not fs.exists(effect) then return nil, "the worker made no effect before the restart" end
+        local ready
+        repeat
+          ready = fs.exists(effect) and provider_texts(log, worker_prompt)
+          if not ready then time.sleep(0.05) end
+        until ready or time.now() >= wait_end
+        if not ready then return nil, "the worker's effect and result did not arrive before the restart" end
+        if cost_of(log, effect).parent_notices > 0 then
+          return nil, "the parent took the completion notice before the restart"
+        end
         host:kill()
         conn:close()
         conn = nil
@@ -681,9 +695,15 @@ local function run_arm(bin, case, dir)
     guard(repo, log)
     if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
     if case.kind == "cost" then
-      local m = cost_of(log, case.restart and home or nil)
+      local m = cost_of(log, effect)
       m.logical_turns = turns
-      return { text = json.encode(m), cost = m, is_error = false, failed = {} }
+      local failed = {}
+      if case.restart then
+        for _, key in ipairs({ "tool_effects", "parent_notices" }) do
+          if m[key] ~= 1 then failed[#failed + 1] = ("%s: wanted 1, got %d"):format(key, m[key]) end
+        end
+      end
+      return { text = json.encode(m), cost = m, is_error = false, failed = failed }
     end
     if case.kind == "description" then
       local text, missing = description_text(log)
@@ -905,11 +925,6 @@ for index, case in ipairs(cases) do
       end
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
-    elseif case.kind == "cost" then
-      count.expected = count.expected + 1
-      print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
-      keep(case, "ref", got.ref.text)
-      keep(case, "zig", got.zig.text)
     elseif #got.ref.failed + #got.zig.failed > 0 then
       count.differs = count.differs + 1
       bad = bad + 1
@@ -917,6 +932,11 @@ for index, case in ipairs(cases) do
       for _, arm in ipairs({ "ref", "zig" }) do
         for _, f in ipairs(got[arm].failed) do print(("  %s: %s"):format(arm, f)) end
       end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif case.kind == "cost" then
+      count.expected = count.expected + 1
+      print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
     elseif not at and got.ref.is_error == got.zig.is_error then
