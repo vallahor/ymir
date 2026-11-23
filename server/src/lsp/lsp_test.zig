@@ -94,10 +94,12 @@ const Fixture = struct {
             \\ {{"id":"fake-pull-fail","extensions":[".fkf"],"lsp":{{"id":"fake-pull-fail","command":[{f},"pull_fail"]}}}},
             \\ {{"id":"fake-drop-open","extensions":[".fkd"],"lsp":{{"id":"fake-drop-open","command":[{f},"drop_open"]}}}},
             \\ {{"id":"fake-end-on-open","extensions":[".fke"],"lsp":{{"id":"fake-end-on-open","command":[{f},"end_on_open"]}}}},
+            \\ {{"id":"fake-block-write","extensions":[".fkb"],"lsp":{{"id":"fake-block-write","command":[{f},"block_write"]}}}},
+            \\ {{"id":"fake-slow-reply","extensions":[".fkw"],"lsp":{{"id":"fake-slow-reply","command":[{f},"slow_reply"]}}}},
             \\ {{"id":"lua","lsp":{{"id":"lua-missing","command":["ymir-no-such-language-server"]}}}},
             \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}},
             \\ {{"id":"python","lsp":{{"id":"fake-python-hang","command":[{f},"hang"]}}}}]
-        , .{ fake, fake, fake, fake, fake, fake, fake, fake, fake, fake })});
+        , .{ fake, fake, fake, fake, fake, fake, fake, fake, fake, fake, fake, fake })});
         try fixture.servers.start(.{
             .gpa = testing.allocator,
             .io = io,
@@ -686,14 +688,48 @@ test "lsp client: a crash is reported, and the next call starts a fresh server" 
     try expect_contains(second.text, "ended during textDocument/definition");
 }
 
-test "lsp client: a server that does not answer in time is stopped" {
+test "lsp tool E08: a silent server reports the method wait and is stopped" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
-    try fixture.init(.{ .request_ns = 300 * std.time.ns_per_ms });
+    try fixture.init(.{ .request_ns = std.time.ns_per_s });
     defer fixture.deinit();
-    const answer = try fixture.ask(.{ .kind = .references, .path = "h.fkh", .symbol = "alpha" });
-    try expect_contains(answer.text, "fake-hang did not answer textDocument/references in time");
+    try fixture.expect_tool_failure(
+        \\{"action":"references","path":"h.fkh","symbol":"alpha"}
+    , "lsp: textDocument/references: no answer in 1 s");
     try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
+}
+
+test "lsp tool E08: a slow write does not shorten the reply wait" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{ .request_ns = 1200 * std.time.ns_per_ms });
+    defer fixture.deinit();
+    try fixture.write("ws/slow.fkw", SOURCE);
+    const args = try wide_workspace_args(&fixture, "slow.fkw");
+    // The two 800 ms waits exceed one 1200 ms window, but each phase fits.
+    try fixture.expect_tool_text(args, "alpha (function) a.fk:1: fn alpha() {");
+}
+
+test "lsp tool E34: a server that stops reading reaches the write deadline" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    fixture.client.options.write_ns = 300 * std.time.ns_per_ms;
+    try fixture.write("ws/blocked.fkb", SOURCE);
+    const args = try wide_workspace_args(&fixture, "blocked.fkb");
+    try fixture.expect_tool_failure(args, "lsp: language server write deadline reached");
+    try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
+}
+
+fn wide_workspace_args(fixture: *Fixture, path: []const u8) ![]const u8 {
+    const arena = fixture.arena_state.allocator();
+    // This request cannot fit in the socket buffer while the server is not reading.
+    const search_text = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(search_text, 'a');
+    return arena.print(
+        \\{{"action":"symbols","path":{f},"query":{f}}}
+    , .{ std.json.fmt(path, .{}), std.json.fmt(search_text, .{}) });
 }
 
 test "lsp client: the timeouts and diagnostics waits of the doc, and no idle timer" {
@@ -990,7 +1026,7 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
     try expect_contains(result.text, "]:4: lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
 }
 
-test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spent server gives its row" {
+test "lsp scout E01: the semantic deadline gives its own timeout row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(.{});
@@ -1040,7 +1076,14 @@ test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spen
     const late = try scout.call(arena,
         \\{"path":"h.py","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(late.text, "  [LSP h.py: timeout; ");
+    const prefix = "  [LSP h.py:";
+    const at = std.mem.find(u8, late.text, prefix) orelse return error.TestExpectedEqual;
+    const length = std.mem.findScalar(u8, late.text[at..], '\n') orelse late.text.len - at;
+    try testing.expectEqualStrings(
+        "  [LSP h.py: timeout; navigation deadline reached; read{path=\"h.py\",outline=true}; " ++
+            "retry lsp{action=\"symbols\",path=\"h.py\"} after checking Settings → Code checks]",
+        late.text[at..][0..length],
+    );
     try testing.expect(clock.monotonic_ns() - started < 3 * std.time.ns_per_s);
     // At most 2 files per scout call: the third query gets no server.
     const spent = try scout.call(arena,
