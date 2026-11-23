@@ -15,6 +15,7 @@ gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 messages: std.ArrayList(Message) = .empty,
 has_fold: bool = false,
+fold_skills: []const types.FoldSkill = &.{},
 
 /// The most messages the history holds; a fold runs long before this.
 pub const MESSAGES_MAX: u32 = 100_000;
@@ -62,8 +63,32 @@ pub fn add_to_last(history: *History, block: Block) error{OutOfMemory}!void {
     last.blocks = blocks;
 }
 
+/// Own the skill-only blocks saved by the last fold.
+pub fn restore_fold_skills(
+    history: *History,
+    skills: []const types.FoldSkill,
+) error{OutOfMemory}!void {
+    history.fold_skills = try clone_fold_skills(history.arena.allocator(), skills);
+}
+
+fn clone_fold_skills(
+    arena: std.mem.Allocator,
+    skills: []const types.FoldSkill,
+) std.mem.Allocator.Error![]const types.FoldSkill {
+    const out = try arena.alloc(types.FoldSkill, skills.len);
+    for (out, skills) |*target, source| {
+        target.* = .{ .row = source.row, .block = try clone_block(arena, source.block) };
+    }
+    return out;
+}
+
 /// The history becomes `note` as one user message and the messages from `keep_from` on.
-pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMemory}!void {
+pub fn fold(
+    history: *History,
+    note: []const u8,
+    keep_from: usize,
+    skills: []const types.FoldSkill,
+) error{OutOfMemory}!void {
     assert(keep_from <= history.messages.items.len);
     var next: std.heap.ArenaAllocator = .init(history.gpa);
     errdefer next.deinit();
@@ -76,10 +101,12 @@ pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMe
     note_blocks[0] = .{ .text = try arena.dupe(u8, note) };
     list.appendAssumeCapacity(.{ .role = .user, .blocks = note_blocks });
     for (kept) |message| list.appendAssumeCapacity(try clone_message(arena, message));
+    const fold_skills = try clone_fold_skills(arena, skills);
     history.messages.deinit(history.gpa);
     history.arena.deinit();
     history.messages = list;
     history.arena = next;
+    history.fold_skills = fold_skills;
     history.has_fold = true;
 }
 
@@ -92,6 +119,8 @@ pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
     var list: std.ArrayList(Message) = .empty;
     errdefer list.deinit(history.gpa);
     try list.ensureTotalCapacity(history.gpa, from);
+    const skills = if (from > 0) history.fold_skills else &.{};
+    const fold_skills = try clone_fold_skills(next.allocator(), skills);
     for (history.messages.items[0..from]) |message| list.appendAssumeCapacity(
         try clone_message(next.allocator(), message),
     );
@@ -99,6 +128,7 @@ pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
     history.arena.deinit();
     history.messages = list;
     history.arena = next;
+    history.fold_skills = fold_skills;
     if (from == 0) history.has_fold = false;
 }
 
@@ -137,9 +167,13 @@ pub fn close_open_calls(history: *History) error{ OutOfMemory, HistoryFull }!voi
 pub const CALLS_MAX: u32 = 64;
 
 pub fn clone_message(arena: std.mem.Allocator, message: Message) error{OutOfMemory}!Message {
-    const blocks = try arena.alloc(Block, message.blocks.len);
-    for (message.blocks, blocks) |block, *out| out.* = try clone_block(arena, block);
-    return .{ .role = message.role, .blocks = blocks };
+    return .{ .role = message.role, .blocks = try clone_blocks(arena, message.blocks) };
+}
+
+fn clone_blocks(arena: std.mem.Allocator, blocks: []const Block) error{OutOfMemory}![]const Block {
+    const out = try arena.alloc(Block, blocks.len);
+    for (blocks, out) |block, *copy| copy.* = try clone_block(arena, block);
+    return out;
 }
 
 fn clone_block(arena: std.mem.Allocator, block: Block) error{OutOfMemory}!Block {
@@ -206,7 +240,7 @@ test "agent history: append, fold and the results of calls that never ran" {
     try testing.expectEqualStrings("c1", result.call_id);
     try testing.expectEqualStrings(NOT_STARTED, result.parts[0].text);
     try testing.expect(result.is_error);
-    try history.fold("[ymir summary] note", 1);
+    try history.fold("[ymir summary] note", 1, &.{});
     try testing.expectEqual(@as(usize, 3), history.items().len);
     try testing.expectEqualStrings("[ymir summary] note", history.items()[0].blocks[0].text);
     try testing.expectEqualStrings("c1", history.items()[1].blocks[0].tool_call.id);

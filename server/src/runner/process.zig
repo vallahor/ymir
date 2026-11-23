@@ -1355,6 +1355,7 @@ const ModelConfig = struct {
     descriptor: descriptor_module.Descriptor,
     model: []const u8,
     secret: []const u8,
+    window: u64 = Native.WINDOW_DEFAULT,
 };
 
 /// The bench runner's context size in tokens: a main session folds past it, over the `context`
@@ -1406,7 +1407,11 @@ fn model_of(
         return plugin_model_of(arena, found, model, env);
     if (descriptor_module.find(provider)) |found| {
         const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
-        return .{ .descriptor = found.*, .model = model, .secret = secret };
+        const window = for (descriptor_module.CATALOG) |listed| {
+            if (!std.mem.eql(u8, listed.provider, provider)) continue;
+            if (std.mem.eql(u8, listed.id, model)) break listed.window;
+        } else Native.WINDOW_DEFAULT;
+        return .{ .descriptor = found.*, .model = model, .secret = secret, .window = window };
     }
     // A custom provider of the environment speaks the chat wire.
     const url = env.get(try custom_var(arena, provider, "URL")) orelse return null;
@@ -1676,6 +1681,9 @@ fn plugin_model_of(
             key_env = CLAUDE_TOKEN_ENV;
         },
     };
+    const window = for (provider.models) |listed| {
+        if (std.mem.eql(u8, listed.id, model)) break listed.window;
+    } else Native.WINDOW_DEFAULT;
     // The Anthropic wire keeps the flags of the built-in Anthropic provider: thinking in the
     // history and explicit cache marks.
     const flags: descriptor_module.Flags = switch (wire) {
@@ -1693,6 +1701,7 @@ fn plugin_model_of(
         },
         .model = model,
         .secret = if (key_env.len > 0) env.get(key_env) orelse "" else "",
+        .window = window,
     };
 }
 
@@ -2111,7 +2120,18 @@ const Models = struct {
             registry.entries
         else
             &.{};
-        const found = try model_of(next_arena.allocator(), full, models.env, entries);
+        var found = try model_of(next_arena.allocator(), full, models.env, entries);
+        if (found) |*config| {
+            if (std.mem.eql(u8, config.descriptor.id, chatgpt_models.PROVIDER) and
+                plugin_provider_of(entries, chatgpt_models.PROVIDER) == null)
+            {
+                for (try models.chatgpt_listed()) |listed| {
+                    if (!std.mem.eql(u8, listed.id, config.model)) continue;
+                    if (listed.context_window >= 0) config.window = @intCast(listed.context_window);
+                    break;
+                }
+            }
+        }
         const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
         // A provider whose key is not set gets no request: the guide says which key to set. A
         // subscription renews its credential from the Claude Code login on the first request.
@@ -2166,6 +2186,7 @@ const Models = struct {
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
+        models.native.config.window = config.window;
         // A plugin provider that overrides `openai-chatgpt` renews nothing.
         const chatgpt = std.mem.eql(u8, config.descriptor.id, ChatgptLogin.PROVIDER) and
             plugin_provider_of(entries, ChatgptLogin.PROVIDER) == null;

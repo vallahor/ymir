@@ -66,6 +66,9 @@ pub const Block = union(enum) {
     }
 };
 
+/// Skill text from a folded row, in its original order in the session.
+pub const FoldSkill = struct { row: i64, block: Block };
+
 pub const Message = struct {
     role: Role,
     blocks: []const Block,

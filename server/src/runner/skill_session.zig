@@ -594,6 +594,24 @@ pub fn project(
     firsts: []const i64,
     floor: ?i64,
 ) Allocator.Error![]const types.Message {
+    return session.project_view(arena, messages, firsts, floor, .send);
+}
+
+pub const View = union(enum) {
+    send,
+    estimate,
+    /// The first kept row; project just the raw skill events in the span being summarized.
+    fold: i64,
+};
+
+pub fn project_view(
+    session: *SkillSession,
+    arena: Allocator,
+    messages: []const types.Message,
+    firsts: []const i64,
+    floor: ?i64,
+    view: View,
+) Allocator.Error![]const types.Message {
     session.mutex.lockUncancelable(session.io);
     defer session.mutex.unlock(session.io);
     if (session.events.items.len == 0) return messages;
@@ -601,27 +619,56 @@ pub fn project(
         arena,
         messages.len + session.events.items.len,
     );
-    const note: usize = if (floor != null and messages.len > 0) 1 else 0;
+    const note: usize = if (floor != null and messages.len > 0 and view != .fold) 1 else 0;
     if (note != 0) out.appendAssumeCapacity(messages[0]);
     var next = note;
     for (session.events.items, 0..) |event, index| {
         const before_fold = if (floor) |keep| event.row != 0 and event.row < keep else false;
         const row = if (event.row == 0) std.math.maxInt(i64) else event.row;
-        while (next < @min(firsts.len, messages.len) and firsts[next] < row) : (next += 1)
+        if (view == .fold) {
+            if (before_fold or row >= view.fold) continue;
+        }
+        while (next < @min(firsts.len, messages.len) and firsts[next] < row) : (next += 1) {
+            if (view != .fold and session.payload_dropped(messages[next], firsts[next])) continue;
             out.appendAssumeCapacity(messages[next]);
+        }
         const visible = switch (event.kind) {
             .@"ymir-skill", .@"ymir-skill-off" => index >= session.names.items[@backingInt(event.name)].from,
             .@"ymir-skill-select", .@"ymir-skill-deselect" => !before_fold,
             .@"ymir-skill-drop" => false,
         };
-        if (!visible) continue;
+        if (view != .fold and !visible) continue;
+        if (event.kind == .@"ymir-skill-drop") continue;
         const blocks = try arena.alloc(types.Block, 1);
-        blocks[0] = .{ .text = event.text };
+        blocks[0] = if (event.kind == .@"ymir-skill") .{ .skill_text = .{
+            .text = event.text,
+            .provenance = .{
+                .name = session.names.items[@backingInt(event.name)].text,
+                .action = if (event.again) .again else .load,
+            },
+        } } else .{ .text = event.text };
         out.appendAssumeCapacity(.{ .role = .user, .blocks = blocks });
     }
-    out.appendSliceAssumeCapacity(messages[next..]);
-    session.seen = @intCast(session.events.items.len);
+    for (messages[next..], next..) |message, index| {
+        if (view != .fold and index < firsts.len) {
+            if (session.payload_dropped(message, firsts[index])) continue;
+        }
+        out.appendAssumeCapacity(message);
+    }
+    if (view == .send) session.seen = @intCast(session.events.items.len);
     return out.items;
+}
+
+// The caller holds the session lock. A reload after a drop must not revive old carried text.
+fn payload_dropped(session: *const SkillSession, message: types.Message, row: i64) bool {
+    if (message.role != .user or message.blocks.len != 1) return false;
+    const block = message.blocks[0];
+    if (block != .skill_text) return false;
+    const index = session.lookup(block.skill_text.provenance.name) orelse return false;
+    const from = session.names.items[@backingInt(index)].from;
+    if (from == 0) return false;
+    const dropped = session.events.items[from - 1].row;
+    return dropped == 0 or row < dropped;
 }
 
 fn reserve(session: *const SkillSession, count: u32, bytes: usize) error{SkillHistoryFull}!void {
@@ -751,7 +798,7 @@ test "session skill: selection, drop, deselect and fold keep separate state" {
     const folded = try session.project(arena, &.{note}, &.{9}, 3);
     try testing.expectEqual(2, folded.len);
     try testing.expectEqualStrings("summary", folded[0].blocks[0].text);
-    try testing.expectEqualStrings(expected, folded[1].blocks[0].text);
+    try testing.expectEqualStrings(expected, folded[1].blocks[0].skill_text.text);
     try testing.expect(!session.pending());
     try expect_call(
         &session,
