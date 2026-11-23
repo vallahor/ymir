@@ -41,6 +41,8 @@ pub const Page = enum(u8) {
     data,
     shell,
     panels,
+    editing,
+    navigation,
 };
 
 page: Page = .none,
@@ -165,6 +167,9 @@ panels_wrap: bool = true,
 panels_numbers: bool = true,
 panels_restore: bool = false,
 
+editing_page: @import("Wave7Editing.zig") = .{},
+navigation_page: @import("Wave7Navigation.zig") = .{},
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -213,6 +218,8 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .data => try kit.data_page(ctx),
         .shell => try kit.shell_page(ctx),
         .panels => try kit.panels_page(ctx),
+        .editing => try kit.editing_page.draw(ctx),
+        .navigation => try kit.navigation_page.draw(ctx),
     }
     component.column_end(ctx);
 }
