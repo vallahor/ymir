@@ -105,6 +105,7 @@ pub const Theme = struct {
     colors: std.EnumArray(ColorToken, Rgba),
     code: std.EnumArray(CodeRole, Rgba),
     source: ColorSource = .rgb,
+    tone: themes.Tone = .dark,
     panel_fill: ColorToken = .surface,
     /// The title bar, text fields, and inset chat surfaces share this fill.
     title_fill: ColorToken = .code,
@@ -455,7 +456,7 @@ pub const Sides = struct {
 };
 
 /// The face box centers the hill; it spans the circle top to the composer top.
-pub const ComposerHill = struct { scale: f32, hot: bool };
+pub const ComposerHill = struct { scale: f32, color: Rgba };
 
 /// The renderer composites this effect before the card fill.
 pub const PopupShadow = struct { color: Rgba, radius: f32, blur: f32, offset_y: f32 };

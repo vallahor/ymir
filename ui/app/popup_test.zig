@@ -1259,7 +1259,11 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     for (frame.commands) |*cmd| switch (cmd.kind) {
         .custom => |custom| if (custom == .composer_hill) {
             try testing.expectEqual(face, cmd.box);
-            try testing.expectEqual(hot, custom.composer_hill.hot);
+            const expected: ymui.command.Rgba = if (ctx.options.theme.tone == .light)
+                .{ .r = 31, .g = 35, .b = 40, .a = if (hot) 13 else 5 }
+            else
+                .{ .r = 255, .g = 255, .b = 255, .a = if (hot) 12 else 6 };
+            try testing.expectEqual(expected, custom.composer_hill.color);
             try testing.expectEqual(scale, custom.composer_hill.scale);
             hills += 1;
         },
@@ -1315,11 +1319,16 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     try testing.expectEqual(hints, fills);
 }
 
-fn more_pixels(scale: f32) !void {
+fn more_pixels(scale: f32, theme: ymui.themes.ThemeId) !void {
     var screen: Screen = .{};
     const size: ymui.metrics.Size = .{ .width = 900 * scale, .height = 500 * scale };
     try more_screen(&screen, .pixels(size, scale), &MORE_COMMANDS);
     defer screen.deinit();
+    screen.app.take_setting(.{ .key = "theme", .value = .{ .string = @tagName(theme) } });
+    try screen.settle();
+    try testing.expectEqual(theme, screen.app.status.theme());
+    const tone: ymui.themes.Tone = if (theme == .github_light) .light else .dark;
+    try testing.expectEqual(tone, screen.ctx.options.theme.tone);
     try more_record(&screen, scale, false, false, false);
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();
@@ -1460,11 +1469,15 @@ test "status More: the fresh composer has a centered handle and no session skill
 }
 
 test "status More: idle, hot, open and crowded pixel records at s1" {
-    try more_pixels(1);
+    try more_pixels(1, .targino);
 }
 
 test "status More: idle, hot, open and crowded pixel records at s2" {
-    try more_pixels(2);
+    try more_pixels(2, .targino);
+}
+
+test "status More: GitHub Light uses text ink for the idle and highlighted hill" {
+    try more_pixels(1, .github_light);
 }
 
 test "app skills menu: Skills (N) opens it; Available opens the others; Enter puts /skill:NAME" {
