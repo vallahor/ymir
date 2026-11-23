@@ -47,8 +47,8 @@ pub const Options = struct {
     /// `YMIR_HEADLESS_REAL=1`: the app talks to the real host (started for the folder when
     /// none listens), whose agents run on the model the environment names.
     real: bool = false,
-    /// The environment, for the host's socket path: needed when `real`.
-    environ_map: ?*const std.process.Environ.Map = null,
+    /// The state directory override and, with the real host, its socket path.
+    environ_map: *const std.process.Environ.Map,
 };
 
 /// The real host the runner's app talks to.
@@ -457,11 +457,11 @@ const Runner = struct {
         const number = runner.scripted.len + 1;
         const id = std.fmt.bufPrint(&buffer, SESSION_PREFIX ++ "{d}", .{number}) catch unreachable;
         const index = try runner.scripted_add(id, true);
-        try runner.open_session(index);
+        try runner.open_session(index, .created);
     }
 
     /// Opens a scripted session: its timeline loads from the lines it got so far.
-    fn open_session(runner: *Runner, index: u32) !void {
+    fn open_session(runner: *Runner, index: u32, kind: ymir_app.app.SessionKind) !void {
         const arena = runner.arena_state.allocator();
         const id = try arena.dupe(u8, runner.scripted_id(index));
         const snapshot: wire.Snapshot = .{
@@ -469,8 +469,9 @@ const Runner = struct {
             .session = .{ .id = id, .status = .idle, .last_seq = 0 },
         };
         try runner.app.timeline.load(arena, snapshot);
-        try runner.app.set_current(id);
+        try runner.app.switch_session(id, kind);
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
+        runner.app.restore_worker_order();
     }
 
     /// Wire lines for scripted session `index`: kept for its next open and drawn when it is
@@ -753,7 +754,8 @@ const Runner = struct {
             },
             .open => |index| {
                 if (index >= app.session_count()) return;
-                try runner.open_session(runner.scripted_find(app.session_id(index)) orelse return);
+                const session = runner.scripted_find(app.session_id(index)) orelse return;
+                try runner.open_session(session, .existing);
             },
             .create => try runner.new_session(),
             .submit => {
@@ -1664,6 +1666,17 @@ pub fn run(
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
     defer app.deinit();
+    var persistence = try @import("state_store").Persistence.open(
+        gpa,
+        io,
+        options.environ_map,
+        true,
+    );
+    defer persistence.close(io);
+    var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
+    const project_root = path_buffer[0..project_len];
+    try persistence.restore(&app, project_root);
     // The window starts with the keys in the prompt.
     app.focus = .composer;
     app.palette.skill_rows = false;
@@ -1700,7 +1713,7 @@ pub fn run(
         };
     }
     if (options.real) {
-        const environ_map = options.environ_map.?;
+        const environ_map = options.environ_map;
         client = try .init(gpa, io, .{ .name = "ymir" });
         client_live = true;
         const arena = runner.arena_state.allocator();
@@ -1730,12 +1743,12 @@ pub fn run(
         }
     } else if (options.session) |id| {
         const index = runner.scripted_find(id) orelse try runner.scripted_add(id, true);
-        try runner.open_session(index);
+        try runner.open_session(index, .existing);
     } else {
         // The launch's session is lazy: it starts at its first prompt, its first agent line or
         // `agent-start`.
         const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
-        try runner.open_session(index);
+        try runner.open_session(index, .created);
     }
     try runner.settle();
     const commands = script.entries.items(.command);
@@ -1754,5 +1767,6 @@ pub fn run(
         try out.flush();
         if (runner.quit) break;
     }
+    try persistence.save(io, gpa, &app, project_root);
     return 0;
 }

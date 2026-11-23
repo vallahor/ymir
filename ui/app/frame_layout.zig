@@ -117,12 +117,25 @@ pub const Sizes = struct {
 
 /// Which side cards show: the saved choice, and what the frame's width does to it now.
 pub const Panels = struct {
+    sidebar_w: f32 = Sizes.PIXELS.sidebar,
+    right_w: f32 = Sizes.PIXELS.right,
+
     /// The saved choice: the side stays hidden at any width.
     hidden: std.EnumArray(Side, bool) = .initFill(false),
     /// The frame is too narrow for the side now.
     narrow: std.EnumArray(Side, bool) = .initFill(false),
     /// Shown anyway: toggled on while the width hides it; cleared once it fits.
     forced: std.EnumArray(Side, bool) = .initFill(false),
+
+    pub fn sizes_for(panels: *const Panels, metrics: *const Metrics) Sizes {
+        var sizes = Sizes.of(metrics);
+        if (metrics.unit == .pixel) {
+            const scale = metrics.line / PIXEL_LINE;
+            sizes.sidebar = panels.sidebar_w * scale;
+            sizes.right = panels.right_w * scale;
+        }
+        return sizes;
+    }
 
     /// Sets the sides the frame's `width` is too narrow for: the right pane goes when the
     /// center would get less than `center_narrow` beside it and the narrowest sidebar, the

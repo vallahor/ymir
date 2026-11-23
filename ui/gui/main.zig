@@ -73,7 +73,7 @@ pub fn main(init: std.process.Init) !u8 {
     var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
     const gpa = if (options.metrics) memory.allocator() else init.gpa;
     switch (options.mode) {
-        .app => return app_screen(init, gpa, err_out, options, &memory),
+        .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
             var screen: ymui.gallery.Gallery = .{};
             return show(gpa, init.io, err_out, out, &screen, options, &memory);
@@ -526,6 +526,9 @@ fn window_options(title: [:0]const u8, options: Arguments) gui.window.Options {
     if (options.size_given) {
         window.width = options.width;
         window.height = options.height;
+    } else if (options.mode == .app) {
+        window.width = 1400;
+        window.height = 900;
     }
     return window;
 }
@@ -535,23 +538,32 @@ fn app_screen(
     init: std.process.Init,
     gpa: std.mem.Allocator,
     err_out: *std.Io.Writer,
+    out: *std.Io.Writer,
     options: Arguments,
     memory: *gui.frame_stats.CountingAllocator,
 ) !u8 {
     const folder = options.folder;
     const io = init.io;
-    var socket_buffer: [ymir_client.client.SOCKET_PATH_BYTES_MAX]u8 = undefined;
-    const socket_path = discover.default_socket_path(
-        &socket_buffer,
+    var persistence = try @import("state_store").Persistence.open(
+        gpa,
+        io,
         init.environ_map,
-    ) catch |err| switch (err) {
-        error.NoStateFolder => return fail(
-            err_out,
-            "ymir: no state folder: set HOME or YMIR_STATE_DIR\n",
-            .{},
-        ),
-        error.NoSpaceLeft => return fail(err_out, "ymir: the host socket path is too long\n", .{}),
+        false,
+    );
+    defer persistence.close(io);
+    const root = persistence.root orelse {
+        // No state root means there is no default host socket either. Keep the window usable.
+        var offline: App = .init(gpa);
+        defer offline.deinit();
+        offline.focus = .composer;
+        offline.composer.set_notice(.failure, "No state folder. Offline; state not saved.", .{});
+        return show(gpa, io, err_out, out, &offline, options, memory);
     };
+    const socket_path = try std.fs.path.join(init.arena.allocator(), &.{
+        root, "run", "host", "server.sock",
+    });
+    if (socket_path.len >= ymir_client.client.SOCKET_PATH_BYTES_MAX)
+        return fail(err_out, "ymir: the host socket path is too long\n", .{});
     var folder_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_folder = discover.real_folder(io, folder, &folder_buffer) catch |err| {
         var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
@@ -589,6 +601,7 @@ fn app_screen(
     // The window starts with the keys in the prompt; its skills have their own menu.
     app.focus = .composer;
     app.palette.skill_rows = false;
+    try persistence.restore(&app, project_folder);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     _ = arena_state.reset(.retain_capacity);
 
@@ -603,6 +616,7 @@ fn app_screen(
         .frames_max = options.frames_max,
         .report = report_or_null,
     });
+    persistence.save_on_exit(io, gpa, &app, project_folder);
     try report.finish();
     return 0;
 }
