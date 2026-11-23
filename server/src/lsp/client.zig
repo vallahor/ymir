@@ -355,9 +355,9 @@ pub const Client = struct {
         const probe = switch (try client.select_probe(arena, table, path, request.server)) {
             .probe => |selected| selected,
             .refused => |answer| return answer,
-            .missing => |why| {
-                if (data) |source| return client.fallback(arena, request, absolute, source, why);
-                return client.no_file(arena, absolute);
+            .missing => |absence| {
+                if (data == null and absolute.len > 0) return client.no_file(arena, absolute);
+                return client.unavailable(arena, table, request, path, data, absence);
             },
         };
         const config = probe.config;
@@ -639,7 +639,7 @@ pub const Client = struct {
         const probe = switch (try client.select_probe(arena, table, path, request.server)) {
             .probe => |selected| selected,
             .refused => |answer| return answer,
-            .missing => |why| return fail(arena, "lsp: {s}", .{why}),
+            .missing => |absence| return client.unavailable(arena, table, request, path, null, absence),
         };
         var notes: StartupNotes = .{};
         const index = try client.session_of(
@@ -681,10 +681,17 @@ pub const Client = struct {
 
     const Probe = struct { config: config_module.Config, program: []const u8, root: []const u8 };
 
+    const AbsentCandidate = struct { server: []const u8, detail: []const u8 };
+
+    const Absence = struct {
+        missing: std.ArrayList(AbsentCandidate) = .empty,
+        skipped: std.ArrayList(AbsentCandidate) = .empty,
+    };
+
     const Selection = union(enum) {
         probe: Probe,
         refused: Answer,
-        missing: []const u8,
+        missing: Absence,
 
         fn refuse(message: []const u8) Selection {
             return .{ .refused = .{ .text = message, .failed = true } };
@@ -706,9 +713,17 @@ pub const Client = struct {
         var best: ?Probe = null;
         var nearest: usize = 0;
         var tied: std.ArrayList([]const u8) = .empty;
+        var absence: Absence = .{};
         for (try config_module.candidates(arena, table, path)) |candidate| {
             const config = candidate.config;
-            const program = try client.find_program(arena, config) orelse continue;
+            if (skipped_folder(workspace, path, config.skip)) |folder| {
+                try absence.skipped.append(arena, .{ .server = config.server, .detail = folder });
+                continue;
+            }
+            const program = try client.find_program(arena, config) orelse {
+                try absence.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
+                continue;
+            };
             const marker = try marked_root(arena, io, workspace, path, config.markers);
             const probe: Probe = .{ .config = config, .program = program, .root = marker orelse workspace };
             if (std.mem.eql(u8, config.server, preferred)) return .{ .probe = probe };
@@ -730,14 +745,84 @@ pub const Client = struct {
                 .{ tied.items.len, std.fs.path.basename(path), try std.mem.join(arena, ", ", tied.items), json_string(tied.items[0]), extension, try client.user_checks_path(arena) },
             ));
         }
-        // Keep the single-file fallback reason when no candidate can start.
-        return .{ .missing = switch (try config_module.of_path(arena, table, path)) {
-            .missing => |why| why,
-            .config => |config| try arena.print(
-                "the language server {s} is not installed ({s} is not on PATH)",
-                .{ config.server, config.command[0] },
-            ),
-        } };
+        return .{ .missing = absence };
+    }
+
+    fn skipped_folder(workspace: []const u8, path: []const u8, skip: []const []const u8) ?[]const u8 {
+        if (skip.len == 0) return null;
+        assert(inside(path, workspace));
+        const relative = path[workspace.len..];
+        const parent = std.fs.path.dirname(relative) orelse return null;
+        var parts = std.mem.tokenizeAny(u8, parent, if (IS_WINDOWS) "/\\" else "/");
+        while (parts.next()) |part| {
+            for (skip) |folder| {
+                if (std.mem.eql(u8, part, folder)) return part;
+            }
+        }
+        return null;
+    }
+
+    fn unavailable(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        path: []const u8,
+        source: ?[]const u8,
+        absence: Absence,
+    ) Allocator.Error!Answer {
+        const miss = try client.no_installed_text(arena, path, absence);
+        // Keep the short detail used by the semantic receiver for a single missing program.
+        const reason = if (absence.missing.items.len == 1 and absence.skipped.items.len == 0)
+            try arena.print("the language server {s} is not installed ({s} is not on PATH)", .{
+                absence.missing.items[0].server, absence.missing.items[0].detail,
+            })
+        else if (miss.len > 0)
+            miss["lsp: ".len..]
+        else
+            "";
+        if (source) |data| {
+            if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
+                if (try outline_fallback(arena, request, path, client.shown_path(path), data, reason)) |answer|
+                    return answer;
+            }
+        }
+        const message = if (miss.len > 0) miss else try arena.print(
+            "lsp: no language server for {s} (servers: {s}; Settings → Code checks, {s}). " ++
+                "grep pattern=<name> path={s} finds names.",
+            .{
+                std.fs.path.basename(path),
+                try config_module.server_list(arena, client.options.io, client.options.path_env, table),
+                try client.user_checks_path(arena),
+                if (request.path.len > 0) request.path else ".",
+            },
+        );
+        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = reason };
+    }
+
+    fn no_installed_text(client: *Client, arena: Allocator, path: []const u8, absence: Absence) Allocator.Error![]const u8 {
+        const missing = absence.missing.items;
+        const skipped = absence.skipped.items;
+        if (missing.len == 0 and skipped.len == 0) return "";
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "lsp: no language server for {s}:", .{std.fs.path.basename(path)});
+        for (missing, 0..) |entry, index| {
+            try out.print(arena, "{s} {s} ({s} not found on PATH)", .{
+                if (index == 0) "" else ",", entry.server, entry.detail,
+            });
+        }
+        for (skipped, 0..) |entry, index| {
+            try out.print(arena, "{s} {s} skips {s}/", .{
+                if (index == 0 and missing.len == 0) "" else ",", entry.server, entry.detail,
+            });
+        }
+        try out.print(
+            arena,
+            ". Install one, or add another in {s}: {{\"servers\": [{{\"id\": \"<name>\", " ++
+                "\"include\": [\"*{s}\"], \"command\": [\"<program>\"]}}]}}.",
+            .{ try client.user_checks_path(arena), std.fs.path.extension(path) },
+        );
+        return out.items;
     }
 
     fn explicit_probe(
