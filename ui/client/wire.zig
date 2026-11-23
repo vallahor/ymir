@@ -369,6 +369,13 @@ pub const SessionParams = struct {
     session: []const u8,
 };
 
+pub const ModelListParams = struct {
+    session: []const u8,
+    /// With no session, the project whose catalog the composer opens.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
+};
+
 pub const PolicyLogParams = struct {
     session: []const u8,
     limit: ?i64 = null,
@@ -711,7 +718,7 @@ pub const SettingsReadResult = struct {
 /// `values` (an object of keys) or `key` and `value`.
 pub const SettingsWriteParams = struct {
     session: []const u8,
-    /// With no session, the project whose launch mode changes.
+    /// With no session, the project whose launch settings change.
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
     scope: WriteScope,
@@ -770,11 +777,11 @@ pub fn Params(comptime method: Method) type {
         .@"session/stats",
         .@"session/read",
         .@"commands/list",
-        .@"model/list",
         .@"workers/list",
         .@"workers/cancel",
         .@"settings/schema",
         => SessionParams,
+        .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
         .@"queue/list" => SessionParams,

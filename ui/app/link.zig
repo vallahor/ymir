@@ -102,18 +102,29 @@ pub fn start_sessions(
         return report(app, client, "project/sessions", err);
 }
 
-/// The new chat's settings before the host has a session. Older hosts leave the default chip.
-pub fn load_project_access(
+/// Read project launch settings and resolve a saved model's live display name.
+pub fn load_project_draft(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) LinkError!void {
+    try read_project_draft(app, client, arena, project);
+    if (app.status.model().len == 0) return;
+    load_project_catalog(app, client, arena, project) catch |err|
+        return report(app, client, "model/list", err);
+}
+
+fn read_project_draft(
     app: *App,
     client: *Client,
     arena: Allocator,
     project: Project,
 ) LinkError!void {
     if (!client.serves(.@"settings/read")) return;
-    const keys = &.{ "mode", "sandbox" };
     const params: wire.SettingsReadParams = switch (project) {
-        .id => |id| .{ .session = "", .project = id, .keys = keys },
-        .root => |root| .{ .session = "", .root = root, .keys = keys },
+        .id => |id| .{ .session = "", .project = id },
+        .root => |root| .{ .session = "", .root = root },
     };
     const read = client.call(arena, .@"settings/read", params) catch |err| switch (err) {
         error.Remote => {
@@ -312,10 +323,13 @@ fn perform_intent(
         .remove_skill => |index| try remove_skill(app, client, arena, index),
         .load_diff => try load_diff(app, client, arena),
         .trust => try trust(app, client, arena),
-        .palette_load => try load_palette(app, client, arena),
+        .palette_load => if (app.current() == null)
+            try load_project_catalog(app, client, arena, project)
+        else
+            try load_palette(app, client, arena),
         .write_setting => |chosen| {
             if (app.current() == null) {
-                try write_project_mode(app, client, arena, project, chosen);
+                try write_project_draft(app, client, arena, project, chosen);
             } else try write_setting(app, client, arena, chosen);
         },
         .find_files => try find_files(app, client, arena),
@@ -392,7 +406,12 @@ fn submit(
     if (app.composer.editing != .none) return queue_link.save(app, client, arena);
     // Opening the first session clears draft options. Capture this submission first.
     const exclude = app.composer.exclude;
-    if (app.current() == null) try create(app, client, arena, project);
+    if (app.current() == null) {
+        const pin = app.status.model().len != 0;
+        try create(app, client, arena, project);
+        app.pin_draft_settings = pin;
+    }
+    if (app.pin_draft_settings) try pin_draft_settings(app, client, arena);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
     if (is_compact(app.composer.text())) {
@@ -509,6 +528,46 @@ fn load_model_catalog(
     return models;
 }
 
+/// Copy a saved draft model and effort to the session before it receives its first prompt.
+fn pin_draft_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    const id = app.current().?;
+    const model = app.status.model();
+    var values: std.json.ObjectMap = .{};
+    if (model.len != 0) try values.put(arena, "model", .{ .string = model });
+    const level = @tagName(app.status.thinking_level());
+    if (!app.status.thinking_read_only()) {
+        try values.put(arena, "thinking", .{ .string = level });
+    }
+    if (values.count() > 0) {
+        _ = try client.call(arena, .@"settings/write", .{
+            .session = id,
+            .scope = .session,
+            .values = .{ .object = values },
+        });
+    }
+    app.pin_draft_settings = false;
+    try read_session(app, client, arena, id);
+}
+
+/// The real catalog is available on the project before there is a runner.
+fn load_project_catalog(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    project: Project,
+) Error!void {
+    const params: wire.ModelListParams = switch (project) {
+        .id => |id| .{ .session = "", .project = id },
+        .root => |root| .{ .session = "", .root = root },
+    };
+    const models = client.call(arena, .@"model/list", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    app.status.set_model_catalog(models.models);
+    try app.palette.fill(app.gpa, .{}, models, &.{});
+}
+
 /// The palette's lists of the open session: its commands and skills, the models, the settings
 /// and their values in force. A refusal of one shows its reason; the palette keeps what came.
 fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -614,29 +673,38 @@ fn write_context(
     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
 }
 
-/// Save the draft mode at project scope, then read the effective mode and sandbox.
-fn write_project_mode(
+/// Save a launch choice without creating a session, then read the effective settings.
+fn write_project_draft(
     app: *App,
     client: *Client,
     arena: Allocator,
     project: Project,
     chosen: palette_file.Chosen,
 ) Error!void {
-    if (chosen != .setting or chosen.setting.setting != status_file.MODE_SETTING) return;
-    const entry = &status_file.SETTINGS[status_file.MODE_SETTING];
-    const value = status_file.value_json(entry, chosen.setting.value);
+    switch (chosen) {
+        .setting => |setting| if (setting.setting != status_file.MODE_SETTING) return,
+        .model, .typed, .thinking => {},
+        .toggle, .number, .text, .reset, .model_of, .context => return,
+    }
+    const write = app.palette.write_of(chosen) orelse return;
     var params: wire.SettingsWriteParams = .{
         .session = "",
-        .key = entry.key,
+        .key = write.key,
         .scope = .project,
-        .value = value,
+        .value = write.value,
     };
     switch (project) {
         .id => |id| params.project = id,
         .root => |root| params.root = root,
     }
     _ = try client.call(arena, .@"settings/write", params);
-    try load_project_access(app, client, arena, project);
+    try read_project_draft(app, client, arena, project);
+    if (chosen == .model and write.value == .string) {
+        if (std.mem.eql(u8, app.status.model(), write.value.string)) {
+            const entry = app.palette.entries.items[chosen.model];
+            app.status.set_model_name(app.palette.text(entry.detail));
+        }
+    }
 }
 
 /// `settings/write` of the palette's choice at the scope of its key. The notice says what was
@@ -1198,7 +1266,7 @@ pub fn relink(
                     try read_session(app, client, arena, id);
                     _ = try load_model_catalog(app, client, arena, id);
                 }
-            }
+            } else try load_project_draft(app, client, arena, project);
             return;
         } else |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},

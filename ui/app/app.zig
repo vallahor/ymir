@@ -204,6 +204,8 @@ pub const App = struct {
     /// The item of the last shell line this app sent, for Escape.
     shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
     shell_item_len: u8 = 0,
+    /// Keep a failed draft setting write ahead of the first prompt on retry.
+    pin_draft_settings: bool = false,
     intent: Intent = .none,
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
@@ -634,6 +636,7 @@ pub const App = struct {
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
+            app.pin_draft_settings = false;
             if (app.intent == .queue_action) app.intent = .none;
             try app.keep_queue_edit();
             if (app.current()) |old| {
@@ -1589,9 +1592,9 @@ pub const App = struct {
             .none => {},
             .model, .access => {
                 const has_session = app.current() != null;
-                if (has_session or (pixels and typed.action == .access)) {
+                if (has_session or pixels) {
                     app.palette.open_footer(if (typed.action == .model) .model else .access);
-                    if (has_session and (typed.action == .model or !app.palette.loaded)) {
+                    if (typed.action == .model or (has_session and !app.palette.loaded)) {
                         app.ask(.palette_load);
                     }
                     ctx.refresh(@src());

@@ -374,11 +374,15 @@ pub const Status = struct {
         for (models[0..@min(models.len, 65_536)]) |row| {
             if (!std.mem.eql(u8, row.provider, provider)) continue;
             if (!std.mem.eql(u8, row.id, id)) continue;
-            const label = markdown.clip_utf8(row.name, MODEL_BYTES_MAX);
-            @memcpy(status.model_label[0..label.len], label);
-            status.model_label_len = @intCast(label.len);
-            return;
+            return status.set_model_name(row.name);
         }
+    }
+
+    /// The live catalog's display name for the model in force.
+    pub fn set_model_name(status: *Status, name: []const u8) void {
+        const label = markdown.clip_utf8(name, MODEL_BYTES_MAX);
+        @memcpy(status.model_label[0..label.len], label);
+        status.model_label_len = @intCast(label.len);
     }
 
     pub fn model_chip_name(status: *const Status) []const u8 {

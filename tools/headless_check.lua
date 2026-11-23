@@ -268,7 +268,58 @@ local function tail_of(lines, stderr)
   return table.concat(kept, "\n")
 end
 
+-- Verify the launch choices over the private host socket, not from a retained UI frame.
+local function check_new_chat(job, started)
+  local connection, why = sock.connect(job.socket)
+  if not connection then return false, why end
+  local ok, failure = pcall(function()
+    local id = 0
+    local function call(method, params)
+      id = id + 1
+      assert(connection:send(json.encode({ jsonrpc = "2.0", id = id,
+        method = method, params = params })))
+      for _ = 1, 16 do
+        local message = json.decode(assert(connection:recv(1000)))
+        if message.id == id then
+          return assert(message.result, method .. ": " .. json.encode(message.error))
+        end
+      end
+      error(method .. ": no reply")
+    end
+    call("initialize", { protocol_version = 1,
+      client_info = { name = "new chat receiver", version = "1" } })
+    assert(connection:send('{"jsonrpc":"2.0","method":"initialized"}'))
+    local sessions = call("project/sessions", { root = job.project, limit = 2 }).sessions or {}
+    assert(#sessions == (started and 1 or 0), "wrong number of sessions")
+    if not started then return end
+    local function settings(params)
+      local out = {}
+      for _, setting in ipairs(call("settings/read", params).settings) do
+        out[setting.key] = setting.value
+      end
+      return out
+    end
+    local launch = settings({ session = "", root = job.project })
+    assert(launch.mode == "ask", "project did not save Ask")
+    assert(launch.model == "fake/m", "project did not save the model")
+    assert(launch.thinking == "adaptive", "project did not save Thinking")
+    local session = sessions[1].id
+    local effective = settings({ session = session, keys = { "mode" } })
+    assert(effective.mode == "ask", "new session did not receive Ask")
+    local pinned = settings({ session = session, scope = "session",
+      keys = { "model", "thinking" } })
+    assert(pinned.model == launch.model, "new session did not pin the model")
+    assert(pinned.thinking == launch.thinking, "new session did not pin Thinking")
+  end)
+  connection:close()
+  return ok, failure
+end
+
 local function finish(job, exit, why)
+  if exit == 0 and job.name == "real_new_chat" then
+    local ok, failure = check_new_chat(job, true)
+    if not ok then exit, why = 1, failure end
+  end
   if exit == 0 and job.name == "usage_gpt_direct" then
     local expected = "https://chatgpt.com/settings/usage"
     local count = 0
@@ -506,7 +557,8 @@ local function real_setup(job, index)
   local digits = url:match("^http://127%.0%.0%.1:(%d+)/v1$")
   local port = digits and #digits <= 5 and tonumber(digits)
   assert(port and port >= 1 and port <= 65535, "refuse invalid loopback fake provider URL")
-  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL = url, "m", "fake/m"
+  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS = url, "m"
+  if job.name ~= "real_new_chat" then vars.YMIR_MODEL = "fake/m" end
   print("private provider: " .. url .. " model=fake/m")
   vars.YMIR_HEADLESS_REAL = "1"
   local host_argv = { SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }
@@ -516,10 +568,19 @@ local function real_setup(job, index)
   end
   guard(project, work, vars, expected_socket)
   if other then guard(other, work, vars, expected_socket) end
+  if job.name == "real_new_chat" then
+    local trust = proc.run(clean({ SERVER, "--trust", project }, vars),
+      { cwd = work, timeout = 10 })
+    assert(trust.ok, "trust the private project: " .. tostring(trust.stderr))
+  end
   local host, socket = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
   assert(socket == expected_socket, "refuse unexpected host socket: " .. socket)
   if other then continue_setup(vars, work, project, other, socket) end
-  job.project = project
+  job.project, job.socket = project, socket
+  if job.name == "real_new_chat" then
+    local ok, failure = check_new_chat(job, false)
+    assert(ok, failure)
+  end
   return vars, work, { fake, host }
 end
 
