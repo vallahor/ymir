@@ -21,6 +21,9 @@ const Probe = struct {
     testing: Testing,
     date: ?Date = null,
     range_mode: bool = false,
+    time_mode: bool = false,
+    date_time: ?widget.DateTime = null,
+    time: widget.TimeOptions = .{ .tag = "clock" },
     range: ?DateRange = null,
     options: widget.DatePickerOptions = .{
         .tag = "date",
@@ -42,7 +45,12 @@ const Probe = struct {
     }
 
     pub fn run(probe: *Probe, ctx: *context.Context) context.Error!void {
-        const result = if (probe.range_mode)
+        const result = if (probe.time_mode)
+            try widget.date_time_picker(ctx, @src(), &probe.date_time, .{
+                .date = probe.options,
+                .time = probe.time,
+            })
+        else if (probe.range_mode)
             try widget.date_picker_range(ctx, @src(), &probe.range, probe.options)
         else
             try widget.date_picker(ctx, @src(), &probe.date, probe.options);
@@ -277,4 +285,60 @@ test "ymui wave8 date picker: presets obey restrictions and commit only on activ
         try expect_equal(allowed, probe.range.?);
         try expect_equal(2, probe.changes);
     }
+}
+
+test "ymui wave8 date picker: edit the time without closing the calendar" {
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.time_mode = true;
+        probe.time.format = .hour_12;
+        probe.time.default_time = .{ .hour = 14, .minute = 30, .second = 21 };
+        try probe.settle();
+        try probe.click("date");
+        try probe.click("clock.hour");
+        try probe.key(.up);
+        try expect_equal(null, probe.date_time);
+        try probe.click("grid.28");
+        try expect(probe.ctx.find_tag("popup") != null);
+        try expect_equal(INITIAL_DATE, probe.date_time.?.date);
+        try expect_equal(0, probe.date_time.?.time.second);
+        try expect(probe.has("2024-02-28 02:30 PM"));
+        try probe.click("clock.hour");
+        try probe.key(.up);
+        try expect_equal(15, probe.date_time.?.time.hour);
+        try expect(probe.has("2024-02-28 03:30 PM"));
+        try probe.key(.escape);
+        try expect_equal(15, probe.date_time.?.time.hour);
+        try expect_equal(probe.ctx.find_tag("date").?, probe.ctx.focus);
+        try probe.click("date");
+        try probe.click("grid.28");
+        try expect(probe.ctx.find_tag("popup") == null);
+        try expect_equal(2, probe.changes);
+        try probe.key(.delete);
+        try expect_equal(null, probe.date_time);
+    }
+}
+
+test "ymui wave8 date picker: commit a date and time preset with seconds" {
+    var probe: Probe = try .init(FRAMES[1]);
+    defer probe.deinit();
+    probe.time_mode = true;
+    probe.time.seconds = true;
+    const chosen: widget.DateTime = .{
+        .date = INITIAL_DATE,
+        .time = .{ .hour = 6, .minute = 7, .second = 8 },
+    };
+    probe.options.presets = &.{.{
+        .label = "Early meeting",
+        .tag = "early",
+        .value = .{ .date_time = chosen },
+    }};
+    try probe.settle();
+    try probe.click("date");
+    try probe.click("early");
+    try expect_equal(chosen, probe.date_time.?);
+    try expect_equal(1, probe.changes);
+    try expect(probe.has("2024-02-28 06:07:08"));
+    try expect(probe.ctx.find_tag("popup") == null);
 }

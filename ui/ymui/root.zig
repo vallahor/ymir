@@ -212,6 +212,7 @@ pub const calendar_range = calendars.calendar_range;
 pub const date_pickers = @import("date_picker.zig");
 pub const date_picker = date_pickers.date_picker;
 pub const date_picker_range = date_pickers.date_picker_range;
+pub const date_time_picker = date_pickers.date_time_picker;
 pub const time_fields = @import("time_field.zig");
 pub const time_field = time_fields.time_field;
 pub const otp_inputs = @import("otp_input.zig");
