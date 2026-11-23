@@ -358,6 +358,24 @@ pub const Semantic = enum(u8) {
 /// advances so a color or emphasis change does not move the rest of the line.
 pub const TextWidth = enum { label, advance };
 
+/// Optional ink alignment to a control or to the first line of a text label.
+pub const InkAnchor = union(enum) {
+    none,
+    input: Id,
+    adjacent_text: struct {
+        id: Id,
+        line_height: f32,
+        kind: ?metrics.LabelType = null,
+    },
+};
+
+pub const InkSlot = struct {
+    /// Offset from the emitted line box so a retained view can move both together.
+    offset_y: f32,
+    height: f32,
+    kind: ?metrics.LabelType = null,
+};
+
 /// How a rounded box opens onto a surface below it.
 pub const BottomJoin = enum(u8) { none, curved, flush_left };
 
@@ -389,6 +407,7 @@ pub const UserData = struct {
     color: ColorToken = .none,
     /// The code role of a text: its color comes from the theme's code colors.
     code: CodeRole = .none,
+    text_opacity: u8 = 255,
     border_color: ColorToken = .none,
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
@@ -408,6 +427,7 @@ pub const UserData = struct {
     image: ?ImageLayout = null,
     contents: Span = .empty,
     text_width: TextWidth = .label,
+    ink_anchor: InkAnchor = .none,
     link: Span = .empty,
     icon: Icon = .none,
     icon_size: IconSize = .normal,
@@ -482,7 +502,7 @@ pub const Command = struct {
             flush_left: f32 = 0,
         },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
-        text: struct { text: Span, color: Rgba },
+        text: struct { text: Span, color: Rgba, ink_slot: ?InkSlot = null },
         image: Image,
         scissor_start: struct { horizontal: bool, vertical: bool },
         scissor_end,
