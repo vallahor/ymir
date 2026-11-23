@@ -366,7 +366,7 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
             tail.clearRetainingCapacity();
         } else {
             const rest = tail.items.len - drop;
-            std.mem.copyForwards(u8, tail.items[0..rest], tail.items[drop..]);
+            @memmove(tail.items[0..rest], tail.items[drop..]);
             tail.shrinkRetainingCapacity(rest);
         }
     }
@@ -632,7 +632,7 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     }
     for (changes) |change| {
         const value = change.value orelse continue;
-        try list.append(memory, try std.fmt.allocPrint(memory, "{s}={s}", .{ change.name, value }));
+        try list.append(memory, try memory.print("{s}={s}", .{ change.name, value }));
     }
     procs.env_next = list.items;
     procs.wake();
@@ -1463,7 +1463,7 @@ fn windows_env(arena: std.mem.Allocator, env: []const []const u8) error{OutOfMem
         try out.append(arena, entry);
     }
     try out.append(arena, "CHERE_INVOKING=1");
-    if (profile.len > 0) try out.append(arena, try std.fmt.allocPrint(arena, "HOME={s}", .{profile}));
+    if (profile.len > 0) try out.append(arena, try arena.print("HOME={s}", .{profile}));
     return out.items;
 }
 

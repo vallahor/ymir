@@ -79,14 +79,14 @@ pub fn hint(arena: std.mem.Allocator, context: *const files.Context, full: []con
     }
     const shown = files.display(context, folder);
     if (close.items.len == 0) {
-        if (count > LISTED_MAX) return std.fmt.allocPrint(arena, "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).", .{ shown, count });
+        if (count > LISTED_MAX) return arena.print("\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).", .{ shown, count });
         std.mem.sort([]const u8, all.items, {}, name_less_than);
-        return std.fmt.allocPrint(arena, "\nNearest folder that exists: {s}. It has: {s}.", .{ shown, try std.mem.join(arena, ", ", all.items) });
+        return arena.print("\nNearest folder that exists: {s}. It has: {s}.", .{ shown, try std.mem.join(arena, ", ", all.items) });
     }
     std.mem.sort(Close, close.items, {}, Close.less_than);
     const names = try arena.alloc([]const u8, @min(close.items.len, CLOSE_SHOWN_MAX));
     for (names, close.items[0..names.len]) |*name, item| name.* = item.name;
-    return std.fmt.allocPrint(arena, "\nNearest folder that exists: {s}. Close names there: {s}.", .{ shown, try std.mem.join(arena, ", ", names) });
+    return arena.print("\nNearest folder that exists: {s}. Close names there: {s}.", .{ shown, try std.mem.join(arena, ", ", names) });
 }
 
 fn name_less_than(_: void, a: []const u8, b: []const u8) bool {

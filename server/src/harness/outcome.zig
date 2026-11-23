@@ -120,7 +120,7 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
     switch (run.stop) {
         .interrupt => return .{ .state = .interrupted, .report = INTERRUPTED },
         .timeout => return .{ .state = .timed_out, .report = TIMED_OUT },
-        .kill => return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed by ymir: {s}", .{if (run.stop_reason.len > 0) run.stop_reason else "stopped"}) },
+        .kill => return .{ .state = .killed, .report = try arena.print("killed by ymir: {s}", .{if (run.stop_reason.len > 0) run.stop_reason else "stopped"}) },
         .none => {},
     }
     const machine = if (run.machine != .none) run.machine else machine_of_end(run.end);
@@ -132,7 +132,7 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
             .bad_argument, .system_resources => .{ .state = .machine_error, .report = NOT_WATCHED },
         },
         .signaled => |signal| return .{ .state = .killed, .report = try killed_by(arena, signal, EXIT_SIGNAL_BASE + signal) },
-        .crashed => |code| return .{ .state = .killed, .report = try std.fmt.allocPrint(arena, "killed: crash 0x{X:0>8} ({s})", .{ code, crash_name(code) }) },
+        .crashed => |code| return .{ .state = .killed, .report = try arena.print("killed: crash 0x{X:0>8} ({s})", .{ code, crash_name(code) }) },
         .exited => |code| {
             if (code != 0) {
                 if (try exit_cause(arena, code, run.output)) |cause| return cause;
@@ -141,9 +141,9 @@ fn of_end(arena: std.mem.Allocator, run: Run, parser: Parser) error{OutOfMemory}
             const counts = parser.parse(run.output);
             const word = @tagName(state);
             if (counts) |c| {
-                return .{ .state = state, .counts = c, .report = try std.fmt.allocPrint(arena, "{s} (exit {d}): {d} passed, {d} failed, {d} skipped", .{ word, code, c.passed, c.failed, c.skipped }) };
+                return .{ .state = state, .counts = c, .report = try arena.print("{s} (exit {d}): {d} passed, {d} failed, {d} skipped", .{ word, code, c.passed, c.failed, c.skipped }) };
             }
-            return .{ .state = state, .report = try std.fmt.allocPrint(arena, "{s} (exit {d}): no results found", .{ word, code }) };
+            return .{ .state = state, .report = try arena.print("{s} (exit {d}): no results found", .{ word, code }) };
         },
     }
 }
@@ -167,8 +167,8 @@ pub fn exit_cause(arena: std.mem.Allocator, code: u32, output: []const u8) error
 }
 
 fn killed_by(arena: std.mem.Allocator, signal: u32, exit: u32) error{OutOfMemory}![]const u8 {
-    if (signal_name(signal)) |name| return std.fmt.allocPrint(arena, "killed by signal SIG{s} (exit {d})", .{ name, exit });
-    return std.fmt.allocPrint(arena, "killed by signal signal {d} (exit {d})", .{ signal, exit });
+    if (signal_name(signal)) |name| return arena.print("killed by signal SIG{s} (exit {d})", .{ name, exit });
+    return arena.print("killed by signal signal {d} (exit {d})", .{ signal, exit });
 }
 
 /// The last `count` lines of `output`, its outer blank space trimmed.

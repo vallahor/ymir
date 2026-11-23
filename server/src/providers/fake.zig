@@ -166,7 +166,7 @@ pub const Server = struct {
     }
 
     pub fn url(server: *const Server, buffer: []u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}/v1", .{server.port}) catch unreachable;
+        return std.mem.print(buffer, "http://127.0.0.1:{d}/v1", .{server.port}) catch unreachable;
     }
 
     /// Serves every reply once, then returns. Each connection runs on its own task (at most

@@ -462,11 +462,11 @@ pub fn valid_session_id(id: []const u8) bool {
 pub fn open_error_text(buffer: []u8, session_id: []const u8, err: OpenError, holder_pid: u32) []const u8 {
     const result = switch (err) {
         error.Busy => if (holder_pid > 0)
-            std.fmt.bufPrint(buffer, "session {s} is busy: another ymir process (pid {d}) writes its session.db", .{ session_id, holder_pid })
+            std.mem.print(buffer, "session {s} is busy: another ymir process (pid {d}) writes its session.db", .{ session_id, holder_pid })
         else
-            std.fmt.bufPrint(buffer, "session {s} is busy: another ymir process writes its session.db", .{session_id}),
-        error.Backend => std.fmt.bufPrint(buffer, "the session runner did not open: this build has no such backend", .{}),
-        else => std.fmt.bufPrint(buffer, "the session runner did not open: {s}", .{@errorName(err)}),
+            std.mem.print(buffer, "session {s} is busy: another ymir process writes its session.db", .{session_id}),
+        error.Backend => std.mem.print(buffer, "the session runner did not open: this build has no such backend", .{}),
+        else => std.mem.print(buffer, "the session runner did not open: {s}", .{@errorName(err)}),
     };
     return result catch buffer[0..0];
 }
@@ -695,7 +695,7 @@ fn open_oracle(runner: *Runner) error{OutOfMemory}!void {
 }
 
 fn recipient_of(buffer: *[RECIPIENT_BYTES]u8, session_id: []const u8) []const u8 {
-    return std.fmt.bufPrint(buffer, SESSION_PREFIX ++ "{s}", .{session_id}) catch unreachable;
+    return std.mem.print(buffer, SESSION_PREFIX ++ "{s}", .{session_id}) catch unreachable;
 }
 
 fn open_project_db(gpa: std.mem.Allocator, io: std.Io, root: []const u8) OpenError!store.Db {
@@ -1120,7 +1120,7 @@ const zero_usage: protocol.Usage = .{ .input = 0, .output = 0, .cache_read = 0, 
 
 fn new_id(runner: *Runner, buffer: *[ID_BYTES]u8, prefix: []const u8) []const u8 {
     runner.id_count += 1;
-    return std.fmt.bufPrint(buffer, "{s}{d}.{d}", .{ prefix, runner.id_epoch, runner.id_count }) catch unreachable;
+    return std.mem.print(buffer, "{s}{d}.{d}", .{ prefix, runner.id_epoch, runner.id_count }) catch unreachable;
 }
 
 fn now_text(runner: *Runner, buffer: *[24]u8) []const u8 {
@@ -1572,7 +1572,7 @@ pub fn report_calls(runner: *Runner) !void {
     runner.call_reports += 1;
     const now = runner.clock.wall_ms();
     var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
-    const run_id = std.fmt.bufPrint(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
+    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
     // The runner sees its own calls only: the session's tree total is its own.
     const total = count_of(of);
     const data: protocol.UsageData = .{
@@ -1599,7 +1599,7 @@ fn recheck_limit(runner: *Runner) !void {
     const of = runner.agent.stats();
     const now = runner.clock.wall_ms();
     var run_buffer: [SESSION_PREFIX.len + SESSION_ID_BYTES_MAX]u8 = undefined;
-    const run_id = std.fmt.bufPrint(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
+    const run_id = std.mem.print(&run_buffer, SESSION_PREFIX ++ "{s}", .{runner.session_id}) catch unreachable;
     const total = count_of(of);
     const data: protocol.UsageData = .{
         .run = run_id,
@@ -1644,7 +1644,7 @@ fn ask_limit(runner: *Runner, data: *const protocol.UsageData, now: i64) !void {
     }
     if (!runner.busy() or !runner.agent.abort()) return;
     try runner.cancel_approval();
-    const text = try std.fmt.allocPrint(arena, "[ymir limit] {s}", .{try limit_module.reasons_text(arena, answers)});
+    const text = try arena.print("[ymir limit] {s}", .{try limit_module.reasons_text(arena, answers)});
     try runner.publish_notice_item(text);
     runner.last_text.clearRetainingCapacity();
     try runner.last_text.appendSlice(runner.gpa, text);
@@ -1685,7 +1685,7 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
     // The card's title names the tool, as clients show it ("Allow write?").
     var title_buffer: [TITLE_BYTES_MAX]u8 = undefined;
     const title = if (approval.tool.len > 0)
-        std.fmt.bufPrint(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
+        std.mem.print(&title_buffer, "Allow {s}?", .{approval.tool}) catch "Allow the tool call?"
     else
         "Allow the tool call?";
     // The card names the tool item that waits on it (null: the call has no item).
@@ -1706,7 +1706,7 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
         try runner.out.writeByte('\n');
         return;
     }
-    const text = try std.fmt.allocPrint(runner.gpa, "{s}\n\n{s}\n\n{s}", .{ title, approval.what, approval.policy });
+    const text = try runner.gpa.print("{s}\n\n{s}\n\n{s}", .{ title, approval.what, approval.policy });
     defer runner.gpa.free(text);
     const request: protocol.Request = .{
         .request = runner.approval_request.items,
@@ -1747,11 +1747,11 @@ fn resolve_approval(runner: *Runner, decision: protocol.ApprovalDecision, author
     // An approval resolves with the decision's name, a dialog with its `DialogResult`.
     var decision_buffer: [64]u8 = undefined;
     const decision_json = if (!runner.approval_dialog)
-        std.fmt.bufPrint(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable
+        std.mem.print(&decision_buffer, "\"{s}\"", .{@tagName(decision)}) catch unreachable
     else if (decision == .cancel)
         "{\"cancelled\":true}"
     else
-        std.fmt.bufPrint(&decision_buffer, "{{\"value\":\"{s}\"}}", .{dialog_option(decision)}) catch unreachable;
+        std.mem.print(&decision_buffer, "{{\"value\":\"{s}\"}}", .{dialog_option(decision)}) catch unreachable;
     const seq = try runner.publish(.@"request.resolved", runner.turn_or_null(), null, author, protocol.RequestResolvedData{
         .request = runner.approval_request.items,
         .decision = .{ .json = decision_json },
@@ -2036,7 +2036,7 @@ fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?stor
     const path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ runner.state_root, "planner.db" }), 0);
     var refusal: store.Refusal = .{};
     runner.backlog_db = store.open(.planner, path, .read_write, &refusal) catch |err| {
-        try runner.reply_kind(id, .internal, try std.fmt.allocPrint(arena, "backlog: planner.db did not open: {t}", .{err}));
+        try runner.reply_kind(id, .internal, try arena.print("backlog: planner.db did not open: {t}", .{err}));
         return null;
     };
     return runner.backlog_db;
@@ -2044,12 +2044,12 @@ fn backlog_open(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw) !?stor
 
 fn backlog_failed(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, err: backlog_module.Error) !void {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return runner.reply_kind(id, .internal, try std.fmt.allocPrint(arena, "backlog: {t}", .{err}));
+    return runner.reply_kind(id, .internal, try arena.print("backlog: {t}", .{err}));
 }
 
 fn backlog_refused(runner: *Runner, arena: std.mem.Allocator, id: codec.Raw, refusal: backlog_module.Refusal, item: i64) !void {
     return switch (refusal) {
-        .no_item => runner.reply_kind(id, .not_found, try std.fmt.allocPrint(arena, "no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked or all)", .{item})),
+        .no_item => runner.reply_kind(id, .not_found, try arena.print("no backlog item #{d}; x-ymir/backlog/list gives the items (state open, approved, rejected, done, blocked or all)", .{item})),
         .empty_text, .too_long => runner.reply_kind(id, .invalid_params, refusal.text()),
     };
 }
@@ -2122,7 +2122,7 @@ fn backlog_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const removed = backlog_module.clear(db, runner.backlog_project(), what) catch |err| return runner.backlog_failed(arena, message.id, err);
     if (what == .id and removed == 0) return runner.backlog_refused(arena, message.id, .no_item, what.id);
     _ = try runner.publish(.@"x-ymir/backlog.changed", null, null, null, protocol.XBacklogChangedData{ .change = .cleared, .removed = removed }, null);
-    if (removed > 0) try runner.agent.notice(try std.fmt.allocPrint(arena, "[ymir backlog] The user removed {d} backlog item{s}.", .{ removed, if (removed == 1) "" else "s" }));
+    if (removed > 0) try runner.agent.notice(try arena.print("[ymir backlog] The user removed {d} backlog item{s}.", .{ removed, if (removed == 1) "" else "s" }));
     try runner.reply(message.id, protocol.XBacklogClearResult{ .removed = removed });
 }
 
@@ -2340,7 +2340,7 @@ fn model_settings(
     usable: bool,
 ) !struct { model: []const u8, state: []const u8 } {
     var model: std.Io.Writer.Allocating = .init(arena);
-    const full = try std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
+    const full = try arena.print("{s}/{s}", .{ of.provider, of.model });
     try codec.write_string(&model.writer, full);
     var state: std.Io.Writer.Allocating = .init(arena);
     const w = &state.writer;
@@ -2529,7 +2529,7 @@ fn turn_start(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 /// user item. The policy check uses the mode from its next call.
 fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
     if (SecurityMode.parse(word) == null) {
-        return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "unknown security mode \"{s}\": one of read-only, ask, auto, full", .{word}));
+        return runner.reply_kind(message.id, .invalid_params, try arena.print("unknown security mode \"{s}\": one of read-only, ask, auto, full", .{word}));
     }
     var value: std.Io.Writer.Allocating = .init(arena);
     try codec.write_string(&value.writer, word);
@@ -2548,7 +2548,7 @@ fn mode_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
 /// off: an agent's text (a worker's task, a session's message) is refused.
 fn sandbox_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message, caller: Caller, word: []const u8) !void {
     const value = std.meta.stringToEnum(guard_module.SandboxSwitch, word) orelse {
-        return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "/ymir-sandbox on|off, not \"{s}\"", .{word}));
+        return runner.reply_kind(message.id, .invalid_params, try arena.print("/ymir-sandbox on|off, not \"{s}\"", .{word}));
     };
     if (value == .off and agent_author(caller.author)) {
         return runner.reply_kind(message.id, .forbidden, "only the user turns the sandbox off");
@@ -2597,7 +2597,7 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const folder = runner.untrusted_root orelse runner.root;
     const recorded = trust_module.trust(arena, runner.io, store_path, folder, runner.clock.wall_ms() * std.time.ns_per_ms) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |other| return runner.reply_kind(message.id, .internal, try std.fmt.allocPrint(arena, "workspace trust: the store did not record the tree: {t}", .{other})),
+        else => |other| return runner.reply_kind(message.id, .internal, try arena.print("workspace trust: the store did not record the tree: {t}", .{other})),
     };
     runner.untrusted_root = null;
     runner.trust_hosts = try dupe_all(runner.settings_arena.allocator(), recorded.hosts orelse &.{});
@@ -3035,7 +3035,7 @@ fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const undo = runner.undo orelse return runner.reply(message.id, off);
     const entries = switch (try undo.history(arena, limit)) {
         .off => return runner.reply(message.id, off),
-        .failed => |reason| return runner.reply_kind(message.id, .internal, try std.fmt.allocPrint(arena, "File history not read: {s}", .{reason})),
+        .failed => |reason| return runner.reply_kind(message.id, .internal, try arena.print("File history not read: {s}", .{reason})),
         .entries => |entries| entries,
     };
     const out = try arena.alloc(protocol.HistoryEntry, entries.len);
@@ -3051,7 +3051,7 @@ fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
             .uncertain = file.uncertain,
         };
         to.* = .{
-            .id = try std.fmt.allocPrint(arena, "{d}", .{entry.group_ns}),
+            .id = try arena.print("{d}", .{entry.group_ns}),
             .kind = switch (entry.kind) {
                 .turn => .turn,
                 .undo => .undo,
@@ -3155,9 +3155,9 @@ fn skill_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const state = runner.skill_states.get(skill.name);
     const unchanged = if (off) state != .active else state == .active;
     if (unchanged) return runner.reply(message.id, protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq });
-    const text = if (off) try std.fmt.allocPrint(arena, SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending) try std.fmt.allocPrint(arena, SKILL_AGAIN_TEXT, .{skill.name}) else load: {
+    const text = if (off) try arena.print(SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending) try arena.print(SKILL_AGAIN_TEXT, .{skill.name}) else load: {
         const file = std.Io.Dir.cwd().readFileAlloc(runner.io, skill.path, arena, .limited(skills_module.FILE_BYTES_MAX)) catch {
-            return runner.reply_kind(message.id, .invalid_params, try std.fmt.allocPrint(arena, "cannot read the skill {s}", .{skill.name}));
+            return runner.reply_kind(message.id, .invalid_params, try arena.print("cannot read the skill {s}", .{skill.name}));
         };
         break :load try skills_module.load_text(arena, skill.name, skill.path, file);
     };
@@ -3216,7 +3216,7 @@ fn command_exec(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
     const item = runner.new_id(&id_buffer, "c");
     // Fail closed: no audit row, no run.
     const bypass_row = if (bypass) runner.audit_bypass(item, params.command, caller.author) catch |err| {
-        const text = try std.fmt.allocPrint(arena, "the !! line did not run: its user_bypass audit row was not written ({t})", .{err});
+        const text = try arena.print("the !! line did not run: its user_bypass audit row was not written ({t})", .{err});
         return runner.reply_kind(message.id, .internal, text);
     } else 0;
     try runner.begin_command(item, params.command, params.exclude, bypass, caller.author);
@@ -3689,7 +3689,7 @@ fn reload_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     _ = try runner.publish(.@"status.updated", null, null, null, protocol.StatusUpdatedData{
         .busy = false,
         .status_line = if (checks.problems.len > 0)
-            try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, checks.problems })
+            try arena.print("{s}\n{s}", .{ line, checks.problems })
         else
             line,
         .@"x-ymir/status_key" = "settings",
@@ -3717,12 +3717,12 @@ fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const checks = try checks_config.load(arena, runner.io, runner.checks_files);
     switch (try runner.reload_checked(arena)) {
-        .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks.problems.len > 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ text, checks.problems }) else text),
+        .refused => |text| return runner.reply_kind(message.id, .invalid_params, if (checks.problems.len > 0) try arena.print("{s}\n{s}", .{ text, checks.problems }) else text),
         .changed => |changed| {
             const value = if (checks.problems.len > 0)
-                try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}", .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) })
+                try arena.print("{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}", .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) })
             else
-                try std.fmt.allocPrint(arena, "{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
+                try arena.print("{{\"rev\":{d},\"changed\":{}}}", .{ runner.settings_rev, changed });
             try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
         },
     }
@@ -3873,7 +3873,7 @@ fn settings_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
             if (std.mem.eql(u8, text, "null")) pair.value = null;
         }
         if (table.is_own_key(pair.key)) {
-            return runner.reply_kind(message.id, .setting_scope, try std.fmt.allocPrint(arena, "{s}: the runner's own key", .{pair.key}));
+            return runner.reply_kind(message.id, .setting_scope, try arena.print("{s}: the runner's own key", .{pair.key}));
         }
         // Compact once: the file, the set in force and the event take this text. A text that
         // does not compact is not JSON, so only a known setting's value needs its check.
@@ -3924,7 +3924,7 @@ fn start_write(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
     if (fallback.len > 0 and !std.mem.eql(u8, fallback, current) and
         !try runner.agent.usable(arena, current) and try runner.agent.usable(arena, fallback))
     {
-        try runner.publish_warning(try std.fmt.allocPrint(arena, "{s} is not available here: this session runs {s}", .{ current, fallback }));
+        try runner.publish_warning(try arena.print("{s} is not available here: this session runs {s}", .{ current, fallback }));
         model = fallback;
     }
     const slash = std.mem.findScalar(u8, model, '/') orelse 0;

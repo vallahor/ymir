@@ -102,7 +102,7 @@ fn write_float(arena: Allocator, out: *Out, f: f64) Error!void {
     if (f == 0) return out.append(arena, '0');
     if (f < 0) try out.append(arena, '-');
     var buf: [64]u8 = undefined;
-    const sci = std.fmt.bufPrint(&buf, "{e}", .{@abs(f)}) catch unreachable; // "1.2345e6"
+    const sci = std.mem.print(&buf, "{e}", .{@abs(f)}) catch unreachable; // "1.2345e6"
     const at = std.mem.findScalar(u8, sci, 'e').?;
     const exp = std.fmt.parseInt(i32, sci[at + 1 ..], 10) catch unreachable;
     var digits: [64]u8 = undefined;

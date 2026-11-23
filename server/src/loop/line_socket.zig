@@ -102,8 +102,7 @@ pub fn recv(
     std.debug.assert(timeout_ms <= TIMEOUT_MS_MAX);
     if (socket.consumed > 0) {
         const rest = socket.buffer.items.len - socket.consumed;
-        std.mem.copyForwards(
-            u8,
+        @memmove(
             socket.buffer.items[0..rest],
             socket.buffer.items[socket.consumed..],
         );
@@ -241,7 +240,7 @@ test "line socket: lines, a timeout, a partial line, the line limit and the end"
     var random: [4]u8 = undefined;
     io.random(&random);
     var path_buffer: [64]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "/tmp/yls_{x:0>8}.sock", .{std.mem.readInt(u32, &random, .little)});
+    const path = try std.mem.print(&path_buffer, "/tmp/yls_{x:0>8}.sock", .{std.mem.readInt(u32, &random, .little)});
     const listener = try unix_socket.listen(path);
     defer {
         fd_module.close(listener);

@@ -121,7 +121,7 @@ test "unix socket: listen, connect and accept on the loop" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/s.sock", .{tmp.sub_path});
+    const path = try std.mem.print(&path_buffer, ".zig-cache/tmp/{s}/s.sock", .{tmp.sub_path});
 
     var fake: @import("../clock.zig").FakeClock = .{};
     var loop = try Loop.init(testing.allocator, testing.io, fake.clock(), .{});

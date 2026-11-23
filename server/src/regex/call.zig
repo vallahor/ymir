@@ -335,7 +335,7 @@ fn part(s: []const u8, ints: []const i64, base: usize, g: usize, groups: usize, 
     if (groups == 1 and g == 1) return s[@intCast(ints[base])..@intCast(ints[base + 1])];
     const a = ints[base + 2 * g];
     const b = ints[base + 2 * g + 1];
-    if (b == -2) return std.fmt.bufPrint(num, "{d}", .{a + 1}) catch unreachable; // a position capture
+    if (b == -2) return std.mem.print(num, "{d}", .{a + 1}) catch unreachable; // a position capture
     if (a < 0) return "";
     return s[@intCast(a)..@intCast(b)];
 }

@@ -95,7 +95,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
     try git(io, clean_root, &.{ "add", "-A" });
     try git(io, clean_root, &.{ "commit", "-q", "-m", "init" });
 
-    const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try std.fmt.allocPrint(arena, "HOME={s}", .{home}) });
+    const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try arena.print("HOME={s}", .{home}) });
     var harness: Harness = undefined;
     try harness.init(.{
         .gpa = gpa,
@@ -235,7 +235,7 @@ test "codemode text golden: each case gives the recorded provider text and is_er
         const got = try run_case(arena, head.tree.object, case.code);
         const gap = LATER.get(case.name);
         const same_error = got.is_error == case.is_error;
-        const diff = std.mem.indexOfDiff(u8, case.text, got.text);
+        const diff = std.mem.findDiff(u8, case.text, got.text);
         if (same_error and diff == null) {
             if (gap) |waits| {
                 failed += 1;

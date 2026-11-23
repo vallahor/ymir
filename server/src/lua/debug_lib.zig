@@ -199,15 +199,15 @@ fn lib_traceback(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
         const g = global_name(ev, func);
         const name = call_name(ev, view, at);
         const what = if (g.len > 0)
-            try std.fmt.allocPrint(ev.arena, "function '{s}'", .{g})
+            try ev.arena.print("function '{s}'", .{g})
         else if (name.what.len > 0)
-            try std.fmt.allocPrint(ev.arena, "{s} '{s}'", .{ name.what, name.name })
+            try ev.arena.print("{s} '{s}'", .{ name.what, name.name })
         else if (is_main(ev, func))
             "main chunk"
         else
-            try std.fmt.allocPrint(ev.arena, "function <{s}:{d}>", .{ short, proto(ev, func).line });
+            try ev.arena.print("function <{s}:{d}>", .{ short, proto(ev, func).line });
         const tail = if (view.cs.frames.items(.tail)[k]) "\n\t(...tail calls...)" else "";
-        try lines.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s}:{d}: in {s}{s}", .{ short, frame_line(view.cs, k), what, tail }));
+        try lines.append(ev.arena, try ev.arena.print("{s}:{d}: in {s}{s}", .{ short, frame_line(view.cs, k), what, tail }));
     }
     // a coroutine's stack ends with its body; the main one with the host's call
     if (!view.other and ev.co.running == .none) try lines.append(ev.arena, "[C]: in ?");
@@ -217,7 +217,7 @@ fn lib_traceback(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
         if (long and j >= TRACE_HEAD and j < total - TRACE_TAIL) {
             // lauxlib.c counts one level fewer than it skips
             if (j == TRACE_HEAD) {
-                const skip = try std.fmt.allocPrint(ev.arena, "\n\t...\t(skipping {d} levels)", .{total - TRACE_HEAD - TRACE_TAIL - 1});
+                const skip = try ev.arena.print("\n\t...\t(skipping {d} levels)", .{total - TRACE_HEAD - TRACE_TAIL - 1});
                 try b.appendSlice(ev.arena, skip);
             }
             continue;

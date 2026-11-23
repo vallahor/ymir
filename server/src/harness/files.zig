@@ -149,7 +149,7 @@ pub const Args = struct {
 };
 
 pub fn fail(arena: std.mem.Allocator, comptime format: []const u8, args: anytype) error{OutOfMemory}!Result {
-    return .{ .text = try std.fmt.allocPrint(arena, format, args), .failed = true };
+    return .{ .text = try arena.print(format, args), .failed = true };
 }
 
 /// A count argument: `fallback` when missing, else clamped into 1..`max`.
@@ -405,7 +405,7 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
     }
     const total: u32 = @intCast(all.items.len);
-    if (total == 0) return .{ .text = try std.fmt.allocPrint(arena, "({s} is empty)", .{shown_path}) };
+    if (total == 0) return .{ .text = try arena.print("({s} is empty)", .{shown_path}) };
     const offset_arg = args.int("offset") orelse 1;
     const offset: u32 = if (offset_arg < 1) 1 else @intCast(@min(offset_arg, @as(i64, LINES_MAX)));
     const limit = count_arg(args, "limit", READ_LINES_MAX, READ_LINES_MAX);
@@ -422,7 +422,7 @@ pub fn read(arena: std.mem.Allocator, context: *const Context, args: Args, struc
         var line = all.items[index];
         if (line.len > LINE_BYTES_MAX) {
             const kept = utf8_prefix(line, LINE_BYTES_MAX);
-            line = try std.fmt.allocPrint(arena, "{s}… [line cut: {d} of {d} bytes shown]", .{ kept, kept.len, line.len });
+            line = try arena.print("{s}… [line cut: {d} of {d} bytes shown]", .{ kept, kept.len, line.len });
             long_lines += 1;
         }
         // A row's bytes as the text numbers it: the line and about 8 bytes of number and tab.
@@ -493,7 +493,7 @@ pub fn write(arena: std.mem.Allocator, context: *const Context, args: Args, stru
         "";
     store(context, full, content) catch |err| return file_error(arena, shown_path, err);
     const lines = std.mem.count(u8, content, "\n") + @intFromBool(content.len > 0 and content[content.len - 1] != '\n');
-    const text = try std.fmt.allocPrint(arena, "{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });
+    const text = try arena.print("{s} {s} ({d} lines)", .{ if (existed) "Wrote" else "Created", shown_path, lines });
     const change = if (structured) try change_patch(arena, old, content) else ChangePatch{};
     const details = if (structured) try change_details(arena, .{
         .path = shown_path,
@@ -652,7 +652,7 @@ const Pending = struct { relative: []const u8, level: Ignore.Level };
 fn join_relative(arena: std.mem.Allocator, a: []const u8, b: []const u8) error{OutOfMemory}![]const u8 {
     if (a.len == 0) return b;
     if (b.len == 0) return a;
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ a, b });
+    return arena.print("{s}/{s}", .{ a, b });
 }
 
 /// `walk` with the ignore rules of `top` (the project root: rg's and fff's top), checked
@@ -947,7 +947,7 @@ fn stopped(arena: std.mem.Allocator, tool: []const u8, err: Stop.Error) error{Ou
 pub fn walk_prefix(arena: std.mem.Allocator, context: *const Context, start: []const u8) error{OutOfMemory}![]const u8 {
     const shown = display(context, start);
     if (std.mem.eql(u8, shown, ".")) return "";
-    return std.fmt.allocPrint(arena, "{s}/", .{shown});
+    return arena.print("{s}/", .{shown});
 }
 
 /// A folder read that fails ends the list: the entries read so far stay.
@@ -1144,7 +1144,7 @@ const GrepRun = struct {
                 if (file.grammar) run.code_hits += 1;
                 if (run.form == .definition and definition == null) {
                     run.outside_count += 1;
-                    if (run.outside.items.len < GREP_OUTSIDE_MAX) try run.outside.append(run.arena, try std.fmt.allocPrint(run.arena, "{s}:{d}:{s}", .{ file.shown, line, text }));
+                    if (run.outside.items.len < GREP_OUTSIDE_MAX) try run.outside.append(run.arena, try run.arena.print("{s}:{d}:{s}", .{ file.shown, line, text }));
                     continue;
                 }
                 try run.items.append(run.arena, .{ .path = file.shown, .line = line, .col = matched_column(file.matches, index) + 1, .text = text, .def = definition });
@@ -1685,26 +1685,26 @@ test "harness edit: near=LINE picks the match of a repeated oldText closest to t
     const args = "{{\"path\":\"f.txt\",\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":{d}}}";
     // Each of two matches.
     try fixture.put("f.txt", two);
-    try testing.expectEqualStrings("Edited f.txt (1 change)", (try fixture.call(edit, try std.fmt.allocPrint(arena, args, .{3}), false)).text);
+    try testing.expectEqualStrings("Edited f.txt (1 change)", (try fixture.call(edit, try arena.print(args, .{3}), false)).text);
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\nl3\n"));
     try fixture.put("f.txt", two);
-    _ = try fixture.call(edit, try std.fmt.allocPrint(arena, args, .{18}), false);
+    _ = try fixture.call(edit, try arena.print(args, .{18}), false);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l1\nx = 1\n") != null);
     try testing.expect(std.mem.find(u8, try disk(&fixture, "f.txt"), "l19\nx = 2\nl21\n") != null);
     // A tie fails.
     try fixture.put("f.txt", two);
-    const tie = try fixture.call(edit, try std.fmt.allocPrint(arena, args, .{11}), false);
+    const tie = try fixture.call(edit, try arena.print(args, .{11}), false);
     try testing.expect(std.mem.startsWith(u8, tie.text, "edit 1: oldText is found more than once in f.txt."));
     try testing.expectEqualStrings(two, try disk(&fixture, "f.txt"));
     // The closest match more than 40 lines away fails; 40 lines away is picked.
     const far = try near_lines(arena, 120, &.{ 2, 100 });
     try fixture.put("f.txt", far);
-    try testing.expect((try fixture.call(edit, try std.fmt.allocPrint(arena, args, .{50}), false)).failed);
-    try testing.expect(!(try fixture.call(edit, try std.fmt.allocPrint(arena, args, .{42}), false)).failed);
+    try testing.expect((try fixture.call(edit, try arena.print(args, .{50}), false)).failed);
+    try testing.expect(!(try fixture.call(edit, try arena.print(args, .{42}), false)).failed);
     try testing.expect(std.mem.startsWith(u8, try disk(&fixture, "f.txt"), "l1\nx = 2\n"));
     // One match: near is not read, however far.
     try fixture.put("f.txt", try near_lines(arena, 10, &.{5}));
-    try testing.expect(!(try fixture.call(edit, try std.fmt.allocPrint(arena, args, .{1000}), false)).failed);
+    try testing.expect(!(try fixture.call(edit, try arena.print(args, .{1000}), false)).failed);
     // In a batch, near counts the lines after the earlier edits: the matches move to 11 and 19.
     try fixture.put("f.txt", try near_lines(arena, 20, &.{ 2, 10 }));
     const batch = try fixture.call(edit, "{\"path\":\"f.txt\",\"edits\":[{\"oldText\":\"l1\\n\",\"newText\":\"a\\na\\na\\na\\na\\na\\na\\na\\na\\na\\n\"},{\"oldText\":\"x = 1\",\"newText\":\"x = 2\",\"near\":12}]}", false);

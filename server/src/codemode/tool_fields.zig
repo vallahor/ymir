@@ -115,7 +115,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
             if (next.k.kind != .string) continue;
             const k = try ev.arena.dupe(u8, value.as_str(&ev.o, next.k));
             if (is_option(k)) continue;
-            if (fields.len == FIELDS_MAX - INTENT_FIELDS_MAX) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: more than {d} fields", .{ name, FIELDS_MAX - INTENT_FIELDS_MAX }));
+            if (fields.len == FIELDS_MAX - INTENT_FIELDS_MAX) return eval.throw(ev, try ev.arena.print("{s}: more than {d} fields", .{ name, FIELDS_MAX - INTENT_FIELDS_MAX }));
             fields.set(k, next.v, k);
         }
     }
@@ -129,7 +129,7 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}: {s}; fields: {s}", .{ name, try std.mem.join(ev.arena, "; ", problems.items), list }));
+        return eval.throw(ev, try ev.arena.print("{s}: {s}; fields: {s}", .{ name, try std.mem.join(ev.arena, "; ", problems.items), list }));
     }
     var note: std.ArrayList(u8) = .empty;
     if (taken.items.len > 0) try note.print(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", taken.items)});
@@ -193,22 +193,22 @@ fn check_fields(
         const want = typo_of(k, schema.names, schema.required, !lenient);
         if (want.len > 0 and !fields.present(want)) {
             fields.move(want, k);
-            try taken.append(arena, try std.fmt.allocPrint(arena, "{s} as {s}", .{ k, want }));
+            try taken.append(arena, try arena.print("{s} as {s}", .{ k, want }));
         } else if (want.len > 0) {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
+            try problems.append(arena, try arena.print("unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
         } else if (lenient) {
             try ignored.append(arena, k);
         } else {
-            try problems.append(arena, try std.fmt.allocPrint(arena, "unknown field {s}", .{k}));
+            try problems.append(arena, try arena.print("unknown field {s}", .{k}));
         }
     }
     for (schema.required) |k| {
         if (fields.present(k)) continue;
         const choices = try choices_of(arena, schema, k);
         try problems.append(arena, if (choices.len > 0)
-            try std.fmt.allocPrint(arena, "{s} is required ({s})", .{ k, choices })
+            try arena.print("{s} is required ({s})", .{ k, choices })
         else
-            try std.fmt.allocPrint(arena, "{s} is required", .{k}));
+            try arena.print("{s} is required", .{k}));
     }
 }
 
@@ -363,7 +363,7 @@ fn intent(ev: *Eval, tool: Intent, f: *Fields, problems: *std.ArrayList([]const 
                 } else {
                     const act = try val_text(ev, f.get("action"));
                     const id = first_truthy(f, &.{"id"});
-                    try problems.append(arena, try std.fmt.allocPrint(arena, "{s} needs text: tools.worker{{action=\"{s}\", id={s}, text=\"what to do now\"}}", .{ act, act, if (truth(id)) try val_text(ev, id) else "ID" }));
+                    try problems.append(arena, try arena.print("{s} needs text: tools.worker{{action=\"{s}\", id={s}, text=\"what to do now\"}}", .{ act, act, if (truth(id)) try val_text(ev, id) else "ID" }));
                 }
             }
         },
@@ -400,8 +400,8 @@ fn plan_entry(ev: *Eval, f: *Fields, problems: *std.ArrayList([]const u8)) LuaFa
     if (f.present("state")) {
         const step = first_truthy(f, &.{"step"});
         const plan = first_truthy(f, &.{"plan"});
-        const plan_text = if (truth(plan)) try std.fmt.allocPrint(arena, ", plan={s}", .{try val_text(ev, plan)}) else "";
-        try problems.append(arena, try std.fmt.allocPrint(arena, "state belongs to a step, not an entry: step_done{{step={s}{s}}} closes it; an entry only records text", .{ if (truth(step)) try val_text(ev, step) else "N", plan_text }));
+        const plan_text = if (truth(plan)) try arena.print(", plan={s}", .{try val_text(ev, plan)}) else "";
+        try problems.append(arena, try arena.print("state belongs to a step, not an entry: step_done{{step={s}{s}}} closes it; an entry only records text", .{ if (truth(step)) try val_text(ev, step) else "N", plan_text }));
         f.remove("state");
     }
     const review = is_str(ev, f, "kind", "review");

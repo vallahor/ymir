@@ -157,7 +157,7 @@ pub const Scout = struct {
                 changed_count += 1;
                 if (changed.items.len < CHANGED_MAX) try changed.append(arena, f.path);
             }
-            const note = if (r.files_cut) try std.fmt.allocPrint(arena, "; only the first {d} cited files are tracked", .{r.files.len}) else "";
+            const note = if (r.files_cut) try arena.print("; only the first {d} cited files are tracked", .{r.files.len}) else "";
             if (changed_count == 0) {
                 try w.print("Source: unchanged since ({d} {s} checked{s}).\n", .{ r.files.len, if (r.files.len == 1) "file" else "files", note });
             } else {

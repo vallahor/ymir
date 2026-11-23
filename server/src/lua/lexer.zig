@@ -216,10 +216,9 @@ pub fn fail(lx: *Lexer, kind: ErrorKind, msg: []const u8, near: []const u8) Fail
     const text = if (kind == .runtime)
         msg
     else if (near.len == 0)
-        try std.fmt.allocPrint(lx.arena, "{s}:{d}: {s}", .{ lx.chunk_id, lx.line, msg })
+        try lx.arena.print("{s}:{d}: {s}", .{ lx.chunk_id, lx.line, msg })
     else
-        try std.fmt.allocPrint(
-            lx.arena,
+        try lx.arena.print(
             "{s}:{d}: {s} near {s}",
             .{ lx.chunk_id, lx.line, msg, near },
         );
@@ -464,8 +463,7 @@ fn read_long_string(lx: *Lexer, t: *Token, sep: u32, is_string: bool) Fail!void 
         switch (c) {
             EOZ => {
                 const what = if (is_string) "string" else "comment";
-                const msg = try std.fmt.allocPrint(
-                    lx.arena,
+                const msg = try lx.arena.print(
                     "unfinished long {s} (starting at line {d})",
                     .{ what, line },
                 );
@@ -708,20 +706,20 @@ pub fn token_str(lx: *Lexer, k: Tk) Allocator.Error![]const u8 {
     if (code < FIRST_RESERVED) {
         const c: u8 = @intCast(code);
         if (CHAR_CLASS[c] & CC_PRINT != 0) {
-            return std.fmt.allocPrint(lx.arena, "'{c}'", .{c});
+            return lx.arena.print("'{c}'", .{c});
         }
-        return std.fmt.allocPrint(lx.arena, "'<\\{d}>'", .{c});
+        return lx.arena.print("'<\\{d}>'", .{c});
     }
     const s = TOKEN_TEXT[code - FIRST_RESERVED];
     if (@backingInt(k) < @backingInt(Tk.eos)) {
-        return std.fmt.allocPrint(lx.arena, "'{s}'", .{s});
+        return lx.arena.print("'{s}'", .{s});
     }
     return s;
 }
 
 fn quote(lx: *Lexer, s: []const u8) Allocator.Error![]const u8 {
-    const end = std.mem.indexOfScalar(u8, s, 0) orelse s.len;
-    return std.fmt.allocPrint(lx.arena, "'{s}'", .{s[0..end]});
+    const end = std.mem.findScalar(u8, s, 0) orelse s.len;
+    return lx.arena.print("'{s}'", .{s[0..end]});
 }
 
 pub fn hex_value(c: u8) u8 {
@@ -757,7 +755,7 @@ pub fn str2int(s: []const u8) ?i64 {
 
 /// lobject.c l_str2d with C99 strtod: the whole text must be one decimal or hexadecimal float.
 pub fn str2d(s: []const u8) ?f64 {
-    if (std.mem.indexOfAny(u8, s, "nN") != null) return null;
+    if (std.mem.findAny(u8, s, "nN") != null) return null;
     if (s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) return hex_float(s);
     var i: usize = 0;
     var digits: usize = 0;

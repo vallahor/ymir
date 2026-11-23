@@ -103,7 +103,7 @@ pub fn parse(arena: std.mem.Allocator, id: []const u8, text: []const u8, environ
             while (it.next()) |entry| {
                 if (!variable_name(entry.key_ptr.*) or !variable_name(entry.value_ptr.*)) return error.Config;
                 const value = try lookup(environ, entry.value_ptr.*);
-                try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key_ptr.*, value }));
+                try env.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, value }));
             }
             return .{ .id = id, .transport = .stdio, .argv = argv, .env = env.items };
         },
@@ -220,7 +220,7 @@ test "mcp config: stored configs resolve at the boundary" {
 fn temp_path(buffer: []u8, tmp: *std.testing.TmpDir, name: []const u8) ![:0]const u8 {
     var real: [std.fs.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(testing.io, &real);
-    return std.fmt.bufPrintSentinel(buffer, "{s}/{s}", .{ real[0..length], name }, 0);
+    return std.mem.printSentinel(buffer, "{s}/{s}", .{ real[0..length], name }, 0);
 }
 
 test "mcp config: values come from the host environment by name; a stdio server inherits nothing else" {
@@ -233,9 +233,9 @@ test "mcp config: values come from the host environment by name; a stdio server 
     try testing.expectEqualStrings("KEY=s3cret", server.env[0]);
     // A missing, empty or invalid value fails the start, for env and for headers.
     for ([_][]const u8{ "MISSING_VAR", "EMPTY_VAR", "BAD_VAR" }) |name| {
-        const stdio = try std.fmt.allocPrint(arena, "{{\"transport\":\"stdio\",\"command\":\"x\",\"env\":{{\"K\":\"{s}\"}}}}", .{name});
+        const stdio = try arena.print("{{\"transport\":\"stdio\",\"command\":\"x\",\"env\":{{\"K\":\"{s}\"}}}}", .{name});
         try testing.expectError(error.Variable, parse(arena, "s", stdio, &ENVIRON));
-        const http = try std.fmt.allocPrint(arena, "{{\"transport\":\"http\",\"url\":\"https://a\",\"headers\":{{\"X-API-Key\":\"{s}\"}}}}", .{name});
+        const http = try arena.print("{{\"transport\":\"http\",\"url\":\"https://a\",\"headers\":{{\"X-API-Key\":\"{s}\"}}}}", .{name});
         try testing.expectError(error.Variable, parse(arena, "s", http, &ENVIRON));
     }
     // The failure text holds no value.

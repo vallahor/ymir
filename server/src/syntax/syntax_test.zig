@@ -251,7 +251,7 @@ const FakeCompiler = struct {
             .failing => return tool_failed(diagnostics, "parser.c:1:1: error: expected identifier\nparser.c:2:1: error: more"),
             .real => {},
         }
-        const result = std.process.run(arena, testing.io, .{ .argv = argv }) catch |err| return tool_failed(diagnostics, try std.fmt.allocPrint(arena, "{t}", .{err}));
+        const result = std.process.run(arena, testing.io, .{ .argv = argv }) catch |err| return tool_failed(diagnostics, try arena.print("{t}", .{err}));
         switch (result.term) {
             .exited => |code| if (code != 0) return tool_failed(diagnostics, result.stderr),
             else => return tool_failed(diagnostics, "the compiler did not end normally"),
@@ -543,7 +543,7 @@ test "syntax store: no compiler gives one line and the line finder" {
     var lines: line_finder.LineFinder = .{};
     try testing.expectEqualDeep((try lines.finder().defs(arena, "a.json", source)), try fixture.finder.finder().defs(arena, "a.json", source));
     const name = if (builtin.os.tag == .windows) "zig cc, clang" else "zig cc, clang, cc";
-    const expected = try std.fmt.allocPrint(arena, "grammar json: no C compiler found ({s}); install one to read these files with the grammar; the line finder reads its files", .{name});
+    const expected = try arena.print("grammar json: no C compiler found ({s}); install one to read these files with the grammar; the line finder reads its files", .{name});
     try testing.expectEqualStrings(expected, fixture.finder.finder().note("b.json").?);
 }
 
@@ -603,8 +603,7 @@ test "syntax install_now: a user install with a good file, a bad sha and no comp
     const none = fixture.store.install_now(.json);
     try testing.expect(network.fetches > fetches);
     const name = if (builtin.os.tag == .windows) "zig cc, clang" else "zig cc, clang, cc";
-    const expected = try std.fmt.allocPrint(
-        arena,
+    const expected = try arena.print(
         "grammar json: no C compiler found ({s}); install one to read these files with the " ++
             "grammar; the line finder reads its files",
         .{name},
@@ -663,7 +662,7 @@ test "syntax store: a pinned grammar downloads, compiles with zig cc and loads" 
     try testing.expect(!try fixture.exists(arena, &.{ "json", try std.mem.concat(arena, u8, &.{ rev, ".download" }) }));
     // The index names <rev> and keeps the old current version as the previous one.
     const index = try Io.Dir.cwd().readFileAlloc(testing.io, index_path, arena, .limited(1 << 16));
-    const expected = try std.fmt.allocPrint(arena, "\"json\": {{\n      \"version\": \"{s}\",\n      \"previous\": \"prev\"\n    }}", .{rev});
+    const expected = try arena.print("\"json\": {{\n      \"version\": \"{s}\",\n      \"previous\": \"prev\"\n    }}", .{rev});
     try testing.expect(std.mem.find(u8, index, expected) != null);
     // The previous version stays; the older one is pruned.
     try testing.expect(try fixture.exists(arena, &.{ "json", "prev" }));

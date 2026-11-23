@@ -500,7 +500,7 @@ test "telemetry: the run line counts tools by name up to the limit; missing feat
     stats.tool("bash", 3, true);
     for (0..TOOLS_MAX + 4) |index| {
         var name_buffer: [16]u8 = undefined;
-        stats.tool(try std.fmt.bufPrint(&name_buffer, "t{d}", .{index}), 1, false);
+        stats.tool(try std.mem.print(&name_buffer, "t{d}", .{index}), 1, false);
     }
     try testing.expectEqual(@as(u8, TOOLS_MAX), stats.tool_count);
     var buffer: [LINE_BYTES_MAX]u8 = undefined;

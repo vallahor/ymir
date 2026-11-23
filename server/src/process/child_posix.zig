@@ -63,7 +63,7 @@ fn resolve(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) 
     while (entries.next()) |dir| : (count += 1) {
         if (count >= PATH_ENTRIES_MAX) break;
         if (dir.len == 0) continue;
-        const candidate = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
+        const candidate = try arena.printSentinel("{s}/{s}", .{ dir, name }, 0);
         if (c.access(candidate, X_OK) == 0) return candidate;
     }
     return error.NotFound;

@@ -226,7 +226,7 @@ const TestTools = struct {
         // A script with 3 nested calls.
         const nested: []const tools_module.Nested = if (std.mem.eql(u8, call.name, "codemode")) &NESTED else &.{};
         if (t.text.len > 0) return .{ .text = t.text, .details = t.details, .nested = nested, .is_error = t.failed };
-        return .{ .text = std.fmt.allocPrint(arena, "ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested, .is_error = t.failed };
+        return .{ .text = arena.print("ran {s}", .{call.args_json}) catch "ran", .details = t.details, .nested = nested, .is_error = t.failed };
     }
 
     fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
@@ -1069,7 +1069,7 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
     try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"codemode\"") != null);
     for ([_][]const u8{ "bash", "read", "edit" }) |name| {
         var buffer: [32]u8 = undefined;
-        const field = try std.fmt.bufPrint(&buffer, "\"name\":\"{s}\"", .{name});
+        const field = try std.mem.print(&buffer, "\"name\":\"{s}\"", .{name});
         try testing.expect(std.mem.find(u8, bodies[0], field) == null);
     }
     try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off for this model: bash did not run. Call codemode and run it in the script: tools.bash{...}.") != null);
@@ -1782,14 +1782,14 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const folder = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const folder = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     const replies = [_]fake.Reply{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done", .deltas = 2 } } };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
-    h.native.config.run_stats = try std.fmt.allocPrint(arena, "{s}/run_stats.jsonl", .{folder});
-    h.native.config.transport.call_body = try std.fmt.allocPrint(arena, "{s}/body.json", .{folder});
-    h.native.config.transport.http_log = try std.fmt.allocPrint(arena, "{s}/http.jsonl", .{folder});
+    h.native.config.run_stats = try arena.print("{s}/run_stats.jsonl", .{folder});
+    h.native.config.transport.call_body = try arena.print("{s}/body.json", .{folder});
+    h.native.config.transport.http_log = try arena.print("{s}/http.jsonl", .{folder});
     var t: TestTools = .{};
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();

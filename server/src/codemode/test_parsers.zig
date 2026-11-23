@@ -846,7 +846,7 @@ fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: 
             if (!std.mem.eql(u8, l.name, x[0])) continue;
             l.after_crash = crashed;
             if (f.path.len == 0) f.path, f.line = .{ l.path, l.line };
-            try excerpt.add(arena, try std.fmt.allocPrint(arena, "{s} {s}:{d}", .{ @tagName(l.kind), l.path, l.line }));
+            try excerpt.add(arena, try arena.print("{s} {s}:{d}", .{ @tagName(l.kind), l.path, l.line }));
         }
         f.log_excerpt = excerpt.text();
         // The test's other errors join its message: a projection of name, line and message
@@ -905,7 +905,7 @@ fn other_errors(arena: Allocator, f: Failure, short: []const u8, entries: []cons
     }
     if (n > MORE_SHOWN) try extra.print(arena, "; {d} more", .{n - MORE_SHOWN});
     if (n == 0) return f.message;
-    return std.fmt.allocPrint(arena, "{s} (+{d} more error{s}: {s})", .{ f.message, n, if (n == 1) "" else "s", extra.items });
+    return arena.print("{s} (+{d} more error{s}: {s})", .{ f.message, n, if (n == 1) "" else "s", extra.items });
 }
 
 const testing = std.testing;

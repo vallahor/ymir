@@ -357,7 +357,7 @@ test "tooling: the system probe fills the block when a grammar or a server cover
     const arena = state.allocator();
     // The test binary stands in for an installed language server of zig.
     const program = try std.process.executablePathAlloc(testing.io, arena);
-    const layer = try std.fmt.allocPrint(arena, "[{{\"id\":\"zig\",\"lsp\":{{\"id\":\"zls\",\"command\":[{f}]}}}}]", .{std.json.fmt(program, .{})});
+    const layer = try arena.print("[{{\"id\":\"zig\",\"lsp\":{{\"id\":\"zls\",\"command\":[{f}]}}}}]", .{std.json.fmt(program, .{})});
     const table = try languages.merge(arena, &.{layer});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();

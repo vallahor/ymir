@@ -390,8 +390,7 @@ fn write_tool_call(
         if (out.len > RESULT_BYTES_MAX) {
             var cut: usize = RESULT_BYTES_MAX;
             while (cut > 0 and out[cut] & 0xc0 == 0x80) cut -= 1;
-            out = try std.fmt.allocPrint(
-                arena,
+            out = try arena.print(
                 "{s}\n… ({d} bytes more)",
                 .{ out[0..cut], out.len - cut },
             );
@@ -502,18 +501,18 @@ fn write_fixture(arena: Allocator, db_path: []const u8, workers_dir: []const u8)
 
 /// The real path of a test's private folder, in `arena`.
 fn tmp_root(arena: Allocator, tmp: *const testing.TmpDir) ![]const u8 {
-    const relative = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const relative = try arena.print(".zig-cache/tmp/{s}", .{&tmp.sub_path});
     return paths.real_path(arena, testing.io, relative);
 }
 
 fn expect_has(md: []const u8, part: []const u8) !void {
-    if (std.mem.indexOf(u8, md, part) != null) return;
+    if (std.mem.find(u8, md, part) != null) return;
     std.debug.print("missing \"{s}\" in:\n{s}\n", .{ part, md });
     return error.TestExpectedContains;
 }
 
 fn expect_not(md: []const u8, part: []const u8) !void {
-    if (std.mem.indexOf(u8, md, part) == null) return;
+    if (std.mem.find(u8, md, part) == null) return;
     std.debug.print("unexpected \"{s}\" in:\n{s}\n", .{ part, md });
     return error.TestUnexpectedContains;
 }
@@ -557,9 +556,9 @@ test "session export: a fixture session becomes Markdown with its texts, folded 
         "## Workers\n\n- `yw_a` · builder · worker · done\n  - `yw_b` · reviewer · failed\n",
     );
     try expect_not(md, "yw_x");
-    const please = std.mem.indexOf(u8, md, "Please fix").?;
-    const reading = std.mem.indexOf(u8, md, "Reading it.").?;
-    const fixed = std.mem.indexOf(u8, md, "Fixed.").?;
+    const please = std.mem.find(u8, md, "Please fix").?;
+    const reading = std.mem.find(u8, md, "Reading it.").?;
+    const fixed = std.mem.find(u8, md, "Fixed.").?;
     try testing.expect(please < reading and reading < fixed);
 }
 

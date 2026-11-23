@@ -109,7 +109,7 @@ pub fn holder_record(pid: u32) [HOLDER_BYTES]u8 {
     var record: [HOLDER_BYTES]u8 = @splat(' ');
     record[0] = '\n';
     record[HOLDER_BYTES - 1] = '\n';
-    if (pid > 0) _ = std.fmt.bufPrint(record[1 .. HOLDER_BYTES - 1], "{d}", .{pid}) catch unreachable;
+    if (pid > 0) _ = std.mem.print(record[1 .. HOLDER_BYTES - 1], "{d}", .{pid}) catch unreachable;
     return record;
 }
 

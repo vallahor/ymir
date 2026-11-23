@@ -55,7 +55,7 @@ fn lib_insert(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const t = tv.u.t;
     const n = try table_meta.tlen(ev, t);
     if (n >= TABLE_MAX) {
-        const msg = try std.fmt.allocPrint(ev.arena, "table.insert: the table has {d} items, the most one takes; keep the rest in another table", .{n});
+        const msg = try ev.arena.print("table.insert: the table has {d} items, the most one takes; keep the rest in another table", .{n});
         return eval.throw(ev, msg);
     }
     switch (args.len) {
@@ -65,7 +65,7 @@ fn lib_insert(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                 if (value.to_number(&ev.o, args[1]) != null) {
                     return eval.throw_at_caller(ev, "bad argument #2 to 'insert' (number has no integer representation)");
                 }
-                const msg = try std.fmt.allocPrint(ev.arena, "bad argument #2 to 'insert' (number expected, got {s})", .{value.type_name(args[1])});
+                const msg = try ev.arena.print("bad argument #2 to 'insert' (number expected, got {s})", .{value.type_name(args[1])});
                 return eval.throw_at_caller(ev, msg);
             };
             if (unsigned(pos) -% 1 >= unsigned(n) + 1) {
@@ -83,7 +83,7 @@ fn lib_insert(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// luaL_typeerror's text for argument n of function name, at the line of the call.
 fn arg_type_error(ev: *Eval, n: u32, name: []const u8, want: []const u8, v: Value) Error {
     @branchHint(.cold);
-    const msg = try std.fmt.allocPrint(ev.arena, "bad argument #{d} to '{s}' ({s} expected, got {s})", .{ n, name, want, value.type_name(v) });
+    const msg = try ev.arena.print("bad argument #{d} to '{s}' ({s} expected, got {s})", .{ n, name, want, value.type_name(v) });
     return eval.throw_at_caller(ev, msg);
 }
 
@@ -96,14 +96,14 @@ fn lib_remove(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const t = tv.u.t;
     const size = try table_meta.tlen(ev, t);
     if (size > TABLE_MAX) {
-        const msg = try std.fmt.allocPrint(ev.arena, "table.remove: the table has {d} items, over {d}", .{ size, TABLE_MAX });
+        const msg = try ev.arena.print("table.remove: the table has {d} items, over {d}", .{ size, TABLE_MAX });
         return eval.throw(ev, msg);
     }
     var pos = size;
     const has_pos = arg(args, 1).kind != .nil;
     if (has_pos) {
         pos = eval.to_integer_strict(&ev.o, args[1]) orelse {
-            const msg = try std.fmt.allocPrint(ev.arena, "bad argument #2 to 'remove' (number expected, got {s})", .{value.type_name(args[1])});
+            const msg = try ev.arena.print("bad argument #2 to 'remove' (number expected, got {s})", .{value.type_name(args[1])});
             return eval.throw_at_caller(ev, msg);
         };
         if (pos != size and unsigned(pos) -% 1 > unsigned(size)) {
@@ -126,7 +126,7 @@ fn collect(ev: *Eval, fv: Value) Error!Value {
         const v = if (r.len > 0) r[0] else NIL;
         if (v.kind == .nil) break;
         if (n >= TABLE_MAX) {
-            const msg = try std.fmt.allocPrint(ev.arena, "table.concat: the iterator yields over {d} items", .{TABLE_MAX});
+            const msg = try ev.arena.print("table.concat: the iterator yields over {d} items", .{TABLE_MAX});
             return eval.throw_at_caller(ev, msg);
         }
         try value.raw_set(&ev.o, ev.arena, list, value.int_value(n + 1), v);
@@ -136,7 +136,7 @@ fn collect(ev: *Eval, fv: Value) Error!Value {
 
 fn concat_size_error(ev: *Eval, k: i64, i: i64, j: i64) Error {
     @branchHint(.cold);
-    const msg = try std.fmt.allocPrint(ev.arena, "table.concat: the text passes {s} at item {d} of {d}; join parts: table.concat(t, sep, {d}, {d}) then from {d}", .{ try host.size_text(ev, STRING_MAX), k, j, i, k - 1, k });
+    const msg = try ev.arena.print("table.concat: the text passes {s} at item {d} of {d}; join parts: table.concat(t, sep, {d}, {d}) then from {d}", .{ try host.size_text(ev, STRING_MAX), k, j, i, k - 1, k });
     return eval.throw(ev, msg);
 }
 
@@ -145,7 +145,7 @@ fn concat_bound(ev: *Eval, args: []const Value, index: usize, def: i64) Error!i6
     const v = arg(args, index);
     if (v.kind == .nil) return def;
     return eval.to_integer_strict(&ev.o, v) orelse {
-        const msg = try std.fmt.allocPrint(ev.arena, "bad argument #{d} to 'concat' (number expected, got {s})", .{ index + 1, value.type_name(v) });
+        const msg = try ev.arena.print("bad argument #{d} to 'concat' (number expected, got {s})", .{ index + 1, value.type_name(v) });
         return eval.throw_at_caller(ev, msg);
     };
 }
@@ -157,7 +157,7 @@ fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var tv = arg(args, 0);
     if (tv.kind == .function) tv = try collect(ev, tv);
     if (tv.kind != .table) {
-        const msg = try std.fmt.allocPrint(ev.arena, "table.concat: the first argument is the list to join (a table), got {s}", .{value.type_name(tv)});
+        const msg = try ev.arena.print("table.concat: the first argument is the list to join (a table), got {s}", .{value.type_name(tv)});
         return eval.throw_at_caller(ev, msg);
     }
     const t = tv.u.t;
@@ -174,7 +174,7 @@ fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const i = try concat_bound(ev, args, 2, 1);
     const j = try concat_bound(ev, args, 3, try table_meta.tlen(ev, t));
     if (j -% i >= TABLE_MAX) {
-        const msg = try std.fmt.allocPrint(ev.arena, "table.concat: {d} items, over the {d} one join takes; join parts: table.concat(t, sep, 1, {d}) then from {d}", .{ j -% i +% 1, TABLE_MAX, TABLE_MAX, TABLE_MAX + 1 });
+        const msg = try ev.arena.print("table.concat: {d} items, over the {d} one join takes; join parts: table.concat(t, sep, 1, {d}) then from {d}", .{ j -% i +% 1, TABLE_MAX, TABLE_MAX, TABLE_MAX + 1 });
         return eval.throw(ev, msg);
     }
     const start = ev.line_buf.items.len;
@@ -192,7 +192,7 @@ fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                 const ts = try meta.tostring_value(ev, v);
                 size += ts.n + sep_len;
                 if (size > STRING_MAX) return concat_size_error(ev, k, i, j);
-                const msg = try std.fmt.allocPrint(ev.arena, "invalid value ({s}) at index {d} in table for 'concat'", .{ value.type_name(v), k });
+                const msg = try ev.arena.print("invalid value ({s}) at index {d} in table for 'concat'", .{ value.type_name(v), k });
                 return eval.throw_at_caller(ev, msg);
             },
         };
@@ -247,7 +247,7 @@ fn lib_move(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (arg(args, 4).kind != .nil) dst = try lib.check_table(ev, args, 4, "rawmove");
     const span = end -% from;
     if (span >= TABLE_MAX) {
-        const msg = try std.fmt.allocPrint(ev.arena, "table.move: {d} items, over the {d} one move takes; move parts", .{ span +% 1, TABLE_MAX });
+        const msg = try ev.arena.print("table.move: {d} items, over the {d} one move takes; move parts", .{ span +% 1, TABLE_MAX });
         return eval.throw(ev, msg);
     }
     if (end >= from) {
@@ -284,9 +284,9 @@ fn sort_lt(s: *const SortState, a: Value, b: Value) Error!bool {
         const ta = value.type_name(a);
         const tb = value.type_name(b);
         if (std.mem.eql(u8, ta, tb)) {
-            return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "attempt to compare two {s} values", .{ta}));
+            return eval.throw(ev, try ev.arena.print("attempt to compare two {s} values", .{ta}));
         }
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "attempt to compare {s} with {s}", .{ ta, tb }));
+        return eval.throw(ev, try ev.arena.print("attempt to compare {s} with {s}", .{ ta, tb }));
     }
     const pair = [2]Value{ a, b };
     const r = try eval.call_value(ev, s.cmp, &pair);
@@ -366,12 +366,12 @@ fn lib_sort(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     }
     const n = try table_meta.tlen(ev, tv.u.t);
     if (n > SORT_MAX) {
-        const msg = try std.fmt.allocPrint(ev.arena, "table.sort: {d} items, over the {d} one sort takes; sort parts and merge them, or sort lines with tools.bash{{command=\"sort ...\"}}", .{ n, SORT_MAX });
+        const msg = try ev.arena.print("table.sort: {d} items, over the {d} one sort takes; sort parts and merge them, or sort lines with tools.bash{{command=\"sort ...\"}}", .{ n, SORT_MAX });
         return eval.throw(ev, msg);
     }
     const cmp = arg(args, 1);
     if (cmp.kind != .nil and cmp.kind != .function) {
-        const msg = try std.fmt.allocPrint(ev.arena, "bad argument #2 to 'sort' (function expected, got {s})", .{value.type_name(cmp)});
+        const msg = try ev.arena.print("bad argument #2 to 'sort' (function expected, got {s})", .{value.type_name(cmp)});
         return eval.throw_at_caller(ev, msg);
     }
     if (n <= 1) return &.{};

@@ -113,11 +113,11 @@ fn handle_row(
     arena: std.mem.Allocator,
     row: db_module.RequestRow,
 ) Scheduler.Error![]const u8 {
-    const op = std.meta.stringToEnum(RowOp, row.op) orelse return std.fmt.allocPrint(arena, "unknown request {s}", .{row.op});
+    const op = std.meta.stringToEnum(RowOp, row.op) orelse return arena.print("unknown request {s}", .{row.op});
     switch (op) {
         .cleanup_resolve => {
-            const how = RESOLVE_HOWS.get(row.body) orelse return std.fmt.allocPrint(arena, "unknown \"{s}\": keep, discard or retry", .{row.body});
-            const index = scheduler.actor.find(row.run) orelse return std.fmt.allocPrint(arena, "no worker \"{s}\"", .{row.run});
+            const how = RESOLVE_HOWS.get(row.body) orelse return arena.print("unknown \"{s}\": keep, discard or retry", .{row.body});
+            const index = scheduler.actor.find(row.run) orelse return arena.print("no worker \"{s}\"", .{row.run});
             cleanup.may_decide(scheduler.actor.get(index), row.sender, how) catch |err| return cleanup.refusal_text(err);
             try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return "";

@@ -85,8 +85,8 @@ const Rig = struct {
         rig.* = .{ .tmp = testing.tmpDir(.{}), .db = undefined, .planner_db = undefined, .arena = .init(testing.allocator) };
         var buffer: [256]u8 = undefined;
         var refusal: store.Refusal = .{};
-        rig.db = try store.open(.project, try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/project.db", .{&rig.tmp.sub_path}, 0), .read_write, &refusal);
-        rig.planner_db = try store.open(.planner, try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&rig.tmp.sub_path}, 0), .read_write, &refusal);
+        rig.db = try store.open(.project, try std.mem.printSentinel(&buffer, ".zig-cache/tmp/{s}/project.db", .{&rig.tmp.sub_path}, 0), .read_write, &refusal);
+        rig.planner_db = try store.open(.planner, try std.mem.printSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&rig.tmp.sub_path}, 0), .read_write, &refusal);
         rig.scheduler = .init(testing.allocator, rig.db, rig.fake_clock.clock(), .{
             .runners = .{ .context = &rig.context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
             .preparer = .{ .context = &rig.context, .begin_fn = NoRunners.begin },
@@ -209,7 +209,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     // answer.
     rig.coordinator.caller.session = "o_1";
     const call = try db_module.mail_send(rig.db, .{ .sender = "yw_w", .recipient = "sup:s1", .text = "which db?", .call = true }, 1);
-    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg({{reply={d}, text=\"project.db\"}}, {{expect=\"any\"}})", .{call});
+    const script = try rig.arena.allocator().print("return tools.msg({{reply={d}, text=\"project.db\"}}, {{expect=\"any\"}})", .{call});
     // Before it handles the call: routed to another handler.
     const early = try rig.go(script);
     try testing.expect(std.mem.find(u8, early.text, "msg reply: routed to another handler") != null);
@@ -288,7 +288,7 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     defer rig.deinit();
     _ = try rig.go("return tools.start{task=\"build it\", name=\"builder\"}");
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
-    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg{{to=\"{s}\", text=\"one more line\"}}", .{id});
+    const script = try rig.arena.allocator().print("return tools.msg{{to=\"{s}\", text=\"one more line\"}}", .{id});
     // "supervisor" is the caller's parent; a session has none.
     const no_parent = try rig.go("return tools.msg({to=\"supervisor\", text=\"hi\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, no_parent.text, "has no supervisor") != null);
@@ -302,11 +302,11 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     // Its turn ends (its task asks for no report{}, so no nudge): done.
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "a" } } });
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
-    const resumed = try rig.go(try std.fmt.allocPrint(rig.arena.allocator(), "local t = tools.msg{{to=\"{s}\", text=\"one more line\"}} return t..'|'..json.encode(outcome())", .{id}));
+    const resumed = try rig.go(try rig.arena.allocator().print("local t = tools.msg{{to=\"{s}\", text=\"one more line\"}} return t..'|'..json.encode(outcome())", .{id}));
     try testing.expect(!resumed.failed);
     // The text, then the details {resumed, text}.
-    const line = try std.fmt.allocPrint(rig.arena.allocator(), "{s} had ended: resumed with the message. Done: resume {s}.", .{ id, id });
-    try testing.expectEqualStrings(try std.fmt.allocPrint(rig.arena.allocator(), "{s}|{{\"resumed\":\"{s}\",\"text\":\"{s}\"}}", .{ line, id, line }), resumed.text);
+    const line = try rig.arena.allocator().print("{s} had ended: resumed with the message. Done: resume {s}.", .{ id, id });
+    try testing.expectEqualStrings(try rig.arena.allocator().print("{s}|{{\"resumed\":\"{s}\",\"text\":\"{s}\"}}", .{ line, id, line }), resumed.text);
     try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
     try testing.expectEqualStrings("one more line", rig.scheduler.actor.get(0).resume_text);
     // Another caller's ended run is not resumed: plain mail.
@@ -352,7 +352,7 @@ test "workers tools: approval: msg refuses the wake prefix and a reply to a wake
     const item = try rig.go("return tools.msg({to=\"yw_x\", text=\"[ymir approval item] #1: worker yw_y asks to run bash\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, item.text, Coordinator.MSG_APPROVAL_REFUSED) != null);
     const wake = try db_module.mail_send(rig.db, .{ .sender = "yw_x", .recipient = "sup:s1", .text = db_module.APPROVAL_PREFIX ++ "#1", .call = true }, 1);
-    const script = try std.fmt.allocPrint(rig.arena.allocator(), "return tools.msg({{reply={d}, text=\"ok, allowed\"}}, {{expect=\"fail\"}})", .{wake});
+    const script = try rig.arena.allocator().print("return tools.msg({{reply={d}, text=\"ok, allowed\"}}, {{expect=\"fail\"}})", .{wake});
     const replied = try rig.go(script);
     try testing.expect(std.mem.find(u8, replied.text, Coordinator.MSG_APPROVAL_REFUSED) != null);
 }

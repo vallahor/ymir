@@ -58,7 +58,7 @@ pub fn hint(arena: Allocator, src: []const u8) Allocator.Error![]const u8 {
     const message = try arena.dupe(u8, failure.message);
     if (std.mem.find(u8, message, ": unfinished string") != null) {
         if (at.kind == .string and at.end < src.len and (src[at.end] == '\n' or src[at.end] == '\r')) {
-            return std.fmt.allocPrint(arena, "line {d}: a quoted string ends at its line: text over several lines goes in a long string, [=[ ... ]=] (or \\n for each line break)", .{at.line});
+            return arena.print("line {d}: a quoted string ends at its line: text over several lines goes in a long string, [=[ ... ]=] (or \\n for each line break)", .{at.line});
         }
         return "";
     }
@@ -137,8 +137,8 @@ fn long_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         const body = src[l.start + level + 2 .. end - close.len];
         const up = try long_eq(slip.arena, body, level + 1);
         const early = l.line + @as(i32, @intCast(std.mem.countScalar(u8, src[l.start..l.end], '\n')));
-        const text = try std.fmt.allocPrint(slip.arena, "line {d}: the {s} string of line {d} ends at the {s} on line {d}, which its own text holds: open and close it one level up, [{s}[ ... ]{s}]", .{ slip.at.line, src[l.start .. l.start + level + 2], l.line, close, early, up, up });
-        const with = try std.fmt.allocPrint(slip.arena, "[{s}[{s}]{s}]", .{ up, body, up });
+        const text = try slip.arena.print("line {d}: the {s} string of line {d} ends at the {s} on line {d}, which its own text holds: open and close it one level up, [{s}[ ... ]{s}]", .{ slip.at.line, src[l.start .. l.start + level + 2], l.line, close, early, up, up });
+        const with = try slip.arena.print("[{s}[{s}]{s}]", .{ up, body, up });
         if (try fixed(slip, l.start, end, with, text)) |proven| return proven;
         from = end;
     }
@@ -173,22 +173,22 @@ fn quote_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         var count: usize = 0;
         if (!escaped) {
             const eq = try long_eq(slip.arena, body, 1);
-            forms[count] = try std.fmt.allocPrint(slip.arena, "[{s}[{s}]{s}]", .{ eq, body, eq });
+            forms[count] = try slip.arena.print("[{s}[{s}]{s}]", .{ eq, body, eq });
             count += 1;
         }
         if (std.mem.findScalar(u8, body, other) == null) {
-            forms[count] = try std.fmt.allocPrint(slip.arena, "{c}{s}{c}", .{ other, body, other });
+            forms[count] = try slip.arena.print("{c}{s}{c}", .{ other, body, other });
             count += 1;
         }
         if (count == 0) {
-            forms[count] = try std.fmt.allocPrint(slip.arena, "{c}{s}{c}", .{ q, try escape_quote(slip.arena, body, q), q });
+            forms[count] = try slip.arena.print("{c}{s}{c}", .{ q, try escape_quote(slip.arena, body, q), q });
             count += 1;
         }
         var shown = try show(slip.arena, forms[0]);
-        if (count > 1) shown = try std.fmt.allocPrint(slip.arena, "{s} or {s}", .{ shown, try show(slip.arena, forms[1]) });
+        if (count > 1) shown = try slip.arena.print("{s} or {s}", .{ shown, try show(slip.arena, forms[1]) });
         // with escapes no long string is the exact text: name the form that needs none
-        if (escaped) shown = try std.fmt.allocPrint(slip.arena, "{s}, or the text as meant, with no escapes, in a long string [=[ ... ]=]", .{shown});
-        const text = try std.fmt.allocPrint(slip.arena, "line {d}: the {c} before {s} ends the string {c}...{c} early: write {s}", .{ at.line, q, try token_show(slip.arena, src, at), q, q, shown });
+        if (escaped) shown = try slip.arena.print("{s}, or the text as meant, with no escapes, in a long string [=[ ... ]=]", .{shown});
+        const text = try slip.arena.print("line {d}: the {c} before {s} ends the string {c}...{c} early: write {s}", .{ at.line, q, try token_show(slip.arena, src, at), q, q, shown });
         if (try fixed(slip, pv.start, i + 1, forms[0], text)) |proven| return proven;
     }
     return null;
@@ -202,21 +202,21 @@ fn operator_slip(slip: *Slip) Allocator.Error!?[]const u8 {
     const next_eq = at.end < src.len and src[at.end] == '=';
     const before = try token_show(arena, src, slip.scan.prev);
     if (at.kind == ch('!')) {
-        if (next_eq) return fixed(slip, at.start, at.end + 1, "~=", try std.fmt.allocPrint(arena, "line {d}: != is ~= in Lua: {s} ~= {s}", .{ at.line, before, try operand_after(arena, src, at.end + 1) }));
-        return fixed(slip, at.start, at.end, "not ", try std.fmt.allocPrint(arena, "line {d}: Lua has no !: write not {s}", .{ at.line, try operand_after(arena, src, at.end) }));
+        if (next_eq) return fixed(slip, at.start, at.end + 1, "~=", try arena.print("line {d}: != is ~= in Lua: {s} ~= {s}", .{ at.line, before, try operand_after(arena, src, at.end + 1) }));
+        return fixed(slip, at.start, at.end, "not ", try arena.print("line {d}: Lua has no !: write not {s}", .{ at.line, try operand_after(arena, src, at.end) }));
     }
     const arithmetic = at.kind == ch('+') or at.kind == ch('-') or at.kind == ch('*') or at.kind == ch('/') or at.kind == ch('%') or at.kind == .concat;
     if (arithmetic) {
         if (!next_eq or slip.scan.prev.kind != .name) return null;
         const op = src[at.start..at.end];
         const target = src[name_start(src, slip.scan.prev.start)..slip.scan.prev.end];
-        const with = try std.fmt.allocPrint(arena, "= {s} {s}", .{ target, op });
-        return fixed(slip, at.start, at.end + 1, with, try std.fmt.allocPrint(arena, "line {d}: Lua has no {s}=: write {s} = {s} {s} {s}", .{ at.line, op, target, target, op, try operand_after(arena, src, at.end + 1) }));
+        const with = try arena.print("= {s} {s}", .{ target, op });
+        return fixed(slip, at.start, at.end + 1, with, try arena.print("line {d}: Lua has no {s}=: write {s} = {s} {s} {s}", .{ at.line, op, target, target, op, try operand_after(arena, src, at.end + 1) }));
     }
     if (at.kind == ch('=')) {
         const condition = std.mem.find(u8, slip.message, "'then' expected") != null or std.mem.find(u8, slip.message, "'do' expected") != null;
         if (!condition) return null;
-        return fixed(slip, at.start, at.end, "==", try std.fmt.allocPrint(arena, "line {d}: = assigns; a comparison takes ==: {s} == {s}", .{ at.line, before, try operand_after(arena, src, at.end) }));
+        return fixed(slip, at.start, at.end, "==", try arena.print("line {d}: = assigns; a comparison takes ==: {s} == {s}", .{ at.line, before, try operand_after(arena, src, at.end) }));
     }
     return null;
 }
@@ -255,14 +255,14 @@ fn comma_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         if (n < i) start = n;
     }
     var left: []const u8 = src[start..pv.end];
-    if (std.mem.findScalarLast(u8, left, '\n')) |nl| left = try std.fmt.allocPrint(arena, "…{s}", .{left[nl + 1 ..]});
+    if (std.mem.findScalarLast(u8, left, '\n')) |nl| left = try arena.print("…{s}", .{left[nl + 1 ..]});
     if (left.len > SHOW_MAX) {
         var k = left.len - SHOW_MAX;
         while (k < left.len and !code_point_start(left[k])) k += 1;
-        left = try std.fmt.allocPrint(arena, "…{s}", .{left[k..]});
+        left = try arena.print("…{s}", .{left[k..]});
     }
     const right = if (at.kind == ch('{')) "{...}" else try show(arena, src[at.start..item_end(src, at.end)]);
-    const text = try std.fmt.allocPrint(arena, "line {d}: a ',' is missing between the {s}: write {s}, {s}", .{ at.line, if (table) "fields" else "arguments", left, right });
+    const text = try arena.print("line {d}: a ',' is missing between the {s}: write {s}, {s}", .{ at.line, if (table) "fields" else "arguments", left, right });
     return fixed(slip, pv.end, pv.end, ",", text);
 }
 
@@ -279,13 +279,13 @@ fn closer_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         const c = byte_of(at.kind);
         const view = try fix_view(arena, src, at.start, "");
         if (scan.closed.kind == ch(0) or scan.prev.kind != closer_of(scan.closed.kind)) {
-            return fixed(slip, at.start, at.end, "", try std.fmt.allocPrint(arena, "line {d}: this {c} closes nothing: drop it, {s}", .{ at.line, c, view }));
+            return fixed(slip, at.start, at.end, "", try arena.print("line {d}: this {c} closes nothing: drop it, {s}", .{ at.line, c, view }));
         }
         const call = src[name_start(src, scan.closed.start)..scan.closed.end];
         const end = byte_of(closer_of(scan.closed.kind));
         var wrap: []const u8 = "";
-        if (c == ')' and call.len > 1 and !std.mem.eql(u8, call, "text(")) wrap = try std.fmt.allocPrint(arena, ", or wrap the call: text({s}...{c})", .{ call, end });
-        return fixed(slip, at.start, at.end, "", try std.fmt.allocPrint(arena, "line {d}: this {c} closes nothing: {s}...{c} (line {d}) already ended at its {c}; drop the {c}, {s}{s}", .{ at.line, c, call, end, scan.closed.line, end, c, view, wrap }));
+        if (c == ')' and call.len > 1 and !std.mem.eql(u8, call, "text(")) wrap = try arena.print(", or wrap the call: text({s}...{c})", .{ call, end });
+        return fixed(slip, at.start, at.end, "", try arena.print("line {d}: this {c} closes nothing: {s}...{c} (line {d}) already ended at its {c}; drop the {c}, {s}{s}", .{ at.line, c, call, end, scan.closed.line, end, c, view, wrap }));
     }
     const top = scan.open.items[scan.open.items.len - 1];
     const want = closer_of(top.kind);
@@ -298,14 +298,14 @@ fn closer_slip(slip: *Slip) Allocator.Error!?[]const u8 {
         after = "before";
     }
     const with = &[_]u8{byte_of(want)};
-    var where: []const u8 = if (at.kind == .eos) "the end" else try std.fmt.allocPrint(arena, "this {s}", .{try token_show(arena, src, at)});
+    var where: []const u8 = if (at.kind == .eos) "the end" else try arena.print("this {s}", .{try token_show(arena, src, at)});
     // .field or :method after a closer: show the name too
     if (at.kind == ch('.') or at.kind == ch(':')) {
         var e: usize = at.end;
         while (e < src.len and Lexer.CHAR_CLASS[src[e]] & Lexer.CC_ALNUM != 0) e += 1;
-        where = try std.fmt.allocPrint(arena, "this {s}", .{try show(arena, src[at.start..e])});
+        where = try arena.print("this {s}", .{try show(arena, src[at.start..e])});
     }
-    const text = try std.fmt.allocPrint(arena, "line {d}: the {c} that opens at line {d} ({s}) is still open at {s}: close it with {c} {s} {s}, {s}", .{ at.line, byte_of(top.kind), top.line, src[name_start(src, top.start)..top.end], where, byte_of(want), after, try token_show(arena, src, scan.prev), try fix_view(arena, src, pos, with) });
+    const text = try arena.print("line {d}: the {c} that opens at line {d} ({s}) is still open at {s}: close it with {c} {s} {s}, {s}", .{ at.line, byte_of(top.kind), top.line, src[name_start(src, top.start)..top.end], where, byte_of(want), after, try token_show(arena, src, scan.prev), try fix_view(arena, src, pos, with) });
     return fixed(slip, pos, pos, with, text);
 }
 
@@ -399,7 +399,7 @@ fn fix_view(arena: Allocator, src: []const u8, from: usize, with: []const u8) Al
     while (start > 0 and from - start < VIEW_BEFORE and src[start - 1] != '\n') start -= 1;
     while (start < from and !code_point_start(src[start])) start += 1;
     const lead = if (start > 0 and src[start - 1] != '\n') "…" else "";
-    return std.fmt.allocPrint(arena, "write {s}{s}{s}", .{ lead, src[start..from], with });
+    return arena.print("write {s}{s}{s}", .{ lead, src[start..from], with });
 }
 
 /// `s`, or its ends around … when longer than SHOW_MAX bytes.
@@ -409,7 +409,7 @@ fn show(arena: Allocator, s: []const u8) Allocator.Error![]const u8 {
     while (head > 0 and !code_point_start(s[head])) head -= 1;
     var tail = s.len - (SHOW_MAX - head);
     while (tail < s.len and !code_point_start(s[tail])) tail += 1;
-    return std.fmt.allocPrint(arena, "{s}…{s}", .{ s[0..head], s[tail..] });
+    return arena.print("{s}…{s}", .{ s[0..head], s[tail..] });
 }
 
 const testing = std.testing;

@@ -535,7 +535,7 @@ pub const Run = struct {
 
 /// A run id: `yw_` and 16 hex digits.
 pub fn new_id(buffer: *[19]u8, random: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
+    return std.mem.print(buffer, "yw_{x:0>16}", .{random}) catch unreachable;
 }
 
 const testing = std.testing;

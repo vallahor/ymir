@@ -793,7 +793,7 @@ pub fn shared_narrow(
             else => false,
         } else false;
         if (tree == .untrusted and !security) {
-            try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: the working tree is not trusted", .{entry.key}));
+            try ignored.append(arena, try arena.print("{s}: the working tree is not trusted", .{entry.key}));
             continue;
         }
         if (key) |known| switch (known) {
@@ -804,7 +804,7 @@ pub fn shared_narrow(
             },
             // They belong to the user.
             .env, .secrets, .secret_grants, .policy_grants, .roots_file => {
-                try ignored.append(arena, try std.fmt.allocPrint(arena, "{s}: {s} may not set it", .{ entry.key, file.noun() }));
+                try ignored.append(arena, try arena.print("{s}: {s} may not set it", .{ entry.key, file.noun() }));
                 continue;
             },
             .policy => {
@@ -815,7 +815,7 @@ pub fn shared_narrow(
                 const base = try merge(arena, below, entry.key);
                 // The arm holds only narrowable keys.
                 if (!not_wider(narrowable(known).?, entry.value, base.value orelse "")) {
-                    try ignored.append(arena, try std.fmt.allocPrint(arena, "{s} {s}: {s} only narrows it", .{ entry.key, entry.value, file.noun() }));
+                    try ignored.append(arena, try arena.print("{s} {s}: {s} only narrows it", .{ entry.key, entry.value, file.noun() }));
                     continue;
                 }
             },
@@ -845,7 +845,7 @@ fn hosts_accepted(
         if (listed(all, host)) {
             try kept.append(arena, host);
         } else {
-            try ignored.append(arena, try std.fmt.allocPrint(arena, "net_allow {s}: not accepted with the workspace trust (/ymir-trust accepts it)", .{host}));
+            try ignored.append(arena, try arena.print("net_allow {s}: not accepted with the workspace trust (/ymir-trust accepts it)", .{host}));
         }
     }
     if (kept.items.len == 0) return null;
@@ -918,7 +918,7 @@ fn policy_narrow(arena: std.mem.Allocator, text: []const u8, ignored: *std.Array
     for (0..document.len(.root)) |position| {
         const name = document.member(.root, @intCast(position)).name;
         if (std.meta.stringToEnum(enum { rules }, name) != null) continue;
-        try ignored.append(arena, try std.fmt.allocPrint(arena, "policy.{s}: {s} gives only deny and ask rules", .{ name, file.noun() }));
+        try ignored.append(arena, try arena.print("policy.{s}: {s} gives only deny and ask rules", .{ name, file.noun() }));
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -941,7 +941,7 @@ fn write_rules(document: *const Document, w: *std.Io.Writer, ignored: *std.Array
             if (!narrow) {
                 var rule_text: std.Io.Writer.Allocating = .init(arena);
                 try document.encode(&rule_text.writer, rule);
-                try ignored.append(arena, try std.fmt.allocPrint(arena, "policy rule {s}: {s} gives only deny and ask rules", .{ rule_text.written(), file.noun() }));
+                try ignored.append(arena, try arena.print("policy rule {s}: {s} gives only deny and ask rules", .{ rule_text.written(), file.noun() }));
                 continue;
             }
             if (kept > 0) try w.writeByte(',');
@@ -1174,7 +1174,7 @@ test "settings merge: context at merges field by field; a bad value gives nothin
 test "settings merge: thinking" {
     const gpa = testing.allocator;
     for (table.THINKING_VALUES) |value| {
-        const text = try std.fmt.allocPrint(gpa, "\"{s}\"", .{value});
+        const text = try gpa.print("\"{s}\"", .{value});
         defer gpa.free(text);
         try testing.expectEqual(WriteCheck.ok, try write_check(gpa, .project, "thinking", text));
     }
@@ -1472,7 +1472,7 @@ test "settings shared file: drops env, secrets, both grant lists and roots_file"
         try testing.expectEqual(@as(usize, 1), out.members.len);
         try testing.expectEqualStrings("gate", out.members[0].key);
         try testing.expectEqual(@as(usize, 1), ignored.items.len);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}: the shared project file may not set it", .{key}), ignored.items[0]);
+        try testing.expectEqualStrings(try arena.print("{s}: the shared project file may not set it", .{key}), ignored.items[0]);
     }
 }
 
@@ -1501,7 +1501,7 @@ test "settings shared file: mode, sandbox, sandbox_net and sandbox_bash only nar
         const wider = try narrow_test(arena, &.{.{ .key = case.key, .value = case.wider }}, &below, &ignored);
         try testing.expectEqual(@as(usize, 0), wider.members.len);
         try testing.expectEqual(@as(usize, 1), ignored.items.len);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s} {s}: the shared project file only narrows it", .{ case.key, case.wider }), ignored.items[0]);
+        try testing.expectEqualStrings(try arena.print("{s} {s}: the shared project file only narrows it", .{ case.key, case.wider }), ignored.items[0]);
     }
 }
 

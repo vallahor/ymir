@@ -52,7 +52,7 @@ pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const
     try statement.bind_text(9, session);
     try statement.bind_text(10, session);
     var plan_buffer: [24]u8 = undefined;
-    const plan = if (run.plan == 0) "" else std.fmt.bufPrint(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
+    const plan = if (run.plan == 0) "" else std.mem.print(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
     try statement.bind_text(11, plan);
     try statement.bind_int(12, run.step);
     _ = try statement.step();
@@ -573,14 +573,14 @@ fn kv_get(db: Db, buffer: []u8, key: []const u8) Error!?[]const u8 {
 pub fn forward_put(db: Db, id: i64, forward: Forward) Error!void {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
     var value: [512]u8 = undefined;
-    const text = std.fmt.bufPrint(&value, "{d}\t{s}\t{s}", .{ forward.original, forward.by, forward.origin }) catch return error.Constraint;
-    try kv_put(db, std.fmt.bufPrint(&key, "fwd:{d}", .{id}) catch unreachable, text);
+    const text = std.mem.print(&value, "{d}\t{s}\t{s}", .{ forward.original, forward.by, forward.origin }) catch return error.Constraint;
+    try kv_put(db, std.mem.print(&key, "fwd:{d}", .{id}) catch unreachable, text);
 }
 
 /// The forward of mail `id`; its strings live in `buffer`.
 pub fn forward_get(db: Db, buffer: []u8, id: i64) Error!?Forward {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
-    const value = (try kv_get(db, buffer, std.fmt.bufPrint(&key, "fwd:{d}", .{id}) catch unreachable)) orelse return null;
+    const value = (try kv_get(db, buffer, std.mem.print(&key, "fwd:{d}", .{id}) catch unreachable)) orelse return null;
     var fields = std.mem.splitScalar(u8, value, '\t');
     const original = std.fmt.parseInt(i64, fields.next() orelse return error.BadRow, 10) catch return error.BadRow;
     const by = fields.next() orelse return error.BadRow;
@@ -592,16 +592,16 @@ pub fn route_put(db: Db, id: i64, route: Route) Error!void {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
     var value: [256]u8 = undefined;
     const text = switch (route) {
-        .forward => |to| std.fmt.bufPrint(&value, "forward:{d}", .{to}) catch unreachable,
-        .oracle => |name| std.fmt.bufPrint(&value, "oracle:{s}", .{name}) catch return error.Constraint,
+        .forward => |to| std.mem.print(&value, "forward:{d}", .{to}) catch unreachable,
+        .oracle => |name| std.mem.print(&value, "oracle:{s}", .{name}) catch return error.Constraint,
     };
-    try kv_put(db, std.fmt.bufPrint(&key, "route:{d}", .{id}) catch unreachable, text);
+    try kv_put(db, std.mem.print(&key, "route:{d}", .{id}) catch unreachable, text);
 }
 
 /// Where call `id` went; an oracle name lives in `buffer`.
 pub fn route_get(db: Db, buffer: []u8, id: i64) Error!?Route {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
-    const value = (try kv_get(db, buffer, std.fmt.bufPrint(&key, "route:{d}", .{id}) catch unreachable)) orelse return null;
+    const value = (try kv_get(db, buffer, std.mem.print(&key, "route:{d}", .{id}) catch unreachable)) orelse return null;
     const colon = std.mem.findScalar(u8, value, ':') orelse return error.BadRow;
     const RouteKind = std.meta.Tag(Route);
     const kind = std.meta.stringToEnum(RouteKind, value[0..colon]) orelse return error.BadRow;
@@ -679,7 +679,7 @@ pub fn calls_open(db: Db, arena: std.mem.Allocator, recipient: []const u8) Error
 }
 
 fn handler_key(buffer: []u8, recipient: []const u8) Error![]const u8 {
-    return std.fmt.bufPrint(buffer, "oracle_handler:{s}", .{recipient}) catch error.Constraint;
+    return std.mem.print(buffer, "oracle_handler:{s}", .{recipient}) catch error.Constraint;
 }
 
 /// The oracle that answers the calls of `recipient` now, copied into `buffer`; null: none.
@@ -745,7 +745,7 @@ pub fn oracle_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, oracle
     var key_buffer: [HANDLER_KEY_BYTES]u8 = undefined;
     const key = try handler_key(&key_buffer, recipient);
     var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
-    const route = std.fmt.bufPrint(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
+    const route = std.mem.print(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
@@ -821,7 +821,7 @@ pub fn oracle_reply(db: Db, mail: Mail, oracle: []const u8, now_ms: i64) Error!?
 /// The count of the calls to `recipient` that `oracle` took and nobody answered yet.
 pub fn oracle_routed_open(db: Db, recipient: []const u8, oracle: []const u8) Error!u32 {
     var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
-    const route = std.fmt.bufPrint(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
+    const route = std.mem.print(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
     var statement = try db.prepare("SELECT count(*) " ++ ROUTED_OPEN);
     defer statement.finalize();
     try statement.bind_text(1, recipient);
@@ -956,7 +956,7 @@ pub const TestDb = struct {
     }
 
     fn path_of(buffer: []u8, tmp: *const testing.TmpDir) ![:0]const u8 {
-        return std.fmt.bufPrintSentinel(buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+        return std.mem.printSentinel(buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     }
 
     pub fn deinit(t: *TestDb) void {

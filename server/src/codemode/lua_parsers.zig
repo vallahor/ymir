@@ -122,7 +122,7 @@ fn run_parser(arena: Allocator, parser: checks_config.Parser, text: []const u8, 
     if (end == .exited) why = "the Lua chunk failed";
     var report = try test_report.parse(arena, .lines, text);
     var failures: std.ArrayList(Failure) = .empty;
-    try failures.append(arena, .{ .name = parser.name, .message = try std.fmt.allocPrint(arena, "the {s} parser failed: {s}", .{ parser.name, why }) });
+    try failures.append(arena, .{ .name = parser.name, .message = try arena.print("the {s} parser failed: {s}", .{ parser.name, why }) });
     try failures.appendSlice(arena, report.failures);
     report.failures = failures.items;
     report.failed = @intCast(failures.items.len);

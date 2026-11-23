@@ -367,14 +367,14 @@ const TestDb = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+        const path = try std.mem.printSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
         var refusal: store.Refusal = .{};
         return .{ .tmp = tmp, .db = try store.open(.planner, path, .read_write, &refusal) };
     }
 
     /// A second connection to the same file, as another session or a restarted host opens it.
     fn reopen(t: *TestDb) !Db {
-        const path = try std.fmt.bufPrintSentinel(&t.path_buffer, ".zig-cache/tmp/{s}/planner.db", .{&t.tmp.sub_path}, 0);
+        const path = try std.mem.printSentinel(&t.path_buffer, ".zig-cache/tmp/{s}/planner.db", .{&t.tmp.sub_path}, 0);
         var refusal: store.Refusal = .{};
         return store.open(.planner, path, .read_write, &refusal);
     }
@@ -455,7 +455,7 @@ test "backlog: list filters, clear forms, ids are not reused, and a second conne
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var ids: [5]i64 = undefined;
-    for (&ids, 0..) |*id, n| id.* = (try add(t.db, "p1", .{ .text = try std.fmt.allocPrint(arena, "item {d}", .{n}) }, @intCast(n))).ok;
+    for (&ids, 0..) |*id, n| id.* = (try add(t.db, "p1", .{ .text = try arena.print("item {d}", .{n}) }, @intCast(n))).ok;
     _ = try add(t.db, "p2", .{ .text = "other project" }, 9);
     _ = try answer(t.db, "p1", ids[1], .{ .verdict = .approved }, 10);
     _ = try answer(t.db, "p1", ids[2], .{ .verdict = .rejected, .text = "no" }, 10);
@@ -512,7 +512,7 @@ test "backlog: the fold block is absent with no items, lists approved items and 
     try testing.expectEqualStrings("", try block_lines(t.db, arena, "p2"));
     // 30 approved items: 20 lines and the cap line.
     for (0..30) |n| {
-        const id = (try add(t.db, "p3", .{ .text = try std.fmt.allocPrint(arena, "item {d}", .{n}) }, 10)).ok;
+        const id = (try add(t.db, "p3", .{ .text = try arena.print("item {d}", .{n}) }, 10)).ok;
         _ = try answer(t.db, "p3", id, .{ .verdict = .approved, .text = "yes" }, 11);
     }
     const capped = try block_lines(t.db, arena, "p3");
@@ -538,7 +538,7 @@ test "backlog: answered_in finds the first #N with the user's verdict" {
     const open = (try add(t.db, "p1", .{ .kind = .question, .text = "Use SQLite?" }, 1)).ok;
     const approved = (try add(t.db, "p1", .{ .kind = .question, .text = "Ship it?" }, 1)).ok;
     _ = try answer(t.db, "p1", approved, .{ .verdict = .approved, .text = "yes" }, 2);
-    const text = try std.fmt.allocPrint(arena, "About #{d} and #{d}: go on?", .{ open, approved });
+    const text = try arena.print("About #{d} and #{d}: go on?", .{ open, approved });
     try testing.expectEqual(approved, (try answered_in(t.db, arena, "p1", text)).?.id);
     try testing.expect(try answered_in(t.db, arena, "p1", "no id # here #") == null);
     try testing.expect(try answered_in(t.db, arena, "p2", text) == null);

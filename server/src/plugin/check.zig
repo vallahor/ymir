@@ -96,7 +96,7 @@ pub fn check(
         .native => |*native| {
             const other = NativePlugin.ABI_MAJOR + 1;
             if (!native.refuses_major(other)) {
-                return try std.fmt.allocPrint(scratch, NativePlugin.ENTRY ++ " returned a table for ABI major {d}; it must return NULL for a major it was not built for", .{other});
+                return try scratch.print(NativePlugin.ENTRY ++ " returned a table for ABI major {d}; it must return NULL for a major it was not built for", .{other});
             }
             try out.print("abi: " ++ NativePlugin.ENTRY ++ " refuses ABI major {d}\n", .{other});
         },
@@ -129,7 +129,7 @@ pub fn check(
     const operation = options.operation orelse return null;
     const outcome = try package.as_plugin().invoke(scratch, operation, options.input);
     if (outcome.log.len > 0) try out.print("log:\n{s}", .{outcome.log});
-    if (outcome.is_error) return try std.fmt.allocPrint(scratch, "call {s} failed: {s}", .{ operation, outcome.text });
+    if (outcome.is_error) return try scratch.print("call {s} failed: {s}", .{ operation, outcome.text });
     try out.print("call {s}: {s}\n", .{ operation, outcome.text });
     if (options.repeat == 0) return null;
     var call_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -138,7 +138,7 @@ pub fn check(
     for (0..options.repeat) |_| {
         _ = call_arena.reset(.retain_capacity);
         const again = try package.as_plugin().invoke(call_arena.allocator(), operation, options.input);
-        if (again.is_error) return try std.fmt.allocPrint(scratch, "call {s} failed: {s}", .{ operation, again.text });
+        if (again.is_error) return try scratch.print("call {s} failed: {s}", .{ operation, again.text });
     }
     const total_ns: u64 = @intCast(@max(0, start.untilNow(io, .awake).toNanoseconds()));
     try out.print("repeat {s} x {d}: {d} ns per call\n", .{ operation, options.repeat, total_ns / options.repeat });
@@ -173,7 +173,7 @@ fn check_test(manifest: []const u8, entry_name: []const u8, entry: []const u8, o
     try tmp.dir.writeFile(testing.io, .{ .sub_path = entry_name, .data = entry });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const root = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try arena.allocator().print(".zig-cache/tmp/{s}", .{tmp.sub_path});
     var out: Writer.Allocating = .init(arena.allocator());
     const why = try check(testing.allocator, arena.allocator(), testing.io, tmp.dir, root, options, &out.writer);
     return if (why) |text| try testing.allocator.dupe(u8, text) else null;

@@ -114,8 +114,7 @@ fn fetch(
         .options = .{ .argv = argv, .env = tools.env, .capture_max = OUTPUT_BYTES_MAX },
     }, @as(u64, FETCH_TOTAL_S + 10) * std.time.ns_per_s, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return failed(diagnostics, try std.fmt.allocPrint(
-            arena,
+        else => return failed(diagnostics, try arena.print(
             "curl did not run: {t}",
             .{err},
         ), error.NotRun),
@@ -141,7 +140,7 @@ fn run(
     const build = try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER });
     cwd.createDirPath(tools.io, build) catch |err| return failed(
         diagnostics,
-        try std.fmt.allocPrint(arena, "cannot create {s}: {t}", .{ build, err }),
+        try arena.print("cannot create {s}: {t}", .{ build, err }),
         error.NotRun,
     );
     defer cwd.deleteTree(tools.io, build) catch |err| std.log.debug(
@@ -151,8 +150,7 @@ fn run(
     // The kernel matches real paths (profile.zig).
     const real = paths.real_path(arena, tools.io, writable) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return failed(diagnostics, try std.fmt.allocPrint(
-            arena,
+        else => return failed(diagnostics, try arena.print(
             "cannot resolve {s}: {t}",
             .{ writable, err },
         ), error.NotRun),
@@ -169,13 +167,11 @@ fn run(
         },
     }, @as(u64, COMPILE_TIMEOUT_S) * std.time.ns_per_s, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.CapabilityMissing => return failed(diagnostics, try std.fmt.allocPrint(
-            arena,
+        error.CapabilityMissing => return failed(diagnostics, try arena.print(
             "the sandbox cannot confine the compile here (it lacks {d} of the needed capabilities)",
             .{missing.count()},
         ), error.NotRun),
-        else => return failed(diagnostics, try std.fmt.allocPrint(
-            arena,
+        else => return failed(diagnostics, try arena.print(
             "the compiler did not run: {t}",
             .{err},
         ), error.NotRun),
@@ -193,7 +189,7 @@ fn failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8, err: insta
 /// The curl command of one download: https only (redirects too), the fetch limits, at most
 /// `bytes_max` bytes, into `path`.
 pub fn fetch_argv(arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32) Allocator.Error![]const []const u8 {
-    const bytes = try std.fmt.allocPrint(arena, "{d}", .{bytes_max});
+    const bytes = try arena.print("{d}", .{bytes_max});
     return arena.dupe([]const u8, &.{
         "curl",              "-fsSL",
         "--proto",           "=https",
@@ -230,7 +226,7 @@ pub fn compile_env(arena: Allocator, env: []const []const u8, build: []const u8)
         }
         try out.append(arena, entry);
     }
-    for (COMPILE_ENV_KEYS) |key| try out.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ key, build }));
+    for (COMPILE_ENV_KEYS) |key| try out.append(arena, try arena.print("{s}={s}", .{ key, build }));
     return out.items;
 }
 
@@ -243,7 +239,7 @@ fn host_of(url: []const u8) []const u8 {
 /// Passes when the process ended with exit 0; else error.Failed with one line: its first
 /// output line, or how it ended.
 fn check_output(arena: Allocator, output: *const Output, program: []const u8, timeout_s: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
-    if (output.timed_out) return failed(diagnostics, try std.fmt.allocPrint(arena, "{s} took longer than {d} s", .{ program, timeout_s }), error.Failed);
+    if (output.timed_out) return failed(diagnostics, try arena.print("{s} took longer than {d} s", .{ program, timeout_s }), error.Failed);
     const line = switch (output.end) {
         .exited => |code| line: {
             if (code == 0) return;
@@ -251,11 +247,11 @@ fn check_output(arena: Allocator, output: *const Output, program: []const u8, ti
                 const trimmed = std.mem.trim(u8, text, " \t\r\n");
                 if (trimmed.len > 0) break :line try arena.dupe(u8, trimmed[0 .. std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len]);
             }
-            break :line try std.fmt.allocPrint(arena, "{s} ended with exit {d}", .{ program, code });
+            break :line try arena.print("{s} ended with exit {d}", .{ program, code });
         },
-        .signaled => |signal| try std.fmt.allocPrint(arena, "{s} ended by signal {d}", .{ program, signal }),
-        .crashed => |code| try std.fmt.allocPrint(arena, "{s} crashed (0x{x})", .{ program, code }),
-        .failed_start => |start| try std.fmt.allocPrint(arena, "{s} did not start ({t})", .{ program, start.reason }),
+        .signaled => |signal| try arena.print("{s} ended by signal {d}", .{ program, signal }),
+        .crashed => |code| try arena.print("{s} crashed (0x{x})", .{ program, code }),
+        .failed_start => |start| try arena.print("{s} did not start ({t})", .{ program, start.reason }),
     };
     return failed(diagnostics, line, error.Failed);
 }
@@ -355,7 +351,7 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     if (!seatbelt.available) return error.SkipZigTest;
     // The zig of this build first: a zig found on PATH can be a shim that needs HOME.
     const zig_folder = std.fs.path.dirname(@import("build_options").zig_exe) orelse return error.SkipZigTest;
-    const path_env = try std.fmt.allocPrint(arena, "{s}:{s}", .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" });
+    const path_env = try arena.print("{s}:{s}", .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" });
     if (try lsp_config.find_program(arena, io, path_env, "zig") == null) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -374,7 +370,7 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         .clock = system.clock(),
         .guard = seatbelt,
         .profile = &session,
-        .env = &.{try std.fmt.allocPrint(arena, "PATH={s}", .{path_env})},
+        .env = &.{try arena.print("PATH={s}", .{path_env})},
         .path_env = path_env,
     };
     const host_cc = tools.compiler();

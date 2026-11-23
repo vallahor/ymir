@@ -467,7 +467,7 @@ fn sem_error(p: *Parser, msg: []const u8) Fail {
 }
 
 fn print(p: *Parser, comptime format: []const u8, args: anytype) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(p.arena, format, args);
+    return p.arena.print(format, args);
 }
 
 fn error_expected(p: *Parser, k: Tk) Fail {
@@ -1727,15 +1727,15 @@ pub fn chunk_id(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     }
     if (name.len > 0 and name[0] == '@') {
         if (name.len - 1 <= idsize - 1) return arena.dupe(u8, name[1..]);
-        return std.fmt.allocPrint(arena, "...{s}", .{name[name.len - 56 ..]});
+        return arena.print("...{s}", .{name[name.len - 56 ..]});
     }
     const bufflen = idsize - 15;
-    const nl = std.mem.indexOfScalar(u8, name, '\n');
+    const nl = std.mem.findScalar(u8, name, '\n');
     if (name.len < bufflen and nl == null) {
-        return std.fmt.allocPrint(arena, "[string \"{s}\"]", .{name});
+        return arena.print("[string \"{s}\"]", .{name});
     }
     const n = @min(nl orelse name.len, bufflen);
-    return std.fmt.allocPrint(arena, "[string \"{s}...\"]", .{name[0..n]});
+    return arena.print("[string \"{s}...\"]", .{name[0..n]});
 }
 
 /// What a script that does not run gives: the source bound,
@@ -1744,8 +1744,7 @@ pub fn refusal(p: *Parser, src: []const u8, options: Options) Allocator.Error!?[
     if (src.len > ast_mod.SOURCE_MAX) return "source exceeds 1 MiB";
     if (!try p.parse(src, options)) return p.err().message;
     if (p.ast.nodes.len > ast_mod.NODES_MAX) {
-        return try std.fmt.allocPrint(
-            p.arena,
+        return try p.arena.print(
             "the script is over {d} syntax nodes; split it into more runs",
             .{ast_mod.NODES_MAX},
         );

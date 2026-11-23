@@ -91,7 +91,7 @@ fn literal_fields(arena: Allocator, tree: *const Ast, call: ast_module.Full) All
 fn call_problems(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const name_check.Defined, tools: []const Tool, problems: *std.ArrayList([]const u8)) Allocator.Error!void {
     const node = tree.full(id);
     assert(node.kind == .call);
-    const prefix = try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: ", .{node.line});
+    const prefix = try arena.print("[string \"codemode\"]:{d}: ", .{node.line});
     if (name_check.tools_field(tree, node.a)) |name| {
         if (defined.has("tools")) return;
         if (defined.has(try std.mem.concat(arena, u8, &.{ "tools.", name }))) return;
@@ -137,7 +137,7 @@ fn helper_problem(arena: Allocator, helper: helpers.Helper, fields: []const Fiel
             if (m.helper == helper and std.mem.eql(u8, m.field, field.key)) break m.fix;
         } else "";
         if (fix.len > 0) {
-            try meant.append(arena, try std.fmt.allocPrint(arena, "unknown field {s} (did you mean {s}?)", .{ field.key, fix }));
+            try meant.append(arena, try arena.print("unknown field {s} (did you mean {s}?)", .{ field.key, fix }));
         } else {
             try unknown.append(arena, try std.mem.concat(arena, u8, &.{ "unknown field ", field.key }));
         }
@@ -145,7 +145,7 @@ fn helper_problem(arena: Allocator, helper: helpers.Helper, fields: []const Fiel
     if (meant.items.len + unknown.items.len == 0) return null;
     std.mem.sort([]const u8, unknown.items, {}, text_less);
     try meant.appendSlice(arena, unknown.items);
-    return try std.fmt.allocPrint(arena, "{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(arena, "; ", meant.items), try std.mem.join(arena, ", ", valid) });
+    return try arena.print("{s}: {s}; fields: {s}", .{ @tagName(helper), try std.mem.join(arena, "; ", meant.items), try std.mem.join(arena, ", ", valid) });
 }
 
 /// The problems of a strict tool's literal fields, as its field check at run time raises them
@@ -167,7 +167,7 @@ fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const
         const want = tool_fields.typo_of(k, schema.names, schema.required, false);
         if (want.len == 0) continue;
         if (have.contains(want)) {
-            try found.append(arena, try std.fmt.allocPrint(arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
+            try found.append(arena, try arena.print("unknown field {s} (did you mean {s}? it is given too)", .{ k, want }));
         } else {
             try have.put(arena, want, {});
         }
@@ -176,12 +176,12 @@ fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const
         if (have.contains(k)) continue;
         const choices = try tool_fields.choices_of(arena, schema, k);
         try found.append(arena, if (choices.len > 0)
-            try std.fmt.allocPrint(arena, "{s} is required ({s})", .{ k, choices })
+            try arena.print("{s} is required ({s})", .{ k, choices })
         else
             try std.mem.concat(arena, u8, &.{ k, " is required" }));
     }
     if (found.items.len > 0) {
-        try problems.append(arena, try std.fmt.allocPrint(arena, "{s}tools.{s}: {s}; fields: {s}", .{ prefix, tool.name, try std.mem.join(arena, "; ", found.items), try std.mem.join(arena, ", ", schema.names) }));
+        try problems.append(arena, try arena.print("{s}tools.{s}: {s}; fields: {s}", .{ prefix, tool.name, try std.mem.join(arena, "; ", found.items), try std.mem.join(arena, ", ", schema.names) }));
     }
     var types: std.ArrayList([]const u8) = .empty;
     for (fields) |field| {
@@ -189,7 +189,7 @@ fn tool_problems(arena: Allocator, tree: *const Ast, tool: Tool, fields: []const
         const got = literal_type(tree.nodes.items(.kind)[field.value]) orelse continue;
         if (!wrong_type(want, got)) continue;
         const article = if (std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "array") or std.mem.eql(u8, want, "object")) "an" else "a";
-        try types.append(arena, try std.fmt.allocPrint(arena, "{s}tools.{s}: {s} must be {s} {s}, not a {s}", .{ prefix, tool.name, field.key, article, want, @tagName(got) }));
+        try types.append(arena, try arena.print("{s}tools.{s}: {s} must be {s} {s}, not a {s}", .{ prefix, tool.name, field.key, article, want, @tagName(got) }));
     }
     std.mem.sort([]const u8, types.items, {}, text_less);
     try problems.appendSlice(arena, types.items);

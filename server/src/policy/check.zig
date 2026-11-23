@@ -279,24 +279,24 @@ pub fn actions_of(arena: std.mem.Allocator, policy: *const Policy, call: Call, r
             const kind = if (known == .consult) "consultant" else string_member(&document, "kind") orelse "worker";
             const model = string_member(&document, "model") orelse "default";
             const worktree = if (string_member(&document, "worktree")) |value| value else "no";
-            try out.append(arena, .{ .kind = .spawn, .target = try std.fmt.allocPrint(arena, "{s} model={s} worktree={s}", .{ kind, model, worktree }) });
+            try out.append(arena, .{ .kind = .spawn, .target = try arena.print("{s} model={s} worktree={s}", .{ kind, model, worktree }) });
             return .{ .actions = out.items };
         },
     };
     if (std.mem.startsWith(u8, tool, "mcp__")) {
         const rest = tool["mcp__".len..];
         const split = std.mem.find(u8, rest, "__") orelse return .{ .refusal = .{ .rule = "tool", .why = "an MCP tool name without its server" } };
-        try out.append(arena, .{ .kind = .mcp, .target = try std.fmt.allocPrint(arena, "{s}/{s}", .{ rest[0..split], rest[split + 2 ..] }) });
+        try out.append(arena, .{ .kind = .mcp, .target = try arena.print("{s}/{s}", .{ rest[0..split], rest[split + 2 ..] }) });
         return .{ .actions = out.items };
     }
     // A plugin tool is the action `mcp plugin/tool`, the same rules as an MCP tool.
     if (plugin_registry.split_tool_name(tool)) |split| {
-        try out.append(arena, .{ .kind = .mcp, .target = try std.fmt.allocPrint(arena, "{s}/{s}", .{ split.plugin, split.tool }) });
+        try out.append(arena, .{ .kind = .mcp, .target = try arena.print("{s}/{s}", .{ split.plugin, split.tool }) });
         return .{ .actions = out.items };
     }
     return .{ .refusal = .{
         .rule = "tool",
-        .why = try std.fmt.allocPrint(arena, "the tool {s} has no policy actions, so it is denied", .{tool}),
+        .why = try arena.print("the tool {s} has no policy actions, so it is denied", .{tool}),
     } };
 }
 
@@ -564,7 +564,7 @@ fn path_refusal(
     const low = try bash.lock_path(arena, item.target);
     const home = try bash.lock_path(arena, home_path);
     if (!inside(home, low)) return null;
-    const why = try std.fmt.allocPrint(arena, "{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
+    const why = try arena.print("{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
         tool, item.target,
     });
     return .{ .rule = HARD_LOCK, .why = why, .lock = true };
@@ -573,7 +573,7 @@ fn path_refusal(
 /// A deny's text: a hard lock's name, else the rule's why, else the rule and its layer.
 pub fn deny_text(arena: std.mem.Allocator, verdict: Verdict) Error![]const u8 {
     if (verdict.lock.len > 0) {
-        return std.fmt.allocPrint(arena, "Blocked by a hard lock: {s}", .{verdict.lock});
+        return arena.print("Blocked by a hard lock: {s}", .{verdict.lock});
     }
     // A mode denial is not a denial by a configured rule.
     if (verdict.layer == .mode) {
@@ -581,21 +581,21 @@ pub fn deny_text(arena: std.mem.Allocator, verdict: Verdict) Error![]const u8 {
     }
     const layer = action.layer_name(verdict.layer);
     if (verdict.why.len > 0) {
-        return std.fmt.allocPrint(arena, "Blocked by the {s} policy: {s} (rule \"{s}\").", .{ layer, verdict.why, verdict.rule });
+        return arena.print("Blocked by the {s} policy: {s} (rule \"{s}\").", .{ layer, verdict.why, verdict.rule });
     }
-    return std.fmt.allocPrint(arena, "Blocked by the {s} policy rule \"{s}\".", .{ layer, verdict.rule });
+    return arena.print("Blocked by the {s} policy rule \"{s}\".", .{ layer, verdict.rule });
 }
 
 /// The card's question.
 pub fn ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
-    return std.fmt.allocPrint(arena, "The {s} policy asks before {s} {s} (rule \"{s}\").", .{
+    return arena.print("The {s} policy asks before {s} {s} (rule \"{s}\").", .{
         action.layer_name(verdict.layer), action.kind_word(subject.kind), subject.target, verdict.rule,
     });
 }
 
 fn worker_ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
     const why = if (verdict.why.len > 0) verdict.why else "no reason given";
-    return std.fmt.allocPrint(arena, "Blocked: the {s} policy asks before {s} {s} (rule \"{s}\": {s}), and a worker cannot ask, so the answer is deny.", .{
+    return arena.print("Blocked: the {s} policy asks before {s} {s} (rule \"{s}\": {s}), and a worker cannot ask, so the answer is deny.", .{
         action.layer_name(verdict.layer), action.kind_word(subject.kind), subject.target, verdict.rule, why,
     });
 }
@@ -654,7 +654,7 @@ fn append_asks(
 /// The audit row of a refused or asked call; null for an allow.
 pub fn audit_row(call: Call, outcome: *const Outcome, at_ms: i64, run: []const u8, arena: std.mem.Allocator) Error!?audit.Row {
     if (outcome.verdict.decision == .allow) return null;
-    const subject_text = try std.fmt.allocPrint(arena, "{s} {s}", .{ action.kind_word(outcome.subject.kind), outcome.subject.target });
+    const subject_text = try arena.print("{s} {s}", .{ action.kind_word(outcome.subject.kind), outcome.subject.target });
     return .{
         .at_ms = at_ms,
         .run = run,

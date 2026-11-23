@@ -1041,7 +1041,7 @@ fn git_action(parser: *Parser, args: []const []const u8) Error!void {
     if (std.meta.stringToEnum(GitCommand, sub)) |git_command| {
         try git_lock(parser, git_command, rest);
     }
-    const target = if (flag.len > 0) try std.fmt.allocPrint(parser.arena, "{s}.{s}", .{ sub, flag }) else sub;
+    const target = if (flag.len > 0) try parser.arena.print("{s}.{s}", .{ sub, flag }) else sub;
     try parser.add(.git, target);
 }
 
@@ -1064,7 +1064,7 @@ fn git_lock(parser: *Parser, sub: GitCommand, rest: []const []const u8) Error!vo
                 if (!std.mem.eql(u8, arg, ".")) continue;
                 if (sub == .restore or i == 0 or option_of(rest[i - 1]) == .@"--") {
                     const why = "git {t} . (discards every change)";
-                    return parser.lock(try std.fmt.allocPrint(parser.arena, why, .{sub}));
+                    return parser.lock(try parser.arena.print(why, .{sub}));
                 }
             }
         },
@@ -1299,7 +1299,7 @@ fn rm_lock(parser: *Parser, args: []const []const u8, items: []const []const u8)
             paths.equal(.native, path, parser.context.account_home);
         if (holds_cwd or is_home) {
             const why = "rm -r on {s} (it holds the project or your home)";
-            parser.lock(try std.fmt.allocPrint(parser.arena, why, .{item}));
+            parser.lock(try parser.arena.print(why, .{item}));
             return;
         }
     }

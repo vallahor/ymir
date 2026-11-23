@@ -27,7 +27,7 @@ const TestDir = struct {
 
     /// A path to `name` inside the folder, relative to the working directory.
     fn path(t: *TestDir, name: []const u8) [:0]const u8 {
-        return std.fmt.bufPrintSentinel(&t.buffer, ".zig-cache/tmp/{s}/{s}", .{ &t.tmp.sub_path, name }, 0) catch
+        return std.mem.printSentinel(&t.buffer, ".zig-cache/tmp/{s}/{s}", .{ &t.tmp.sub_path, name }, 0) catch
             unreachable;
     }
 };
@@ -447,7 +447,7 @@ test "store: opens of one new file at once all succeed" {
     var fails: std.atomic.Value(u32) = .init(0);
     for (0..50) |round| {
         var name_buffer: [32]u8 = undefined;
-        const path = dir.path(try std.fmt.bufPrint(&name_buffer, "db{d}.db", .{round}));
+        const path = dir.path(try std.mem.print(&name_buffer, "db{d}.db", .{round}));
         var barrier: Barrier = .{ .parties = threads_count };
         var threads: [threads_count]std.Thread = undefined;
         for (&threads) |*thread| {
@@ -481,7 +481,7 @@ test "store: two threads write and read one connection without a lock and withou
         }
         fn round(conn: Db, i: u32) !void {
             var key_buffer: [16]u8 = undefined;
-            const key = try std.fmt.bufPrint(&key_buffer, "k{d}", .{i % 20});
+            const key = try std.mem.print(&key_buffer, "k{d}", .{i % 20});
             var value_buffer: [48]u8 = undefined;
             {
                 var insert = try conn.prepare(
@@ -491,7 +491,7 @@ test "store: two threads write and read one connection without a lock and withou
                 try insert.bind_text(1, key);
                 try insert.bind_text(
                     2,
-                    try std.fmt.bufPrint(&value_buffer, "setting {d} of a session", .{i}),
+                    try std.mem.print(&value_buffer, "setting {d} of a session", .{i}),
                 );
                 _ = try insert.step();
             }
@@ -595,7 +595,7 @@ test "store: a read held under the connection lock sees one generation while ano
         for (0..keys) |k| {
             var key_buffer: [16]u8 = undefined;
             insert.reset();
-            try insert.bind_text(1, try std.fmt.bufPrint(&key_buffer, "k{d}", .{k}));
+            try insert.bind_text(1, try std.mem.print(&key_buffer, "k{d}", .{k}));
             _ = try insert.step();
         }
     }
@@ -644,7 +644,7 @@ test "store: a read held under the connection lock sees one generation while ano
             for (0..keys) |k| {
                 var key_buffer: [16]u8 = undefined;
                 insert.reset();
-                try insert.bind_text(1, try std.fmt.bufPrint(&key_buffer, "k{d}", .{k}));
+                try insert.bind_text(1, try std.mem.print(&key_buffer, "k{d}", .{k}));
                 try insert.bind_int(2, generation);
                 _ = try insert.step();
             }

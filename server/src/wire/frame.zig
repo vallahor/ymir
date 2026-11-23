@@ -68,7 +68,7 @@ pub const LineReader = struct {
     pub fn writable(reader: *LineReader, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
         if (reader.start > 0) {
             const pending = reader.end - reader.start;
-            std.mem.copyForwards(u8, reader.buffer[0..pending], reader.buffer[reader.start..reader.end]);
+            @memmove(reader.buffer[0..pending], reader.buffer[reader.start..reader.end]);
             reader.scanned -= reader.start;
             reader.end = pending;
             reader.start = 0;
@@ -202,7 +202,7 @@ pub const Outbox = struct {
 
     fn compact(outbox: *Outbox) void {
         const rest = outbox.bytes.items[outbox.head..];
-        std.mem.copyForwards(u8, outbox.bytes.items[0..rest.len], rest);
+        @memmove(outbox.bytes.items[0..rest.len], rest);
         outbox.bytes.shrinkRetainingCapacity(rest.len);
         outbox.head = 0;
     }

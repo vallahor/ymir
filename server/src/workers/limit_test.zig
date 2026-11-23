@@ -107,10 +107,10 @@ const Rig = struct {
         const slot = rig.count;
         rig.tmps[slot] = testing.tmpDir(.{});
         const tmp = &rig.tmps[slot];
-        const manifest = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}}", .{id});
+        const manifest = try arena.print("{{\"id\":\"{s}\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}}", .{id});
         try tmp.dir.writeFile(testing.io, .{ .sub_path = Package.MANIFEST_NAME, .data = manifest });
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin.lua", .data = source });
-        const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        const root = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
         var refused: Package.Diagnostics = .{};
         rig.packages[slot].load(testing.allocator, arena, testing.io, tmp.dir, root, "{}", null, &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

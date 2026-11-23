@@ -421,7 +421,7 @@ pub const ClaudeAgent = struct {
         claude.mode = next_mode;
         if (!claude.live) return;
         var buffer: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-mode-{d}\",\"request\":{{\"subtype\":\"set_permission_mode\",\"mode\":\"{s}\"}}}}", .{ claude.clock.wall_ms(), @tagName(next_mode) }) catch unreachable;
+        const line = std.mem.print(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-mode-{d}\",\"request\":{{\"subtype\":\"set_permission_mode\",\"mode\":\"{s}\"}}}}", .{ claude.clock.wall_ms(), @tagName(next_mode) }) catch unreachable;
         claude.send(line) catch |err| switch (err) {
             error.Closed => {},
         };
@@ -535,7 +535,7 @@ pub const ClaudeAgent = struct {
         if (claude.steer_count == 0) return;
         const size = 2 + claude.first_steer().len;
         const rest = claude.steers.items.len - size;
-        std.mem.copyForwards(u8, claude.steers.items[0..rest], claude.steers.items[size..]);
+        @memmove(claude.steers.items[0..rest], claude.steers.items[size..]);
         claude.steers.shrinkRetainingCapacity(rest);
         claude.steer_count -= 1;
     }
@@ -569,7 +569,7 @@ pub const ClaudeAgent = struct {
         claude.stop_check();
         if (!claude.live) return true;
         var buffer: [160]u8 = undefined;
-        const line = std.fmt.bufPrint(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
+        const line = std.mem.print(&buffer, "{{\"type\":\"control_request\",\"request_id\":\"ymir-interrupt-{d}\",\"request\":{{\"subtype\":\"interrupt\"}}}}", .{claude.clock.wall_ms()}) catch unreachable;
         claude.send(line) catch {
             claude.stop_child();
             return true;
@@ -716,7 +716,7 @@ pub const ClaudeAgent = struct {
         const end = std.mem.findScalar(u8, claude.pending.items, '\n') orelse return null;
         const line = try arena.dupe(u8, std.mem.trimEnd(u8, claude.pending.items[0..end], "\r"));
         const rest = claude.pending.items.len - end - 1;
-        std.mem.copyForwards(u8, claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
+        @memmove(claude.pending.items[0..rest], claude.pending.items[end + 1 ..]);
         claude.pending.shrinkRetainingCapacity(rest);
         return line;
     }
@@ -1098,11 +1098,11 @@ fn tool_call_of(arena: std.mem.Allocator, name: []const u8, id: []const u8, inpu
         .LS => .{ "ls", "path", string_of(fields.get("path")) orelse "." },
         .Task, .Agent => {
             // Claude's subagents are not ymir's workers: no rule applies to them.
-            const args = try std.fmt.allocPrint(arena, "{{\"task\":{f},\"agent\":{f}}}", .{ std.json.fmt(string_of(fields.get("prompt")) orelse "", .{}), std.json.fmt(string_of(fields.get("subagent_type")) orelse "", .{}) });
+            const args = try arena.print("{{\"task\":{f},\"agent\":{f}}}", .{ std.json.fmt(string_of(fields.get("prompt")) orelse "", .{}), std.json.fmt(string_of(fields.get("subagent_type")) orelse "", .{}) });
             return .{ .call = .{ .id = id, .name = "subagent", .args = args }, .checked = false };
         },
     };
-    const args = try std.fmt.allocPrint(arena, "{{\"{s}\":{f}}}", .{ key, std.json.fmt(value, .{}) });
+    const args = try arena.print("{{\"{s}\":{f}}}", .{ key, std.json.fmt(value, .{}) });
     return .{ .call = .{ .id = id, .name = ymir_name, .args = args }, .checked = true };
 }
 
@@ -1110,7 +1110,7 @@ fn tool_call_of(arena: std.mem.Allocator, name: []const u8, id: []const u8, inpu
 fn mapped_test(arena: std.mem.Allocator, name: []const u8, input_json: []const u8) ![]const u8 {
     const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, input_json, .{});
     const mapped = try tool_call_of(arena, name, "t1", input);
-    return std.fmt.allocPrint(arena, "{s} {s} {}", .{ mapped.call.name, mapped.call.args, mapped.checked });
+    return arena.print("{s} {s} {}", .{ mapped.call.name, mapped.call.args, mapped.checked });
 }
 
 test "runner claude: tool map: Task becomes subagent with its task and agent" {

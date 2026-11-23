@@ -741,7 +741,7 @@ test "search backends: a coverage verdict holds per folder until a rescan or its
     // More folders than entries: a new one takes the next entry in turn.
     for (0..COVERS_MAX + 2) |n| {
         var path_buffer: [16]u8 = undefined;
-        try searcher.cover_put(try std.fmt.bufPrint(&path_buffer, "/r/f{d}", .{n}), 1, false);
+        try searcher.cover_put(try std.mem.print(&path_buffer, "/r/f{d}", .{n}), 1, false);
     }
     try testing.expectEqual(Searcher.CoverLookup{ .kept = false }, try searcher.cover_get("/r/f9"));
     try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/f0"));

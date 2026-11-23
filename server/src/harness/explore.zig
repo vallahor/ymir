@@ -519,7 +519,7 @@ const Cache = struct {
 /// " (in Parent)" for a member, "" at the top.
 fn in_text(arena: Allocator, d: FoundDef) Allocator.Error![]const u8 {
     if (d.parent.len == 0) return "";
-    return std.fmt.allocPrint(arena, " (in {s})", .{d.parent});
+    return arena.print(" (in {s})", .{d.parent});
 }
 
 /// A body line cut at LINE_BYTES (at a character start), with the cut said.
@@ -528,7 +528,7 @@ fn cut(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
     if (s.len <= LINE_BYTES) return s;
     var end = LINE_BYTES;
     while (end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
-    return std.fmt.allocPrint(arena, "{s}… [line cut]", .{s[0..end]});
+    return arena.print("{s}… [line cut]", .{s[0..end]});
 }
 
 fn quoted(text: []const u8) std.json.Formatter([]const u8) {
@@ -589,7 +589,7 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
     }
     if (resolved.items.len == 0) {
         if (gap.len == 0) return "";
-        return std.fmt.allocPrint(arena, "Files with these names were not parsed: {s}\n", .{gap});
+        return arena.print("Files with these names were not parsed: {s}\n", .{gap});
     }
     var b: std.ArrayList(u8) = .empty;
     try b.appendSlice(arena, HEAD);
@@ -621,7 +621,7 @@ pub fn block(arena: Allocator, context: *const files.Context, dir: []const u8, w
         for (x.defs[0..@min(x.defs.len, 2)]) |d| try b.print(arena, " {s}:{d}-{d} {t}{s};", .{ d.path, d.first, d.last, d.kind, try in_text(arena, d) });
         if (x.total > 2) try b.print(arena, " +{d} more;", .{x.total - 2});
         const d = x.defs[0];
-        const symbol = if (d.parent.len > 0) try std.fmt.allocPrint(arena, "{s}.{s}", .{ d.parent, bare(x.name) }) else bare(x.name);
+        const symbol = if (d.parent.len > 0) try arena.print("{s}.{s}", .{ d.parent, bare(x.name) }) else bare(x.name);
         try b.print(arena, " pick one: tools.read{{path={f},symbol={f}}}\n", .{ quoted(d.path), quoted(symbol) });
     }
     var missing: std.ArrayList([]const u8) = .empty;

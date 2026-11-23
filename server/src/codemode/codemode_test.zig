@@ -53,7 +53,7 @@ const Fake = struct {
 
     fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
         const fake: *Fake = @ptrCast(@alignCast(context));
-        const call = try std.fmt.allocPrint(fake.gpa, "{s} {s}", .{ name, args_json });
+        const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
         const failed = std.mem.find(u8, args_json, "\"fail\":true") != null or stop.load(.acquire);
@@ -505,7 +505,7 @@ test "codemode: an explicit expect=ok failure stops even when read" {
 
 fn refuse_writes(_: *anyopaque, arena: std.mem.Allocator, calls: []const prerun_module.LiteralCall) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
-        if (std.mem.eql(u8, call.name, "write")) return std.fmt.allocPrint(arena, "{s} its tools.write{{...}} call.", .{prerun_module.REFUSED});
+        if (std.mem.eql(u8, call.name, "write")) return arena.print("{s} its tools.write{{...}} call.", .{prerun_module.REFUSED});
     }
     return "";
 }
@@ -993,7 +993,7 @@ fn observed_calls(mode: Stream.Mode, code: []const u8) ![]u8 {
     const tools = tool.tools();
     var observed: Observed = .{};
     errdefer observed.lines.deinit(testing.allocator);
-    const args = try std.fmt.allocPrint(r.arena.allocator(), "{{\"code\":\"{s}\"}}", .{code});
+    const args = try r.arena.allocator().print("{{\"code\":\"{s}\"}}", .{code});
     stream_in_pieces(tools, "p1", args);
     const call: agent_tools.Call = .{
         .id = "p1",

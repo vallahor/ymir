@@ -104,7 +104,7 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
     var effects: actor_module.Effects = .{};
     var id_buffer: [32]u8 = undefined;
     for (0..SLOTS) |i| {
-        const id = try std.fmt.bufPrint(&id_buffer, "yw_busy{d}", .{i});
+        const id = try std.mem.print(&id_buffer, "yw_busy{d}", .{i});
         _ = try s.start(try owned(id, "sup:s1"));
         effects = .{};
         try actor.receive(.{ .admit = try owned(id, "sup:s1") }, 1, &effects);
@@ -115,8 +115,8 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
     for (0..PAIRS) |i| {
         var worker_buffer: [32]u8 = undefined;
         var reviewer_buffer: [32]u8 = undefined;
-        const worker = try std.fmt.bufPrint(&worker_buffer, "yw_w{d}", .{i});
-        const reviewer = try std.fmt.bufPrint(&reviewer_buffer, "yw_r{d}", .{i});
+        const worker = try std.mem.print(&worker_buffer, "yw_w{d}", .{i});
+        const reviewer = try std.mem.print(&reviewer_buffer, "yw_r{d}", .{i});
         // The scheduler: actor, run rows, end notices.
         var start = now();
         const w = try s.start(try owned(worker, "sup:s1"));
@@ -155,7 +155,7 @@ test "workers metrics: terminal history does not slow a start" {
             try t.db.begin_immediate();
             var id_buffer: [32]u8 = undefined;
             for (0..HISTORY) |i| {
-                var run: Run = .{ .id = try std.fmt.bufPrint(&id_buffer, "yw_old{d}", .{i}), .parent = "sup:s0", .state = .done, .ended_ms = 5 };
+                var run: Run = .{ .id = try std.mem.print(&id_buffer, "yw_old{d}", .{i}), .parent = "sup:s0", .state = .done, .ended_ms = 5 };
                 try db_module.run_put(t.db, testing.allocator, &run, "s0", null);
             }
             try t.db.commit();
@@ -166,7 +166,7 @@ test "workers metrics: terminal history does not slow a start" {
         _ = try s.recover();
         for (0..Samples.ROUNDS) |i| {
             var id_buffer: [32]u8 = undefined;
-            const id = try std.fmt.bufPrint(&id_buffer, "yw_n{d}_{d}", .{ pass, i });
+            const id = try std.mem.print(&id_buffer, "yw_n{d}_{d}", .{ pass, i });
             const start = now();
             _ = try s.start(try owned(id, "sup:s1"));
             samples.add(start);

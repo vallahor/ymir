@@ -56,12 +56,12 @@ pub const Set = struct {
                 if (std.mem.eql(u8, schema.name, name)) break true;
             } else false;
             if (taken) {
-                try refused.append(arena, try std.fmt.allocPrint(arena, "{s}: another tool has this name", .{name}));
+                try refused.append(arena, try arena.print("{s}: another tool has this name", .{name}));
                 continue;
             }
             const size = name.len + tool.description.len + tool.schema_json.len;
             if (entries.items.len >= TOTAL_TOOLS_MAX or bytes + size > CATALOG_BYTES_MAX) {
-                try refused.append(arena, try std.fmt.allocPrint(arena, "{s}: past the MCP tool limit", .{name}));
+                try refused.append(arena, try arena.print("{s}: past the MCP tool limit", .{name}));
                 continue;
             }
             bytes += size;
@@ -95,7 +95,7 @@ pub const Set = struct {
         } else return .{ .text = "no such tool", .is_error = true };
         const result = entry.client.call(arena, entry.remote, call.args_json, stop) catch |err| {
             if (err == error.Interrupted) return .{ .text = tools_module.INTERRUPTED, .is_error = true };
-            const text = std.fmt.allocPrint(arena, "{s} ({s})", .{ protocol.error_text(err), entry.server }) catch protocol.error_text(err);
+            const text = arena.print("{s} ({s})", .{ protocol.error_text(err), entry.server }) catch protocol.error_text(err);
             return .{ .text = text, .is_error = true };
         };
         const text = if (result.text.len == 0) result.details_json else result.text;
@@ -184,7 +184,7 @@ test "mcp tools: the catalog limits hold" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const many = try arena.alloc(client_module.Tool, TOTAL_TOOLS_MAX + 1);
-    for (many, 0..) |*tool, index| tool.* = .{ .name = try std.fmt.allocPrint(arena, "t{d}", .{index}), .description = "", .schema_json = "{}" };
+    for (many, 0..) |*tool, index| tool.* = .{ .name = try arena.print("t{d}", .{index}), .description = "", .schema_json = "{}" };
     const set = try Set.build(arena, InnerTools.of(), &.{.{ .server = "s", .client = &client, .tools = many }});
     try testing.expectEqual(@as(usize, TOTAL_TOOLS_MAX), set.entries.len);
     try testing.expectEqual(@as(usize, 1), set.refused.len);

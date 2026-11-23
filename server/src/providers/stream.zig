@@ -87,7 +87,7 @@ pub const State = struct {
     }
 
     pub fn print(state: *State, comptime format: []const u8, args: anytype) Error![]const u8 {
-        return std.fmt.allocPrint(state.arena(), format, args);
+        return state.arena().print(format, args);
     }
 
     fn find_tool(state: *State, index: u32) ?*OpenTool {

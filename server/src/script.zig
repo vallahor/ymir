@@ -34,7 +34,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, er
         return EXIT_USAGE;
     };
     defer gpa.free(source);
-    const chunk = try std.fmt.allocPrint(gpa, "@{s}", .{path});
+    const chunk = try gpa.print("@{s}", .{path});
     defer gpa.free(chunk);
     var ctx: script_lib.Context = .{ .gpa = gpa, .io = init.io, .env = init.environ_map, .args = args };
     defer ctx.deinit();

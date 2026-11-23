@@ -165,7 +165,7 @@ fn prepare(arena: std.mem.Allocator, options: Options) union(enum) { ok: Prepare
 fn output_pipe(arena: std.mem.Allocator, part: u32) ?[2]win32.HANDLE {
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
-    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-{d}", .{ own_pid, number, part }) catch |err| switch (err) {
+    const name = arena.print("\\\\.\\pipe\\ymir-child-{d}-{d}-{d}", .{ own_pid, number, part }) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {
@@ -199,7 +199,7 @@ fn input_pipe(arena: std.mem.Allocator, bytes: []const u8) ?win32.HANDLE {
     std.debug.assert(bytes.len <= child_module.STDIN_MAX);
     const number = pipe_counter.fetchAdd(1, .monotonic);
     const own_pid = windows.GetCurrentProcessId();
-    const name = std.fmt.allocPrint(arena, "\\\\.\\pipe\\ymir-child-{d}-{d}-in", .{ own_pid, number }) catch |err| switch (err) {
+    const name = arena.print("\\\\.\\pipe\\ymir-child-{d}-{d}-in", .{ own_pid, number }) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     const wide = std.unicode.wtf8ToWtf16LeAllocZ(arena, name) catch |err| switch (err) {

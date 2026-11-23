@@ -425,8 +425,8 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "find")) return .{ .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\",\"src/bin.dat\",\"src/b.txt\"],\"total\":3,\"truncated\":false}" else "" };
     if (eql(u8, name, "claim") and has(args, "busy")) return .{ .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n" };
     if (control(name, args)) |r| return r;
-    if (eql(u8, name, "grep") and structured) return .{ .text = try std.fmt.allocPrint(arena, "grep result {d}: {s}\nline two", .{ number, args }), .details_json = "{\"items\":[],\"truncated\":false}" };
-    return .{ .text = try std.fmt.allocPrint(arena, "{s} result {d}: {s}\nline two", .{ name, number, args }) };
+    if (eql(u8, name, "grep") and structured) return .{ .text = try arena.print("grep result {d}: {s}\nline two", .{ number, args }), .details_json = "{\"items\":[],\"truncated\":false}" };
+    return .{ .text = try arena.print("{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
 /// A word grep of refs: the definition of the name, a call and a use, in two files.
@@ -438,8 +438,8 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
     };
     const word = parsed.pattern[2 .. parsed.pattern.len - 2];
     return .{
-        .text = try std.fmt.allocPrint(arena, "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  [in other 9-12]", .{word}),
-        .details_json = try std.fmt.allocPrint(arena, "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() {{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated\":false}}", .{word}),
+        .text = try arena.print("a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  [in other 9-12]", .{word}),
+        .details_json = try arena.print("{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() {{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated\":false}}", .{word}),
     };
 }
 
@@ -632,7 +632,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             failed += 1;
             const want = if (!same_text) row.text else row.calls;
             const got = if (!same_text) result.text else fake.calls.items;
-            const at = std.mem.indexOfDiff(u8, want, got) orelse 0;
+            const at = std.mem.findDiff(u8, want, got) orelse 0;
             try metric.line("vm_golden {d}: {s} differ at byte {d}", .{ number, if (!same_text) "text" else "calls", at });
             try metric.line("  want: {s}", .{escaped(&want_buffer, window(want, at))});
             try metric.line("  got:  {s}", .{escaped(&got_buffer, window(got, at))});

@@ -303,7 +303,7 @@ pub const LineChannel = struct {
         if (text.len > 0 and text[text.len - 1] == '\r') text = text[0 .. text.len - 1];
         const copy = arena.dupe(u8, text) catch return error.OutOfMemory;
         const rest = items.len - end - 1;
-        std.mem.copyForwards(u8, items[0..rest], items[end + 1 ..]);
+        @memmove(items[0..rest], items[end + 1 ..]);
         line.pending.shrinkRetainingCapacity(rest);
         return copy;
     }

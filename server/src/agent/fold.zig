@@ -65,7 +65,7 @@ pub fn fold_id(rendered: []const u8) u64 {
 
 /// The fold id as text: "v" and the low 48 bits in 12 hex digits.
 pub fn id_text(buffer: *[13]u8, id: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "v{x:0>12}", .{id & 0xffff_ffff_ffff}) catch unreachable;
+    return std.mem.print(buffer, "v{x:0>12}", .{id & 0xffff_ffff_ffff}) catch unreachable;
 }
 
 /// Writes `text`, or its first and last RESULT_CUT_CHARS chars with a cut line between them.

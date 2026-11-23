@@ -174,7 +174,7 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
     var cycle: u32 = 0;
     while (cycle < cycles) : (cycle += 1) {
         var turn_buffer: [16]u8 = undefined;
-        const turn = try std.fmt.bufPrint(&turn_buffer, "t_{d}", .{cycle + 1});
+        const turn = try std.mem.print(&turn_buffer, "t_{d}", .{cycle + 1});
         const n = cycle * 4;
         buffer.clearRetainingCapacity();
         try buffer.writer.print("{{\"id\":\"{s}\",\"status\":\"running\",\"input_item\":\"it_{d}\"}}", .{ turn, n + 1 });
@@ -212,7 +212,7 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
                 },
             }
             var id_buffer: [24]u8 = undefined;
-            const item_id = try std.fmt.bufPrint(&id_buffer, "it_{d}", .{n + 1 + kind_index});
+            const item_id = try std.mem.print(&id_buffer, "it_{d}", .{n + 1 + kind_index});
             item_buffer.clearRetainingCapacity();
             try item_buffer.writer.print("{{\"id\":\"{s}\",\"turn\":\"{s}\",\"kind\":\"{s}\",\"status\":\"completed\",\"data\":{s}}}", .{ item_id, turn, kind, buffer.written() });
             item.reset();
@@ -340,7 +340,7 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
     var index: u32 = 0;
     while (index < 201) : (index += 1) {
         var id_buffer: [16]u8 = undefined;
-        const id = try std.fmt.bufPrint(&id_buffer, "it_{d}", .{index + 1});
+        const id = try std.mem.print(&id_buffer, "it_{d}", .{index + 1});
         const item: protocol.Item = .{ .id = id, .kind = .agent_message, .status = .completed, .at = "A", .data = .{ .json = "{}" } };
         var event = raw_event(.@"item.completed", "t_1", "{}");
         event.item = id;
@@ -363,10 +363,10 @@ test "session: snapshot shape, cut, turn and queue only when running, read while
 
     var idle = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .runner_ready = false, .full = true });
     defer idle.deinit(testing.allocator);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"status\":\"idle\"") != null);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"queue\"") == null);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "\"turn\"") == null);
-    try testing.expect(std.mem.indexOf(u8, idle.snapshot, "history_cursor") == null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"status\":\"idle\"") != null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"queue\"") == null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "\"turn\"") == null);
+    try testing.expect(std.mem.find(u8, idle.snapshot, "history_cursor") == null);
     try testing.expectEqual(@as(usize, 201), std.mem.count(u8, idle.snapshot, "\"kind\":\"agent_message\""));
 
     // A cursor past the cutoff gets a snapshot; a cursor at it gets an empty replay.
@@ -445,7 +445,7 @@ test "session: a bad session id is refused; a good one gets session.db at its pa
 
     try dir.tmp.dir.createDirPath(testing.io, "home/.ymir");
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const host_path = try std.fmt.bufPrintSentinel(
+    const host_path = try std.mem.printSentinel(
         &buffer,
         "{s}/home/.ymir/host.db",
         .{dir.folder},

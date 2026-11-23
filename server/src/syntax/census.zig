@@ -217,7 +217,7 @@ test "census: at most FILES_MAX files and LANGUAGES_MAX languages are counted" {
     const arena = state.allocator();
     const paths = try arena.alloc([]const u8, FILES_MAX + 10);
     for (paths, 0..) |*path, index| {
-        path.* = try std.fmt.allocPrint(arena, "f{d}.e{d}", .{ index, index % 100 });
+        path.* = try arena.print("f{d}.e{d}", .{ index, index % 100 });
     }
     const census = try count(arena, paths);
     try testing.expect(census.truncated);

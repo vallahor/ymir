@@ -196,7 +196,7 @@ fn inside(path: []const u8, roots: []const []const u8) bool {
 
 fn join(arena: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
     if (std.mem.eql(u8, dir, ".")) return arena.dupe(u8, name);
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ dir, name });
+    return arena.print("{s}/{s}", .{ dir, name });
 }
 
 /// The request of a scout call, checked: every error is a message a model can act on.
@@ -206,7 +206,7 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     var it = v.object.iterator();
     while (it.next()) |entry| {
         const control = std.meta.stringToEnum(Control, entry.key_ptr.*) orelse
-            return .{ .failure = try std.fmt.allocPrint(arena, "unknown scout control: {s}", .{entry.key_ptr.*}) };
+            return .{ .failure = try arena.print("unknown scout control: {s}", .{entry.key_ptr.*}) };
         const x = entry.value_ptr.*;
         switch (control) {
             .path, .paths, .queries => {},
@@ -393,7 +393,7 @@ fn describe_query(arena: Allocator, err: QueryError, diagnostics: QueryDiagnosti
     const literal = "{\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
     return switch (err) {
         error.NotObject => "query must be an object",
-        error.UnknownField => std.fmt.allocPrint(arena, "unknown query field: {s}; use id, op, path, symbol, pattern (text or query for occurrences), from, target, offset or limit", .{diagnostics.name}),
+        error.UnknownField => arena.print("unknown query field: {s}; use id, op, path, symbol, pattern (text or query for occurrences), from, target, offset or limit", .{diagnostics.name}),
         error.StringFieldType => "query string field has wrong type",
         error.ConflictingSelector => "conflicting pattern, text or query; keep one literal selector, e.g. " ++ literal,
         error.TargetNotObject => "target must be an object",
@@ -402,14 +402,14 @@ fn describe_query(arena: Allocator, err: QueryError, diagnostics: QueryDiagnosti
         error.TargetFirst => "target first must be positive",
         error.GlobUnsupported => "query field \"glob\" is unsupported: narrow with path or paths; literal text goes in pattern, e.g. {\"id\":\"hits\",\"op\":\"occurrences\",\"path\":\"src/ui\",\"pattern\":\"filter\"}",
         error.MissingId => "query id is required",
-        error.UnknownOp => std.fmt.allocPrint(arena, "unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences (search; text/pattern literal), references, definition", .{diagnostics.name}),
+        error.UnknownOp => arena.print("unknown query op \"{s}\"; supported ops: orient, files, symbols, body, occurrences (search; text/pattern literal), references, definition", .{diagnostics.name}),
         error.TextNotOccurrences => "text and query are only supported for search/occurrences; use " ++ literal,
         error.SearchTarget => "literal search does not accept symbol/target; use " ++ literal ++ ", or symbols with symbol and a dependent body query",
         error.PatternOp => "pattern is supported only for files and occurrences",
         error.SymbolOp => "symbol is not supported for this op",
         error.FromOp => "from is not supported for orient/files",
         error.DuplicateId => "duplicate query id",
-        error.FromUnknown => std.fmt.allocPrint(arena, "from=\"{s}\" names no earlier query in this call: from takes the id of a query listed before it in the same queries; repeat an earlier result's query in this call", .{diagnostics.name}),
+        error.FromUnknown => arena.print("from=\"{s}\" names no earlier query in this call: from takes the id of a query listed before it in the same queries; repeat an earlier result's query in this call", .{diagnostics.name}),
         error.BadOffsetLimit => "invalid query offset/limit",
         error.OccurrencesNeedsPattern => "occurrences requires pattern or from",
         error.NeedsSymbol => "operation requires symbol or from",
@@ -628,7 +628,7 @@ fn clip(arena: Allocator, line: []const u8, bytes_max: u32) Allocator.Error![]co
     if (line.len <= bytes_max) return line;
     var k: usize = bytes_max;
     while (k > 0 and (line[k] & 0xC0) == 0x80) k -= 1;
-    return std.fmt.allocPrint(arena, "{s}…", .{line[0..k]});
+    return arena.print("{s}…", .{line[0..k]});
 }
 
 /// A test file by its path: name_test.ext, test_name.ext, name.test.ext, name.spec.ext, or a
@@ -736,7 +736,7 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
                 try parse_source(scan, &sources[index]);
                 if (sources[index].parse_skipped) parse_skipped = true;
                 const d = Finder.enclosing(sources[index].defs orelse continue, span.first) orelse continue;
-                const key = try std.fmt.allocPrint(arena, "{s}:{s}:{d}", .{ span.path, d.name, d.first });
+                const key = try arena.print("{s}:{s}:{d}", .{ span.path, d.name, d.first });
                 if (seen.contains(key)) continue;
                 try seen.put(arena, key, {});
                 try candidates.append(arena, .{ .path = span.path, .name = d.name, .kind = d.kind, .first = d.first, .last = d.last });
@@ -996,7 +996,7 @@ fn lsp_row(arena: Allocator, path: []const u8, status: packet_module.LspStatus, 
         .path = path,
         .status = status,
         .detail = detail[0..cut],
-        .recovery = try std.fmt.allocPrint(arena, "read{{path=\"{s}\",outline=true}}; retry lsp{{action=\"symbols\",path=\"{s}\"}} after checking Settings → Code checks", .{ path, path }),
+        .recovery = try arena.print("read{{path=\"{s}\",outline=true}}; retry lsp{{action=\"symbols\",path=\"{s}\"}} after checking Settings → Code checks", .{ path, path }),
     };
 }
 
@@ -1214,7 +1214,7 @@ pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bound
     assert(request.roots.len > 0 and request.roots.len <= ROOTS_MAX);
     assert(request.queries.len > 0 and request.queries.len <= QUERIES_MAX);
     for (request.roots) |root| {
-        if (tree.kind(root) == null) return .{ .failure = try std.fmt.allocPrint(arena, "scout needs an existing non-symlink file or directory: {s}", .{root}) };
+        if (tree.kind(root) == null) return .{ .failure = try arena.print("scout needs an existing non-symlink file or directory: {s}", .{root}) };
     }
     var scan: Scan = .{
         .arena = arena,

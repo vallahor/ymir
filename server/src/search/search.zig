@@ -504,7 +504,7 @@ fn fts_candidates(
     prefer_json: []const u8,
 ) Error!void {
     const only: []const u8 = if (prefer_json.len > 0) " AND d.unit IN (SELECT value FROM json_each(?3))" else "";
-    const sql = try std.fmt.allocPrint(arena,
+    const sql = try arena.print(
         \\SELECT d.source, d.path, d.line, d.title, snippet(search_fts, -1, '[', ']', '…', 16),
         \\ CAST(-bm25(search_fts, {d}, {d}, {d}, {d}) * 1000 AS INTEGER), d.id, d.unit, search_fts.body, search_fts.path
         \\ FROM search_fts JOIN search_doc d ON d.id = search_fts.rowid
@@ -697,7 +697,7 @@ fn put_lesson(index: Index, path: []const u8, stem: []const u8, text: []const u8
 }
 
 fn put_report(index: Index, unit: []const u8, body: []const u8) !void {
-    const title = try std.fmt.allocPrint(testing.allocator, "report {s}", .{unit});
+    const title = try testing.allocator.print("report {s}", .{unit});
     defer testing.allocator.free(title);
     try unit_put(testing.allocator, index, .reports, unit, "1", &.{.{ .path = unit, .line = 1, .title = title, .body = body }});
 }

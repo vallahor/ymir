@@ -94,7 +94,7 @@ pub fn long_closers(gpa: Allocator, arena: Allocator, code: []const u8) Allocato
         if (open.comment) continue;
         const slip = hint.long_slip(s, open.body, open.level) orelse continue;
         const eq = try hint.equals(scratch, open.level);
-        const closer = try std.fmt.allocPrint(scratch, "]{s}]", .{eq});
+        const closer = try scratch.print("]{s}]", .{eq});
         var ends: [2]usize = .{ slip.end, 0 };
         var count: usize = 1;
         // ]==} or ]==): the last ] left out, or typed as } or ).
@@ -107,7 +107,7 @@ pub fn long_closers(gpa: Allocator, arena: Allocator, code: []const u8) Allocato
         while (k > 0) {
             k -= 1;
             const end = ends[k];
-            const step = try std.fmt.allocPrint(scratch, "line {d}: {s} read as {s}, the end of the [{s}[ string of line {d}", .{ hint.line_at(s, slip.start), s[slip.start..end], closer, eq, hint.line_at(s, open.open) });
+            const step = try scratch.print("line {d}: {s} read as {s}, the end of the [{s}[ string of line {d}", .{ hint.line_at(s, slip.start), s[slip.start..end], closer, eq, hint.line_at(s, open.open) });
             const note = if (at.note.len == 0) step else try std.mem.concat(scratch, u8, &.{ at.note, "; ", step });
             assert(top < stack.len);
             stack[top] = .{ .source = try std.mem.concat(scratch, u8, &.{ s[0..slip.start], closer, s[end..] }), .note = note, .depth = at.depth + 1 };

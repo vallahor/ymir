@@ -58,7 +58,7 @@ pub fn rfc3339_ms(buffer: *[24]u8, unix_ms: i64) []const u8 {
     const day = seconds.getEpochDay().calculateYearDay();
     const month_day = day.calculateMonthDay();
     const clock = seconds.getDaySeconds();
-    return std.fmt.bufPrint(buffer, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+    return std.mem.print(buffer, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
         day.year,
         month_day.month.numeric(),
         month_day.day_index + 1,

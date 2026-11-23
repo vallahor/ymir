@@ -124,7 +124,7 @@ fn bounded_check(ev: *Eval, args: []const Value) Error!void {
     for (args) |v| {
         switch (v.kind) {
             .string => if (v.n > MIB) {
-                const msg = try std.fmt.allocPrint(ev.arena, "string limit (1 MiB, got {d} bytes): work on parts: {s}", .{ v.n, try host.parts_hint(ev, v.n) });
+                const msg = try ev.arena.print("string limit (1 MiB, got {d} bytes): work on parts: {s}", .{ v.n, try host.parts_hint(ev, v.n) });
                 return eval.throw(ev, msg);
             },
             .float => if (std.math.isNan(v.u.f) or @abs(v.u.f) > ARGUMENT_MAX) return eval.throw(ev, "argument limit"),
@@ -135,7 +135,7 @@ fn bounded_check(ev: *Eval, args: []const Value) Error!void {
 }
 
 fn bounded_result(ev: *Eval, n: usize) Error!void {
-    if (n > MIB) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "string limit (1 MiB, got a {d}-byte result)", .{n}));
+    if (n > MIB) return eval.throw(ev, try ev.arena.print("string limit (1 MiB, got a {d}-byte result)", .{n}));
 }
 
 // ---- string
@@ -149,7 +149,7 @@ fn lib_sub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         .string => value.as_str(&ev.o, s),
         .int, .float => value.basic_tostring(&ev.o, &buf, s),
         else => {
-            const msg = try std.fmt.allocPrint(ev.arena, "bad argument #1 to 'sub' (string expected, got {s})", .{value.type_name(s)});
+            const msg = try ev.arena.print("bad argument #1 to 'sub' (string expected, got {s})", .{value.type_name(s)});
             return eval.throw_at_caller(ev, msg);
         },
     };
@@ -159,20 +159,20 @@ fn lib_sub(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     var b: i64 = eval.to_integer_strict(&ev.o, arg(args, 2)) orelse -1;
     if (b < 0) b = n + b + 1 else if (b > n) b = n;
     if (b -% a +% 1 > MIB) {
-        const msg = try std.fmt.allocPrint(ev.arena, "string.sub: a result over 1 MiB ({d} bytes): take parts, s:sub(i, i+999999)", .{b -% a +% 1});
+        const msg = try ev.arena.print("string.sub: a result over 1 MiB ({d} bytes): take parts, s:sub(i, i+999999)", .{b -% a +% 1});
         return eval.throw(ev, msg);
     }
     const iv = arg(args, 1);
     const i = eval.to_integer_strict(&ev.o, iv) orelse {
         if (value.to_number(&ev.o, iv) != null) return eval.throw_at_caller(ev, "bad argument #2 to 'sub' (number has no integer representation)");
-        const msg = try std.fmt.allocPrint(ev.arena, "bad argument #2 to 'sub' (number expected, got {s})", .{value.type_name(iv)});
+        const msg = try ev.arena.print("bad argument #2 to 'sub' (number expected, got {s})", .{value.type_name(iv)});
         return eval.throw_at_caller(ev, msg);
     };
     var j: i64 = -1;
     const jv = arg(args, 2);
     if (jv.kind != .nil) {
         j = eval.to_integer_strict(&ev.o, jv) orelse {
-            const msg = try std.fmt.allocPrint(ev.arena, "bad argument #3 to 'sub' (number expected, got {s})", .{value.type_name(jv)});
+            const msg = try ev.arena.print("bad argument #3 to 'sub' (number expected, got {s})", .{value.type_name(jv)});
             return eval.throw_at_caller(ev, msg);
         };
     }
@@ -267,7 +267,7 @@ fn case_map(ev: *Eval, args: []const Value, comptime op: CaseOp) Error![]const V
     var text: []const u8 = undefined;
     if (s.kind == .string and s.n > MIB) {
         if (s.n > STRING_MAX) {
-            const msg = try std.fmt.allocPrint(ev.arena, "string.{s}: the text is {s}, over the {s} it takes; work on parts: {s}", .{
+            const msg = try ev.arena.print("string.{s}: the text is {s}, over the {s} it takes; work on parts: {s}", .{
                 @tagName(op), try host.size_text(ev, s.n), try host.size_text(ev, STRING_MAX), try host.parts_hint(ev, s.n),
             });
             return eval.throw(ev, msg);
@@ -353,7 +353,7 @@ fn lib_utf8_len(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const sv = arg(args, 0);
     if (sv.kind == .string and sv.n > MIB) return eval.throw(ev, "string limit (1 MiB)");
     if (sv.kind != .string and sv.kind != .int and sv.kind != .float) {
-        const msg = try std.fmt.allocPrint(ev.arena, "attempt to get length of a {s} value (local 's')", .{value.type_name(sv)});
+        const msg = try ev.arena.print("attempt to get length of a {s} value (local 's')", .{value.type_name(sv)});
         return eval.throw_at_caller(ev, msg);
     }
     var buf: TextBuf = undefined;

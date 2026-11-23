@@ -37,7 +37,7 @@ const LineIn = struct {
                 return in.line[0..text.len];
             }
             if (in.start > 0) {
-                std.mem.copyForwards(u8, &in.buffer, in.buffer[in.start..in.len]);
+                @memmove(in.buffer[0 .. in.len - in.start], in.buffer[in.start..in.len]);
                 in.len -= in.start;
                 in.start = 0;
             }
@@ -137,7 +137,7 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yh_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yh_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -199,7 +199,7 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     const init_reply = try client.next();
     const wire = host.wire_id();
     var wire_buffer: [32]u8 = undefined;
-    try testing.expect(std.mem.find(u8, init_reply, try std.fmt.bufPrint(&wire_buffer, "\"wire\":\"{s}\"", .{&wire})) != null);
+    try testing.expect(std.mem.find(u8, init_reply, try std.mem.print(&wire_buffer, "\"wire\":\"{s}\"", .{&wire})) != null);
     try testing.expect(std.mem.find(u8, init_reply, "\"build\":\"test\"") != null);
     try testing.expect(std.mem.startsWith(u8, init_reply, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocol_version\":1,"));
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
@@ -248,7 +248,7 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
     var reply_buffer: [128]u8 = undefined;
-    try runner.send(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":1}}}}\n", .{forwarded[id_start..id_end]}));
+    try runner.send(try std.mem.print(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":1}}}}\n", .{forwarded[id_start..id_end]}));
     const answered = try client.expect("\"id\":5,");
     try testing.expect(std.mem.find(u8, answered, "\"result\":{\"ok\":1}") != null);
 
@@ -337,7 +337,7 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yp_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yp_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -505,7 +505,7 @@ test "host: session/create and session/fork apply their title: the index row lis
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yt_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yt_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -629,7 +629,7 @@ test "host: a socket path over the limit fails before listen with the path and i
     io.random(&random);
     var dir_buffer: [256]u8 = undefined;
     const filler: [unix_socket.PATH_MAX]u8 = @splat('d');
-    const listen_dir = try std.fmt.bufPrint(&dir_buffer, "/tmp/yl_{x:0>8}/{s}", .{ std.mem.readInt(u32, &random, .little), &filler });
+    const listen_dir = try std.mem.print(&dir_buffer, "/tmp/yl_{x:0>8}/{s}", .{ std.mem.readInt(u32, &random, .little), &filler });
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
 
@@ -638,7 +638,7 @@ test "host: a socket path over the limit fails before listen with the path and i
     const message = host.socket_path_text(&message_buffer, socket_path, path_error);
     var length_buffer: [32]u8 = undefined;
     try testing.expect(std.mem.find(u8, message, socket_path) != null);
-    try testing.expect(std.mem.find(u8, message, try std.fmt.bufPrint(&length_buffer, "{d} bytes", .{socket_path.len})) != null);
+    try testing.expect(std.mem.find(u8, message, try std.mem.print(&length_buffer, "{d} bytes", .{socket_path.len})) != null);
     try unix_socket.check_path("/tmp/y/server.sock");
 
     // The host stops before it makes the socket folder: no other path is tried. The failure
@@ -657,7 +657,7 @@ test "host: a socket path over the limit fails before listen with the path and i
     });
     try testing.expectEqual(@as(u8, 1), code);
     var line_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&line_buffer, "ymir-server: {s}\n", .{message}), errors.buffered());
+    try testing.expectEqualStrings(try std.mem.print(&line_buffer, "ymir-server: {s}\n", .{message}), errors.buffered());
     const base = listen_dir[0 .. "/tmp/yl_".len + 8];
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, base, .{}));
 }
@@ -670,7 +670,7 @@ test "host: a second host for the same state folder stops before it listens; the
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
     const base_suffix = std.mem.readInt(u32, &random, .little);
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/ys_{x:0>8}", .{base_suffix});
+    const base = try std.mem.print(&base_buffer, "/tmp/ys_{x:0>8}", .{base_suffix});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const state = try paths.real_path(gpa, io, base);
@@ -727,7 +727,7 @@ test "host: a second host for the same state folder stops before it listens; the
     });
     try testing.expectEqual(@as(u8, 1), second_code);
     var line_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    const busy_line = try std.fmt.bufPrint(
+    const busy_line = try std.mem.print(
         &line_buffer,
         "ymir-server: another host (pid {d}) serves the state folder {s}\n",
         .{ c.getpid(), state },
@@ -758,7 +758,7 @@ test "host workers: a start request row gets its reply row through the host's be
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yw_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yw_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -890,7 +890,7 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yv_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yv_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1052,7 +1052,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yg_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yg_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1210,7 +1210,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yd_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yd_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1283,7 +1283,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
     var line_buffer: [1 << 12]u8 = undefined;
-    try runner.send(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
+    try runner.send(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
     _ = try client.expect("\"id\":3,");
 
     // A worker starts and is cancelled: the runner gets each change as the host's note.
@@ -1316,7 +1316,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
             .at = "2026-01-02T03:05:00.000Z",
             .data = note.params.data,
         }, null);
-        try runner.send(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{s}}}\n", .{writer.params_json()}));
+        try runner.send(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{s}}}\n", .{writer.params_json()}));
         if (std.mem.eql(u8, note.params.data.state, "cancelled")) {
             cancelled_seq = seq;
             break;
@@ -1339,7 +1339,7 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     _ = try again.expect("\"id\":1,");
     try again.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     var subscribe_buffer: [128]u8 = undefined;
-    try again.send(try std.fmt.bufPrint(&subscribe_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":{{\"session\":\"s_1\",\"after_seq\":{d},\"snapshot\":\"none\"}}}}\n", .{cancelled_seq - 1}));
+    try again.send(try std.mem.print(&subscribe_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":{{\"session\":\"s_1\",\"after_seq\":{d},\"snapshot\":\"none\"}}}}\n", .{cancelled_seq - 1}));
     const replayed = try again.expect("\"type\":\"worker.updated\"");
     try testing.expect(std.mem.find(u8, replayed, seq_needle) != null);
     try testing.expect(std.mem.find(u8, replayed, "\"state\":\"cancelled\"") != null);
@@ -1353,13 +1353,13 @@ test "host workers: worker.updated is durable: the root session's runner stores 
 /// A main runner's note of capture `seed` (row `row`) of `generation`, in `buffer`, with its
 /// newline.
 fn oracle_note(buffer: []u8, generation: u32, seed: []const u8, row: i64) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":{{\"seed\":\"{s}\",\"generation\":{d},\"row\":{d}}}}}\n", .{ seed, generation, row });
+    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":{{\"seed\":\"{s}\",\"generation\":{d},\"row\":{d}}}}}\n", .{ seed, generation, row });
 }
 
 /// A main runner's `x-ymir/oracle` ask of `generation` with seed `seed`, in `buffer`, with its
 /// newline.
 fn oracle_ask(buffer: []u8, generation: u32, seed: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{{\"end\":false,\"session\":\"s_1\",\"seed\":\"{s}\",\"generation\":{d},\"asking\":false,\"calls\":[7]}}}}}}\n", .{ seed, generation });
+    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{{\"end\":false,\"session\":\"s_1\",\"seed\":\"{s}\",\"generation\":{d},\"asking\":false,\"calls\":[7]}}}}}}\n", .{ seed, generation });
 }
 
 /// Main's runner asks: the note of capture `seed` (row `row`), then the event; the client
@@ -1380,7 +1380,7 @@ fn oracle_end(comptime generation: []const u8) []const u8 {
 
 /// The app's session/fork side oracle of main with `seed`, request `id`, in `buffer`.
 fn oracle_fork(buffer: []u8, id: u32, seed: []const u8) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/fork\",\"params\":{{\"session\":\"s_1\",\"side\":\"oracle\",\"seed\":\"{s}\"}}}}\n", .{ id, seed });
+    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/fork\",\"params\":{{\"session\":\"s_1\",\"side\":\"oracle\",\"seed\":\"{s}\"}}}}\n", .{ id, seed });
 }
 
 /// Waits until the stub started `count` runners; false after about 30 s.
@@ -1421,7 +1421,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buffer, "/tmp/yo_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(&base_buffer, "/tmp/yo_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1512,7 +1512,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     var id_end = id_start;
     while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
     var reply_buffer: [128]u8 = undefined;
-    try main.send(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
+    try main.send(try std.mem.print(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
     _ = try client.expect("\"id\":3,");
 
     // A fork with no ask: no current capture.
@@ -1562,7 +1562,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
         try statement.bind_text(1, "x-ymir/oracle");
         try testing.expect(try statement.step());
         // The setting row: the seed, the source and the generation.
-        const setting = try std.fmt.allocPrint(arena, "{{\"seed\":\"{s}\",\"source\":\"s_1\",\"generation\":1}}", .{seed_1_1});
+        const setting = try arena.print("{{\"seed\":\"{s}\",\"source\":\"s_1\",\"generation\":1}}", .{seed_1_1});
         try testing.expectEqualStrings(setting, statement.column_text(0));
         statement.reset();
         try statement.bind_text(1, "backend");

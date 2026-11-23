@@ -125,31 +125,31 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
     const d = diagnostics;
     return switch (err) {
         error.InstallUnsupported => "plugin packages do not install on Windows yet",
-        error.SourceOpen => std.fmt.allocPrint(arena, "{s}: the folder does not open", .{d.subject}),
+        error.SourceOpen => arena.print("{s}: the folder does not open", .{d.subject}),
         error.SourceRefused, error.PluginUnusable => d.cause,
         error.FolderMake => "the plugin folder cannot be made",
         error.FolderRead => "the plugin folder cannot be read",
-        error.FolderNotFolder => std.fmt.allocPrint(arena, "{s} is not a folder (a link is refused)", .{d.subject}),
+        error.FolderNotFolder => arena.print("{s} is not a folder (a link is refused)", .{d.subject}),
         error.FolderOpen => "the plugin folder does not open",
-        error.AlreadyInstalled => std.fmt.allocPrint(arena, "the plugin {s} is already installed", .{d.subject}),
+        error.AlreadyInstalled => arena.print("the plugin {s} is already installed", .{d.subject}),
         error.StageMake => "the install stage cannot be made",
         error.StageOpen => "the install stage does not open",
         error.ManifestWrite => "the manifest cannot be written",
-        error.FileRead => std.fmt.allocPrint(arena, "{s} is not readable or over 256 MiB", .{d.subject}),
-        error.FileFolder => std.fmt.allocPrint(arena, "{s} cannot be made", .{d.subject}),
-        error.FileWrite => std.fmt.allocPrint(arena, "{s} cannot be written", .{d.subject}),
+        error.FileRead => arena.print("{s} is not readable or over 256 MiB", .{d.subject}),
+        error.FileFolder => arena.print("{s} cannot be made", .{d.subject}),
+        error.FileWrite => arena.print("{s} cannot be written", .{d.subject}),
         error.PackagePublish => "the package cannot be published",
         error.ConfigInvalid => "the configuration is not one JSON object of at most 1 MiB",
         error.IdInvalid => "the plugin id is not valid",
-        error.StoreOpen => std.fmt.allocPrint(arena, "the plugin consent store does not open: {s}", .{d.cause}),
+        error.StoreOpen => arena.print("the plugin consent store does not open: {s}", .{d.cause}),
         error.StoreBusy => "the plugin consent store is busy",
         error.StoreRead => "the plugin consent store cannot be read",
         error.ContentUnreadable => "the package content cannot be read",
         error.TrustMissing => "enable needs the trust of the current plugin content",
         error.ConsentWrite => "the plugin consent cannot be written",
         error.ConsentCommit => "the plugin consent cannot be committed",
-        error.PluginFolderOpen => std.fmt.allocPrint(arena, "plugin {s}: the folder does not open", .{d.subject}),
-        error.RegisterRefused => std.fmt.allocPrint(arena, "plugin {s}: {s}", .{ d.subject, d.cause }),
+        error.PluginFolderOpen => arena.print("plugin {s}: the folder does not open", .{d.subject}),
+        error.RegisterRefused => arena.print("plugin {s}: {s}", .{ d.subject, d.cause }),
         error.PluginsMax,
         error.DescriptorsMax,
         error.PluginTwice,
@@ -158,7 +158,7 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
         error.ProviderTwice,
         error.DescriptorTwice,
         => |publish_error| Registry.describe(arena, publish_error, d.publish),
-        else => |load_error| std.fmt.allocPrint(arena, "plugin {s}: {s}", .{ d.subject, try Package.describe(arena, load_error, d.package) }),
+        else => |load_error| arena.print("plugin {s}: {s}", .{ d.subject, try Package.describe(arena, load_error, d.package) }),
     };
 }
 
@@ -244,7 +244,7 @@ pub fn install(
     var tag: [8]u8 = undefined;
     io.random(&tag);
     for (&tag) |*c| c.* = 'a' + c.* % 26;
-    const stage = try std.fmt.allocPrint(scratch, ".install-{s}", .{&tag});
+    const stage = try scratch.print(".install-{s}", .{&tag});
     plugins.createDir(io, stage, .default_dir) catch return error.StageMake;
     errdefer plugins.deleteTree(io, stage) catch |err| std.log.debug(
         "plugin install: stage cleanup: {t}",
@@ -372,8 +372,7 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
     if (Io.Dir.cwd().access(io, host.store_path, .{})) |_| {
         var refusal: store.Refusal = .{};
         db = consent.open_store(host.store_path, &refusal) catch |err| blk: {
-            store_error = try std.fmt.allocPrint(
-                arena,
+            store_error = try arena.print(
                 "the plugin consent store is not used: {t}",
                 .{err},
             );
@@ -565,8 +564,7 @@ pub fn call_tool(
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
     const entry = host.registry.find_tool(name) orelse
-        return .{ .is_error = true, .text = try std.fmt.allocPrint(
-            arena,
+        return .{ .is_error = true, .text = try arena.print(
             "no plugin tool {s}",
             .{name},
         ) };
@@ -582,7 +580,7 @@ pub fn call_tool(
         };
         return service_module.call(arena, plugin, tool.id, service, args_json, services);
     }
-    const operation = try std.fmt.allocPrint(arena, "tool.{s}", .{tool.id});
+    const operation = try arena.print("tool.{s}", .{tool.id});
     return host.call(arena, entry.plugin, operation, args_json);
 }
 
@@ -603,11 +601,10 @@ pub fn command(
             entry.descriptor.command.id,
             name,
         )) continue;
-        const operation = try std.fmt.allocPrint(arena, "command.{s}", .{name});
+        const operation = try arena.print("command.{s}", .{name});
         return host.call(arena, plugin, operation, args_json);
     }
-    return .{ .is_error = true, .text = try std.fmt.allocPrint(
-        arena,
+    return .{ .is_error = true, .text = try arena.print(
         "the plugin {s} has no command {s}",
         .{ plugin, name },
     ) };
@@ -631,14 +628,12 @@ const Active = union(enum) { plugin: Plugin, refused: Outcome };
 /// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
 fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
     const index = host.active_index(plugin) orelse
-        return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(
-            arena,
+        return .{ .refused = .{ .is_error = true, .text = try arena.print(
             "the plugin {s} is not active",
             .{plugin},
         ) } };
     if (host.revoked.isSet(index)) {
-        return .{ .refused = .{ .is_error = true, .text = try std.fmt.allocPrint(
-            arena,
+        return .{ .refused = .{ .is_error = true, .text = try arena.print(
             "the plugin {s} is disabled",
             .{plugin},
         ) } };

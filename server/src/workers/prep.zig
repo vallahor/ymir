@@ -246,7 +246,7 @@ pub fn git_deadline(io: Io) Io.Timeout {
 pub fn private_list_path(gpa: std.mem.Allocator, state_root: []const u8, root: []const u8) error{OutOfMemory}![]u8 {
     if (state_root.len == 0) return gpa.dupe(u8, "");
     const trimmed = std.mem.trimStart(u8, root, "/\\");
-    const folder = try std.fmt.allocPrint(gpa, "--{s}--", .{trimmed});
+    const folder = try gpa.print("--{s}--", .{trimmed});
     defer gpa.free(folder);
     for (folder[2 .. folder.len - 2]) |*c| {
         if (c.* == '/' or c.* == '\\' or c.* == ':') c.* = '-';
@@ -259,13 +259,13 @@ fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     if (job.outcome != null) return;
     const sep = std.fs.path.sep_str;
-    job.path = std.fmt.bufPrint(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++ "{s}", .{ job.root, job.id() }) catch |err| switch (err) {
+    job.path = std.mem.print(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++ "{s}", .{ job.root, job.id() }) catch |err| switch (err) {
         error.NoSpaceLeft => {
             job.outcome = .{ .failed = "the worktree path is too long" };
             return;
         },
     };
-    job.branch = std.fmt.bufPrint(&job.branch_buffer, BRANCH_PREFIX ++ "{s}", .{job.id()}) catch unreachable;
+    job.branch = std.mem.print(&job.branch_buffer, BRANCH_PREFIX ++ "{s}", .{job.id()}) catch unreachable;
     const added = worktree_add(job) catch |err| return job_stopped(job, err);
     if (added) return job_ready(job);
     // git refused: an add of this run that a stop ended can have left its branch or tree.
@@ -282,7 +282,7 @@ fn worktree_add(job: *Job) std.process.RunError!bool {
         .succeeded => return true,
         .failed => |stderr| {
             const first = first_line(stderr);
-            job.outcome = .{ .failed = std.fmt.bufPrint(
+            job.outcome = .{ .failed = std.mem.print(
                 &job.error_buffer,
                 "git worktree add failed: {s}",
                 .{first[0..@min(first.len, ERROR_MAX - 40)]},
@@ -301,7 +301,7 @@ fn job_ready(job: *Job) void {
 fn job_stopped(job: *Job, err: std.process.RunError) void {
     switch (err) {
         error.Canceled => job.canceled = true,
-        else => job.outcome = .{ .failed = std.fmt.bufPrint(
+        else => job.outcome = .{ .failed = std.mem.print(
             &job.error_buffer,
             "git did not run: {t}",
             .{err},
@@ -354,7 +354,7 @@ fn leftover_adopt(job: *Job) std.process.RunError!bool {
     var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
     const scratch = fixed.allocator();
     var ref_buffer: ["refs/heads/".len + BRANCH_PREFIX.len + ID_MAX]u8 = undefined;
-    const ref = std.fmt.bufPrint(&ref_buffer, "refs/heads/{s}", .{job.branch}) catch unreachable;
+    const ref = std.mem.print(&ref_buffer, "refs/heads/{s}", .{job.branch}) catch unreachable;
     if (!try folder_used(job.io, job.path)) {
         switch (try git_run(
             job.io,
@@ -454,7 +454,7 @@ fn leftover_adopt(job: *Job) std.process.RunError!bool {
 }
 
 fn refuse(job: *Job, comptime format: []const u8, args: anytype) bool {
-    job.outcome = .{ .failed = std.fmt.bufPrint(
+    job.outcome = .{ .failed = std.mem.print(
         &job.error_buffer,
         format,
         args,
@@ -560,7 +560,7 @@ fn include_copy(job: *Job) void {
                 continue;
             }
             copy_path(job.io, scratch, source, target) catch |err| {
-                const entry = std.fmt.allocPrint(scratch, "{s}: {t}", .{ relative, err }) catch relative;
+                const entry = scratch.print("{s}: {t}", .{ relative, err }) catch relative;
                 list_add(scratch, &failed, entry);
             };
         }
@@ -1086,7 +1086,7 @@ test "workers prep: no folder at the path and the run's branch there: the tree c
         try testing.expectEqual(run_module.State.running, run.state);
         var branch_buffer: [16]u8 = undefined;
         try testing.expectEqualStrings(
-            try std.fmt.bufPrint(&branch_buffer, "ymir/{s}", .{id}),
+            try std.mem.print(&branch_buffer, "ymir/{s}", .{id}),
             run.wt_branch,
         );
         var tree = try Io.Dir.cwd().openDir(io, run.wt_path, .{});

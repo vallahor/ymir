@@ -83,7 +83,7 @@ const Compiled = union(enum) { func: FuncId, msg: []const u8 };
 /// compile_chunk: src as a chunk named name (as load got it): its function, or the syntax error.
 fn compile_chunk(ev: *Eval, src: []const u8, name: []const u8, env: Value) Error!Compiled {
     // The key and the source are copied first: src and name may be bytes of the string store.
-    const key = try std.fmt.allocPrint(ev.arena, "{s}\x00{s}", .{ name, src });
+    const key = try ev.arena.print("{s}\x00{s}", .{ name, src });
     const source = key[name.len + 1 ..];
     const name_copy = key[0..name.len];
     if (ev.load.cache.get(key)) |hit| {
@@ -98,7 +98,7 @@ fn compile_chunk(ev: *Eval, src: []const u8, name: []const u8, env: Value) Error
     if (!try p.parse(source, .{})) {
         var m = p.err().message;
         if (std.mem.startsWith(u8, m, SCRIPT_ID)) {
-            m = try std.fmt.allocPrint(ev.arena, "{s}{s}", .{ chunk, m[SCRIPT_ID.len..] });
+            m = try ev.arena.print("{s}{s}", .{ chunk, m[SCRIPT_ID.len..] });
         }
         try ev.load.cache.put(ev.arena, key, .{ .code = .none, .msg = m });
         return .{ .msg = m };
@@ -106,7 +106,7 @@ fn compile_chunk(ev: *Eval, src: []const u8, name: []const u8, env: Value) Error
     var code = eval_ast.code_init(&ev.o, ev.arena, p.ast) catch |e| switch (e) {
         error.TooLarge => {
             const insts_max = @import("ir.zig").INSTS_MAX;
-            const m = try std.fmt.allocPrint(ev.arena, "{s}: a function is over {d} instructions", .{ chunk, insts_max });
+            const m = try ev.arena.print("{s}: a function is over {d} instructions", .{ chunk, insts_max });
             try ev.load.cache.put(ev.arena, key, .{ .code = .none, .msg = m });
             return .{ .msg = m };
         },

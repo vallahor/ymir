@@ -56,13 +56,13 @@ pub const Wake = union(enum) {
     fn text(reason: Wake, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
         return switch (reason) {
             .message => gpa.dupe(u8, WAKE_PREFIX ++ "a message came"),
-            .answer => |call| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "the answer to your call #{s} came", .{call}),
+            .answer => |call| gpa.print(WAKE_PREFIX ++ "the answer to your call #{s} came", .{call}),
             .time => gpa.dupe(u8, WAKE_PREFIX ++ "the time came"),
             .time_limit => |t| if (t.state) |state|
-                std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "waited until the time limit ({t} {s}); {s} is {t}", .{ t.kind, t.arg, t.arg, state })
+                gpa.print(WAKE_PREFIX ++ "waited until the time limit ({t} {s}); {s} is {t}", .{ t.kind, t.arg, t.arg, state })
             else
-                std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "waited until the time limit ({t} {s})", .{ t.kind, t.arg }),
-            .worker_ended => |id| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "{s} ended", .{id}),
+                gpa.print(WAKE_PREFIX ++ "waited until the time limit ({t} {s})", .{ t.kind, t.arg }),
+            .worker_ended => |id| gpa.print(WAKE_PREFIX ++ "{s} ended", .{id}),
             .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your workers ended"),
             .limit_released => gpa.dupe(u8, WAKE_PREFIX ++ "the limit hold ended; go on with your task"),
         };

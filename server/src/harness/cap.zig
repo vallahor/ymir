@@ -128,7 +128,7 @@ pub fn cap_text(arena: std.mem.Allocator, text: []const u8, spill: []const u8) e
 /// 41234 as "41,234".
 pub fn write_thousands(writer: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
     var buffer: [24]u8 = undefined;
-    const digits = std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable;
+    const digits = std.mem.print(&buffer, "{d}", .{value}) catch unreachable;
     for (digits, 0..) |digit, index| {
         if (index > 0 and (digits.len - index) % 3 == 0) try writer.writeByte(',');
         try writer.writeByte(digit);

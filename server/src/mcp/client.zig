@@ -165,7 +165,7 @@ pub const Client = struct {
                     for (cursors.items) |seen| if (std.mem.eql(u8, seen, cursor)) return error.Protocol;
                     try cursors.append(arena, cursor);
                     const quoted = std.json.Stringify.valueAlloc(arena, cursor, .{}) catch return error.OutOfMemory;
-                    params = try std.fmt.allocPrint(arena, "{{\"cursor\":{s}}}", .{quoted});
+                    params = try arena.print("{{\"cursor\":{s}}}", .{quoted});
                 },
                 else => return error.Protocol,
             }
@@ -182,7 +182,7 @@ pub const Client = struct {
         };
         if (args != .object) return error.Config;
         const name = std.json.Stringify.valueAlloc(arena, tool, .{}) catch return error.OutOfMemory;
-        const params = try std.fmt.allocPrint(arena, "{{\"name\":{s},\"arguments\":{s}}}", .{ name, args_json });
+        const params = try arena.print("{{\"name\":{s},\"arguments\":{s}}}", .{ name, args_json });
         client.mutex.lockUncancelable(client.io);
         defer client.mutex.unlock(client.io);
         if (client.catalog_changed) return error.CatalogChanged;

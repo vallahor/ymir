@@ -28,7 +28,7 @@ fn golden_matches(name: []const u8, expected: []const u8, actual: []const u8) !b
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, ".zig-cache/golden");
     var path_buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/golden/{s}", .{name});
+    const path = try std.mem.print(&path_buffer, ".zig-cache/golden/{s}", .{name});
     try cwd.writeFile(io, .{ .sub_path = path, .data = actual });
     std.debug.print("golden {s} differs; the actual bytes are in {s}\n", .{ name, path });
     return false;
@@ -201,8 +201,8 @@ const Loop = struct {
         loop.blocks[0][0] = .{ .text = "Run the checks until they pass." };
         loop.messages[0] = .{ .role = .user, .blocks = &loop.blocks[0] };
         for (0..TURNS_MAX) |turn| {
-            const id = try std.fmt.bufPrint(&loop.ids[turn], "call_{d}", .{turn});
-            const text = try std.fmt.bufPrint(&loop.texts[turn], "result of turn {d}", .{turn});
+            const id = try std.mem.print(&loop.ids[turn], "call_{d}", .{turn});
+            const text = try std.mem.print(&loop.texts[turn], "result of turn {d}", .{turn});
             loop.parts[turn][0] = .{ .text = text };
             loop.blocks[1 + 2 * turn][0] = tool_call(id, "bash", "{\"command\":\"zig build check\"}");
             loop.blocks[2 + 2 * turn][0] = .{ .tool_result = .{ .call_id = id, .parts = &loop.parts[turn] } };
@@ -314,7 +314,7 @@ test "providers golden 3: recorded streams give the stored events" {
         const events = try events_of(gpa, entry.wire, entry.bytes);
         defer gpa.free(events);
         var name_buffer: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buffer, "events_{s}.txt", .{entry.name});
+        const name = try std.mem.print(&name_buffer, "events_{s}.txt", .{entry.name});
         if (!try golden_matches(name, entry.events, events)) all_match = false;
     }
     try testing.expect(all_match);
@@ -574,7 +574,7 @@ test "providers golden 6: router_headers, session_header and codex_headers" {
     const payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_9\"}}";
     var encoded: [std.base64.url_safe_no_pad.Encoder.calcSize(payload.len)]u8 = undefined;
     _ = std.base64.url_safe_no_pad.Encoder.encode(&encoded, payload);
-    const token = try std.fmt.allocPrint(a, "e30.{s}.sig", .{encoded});
+    const token = try a.print("e30.{s}.sig", .{encoded});
     var codex = descriptor.find("openai-chatgpt").?.*;
     codex.quirks.codex_headers = true;
     const codex_text = try headers_text(a, &codex, token);
@@ -1097,7 +1097,7 @@ test "providers transport: a cancel during the connect returns at once and the d
     defer collector.out.deinit();
     var url_buffer: [64]u8 = undefined;
     const options: transport.Options = .{
-        .base_url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}", .{bound.getPort()}),
+        .base_url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}", .{bound.getPort()}),
         .connect_timeout_ms = CONNECT_TIMEOUT_MS_TEST,
     };
     const start = std.Io.Timestamp.now(io, .awake);

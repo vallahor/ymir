@@ -83,25 +83,25 @@ pub fn method_of(text: []const u8) ?Method {
 
 /// One request; `params_json` is one JSON object text.
 pub fn request(arena: std.mem.Allocator, id: u64, method: Method, params_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, @tagName(method), params_json });
+    return arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}", .{ id, @tagName(method), params_json });
 }
 
 pub fn notification(arena: std.mem.Allocator, method: Method, params_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}", .{ @tagName(method), params_json });
+    return arena.print("{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}", .{ @tagName(method), params_json });
 }
 
 /// The answer to a server request: `id_json` is the request's id as JSON text.
 pub fn reply_result(arena: std.mem.Allocator, id_json: []const u8, result_json: []const u8) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_json, result_json });
+    return arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_json, result_json });
 }
 
 pub fn reply_error(arena: std.mem.Allocator, id_json: []const u8, code: i64) error{OutOfMemory}![]u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"method not found\"}}}}", .{ id_json, code });
+    return arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"method not found\"}}}}", .{ id_json, code });
 }
 
 /// The cancel of request `id`.
 pub fn cancelled(arena: std.mem.Allocator, id: u64, reason: []const u8) error{OutOfMemory}![]u8 {
-    const params = try std.fmt.allocPrint(arena, "{{\"requestId\":{d},\"reason\":\"{s}\"}}", .{ id, reason });
+    const params = try arena.print("{{\"requestId\":{d},\"reason\":\"{s}\"}}", .{ id, reason });
     return notification(arena, .@"notifications/cancelled", params);
 }
 

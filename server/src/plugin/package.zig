@@ -134,7 +134,7 @@ pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allo
     return switch (err) {
         error.WindowsUnsupported => "plugin packages do not load on Windows yet",
         error.ManifestRefused => d.manifest,
-        error.EntryUnreadable => std.fmt.allocPrint(arena, "{s}: entry {s} is not readable or over 1 MiB", .{ d.root, d.entry }),
+        error.EntryUnreadable => arena.print("{s}: entry {s} is not readable or over 1 MiB", .{ d.root, d.entry }),
         error.EntryTooLarge,
         error.EntryParse,
         error.RemovedGlobal,
@@ -164,18 +164,18 @@ pub const Read = union(enum) {
 /// manifest's strings live in `arena`; a refusal in `scratch`.
 pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8) Allocator.Error!Read {
     const text = try read_file(scratch, io, dir, MANIFEST_NAME, manifest_module.MANIFEST_BYTES_MAX) orelse
-        return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: no readable " ++ MANIFEST_NAME ++ " of at most 64 KiB", .{root}) };
+        return .{ .refused = try scratch.print("{s}: no readable " ++ MANIFEST_NAME ++ " of at most 64 KiB", .{root}) };
     const manifest = switch (try manifest_module.parse(arena, text)) {
         .manifest => |manifest| manifest,
-        .refused => |why| return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: {s}", .{ root, why }) },
+        .refused => |why| return .{ .refused = try scratch.print("{s}: {s}", .{ root, why }) },
     };
     var part: []const u8 = "";
     check_path(io, dir, manifest.entry, &part) catch |err| {
-        return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: entry {s}: {s}", .{ root, manifest.entry, try describe_path(scratch, err, part) }) };
+        return .{ .refused = try scratch.print("{s}: entry {s}: {s}", .{ root, manifest.entry, try describe_path(scratch, err, part) }) };
     };
     for (manifest.modules) |module| {
         check_path(io, dir, module, &part) catch |err| {
-            return .{ .refused = try std.fmt.allocPrint(scratch, "{s}: module {s}: {s}", .{ root, module, try describe_path(scratch, err, part) }) };
+            return .{ .refused = try scratch.print("{s}: module {s}: {s}", .{ root, module, try describe_path(scratch, err, part) }) };
         };
     }
     return .{ .manifest = .{ .text = text, .manifest = manifest } };
@@ -185,7 +185,7 @@ pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.
 /// bad descriptor refuses the whole package.
 pub fn register(arena: Allocator, plugin: Plugin) Allocator.Error!descriptor_module.Parsed {
     const outcome = try plugin.invoke(arena, "register", "{}");
-    if (outcome.is_error) return .{ .refused = try std.fmt.allocPrint(arena, "register failed: {s}", .{outcome.text}) };
+    if (outcome.is_error) return .{ .refused = try arena.print("register failed: {s}", .{outcome.text}) };
     return descriptor_module.parse_batch(arena, outcome.text);
 }
 
@@ -205,11 +205,11 @@ fn describe_path(arena: Allocator, err: PathError, part: []const u8) Allocator.E
     return switch (err) {
         error.PathLeaves => "the path leaves the package",
         error.PathPartsMax => "the path has too many parts",
-        error.PartMissing => std.fmt.allocPrint(arena, "{s} does not exist", .{part}),
-        error.PartLink => std.fmt.allocPrint(arena, "{s} is a symbolic link", .{part}),
+        error.PartMissing => arena.print("{s} does not exist", .{part}),
+        error.PartLink => arena.print("{s} is a symbolic link", .{part}),
         error.PathFolder => "the path is a folder",
-        error.PartNotFolder => std.fmt.allocPrint(arena, "{s} is not a folder", .{part}),
-        error.PartNotFile => std.fmt.allocPrint(arena, "{s} is not a regular file", .{part}),
+        error.PartNotFolder => arena.print("{s} is not a folder", .{part}),
+        error.PartNotFile => arena.print("{s} is not a regular file", .{part}),
     };
 }
 

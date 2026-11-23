@@ -58,7 +58,7 @@ fn arg_text(scratch: Allocator, a: PatternArg) Allocator.Error![]const u8 {
     switch (a.kind) {
         .nil => return "nil",
         .bool => return if (a.i != 0) "true" else "false",
-        .int => return std.fmt.allocPrint(scratch, "{d}", .{a.i}),
+        .int => return scratch.print("{d}", .{a.i}),
         .float => {
             var buf: [text.NUMBER_TEXT_MAX]u8 = undefined;
             return scratch.dupe(u8, text.float_text(&buf, a.f));
@@ -106,22 +106,22 @@ pub fn regex_escape(s: []const u8) ?[]const u8 {
 /// The regex-escape guard's error: prefix is "string.NAME: ".
 pub fn regex_escape_text(scratch: Allocator, prefix: []const u8, esc: []const u8) Allocator.Error![]const u8 {
     const name = prefix[7 .. prefix.len - 2];
-    return std.fmt.allocPrint(scratch, "{s}the pattern has {s}, a regex escape: Lua patterns write %{s} (%f[%w] for a word edge) and re.{s} takes regex; a literal backslash is %\\", .{ prefix, esc, esc[1..], name });
+    return scratch.print("{s}the pattern has {s}, a regex escape: Lua patterns write %{s} (%f[%w] for a word edge) and re.{s} takes regex; a literal backslash is %\\", .{ prefix, esc, esc[1..], name });
 }
 
 pub fn size_text(scratch: Allocator, n: usize) Allocator.Error![]const u8 {
-    if (n < MIB) return std.fmt.allocPrint(scratch, "{d} bytes", .{n});
+    if (n < MIB) return scratch.print("{d} bytes", .{n});
     const f: f64 = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(MIB));
-    return std.fmt.allocPrint(scratch, "{d:.1} MiB", .{f});
+    return scratch.print("{d:.1} MiB", .{f});
 }
 
 pub fn parts_hint(scratch: Allocator, n: usize) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(scratch, "s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)", .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB });
+    return scratch.print("s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)", .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB });
 }
 
 /// The error of a pattern call over CALL_BYTES_MAX.
 pub fn too_long_text(scratch: Allocator, prefix: []const u8, n: usize) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(scratch, "{s}the text is {s}, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end; a file: for l in lines(path) do ... end) or on parts: {s}", .{ prefix, try size_text(scratch, n), try parts_hint(scratch, n) });
+    return scratch.print("{s}the text is {s}, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end; a file: for l in lines(path) do ... end) or on parts: {s}", .{ prefix, try size_text(scratch, n), try parts_hint(scratch, n) });
 }
 
 /// find: the positions of the first match, then its captures; match: the captures (the whole
@@ -135,7 +135,7 @@ fn regex_call(scratch: Allocator, prefix: []const u8, lua: bool, is_match: bool,
         if (regex_escape(p.s)) |esc| return .{ .err = try regex_escape_text(scratch, prefix, esc), .at_caller = true };
     }
     if (!text_like(s) or !text_like(p)) {
-        return .{ .err = try std.fmt.allocPrint(scratch, "{s}subject and pattern must be strings, got {s} and {s}", .{ prefix, arg_type(s), arg_type(p) }), .at_caller = true };
+        return .{ .err = try scratch.print("{s}subject and pattern must be strings, got {s} and {s}", .{ prefix, arg_type(s), arg_type(p) }), .at_caller = true };
     }
     if (flags.kind != .nil and flags.kind != .string) {
         return .{ .err = try std.mem.concat(scratch, u8, &.{ prefix, "flags must be a string of i (ignore case), m (per line), x (ignore spaces)" }), .at_caller = true };
@@ -203,11 +203,11 @@ fn sub_text(s: []const u8, a: i64, b: i64) []const u8 {
 /// there (Lua's fail).
 fn plain_find(scratch: Allocator, s: PatternArg, needle: PatternArg, init: PatternArg) Allocator.Error!Called {
     if (!text_like(s) or !text_like(needle)) {
-        return .{ .err = try std.fmt.allocPrint(scratch, "string.find(s, needle, init, true): s and needle must be strings, got {s} and {s}", .{ arg_type(s), arg_type(needle) }) };
+        return .{ .err = try scratch.print("string.find(s, needle, init, true): s and needle must be strings, got {s} and {s}", .{ arg_type(s), arg_type(needle) }) };
     }
     const str_s = try arg_text(scratch, s);
     const nd = try arg_text(scratch, needle);
-    if (nd.len > MIB) return .{ .err = try std.fmt.allocPrint(scratch, "string.find: the text to find is {s}, over 1 MiB", .{try size_text(scratch, nd.len)}) };
+    if (nd.len > MIB) return .{ .err = try scratch.print("string.find: the text to find is {s}, over 1 MiB", .{try size_text(scratch, nd.len)}) };
     var start: i64 = 1;
     switch (init.kind) {
         .nil => {},

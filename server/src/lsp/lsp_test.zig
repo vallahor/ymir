@@ -59,7 +59,7 @@ const Fixture = struct {
         fixture.workspace = try std.fs.path.join(arena, &.{ base, "ws" });
         // The build gives a path relative to the build root; the servers start in the workspace.
         const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(io, FAKE_LSP, arena), .{});
-        fixture.table = try languages.merge(arena, &.{try std.fmt.allocPrint(arena,
+        fixture.table = try languages.merge(arena, &.{try arena.print(
             \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","markers":["fake.json"],"command":[{f},"serve"],"init":{{"probe":7}}}}}},
             \\ {{"id":"fake-crash","extensions":[".fkc"],"lsp":{{"id":"fake-crash","command":[{f},"crash"]}}}},
             \\ {{"id":"fake-hang","extensions":[".fkh"],"lsp":{{"id":"fake-hang","command":[{f},"hang"]}}}},

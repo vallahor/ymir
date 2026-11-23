@@ -747,7 +747,7 @@ fn find_callers(arena: Allocator, context: *const files.Context, finder: Finder,
     const walked = try files.walk(arena, context.io, context.root);
     var found: Callers = .{ .list = &.{}, .calls = 0, .candidates = 0, .searched = 0, .partial = false };
     if (walked.truncated) {
-        found.failure = try std.fmt.allocPrint(arena, "incomplete candidate search: the walk stopped at {d} files; narrow the path or symbols", .{files.WALK_FILES_MAX});
+        found.failure = try arena.print("incomplete candidate search: the walk stopped at {d} files; narrow the path or symbols", .{files.WALK_FILES_MAX});
         return found;
     }
     var list: std.ArrayList(Caller) = .empty;
@@ -893,9 +893,9 @@ pub fn enclosing(arena: Allocator, defs: FileDefs, line: u32) Allocator.Error!?E
     const qualified = name.written();
     const text = signature(defs.lines, entry.first);
     const suffix = if (text.len > 0 and !std.mem.eql(u8, text, qualified))
-        try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}: {s}]", .{ qualified, entry.first, entry.last, text })
+        try arena.print("  [in {s} {d}-{d}: {s}]", .{ qualified, entry.first, entry.last, text })
     else
-        try std.fmt.allocPrint(arena, "  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
+        try arena.print("  [in {s} {d}-{d}]", .{ qualified, entry.first, entry.last });
     return .{ .suffix = suffix, .def = .{ .name = qualified, .kind = entry.kind, .first = entry.first, .last = entry.last, .signature = try arena.dupe(u8, text) } };
 }
 
@@ -1044,7 +1044,7 @@ test "read defs: outline=true on a folder groups the definitions per file" {
     // finder does not read.
     for (0..22) |index| {
         var path_buffer: [32]u8 = undefined;
-        try fixture.put(try std.fmt.bufPrint(&path_buffer, "src/d{d:0>2}.zig", .{index}), "fn d() void {}\n");
+        try fixture.put(try std.mem.print(&path_buffer, "src/d{d:0>2}.zig", .{index}), "fn d() void {}\n");
     }
     try fixture.put("src/notes.bin", "x\n");
     const capped = try fixture.call(files.read, "{\"path\":\"src\",\"outline\":true}", false);
@@ -1132,7 +1132,7 @@ test "read defs: callers=true follows the doc formats for the top level, no call
     // More than 200 files hold the name: the first 200 are searched, and the partial line says so.
     for (0..CANDIDATES_MAX) |index| {
         var path_buffer: [32]u8 = undefined;
-        try fixture.put(try std.fmt.bufPrint(&path_buffer, "many/{d:0>4}.zig", .{index}), "fn w() void {\n    caller();\n}\n");
+        try fixture.put(try std.mem.print(&path_buffer, "many/{d:0>4}.zig", .{index}), "fn w() void {\n    caller();\n}\n");
     }
     const partial = try fixture.call(files.read, "{\"path\":\"src/b.zig\",\"symbol\":\"caller\",\"callers\":true}", false);
     try testing.expect(std.mem.find(u8, partial.text, "caller search partial: 200 of 202 candidate files support call references; candidate/reference limits or missing call captures can hide callers; outlines alone cannot prove callers absent; use a configured LSP for semantic navigation\n") != null);

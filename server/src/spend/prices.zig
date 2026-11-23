@@ -75,9 +75,9 @@ pub const HttpSource = struct {
         var body: std.Io.Writer = .fixed(try arena.alloc(u8, bytes_max));
         const result = http.client.fetch(.{ .location = .{ .url = url }, .response_writer = &body }) catch |err| switch (err) {
             error.WriteFailed => return .{ .failure = "the price list is too large" },
-            else => return .{ .failure = try std.fmt.allocPrint(arena, "cannot fetch the price list: {t}", .{err}) },
+            else => return .{ .failure = try arena.print("cannot fetch the price list: {t}", .{err}) },
         };
-        if (result.status != .ok) return .{ .failure = try std.fmt.allocPrint(arena, "the price list answered HTTP {d}", .{@backingInt(result.status)}) };
+        if (result.status != .ok) return .{ .failure = try arena.print("the price list answered HTTP {d}", .{@backingInt(result.status)}) };
         return .{ .data = body.buffered() };
     }
 };

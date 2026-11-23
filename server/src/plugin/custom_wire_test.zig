@@ -110,7 +110,7 @@ fn register_text(runtime: Runtime, config: []const u8) ![]u8 {
     const outcome = try fixture.plugin().invoke(arena, "register", "{}");
     const parsed = try descriptor.parse_batch(arena, outcome.text);
     const provider = parsed.descriptors[0].provider;
-    return std.fmt.allocPrint(testing.allocator, "{s} {t} {t} {s} {s}", .{ provider.id, provider.wire, provider.framing, provider.base, provider.models[0].id });
+    return testing.allocator.print("{s} {t} {t} {s} {s}", .{ provider.id, provider.wire, provider.framing, provider.base, provider.models[0].id });
 }
 
 fn expect_register(runtime: Runtime) !void {
@@ -136,8 +136,8 @@ fn request_text(runtime: Runtime, input: custom_wire.Normalized) ![]u8 {
     defer fixture.deinit();
     const arena = fixture.arena.allocator();
     return switch (try custom_wire.request(arena, fixture.plugin(), "custom-wire", .{ .normalized = input })) {
-        .request => |request| std.fmt.allocPrint(testing.allocator, "{s} {s}: {s}", .{ request.url, request.headers[1].name, request.headers[1].value }),
-        .failed => |why| std.fmt.allocPrint(testing.allocator, "failed: {s}", .{why}),
+        .request => |request| testing.allocator.print("{s} {s}: {s}", .{ request.url, request.headers[1].name, request.headers[1].value }),
+        .failed => |why| testing.allocator.print("failed: {s}", .{why}),
     };
 }
 
@@ -253,8 +253,8 @@ const BUILT: custom_wire.Built = .{ .url = "https://api/v1/messages", .headers =
 fn fake_request_text(arena: Allocator, output: []const u8, input: custom_wire.RequestInput) ![]const u8 {
     var fake: FakeRequest = .{ .output = output };
     return switch (try custom_wire.request(arena, fake.plugin(), "p", input)) {
-        .request => |request| std.fmt.allocPrint(arena, "{s} {s}: {s} {s}", .{ request.url, request.headers[0].name, request.headers[0].value, request.body }),
-        .failed => |why| std.fmt.allocPrint(arena, "failed: {s}", .{why}),
+        .request => |request| arena.print("{s} {s}: {s} {s}", .{ request.url, request.headers[0].name, request.headers[0].value, request.body }),
+        .failed => |why| arena.print("failed: {s}", .{why}),
     };
 }
 

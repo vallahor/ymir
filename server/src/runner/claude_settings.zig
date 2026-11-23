@@ -144,7 +144,7 @@ fn rule_entries(scratch: std.mem.Allocator, policy: *const Policy, rule: *const 
                 // `//<path>` is an absolute path in Claude's rules.
                 if (glob.text.len == 0 or glob.text[0] != '/') continue;
                 if (std.mem.findAny(u8, glob.text, GLOB_SYNTAX) != null) continue;
-                try out.append(scratch, try std.fmt.allocPrint(scratch, "{s}(/{s})", .{ tool, glob.text }));
+                try out.append(scratch, try scratch.print("{s}(/{s})", .{ tool, glob.text }));
             }
         },
         .net, .git, .signal, .secret, .spawn, .msg, .plan, .mcp => {},
@@ -182,7 +182,7 @@ pub fn bash_entries(scratch: std.mem.Allocator, pattern: []const u8, out: *std.A
         commands = next;
     }
     for (commands.items) |command| {
-        try out.append(scratch, try std.fmt.allocPrint(scratch, "Bash({s}{s})", .{ command, if (star) ":*" else "" }));
+        try out.append(scratch, try scratch.print("Bash({s}{s})", .{ command, if (star) ":*" else "" }));
     }
 }
 

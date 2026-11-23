@@ -183,8 +183,8 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
             const id = statement.column_int(0);
             mark.entry = id;
             mark.entry_created = statement.column_int(8);
-            const unit = try std.fmt.allocPrint(row, "{d}", .{id});
-            const stamp = try std.fmt.allocPrint(row, "{d}", .{mark.entry_created});
+            const unit = try row.print("{d}", .{id});
+            const stamp = try row.print("{d}", .{mark.entry_created});
             if (try indexed(row, index, .plans, unit, stamp)) continue;
             if (!try filter.same(statement.column_text(7))) continue;
             const plan = statement.column_int(1);
@@ -195,8 +195,8 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
                 .approve => " approve",
                 .changes => " changes",
             };
-            const title = try std.fmt.allocPrint(row, "{s}: step {d} {t}{s}", .{ statement.column_text(6), n, kind, verdict });
-            const path = try std.fmt.allocPrint(row, "plan {d} step {d} entry {d}", .{ plan, n, id });
+            const title = try row.print("{s}: step {d} {t}{s}", .{ statement.column_text(6), n, kind, verdict });
+            const path = try row.print("plan {d} step {d} entry {d}", .{ plan, n, id });
             const docs = try search.chunk_lines(row, statement.column_text(5), path, title, search.CHUNK_LINES);
             try search.unit_put(gpa, index, .plans, unit, stamp, docs);
             synced.written += 1;
@@ -221,20 +221,20 @@ pub fn sync_plans(gpa: Allocator, index: Index, planner_db: Db, filter: *Project
             mark.decision = id;
             mark.decision_created = statement.column_int(10);
         }
-        const unit = try std.fmt.allocPrint(row, "d{d}", .{id});
-        const stamp = try std.fmt.allocPrint(row, "{d}", .{updated});
+        const unit = try row.print("d{d}", .{id});
+        const stamp = try row.print("{d}", .{updated});
         if (try indexed(row, index, .plans, unit, stamp)) continue;
         if (!try filter.same(statement.column_text(9))) continue;
         const plan = statement.column_int(1);
         const n = statement.column_int(2);
         const what = statement.column_text(3);
-        const title = try std.fmt.allocPrint(row, "{s}: decision D{d}: {s}", .{ statement.column_text(8), id, what });
+        const title = try row.print("{s}: decision D{d}: {s}", .{ statement.column_text(8), id, what });
         const path = if (n > 0)
-            try std.fmt.allocPrint(row, "plan {d} step {d} decision {d}", .{ plan, n, id })
+            try row.print("plan {d} step {d} decision {d}", .{ plan, n, id })
         else
-            try std.fmt.allocPrint(row, "plan {d} decision {d}", .{ plan, id });
+            try row.print("plan {d} decision {d}", .{ plan, id });
         const result = statement.column_text(6);
-        const body = try std.fmt.allocPrint(row, "{s}\nwhy: {s}\nevidence: {s}\nresult: {s}", .{
+        const body = try row.print("{s}\nwhy: {s}\nevidence: {s}\nresult: {s}", .{
             what,
             statement.column_text(4),
             statement.column_text(5),
@@ -281,7 +281,7 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
                 at_ids.clearRetainingCapacity();
             }
             if (at_ids.items.len < MARK_IDS_MAX) at_ids.appendAssumeCapacity(id);
-            const stamp = try std.fmt.allocPrint(arena, "{d}", .{ended});
+            const stamp = try arena.print("{d}", .{ended});
             if (try indexed(arena, index, .reports, id, stamp)) continue;
             try due.append(arena, .{ .id = id, .stamp = stamp });
         }
@@ -298,8 +298,8 @@ pub fn sync_reports(gpa: Allocator, index: Index) Error!Synced {
         try statement.bind_text(1, run.id);
         if (!try statement.step()) continue;
         const answer = try row.dupe(u8, statement.column_text(0));
-        const title = try std.fmt.allocPrint(row, "report {s}: {s}", .{ run.id, task_line(statement.column_text(1)) });
-        const path = try std.fmt.allocPrint(row, "run {s}", .{run.id});
+        const title = try row.print("report {s}: {s}", .{ run.id, task_line(statement.column_text(1)) });
+        const path = try row.print("run {s}", .{run.id});
         // The statement stays open no longer than the read: reset before the write.
         statement.reset();
         try search.unit_put(gpa, index, .reports, run.id, run.stamp, try search.chunk_lines(row, answer, path, title, search.CHUNK_LINES));
@@ -341,7 +341,7 @@ test "search sources: the entries and decisions of this project's plans are inde
     var plans = try open(.planner);
     defer plans.close();
     const index = try search.prepare(testing.allocator, db);
-    const insert_plans = try std.fmt.allocPrintSentinel(testing.allocator,
+    const insert_plans = try testing.allocator.printSentinel(
         \\INSERT INTO plan (id, cwd, title, created, updated) VALUES (1, '{s}', 'Index plan', 1, 1), (2, '/no/such/folder', 'Other', 1, 1);
         \\INSERT INTO entry (plan, n, kind, verdict, body, author, created) VALUES (1, 2, 2, 1, 'the quokka review', 'w', 1), (2, 1, 0, 0, 'quokka elsewhere', 'w', 1);
         \\INSERT INTO decision (plan, n, what, why, evidence, author, created, updated) VALUES (1, 0, 'Use quokkas', 'they help', 'a test', 'w', 1, 5);
@@ -399,7 +399,7 @@ test "search sources: another planner.db is scanned whole" {
     const index = try search.prepare(testing.allocator, db);
     var filter: ProjectFilter = .init(testing.allocator, testing.io, resolved.id);
     defer filter.deinit();
-    const insert = try std.fmt.allocPrintSentinel(testing.allocator,
+    const insert = try testing.allocator.printSentinel(
         \\INSERT INTO plan (id, cwd, title, created, updated) VALUES (1, '{s}', 'Index plan', 1, 1);
         \\INSERT INTO entry (plan, n, kind, verdict, body, author, created) VALUES (1, 1, 0, 0, 'the quokka task', 'w', 1);
     , .{folder}, 0);

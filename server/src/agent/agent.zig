@@ -381,7 +381,7 @@ pub fn nested_patches(
             else => NestedArguments{},
         };
         const record: NestedRecord = .{
-            .id = try std.fmt.allocPrint(arena, "{s}/{d}", .{ call_id, call.number }),
+            .id = try arena.print("{s}/{d}", .{ call_id, call.number }),
             .name = call.name,
             .status = if (call.failed) .@"error" else .ok,
             .arguments = arguments,
@@ -403,7 +403,7 @@ pub fn nested_patches(
     if (shown + omitted == 0) return "";
     const complete = if (omitted == 0) "true" else "false";
     const format = "{{\"calls\":[{s}],\"complete\":{s},\"omitted\":{d}}}";
-    return std.fmt.allocPrint(arena, format, .{ records.items, complete, omitted });
+    return arena.print(format, .{ records.items, complete, omitted });
 }
 
 pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
@@ -516,7 +516,7 @@ fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
             error.OutOfMemory => return error.OutOfMemory,
             error.LogFailed => "the history could not be read from session.db",
             error.TooLarge => "the history in session.db is too large to load",
-            error.BadRow => std.fmt.bufPrint(
+            error.BadRow => std.mem.print(
                 &why_buffer,
                 "the history row {d} in session.db is not valid: {s}",
                 .{ bad_row.n, bad_row.problem.describe() },
@@ -851,7 +851,7 @@ fn save_fold(native: *Native, keep: usize) error{OutOfMemory}!void {
     const stored = append(native.log.context, at_ms, note_rows[0], 0);
     native.note_row(stored);
     const n = stored orelse transcript.KEEP_NONE;
-    std.mem.copyForwards(i64, rows[1..], rows[keep..]);
+    @memmove(rows[1..][0 .. rows.len - keep], rows[keep..]);
     rows[0] = n;
     native.message_rows.shrinkRetainingCapacity(messages.len);
     native.saved_messages = @intCast(messages.len);
@@ -1041,7 +1041,7 @@ fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
 }
 
 fn pin_key(native: *const Native, buffer: []u8) []const u8 {
-    return std.fmt.bufPrint(buffer, "prefix_pin:{s}", .{native.config.session}) catch "prefix_pin:";
+    return std.mem.print(buffer, "prefix_pin:{s}", .{native.config.session}) catch "prefix_pin:";
 }
 
 /// The prefix this request sends: the pin, or a fresh prefix the pin adopts.
@@ -1245,7 +1245,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     if (outcome) |result| {
         if (result.failed and failure == null) failure = "the provider call failed";
     } else |err| {
-        failure = try std.fmt.allocPrint(arena, "the provider call failed: {t}", .{err});
+        failure = try arena.print("the provider call failed: {t}", .{err});
     }
     if (failure) |text| {
         call.set_error(text);
@@ -1722,7 +1722,7 @@ const ScriptCalls = struct {
     fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
         const calls: *ScriptCalls = @ptrCast(@alignCast(context));
         var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
-        const id = std.fmt.bufPrint(
+        const id = std.mem.print(
             &id_buffer,
             "{s}/{d}",
             .{ calls.parent, number },
@@ -1746,7 +1746,7 @@ const ScriptCalls = struct {
         const calls: *ScriptCalls = @ptrCast(@alignCast(context));
         const native = calls.native;
         var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
-        const id = std.fmt.bufPrint(
+        const id = std.mem.print(
             &id_buffer,
             "{s}/{d}",
             .{ calls.parent, number },
@@ -1844,8 +1844,7 @@ fn result_notes(
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
     if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
-        slot.result = .{ .text = try std.fmt.allocPrint(
-            arena,
+        slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
             .{ slot.call.name, slot.call.name },
         ), .is_error = true };

@@ -171,10 +171,10 @@ pub const SeedFileError = error{ TooLong, Unwritable };
 pub fn write_seed_file(io: std.Io, buffer: *[SEED_PATH_BYTES_MAX]u8, state_root: []const u8, folder_id: Id, bytes: []const u8) SeedFileError![]const u8 {
     std.debug.assert(state_root.len > 0);
     const separator = std.fs.path.sep;
-    const path = std.fmt.bufPrint(buffer, "{s}{c}" ++ FOLDER ++ "{c}" ++ FOLDER_PREFIX ++ "{s}{c}" ++ FILE, .{ state_root, separator, separator, &folder_id, separator }) catch return error.TooLong;
+    const path = std.mem.print(buffer, "{s}{c}" ++ FOLDER ++ "{c}" ++ FOLDER_PREFIX ++ "{s}{c}" ++ FILE, .{ state_root, separator, separator, &folder_id, separator }) catch return error.TooLong;
     const folder = std.fs.path.dirname(path).?;
     var pending_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
-    const pending = std.fmt.bufPrint(&pending_buffer, "{s}{c}" ++ PENDING_FILE, .{ folder, separator }) catch return error.TooLong;
+    const pending = std.mem.print(&pending_buffer, "{s}{c}" ++ PENDING_FILE, .{ folder, separator }) catch return error.TooLong;
     const cwd = std.Io.Dir.cwd();
     cwd.createDirPath(io, std.fs.path.dirname(folder).?) catch return error.Unwritable;
     cwd.createDir(io, folder, FOLDER_PERMISSIONS) catch return error.Unwritable;
@@ -422,13 +422,13 @@ test "oracle seed: the seed file's lines are the session line, one line per mess
     try testing.expectEqualStrings("{\"type\":\"session\",\"oracleSeedVersion\":1,\"source\":\"s_main\",\"generation\":3,\"id\":\"00000000-0000-4000-8000-000000000000\",\"cacheKey\":\"s_main\"}", lines.next().?);
     // One message line per row of the capture, in order; the row after the capture is not in it.
     const first = lines.next().?;
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{{\"type\":\"message\",\"message\":{s}}}", .{rows[0].data}), first);
+    try testing.expectEqualStrings(try arena.print("{{\"type\":\"message\",\"message\":{s}}}", .{rows[0].data}), first);
     try testing.expect(std.mem.find(u8, first, "which db?") != null);
     try testing.expect(std.mem.find(u8, lines.next().?, "project.db") != null);
     // The end: the count and the FNV-1a 64 hash of all the bytes before the end line.
     const end = lines.next().?;
     const before = out.written()[0 .. out.written().len - end.len - 1];
-    const expected = try std.fmt.allocPrint(arena, "{{\"type\":\"oracleSeedEnd\",\"count\":2,\"checksum\":\"{x:0>16}\"}}", .{std.hash.Fnv1a_64.hash(before)});
+    const expected = try arena.print("{{\"type\":\"oracleSeedEnd\",\"count\":2,\"checksum\":\"{x:0>16}\"}}", .{std.hash.Fnv1a_64.hash(before)});
     try testing.expectEqualStrings(expected, end);
     // The file ends with a newline.
     try testing.expectEqualStrings("", lines.next().?);
@@ -439,7 +439,7 @@ test "oracle seed: the seed file is <state root>/oracle/.oracle-<uuid>/context.j
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
-    const root = try std.fmt.bufPrint(&root_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const root = try std.mem.print(&root_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const folder_id = comptime capture_id(@splat(0x11));
     var path_buffer: [SEED_PATH_BYTES_MAX]u8 = undefined;
     const path = try write_seed_file(testing.io, &path_buffer, root, folder_id, "seed text\n");

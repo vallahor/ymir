@@ -418,7 +418,7 @@ fn rule_verdict(rule: *const Rule) Verdict {
 /// `<root>/**`; empty when the root is empty.
 fn set_glob(arena: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![]const u8 {
     if (root.len == 0) return "";
-    return std.fmt.allocPrint(arena, "{s}/**", .{trim_separator(root)});
+    return arena.print("{s}/**", .{trim_separator(root)});
 }
 
 fn trim_separator(path: []const u8) []const u8 {
@@ -561,14 +561,14 @@ const Builder = struct {
             builder.escalations.shrinkRetainingCapacity(escalations_start);
             const why = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.UnparsableRule => try std.fmt.allocPrint(builder.arena, "unparsable rule: {s}", .{diagnostics.rule}),
+                error.UnparsableRule => try builder.arena.print("unparsable rule: {s}", .{diagnostics.rule}),
                 else => |e| parse_failure_text(e),
             };
             builder.rules.shrinkRetainingCapacity(start);
             builder.closed.insert(layer_id);
-            const message = try std.fmt.allocPrint(builder.arena, "{s}: {s}", .{ action.layer_name(layer_id), why });
+            const message = try builder.arena.print("{s}: {s}", .{ action.layer_name(layer_id), why });
             try builder.errors.append(builder.arena, message);
-            const closed_why = try std.fmt.allocPrint(builder.arena, "the {s} policy does not parse, so it denies every action ({s})", .{ action.layer_name(layer_id), why });
+            const closed_why = try builder.arena.print("the {s} policy does not parse, so it denies every action ({s})", .{ action.layer_name(layer_id), why });
             for (std.enums.values(Kind)) |kind| {
                 const pattern = if (action.is_file(kind)) "**" else "*";
                 try builder.add(layer_id, .deny, .{ .kind = kind, .pattern = pattern }, closed_why);
@@ -661,7 +661,7 @@ const Builder = struct {
             .why = try arena.dupe(u8, why),
             .layer = layer_id,
         };
-        rule.text = try std.fmt.allocPrint(arena, "{s} {s} {s}", .{
+        rule.text = try arena.print("{s} {s} {s}", .{
             action.DECISION_WORDS.get(decision),
             action.kind_word(target.kind),
             rule.pattern,

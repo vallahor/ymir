@@ -252,7 +252,7 @@ const testing = std.testing;
 fn socket_path(io: Io, buffer: *[48]u8) []const u8 {
     var bytes: [8]u8 = undefined;
     io.random(&bytes);
-    return std.fmt.bufPrint(buffer, "/tmp/ymir-relay-{s}.sock", .{std.fmt.bytesToHex(bytes, .lower)}) catch unreachable;
+    return std.mem.print(buffer, "/tmp/ymir-relay-{s}.sock", .{std.fmt.bytesToHex(bytes, .lower)}) catch unreachable;
 }
 
 /// Answers each line with `<tag> <line>` on `count` connections, as a stand-in for the proxy.
@@ -339,13 +339,13 @@ test "sandbox relay: a port that does not open gives the warning; the command st
     defer busy.deinit(io);
     const port = busy.socket.address.getPort();
     var listen_buffer: [16]u8 = undefined;
-    const listen = try std.fmt.bufPrint(&listen_buffer, "{d},{d}", .{ port, port });
+    const listen = try std.mem.print(&listen_buffer, "{d},{d}", .{ port, port });
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     const code = try run(io, &.{ "--socket", "/tmp/ymir-relay-unused.sock", "--listen", listen, "--", "/bin/sh", "-c", "exit 3" }, &out.writer);
     try testing.expectEqual(@as(u8, 3), code);
     var expected_buffer: [64]u8 = undefined;
-    try testing.expect(std.mem.find(u8, out.written(), try std.fmt.bufPrint(&expected_buffer, "could not open 127.0.0.1:{d} (", .{port})) != null);
+    try testing.expect(std.mem.find(u8, out.written(), try std.mem.print(&expected_buffer, "could not open 127.0.0.1:{d} (", .{port})) != null);
     try testing.expect(std.mem.find(u8, out.written(), "the allowlist network is closed") != null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "\n"));
     // A bad usage starts nothing.

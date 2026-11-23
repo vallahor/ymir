@@ -82,7 +82,7 @@ pub const Workspace = struct {
         const walked = try harness_files.walk(arena, workspace.io, full);
         const paths = try arena.alloc([]const u8, walked.files.items.len);
         const base = std.mem.trimEnd(u8, path, "/");
-        for (walked.files.items, paths) |name, *joined| joined.* = try std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name });
+        for (walked.files.items, paths) |name, *joined| joined.* = try arena.print("{s}/{s}", .{ base, name });
         return .{ .paths = paths, .truncated = walked.truncated };
     }
 
@@ -210,8 +210,7 @@ pub fn call_start(
         t.files_io.display(t.files_io.context, path),
     ) else "";
     if (t.inner == 0) {
-        op.label = if (shown.len > 0) try std.fmt.allocPrint(
-            arena,
+        op.label = if (shown.len > 0) try arena.print(
             "{s} {s}",
             .{ name, shown },
         ) else try arena.dupe(u8, name);
@@ -346,8 +345,7 @@ pub fn text(t: *Trace, arena: Allocator, ending: Ending) Allocator.Error![]const
         if (op.verify and op.done and (last == null or op.seq > last.?.seq)) last = op;
     }
     if (last) |v| {
-        shown.verified = try std.fmt.allocPrint(
-            arena,
+        shown.verified = try arena.print(
             "{s} (line {d}) {s}",
             .{ v.label, v.at.line, if (v.failed) "failed" else "ok" },
         );

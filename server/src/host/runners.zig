@@ -738,7 +738,7 @@ pub fn answer(h: *Host, ref: Ref, key: []const u8, list: []const Member) void {
     const entry = h.asks.getPtr(n) orelse return;
     const client_entry = h.client(ref) orelse return;
     var id_buffer: [32]u8 = undefined;
-    const id_text = std.fmt.bufPrint(&id_buffer, "\"h{d}\"", .{n}) catch return;
+    const id_text = std.mem.print(&id_buffer, "\"h{d}\"", .{n}) catch return;
     if (@backingInt(client_entry.level) < @backingInt(host.Level.drive)) {
         host.reply_forbidden(h, ref, id_text, .drive);
         return;
@@ -939,9 +939,9 @@ fn exit_of(h: *Host, slot: u32, known_wanted: bool) ExitText {
     }
     const text = if (known)
         // The buffer holds the longest text (EXIT_TEXT_BYTES).
-        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}", .{ code, signal }) catch unreachable
+        std.mem.print(&out.buffer, ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}", .{ code, signal }) catch unreachable
     else
-        std.fmt.bufPrint(&out.buffer, ",\"x-ymir/exit\":{{}}", .{}) catch unreachable;
+        std.mem.print(&out.buffer, ",\"x-ymir/exit\":{{}}", .{}) catch unreachable;
     out.len = text.len;
     return out;
 }
@@ -1025,7 +1025,7 @@ pub fn on_timer(h: *Host, slot: u32, gen: u32, part: u4) void {
             if (entry.has_process) entry.child.kill();
             var text_buffer: [96]u8 = undefined;
             var duration_buffer: [DURATION_BYTES]u8 = undefined;
-            const text = std.fmt.bufPrint(&text_buffer, "the session runner did not start in {s}", .{duration(&duration_buffer, h.config.ready_timeout_ns)}) catch "the session runner did not start";
+            const text = std.mem.print(&text_buffer, "the session runner did not start in {s}", .{duration(&duration_buffer, h.config.ready_timeout_ns)}) catch "the session runner did not start";
             gone(h, slot, text, false);
         },
         PART_EXIT_WAIT => {
@@ -1051,12 +1051,12 @@ const DURATION_BYTES = 32;
 /// A duration in the Go duration form: "1m0s", "5s", "200ms". Each form fits DURATION_BYTES.
 fn duration(buffer: *[DURATION_BYTES]u8, ns: u64) []const u8 {
     const ms = ns / std.time.ns_per_ms;
-    if (ms < 1000) return std.fmt.bufPrint(buffer, "{d}ms", .{ms}) catch unreachable;
+    if (ms < 1000) return std.mem.print(buffer, "{d}ms", .{ms}) catch unreachable;
     const seconds = ns / std.time.ns_per_s;
-    if (seconds < 60) return std.fmt.bufPrint(buffer, "{d}s", .{seconds}) catch unreachable;
+    if (seconds < 60) return std.mem.print(buffer, "{d}s", .{seconds}) catch unreachable;
     const minutes = seconds / 60;
-    if (minutes < 60) return std.fmt.bufPrint(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch unreachable;
-    return std.fmt.bufPrint(buffer, "{d}h{d}m{d}s", .{ minutes / 60, minutes % 60, seconds % 60 }) catch unreachable;
+    if (minutes < 60) return std.mem.print(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch unreachable;
+    return std.mem.print(buffer, "{d}h{d}m{d}s", .{ minutes / 60, minutes % 60, seconds % 60 }) catch unreachable;
 }
 
 pub fn arm_idle_check(h: *Host) void {
@@ -1204,7 +1204,7 @@ const OpenLogError = error{ NameTooLong, OpenFailed };
 fn open_log(dir: []const u8, session: []const u8) OpenLogError!?Fd {
     if (dir.len == 0) return null;
     var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
-    const path = std.fmt.bufPrintSentinel(&buffer, "{s}/runner-{s}.log", .{ dir, session }, 0) catch |err| switch (err) {
+    const path = std.mem.printSentinel(&buffer, "{s}/runner-{s}.log", .{ dir, session }, 0) catch |err| switch (err) {
         error.NoSpaceLeft => return error.NameTooLong,
     };
     const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));

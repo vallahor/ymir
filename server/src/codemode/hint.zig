@@ -84,21 +84,21 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
     if (has(msg, "unexpected symbol near '") or has(msg, "expected near '") or has(msg, "expected near <eof>")) {
         if (open_bracket(code, msg)) |open| {
             const close: u8 = if (open.bracket == '{') '}' else ')';
-            return std.fmt.allocPrint(arena, "the {c} that opens at line {d} ({s}{c}) is not closed before the error: close it with {c} (as in tools.edit{{path=p, oldText=[=[a]=], newText=[=[b]=]}}).", .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close });
+            return arena.print("the {c} that opens at line {d} ({s}{c}) is not closed before the error: close it with {c} (as in tools.edit{{path=p, oldText=[=[a]=], newText=[=[b]=]}}).", .{ open.bracket, line_at(code, open.at), open.before, open.bracket, close });
         }
     }
     // text(f(x)).text, text(f{...}).text: the statement's call closes, then a field of its result follows
     if (has(msg, "syntax error near")) {
         if (syntax_line(code, msg)) |named| {
             if (call_then_field(std.mem.trim(u8, named.text, " \t\r"))) {
-                return std.fmt.allocPrint(arena, "line {d}: a field of a call's result alone is no statement: put the field inside the call, text(f(x).text), not text(f(x)).text.", .{named.n});
+                return arena.print("line {d}: a field of a call's result alone is no statement: put the field inside the call, text(f(x).text), not text(f(x)).text.", .{named.n});
             }
         }
     }
     // x += 1: Lua has no compound assignment
     if (has(msg, "syntax error near") or has(msg, "unexpected symbol")) {
         for ([_][]const u8{ "+=", "-=", "*=", "/=", "..=" }) |op| {
-            if (has(code, op)) return std.fmt.allocPrint(arena, "Lua has no {s}: write x = x {s} y.", .{ op, op[0 .. op.len - 1] });
+            if (has(code, op)) return arena.print("Lua has no {s}: write x = x {s} y.", .{ op, op[0 .. op.len - 1] });
         }
     }
     if (has(msg, "unfinished long string")) {
@@ -114,7 +114,7 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
                 const e = lua_skip(code, i);
                 if (long_open(code, i)) |open| {
                     if (open.level == 0 and e < code.len and code[e] == ']' and line_at(code, e) == named.n) {
-                        return std.fmt.allocPrint(arena, "line {d}: [[...]] ends at the first ]]. If the final ] belongs to the pattern, use [=[...]=] so it stays inside the string.", .{named.n});
+                        return arena.print("line {d}: [[...]] ends at the first ]]. If the final ] belongs to the pattern, use [=[...]=] so it stays inside the string.", .{named.n});
                     }
                 }
                 i = @max(i + 1, e);
@@ -125,7 +125,7 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
     if (has(msg, "invalid long string delimiter") or has(msg, "'}' expected") or has(msg, "unfinished long string") or has(msg, "syntax error near")) {
         if (long_level(code)) |level| {
             const eq = try equals(arena, level + 1);
-            return std.fmt.allocPrint(arena, "a long string ends at the first closing bracket of its own level (]{s}]), so text that holds that bracket needs a higher level, one more = on both sides: [{s}[ ... ]{s}]. Check the commas between table fields too.", .{ eq[1..], eq, eq });
+            return arena.print("a long string ends at the first closing bracket of its own level (]{s}]), so text that holds that bracket needs a higher level, one more = on both sides: [{s}[ ... ]{s}]. Check the commas between table fields too.", .{ eq[1..], eq, eq });
         }
     }
     // [[%]]+)]]: the line closes its long string more often than it opens one
@@ -134,11 +134,11 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
             if (long_level(named.text)) |top| {
                 for (0..top + 1) |level| {
                     const eq = try equals(arena, level);
-                    const opens = std.mem.count(u8, named.text, try std.fmt.allocPrint(arena, "[{s}[", .{eq}));
-                    const closes = std.mem.count(u8, named.text, try std.fmt.allocPrint(arena, "]{s}]", .{eq}));
+                    const opens = std.mem.count(u8, named.text, try arena.print("[{s}[", .{eq}));
+                    const closes = std.mem.count(u8, named.text, try arena.print("]{s}]", .{eq}));
                     if (opens > 0 and closes > opens) {
                         const up = try equals(arena, level + 1);
-                        return std.fmt.allocPrint(arena, "line {d}: the long string ends at its first ]{s}], which its own text holds: use [{s}[ ... ]{s}].", .{ named.n, eq, up, up });
+                        return arena.print("line {d}: the long string ends at its first ]{s}], which its own text holds: use [{s}[ ... ]{s}].", .{ named.n, eq, up, up });
                     }
                 }
             }
@@ -148,7 +148,7 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
     if (has(msg, "unexpected symbol near '='")) {
         if (syntax_line(code, msg)) |named| {
             if (std.mem.startsWith(u8, std.mem.trim(u8, named.text, " \t\r"), "local ") and has(named.text, ",")) {
-                return std.fmt.allocPrint(arena, "line {d}: one local takes the names, then the values: local a, b = x, y (or one local per line).", .{named.n});
+                return arena.print("line {d}: one local takes the names, then the values: local a, b = x, y (or one local per line).", .{named.n});
             }
         }
     }
@@ -161,7 +161,7 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
         if (syntax_line(code, msg)) |named| {
             const opens = std.mem.count(u8, named.text, "(");
             const closes = std.mem.count(u8, named.text, ")");
-            if (closes > opens) return std.fmt.allocPrint(arena, "line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).", .{ named.n, closes - opens });
+            if (closes > opens) return arena.print("line {d} has {d} ')' more than '(': drop the extra ')' (each call closes once).", .{ named.n, closes - opens });
         }
     }
     // store(k, {1, 2, a = 3}), json.encode(t): JSON holds a list or named keys, and a list has no holes
@@ -195,8 +195,8 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
         return "the shell split an unquoted format string: quote it, as in --format='%h %s' (| ; & and spaces end a word).";
     }
     for ([_][]const u8{ "plan", "worker", "msg", "plan_create", "worker_start", "wait_workers", "step_done", "wait_mail" }) |t| {
-        if (has(msg, try std.fmt.allocPrint(arena, "{s}: command not found", .{t}))) {
-            return std.fmt.allocPrint(arena, "{s} is a script call, not a shell command: write it in Lua (tools.{s}{{...}} or the helper).", .{ t, t });
+        if (has(msg, try arena.print("{s}: command not found", .{t}))) {
+            return arena.print("{s} is a script call, not a shell command: write it in Lua (tools.{s}{{...}} or the helper).", .{ t, t });
         }
     }
     // read_all(l) for each line of tools.bash text reaches its last line, the facts line
@@ -207,12 +207,12 @@ pub fn hint_for(arena: Allocator, code: []const u8, msg: []const u8, known: []co
         // cmd > build/x.log 2>&1 failed: its "(no output)" is in the file
         if (has(msg, "(no output)")) {
             const logs = try redirect_paths(arena, code);
-            if (logs.len > 0) return std.fmt.allocPrint(arena, "the command sent its output to a file, so the error shows none: read why it failed with tail{{path={s}, n=30}} (or tail{{path=..., match=\"error\"}}).", .{logs});
+            if (logs.len > 0) return arena.print("the command sent its output to a file, so the error shows none: read why it failed with tail{{path={s}, n=30}} (or tail{{path=..., match=\"error\"}}).", .{logs});
         }
         if (has(code, "tools.bash") or has(code, "async.bash")) return "a non-zero exit is an error: end the command with || true, or use local ok, out = pcall(tools.bash, {command=...}).";
     }
     for ([_][]const u8{ "io", "os", "require" }) |g| {
-        if (has(msg, try std.fmt.allocPrint(arena, "(global '{s}')", .{g}))) return "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
+        if (has(msg, try arena.print("(global '{s}')", .{g}))) return "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
     }
     // tools.read{...}.lines: a text string's "lines" is string.lines, a function
     if (has(msg, "attempt to index a function value (field 'lines')") or has(msg, "attempt to index a nil value (field 'items')")) {
@@ -269,7 +269,7 @@ fn unknown_tool_hint(arena: Allocator, code: []const u8, name: []const u8, known
     if (std.mem.eql(u8, name, "lsp_references") and contains(known, "lsp")) {
         return "there is no tool \"lsp_references\"; use tools.lsp{action=\"references\", path=\"src/file.odin\", symbol=\"name\"}. Discover the source file first; path must not be a folder.";
     }
-    const written = has(code, try std.fmt.allocPrint(arena, "tools.{s}", .{name})) or has(code, try std.fmt.allocPrint(arena, "async.{s}", .{name}));
+    const written = has(code, try arena.print("tools.{s}", .{name})) or has(code, try arena.print("async.{s}", .{name}));
     if (!written) return null;
     var best: []const u8 = "";
     var best_distance: usize = std.math.maxInt(usize);
@@ -294,16 +294,16 @@ fn unknown_tool_hint(arena: Allocator, code: []const u8, name: []const u8, known
             best_distance = 0;
         }
     }
-    if (best_distance > name.len / 2) return try std.fmt.allocPrint(arena, "there is no tool \"{s}\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.", .{name});
-    if (contains(&HELPERS, best)) return try std.fmt.allocPrint(arena, "there is no tool \"{s}\"; the closest is the helper {s}: call {s}{{...}} without tools.", .{ name, best, best });
-    if (best.len > 0) return try std.fmt.allocPrint(arena, "there is no tool \"{s}\"; the closest is {s}: signature(\"{s}\") shows its arguments.", .{ name, best, best });
+    if (best_distance > name.len / 2) return try arena.print("there is no tool \"{s}\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.", .{name});
+    if (contains(&HELPERS, best)) return try arena.print("there is no tool \"{s}\"; the closest is the helper {s}: call {s}{{...}} without tools.", .{ name, best, best });
+    if (best.len > 0) return try arena.print("there is no tool \"{s}\"; the closest is {s}: signature(\"{s}\") shows its arguments.", .{ name, best, best });
     return null;
 }
 
 /// A called global that is nil: a tool called without `tools.`, a function of another language,
 /// or the closest helpers and tools.
 fn unknown_global_hint(arena: Allocator, name: []const u8, known: []const []const u8) Allocator.Error![]const u8 {
-    if (contains(known, name)) return std.fmt.allocPrint(arena, "{s} is a tool, not a helper: call tools.{s}{{...}}.", .{ name, name });
+    if (contains(known, name)) return arena.print("{s} is a tool, not a helper: call tools.{s}{{...}}.", .{ name, name });
     if (std.meta.stringToEnum(OtherGlobal, name)) |other| return switch (other) {
         .append, .push => "Lua has no append: table.insert(t, v) or t[#t + 1] = v.",
         .len => "Lua has no len: #t gives the length of a list or a string.",
@@ -328,8 +328,8 @@ fn unknown_global_hint(arena: Allocator, name: []const u8, known: []const []cons
             }
         }
     }
-    if (count > 0) return std.fmt.allocPrint(arena, "there is no {s}; the closest: {s}. signature(name) shows a call's fields.", .{ name, near.items });
-    return std.fmt.allocPrint(arena, "there is no {s}: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{ name, try std.mem.join(arena, ", ", &HELPERS) });
+    if (count > 0) return arena.print("there is no {s}; the closest: {s}. signature(name) shows a call's fields.", .{ name, near.items });
+    return arena.print("there is no {s}: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{ name, try std.mem.join(arena, ", ", &HELPERS) });
 }
 
 /// A line `for a, b in string.lines(...)`: two loop names where the iterator gives one.
@@ -563,7 +563,7 @@ pub fn long_unfinished(arena: Allocator, s: []const u8) Allocator.Error!?Unfinis
         if (is_comment) i += 2;
         if (long_open(s, i)) |open| {
             if (is_comment or ch == '[') {
-                const close = try std.fmt.allocPrint(arena, "]{s}]", .{try equals(arena, open.level)});
+                const close = try arena.print("]{s}]", .{try equals(arena, open.level)});
                 const e = std.mem.findPos(u8, s, open.body, close) orelse return .{ .open = i, .level = open.level, .body = open.body, .comment = is_comment };
                 i = e + close.len;
                 continue;
@@ -624,9 +624,9 @@ fn long_hint(arena: Allocator, code: []const u8) Allocator.Error![]const u8 {
     if (open.comment) return "";
     const eq = try equals(arena, open.level);
     if (long_slip(code, open.body, open.level)) |slip| {
-        return std.fmt.allocPrint(arena, "line {d}: {s} does not close the [{s}[ string of line {d}: close it with ]{s}] (the same number of = on both sides).", .{ line_at(code, slip.start), code[slip.start..slip.end], eq, line_at(code, open.open), eq });
+        return arena.print("line {d}: {s} does not close the [{s}[ string of line {d}: close it with ]{s}] (the same number of = on both sides).", .{ line_at(code, slip.start), code[slip.start..slip.end], eq, line_at(code, open.open), eq });
     }
-    return std.fmt.allocPrint(arena, "line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).", .{ line_at(code, open.open), eq, eq, eq, eq });
+    return arena.print("line {d} opens a [{s}[ long string that no ]{s}] closes, so the code ends inside it: end its text with ]{s}] (if the text holds ]{s}], use one more = on both sides).", .{ line_at(code, open.open), eq, eq, eq, eq });
 }
 
 /// The files a script's shell commands write their output to (> f, >> f, &> f), quoted and
@@ -649,7 +649,7 @@ fn redirect_paths(arena: Allocator, code: []const u8) Allocator.Error![]const u8
         if (path.len == 0 or std.mem.eql(u8, path, "/dev/null")) continue;
         if (!has(path, "/") and !has(path, ".")) continue;
         if (!(path[0] == '/' or path[0] == '.' or path[0] == '$' or std.ascii.isAlphabetic(path[0]))) continue;
-        const quoted = try std.fmt.allocPrint(arena, "\"{s}\"", .{path});
+        const quoted = try arena.print("\"{s}\"", .{path});
         if (has(out.items, quoted)) continue;
         if (n > 0) try out.appendSlice(arena, " or ");
         try out.appendSlice(arena, quoted);
@@ -738,7 +738,7 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const want = try std.fmt.allocPrint(arena, "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
+    const want = try arena.print("there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
     try testing.expectEqualStrings(want, try hint(arena, "zzzzzzzzzz()", "[string \"codemode\"]:1: attempt to call a nil value (global 'zzzzzzzzzz')"));
     // The built-ins first, then each helper of the table once.
     for ([_][]const u8{ "text", "print", "store", "load", "around" }, 0..) |name, i| try testing.expectEqualStrings(name, HELPERS[i]);
@@ -1018,7 +1018,7 @@ test "codemode hint: an unknown global with no near name lists the helpers" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const want = try std.fmt.allocPrint(arena, "there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
+    const want = try arena.print("there is no zzzzzzzzzz: the helpers are {s}; tools.NAME{{...}} calls a tool (ALL_TOOLS lists them).", .{try std.mem.join(arena, ", ", &HELPERS)});
     try expect_hint("zzzzzzzzzz()", global_msg("zzzzzzzzzz"), &KNOWN, want);
 }
 

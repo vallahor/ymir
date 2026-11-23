@@ -334,8 +334,7 @@ fn decide_locked(
     const policy_line = if (outcome.verdict.layer == .mode)
         ""
     else
-        try std.fmt.allocPrint(
-            arena,
+        try arena.print(
             "The {s} policy asks: {s}",
             .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule },
         );
@@ -500,7 +499,7 @@ fn up_of(scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, outcome: 
     for (outcome.actions, outcome.verdicts) |item, verdict| {
         if (verdict.decision != .ask) continue;
         if (actions.items.len >= approval.ACTIONS_MAX) break;
-        try actions.append(scratch, try std.fmt.allocPrint(scratch, "{s} {s}", .{ action.kind_word(item.kind), item.target }));
+        try actions.append(scratch, try scratch.print("{s} {s}", .{ action.kind_word(item.kind), item.target }));
     }
     return .{
         .body = .{ .call = tool_call.id, .tool = tool_call.name, .what = try what_of(scratch, tool_call.args), .actions = actions.items },
@@ -515,9 +514,9 @@ fn up_of(scratch: std.mem.Allocator, tool_call: agent_module.ToolCall, outcome: 
 fn up_text(arena: std.mem.Allocator, question: []const u8, got: approval.Reply) std.mem.Allocator.Error![]const u8 {
     const note = if (got.note.len > 0) got.note else "no reason given";
     return switch (got.answer) {
-        .timeout => std.fmt.allocPrint(arena, "Blocked: {s} Nobody answered in time, so the answer is deny.", .{question}),
-        .unattended => std.fmt.allocPrint(arena, "Blocked: {s} Nobody can answer ({s}), so the answer is deny.", .{ question, note }),
-        else => std.fmt.allocPrint(arena, "Blocked: {s} {s} denied it: {s}.", .{ question, got.by, note }),
+        .timeout => arena.print("Blocked: {s} Nobody answered in time, so the answer is deny.", .{question}),
+        .unattended => arena.print("Blocked: {s} Nobody can answer ({s}), so the answer is deny.", .{ question, note }),
+        else => arena.print("Blocked: {s} {s} denied it: {s}.", .{ question, got.by, note }),
     };
 }
 

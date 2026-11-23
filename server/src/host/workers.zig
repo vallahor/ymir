@@ -410,13 +410,13 @@ pub fn start_run(h: *Host, index: u32, session: []const u8, task: []const u8, mo
     const project = &h.workers[index];
     var bytes: [8]u8 = undefined;
     h.io.random(&bytes);
-    const run_id = std.fmt.bufPrint(buffer, "yw_{x:0>16}", .{std.mem.readInt(u64, &bytes, .little)}) catch unreachable;
+    const run_id = std.mem.print(buffer, "yw_{x:0>16}", .{std.mem.readInt(u64, &bytes, .little)}) catch unreachable;
     var run: Run = .{ .plan = plan, .step = step };
     // The scheduler takes the run, on an error too (a run it took then ends failed with cause
     // start); before that, it is freed here.
     var taken = false;
     defer if (!taken) run.deinit(h.gpa);
-    run.parent = try std.fmt.allocPrint(h.gpa, "sup:{s}", .{session});
+    run.parent = try h.gpa.print("sup:{s}", .{session});
     try run.set(h.gpa, "id", run_id);
     try run.set(h.gpa, "task", task);
     try run.set(h.gpa, "model", model);
@@ -768,9 +768,9 @@ fn start_options(
         if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
         try env.append(arena, entry);
     }
-    try env.append(arena, try std.fmt.allocPrint(arena, "YMIR_WORKER={s}", .{run.id}));
+    try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
     const state = try paths.project_file(arena, .native, root, .state);
-    try env.append(arena, try std.fmt.allocPrint(arena, "YMIR_WORKERS_DIR={s}", .{state}));
+    try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));
     return .{
         .argv = argv.items,
         .env = env.items,
@@ -839,11 +839,11 @@ fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
     return switch (child.end.?) {
         // Out of memory keeps what is known without a new text: the run still ends.
         .signaled => |signal| if (last.len > 0)
-            std.fmt.allocPrint(arena, "killed by signal {d} · {s}", .{ signal, clip(last) }) catch |err| switch (err) {
+            arena.print("killed by signal {d} · {s}", .{ signal, clip(last) }) catch |err| switch (err) {
                 error.OutOfMemory => last,
             }
         else
-            std.fmt.allocPrint(arena, "killed by signal {d}", .{signal}) catch |err| switch (err) {
+            arena.print("killed by signal {d}", .{signal}) catch |err| switch (err) {
                 error.OutOfMemory => "",
             },
         else => clip(last),

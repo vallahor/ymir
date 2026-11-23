@@ -91,7 +91,7 @@ pub fn load(
     );
     const owned_source = try gpa.dupe(u8, source);
     errdefer gpa.free(owned_source);
-    const chunk = try std.fmt.allocPrint(gpa, "@{s}", .{entry});
+    const chunk = try gpa.print("@{s}", .{entry});
     errdefer gpa.free(chunk);
     const owned_config = try gpa.dupe(u8, config);
     errdefer gpa.free(owned_config);
@@ -214,11 +214,11 @@ pub const Diagnostics = struct {
 pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
-        error.EntryTooLarge => std.fmt.allocPrint(arena, "{s}: the entry is over 1 MiB", .{d.entry}),
+        error.EntryTooLarge => arena.print("{s}: the entry is over 1 MiB", .{d.entry}),
         error.EntryParse => if (d.message.len > 0) d.message else "the entry does not parse",
-        error.RemovedGlobal => std.fmt.allocPrint(arena, "{s}:{d}: {s} is not available to a plugin: {s}", .{ d.entry, d.removed.line, d.removed.call, HINTS.get(d.removed.global) }),
-        error.NodesMax => std.fmt.allocPrint(arena, "{s}: the entry is over {d} syntax nodes", .{ d.entry, ast_module.NODES_MAX }),
-        error.InstsMax => std.fmt.allocPrint(arena, "{s}: a function of the entry is over {d} instructions", .{ d.entry, @import("../lua/ir.zig").INSTS_MAX }),
+        error.RemovedGlobal => arena.print("{s}:{d}: {s} is not available to a plugin: {s}", .{ d.entry, d.removed.line, d.removed.call, HINTS.get(d.removed.global) }),
+        error.NodesMax => arena.print("{s}: the entry is over {d} syntax nodes", .{ d.entry, ast_module.NODES_MAX }),
+        error.InstsMax => arena.print("{s}: a function of the entry is over {d} instructions", .{ d.entry, @import("../lua/ir.zig").INSTS_MAX }),
     };
 }
 
@@ -247,7 +247,7 @@ pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast) Allocator.Err
         if (lines[index] >= best_line) continue;
         best_line = lines[index];
         best = global;
-        best_call = try std.fmt.allocPrint(arena, "{s}.{s}", .{ @tagName(global), tree.str_text(@intCast(node.v)) });
+        best_call = try arena.print("{s}.{s}", .{ @tagName(global), tree.str_text(@intCast(node.v)) });
     }
     for (kinds, 0..) |kind, index| {
         if (kind != .global or named.isSet(index)) continue;
@@ -403,8 +403,7 @@ fn provider_dispatch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
     if (id_value.kind != .string or id_value.n == 0) return eval.throw(ev, "ymir.provider: descriptor.id must be a nonempty string");
     const id = value.as_str(&ev.o, id_value);
     const operation = value.as_str(&ev.o, operation_value);
-    const callback = provider_operation(operation, id) orelse return eval.throw(ev, try std.fmt.allocPrint(
-        ev.arena,
+    const callback = provider_operation(operation, id) orelse return eval.throw(ev, try ev.arena.print(
         "ymir.provider: unsupported operation {s}; expected register, provider.{s}.request or provider.{s}.stream",
         .{ operation, id, id },
     ));
@@ -419,7 +418,7 @@ fn provider_dispatch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
             const function = if (callback == .request) vals[1] else vals[2];
             const returned = lib.arg(try eval.call_value(ev, function, &.{ input, config }), 0);
             if (returned.kind != .table or returned.u.t == ev.json_null) {
-                return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "ymir.provider: {s} callback must return a table, not JSON text", .{operation}));
+                return eval.throw(ev, try ev.arena.print("ymir.provider: {s} callback must return a table, not JSON text", .{operation}));
             }
             break :blk returned;
         },
@@ -439,7 +438,7 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const fields = lib.arg(args, 1);
     if (fields.kind != .nil and fields.kind != .table) return eval.throw_at_caller(ev, "ymir.call(tool, args): args is a table of named fields");
     if (call.calls >= call.plugin.calls_max) {
-        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "ymir.call: {d} calls, the limit of one plugin call", .{call.calls}));
+        return eval.throw_at_caller(ev, try ev.arena.print("ymir.call: {d} calls, the limit of one plugin call", .{call.calls}));
     }
     if (std.mem.eql(u8, call.operation, "register")) {
         return eval.throw_at_caller(ev, "ymir.call: registration only describes; a harness call belongs to an operation");

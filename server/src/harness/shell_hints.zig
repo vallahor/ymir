@@ -220,11 +220,11 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             const a = std.fmt.parseInt(i64, range[0 .. comma orelse range.len], 10) catch return "";
             const b = if (comma) |at| std.fmt.parseInt(i64, range[at + 1 ..], 10) catch return "" else a;
             if (b < a) return "";
-            return std.fmt.allocPrint(arena, "hint: read{{path={f}, offset={d}, limit={d}}}", .{ std.json.fmt(w[3], .{}), a, b - a + 1 });
+            return arena.print("hint: read{{path={f}, offset={d}, limit={d}}}", .{ std.json.fmt(w[3], .{}), a, b - a + 1 });
         },
         .cat => {
             if (w.len != 2 or !code_file(w[1])) return "";
-            return std.fmt.allocPrint(arena, "hint: read{{path={f}}}", .{std.json.fmt(w[1], .{})});
+            return arena.print("hint: read{{path={f}}}", .{std.json.fmt(w[1], .{})});
         },
         .head, .tail => {
             var file: []const u8 = "";
@@ -242,8 +242,8 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
                 } else file = x;
             }
             if (file.len == 0 or !code_file(file)) return "";
-            if (name == .head) return std.fmt.allocPrint(arena, "hint: read{{path={f}, limit={d}}}", .{ std.json.fmt(file, .{}), @max(n, 1) });
-            return std.fmt.allocPrint(arena, "hint: read{{path={f}, offset=N, limit={d}}}", .{ std.json.fmt(file, .{}), @max(n, 1) });
+            if (name == .head) return arena.print("hint: read{{path={f}, limit={d}}}", .{ std.json.fmt(file, .{}), @max(n, 1) });
+            return arena.print("hint: read{{path={f}, offset=N, limit={d}}}", .{ std.json.fmt(file, .{}), @max(n, 1) });
         },
         .grep => {
             var recursive = false;
@@ -263,7 +263,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             }
             if (!recursive or extension.len == 0 or !code_file(extension)) return "";
             if (dir.len == 0) dir = ".";
-            return std.fmt.allocPrint(arena, "hint: grep{{pattern=..., path={f}, glob={f}}} finds the same; expand=\"definition\" names each hit's definition", .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) });
+            return arena.print("hint: grep{{pattern=..., path={f}, glob={f}}} finds the same; expand=\"definition\" names each hit's definition", .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) });
         },
     }
 }
@@ -437,12 +437,12 @@ test "shell hints: a bash command's words keep the blanks and separators inside 
     const arena = arena_state.allocator();
     const grep_hint = "hint: grep{{pattern=..., path=\"{s}\", glob=\"{s}\"}} finds the same; expand=\"definition\" names each hit's definition";
     // A quoted pattern with a blank is one word: the folder after it is the path.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ ".", "*.odin" }), try bash_nav(arena, "grep -rn --include=*.odin -l 'ymir status\\]' ."));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn \"a b\" src --include=\"*.zig\""));
+    try testing.expectEqualStrings(try arena.print(grep_hint, .{ ".", "*.odin" }), try bash_nav(arena, "grep -rn --include=*.odin -l 'ymir status\\]' ."));
+    try testing.expectEqualStrings(try arena.print(grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn \"a b\" src --include=\"*.zig\""));
     // A separator inside quotes does not end the segment.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn 'a|b; c && d' --include=*.zig src"));
+    try testing.expectEqualStrings(try arena.print(grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "grep -rn 'a|b; c && d' --include=*.zig src"));
     // A leading assignment is left out.
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "LC_ALL=\"C x\" grep -rn x --include=*.zig src"));
+    try testing.expectEqualStrings(try arena.print(grep_hint, .{ "src", "*.zig" }), try bash_nav(arena, "LC_ALL=\"C x\" grep -rn x --include=*.zig src"));
     // A quoted or escaped blank stays in a file name.
     try testing.expectEqualStrings("hint: read{path=\"my file.zig\"}", try bash_nav(arena, "cat 'my file.zig'"));
     try testing.expectEqualStrings("hint: read{path=\"a b.zig\"}", try bash_nav(arena, "cat a\\ b.zig"));

@@ -522,7 +522,7 @@ fn head(arena: Allocator, source: []const u8, line: u32, next: u32) Allocator.Er
         text = text[0..n];
         cut = true;
     }
-    if (cut) return std.fmt.allocPrint(arena, "{s}…", .{text});
+    if (cut) return arena.print("{s}…", .{text});
     return text;
 }
 
@@ -700,7 +700,7 @@ pub fn call_sites(arena: Allocator, code: []const u8) Allocator.Error!?[]const S
         if (whole.len > SITE_TEXT_MAX) {
             var kept: usize = SITE_TEXT_KEPT;
             while (kept > 0 and (whole[kept] & 0xC0) == 0x80) kept -= 1;
-            text = try std.fmt.allocPrint(arena, "{s}…", .{whole[0..kept]});
+            text = try arena.print("{s}…", .{whole[0..kept]});
         }
         try sites.append(arena, .{ .name = name, .text = text });
         i = end;

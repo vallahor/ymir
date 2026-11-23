@@ -132,9 +132,9 @@ fn make_id(gpa: std.mem.Allocator, io: std.Io, root: []const u8, out: *[ID_LEN]u
     // Sessions, databases and worktrees stay out of the user's git status.
     dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "*\n" }) catch |err| std.log.debug("project: .gitignore: {t}", .{err});
     var name_buffer: [64]u8 = undefined;
-    const temp_name = std.fmt.bufPrint(&name_buffer, ".{s}.{x}.tmp", .{ FILE, std.mem.readInt(u64, raw[0..8], .little) }) catch unreachable;
+    const temp_name = std.mem.print(&name_buffer, ".{s}.{x}.tmp", .{ FILE, std.mem.readInt(u64, raw[0..8], .little) }) catch unreachable;
     var body_buffer: [80]u8 = undefined;
-    const body = std.fmt.bufPrint(&body_buffer, "{{\"id\": \"{s}\", \"version\": {d}}}\n", .{ out, FILE_VERSION }) catch unreachable;
+    const body = std.mem.print(&body_buffer, "{{\"id\": \"{s}\", \"version\": {d}}}\n", .{ out, FILE_VERSION }) catch unreachable;
     dir.writeFile(io, .{ .sub_path = temp_name, .data = body }) catch return error.Io;
     defer dir.deleteFile(io, temp_name) catch |err| std.log.debug("project: temp file: {t}", .{err});
     dir.hardLink(temp_name, dir, FILE, io, .{}) catch |err| switch (err) {

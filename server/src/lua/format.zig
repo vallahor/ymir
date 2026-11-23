@@ -103,18 +103,18 @@ fn fmt_v(ev: *Eval, f: []const u8, args: []Value) Error![]const u8 {
 /// luaL_argerror inside the C format: its name is '?'.
 fn fmt_arg_error(ev: *Eval, i: usize, msg: []const u8) Error {
     @branchHint(.cold);
-    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "bad argument #{d} to '?' ({s})", .{ i + 2, msg }));
+    return eval.throw(ev, try ev.arena.print("bad argument #{d} to '?' ({s})", .{ i + 2, msg }));
 }
 
 fn fmt_int_error(ev: *Eval, i: usize, v: Value) Error {
     @branchHint(.cold);
     if (value.to_number(&ev.o, v) != null) return fmt_arg_error(ev, i, "number has no integer representation");
-    return fmt_arg_error(ev, i, try std.fmt.allocPrint(ev.arena, "number expected, got {s}", .{value.type_name(v)}));
+    return fmt_arg_error(ev, i, try ev.arena.print("number expected, got {s}", .{value.type_name(v)}));
 }
 
 fn bad_conversion(ev: *Eval, spec: []const u8) Error {
     @branchHint(.cold);
-    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "invalid conversion '%{s}' to 'format'", .{spec}));
+    return eval.throw(ev, try ev.arena.print("invalid conversion '%{s}' to 'format'", .{spec}));
 }
 
 /// The C format "%" ++ spec without its conversion ++ tail, NUL-terminated, in buf or the arena.
@@ -225,7 +225,7 @@ fn str_format(ev: *Eval, fv: Value, args: []const Value) Error!void {
             },
             'a', 'A', 'f', 'F', 'e', 'E', 'g', 'G' => {
                 const x = value.to_number(&ev.o, v) orelse {
-                    return fmt_arg_error(ev, ai, try std.fmt.allocPrint(ev.arena, "number expected, got {s}", .{value.type_name(v)}));
+                    return fmt_arg_error(ev, ai, try ev.arena.print("number expected, got {s}", .{value.type_name(v)}));
                 };
                 const tail = [1]u8{conv};
                 const n = snprintf(&item, item.len, try c_format(ev, &cbuf, spec, &tail), value.to_float(x));

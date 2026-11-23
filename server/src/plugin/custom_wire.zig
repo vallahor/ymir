@@ -156,7 +156,7 @@ fn write_normalized(w: *std.Io.Writer, normalized: Normalized) std.Io.Writer.Err
 /// https; a header name must be nonempty, with no CR, LF or colon, and a value has no CR or
 /// LF. Input and output are each at most 1 MiB.
 pub fn request(arena: Allocator, plugin: Plugin, provider_id: []const u8, input: RequestInput) Allocator.Error!RequestOutcome {
-    const operation = try std.fmt.allocPrint(arena, "provider.{s}.request", .{provider_id});
+    const operation = try arena.print("provider.{s}.request", .{provider_id});
     const outcome = try plugin.invoke(arena, operation, try input_json(arena, input));
     if (outcome.is_error) return .{ .failed = outcome.text };
     if (outcome.text.len > Plugin.PAYLOAD_BYTES_MAX) return .{ .failed = "the request callback output is over 1 MiB" };
@@ -199,7 +199,7 @@ pub const Stream = struct {
     stopped: bool = false,
 
     pub fn init(gpa: Allocator, plugin: Plugin, provider_id: []const u8, framing: Framer.Framing, offered: []const []const u8) Allocator.Error!Stream {
-        const operation = try std.fmt.allocPrint(gpa, "provider.{s}.stream", .{provider_id});
+        const operation = try gpa.print("provider.{s}.stream", .{provider_id});
         errdefer gpa.free(operation);
         var stream: Stream = .{ .gpa = gpa, .plugin = plugin, .operation = operation, .offered = offered, .framer = .init(framing) };
         try stream.state.appendSlice(gpa, "null");
@@ -290,7 +290,7 @@ pub const Stream = struct {
     fn event_of(stream: *Stream, arena: Allocator, item: std.json.Value) Allocator.Error!Decoded {
         const type_text = string_member(item, "type") orelse return .{ .failed = "an event has no type" };
         const kind = std.meta.stringToEnum(EventType, type_text) orelse
-            return .{ .failed = try std.fmt.allocPrint(arena, "the event type {s} is unknown", .{type_text}) };
+            return .{ .failed = try arena.print("the event type {s} is unknown", .{type_text}) };
         switch (kind) {
             .text, .thinking, .signature, .@"error" => {
                 const delta = string_member(item, "delta") orelse return .{ .failed = "a text event has no delta" };
@@ -317,7 +317,7 @@ pub const Stream = struct {
                 const id = string_member(item, "id") orelse return .{ .failed = "a tool start has no id" };
                 const name = string_member(item, "name") orelse return .{ .failed = "a tool start has no name" };
                 if (!is_offered(stream.offered, name)) {
-                    return .{ .failed = try std.fmt.allocPrint(arena, "the tool {s} was not offered", .{name}) };
+                    return .{ .failed = try arena.print("the tool {s} was not offered", .{name}) };
                 }
                 return .{ .event = .{ .tool_start = .{ .index = index, .id = id, .name = name } } };
             },

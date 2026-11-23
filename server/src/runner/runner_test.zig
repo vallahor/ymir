@@ -206,7 +206,7 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         // turn.completed carries the usage of the turn's two calls.
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
         // The last call is reported before its turn ends.
-        try testing.expect(std.mem.lastIndexOf(u8, lines, "\"type\":\"x-ymir/usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
+        try testing.expect(std.mem.findLast(u8, lines, "\"type\":\"x-ymir/usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
     try testing.expect(limit.usage_only);
@@ -345,11 +345,11 @@ test "runner: the queue holds QUEUE_MAX prompts, then turn/start is overloaded" 
     var buffer: [256]u8 = undefined;
     var id: u32 = 1;
     while (id <= Runner.QUEUE_MAX + 1) : (id += 1) {
-        const line = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"p{d}\"}},\"mode\":\"queue\"}}}}", .{ id, id });
+        const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"p{d}\"}},\"mode\":\"queue\"}}}}", .{ id, id });
         try runner.handle_line(line);
     }
     try testing.expectEqual(@as(usize, Runner.QUEUE_MAX), runner.queue.len());
-    const line = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"over\"}}}}}}", .{});
+    const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"over\"}}}}}}", .{});
     try runner.handle_line(line);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
@@ -385,19 +385,19 @@ test "runner: replay after a turn sends the stored lines; the snapshot reads idl
     try testing.expectEqual(@as(usize, @intCast(runner.last_seq())), replay.events.len);
     // Each replayed line is byte for byte the line the runner wrote.
     for (replay.events) |stored| {
-        try testing.expect(std.mem.indexOf(u8, lines, stored.line) != null);
+        try testing.expect(std.mem.find(u8, lines, stored.line) != null);
     }
 
     var tail = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "", .after_seq = runner.last_seq() - 1 });
     defer tail.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), tail.events.len);
-    try testing.expect(std.mem.indexOf(u8, tail.events[0].line, "\"type\":\"turn.completed\"") != null);
+    try testing.expect(std.mem.find(u8, tail.events[0].line, "\"type\":\"turn.completed\"") != null);
 
     var snapshot = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "", .runner_ready = true });
     defer snapshot.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, snapshot.failure);
-    try testing.expect(std.mem.indexOf(u8, snapshot.snapshot, "\"status\":\"idle\"") != null);
-    try testing.expect(std.mem.indexOf(u8, snapshot.snapshot, "\"kind\":\"agent_message\"") != null);
+    try testing.expect(std.mem.find(u8, snapshot.snapshot, "\"status\":\"idle\"") != null);
+    try testing.expect(std.mem.find(u8, snapshot.snapshot, "\"kind\":\"agent_message\"") != null);
 }
 
 test "runner: a method that the runner does not serve answers unsupported" {
@@ -414,15 +414,15 @@ test "runner: a method that the runner does not serve answers unsupported" {
     defer testing.allocator.free(lines);
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lines, "\n"), '\n');
     const first = it.next().?;
-    try testing.expect(std.mem.indexOf(u8, first, "\"id\":5,\"error\":") != null);
-    try testing.expect(std.mem.indexOf(u8, first, "unsupported") != null);
+    try testing.expect(std.mem.find(u8, first, "\"id\":5,\"error\":") != null);
+    try testing.expect(std.mem.find(u8, first, "unsupported") != null);
     const second = it.next().?;
-    try testing.expect(std.mem.indexOf(u8, second, "\"id\":6,\"error\":") != null);
-    try testing.expect(std.mem.indexOf(u8, second, "-32601") != null);
+    try testing.expect(std.mem.find(u8, second, "\"id\":6,\"error\":") != null);
+    try testing.expect(std.mem.find(u8, second, "-32601") != null);
     const third = it.next().?;
-    try testing.expect(std.mem.indexOf(u8, third, "\"id\":7,\"result\":{") != null);
+    try testing.expect(std.mem.find(u8, third, "\"id\":7,\"result\":{") != null);
     const fourth = it.next().?;
-    try testing.expect(std.mem.indexOf(u8, fourth, "\"id\":8,\"result\":{\"value\":{\"known\":false,") != null);
+    try testing.expect(std.mem.find(u8, fourth, "\"id\":8,\"result\":{\"value\":{\"known\":false,") != null);
     try testing.expect(it.next() == null);
 }
 
@@ -521,7 +521,7 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
 
     // A late request/respond gets conflict; an unknown request gets not_found.
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{request}));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{request}));
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"request/respond\",\"params\":{\"session\":\"s_1\",\"request\":\"rq_none\",\"decision\":\"deny\"}}");
     const late = try fixture.take();
     defer testing.allocator.free(late);
@@ -551,7 +551,7 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
     try respond(&runner, 5, "session");
     try testing.expect(runner.open_request().len > 0);
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{runner.open_request()}));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{runner.open_request()}));
     try run_turn(&runner);
     const denied = try fixture.take();
     defer testing.allocator.free(denied);
@@ -573,18 +573,18 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
 
 fn respond(runner: *Runner, id: u32, decision: []const u8) !void {
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}", .{ id, runner.open_request(), decision }));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}", .{ id, runner.open_request(), decision }));
 }
 
 /// A `request/respond` whose decision is the JSON `decision`.
 fn respond_json(runner: *Runner, id: u32, decision: []const u8) !void {
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{s}}}}}", .{ id, runner.open_request(), decision }));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{s}}}}}", .{ id, runner.open_request(), decision }));
 }
 
 fn start_turn(runner: *Runner, id: u32) !void {
     var buffer: [160]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"go\"}}}}}}", .{id}));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"go\"}}}}}}", .{id}));
     try run_turn(runner);
 }
 
@@ -642,7 +642,7 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     try testing.expectEqual(@as(usize, 0), count(card, "asks: ask exec git push"));
     // The host's reply to the select: Deny.
     var reply_buffer: [96]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}", .{runner.approval_rpc}));
+    try runner.handle_line(try std.mem.print(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}", .{runner.approval_rpc}));
     try run_turn(&runner);
     const refused_card = try fixture.take();
     defer testing.allocator.free(refused_card);
@@ -818,9 +818,9 @@ test "runner: session_start picks the working folder; session/read reports it an
         try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expect(std.mem.indexOf(u8, lines, Runner.WORK_DIR_KEY) != null);
-        try testing.expect(std.mem.indexOf(u8, lines, Runner.PROJECT_ROOT_KEY) != null);
-        try testing.expect(std.mem.indexOf(u8, lines, "/a/b\"") != null);
+        try testing.expect(std.mem.find(u8, lines, Runner.WORK_DIR_KEY) != null);
+        try testing.expect(std.mem.find(u8, lines, Runner.PROJECT_ROOT_KEY) != null);
+        try testing.expect(std.mem.find(u8, lines, "/a/b\"") != null);
     }
     {
         // A stored session keeps its folder whatever the setting says now.
@@ -963,7 +963,7 @@ test "runner: a reload reads checks.json again and names a file that is not vali
     try runner.handle_line(RELOAD);
     const bad = try fixture.take();
     defer testing.allocator.free(bad);
-    const member = try std.fmt.allocPrint(testing.allocator, "\"changed\":false,\"x-ymir/checks\":\"checks: error: {s} is not valid JSON\"}}", .{checks});
+    const member = try testing.allocator.print("\"changed\":false,\"x-ymir/checks\":\"checks: error: {s} is not valid JSON\"}}", .{checks});
     defer testing.allocator.free(member);
     try testing.expect(count(bad, member) == 1);
 }
@@ -1173,7 +1173,7 @@ test "runner: a bad hand edit keeps the old set and names the file and the error
 
 fn write_tool(gate: *PolicyGate, path: []const u8) !bool {
     var buffer: [512]u8 = undefined;
-    const args = try std.fmt.bufPrint(&buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
+    const args = try std.mem.print(&buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
     return gate.agent_gate().check(.{ .id = "c1", .name = "write", .args = args }) == .deny;
 }
 
@@ -1185,11 +1185,11 @@ test "runner: a reload that changes a policy rule changes the next decision; a b
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const docs = try std.fmt.allocPrint(arena, "{s}/docs/a.md", .{fixture.root});
-    const src = try std.fmt.allocPrint(arena, "{s}/src/a.zig", .{fixture.root});
+    const docs = try arena.print("{s}/docs/a.md", .{fixture.root});
+    const src = try arena.print("{s}/src/a.zig", .{fixture.root});
     const deny_of = struct {
         fn file(a: std.mem.Allocator, root: []const u8, folder: []const u8) ![]u8 {
-            return std.fmt.allocPrint(a, "{{\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}", .{ root, folder });
+            return a.print("{{\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}", .{ root, folder });
         }
     };
     try put(fixture, "local.json", try deny_of.file(arena, fixture.root, "docs"));
@@ -1396,7 +1396,7 @@ test "runner: nested script call: a script's call is its own tool item under the
     const id_key = "\"item\":\"";
     const id_at = (std.mem.findLast(u8, lines[0..script_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
     const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
-    const parent = try std.fmt.allocPrint(testing.allocator, "\"parent\":\"{s}\",\"x-ymir/call_id\":\"c1/1\"", .{lines[id_at..id_end]});
+    const parent = try testing.allocator.print("\"parent\":\"{s}\",\"x-ymir/call_id\":\"c1/1\"", .{lines[id_at..id_end]});
     defer testing.allocator.free(parent);
     // The nested call's started and completed events name the script's item as their parent.
     try testing.expectEqual(@as(usize, 2), count(lines, parent));
@@ -1553,7 +1553,7 @@ test "runner: a call the model asked for opens its item as pending; its start re
     const id_key = "\"item\":\"";
     const id_at = (std.mem.findLast(u8, lines[0..pending_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
     const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
-    const c1_item = try std.fmt.allocPrint(testing.allocator, "\"item\":\"{s}\",\"type\":\"item.", .{lines[id_at..id_end]});
+    const c1_item = try testing.allocator.print("\"item\":\"{s}\",\"type\":\"item.", .{lines[id_at..id_end]});
     defer testing.allocator.free(c1_item);
     try testing.expectEqual(@as(usize, 3), count(lines, c1_item));
     try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"one\""));
@@ -1582,7 +1582,7 @@ test "runner: an approval names the item of the tool call that waits on it" {
     const id_key = "\"item\":\"";
     const id_at = (std.mem.findLast(u8, lines[0..tool_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
     const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
-    const item = try std.fmt.allocPrint(testing.allocator, "\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"", .{lines[id_at..id_end]});
+    const item = try testing.allocator.print("\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"", .{lines[id_at..id_end]});
     defer testing.allocator.free(item);
     // request.opened and request/approval both carry the item.
     try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"request.opened\""));
@@ -1597,8 +1597,8 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const docs = try std.fmt.allocPrint(arena, "{s}/docs/a.md", .{fixture.root});
-    const src = try std.fmt.allocPrint(arena, "{s}/src/a.zig", .{fixture.root});
+    const docs = try arena.print("{s}/docs/a.md", .{fixture.root});
+    const src = try arena.print("{s}/src/a.zig", .{fixture.root});
     const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
     var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
     defer gate.deinit();
@@ -1613,14 +1613,14 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     defer runner.close();
     const check = struct {
         fn of(g: *PolicyGate, buffer: []u8, path: []const u8) !std.meta.Tag(@import("agent.zig").GateResult) {
-            const args = try std.fmt.bufPrint(buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
+            const args = try std.mem.print(buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
             return std.meta.activeTag(g.agent_gate().check(.{ .id = "c1", .name = "write", .args = args }));
         }
     };
     var buffer: [512]u8 = undefined;
     try testing.expectEqual(.allow, try check.of(&gate, &buffer, docs));
     try testing.expectEqual(.allow, try check.of(&gate, &buffer, src));
-    const line = try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{{\"session\":\"s_1\",\"scope\":\"session\",\"values\":{{\"mode\":\"ask\",\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/docs/**\"}}]}}}}}}}}", .{fixture.root});
+    const line = try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{{\"session\":\"s_1\",\"scope\":\"session\",\"values\":{{\"mode\":\"ask\",\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/docs/**\"}}]}}}}}}}}", .{fixture.root});
     const written = try send(fixture, &runner, line);
     defer testing.allocator.free(written);
     try testing.expectEqual(@as(usize, 2), count(written, "\"type\":\"settings.updated\""));
@@ -1749,7 +1749,7 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
         "\"description\":\"Read the settings files and checks.json again\"," ++
         "\"source\":\"extension\"}";
     try testing.expectEqual(@as(usize, 1), count(commands, reload));
-    const skill = try std.fmt.allocPrint(testing.allocator, "\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
+    const skill = try testing.allocator.print("\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
     defer testing.allocator.free(skill);
     try testing.expectEqual(@as(usize, 1), count(commands, skill));
 }
@@ -1825,7 +1825,7 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
 
     const before = try send(fixture, &runner, read);
     defer testing.allocator.free(before);
-    const untrusted_state = try std.fmt.allocPrint(testing.allocator, "\"workspaceTrust\":{{\"root\":\"{s}\",\"trusted\":false,\"x-ymir/hosts_pending\":[\"h.example\"]}}", .{fixture.root});
+    const untrusted_state = try testing.allocator.print("\"workspaceTrust\":{{\"root\":\"{s}\",\"trusted\":false,\"x-ymir/hosts_pending\":[\"h.example\"]}}", .{fixture.root});
     defer testing.allocator.free(untrusted_state);
     try testing.expectEqual(@as(usize, 1), count(before, untrusted_state));
     const listed_before = try send(fixture, &runner, list);
@@ -1927,7 +1927,7 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
 
-    const load = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill {{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/skills/probe-skill/SKILL.md\\\"}}\"}}}}}}", .{fixture.root});
+    const load = try testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill {{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/skills/probe-skill/SKILL.md\\\"}}\"}}}}}}", .{fixture.root});
     defer testing.allocator.free(load);
     const loaded = try send(fixture, &runner, load);
     defer testing.allocator.free(loaded);
@@ -2089,7 +2089,7 @@ fn wait_command(runner: *Runner) !void {
 
 fn exec(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 {
     var buffer: [512]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\"}}}}", .{ id, command }));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\"}}}}", .{ id, command }));
     return fixture.take();
 }
 
@@ -2130,7 +2130,7 @@ test "runner: a shell line runs in the working folder and streams its output; a 
     try testing.expect(count(ended, "\"field\":\"output\",\"offset\":0,\"text\":\"hi\\n") == 1);
     try testing.expectEqual(@as(usize, 1), count(ended, "\"status\":\"completed\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"command\":\"echo hi; pwd\""));
     var folder_buffer: [512]u8 = undefined;
-    try testing.expectEqual(@as(usize, 1), count(ended, try std.fmt.bufPrint(&folder_buffer, "\"output\":\"hi\\n{s}\\n\",\"exit\":0", .{fixture.root})));
+    try testing.expectEqual(@as(usize, 1), count(ended, try std.mem.print(&folder_buffer, "\"output\":\"hi\\n{s}\\n\",\"exit\":0", .{fixture.root})));
     try testing.expectEqual(@as(usize, 1), count(ended, "\"type\":\"turn.started\""));
     try testing.expect(runner.busy());
 }
@@ -2306,7 +2306,7 @@ test "runner: command/interrupt ends a running shell line as interrupted" {
     const item = runner.user_command.?.item;
     var buffer: [256]u8 = undefined;
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/interrupt\",\"params\":{\"session\":\"s_1\",\"item\":\"c_none\"}}");
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"params\":{{\"session\":\"s_1\",\"item\":\"{s}\"}}}}", .{item}));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"params\":{{\"session\":\"s_1\",\"item\":\"{s}\"}}}}", .{item}));
     try wait_command(&runner);
     const ended = try fixture.take();
     defer testing.allocator.free(ended);
@@ -2338,7 +2338,7 @@ test "runner: a shell line's output keeps the bash tool's cap" {
     try testing.expectEqual(@as(usize, 1), count(ended, "\"output\":\"1\\n2\\n"));
     try testing.expectEqual(@as(usize, 1), count(ended, "199999\\n200000\\n"));
     try testing.expectEqual(@as(usize, 0), count(ended, "\\n100000\\n"));
-    const completed = ended[std.mem.lastIndexOf(u8, ended, "\"type\":\"item.completed\"").?..];
+    const completed = ended[std.mem.findLast(u8, ended, "\"type\":\"item.completed\"").?..];
     try testing.expect(completed.len < 2 * cap.CAP + 4096);
 }
 
@@ -2433,7 +2433,7 @@ fn has_bypass_table(db: @import("../store/sqlite.zig").Db) !bool {
 /// A `!!` line of a local author.
 fn exec_bypass(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 {
     var buffer: [512]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\",\"x-ymir/bypass\":true,\"author\":{{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}}}}", .{ id, command }));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\",\"x-ymir/bypass\":true,\"author\":{{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}}}}", .{ id, command }));
     return fixture.take();
 }
 
@@ -2551,13 +2551,13 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     const log = try fixture.take();
     defer testing.allocator.free(log);
     // Newest first: the second ask, the !! line, the first ask.
-    const second = std.mem.indexOf(u8, log, "\"at\":1767323102000").?;
-    const bypass = std.mem.indexOf(u8, log, "\"at\":1767323101000").?;
-    const first = std.mem.indexOf(u8, log, "\"at\":1767323100000").?;
+    const second = std.mem.find(u8, log, "\"at\":1767323102000").?;
+    const bypass = std.mem.find(u8, log, "\"at\":1767323101000").?;
+    const first = std.mem.find(u8, log, "\"at\":1767323100000").?;
     try testing.expect(second < bypass);
     try testing.expect(bypass < first);
-    try testing.expect(std.mem.indexOf(u8, log, "\"decision\":\"ask\"").? < bypass);
-    try testing.expect(std.mem.lastIndexOf(u8, log, "\"decision\":\"ask\"").? > bypass);
+    try testing.expect(std.mem.find(u8, log, "\"decision\":\"ask\"").? < bypass);
+    try testing.expect(std.mem.findLast(u8, log, "\"decision\":\"ask\"").? > bypass);
     try testing.expectEqual(@as(usize, 2), count(log, "\"decision\":\"ask\""));
     try testing.expectEqual(@as(usize, 1), count(log, "\"at\":1767323101000,\"run\":\"\",\"call_id\":\"c1767"));
     try testing.expectEqual(@as(usize, 1), count(log, "\"action\":\"exit 3\",\"decision\":\"user_bypass\",\"rule\":\"\",\"layer\":\"\",\"answer\":\"\",\"answered_by\":\"\",\"answered_at\":0,\"note\":\"{\\\"author\\\":\\\"u_a\\\",\\\"exit\\\":3}\""));
@@ -3030,9 +3030,9 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
     try testing.expect(main.busy());
     try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
     var buffer: [128]u8 = undefined;
-    const notice_head = try std.fmt.bufPrint(&buffer, "#{d} from ymir:\\n[ymir_worker completed] wa", .{notice});
+    const notice_head = try std.mem.print(&buffer, "#{d} from ymir:\\n[ymir_worker completed] wa", .{notice});
     try testing.expect(count(fixture.out.written(), notice_head) > 0);
-    const call_head = try std.fmt.bufPrint(&buffer, "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?", .{ call, call });
+    const call_head = try std.mem.print(&buffer, "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?", .{ call, call });
     try testing.expect(count(fixture.out.written(), call_head) > 0);
     try run_turn(&main);
     // Taken mail is not taken twice.
@@ -3378,7 +3378,7 @@ test "runner: files/undo puts the last turn back, writes the note and replies wi
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
     try testing.expectEqual(seq_before + 1, setup.runner.last_seq());
-    const result = try std.fmt.allocPrint(testing.allocator, "\"id\":1,\"result\":{{\"restored\":[\"a.txt\"],\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
+    const result = try testing.allocator.print("\"id\":1,\"result\":{{\"restored\":[\"a.txt\"],\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
     defer testing.allocator.free(result);
     try testing.expectEqual(@as(usize, 1), count(reply, result));
     // The note: a completed notice item that other clients see.
@@ -3579,9 +3579,9 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     const opened = try fixture.take();
     defer testing.allocator.free(opened);
     var request_buffer: [64]u8 = undefined;
-    const request = try std.fmt.bufPrint(&request_buffer, "{s}", .{runner.ask_request.items});
+    const request = try std.mem.print(&request_buffer, "{s}", .{runner.ask_request.items});
     var line_buffer: [512]u8 = undefined;
-    try runner.handle_line(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"value\":\"{{\\\"answers\\\":[{{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}}]}}\"}}}}}}", .{request}));
+    try runner.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"value\":\"{{\\\"answers\\\":[{{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}}]}}\"}}}}}}", .{request}));
     thread.join();
     try testing.expect(opened_ok);
     // The card: one select whose title is the prefix and the questions as JSON, in
@@ -3602,14 +3602,14 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     defer stopped.arena.deinit();
     const second = try std.Thread.spawn(.{}, AskCall.run, .{&stopped});
     const second_open = AskCall.wait_open(&runner) catch false;
-    const second_request = try std.fmt.bufPrint(&request_buffer, "{s}", .{runner.ask_request.items});
+    const second_request = try std.mem.print(&request_buffer, "{s}", .{runner.ask_request.items});
     stopped.stop.store(true, .release);
     second.join();
     try testing.expect(second_open);
     try runner.ask_poll();
     try testing.expectEqualStrings(ask_card.STOPPED, stopped.text);
     try testing.expectEqualStrings("", runner.ask_request.items);
-    try runner.handle_line(try std.fmt.bufPrint(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"cancelled\":true}}}}}}", .{second_request}));
+    try runner.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"cancelled\":true}}}}}}", .{second_request}));
     const closed = try fixture.take();
     defer testing.allocator.free(closed);
     try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));

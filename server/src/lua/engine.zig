@@ -149,7 +149,7 @@ pub fn run_tree(gpa: Allocator, h: host.Host, tree: ast.Ast, options: Options) E
 /// can go on (`resume_tree`). `tree` lives as long as the evaluator.
 pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, options: Options) Error!End {
     if (tree.nodes.len > ast.NODES_MAX) {
-        const m = try std.fmt.allocPrint(arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+        const m = try arena.print("the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
         return fail(h, m);
     }
     try ev.init(arena, h);
@@ -172,7 +172,7 @@ pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, opt
 
 /// The refusal of a script with a function over `ir.INSTS_MAX` instructions.
 fn too_large(arena: Allocator) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "the script is over {d} instructions in one function; split it", .{ir.INSTS_MAX});
+    return arena.print("the script is over {d} instructions in one function; split it", .{ir.INSTS_MAX});
 }
 
 /// Runs `tree`'s main chunk again in the evaluator of a failed run (`run_tree_at`): the globals
@@ -208,7 +208,7 @@ pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []c
     ev.builtin_lua = false;
     ev.call_site = 0;
     if (tree.nodes.len > ast.NODES_MAX) {
-        const m = try std.fmt.allocPrint(ev.arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+        const m = try ev.arena.print("the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
         return fail(h, m);
     }
     ev.main = chunk_func(ev, tree, options.chunk) catch |e| switch (e) {
@@ -386,7 +386,7 @@ fn stream_main(
         if (step == .failed) return stream_syntax(ev, p, s, true);
         if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(ev, "source exceeds 1 MiB", true);
         if (p.ast.nodes.len > ast.NODES_MAX) {
-            const m = try std.fmt.allocPrint(ev.arena, "the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+            const m = try ev.arena.print("the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
             return stream_error(ev, m, true);
         }
         try eval_ast.code_grow(&ev.o, ev.arena, &ev.codes.items[cid], p.ast);

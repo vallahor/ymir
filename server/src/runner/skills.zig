@@ -111,7 +111,7 @@ const Catalog = struct {
         while (subs.next()) |sub| {
             const path = try std.fs.path.join(catalog.arena, &.{ folder, sub, INDEX });
             const sub_text = catalog.read(path) orelse continue;
-            const name = try std.fmt.allocPrint(catalog.arena, "{s}/{s}", .{ group, sub });
+            const name = try catalog.arena.print("{s}/{s}", .{ group, sub });
             _ = try catalog.add(name, try field(catalog.arena, sub_text, "description"), path);
         }
     }
@@ -159,7 +159,7 @@ pub fn body(text: []const u8) []const u8 {
 /// its references are relative to, and its body. In `arena`.
 pub fn load_text(arena: std.mem.Allocator, name: []const u8, path: []const u8, file: []const u8) error{OutOfMemory}![]const u8 {
     const folder = std.fs.path.dirname(path) orelse ".";
-    return std.fmt.allocPrint(arena, "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>", .{ name, path, folder, body(file) });
+    return arena.print("<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>", .{ name, path, folder, body(file) });
 }
 
 const testing = std.testing;

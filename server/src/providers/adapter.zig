@@ -61,7 +61,7 @@ pub fn body_alloc(gpa: std.mem.Allocator, request: *const Request, descriptor: *
 
 /// The endpoint: the base URL and the wire's path.
 pub fn url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]const u8 {
-    return std.fmt.bufPrint(buffer, "{s}{s}", .{ descriptor.base_url, descriptor_mod.path_of(descriptor.wire) }) catch
+    return std.mem.print(buffer, "{s}{s}", .{ descriptor.base_url, descriptor_mod.path_of(descriptor.wire) }) catch
         error.UrlTooLong;
 }
 
@@ -80,7 +80,7 @@ pub fn headers(
     switch (descriptor.auth) {
         .api_key_header => list.appendAssumeCapacity(.{ .name = "x-api-key", .value = secret }),
         .bearer, .subscription => if (secret.len > 0) {
-            const value = try std.fmt.allocPrint(arena, "Bearer {s}", .{secret});
+            const value = try arena.print("Bearer {s}", .{secret});
             list.appendAssumeCapacity(.{ .name = "authorization", .value = value });
         },
         .none => {},
@@ -246,6 +246,6 @@ pub fn failure_of(
     const message = try message_of(arena, body);
     return .{
         .class = class_of_status(status, auth),
-        .message = try std.fmt.allocPrint(arena, "HTTP {d}: {s}", .{ status, message }),
+        .message = try arena.print("HTTP {d}: {s}", .{ status, message }),
     };
 }

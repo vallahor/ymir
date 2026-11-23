@@ -57,7 +57,7 @@ pub fn arg_error(ev: *Eval, i: usize, name: []const u8, msg: []const u8) Error {
 
 pub fn type_error(ev: *Eval, args: []const Value, i: usize, name: []const u8, want: []const u8) Error {
     @branchHint(.cold);
-    const msg = try std.fmt.allocPrint(ev.arena, "{s} expected, got {s}", .{ want, arg_type(args, i) });
+    const msg = try ev.arena.print("{s} expected, got {s}", .{ want, arg_type(args, i) });
     return arg_error(ev, i, name, msg);
 }
 

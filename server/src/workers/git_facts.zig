@@ -50,7 +50,7 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
     const common = own_lines.next() orelse return null;
     const head = own_lines.next() orelse return null;
     var facts: GitFacts = .{ .head = head, .branch = name_of(own_lines.next()) };
-    const git_dir = try std.fmt.allocPrint(arena, "--git-dir={s}", .{common});
+    const git_dir = try arena.print("--git-dir={s}", .{common});
     const main_args = [_][]const u8{ git_dir, "rev-parse", "HEAD", "--abbrev-ref", "HEAD" };
     if (try risk_review.git(arena, io, cwd, &main_args)) |main| {
         var main_lines = std.mem.tokenizeAny(u8, main, "\r\n");
@@ -58,7 +58,7 @@ pub fn read(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!?GitFa
         facts.base = name_of(main_lines.next());
         const on_base = facts.branch.len != 0 and std.mem.eql(u8, facts.branch, facts.base);
         if (base_head.len != 0 and !on_base) {
-            const range = try std.fmt.allocPrint(arena, "{s}...HEAD", .{base_head});
+            const range = try arena.print("{s}...HEAD", .{base_head});
             const count_args = [_][]const u8{ "rev-list", "--left-right", "--count", range };
             if (try risk_review.git(arena, io, cwd, &count_args)) |counts| {
                 var fields = std.mem.tokenizeAny(u8, counts, " \t\r\n");
@@ -142,7 +142,7 @@ pub fn test_repo(arena: Allocator, io: Io, tmp: *testing.TmpDir) ![]const u8 {
     const tree = try std.fs.path.join(arena, &.{ root, "wt" });
     try git_test(io, root, &.{ "worktree", "add", "-q", "-b", "ymir/w", tree, "HEAD" });
     for ([_][]const u8{ "one", "two" }) |name| {
-        const path = try std.fmt.allocPrint(arena, "repo/wt/{s}.txt", .{name});
+        const path = try arena.print("repo/wt/{s}.txt", .{name});
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = name });
         try git_test(io, tree, &.{ "add", "." });
         try git_test(io, tree, &.{ "commit", "-q", "-m", name });
@@ -170,7 +170,7 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     var out: std.Io.Writer.Allocating = .init(arena);
     try write_line(&out.writer, &facts);
     const line = "Git: branch ymir/w · head {s} · 2 ahead, 0 behind main · 1 uncommitted file";
-    const want = try std.fmt.allocPrint(arena, line, .{facts.head[0..SHORT_LEN]});
+    const want = try arena.print(line, .{facts.head[0..SHORT_LEN]});
     try testing.expectEqualStrings(want, out.written());
 
     // The main checkout is on the base: ahead and behind are unknown, so it is never "no changes".

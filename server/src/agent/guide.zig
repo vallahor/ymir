@@ -264,8 +264,7 @@ pub fn turn(
             try composite_module.composite(state, arena, options)
         else
             "";
-        line = try std.fmt.allocPrint(
-            arena,
+        line = try arena.print(
             "{s}{s}",
             .{ PREFIX, try state.line(arena, composite) },
         );
@@ -330,8 +329,7 @@ fn lines(
 ) error{OutOfMemory}!Lines {
     const line = try guide.hint(arena, context, ran, explored);
     return .{
-        .hint = if (line.len > 0) try std.fmt.allocPrint(
-            arena,
+        .hint = if (line.len > 0) try arena.print(
             "{s}{s}",
             .{ PREFIX, line },
         ) else "",
@@ -853,7 +851,7 @@ fn ops_of(arena: Allocator, context: Context, calls: []const Call) error{OutOfMe
                 try ops.append(arena, op);
             }
             if (call.failed and ops.items.len == 1) {
-                try ops.append(arena, .{ .kind = .verify, .failed = true, .key = try std.fmt.allocPrint(arena, "codemode {s}", .{code}), .text = code, .loc = loc });
+                try ops.append(arena, .{ .kind = .verify, .failed = true, .key = try arena.print("codemode {s}", .{code}), .text = code, .loc = loc });
             }
             continue;
         }
@@ -876,13 +874,13 @@ fn report_loc(arena: Allocator, report: []const u8, cwd: []const u8) error{OutOf
     const path = relative(text_of(failures[0], "path"), cwd);
     const line = field(failures[0], "line") orelse return "";
     if (path.len == 0 or line != .integer or line.integer <= 0) return "";
-    return std.fmt.allocPrint(arena, "{s}:{d}", .{ path, line.integer });
+    return arena.print("{s}:{d}", .{ path, line.integer });
 }
 
 /// The project declares its checks: .ymir/checks.json is in the working folder.
 fn declared(context: Context) bool {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = if (context.cwd.len > 0) std.fmt.bufPrint(&buffer, "{s}/.ymir/checks.json", .{context.cwd}) catch return false else ".ymir/checks.json";
+    const path = if (context.cwd.len > 0) std.mem.print(&buffer, "{s}/.ymir/checks.json", .{context.cwd}) catch return false else ".ymir/checks.json";
     std.Io.Dir.cwd().access(context.io, path, .{}) catch return false;
     return true;
 }
@@ -927,7 +925,7 @@ fn contains(list: anytype, text: []const u8) bool {
 fn format_text(arena: Allocator, comptime format: []const u8, args: anytype) error{
     OutOfMemory,
 }![]const u8 {
-    return std.fmt.allocPrint(arena, format, args);
+    return arena.print(format, args);
 }
 
 /// Writes `text` with each `%s` replaced by the next of `args`.
@@ -999,7 +997,7 @@ fn relative(path: []const u8, cwd: []const u8) []const u8 {
 
 fn under(arena: Allocator, cwd: []const u8, path: []const u8) error{OutOfMemory}![]const u8 {
     if (cwd.len == 0) return path;
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ cwd, path });
+    return arena.print("{s}/{s}", .{ cwd, path });
 }
 
 /// A test file by its name or folder: test_x, x_test., x.test., x_spec., x.spec., or a part of
@@ -1473,7 +1471,7 @@ test "guide: Tests names the sibling test file once, before the first edit" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.zig", .data = "x\n" });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "b_test.zig", .data = "y\n" });
     var cwd_buffer: [128]u8 = undefined;
-    const cwd = try std.fmt.bufPrint(&cwd_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const cwd = try std.mem.print(&cwd_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const context: Context = .{ .io = testing.io, .cwd = cwd };
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

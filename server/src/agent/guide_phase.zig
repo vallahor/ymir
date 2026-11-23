@@ -379,11 +379,11 @@ pub fn op_of(arena: Allocator, cwd: []const u8, name: []const u8, args_json: []c
             // A pipeline's exit is its last stage's: a pass there says nothing of the stage
             // that verifies.
             if (!failed and pipe_hides(command)) return .{ .shell = true };
-            return .{ .kind = .verify, .failed = failed, .key = try std.fmt.allocPrint(arena, "bash {s}", .{command}), .text = command, .scope = try without_cwd(arena, cwd, command), .shell = true };
+            return .{ .kind = .verify, .failed = failed, .key = try arena.print("bash {s}", .{command}), .text = command, .scope = try without_cwd(arena, cwd, command), .shell = true };
         },
-        .check => return .{ .kind = .verify, .failed = failed, .compile = true, .key = try std.fmt.allocPrint(arena, "check {s}", .{args_json}), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try check_call(arena, args_json) },
+        .check => return .{ .kind = .verify, .failed = failed, .compile = true, .key = try arena.print("check {s}", .{args_json}), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try check_call(arena, args_json) },
         // A declared runner: its pass can cover the packages it names.
-        .tests, .headless => return .{ .kind = .verify, .failed = failed, .declared = true, .key = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, args_json }), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try lua_call(arena, name, args_json) },
+        .tests, .headless => return .{ .kind = .verify, .failed = failed, .declared = true, .key = try arena.print("{s} {s}", .{ name, args_json }), .text = args_json, .scope = try without_cwd(arena, cwd, args_json), .call = try lua_call(arena, name, args_json) },
         .gate => {
             // A job still running verifies nothing yet.
             if (std.mem.find(u8, args_json, "\"running\"") != null) return .{ .shell = true };
@@ -456,7 +456,7 @@ pub fn loc_file(loc: []const u8) []const u8 {
 /// `text` with each "CWD/" removed.
 fn without_cwd(arena: Allocator, cwd: []const u8, text: []const u8) error{OutOfMemory}![]const u8 {
     if (cwd.len == 0) return text;
-    const prefix = try std.fmt.allocPrint(arena, "{s}/", .{cwd});
+    const prefix = try arena.print("{s}/", .{cwd});
     return std.mem.replaceOwned(u8, arena, text, prefix, "");
 }
 
@@ -596,7 +596,7 @@ pub fn locations(arena: Allocator, io: std.Io, text: []const u8, cwd: []const u8
         locs.writer.print("{s}:{d}", .{ path, found.line }) catch return error.OutOfMemory;
     }
     if (line_count == 0) return .{};
-    return .{ .loc = try std.fmt.allocPrint(arena, "{s}:{d}", .{ first, lines[0] }), .locs = locs.written() };
+    return .{ .loc = try arena.print("{s}:{d}", .{ first, lines[0] }), .locs = locs.written() };
 }
 
 const Location = struct { path: []const u8, line: u64 };
@@ -821,7 +821,7 @@ test "guide phase: the first location is a file under the folder" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const text = try std.fmt.allocPrint(arena, "error at none.zig:3\n{s}/src/a.zig:12:5: error: x\nsrc/a.zig:2", .{cwd});
+    const text = try arena.print("error at none.zig:3\n{s}/src/a.zig:12:5: error: x\nsrc/a.zig:2", .{cwd});
     try testing.expectEqualStrings("src/a.zig:12", try first_location(arena, testing.io, text, cwd));
     try testing.expectEqualStrings("src/a.zig:7", try first_location(arena, testing.io, "panic (src/a.zig(7): no", cwd));
     try testing.expectEqualStrings("", try first_location(arena, testing.io, CONTEXT_HEAD ++ "\nsrc/a.zig:1", cwd));

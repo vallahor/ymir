@@ -183,16 +183,14 @@ pub fn call(
         error.DuplicateField,
         error.LengthMismatch,
         => .{
-            .text = try std.fmt.allocPrint(
-                arena,
+            .text = try arena.print(
                 "{s} refused: bad arguments ({t})",
                 .{ @tagName(name), err },
             ),
             .failed = true,
         },
         // Every other failure is named by its error.
-        else => .{ .text = try std.fmt.allocPrint(
-            arena,
+        else => .{ .text = try arena.print(
             "{s} failed: {t}",
             .{ @tagName(name), err },
         ), .failed = true },
@@ -205,7 +203,7 @@ fn refuse(
     comptime format: []const u8,
     args: anytype,
 ) error{ Refused, OutOfMemory } {
-    coordinator.last_refusal = try std.fmt.allocPrint(arena, format, args);
+    coordinator.last_refusal = try arena.print(format, args);
     return error.Refused;
 }
 
@@ -427,12 +425,12 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         );
     }
     return .{
-        .text = try std.fmt.allocPrint(arena, "started {s}{s}{s}", .{
+        .text = try arena.print("started {s}{s}{s}", .{
             id,
             if (args.name.len != 0) " as " else "",
             args.name,
         }),
-        .details_json = try std.fmt.allocPrint(arena, "{{\"run\":\"{s}\"}}", .{id}),
+        .details_json = try arena.print("{{\"run\":\"{s}\"}}", .{id}),
     };
 }
 
@@ -492,8 +490,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             try started.appendSlice(arena, "; ");
             try started.appendSlice(arena, result.text);
         }
-        return .{ .text = try std.fmt.allocPrint(
-            arena,
+        return .{ .text = try arena.print(
             "created P{d} with {d} steps{s}",
             .{ id, steps.len, started.items },
         ) };
@@ -520,7 +517,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .checker = coordinator.caller.id,
             .owner = true,
         }, now)) {
-            .ok => |changed| .{ .text = try std.fmt.allocPrint(arena, "P{d} step {d}: {t}{s}", .{
+            .ok => |changed| .{ .text = try arena.print("P{d} step {d}: {t}{s}", .{
                 id,
                 args.step,
                 changed.state,
@@ -565,8 +562,7 @@ fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError
         .checker = coordinator.caller.id,
         .owner = true,
     }, coordinator.clock.wall_ms())) {
-        .ok => |changed| .{ .text = try std.fmt.allocPrint(
-            arena,
+        .ok => |changed| .{ .text = try arena.print(
             "P{d} step {d} closed{s}",
             .{ id, args.step, if (changed.plan_ended) "; the plan ended" else "" },
         ) },
@@ -596,8 +592,7 @@ fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallErr
         coordinator.caller.id,
         coordinator.clock.wall_ms(),
     )) {
-        .ok => .{ .text = try std.fmt.allocPrint(
-            arena,
+        .ok => .{ .text = try arena.print(
             "review of step {d}: {t}",
             .{ args.step, verdict },
         ) },
@@ -659,8 +654,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         });
         if (!reply.ok) return coordinator.refuse(arena, "resume refused: {s}", .{reply.@"error"});
         // The resume line follows the text.
-        const text = try std.fmt.allocPrint(
-            arena,
+        const text = try arena.print(
             "{s} had ended: resumed with the message. Done: resume {s}.",
             .{ to, to },
         );
@@ -688,8 +682,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     if (coordinator.ring) |ring| ring(to);
     // An oracle answers for main: main hears what it answered.
     if (coordinator.caller.role == .oracle) if (asked) |question| {
-        const notice = try std.fmt.allocPrint(
-            arena,
+        const notice = try arena.print(
             ORACLE_PREFIX ++ "While you were busy, your oracle answered #{d} from {s}.\nQ: " ++
                 "{s}\nA: {s}",
             .{ args.reply, question.sender, question.text, args.text },
@@ -708,8 +701,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     else
         .message;
     return .{
-        .text = try std.fmt.allocPrint(arena, "{t} {d} queued to {s}", .{ kind, id, to }),
-        .details_json = try std.fmt.allocPrint(arena, "{{\"id\":{d},\"state\":\"queued\"}}", .{id}),
+        .text = try arena.print("{t} {d} queued to {s}", .{ kind, id, to }),
+        .details_json = try arena.print("{{\"id\":{d},\"state\":\"queued\"}}", .{id}),
     };
 }
 
@@ -729,7 +722,7 @@ fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) CallError!R
     const arg = if (kind == .worker) args.ids[0] else "";
     const until = if (args.seconds > 0) coordinator.clock.wall_ms() + args.seconds * 1000 else 0;
     return .{
-        .text = try std.fmt.allocPrint(arena, "waiting: {t}", .{kind}),
+        .text = try arena.print("waiting: {t}", .{kind}),
         .details_json = try std.json.Stringify.valueAlloc(arena, .{
             .wait = .{ .kind = kind, .arg = arg, .until_ms = until },
         }, .{}),
@@ -764,7 +757,7 @@ fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) Cal
         "approval refused: #{d} is no open item of yours",
         .{args.id},
     );
-    return .{ .text = try std.fmt.allocPrint(arena, "approval #{d}: {t}", .{ args.id, given }) };
+    return .{ .text = try arena.print("approval #{d}: {t}", .{ args.id, given }) };
 }
 
 const From = enum { runs, mail, plans };
@@ -854,8 +847,7 @@ fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) CallError
         }
     }
     try out.writer.print("{d} rows", .{count});
-    const details = try std.fmt.allocPrint(
-        arena,
+    const details = try arena.print(
         "{{\"columns\":{f},\"rows\":[{s}],\"count\":{d},\"more\":{},\"text\":{f}}}",
         .{
             std.json.fmt(columns, .{}),
@@ -911,9 +903,9 @@ fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) (db_module.Er
     try Scheduler.cost_text(&footer.writer, run.cost);
     try footer.writer.writeByte(']');
     const answer = std.mem.trim(u8, statement.column_text(1), " \t\r\n");
-    if (run.state == .done and answer.len != 0) return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ answer, footer.written() }) };
+    if (run.state == .done and answer.len != 0) return .{ .text = try arena.print("{s}\n\n{s}", .{ answer, footer.written() }) };
     const why = if (run.@"error".len != 0) run.@"error" else "it gave no answer";
-    return .{ .text = try std.fmt.allocPrint(arena, "consult: the consultant {s} ended {t}: {s}\n{s}", .{ id, run.state, why, footer.written() }), .failed = true };
+    return .{ .text = try arena.print("consult: the consultant {s} ended {t}: {s}\n{s}", .{ id, run.state, why, footer.written() }), .failed = true };
 }
 
 fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T {

@@ -926,7 +926,7 @@ fn optimize_concat(b: *Builder, tree: u32) Allocator.Error!Opt {
         changes += o.changes;
         if (o.node == NONE) {
             const l = list(b, tree);
-            std.mem.copyForwards(u32, l[i .. l.len - 1], l[i + 1 ..]);
+            @memmove(l[i .. l.len - 1], l[i + 1 ..]);
             b.nodes.items(.b)[tree] -= 1;
             changes += 1;
         } else {

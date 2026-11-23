@@ -42,7 +42,7 @@ pub fn read(arena: Allocator, db: sqlite.Db, root: []const u8, id: []const u8) (
 
 /// Writes the policy of plugin `id` for `root`, in place of the old one.
 pub fn write(scratch: Allocator, db: sqlite.Db, root: []const u8, id: []const u8, policy: Policy) (sqlite.Error || Allocator.Error)!void {
-    const text = try std.fmt.allocPrint(scratch, "{{\"trusted\":\"{s}\",\"enabled\":{},\"config\":{s}}}", .{ policy.trusted, policy.enabled, policy.config });
+    const text = try scratch.print("{{\"trusted\":\"{s}\",\"enabled\":{},\"config\":{s}}}", .{ policy.trusted, policy.enabled, policy.config });
     var statement = try db.prepare("INSERT INTO plugin_policy (project_root, plugin_id, policy) VALUES (?1, ?2, ?3) " ++
         "ON CONFLICT (project_root, plugin_id) DO UPDATE SET policy = excluded.policy");
     defer statement.finalize();
@@ -90,7 +90,7 @@ test "plugin consent: a written policy reads back; another root has none" {
     const arena = arena_state.allocator();
     var real: [std.fs.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(testing.io, &real);
-    const path = try std.fmt.allocPrintSentinel(arena, "{s}/" ++ STORE_FILE, .{real[0..length]}, 0);
+    const path = try arena.printSentinel("{s}/" ++ STORE_FILE, .{real[0..length]}, 0);
     var refusal: store.Refusal = .{};
     var db = try open_store(path, &refusal);
     defer db.close();

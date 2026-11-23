@@ -184,13 +184,12 @@ pub fn init(
     errdefer gpa.free(dir);
     const git_dir = try std.fs.path.join(gpa, &.{ dir, "git" });
     errdefer gpa.free(git_dir);
-    const index = try std.fmt.allocPrint(
-        gpa,
+    const index = try gpa.print(
         "{s}{c}index-{s}",
         .{ dir, std.fs.path.sep, owned_key },
     );
     errdefer gpa.free(index);
-    const input = try std.fmt.allocPrint(gpa, "{s}.in", .{index});
+    const input = try gpa.print("{s}.in", .{index});
     errdefer gpa.free(input);
     const inherited = try inherited_of(gpa, parent);
     return .{
@@ -273,7 +272,7 @@ pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
     }
     if (drops.items.len > 0) {
         try store.write_input(drops.items);
-        const spec = try std.fmt.allocPrint(scratch, "--pathspec-from-file={s}", .{store.input});
+        const spec = try scratch.print("--pathspec-from-file={s}", .{store.input});
         _ = try store.run_ok(
             scratch,
             &.{ "rm", "--cached", "-q", "--ignore-unmatch", spec, "--pathspec-file-nul" },
@@ -282,7 +281,7 @@ pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
     }
     if (adds.items.len > 0) {
         try store.write_input(adds.items);
-        const spec = try std.fmt.allocPrint(scratch, "--pathspec-from-file={s}", .{store.input});
+        const spec = try scratch.print("--pathspec-from-file={s}", .{store.input});
         _ = try store.run_ok(scratch, &.{ "add", "-A", "-f", spec, "--pathspec-file-nul" }, null);
     }
     const written = try store.run_ok(scratch, &.{"write-tree"}, null);
@@ -293,7 +292,7 @@ pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
 pub fn ref_name(store: *const Store, arena: Allocator, group_ns: u64, kind: Kind) error{
     OutOfMemory,
 }![]u8 {
-    return std.fmt.allocPrint(arena, REF_PREFIX ++ "{s}/{d}/{t}", .{ store.key, group_ns, kind });
+    return arena.print(REF_PREFIX ++ "{s}/{d}/{t}", .{ store.key, group_ns, kind });
 }
 
 /// Keeps `tree` as the snapshot `kind` of group `group_ns` (a new ref or a moved one).
@@ -307,7 +306,7 @@ pub fn pin(store: *Store, scratch: Allocator, group_ns: u64, kind: Kind, tree: T
 pub fn list(store: *Store, arena: Allocator, scope: Scope) Error![]Snapshot {
     if (!store.made(arena)) return &.{};
     const prefix = switch (scope) {
-        .own => try std.fmt.allocPrint(arena, REF_PREFIX ++ "{s}/", .{store.key}),
+        .own => try arena.print(REF_PREFIX ++ "{s}/", .{store.key}),
         .all => REF_PREFIX,
     };
     const count = std.fmt.comptimePrint("--count={d}", .{REFS_MAX});
@@ -459,7 +458,7 @@ fn write_backs(store: *Store, arena: Allocator, backs: []const Back) Error!void 
     }
     for (bases.items, lists.items) |base, paths| {
         try store.write_input(paths.items);
-        const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
+        const spec = try arena.print("--pathspec-from-file={s}", .{store.input});
         _ = try store.run_ok(arena, &.{ "checkout", &base, spec, "--pathspec-file-nul" }, null);
     }
 }
@@ -513,7 +512,7 @@ fn put_now(
     }
     if (again.items.len > 0) {
         try store.write_input(again.items);
-        const spec = try std.fmt.allocPrint(arena, "--pathspec-from-file={s}", .{store.input});
+        const spec = try arena.print("--pathspec-from-file={s}", .{store.input});
         _ = try store.run_ok(arena, &.{ "checkout", &now, spec, "--pathspec-file-nul" }, null);
     }
     for (backs, existed) |back, was| {
@@ -1253,7 +1252,7 @@ test "snapshot store: in a git repo an edit, a removal and a new file go back; t
     try testing.expectEqualStrings(head, try f.user_git(&.{ "rev-parse", "HEAD" }));
     const refs_after = try f.user_git(&.{"for-each-ref"});
     try testing.expectEqualStrings(refs, refs_after);
-    try testing.expect(std.mem.indexOf(u8, refs_after, "ymir") == null);
+    try testing.expect(std.mem.find(u8, refs_after, "ymir") == null);
     try testing.expectEqualStrings(stash, try f.user_git(&.{ "stash", "list" }));
     try testing.expectEqualStrings(status, try f.user_git(&.{ "status", "--porcelain" }));
 }
@@ -1409,7 +1408,7 @@ test "snapshot store: a write that fails in a restore puts the paths written bef
         .{ .path = "a.txt", .base = missing, .status = .modified },
     };
     try testing.expectError(error.GitFailed, store.restore_each(f.arena(), &backs, null, false));
-    try testing.expect(std.mem.indexOf(u8, store.why(), "checkout") != null);
+    try testing.expect(std.mem.find(u8, store.why(), "checkout") != null);
     try testing.expectEqualStrings("new\n", try f.get("new.txt"));
     try testing.expect(!f.exists("gone.txt"));
     try testing.expectEqualStrings("two\n", try f.get("a.txt"));

@@ -207,7 +207,7 @@ pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, i
     }
     std.Io.Dir.cwd().createDirPath(io, dir) catch return;
     // A private name, then one rename: another process sees no half copy.
-    const temp = try std.fmt.allocPrint(arena, "{s}.{d}", .{ ps, std.c.getpid() });
+    const temp = try arena.print("{s}.{d}", .{ ps, std.c.getpid() });
     const steps = [_][]const []const u8{
         &.{ "/usr/bin/install", "-m", "0755", "/bin/ps", temp },
         &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
@@ -428,18 +428,18 @@ pub fn environment(
     }
     if (proxy) {
         const net = profile.net;
-        const http = try std.fmt.allocPrint(arena, "http://ymir:{s}@127.0.0.1:{d}", .{ net.token, net.http_port });
-        const socks = try std.fmt.allocPrint(arena, "socks5h://ymir:{s}@127.0.0.1:{d}", .{ net.token, net.socks_port });
+        const http = try arena.print("http://ymir:{s}@127.0.0.1:{d}", .{ net.token, net.http_port });
+        const socks = try arena.print("socks5h://ymir:{s}@127.0.0.1:{d}", .{ net.token, net.socks_port });
         for ([_][]const u8{ "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" }) |key| {
-            try out.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ key, http }));
+            try out.append(arena, try arena.print("{s}={s}", .{ key, http }));
         }
-        try out.append(arena, try std.fmt.allocPrint(arena, "ALL_PROXY={s}", .{socks}));
-        try out.append(arena, try std.fmt.allocPrint(arena, "all_proxy={s}", .{socks}));
+        try out.append(arena, try arena.print("ALL_PROXY={s}", .{socks}));
+        try out.append(arena, try arena.print("all_proxy={s}", .{socks}));
         try out.append(arena, "NO_PROXY=localhost,127.0.0.1,::1");
         try out.append(arena, "no_proxy=localhost,127.0.0.1,::1");
         if (self_exe.len > 0) {
             // ssh reaches the SOCKS port through a stdio relay; ALL_PROXY names the port.
-            try out.append(arena, try std.fmt.allocPrint(arena, "GIT_SSH_COMMAND=ssh -o ProxyCommand='{s} net-connect %h %p'", .{self_exe}));
+            try out.append(arena, try arena.print("GIT_SSH_COMMAND=ssh -o ProxyCommand='{s} net-connect %h %p'", .{self_exe}));
         }
     }
     return out.items;
@@ -539,14 +539,14 @@ fn line_for(profile: *const Profile, path: []const u8, buffer: []u8) ?[]const u8
     for (profile.deny) |deny| {
         if (profile_module.in_tree(path, deny.path)) deny_why = deny.why;
     }
-    if (deny_why) |why| return std.fmt.bufPrint(buffer, "ymir sandbox: {s}: refused by {s}.\n", .{ path, why }) catch null;
+    if (deny_why) |why| return std.mem.print(buffer, "ymir sandbox: {s}: refused by {s}.\n", .{ path, why }) catch null;
     var read_only: ?[]const u8 = null;
     for (profile.write_rules) |rule| {
         if (profile_module.in_tree(path, rule.path)) read_only = if (rule.write) null else rule.path;
     }
-    if (read_only) |tree| return std.fmt.bufPrint(buffer, "ymir sandbox: {s}: in the read-only tree {s}.\n", .{ path, tree }) catch null;
+    if (read_only) |tree| return std.mem.print(buffer, "ymir sandbox: {s}: in the read-only tree {s}.\n", .{ path, tree }) catch null;
     if (!profile.writable(path)) {
-        return std.fmt.bufPrint(buffer, "ymir sandbox: {s}: outside the writable trees (the workspace, its temp folder and tool caches).\n", .{path}) catch null;
+        return std.mem.print(buffer, "ymir sandbox: {s}: outside the writable trees (the workspace, its temp folder and tool caches).\n", .{path}) catch null;
     }
     return null;
 }

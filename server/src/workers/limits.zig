@@ -82,7 +82,7 @@ pub fn read(db: Db, arena: std.mem.Allocator) Error!Limits {
 pub fn write(db: Db, limits: Limits) Error!void {
     const value = limits.clamped();
     var buffer: [64]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "{{\"global\":{d},\"session\":{d}}}", .{ value.global, value.session }) catch unreachable;
+    const text = std.mem.print(&buffer, "{{\"global\":{d},\"session\":{d}}}", .{ value.global, value.session }) catch unreachable;
     try kv_put(db, KEY_LIMITS, text);
 }
 

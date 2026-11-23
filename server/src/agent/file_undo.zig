@@ -168,12 +168,12 @@ pub const Outcome = union(enum) {
             .no_turn => "no turn to undo",
             .no_undo => "redo: no undo to undo",
             .redo_with_files => "redo takes no file names",
-            .not_uncertain => |names| std.fmt.allocPrint(arena, "not an uncertain file of the last turn: {s}", .{try join(arena, names)}),
-            .changed_outside => |conflict| std.fmt.allocPrint(arena, "Files not restored: changed outside ymir after its last write: {s}. {s} puts them back anyway.", .{
+            .not_uncertain => |names| arena.print("not an uncertain file of the last turn: {s}", .{try join(arena, names)}),
+            .changed_outside => |conflict| arena.print("Files not restored: changed outside ymir after its last write: {s}. {s} puts them back anyway.", .{
                 try join(arena, conflict.files),
                 if (conflict.redo) "/ymir-undo redo force" else "/ymir-undo force",
             }),
-            .failed => |reason| std.fmt.allocPrint(arena, "Files not restored: {s}", .{reason}),
+            .failed => |reason| arena.print("Files not restored: {s}", .{reason}),
         };
     }
 };
@@ -342,8 +342,7 @@ fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []co
     const store = &undo.store.?;
     const result = store.restore(arena, base, undo.known, force) catch |err| switch (err) {
         error.OutOfMemory => return "Files not restored: out of memory",
-        else => return std.fmt.allocPrint(
-            arena,
+        else => return arena.print(
             "Files not restored: {s}",
             .{store.why()},
         ) catch "Files not restored",
@@ -353,8 +352,7 @@ fn rewind_files(context: *anyopaque, arena: std.mem.Allocator, force: bool) []co
             arena,
             result.conflicts,
         ) catch return "Files not restored: changed outside ymir after its last write";
-        return std.fmt.allocPrint(
-            arena,
+        return arena.print(
             "Files not restored: changed outside ymir after its last write: {s}. rewind with " ++
                 "force: true puts them back anyway.",
             .{names},
@@ -851,7 +849,7 @@ fn changed(changes: []const Store.Change, path: []const u8) bool {
 /// The report of a restore.
 fn report(arena: std.mem.Allocator, restored: []const []const u8) error{OutOfMemory}![]const u8 {
     if (restored.len == 0) return "Files: nothing to restore.";
-    return std.fmt.allocPrint(arena, "Files restored ({d}): {s}", .{ restored.len, try join(arena, restored) });
+    return arena.print("Files restored ({d}): {s}", .{ restored.len, try join(arena, restored) });
 }
 
 fn join(arena: std.mem.Allocator, names: []const []const u8) error{OutOfMemory}![]const u8 {

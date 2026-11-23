@@ -74,7 +74,7 @@ pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
     const value = json5.parse(arena, text, options, &diagnostics) catch |err| {
         const why = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.DuplicateKey => try std.fmt.allocPrint(arena, "the key {s} twice", .{try quoted(arena, diagnostics.key)}),
+            error.DuplicateKey => try arena.print("the key {s} twice", .{try quoted(arena, diagnostics.key)}),
             else => json5.describe(err),
         };
         return .{ .failed = .{ .line = diagnostics.line, .why = why } };
@@ -83,7 +83,7 @@ pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
     if (value != .object) return .{ .failed = .{ .line = 1, .why = "not a JSON object" } };
     const object = value.object;
     if (object.count() > layers.MEMBERS_MAX) {
-        return .{ .failed = .{ .line = 1, .why = try std.fmt.allocPrint(arena, "more than {d} keys", .{layers.MEMBERS_MAX}) } };
+        return .{ .failed = .{ .line = 1, .why = try arena.print("more than {d} keys", .{layers.MEMBERS_MAX}) } };
     }
     const members = try arena.alloc(Member, object.count());
     for (object.keys(), object.values(), members) |key, member_value, *member| {
@@ -93,7 +93,7 @@ pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .failed = .{
                 .line = 1,
-                .why = try std.fmt.allocPrint(arena, "the key {s}: not a JSON value", .{try quoted(arena, key)}),
+                .why = try arena.print("the key {s}: not a JSON value", .{try quoted(arena, key)}),
             } },
         };
         member.* = .{ .key = key, .value = compact_value };
@@ -138,7 +138,7 @@ pub fn read_layer(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: [
     switch (try parse_members(arena, text)) {
         .members => |members| return .{ .values = .{ .members = members } },
         .failed => |failed| return .{
-            .failure = try std.fmt.allocPrint(arena, "{s}:{d}: {s}", .{ path, failed.line, failed.why }),
+            .failure = try arena.print("{s}:{d}: {s}", .{ path, failed.line, failed.why }),
         },
     }
 }
@@ -150,7 +150,7 @@ const IoError = std.Io.Dir.ReadFileAllocError || WriteError;
 fn io_failure(arena: std.mem.Allocator, err: IoError, path: []const u8, what: []const u8) Error![]const u8 {
     if (err == error.Canceled) return error.Canceled;
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return std.fmt.allocPrint(arena, "{s}: {s} ({s})", .{ path, what, @errorName(err) });
+    return arena.print("{s}: {s} ({s})", .{ path, what, @errorName(err) });
 }
 
 /// The refusal texts of a layer's values, each `path: <refusal>`: a key the layer may not
@@ -293,7 +293,7 @@ pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, tree: layers.Tree
         if (narrowed) |file| {
             var ignored: std.ArrayList([]const u8) = .empty;
             values = try layers.shared_narrow(arena, values, &stack, &ignored, tree, file);
-            for (ignored.items) |item| try errors.append(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, item }));
+            for (ignored.items) |item| try errors.append(arena, try arena.print("{s}: {s}", .{ path, item }));
         }
         const refused_start = errors.items.len;
         try value_errors(arena, path, layer, values, &errors);
@@ -374,8 +374,7 @@ pub fn write_checked(
     } else if (dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX))) |text| {
         switch (try parse_members(arena, text)) {
             .members => |got| try members.appendSlice(arena, got),
-            .failed => |failed| return .{ .refused = try std.fmt.allocPrint(
-                arena,
+            .failed => |failed| return .{ .refused = try arena.print(
                 "{s}:{d}: {s} (not written: fix the file first)",
                 .{ path, failed.line, failed.why },
             ) },
@@ -404,7 +403,7 @@ pub fn write_checked(
             }
         } else {
             if (members.items.len == layers.MEMBERS_MAX) {
-                return .{ .refused = try std.fmt.allocPrint(arena, "{s}: more than {d} keys (not written)", .{ path, layers.MEMBERS_MAX }) };
+                return .{ .refused = try arena.print("{s}: more than {d} keys (not written)", .{ path, layers.MEMBERS_MAX }) };
             }
             try members.append(arena, .{ .key = pair.key, .value = value });
             changed = true;
@@ -680,7 +679,7 @@ test "settings files: a bad file" {
         switch (try parse_members(arena, case[0])) {
             .members => return error.TestUnexpectedResult,
             .failed => |failed| {
-                const shown = try std.fmt.allocPrint(arena, "{d}: {s}", .{ failed.line, failed.why });
+                const shown = try arena.print("{d}: {s}", .{ failed.line, failed.why });
                 try testing.expectEqualStrings(case[1], shown);
             },
         }

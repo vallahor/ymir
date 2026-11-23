@@ -29,7 +29,7 @@ pub const Error = error{ NameTooLong, PinFailed };
 pub fn build_id(buffer: []u8, configured: []const u8, stat: File.Stat) Error![]const u8 {
     if (configured.len != 0 and !std.mem.eql(u8, configured, DEV_ID)) return configured;
     const mtime: u128 = @intCast(@max(0, stat.mtime.nanoseconds));
-    return std.fmt.bufPrint(buffer, "{s}-{x}-{x}", .{ DEV_ID, stat.size, mtime }) catch error.NameTooLong;
+    return std.mem.print(buffer, "{s}-{x}-{x}", .{ DEV_ID, stat.size, mtime }) catch error.NameTooLong;
 }
 
 /// Pins `exe` into `workers_dir` under `id` and returns the pinned path (in `buffer`).
@@ -38,15 +38,15 @@ pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: [
     const cwd = Io.Dir.cwd();
     const sep = std.fs.path.sep_str;
     const base = std.fs.path.basename(exe);
-    const final = std.fmt.bufPrint(buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}" ++ sep ++ "{s}", .{ workers_dir, id, base }) catch return error.NameTooLong;
+    const final = std.mem.print(buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}" ++ sep ++ "{s}", .{ workers_dir, id, base }) catch return error.NameTooLong;
     if (cwd.statFile(io, final, .{})) |_| return final else |_| {}
 
     var dir_buffer: [PATH_MAX]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}", .{ workers_dir, id }) catch return error.NameTooLong;
+    const dir = std.mem.print(&dir_buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}", .{ workers_dir, id }) catch return error.NameTooLong;
     var tmp_buffer: [PATH_MAX]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tmp_buffer, "{s}.tmp-{x}", .{ dir, tag }) catch return error.NameTooLong;
+    const tmp = std.mem.print(&tmp_buffer, "{s}.tmp-{x}", .{ dir, tag }) catch return error.NameTooLong;
     var file_buffer: [PATH_MAX]u8 = undefined;
-    const tmp_file = std.fmt.bufPrint(&file_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, base }) catch return error.NameTooLong;
+    const tmp_file = std.mem.print(&file_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, base }) catch return error.NameTooLong;
 
     drop_tmp(io, tmp);
     cwd.createDirPath(io, tmp) catch return error.PinFailed;
@@ -70,14 +70,14 @@ fn pin_library(io: Io, from: []const u8, to: []const u8) void {
     var library_buffer: [PATH_MAX]u8 = undefined;
     const too_long = "workers: the pin has no fff library: the path is too long";
     const name = "{s}" ++ sep ++ fff.LIBRARY_NAME;
-    const library = std.fmt.bufPrint(&library_buffer, name, .{from}) catch
+    const library = std.mem.print(&library_buffer, name, .{from}) catch
         return std.log.warn(too_long, .{});
     const stat = Io.Dir.cwd().statFile(io, library, .{}) catch return;
     if (stat.kind != .file) {
         return std.log.warn("workers: the pin has no fff library: {s} is no file", .{library});
     }
     var target_buffer: [PATH_MAX]u8 = undefined;
-    const target = std.fmt.bufPrint(&target_buffer, name, .{to}) catch
+    const target = std.mem.print(&target_buffer, name, .{to}) catch
         return std.log.warn(too_long, .{});
     link_or_copy(io, library, target) catch |err|
         std.log.warn("workers: the pin has no fff library: {s}: {t}", .{ library, err });
@@ -103,7 +103,7 @@ fn drop_tmp(io: Io, tmp: []const u8) void {
 /// Returns the count removed.
 pub fn prune(io: Io, workers_dir: []const u8, keep: []const u8) u32 {
     var path_buffer: [PATH_MAX]u8 = undefined;
-    const bin = std.fmt.bufPrint(&path_buffer, "{s}" ++ std.fs.path.sep_str ++ "bin", .{workers_dir}) catch return 0;
+    const bin = std.mem.print(&path_buffer, "{s}" ++ std.fs.path.sep_str ++ "bin", .{workers_dir}) catch return 0;
     var folder = Io.Dir.cwd().openDir(io, bin, .{ .iterate = true }) catch return 0;
     defer folder.close(io);
     // Names first, then removal: a folder does not change under its own iterator.
@@ -130,7 +130,7 @@ pub fn prune(io: Io, workers_dir: []const u8, keep: []const u8) u32 {
 const testing = std.testing;
 
 fn tmp_path(buffer: []u8, tmp: *const testing.TmpDir) []const u8 {
-    return std.fmt.bufPrint(buffer, ".zig-cache" ++ std.fs.path.sep_str ++ "tmp" ++ std.fs.path.sep_str ++ "{s}", .{&tmp.sub_path}) catch unreachable;
+    return std.mem.print(buffer, ".zig-cache" ++ std.fs.path.sep_str ++ "tmp" ++ std.fs.path.sep_str ++ "{s}", .{&tmp.sub_path}) catch unreachable;
 }
 
 test "workers pin: the pin is the host's own binary, made once and reused; prune keeps it" {
@@ -160,7 +160,7 @@ test "workers pin: the pin is the host's own binary, made once and reused; prune
     var again_buffer: [PATH_MAX]u8 = undefined;
     try testing.expectEqualStrings(pinned, try pin(io, &again_buffer, root, exe, id, 2));
     var leftover_buffer: [PATH_MAX]u8 = undefined;
-    const leftover = try std.fmt.bufPrint(&leftover_buffer, "{s}/bin/{s}.tmp-2", .{ root, id });
+    const leftover = try std.mem.print(&leftover_buffer, "{s}/bin/{s}.tmp-2", .{ root, id });
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, leftover, .{}));
 
     try tmp.dir.createDirPath(io, "bin/old-build");
@@ -185,12 +185,12 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
     var exe_buffer: [PATH_MAX]u8 = undefined;
     const beside = "{s}" ++ sep ++ fff.LIBRARY_NAME;
     const in_build = "{s}" ++ sep ++ "build" ++ sep ++ "ymir-server";
-    const exe = try std.fmt.bufPrint(&exe_buffer, in_build, .{root});
+    const exe = try std.mem.print(&exe_buffer, in_build, .{root});
     var buffer: [PATH_MAX]u8 = undefined;
     const pinned = try pin(io, &buffer, root, exe, "b1", 1);
     var library_buffer: [PATH_MAX]u8 = undefined;
     const pin_dir = std.fs.path.dirname(pinned).?;
-    const library = try std.fmt.bufPrint(&library_buffer, beside, .{pin_dir});
+    const library = try std.mem.print(&library_buffer, beside, .{pin_dir});
     var content_buffer: [64]u8 = undefined;
     const library_content = try Io.Dir.cwd().readFile(io, library, &content_buffer);
     try testing.expectEqualStrings("library v1", library_content);
@@ -198,10 +198,10 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
     // No library beside the host's binary: the pin has none either.
     var bare_buffer: [PATH_MAX]u8 = undefined;
     const in_bare = "{s}" ++ sep ++ "bare" ++ sep ++ "ymir-server";
-    const bare = try std.fmt.bufPrint(&bare_buffer, in_bare, .{root});
+    const bare = try std.mem.print(&bare_buffer, in_bare, .{root});
     const bare_pinned = try pin(io, &buffer, root, bare, "b2", 1);
     const bare_dir = std.fs.path.dirname(bare_pinned).?;
-    const bare_library = try std.fmt.bufPrint(&library_buffer, beside, .{bare_dir});
+    const bare_library = try std.mem.print(&library_buffer, beside, .{bare_dir});
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, bare_library, .{}));
 
     // A library that is no file (here a folder): the pin still comes, with no library beside it.
@@ -209,7 +209,7 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
     try tmp.dir.writeFile(io, .{ .sub_path = "odd/ymir-server", .data = "server v3" });
     var odd_buffer: [PATH_MAX]u8 = undefined;
     const in_odd = "{s}" ++ sep ++ "odd" ++ sep ++ "ymir-server";
-    const odd = try std.fmt.bufPrint(&odd_buffer, in_odd, .{root});
+    const odd = try std.mem.print(&odd_buffer, in_odd, .{root});
     const level = testing.log_level;
     testing.log_level = .err;
     const odd_result = pin(io, &buffer, root, odd, "b3", 1);
@@ -219,7 +219,7 @@ test "workers pin: the fff library beside the host's binary goes beside the pin"
     const odd_read = try Io.Dir.cwd().readFile(io, odd_pinned, &odd_content);
     try testing.expectEqualStrings("server v3", odd_read);
     const odd_dir = std.fs.path.dirname(odd_pinned).?;
-    const odd_library = try std.fmt.bufPrint(&library_buffer, beside, .{odd_dir});
+    const odd_library = try std.mem.print(&library_buffer, beside, .{odd_dir});
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, odd_library, .{}));
 }
 
@@ -232,7 +232,7 @@ test "workers pin: on another volume the pin is a copy (RAM disk)" {
     const source = try Io.Dir.cwd().statFile(io, exe, .{});
     // Room for the binary twice, in 512-byte sectors.
     var sectors_buffer: [64]u8 = undefined;
-    const sectors = try std.fmt.bufPrint(&sectors_buffer, "ram://{d}", .{source.size / 256 + 16384});
+    const sectors = try std.mem.print(&sectors_buffer, "ram://{d}", .{source.size / 256 + 16384});
     const attach = std.process.run(gpa, io, .{ .argv = &.{ "hdiutil", "attach", "-nomount", sectors } }) catch return error.SkipZigTest;
     defer gpa.free(attach.stdout);
     defer gpa.free(attach.stderr);
@@ -246,13 +246,13 @@ test "workers pin: on another volume the pin is a copy (RAM disk)" {
         }
     }
     var name_buffer: [64]u8 = undefined;
-    const name = try std.fmt.bufPrint(&name_buffer, "ymirpin{x}", .{source.mtime.nanoseconds & 0xffffff});
+    const name = try std.mem.print(&name_buffer, "ymirpin{x}", .{source.mtime.nanoseconds & 0xffffff});
     const erase = try std.process.run(gpa, io, .{ .argv = &.{ "diskutil", "erasevolume", "HFS+", name, device } });
     defer gpa.free(erase.stdout);
     defer gpa.free(erase.stderr);
     try testing.expect(erase.term.success());
     var root_buffer: [PATH_MAX]u8 = undefined;
-    const root = try std.fmt.bufPrint(&root_buffer, "/Volumes/{s}/workers", .{name});
+    const root = try std.mem.print(&root_buffer, "/Volumes/{s}/workers", .{name});
 
     var buffer: [PATH_MAX]u8 = undefined;
     const pinned = try pin(io, &buffer, root, exe, "b1", 1);

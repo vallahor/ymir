@@ -549,7 +549,7 @@ fn socks_open(proxy: *Proxy, io: Io, reader: *Io.Reader, writer: *Io.Writer) Ope
     const host: []const u8 = switch (address_type) {
         1 => blk: {
             const b = try reader.take(4);
-            break :blk std.fmt.bufPrint(&host_buffer, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch unreachable;
+            break :blk std.mem.print(&host_buffer, "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch unreachable;
         },
         3 => blk: {
             const len = try reader.takeByte();
@@ -671,7 +671,7 @@ const Client = struct {
 
 fn authorization(buffer: []u8, token: []const u8) []const u8 {
     var plain_buffer: [64]u8 = undefined;
-    const plain = std.fmt.bufPrint(&plain_buffer, "ymir:{s}", .{token}) catch unreachable;
+    const plain = std.mem.print(&plain_buffer, "ymir:{s}", .{token}) catch unreachable;
     const encoded = std.base64.standard.Encoder.encode(buffer, plain);
     return encoded;
 }
@@ -689,7 +689,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
     var entry_buffer: [32]u8 = undefined;
-    try list.add_texts(gpa, &.{ try std.fmt.bufPrint(&entry_buffer, "127.0.0.1:{d}", .{echo_port}), "localhost:*" });
+    try list.add_texts(gpa, &.{ try std.mem.print(&entry_buffer, "127.0.0.1:{d}", .{echo_port}), "localhost:*" });
     var fake: FakeDecider = .{};
     var proxy = try Proxy.init(io, &list, .{ .decider = fake.decider() });
     defer proxy.deinit(io);
@@ -705,7 +705,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         var client: Client = .{ .stream = undefined };
         try client.open(io, proxy.http_port);
         defer client.close(io);
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, auth }));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, auth }));
         try testing.expectEqualStrings("HTTP/1.1 200 Connection established", try client.status(&status_buffer));
         try client.send("ping\n");
         try testing.expectEqualStrings("ping", try client.line());
@@ -716,7 +716,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         var client: Client = .{ .stream = undefined };
         try client.open(io, proxy.http_port);
         defer client.close(io);
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT evil.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{auth}));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT evil.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{auth}));
         try testing.expectEqualStrings("HTTP/1.1 403 Forbidden", try client.status(&status_buffer));
         const body = trim_line(try client.reader.interface.takeDelimiterInclusive('\n'));
         try testing.expect(std.mem.find(u8, body, "evil.example:443") != null);
@@ -729,7 +729,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         var client: Client = .{ .stream = undefined };
         try client.open(io, proxy.http_port);
         defer client.close(io);
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT ruled.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{auth}));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT ruled.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{auth}));
         try testing.expectEqualStrings("HTTP/1.1 403 Forbidden", try client.status(&status_buffer));
         try testing.expectEqual(net.Reason.rule, fake.last.?.reason);
     }
@@ -738,7 +738,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         var client: Client = .{ .stream = undefined };
         try client.open(io, proxy.http_port);
         defer client.close(io);
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT localhost:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, auth }));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT localhost:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, auth }));
         try testing.expectEqualStrings("HTTP/1.1 403 Forbidden", try client.status(&status_buffer));
         try testing.expectEqual(net.Reason.internal, fake.last.?.reason);
     }
@@ -748,7 +748,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         var client: Client = .{ .stream = undefined };
         try client.open(io, proxy.http_port);
         defer client.close(io);
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\n\r\n", .{echo_port}));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\n\r\n", .{echo_port}));
         try testing.expectEqualStrings("HTTP/1.1 407 Proxy Authentication Required", try client.status(&status_buffer));
     }
     proxy.remove_token(io, shell.shell);
@@ -756,7 +756,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
         var client: Client = .{ .stream = undefined };
         try client.open(io, proxy.http_port);
         defer client.close(io);
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, auth }));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, auth }));
         try testing.expectEqualStrings("HTTP/1.1 407 Proxy Authentication Required", try client.status(&status_buffer));
     }
     try testing.expectEqual(recorded, fake.recorded);
@@ -767,7 +767,7 @@ test "sandbox proxy: CONNECT through the allowlist, refusals and the token" {
 fn socket_path(io: Io, buffer: *[48]u8) []const u8 {
     var bytes: [8]u8 = undefined;
     io.random(&bytes);
-    return std.fmt.bufPrint(buffer, "/tmp/ymir-proxy-{s}.sock", .{std.fmt.bytesToHex(bytes, .lower)}) catch unreachable;
+    return std.mem.print(buffer, "/tmp/ymir-proxy-{s}.sock", .{std.fmt.bytesToHex(bytes, .lower)}) catch unreachable;
 }
 
 test "sandbox proxy: the Unix socket serves HTTP and SOCKS5 by the first byte" {
@@ -783,7 +783,7 @@ test "sandbox proxy: the Unix socket serves HTTP and SOCKS5 by the first byte" {
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
     var entry_buffer: [32]u8 = undefined;
-    try list.add_texts(gpa, &.{try std.fmt.bufPrint(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
+    try list.add_texts(gpa, &.{try std.mem.print(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
     var proxy = try Proxy.init(io, &list, .{});
     defer proxy.deinit(io);
     var path_buffer: [48]u8 = undefined;
@@ -801,7 +801,7 @@ test "sandbox proxy: the Unix socket serves HTTP and SOCKS5 by the first byte" {
         var auth_buffer: [128]u8 = undefined;
         var request_buffer: [256]u8 = undefined;
         var status_buffer: [256]u8 = undefined;
-        try client.send(try std.fmt.bufPrint(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, authorization(&auth_buffer, &shell.token) }));
+        try client.send(try std.mem.print(&request_buffer, "CONNECT 127.0.0.1:{d} HTTP/1.1\r\nProxy-Authorization: Basic {s}\r\n\r\n", .{ echo_port, authorization(&auth_buffer, &shell.token) }));
         try testing.expectEqualStrings("HTTP/1.1 200 Connection established", try client.status(&status_buffer));
         try client.send("ping\n");
         try testing.expectEqualStrings("ping", try client.line());
@@ -834,7 +834,7 @@ test "sandbox proxy: SOCKS5 with the token, the ask mode and a closed network" {
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
     var entry_buffer: [32]u8 = undefined;
-    try list.add_texts(gpa, &.{try std.fmt.bufPrint(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
+    try list.add_texts(gpa, &.{try std.mem.print(&entry_buffer, "127.0.0.1:{d}", .{echo_port})});
     var fake: FakeDecider = .{};
     var proxy = try Proxy.init(io, &list, .{ .decider = fake.decider(), .ask_mode = true });
     defer proxy.deinit(io);
@@ -920,7 +920,7 @@ test "sandbox proxy: authorities and the basic password" {
     try testing.expect(split_authority("h:99999") == null);
     var buffer: [64]u8 = undefined;
     var encoded_buffer: [64]u8 = undefined;
-    try testing.expectEqualStrings("tok", basic_password(&buffer, try std.fmt.bufPrint(&encoded_buffer, "Basic {s}", .{std.base64.standard.Encoder.encode(&buffer, "ymir:tok")})).?);
+    try testing.expectEqualStrings("tok", basic_password(&buffer, try std.mem.print(&encoded_buffer, "Basic {s}", .{std.base64.standard.Encoder.encode(&buffer, "ymir:tok")})).?);
     try testing.expect(basic_password(&buffer, "Basic Zm9vOmJhcg==") == null); // foo:bar
     try testing.expect(basic_password(&buffer, "Bearer x") == null);
 }

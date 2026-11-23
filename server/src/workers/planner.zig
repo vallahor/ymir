@@ -504,7 +504,7 @@ const TestPlanner = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var buffer: [256]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+        const path = try std.mem.printSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
         var refusal: store.Refusal = .{};
         return .{ .tmp = tmp, .db = try store.open(.planner, path, .read_write, &refusal) };
     }

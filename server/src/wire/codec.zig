@@ -230,7 +230,7 @@ pub fn write_float(w: *std.Io.Writer, value: f64) EncodeError!void {
     if (!std.math.isFinite(value)) return error.NonFiniteFloat;
     var buffer: [64]u8 = undefined;
     // `{e}` gives the shortest round-trip digits, as `d.ddde±N`.
-    const scientific = std.fmt.bufPrint(&buffer, "{e}", .{value}) catch unreachable;
+    const scientific = std.mem.print(&buffer, "{e}", .{value}) catch unreachable;
     var digits: [32]u8 = undefined;
     var digit_count: usize = 0;
     var index: usize = 0;

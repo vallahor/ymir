@@ -288,7 +288,7 @@ pub fn str_at_frame(ev: *Eval, i: u32, msg: []const u8) Error!Value {
 /// A string value of formatted text (the bytes go to the byte store).
 pub fn str_fmt(ev: *Eval, comptime format: []const u8, args: anytype) Error!Value {
     // Formatted in the arena first: an argument may be a slice of the byte store.
-    const s = try std.fmt.allocPrint(ev.arena, format, args);
+    const s = try ev.arena.print(format, args);
     return value.str_copy(&ev.o, ev.arena, s);
 }
 
@@ -305,7 +305,7 @@ pub fn rt_error(ev: *Eval, line: i32, msg: []const u8) Error {
 
 pub fn rt_errorf(ev: *Eval, line: i32, comptime format: []const u8, args: anytype) Error {
     @branchHint(.cold);
-    return rt_error(ev, line, try std.fmt.allocPrint(ev.arena, format, args));
+    return rt_error(ev, line, try ev.arena.print(format, args));
 }
 
 /// error(msg, 0): the message as it is.
@@ -333,17 +333,17 @@ pub fn var_info(ev: *Eval, id: NodeId) Error![]const u8 {
     const c = ev.cur();
     const n = eval_ast.full(c, id);
     return switch (n.kind) {
-        .local => try std.fmt.allocPrint(ev.arena, " (local '{s}')", .{eval_ast.name_text(c, n.name)}),
-        .upvalue => try std.fmt.allocPrint(ev.arena, " (upvalue '{s}')", .{eval_ast.name_text(c, n.name)}),
-        .global => try std.fmt.allocPrint(ev.arena, " (global '{s}')", .{eval_ast.name_text(c, n.name)}),
+        .local => try ev.arena.print(" (local '{s}')", .{eval_ast.name_text(c, n.name)}),
+        .upvalue => try ev.arena.print(" (upvalue '{s}')", .{eval_ast.name_text(c, n.name)}),
+        .global => try ev.arena.print(" (global '{s}')", .{eval_ast.name_text(c, n.name)}),
         .index => {
             if (c.nodes.items(.kind)[n.b] == .string) {
                 const key = eval_ast.str_text(c, @intCast(c.nodes.items(.data)[n.b].lhs));
-                return std.fmt.allocPrint(ev.arena, " (field '{s}')", .{key});
+                return ev.arena.print(" (field '{s}')", .{key});
             }
             return " (field '?')";
         },
-        .string => try std.fmt.allocPrint(ev.arena, " (constant '{s}')", .{eval_ast.str_text(c, @intCast(n.v))}),
+        .string => try ev.arena.print(" (constant '{s}')", .{eval_ast.str_text(c, @intCast(n.v))}),
         else => "",
     };
 }

@@ -73,7 +73,7 @@ const Fixture = struct {
     /// Runs `script` in bash under the profile, in the root.
     fn bash(fixture: *Fixture, p: *const Profile, script: []const u8) !process.Child.Output {
         const arena = fixture.arena_state.allocator();
-        const home_entry = try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home});
+        const home_entry = try arena.print("HOME={s}", .{fixture.home});
         var missing: guard.Capabilities = .empty;
         return guard.run(testing.allocator, testing.io, fixture.system.clock(), &fixture.seatbelt, .{
             .profile = p,
@@ -239,16 +239,16 @@ test "sandbox macos: the network is closed, or open only through the proxy" {
     // Two requests pass: plain HTTP and CONNECT through the proxy.
     var serving = try io.concurrent(http_serve, .{ &server, io, 2 });
     defer serving.cancel(io);
-    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{port});
+    const url = try arena.print("http://127.0.0.1:{d}/", .{port});
 
     const closed = try fixture.profile(.{ .mode = .off });
-    var off = try fixture.bash(&closed, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 {s}", .{url}));
+    var off = try fixture.bash(&closed, try arena.print("curl -sS --max-time 15 {s}", .{url}));
     defer off.deinit(gpa);
     try testing.expect(!off.end.success());
 
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
-    try list.add_texts(gpa, &.{try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port})});
+    try list.add_texts(gpa, &.{try arena.print("127.0.0.1:{d}", .{port})});
     var proxy = try Proxy.init(io, &list, .{});
     defer proxy.deinit(io);
     try proxy.start(io);
@@ -257,18 +257,18 @@ test "sandbox macos: the network is closed, or open only through the proxy" {
     const open = try fixture.profile(.{ .mode = .allowlist, .http_port = proxy.http_port, .socks_port = proxy.socks_port, .token = token });
 
     // The environment names the proxy; `--noproxy ''` makes curl use it for 127.0.0.1 too.
-    var plain = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' {s}", .{url}));
+    var plain = try fixture.bash(&open, try arena.print("curl -sS --max-time 15 --noproxy '' {s}", .{url}));
     defer plain.deinit(gpa);
     try testing.expectEqualStrings("ok", plain.stdout);
-    var tunnel = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' -p {s}", .{url}));
+    var tunnel = try fixture.bash(&open, try arena.print("curl -sS --max-time 15 --noproxy '' -p {s}", .{url}));
     defer tunnel.deinit(gpa);
     try testing.expectEqualStrings("ok", tunnel.stdout);
     // Past the proxy (NO_PROXY has 127.0.0.1): the sandbox refuses the port.
-    var direct = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -sS --max-time 15 {s}", .{url}));
+    var direct = try fixture.bash(&open, try arena.print("curl -sS --max-time 15 {s}", .{url}));
     defer direct.deinit(gpa);
     try testing.expect(!direct.end.success());
     // Off the list: the proxy answers 403.
-    var off_list = try fixture.bash(&open, try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}));
+    var off_list = try fixture.bash(&open, try arena.print("curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}));
     defer off_list.deinit(gpa);
     try testing.expectEqualStrings("403", off_list.stdout);
 }

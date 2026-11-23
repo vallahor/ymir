@@ -77,14 +77,14 @@ pub const Field = union(enum) { ok: c_int, err: []const u8 };
 pub fn time_field(arena: Allocator, f: TimeField, v: FieldValue) Allocator.Error!Field {
     var n: i64 = undefined;
     switch (v) {
-        .other => return .{ .err = try std.fmt.allocPrint(arena, "field '{s}' is not an integer", .{f.name}) },
+        .other => return .{ .err = try arena.print("field '{s}' is not an integer", .{f.name}) },
         .absent => {
-            if (f.def < 0) return .{ .err = try std.fmt.allocPrint(arena, "field '{s}' missing in date table", .{f.name}) };
+            if (f.def < 0) return .{ .err = try arena.print("field '{s}' missing in date table", .{f.name}) };
             n = f.def;
         },
         .int => |x| {
             const inside = if (x >= 0) x - f.delta <= std.math.maxInt(i32) else std.math.minInt(i32) + f.delta <= x;
-            if (!inside) return .{ .err = try std.fmt.allocPrint(arena, "field '{s}' is out-of-bound", .{f.name}) };
+            if (!inside) return .{ .err = try arena.print("field '{s}' is out-of-bound", .{f.name}) };
             n = x - f.delta;
         },
     }
@@ -155,7 +155,7 @@ pub fn date(arena: Allocator, format: []const u8, t: i64) Allocator.Error!Date {
             continue;
         }
         const n = date_spec(f[i + 1 ..]);
-        if (n == 0) return .{ .bad_arg = try std.fmt.allocPrint(arena, "invalid conversion specifier '{s}'", .{f[i..]}) };
+        if (n == 0) return .{ .bad_arg = try arena.print("invalid conversion specifier '{s}'", .{f[i..]}) };
         assert(n + 2 <= spec.len);
         @memcpy(spec[0 .. n + 1], f[i..][0 .. n + 1]);
         spec[n + 1] = 0;

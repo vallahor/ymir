@@ -461,8 +461,8 @@ fn backlog_answer(arena: Allocator, place: Place, text: []const u8) Allocator.Er
 
 /// "yes, do it (already answered (#3): approved)": the user's answer and verdict of a backlog item.
 fn answered_text(arena: Allocator, item: backlog.Item) Allocator.Error![]const u8 {
-    if (item.answer.len == 0) return std.fmt.allocPrint(arena, "{t} (already answered (#{d}))", .{ item.state, item.id });
-    return std.fmt.allocPrint(arena, "{s} (already answered (#{d}): {t})", .{ item.answer, item.id, item.state });
+    if (item.answer.len == 0) return arena.print("{t} (already answered (#{d}))", .{ item.state, item.id });
+    return arena.print("{s} (already answered (#{d}): {t})", .{ item.answer, item.id, item.state });
 }
 
 fn questions_of(args: std.json.Value) ?[]const std.json.Value {
@@ -799,13 +799,13 @@ test "ask card: a question that names an answered backlog item gets its answer a
     // No card at all: the answers come from the backlog, so the call needs none.
     const place: Place = .{ .card = null, .answers = null, .cwd = "/here", .session = "s_1", .clock = fake_clock.clock(), .backlog = .{ .db = planner_db, .project = "p1" } };
     var stop: std.atomic.Value(bool) = .init(false);
-    const args = try std.fmt.allocPrint(arena, "{{\"questions\":[{{\"question\":\"Use SQLite (#{d})?\",\"kind\":\"confirm\"}},{{\"question\":\"Drop it, #{d}?\",\"kind\":\"confirm\"}}]}}", .{ approved, rejected });
+    const args = try arena.print("{{\"questions\":[{{\"question\":\"Use SQLite (#{d})?\",\"kind\":\"confirm\"}},{{\"question\":\"Drop it, #{d}?\",\"kind\":\"confirm\"}}]}}", .{ approved, rejected });
     const result = try ask_user(arena, place, args, &stop);
     try testing.expect(!result.failed);
-    const expected = try std.fmt.allocPrint(arena, "The user answered:\nQ: Use SQLite (#{d})?\nA: yes, do it (already answered (#{d}): approved)\nQ: Drop it, #{d}?\nA: rejected (already answered (#{d}))\n", .{ approved, approved, rejected, rejected });
+    const expected = try arena.print("The user answered:\nQ: Use SQLite (#{d})?\nA: yes, do it (already answered (#{d}): approved)\nQ: Drop it, #{d}?\nA: rejected (already answered (#{d}))\n", .{ approved, approved, rejected, rejected });
     try testing.expectEqualStrings(expected, result.text);
     // An open item, or another project's id, has no answer: the card is needed (none here).
-    const open_args = try std.fmt.allocPrint(arena, "{{\"questions\":[{{\"question\":\"Ship #{d}?\",\"kind\":\"confirm\"}}]}}", .{open});
+    const open_args = try arena.print("{{\"questions\":[{{\"question\":\"Ship #{d}?\",\"kind\":\"confirm\"}}]}}", .{open});
     try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, place, open_args, &stop)).text);
     var other = place;
     other.backlog = .{ .db = planner_db, .project = "p2" };

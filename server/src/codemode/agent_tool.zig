@@ -399,8 +399,7 @@ fn write_spill(
     if (name.items.len == 0) try name.appendSlice(arena, "call");
     tool.spill_number += 1;
     const now: u64 = @intCast(@max(0, std.Io.Timestamp.now(tool.io, .real).nanoseconds));
-    const path = try std.fmt.allocPrint(
-        arena,
+    const path = try arena.print(
         "{s}{c}{s}-{x}.txt",
         .{ tool.log_dir, std.fs.path.sep, name.items, now +% tool.spill_number },
     );
@@ -422,8 +421,7 @@ fn gate_check(
         .allow => "",
         // The texts of a check live until the next check: copy them.
         .deny => |text| try arena.dupe(u8, text),
-        .ask => |approval| try std.fmt.allocPrint(
-            arena,
+        .ask => |approval| try arena.print(
             "Blocked: the policy asks before {s} {s}, and a script cannot ask; make this call " ++
                 "directly.",
             .{ name, approval.what },

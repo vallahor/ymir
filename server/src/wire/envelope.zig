@@ -158,7 +158,7 @@ pub fn decode_params(comptime T: type, message: Message, arena: std.mem.Allocato
         if (err == error.OutOfMemory) return error.OutOfMemory;
     }
     const path = try arena.dupe(u8, diagnostic.path());
-    var rpc_error = errors.rpc_error(.invalid_params, try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, diagnostic.reason }));
+    var rpc_error = errors.rpc_error(.invalid_params, try arena.print("{s}: {s}", .{ path, diagnostic.reason }));
     rpc_error.data.?.path = path;
     return .{ .failure = rpc_error };
 }

@@ -30,7 +30,7 @@ pub const READ_WHOLE_MAX: usize = 1 << 20;
 
 /// The refusal of a file over READ_WHOLE_MAX.
 pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} is {d} bytes: over the {d} limit of a whole read; page it with tools.read{{path=..., offset=N}}", .{ path, size, READ_WHOLE_MAX });
+    return arena.print("{s} is {d} bytes: over the {d} limit of a whole read; page it with tools.read{{path=..., offset=N}}", .{ path, size, READ_WHOLE_MAX });
 }
 
 pub const REPLACE_USAGE =
@@ -75,7 +75,7 @@ pub const Files = struct {
 pub const Outcome = struct { failed: bool = false, text: []const u8 = "", details_json: []const u8 = "" };
 
 fn fail(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Outcome {
-    return .{ .failed = true, .text = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .failed = true, .text = try arena.print(format, args) };
 }
 
 // ---- text work, no files
@@ -95,7 +95,7 @@ pub fn comment_of(arena: Allocator, table: *const languages.Table, path: []const
     const ext = path[slash + dot ..];
     if (ext.len > 16) return .{};
     var lower: [16]u8 = undefined;
-    const quoted = try std.fmt.allocPrint(arena, "\"{s}\"", .{std.ascii.lowerString(&lower, ext)});
+    const quoted = try arena.print("\"{s}\"", .{std.ascii.lowerString(&lower, ext)});
     for (table.entries) |*entry| {
         const exts = entry.get("extensions") orelse continue;
         if (std.mem.find(u8, exts, quoted) == null) continue;
@@ -175,7 +175,7 @@ pub fn dollar_refs(arena: Allocator, with: []const u8) Allocator.Error!DollarRef
             const end = std.mem.findScalar(u8, with[i..], '}');
             if (end == null or end.? != 3 or with[i + 2] < '0' or with[i + 2] > '9') {
                 const shown = if (end) |e| with[i .. i + e + 1] else with[i..];
-                return .{ .err = try std.fmt.allocPrint(arena, "with has {s}: a capture is $1-$9, ${{1}}-${{9}} or %1-%9 (no named groups); $$ is a $", .{shown}) };
+                return .{ .err = try arena.print("with has {s}: a capture is $1-$9, ${{1}}-${{9}} or %1-%9 (no named groups); $$ is a $", .{shown}) };
             }
             try b.appendSlice(arena, &.{ '%', with[i + 2] });
             top = @max(top, with[i + 2] - '0');
@@ -188,7 +188,7 @@ pub fn dollar_refs(arena: Allocator, with: []const u8) Allocator.Error!DollarRef
 const Replaced = struct { out: []const u8 = "", count: u32 = 0, first: usize = 0, err: []const u8 = "" };
 
 fn too_big(arena: Allocator, n: usize) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "the text is {d} bytes, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end) or on parts", .{n});
+    return arena.print("the text is {d} bytes, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end) or on parts", .{n});
 }
 
 const TOO_MANY_MATCHES_TEXT = "over 10000 matches; narrow the pattern or the files";
@@ -239,7 +239,7 @@ fn substitute(arena: Allocator, s: []const u8, repl: []const u8, ints: []const i
                 } else if (d >= '0' and d <= '9') {
                     const g: usize = d - '0';
                     if (g >= groups and !(groups == 1 and g == 1)) {
-                        return .{ .err = try std.fmt.allocPrint(arena, "invalid capture index %{d} in replacement string", .{g}) };
+                        return .{ .err = try arena.print("invalid capture index %{d} in replacement string", .{g}) };
                     }
                     try b.appendSlice(arena, group_text(s, ints, m, g, groups));
                 } else return .{ .err = "invalid use of '%' in replacement string (%% is a %)" };
@@ -299,7 +299,7 @@ fn replace_text(arena: Allocator, comment: Comment, s: []const u8, pattern: []co
         out.out = res.out;
     }
     if (out.count > 0 and top >= groups) {
-        return .{ .err = try std.fmt.allocPrint(arena, "with uses ${d} but find has {d} capture groups", .{ top, groups - 1 }) };
+        return .{ .err = try arena.print("with uses ${d} but find has {d} capture groups", .{ top, groups - 1 }) };
     }
     return out;
 }
@@ -417,8 +417,8 @@ fn string_of(v: ?JsonValue) ?[]const u8 {
 fn text_of(arena: Allocator, v: JsonValue) Allocator.Error![]const u8 {
     return switch (v) {
         .string => |s| s,
-        .integer => |i| std.fmt.allocPrint(arena, "{d}", .{i}),
-        .float => |f| std.fmt.allocPrint(arena, "{d}", .{f}),
+        .integer => |i| arena.print("{d}", .{i}),
+        .float => |f| arena.print("{d}", .{f}),
         .bool => |b| if (b) "true" else "false",
         .array => "table",
         .object => "table",
@@ -442,7 +442,7 @@ fn kinds_of(arena: Allocator, v: ?JsonValue, bad: *[]const u8) Allocator.Error!?
                 break;
             }
         } else {
-            bad.* = try std.fmt.allocPrint(arena, "unknown kind {s}", .{try text_of(arena, item)});
+            bad.* = try arena.print("unknown kind {s}", .{try text_of(arena, item)});
             return null;
         }
     }

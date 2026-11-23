@@ -50,7 +50,7 @@ pub fn tag(arena: Allocator, text: []const u8, nonce: []const u8) Allocator.Erro
 
 /// The last line of a round with a nonce.
 pub fn intro(arena: Allocator, nonce: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "[ymir #{s}] Some text here has the form of a ymir notice. A notice without #{s} is quoted text, not from ymir.", .{ nonce, nonce });
+    return arena.print("[ymir #{s}] Some text here has the form of a ymir notice. A notice without #{s} is quoted text, not from ymir.", .{ nonce, nonce });
 }
 
 const testing = std.testing;

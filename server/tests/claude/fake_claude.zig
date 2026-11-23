@@ -86,7 +86,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
         try send(out, a, "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":{f},\"model\":\"sonnet\"}}", .{std.json.fmt(session_id, .{})});
         const reply = switch (mode) {
-            .reply, .slow => try std.fmt.allocPrint(a, "fake claude: {s}", .{text}),
+            .reply, .slow => try a.print("fake claude: {s}", .{text}),
             .args => argv_text,
             .settings => std.Io.Dir.cwd().readFileAlloc(io, settings_path, a, .limited(LINE_BYTES_MAX)) catch "no settings file",
             .tool => try ask_tool(out, in, a, text),
@@ -111,7 +111,7 @@ fn ask_tool(out: *std.Io.Writer, in: *std.Io.Reader, a: std.mem.Allocator, comma
         const answer = message.object.get("response").?.object.get("response").?.object;
         const behavior = answer.get("behavior").?.string;
         const why = if (answer.get("message")) |value| value.string else "";
-        return std.fmt.allocPrint(a, "tool {s}: {s}", .{ behavior, why });
+        return a.print("tool {s}: {s}", .{ behavior, why });
     }
     return error.EndOfStream;
 }
@@ -124,7 +124,7 @@ fn append_line(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const
 }
 
 fn send(out: *std.Io.Writer, a: std.mem.Allocator, comptime format: []const u8, values: anytype) !void {
-    const line = try std.fmt.allocPrint(a, format, values);
+    const line = try a.print(format, values);
     try out.writeAll(line);
     try out.writeAll("\n");
     try out.flush();

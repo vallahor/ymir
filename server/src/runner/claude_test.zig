@@ -118,7 +118,7 @@ fn agent_rest(agent: agent_module.Agent, arena: std.mem.Allocator) ![]const u8 {
         switch (output) {
             .message_end => |message| try texts.appendSlice(arena, message),
             .failure => |failure| return arena.dupe(u8, failure),
-            .approval => |approval| return std.fmt.allocPrint(arena, "approval {s}", .{approval.call_id}),
+            .approval => |approval| return arena.print("approval {s}", .{approval.call_id}),
             .done => return texts.items,
             .pending => try wait_step(),
             else => {},

@@ -298,7 +298,7 @@ pub const Agent = struct {
         }
         const of = agent.stats();
         if (of.provider.len == 0 or of.model.len == 0) return "";
-        return std.fmt.allocPrint(arena, "{s}/{s}", .{ of.provider, of.model });
+        return arena.print("{s}/{s}", .{ of.provider, of.model });
     }
 
     pub fn capture(agent: Agent) i64 {

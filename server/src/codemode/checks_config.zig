@@ -375,7 +375,7 @@ test "checks config: load skips a missing file and names a file that is not vali
     const missing = try std.fs.path.join(arena, &.{ root, "missing.json" });
     const loaded = try load(arena, io, &.{ good, missing, bad, latin1 });
     try std.testing.expectEqualStrings("make", loaded.config.gate[0]);
-    const want = try std.fmt.allocPrint(arena, "checks: error: {s} is not valid JSON\nchecks: error: {s} is not valid JSON", .{ bad, latin1 });
+    const want = try arena.print("checks: error: {s} is not valid JSON\nchecks: error: {s} is not valid JSON", .{ bad, latin1 });
     try std.testing.expectEqualStrings(want, loaded.problems);
 }
 

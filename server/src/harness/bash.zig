@@ -71,7 +71,7 @@ const Preview = struct {
 fn preview_of(arena: std.mem.Allocator, spill: *Spill, kind: []const u8, parts: cap.Parts, spill_path: []const u8) error{OutOfMemory}!Preview {
     if (!cap.over(parts, cap.CAP, cap.OUT_LINES)) {
         const cleaned = try model_text.clean(arena, parts.head);
-        if (cleaned.binary) return .{ .text = try std.fmt.allocPrint(arena, "(binary output: {d} bytes)", .{parts.total}), .cut = false };
+        if (cleaned.binary) return .{ .text = try arena.print("(binary output: {d} bytes)", .{parts.total}), .cut = false };
         return .{ .text = cleaned.text, .cut = false };
     }
     const whole_here = parts.head.len == parts.total;
@@ -79,7 +79,7 @@ fn preview_of(arena: std.mem.Allocator, spill: *Spill, kind: []const u8, parts: 
     const kept = (try cap.cut(arena, parts, cap.CAP, cap.CAP_HEAD, cap.OUT_LINES, path, 0)).?;
     const head = try model_text.clean(arena, kept.head);
     const tail = try model_text.clean(arena, kept.tail);
-    if (head.binary or tail.binary) return .{ .text = try std.fmt.allocPrint(arena, "(binary output: {d} bytes)", .{parts.total}), .cut = true };
+    if (head.binary or tail.binary) return .{ .text = try arena.print("(binary output: {d} bytes)", .{parts.total}), .cut = true };
     return .{ .text = try std.mem.concat(arena, u8, &.{ head.text, kept.note, tail.text }), .cut = true };
 }
 
@@ -159,8 +159,8 @@ fn preview_split(
     const out_text = try stream_text(arena, out, bytes.out, lines.out, path, 0);
     const err_text = try stream_text(arena, err, bytes.err, lines.err, path, err_line0);
     const binary = "(binary output: {d} bytes)\n";
-    const out_shown = out_text orelse try std.fmt.allocPrint(arena, binary, .{out.total});
-    const err_shown = err_text orelse try std.fmt.allocPrint(arena, binary, .{err.total});
+    const out_shown = out_text orelse try arena.print(binary, .{out.total});
+    const err_shown = err_text orelse try arena.print(binary, .{err.total});
     const shown_sep = if (out_text == null) "" else sep;
     return .{
         .text = try std.mem.concat(arena, u8, &.{ out_shown, shown_sep, "[stderr]\n", err_shown }),
@@ -212,7 +212,7 @@ fn ended(
     var details: []const u8 = "";
     if (structured) {
         var job_buffer: [16]u8 = undefined;
-        const job_text: ?[]const u8 = if (job) |n| std.fmt.bufPrint(&job_buffer, "{d}", .{n}) catch unreachable else null;
+        const job_text: ?[]const u8 = if (job) |n| std.mem.print(&job_buffer, "{d}", .{n}) catch unreachable else null;
         details = try json(arena, .{
             .exit = exit,
             .state = if (job != null) JOB_STATE_WORDS.get(result.state) else @tagName(result.state),
@@ -254,7 +254,7 @@ fn unknown_job(arena: std.mem.Allocator, shells: *Procs, args: Args) error{OutOf
     const given = if (args.string("job")) |text|
         text
     else if (args.int("job")) |n|
-        try std.fmt.allocPrint(arena, "{d}", .{n})
+        try arena.print("{d}", .{n})
     else
         "";
     var numbers: [Procs.SLOTS_MAX]u32 = undefined;
@@ -313,8 +313,8 @@ pub fn run(arena: std.mem.Allocator, procs: ?*Procs, spill: *Spill, args: Args, 
     };
     if (background) {
         const number = shells.job_number(id);
-        const details = if (structured) try json(arena, .{ .job = try std.fmt.allocPrint(arena, "{d}", .{number}), .state = "running" }) else "";
-        return .{ .text = try std.fmt.allocPrint(arena, "job {d} started; job={d} with wait=seconds or kill=true", .{ number, number }), .details_json = details };
+        const details = if (structured) try json(arena, .{ .job = try arena.print("{d}", .{number}), .state = "running" }) else "";
+        return .{ .text = try arena.print("job {d} started; job={d} with wait=seconds or kill=true", .{ number, number }), .details_json = details };
     }
     if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
@@ -373,7 +373,7 @@ fn run_job(arena: std.mem.Allocator, shells: *Procs, spill: *Spill, args: Args, 
             .output = preview.text,
             .truncated = preview.cut,
             .spill = if (peek.spill.len > 0) peek.spill else null,
-            .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
+            .job = try arena.print("{d}", .{number}),
         });
     }
     return .{ .text = out.written(), .details_json = details };
@@ -407,7 +407,7 @@ fn status(
     var details: []const u8 = "";
     if (structured) {
         details = try json(arena, .{
-            .job = try std.fmt.allocPrint(arena, "{d}", .{number}),
+            .job = try arena.print("{d}", .{number}),
             .state = if (state) |s| JOB_STATE_WORDS.get(s) else "running",
             .exit = if (exit) |code| @as(i64, code) else -1,
             .ms = peek.ms,

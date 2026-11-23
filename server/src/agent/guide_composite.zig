@@ -187,14 +187,14 @@ fn c1_fill(state: *const State, arena: Allocator, options: Options) error{OutOfM
         last = std.mem.max(u64, ats[0..count]);
     }
     const start = if (first > 5) first - 5 else 1;
-    const offset = if (first > 0) try std.fmt.allocPrint(arena, "{d}", .{start}) else "<first failing line - 5>";
+    const offset = if (first > 0) try arena.print("{d}", .{start}) else "<first failing line - 5>";
     const limit: u64 = if (first > 0) @max(last - start + 6, C1_READ) else C1_READ;
     return .{ .path = path, .edit = edit.written(), .offset = offset, .limit = limit };
 }
 
 fn c1(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]const u8 {
     if (!options.revert) return "";
-    if (!try once(state, try std.fmt.allocPrint(arena, "C1 {s}", .{state.verify_call}))) return "";
+    if (!try once(state, try arena.print("C1 {s}", .{state.verify_call}))) return "";
     const fill = try c1_fill(state, arena, options);
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -230,7 +230,7 @@ fn c2(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
         break;
     }
     if (code.len == 0) return "";
-    if (!try once(state, try std.fmt.allocPrint(arena, "C2 {s} {s}", .{ text_of(failure, "pkg"), text_of(failure, "name") }))) return "";
+    if (!try once(state, try arena.print("C2 {s} {s}", .{ text_of(failure, "pkg"), text_of(failure, "name") }))) return "";
     var out: Writer.Allocating = .init(arena);
     write_c2(&out.writer, path, @max(line - 5, 1), code, symbol) catch return error.OutOfMemory;
     return out.written();
@@ -254,7 +254,7 @@ fn c4(state: *State, arena: Allocator, options: Options) error{OutOfMemory}![]co
     if (!std.mem.startsWith(u8, state.verify_call, "tests{") and !std.mem.startsWith(u8, state.verify_call, "headless{")) return "";
     const path = split_loc(state.fail_loc).path;
     if (path.len == 0) return "";
-    if (!try once(state, try std.fmt.allocPrint(arena, "C4 {s}", .{path}))) return "";
+    if (!try once(state, try arena.print("C4 {s}", .{path}))) return "";
     var out: Writer.Allocating = .init(arena);
     write_c4(&out.writer, path, state.verify_call) catch return error.OutOfMemory;
     return out.written();
@@ -282,8 +282,8 @@ fn c7(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
         }
         if (covered) wide = "";
     }
-    if (wide.len > 0) wide = try std.fmt.allocPrint(arena, "\nif r.ok then text({s}) end", .{wide});
-    return std.fmt.allocPrint(arena, "{s}\nlocal r = {s}\ntext(r){s}", .{ TEXT.get(.c7), tests, wide });
+    if (wide.len > 0) wide = try arena.print("\nif r.ok then text({s}) end", .{wide});
+    return arena.print("{s}\nlocal r = {s}\ntext(r){s}", .{ TEXT.get(.c7), tests, wide });
 }
 
 /// No edit is pending when the check passed: the done check passed, the batch only verified
@@ -303,14 +303,14 @@ fn c9(state: *State, arena: Allocator) error{OutOfMemory}![]const u8 {
     const done = state.done_call;
     if (std.mem.startsWith(u8, done, "tests{") and std.mem.endsWith(u8, done, "}")) {
         green = done;
-        red = try std.fmt.allocPrint(arena, "{s}, expect=\"fail\"}}", .{done[0 .. done.len - 1]});
+        red = try arena.print("{s}, expect=\"fail\"}}", .{done[0 .. done.len - 1]});
     } else if (state.declared) {
         green = try packages(state, arena, ", names={\"<the new test>\"}");
-        red = try std.fmt.allocPrint(arena, "{s}, expect=\"fail\"}}", .{green[0 .. green.len - 1]});
+        red = try arena.print("{s}, expect=\"fail\"}}", .{green[0 .. green.len - 1]});
     } else return "";
     const key = try std.mem.join(arena, " ", state.changed.items);
-    if (!try once(state, try std.fmt.allocPrint(arena, "C9 {s}", .{key}))) return "";
-    return std.fmt.allocPrint(arena, "{s}\n{s}\ntools.edit{{path=\"<the file with the bug>\", oldText=[=[<the buggy lines>]=], newText=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
+    if (!try once(state, try arena.print("C9 {s}", .{key}))) return "";
+    return arena.print("{s}\n{s}\ntools.edit{{path=\"<the file with the bug>\", oldText=[=[<the buggy lines>]=], newText=[=[<the fix>]=]}}\ntext({s})", .{ TEXT.get(.c9), red, green });
 }
 
 /// tests{packages={<the changed files' folders>}<rest>}.
@@ -350,7 +350,7 @@ pub fn c1_resume(state: *State, arena: Allocator, options: Options, texts: [][]c
         var code: Writer.Allocating = .init(arena);
         write_resume_code(&code.writer, state, fill) catch return error.OutOfMemory;
         const out = try resume_check_text(arena, texts[index], code.written()) orelse return false;
-        if (!try once(state, try std.fmt.allocPrint(arena, "C1 {s}", .{state.verify_call}))) return false;
+        if (!try once(state, try arena.print("C1 {s}", .{state.verify_call}))) return false;
         texts[index] = out;
         return true;
     }
@@ -432,7 +432,7 @@ fn resume_done(buffer: []u8, k: u64) []const u8 {
     return switch (k) {
         0 => "no statement before it ran",
         1 => "s1 does not run again and its effects stay",
-        else => std.fmt.bufPrint(buffer, "s1-s{d} do not run again and their effects stay", .{k}) catch unreachable,
+        else => std.mem.print(buffer, "s1-s{d} do not run again and their effects stay", .{k}) catch unreachable,
     };
 }
 
@@ -440,7 +440,7 @@ fn resume_before(buffer: []u8, point: u64) []const u8 {
     return switch (point) {
         0 => "",
         1 => " that does not repeat s1",
-        else => std.fmt.bufPrint(buffer, " that does not repeat s1-s{d}", .{point}) catch unreachable,
+        else => std.mem.print(buffer, " that does not repeat s1-s{d}", .{point}) catch unreachable,
     };
 }
 

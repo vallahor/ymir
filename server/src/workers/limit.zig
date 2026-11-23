@@ -93,7 +93,7 @@ pub const Route = struct {
         const count = @min(route.targets.len, TARGETS_MAX);
         const answers = try arena.alloc(Answer, count);
         for (route.targets[0..count], answers) |target, *answer| {
-            const operation = try std.fmt.allocPrint(arena, OPERATION_PREFIX ++ "{s}", .{target.limit_id});
+            const operation = try arena.print(OPERATION_PREFIX ++ "{s}", .{target.limit_id});
             const outcome = try target.plugin.invoke(arena, operation, input);
             answer.* = try answer_of(arena, target, outcome);
         }
@@ -121,7 +121,7 @@ pub const PluginsRoute = struct {
             if (answers.items.len == TARGETS_MAX) break;
             const target: Target = .{ .plugin_id = entry.plugin, .limit_id = entry.descriptor.limit.id, .plugin = undefined };
             const outcome: invoke.Outcome = if (active_of(plugins, entry.plugin)) |plugin| blk: {
-                const operation = try std.fmt.allocPrint(arena, OPERATION_PREFIX ++ "{s}", .{target.limit_id});
+                const operation = try arena.print(OPERATION_PREFIX ++ "{s}", .{target.limit_id});
                 break :blk try plugin.invoke(arena, operation, input);
             } else .{ .is_error = true, .text = "the plugin is not active" };
             try answers.append(arena, try answer_of(arena, target, outcome));
@@ -158,19 +158,19 @@ pub fn targets_of(arena: Allocator, entries: []const registry_module.Entry, plug
 pub fn answer_of(arena: Allocator, target: Target, outcome: invoke.Outcome) Allocator.Error!Answer {
     var answer: Answer = .{ .plugin = target.plugin_id, .limit = target.limit_id, .decision = .@"continue", .reason = "", .failed = true };
     if (outcome.is_error) {
-        answer.reason = try std.fmt.allocPrint(arena, "the limit call failed: {s}", .{cut(outcome.text)});
+        answer.reason = try arena.print("the limit call failed: {s}", .{cut(outcome.text)});
         return answer;
     }
     const Wire = struct { decision: []const u8, reason: []const u8 = "" };
     const parsed = std.json.parseFromSliceLeaky(Wire, arena, outcome.text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            answer.reason = try std.fmt.allocPrint(arena, "the limit answer is not valid: {s}", .{cut(outcome.text)});
+            answer.reason = try arena.print("the limit answer is not valid: {s}", .{cut(outcome.text)});
             return answer;
         },
     };
     const decision = std.meta.stringToEnum(Decision, parsed.decision) orelse {
-        answer.reason = try std.fmt.allocPrint(arena, "the limit answer has the unknown decision \"{s}\"", .{cut(parsed.decision)});
+        answer.reason = try arena.print("the limit answer has the unknown decision \"{s}\"", .{cut(parsed.decision)});
         return answer;
     };
     answer.decision = decision;

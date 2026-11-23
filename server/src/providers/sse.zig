@@ -44,7 +44,7 @@ pub fn push(framer: *Framer, gpa: std.mem.Allocator, bytes: []const u8) Error!vo
     // Drop the bytes already read before the buffer grows.
     if (framer.position > 0) {
         const rest = framer.input.items[framer.position..];
-        std.mem.copyForwards(u8, framer.input.items[0..rest.len], rest);
+        @memmove(framer.input.items[0..rest.len], rest);
         framer.input.shrinkRetainingCapacity(rest.len);
         framer.position = 0;
     }

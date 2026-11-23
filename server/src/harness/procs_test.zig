@@ -49,7 +49,7 @@ const Fixture = struct {
         fixture.root = try std.fs.path.join(arena, &.{ fixture.base, "root" });
         fixture.home = try std.fs.path.join(arena, &.{ fixture.base, "home" });
         fixture.spill = try std.fs.path.join(arena, &.{ fixture.base, "spill" });
-        fixture.env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin", try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home}) });
+        fixture.env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin", try arena.print("HOME={s}", .{fixture.home}) });
     }
 
     fn start(
@@ -108,7 +108,7 @@ test "harness procs: output, exit code and the warm shell" {
     const first = try fixture.run(.{ .command = "echo out; echo err >&2; pwd; exit 3" });
     try testing.expectEqual(@as(u32, 3), first.end.exited);
     try testing.expectEqual(Procs.Stop.none, first.stop);
-    const expected = try std.fmt.allocPrint(fixture.arena_state.allocator(), "out\nerr\n{s}\n", .{fixture.root});
+    const expected = try fixture.arena_state.allocator().print("out\nerr\n{s}\n", .{fixture.root});
     try testing.expectEqualStrings(expected, first.output);
     try testing.expect(!first.cut);
     // The thread starts the next warm shell behind the call.
@@ -481,7 +481,7 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
 
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
-    try list.add_texts(gpa, &.{try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port})});
+    try list.add_texts(gpa, &.{try arena.print("127.0.0.1:{d}", .{port})});
     var proxy = try Proxy.init(io, &list, .{});
     defer proxy.deinit(io);
     try proxy.start(io);
@@ -506,9 +506,9 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
     const allowed = try fixture.run(.{ .command = "touch ok.txt" });
     try testing.expect(allowed.end.success());
 
-    const pass = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/", .{port}) });
+    const pass = try fixture.run(.{ .command = try arena.print("curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/", .{port}) });
     try testing.expectEqualStrings("ok", pass.output);
-    const refused = try fixture.run(.{ .command = try std.fmt.allocPrint(arena, "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}) });
+    const refused = try fixture.run(.{ .command = try arena.print("curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}) });
     try testing.expectEqualStrings("403", refused.output);
 }
 

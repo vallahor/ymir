@@ -57,16 +57,16 @@ pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allo
     const d = diagnostics;
     return switch (err) {
         error.EntryNull => std.fmt.comptimePrint(ENTRY ++ " returned NULL: the plugin does not support ABI {d}.{d}", .{ ABI_MAJOR, ABI_MINOR }),
-        error.TableSize => std.fmt.allocPrint(arena, "the api table is {d} bytes; ABI {d}.{d} needs {d}", .{ d.number, ABI_MAJOR, ABI_MINOR, @sizeOf(Api) }),
-        error.AbiMajor => std.fmt.allocPrint(arena, "the plugin is built for ABI major {d}; the server reads {d}", .{ d.number, ABI_MAJOR }),
-        error.AbiMinor => std.fmt.allocPrint(arena, "the plugin reports ABI minor {d}; the server reads at most {d}", .{ d.number, ABI_MINOR }),
-        error.ContractMajor => std.fmt.allocPrint(arena, "the plugin is built for contract {d}; the server reads {d}", .{ d.number, CONTRACT_MAJOR }),
+        error.TableSize => arena.print("the api table is {d} bytes; ABI {d}.{d} needs {d}", .{ d.number, ABI_MAJOR, ABI_MINOR, @sizeOf(Api) }),
+        error.AbiMajor => arena.print("the plugin is built for ABI major {d}; the server reads {d}", .{ d.number, ABI_MAJOR }),
+        error.AbiMinor => arena.print("the plugin reports ABI minor {d}; the server reads at most {d}", .{ d.number, ABI_MINOR }),
+        error.ContractMajor => arena.print("the plugin is built for contract {d}; the server reads {d}", .{ d.number, CONTRACT_MAJOR }),
         error.NoCreate => "the api table has no create function",
         error.NoInvoke => "the api table has no invoke function",
         error.NoDestroy => "the api table has no destroy function",
-        error.CreateFailed => std.fmt.allocPrint(arena, "create returned {d}", .{d.number}),
-        error.LibraryOpen => std.fmt.allocPrint(arena, "{s}: the library does not load ({s})", .{ d.path, d.cause }),
-        error.EntryMissing => std.fmt.allocPrint(arena, "{s}: the library exports no " ++ ENTRY, .{d.path}),
+        error.CreateFailed => arena.print("create returned {d}", .{d.number}),
+        error.LibraryOpen => arena.print("{s}: the library does not load ({s})", .{ d.path, d.cause }),
+        error.EntryMissing => arena.print("{s}: the library exports no " ++ ENTRY, .{d.path}),
     };
 }
 
@@ -243,16 +243,14 @@ pub fn invoke(
     ), string_of(input), string_of(native.config), emit, &sink);
     if (sink.out_of_memory) return error.OutOfMemory;
     if (sink.count != 1) {
-        return .{ .is_error = true, .text = try std.fmt.allocPrint(
-            arena,
+        return .{ .is_error = true, .text = try arena.print(
             "the plugin emitted {d} times; the contract is exactly once",
             .{sink.count},
         ) };
     }
     if (sink.too_large) return .{ .is_error = true, .text = "the plugin's output is over 1 MiB" };
     if (code != 0 and !sink.is_error) {
-        return .{ .is_error = true, .text = try std.fmt.allocPrint(
-            arena,
+        return .{ .is_error = true, .text = try arena.print(
             "invoke returned {d}",
             .{code},
         ) };

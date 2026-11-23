@@ -192,7 +192,7 @@ fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const 
         const name = tree.name_text(callee.name);
         if (defined.has(name)) return null;
         if (value.raw_get_str(reach.objects, reach.globals, name).kind != .nil) return null;
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')", .{ node.line, name });
+        return try arena.print("[string \"codemode\"]:{d}: attempt to call a nil value (global '{s}')", .{ node.line, name });
     }
     if (tools_field(tree, node.a)) |name| {
         if (defined.has("tools")) return null;
@@ -203,7 +203,7 @@ fn call_problem(arena: Allocator, tree: *const Ast, id: NodeId, defined: *const 
         if (unprefixed(name)) |base| {
             if (is_tool(base, reach.tool_names)) return null;
         }
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')", .{ node.line, name });
+        return try arena.print("[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')", .{ node.line, name });
     }
     return re_problem(arena, tree, node, defined);
 }
@@ -236,7 +236,7 @@ fn re_problem(arena: Allocator, tree: *const Ast, node: ast_module.Full, defined
     var diagnostics: regex_call.Diagnostics = .{};
     regex_call.run(arena, .{ .op = 'f', .flags = flags, .pattern = pattern, .s = "" }, &result, &diagnostics) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |e| return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: re.{t}: \"{f}\": {s}", .{ node.line, function, std.zig.fmtString(pattern), regex_call.describe(e, diagnostics) }),
+        else => |e| return try arena.print("[string \"codemode\"]:{d}: re.{t}: \"{f}\": {s}", .{ node.line, function, std.zig.fmtString(pattern), regex_call.describe(e, diagnostics) }),
     };
     return null;
 }
@@ -295,8 +295,8 @@ fn iterator_use(arena: Allocator, tree: *const Ast, variable: u32, maker: Maker)
         const length = kind == .unary and node.op == .len and reads(tree, node.a, variable);
         const indexed = kind == .index and reads(tree, node.a, variable) and node.v == 0;
         if (!length and !indexed) continue;
-        const use = if (length) try std.fmt.allocPrint(arena, "#{s}", .{x}) else try std.fmt.allocPrint(arena, "{s}[...]", .{x});
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: {s}: {s}(...) returns an iterator (a function), not a table" ++
+        const use = if (length) try arena.print("#{s}", .{x}) else try arena.print("{s}[...]", .{x});
+        return try arena.print("[string \"codemode\"]:{d}: {s}: {s}(...) returns an iterator (a function), not a table" ++
             "\nhint: collect it first: local {s} = {{}}; for v in {s}(...) do {s}[#{s} + 1] = v end; then #{s} and {s}[i] work. Or loop once: for v in {s}(...) do ... end.", .{ node.line, use, m, x, m, x, x, x, x, m });
     }
     return null;
@@ -323,9 +323,9 @@ fn helper_use(arena: Allocator, tree: *const Ast, variable: u32, helper: Helper)
                 try names.appendSlice(arena, if (std.mem.eql(u8, name, "text")) "out" else name);
             }
             const last = values[values.len - 1];
-            hint = try std.fmt.allocPrint(arena, "take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).", .{ names.items, helper, if (std.mem.eql(u8, last, "text")) "out" else last });
+            hint = try arena.print("take the values apart: local {s} = {t}{{...}}; then use them by name (text({s})).", .{ names.items, helper, if (std.mem.eql(u8, last, "text")) "out" else last });
         }
-        return try std.fmt.allocPrint(arena, "[string \"codemode\"]:{d}: {s}.{s}: {t}{{...}} returns {s}; {s} is its first value ({s}), not a table\nhint: {s}", .{ node.line, x, tree.str_text(@intCast(node.v)), helper, try std.mem.join(arena, ", ", values), x, values[0], hint });
+        return try arena.print("[string \"codemode\"]:{d}: {s}.{s}: {t}{{...}} returns {s}; {s} is its first value ({s}), not a table\nhint: {s}", .{ node.line, x, tree.str_text(@intCast(node.v)), helper, try std.mem.join(arena, ", ", values), x, values[0], hint });
     }
     return null;
 }

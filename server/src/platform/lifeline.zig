@@ -30,7 +30,7 @@ pub const Ident = struct {
 
     /// `pid:start`.
     pub fn write(ident: Ident, buffer: *[IDENT_BYTES_MAX]u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "{d}:{d}", .{ ident.pid, ident.start }) catch unreachable;
+        return std.mem.print(buffer, "{d}:{d}", .{ ident.pid, ident.start }) catch unreachable;
     }
 };
 
@@ -87,7 +87,7 @@ pub fn identify(io: std.Io, pid: i32) ?Ident {
         .linux => {
             var path_buffer: [32]u8 = undefined;
             // "/proc/" + an i32 (at most 11 bytes) + "/stat" fits in 32 bytes.
-            const path = std.fmt.bufPrint(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
+            const path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
             var buffer: [STAT_BYTES_MAX]u8 = undefined;
             const text = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
             return .{ .pid = pid, .start = stat_start(text) orelse return null };
@@ -215,7 +215,7 @@ test "lifeline: this process is alive; another start or a gone owner is not" {
     var buffer: [IDENT_BYTES_MAX]u8 = undefined;
     try env.put(OWNER_ENV, me.write(&buffer));
     var pid_buffer: [16]u8 = undefined;
-    try env.put(HARNESS_ENV, try std.fmt.bufPrint(&pid_buffer, "{d}", .{me.pid}));
+    try env.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{me.pid}));
     const both = owners_of(testing.io, &env, true);
     try testing.expectEqual(@as(u32, 2), both.count);
     try testing.expect(!both.gone);

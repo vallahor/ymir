@@ -20,7 +20,7 @@ pub const FrameError = error{ BadHeader, TooLarge };
 /// One message as bytes to send: its header, then the body.
 pub fn frame(arena: Allocator, body: []const u8) Allocator.Error![]const u8 {
     assert(body.len <= BODY_BYTES_MAX);
-    return std.fmt.allocPrint(arena, "Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    return arena.print("Content-Length: {d}\r\n\r\n{s}", .{ body.len, body });
 }
 
 /// The bytes read from a server that do not make a whole message yet.
@@ -56,7 +56,7 @@ pub const Inbox = struct {
         if (data.len - start < length) return null;
         const body = try arena.dupe(u8, data[start..][0..length]);
         const rest = data.len - start - length;
-        std.mem.copyForwards(u8, data[0..rest], data[start + length ..]);
+        @memmove(data[0..rest], data[start + length ..]);
         inbox.data.shrinkRetainingCapacity(rest);
         return body;
     }

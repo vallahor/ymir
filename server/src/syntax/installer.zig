@@ -130,20 +130,20 @@ pub fn describe(arena: Allocator, err: InstallError, diagnostics: Diagnostics) A
     const subject = diagnostics.subject;
     const cause = diagnostics.cause;
     switch (err) {
-        error.NoSource => return std.fmt.allocPrint(arena, "local/ has no {s} and no src/parser.c", .{subject}),
+        error.NoSource => return arena.print("local/ has no {s} and no src/parser.c", .{subject}),
         error.NoOutlineQuery => return "no outline query: add local/queries/outline.scm",
-        error.CreateFailed => return std.fmt.allocPrint(arena, "cannot create {s}: {s}", .{ subject, cause }),
-        error.DownloadFailed => return std.fmt.allocPrint(arena, "download of {s} failed: {s}", .{ subject, cause }),
-        error.ReadFailed => return std.fmt.allocPrint(arena, "cannot read the download of {s}: {s}", .{ subject, cause }),
-        error.HashMismatch => return std.fmt.allocPrint(arena, "{s} does not match its sha256; it is not installed", .{subject}),
-        error.WriteFailed => return std.fmt.allocPrint(arena, "cannot write {s}: {s}", .{ subject, cause }),
-        error.NoCompiler => return std.fmt.allocPrint(arena, "no C compiler found ({s}); install one to read these files with the grammar", .{subject}),
-        error.CompileFailed => return std.fmt.allocPrint(arena, "compile with {s} failed: {s}", .{ subject, cause }),
-        error.LoadFailed => return std.fmt.allocPrint(arena, "cannot load {s}: {s}", .{ subject, cause }),
-        error.NoSymbol => return std.fmt.allocPrint(arena, "{s} has no {s}", .{ subject, cause }),
-        error.AbiOutside => return std.fmt.allocPrint(arena, "ABI {d} is outside {d} to {d}", .{ diagnostics.number, ts.LANGUAGE_VERSION_MIN, ts.LANGUAGE_VERSION_MAX }),
-        error.QueryFailed => return std.fmt.allocPrint(arena, "queries/outline.scm does not compile with the built parser ({s} error at byte {d}); it is not installed", .{ cause, diagnostics.number }),
-        error.MoveFailed => return std.fmt.allocPrint(arena, "cannot move {s}: {s}", .{ subject, cause }),
+        error.CreateFailed => return arena.print("cannot create {s}: {s}", .{ subject, cause }),
+        error.DownloadFailed => return arena.print("download of {s} failed: {s}", .{ subject, cause }),
+        error.ReadFailed => return arena.print("cannot read the download of {s}: {s}", .{ subject, cause }),
+        error.HashMismatch => return arena.print("{s} does not match its sha256; it is not installed", .{subject}),
+        error.WriteFailed => return arena.print("cannot write {s}: {s}", .{ subject, cause }),
+        error.NoCompiler => return arena.print("no C compiler found ({s}); install one to read these files with the grammar", .{subject}),
+        error.CompileFailed => return arena.print("compile with {s} failed: {s}", .{ subject, cause }),
+        error.LoadFailed => return arena.print("cannot load {s}: {s}", .{ subject, cause }),
+        error.NoSymbol => return arena.print("{s} has no {s}", .{ subject, cause }),
+        error.AbiOutside => return arena.print("ABI {d} is outside {d} to {d}", .{ diagnostics.number, ts.LANGUAGE_VERSION_MIN, ts.LANGUAGE_VERSION_MAX }),
+        error.QueryFailed => return arena.print("queries/outline.scm does not compile with the built parser ({s} error at byte {d}); it is not installed", .{ cause, diagnostics.number }),
+        error.MoveFailed => return arena.print("cannot move {s}: {s}", .{ subject, cause }),
     }
 }
 
@@ -570,7 +570,7 @@ fn fetch_highlights(
     store.remove_tree(download);
     defer store.remove_tree(download);
     const url_format = "https://raw.githubusercontent.com/{s}/{s}/{s}";
-    const url = try std.fmt.allocPrint(scratch, url_format, .{
+    const url = try scratch.print(url_format, .{
         entry.repo,
         entry.rev,
         grammars.HIGHLIGHTS_PATH,
@@ -767,8 +767,7 @@ fn install(
     const lists = [_][]const grammars.PinnedFile{ entry.files, entry.queries };
     // 1. Fetch the sources and the queries.
     for (lists) |list| for (list) |file| {
-        const url = try std.fmt.allocPrint(
-            scratch,
+        const url = try scratch.print(
             "https://raw.githubusercontent.com/{s}/{s}/{s}",
             .{ entry.repo, entry.rev, file.path },
         );
@@ -977,7 +976,7 @@ fn open(
         error.OutOfMemory => return error.OutOfMemory,
         else => return failure(diagnostics, path, @errorName(err), error.LoadFailed),
     };
-    const symbol = try std.fmt.allocPrintSentinel(scratch, "tree_sitter_{s}", .{slot.grammar}, 0);
+    const symbol = try scratch.printSentinel("tree_sitter_{s}", .{slot.grammar}, 0);
     const language_fn = library.lookup(LanguageFn, symbol) orelse {
         library.close();
         return failure(diagnostics, path, symbol, error.NoSymbol);
@@ -1041,12 +1040,12 @@ pub fn sha256_matches(data: []const u8, expected_hex: []const u8) bool {
 /// The line of a pinned grammar that is not installed (Odin `outline_missing`, the
 /// Missing_Install hint).
 fn missing_line(arena: Allocator, id: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s} grammar is not installed; fix: ask the user to press Install for {s} on the grammar notice above the composer; line-based guesses do not establish symbol absence", .{ id, id });
+    return arena.print("{s} grammar is not installed; fix: ask the user to press Install for {s} on the grammar notice above the composer; line-based guesses do not establish symbol absence", .{ id, id });
 }
 
 /// "grammar <id>: <reason>; the line finder reads its files", on one line.
 fn note_line(arena: Allocator, id: []const u8, reason: []const u8) Allocator.Error![]const u8 {
     const first = reason[0 .. std.mem.findAny(u8, reason, "\r\n") orelse reason.len];
     const cut = first[0..@min(first.len, NOTE_BYTES_MAX)];
-    return std.fmt.allocPrint(arena, "grammar {s}: {s}; the line finder reads its files", .{ id, cut });
+    return arena.print("grammar {s}: {s}; the line finder reads its files", .{ id, cut });
 }

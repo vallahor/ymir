@@ -129,7 +129,7 @@ pub fn check_args(arena: Allocator, text: []const u8) Allocator.Error!Args {
             try names.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, name, .{}));
         }
     }
-    const note = try std.fmt.allocPrint(arena, "note: the arguments gave the key {s} more than once with different values; the last non-empty value was used.", .{names.items});
+    const note = try arena.print("note: the arguments gave the key {s} more than once with different values; the last non-empty value was used.", .{names.items});
     return .{ .json = json, .note = note };
 }
 
@@ -435,7 +435,7 @@ pub fn command_of(arena: Allocator, args_json: []const u8) Allocator.Error![]con
 /// The hint a bash sleep gets while `live` workers of this agent run; "" when none run.
 pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Error![]const u8 {
     if (live == 0 or !is_sleep_poll(command)) return "";
-    return std.fmt.allocPrint(arena, "hint: {d} of your workers run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.", .{live});
+    return arena.print("hint: {d} of your workers run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.", .{live});
 }
 
 // Tests.

@@ -627,7 +627,7 @@ pub const fmt_float = text.float_text;
 
 /// `%d` of an integer.
 pub fn int_text(buf: *[NUMBER_TEXT_MAX]u8, i: i64) []const u8 {
-    return std.fmt.bufPrint(buf, "{d}", .{i}) catch unreachable;
+    return std.mem.print(buf, "{d}", .{i}) catch unreachable;
 }
 
 pub inline fn is_space(c: u8) bool {
@@ -723,7 +723,7 @@ pub inline fn to_float(v: Value) f64 {
 /// addresses, design.md 4.2).
 fn address_text(buf: *[NUMBER_TEXT_MAX]u8, prefix: []const u8, kind: Kind, id: u32) []const u8 {
     const address = (@as(u64, @backingInt(kind)) << 32) | (@as(u64, id) << 4);
-    return std.fmt.bufPrint(buf, "{s}0x{X}", .{ prefix, address }) catch unreachable;
+    return std.mem.print(buf, "{s}0x{X}", .{ prefix, address }) catch unreachable;
 }
 
 /// tostring without metatables (tostring_value adds the text and handle tables). The text is
@@ -905,7 +905,7 @@ test "tombstones keep the insertion order" {
     // Many keys, while the byte store grows: order and values stay.
     var kb: [16]u8 = undefined;
     for (0..200) |i| {
-        const k = try f.str(std.fmt.bufPrint(&kb, "k{d}", .{i}) catch unreachable);
+        const k = try f.str(std.mem.print(&kb, "k{d}", .{i}) catch unreachable);
         try f.set(t, k, int_value(@intCast(i)));
     }
     try testing.expectEqual(@as(i64, 150), raw_get_str(&f.o, t, "k150").u.i);
@@ -964,7 +964,7 @@ test "one index finds every kind of key and keeps the insertion order" {
     // The index grows many times: every key stays found, the strings and the others alike.
     for (0..300) |i| try f.set(t, float_value(@as(f64, @floatFromInt(i)) + 1000.5), int_value(@intCast(i)));
     var kb: [16]u8 = undefined;
-    for (0..300) |i| try f.set(t, try f.str(std.fmt.bufPrint(&kb, "s{d}", .{i}) catch unreachable), int_value(@intCast(i)));
+    for (0..300) |i| try f.set(t, try f.str(std.mem.print(&kb, "s{d}", .{i}) catch unreachable), int_value(@intCast(i)));
     for (keys, 0..) |k, i| try testing.expectEqual(@as(i64, @intCast(i)), raw_get(&f.o, t, k).u.i);
     try testing.expectEqual(@as(i64, 299), raw_get(&f.o, t, float_value(1299.5)).u.i);
     try testing.expectEqual(@as(i64, 299), raw_get_str(&f.o, t, "s299").u.i);

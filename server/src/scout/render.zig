@@ -267,7 +267,7 @@ fn narrow(w: *Writer, arena: Allocator, request: JsonValue, q: *const QueryResul
 }
 
 fn symbol_key(arena: Allocator, s: Symbol) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}:{s}:{d}:{d}", .{ s.path, s.name, s.first, s.last });
+    return arena.print("{s}:{s}:{d}:{d}", .{ s.path, s.name, s.first, s.last });
 }
 
 /// A range is a symbol's body when it starts at the symbol and ends with it (or carries its
@@ -306,7 +306,7 @@ fn common_dir(arena: Allocator, groups: []const Group) Allocator.Error![]const u
     if (groups.len < 2) return "";
     var common: []const u8 = "";
     for (groups, 0..) |g, i| {
-        const p = if (g.kind == .directory) try std.fmt.allocPrint(arena, "{s}/", .{g.path}) else g.path;
+        const p = if (g.kind == .directory) try arena.print("{s}/", .{g.path}) else g.path;
         if (i == 0) {
             common = p;
             continue;
@@ -325,7 +325,7 @@ fn source_text(w: *Writer, arena: Allocator, text: []const u8, pad: []const u8, 
     var fence: []const u8 = "```";
     var round: u32 = 0;
     while (std.mem.find(u8, text, fence) != null and round < 64) : (round += 1) {
-        fence = try std.fmt.allocPrint(arena, "{s}`", .{fence});
+        fence = try arena.print("{s}`", .{fence});
     }
     try w.print("{s}\n", .{fence});
     var number = first;
@@ -427,7 +427,7 @@ fn render_query(
         for (q.unsearched.items, 0..) |u, i| {
             var shown = std.mem.trimEnd(u8, u.path, "/");
             const base = shown[(std.mem.findScalarLast(u8, shown, '/') orelse 0)..];
-            if (!std.mem.eql(u8, shown, "…") and std.mem.findScalar(u8, base, '.') == null) shown = try std.fmt.allocPrint(arena, "{s}/", .{shown});
+            if (!std.mem.eql(u8, shown, "…") and std.mem.findScalar(u8, base, '.') == null) shown = try arena.print("{s}/", .{shown});
             try w.writeAll(if (i == 0) " Not searched: " else ", ");
             try label(w, shown);
             try w.print(" ({d}{s})", .{ u.files, if (i > 0) "" else if (u.files == 1) " file" else " files" });
@@ -482,7 +482,7 @@ fn render_query(
         try w.writeByte('\n');
         file_pad = "    ";
     }
-    const pad = try std.fmt.allocPrint(arena, "{s}  ", .{file_pad});
+    const pad = try arena.print("{s}  ", .{file_pad});
     var last_fields: []const u8 = "";
     var omitted: u32 = 0;
     var hint: ?Symbol = null;
@@ -576,7 +576,7 @@ fn render_query(
             for (g.symbols.items) |s| matched = matched or body_of(s, r);
             if (matched) continue;
             var at_path: []const u8 = "";
-            if (!std.mem.eql(u8, r.path, g.path)) at_path = try std.fmt.allocPrint(arena, " [{s}]", .{r.path});
+            if (!std.mem.eql(u8, r.path, g.path)) at_path = try arena.print(" [{s}]", .{r.path});
             const line = std.mem.trimEnd(u8, r.text, "\n");
             if (r.name.len == 0 and r.first == r.last and line.len > 0 and std.mem.findScalar(u8, line, '\n') == null) {
                 // One line: its number, then the line as it is.

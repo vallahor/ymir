@@ -177,11 +177,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     while (iterator.next()) |entry| {
         if (env.items.len >= ENV_MAX - 1) break;
         if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
-        try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
+        try env.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     if (lifeline.self(io)) |me| {
         var ident_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
-        try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ lifeline.OWNER_ENV, me.write(&ident_buffer) }));
+        try env.append(arena, try arena.print("{s}={s}", .{ lifeline.OWNER_ENV, me.write(&ident_buffer) }));
     }
     var starter: runners.ProcessStarter = .{
         .exe = exe,

@@ -340,7 +340,7 @@ pub fn wire_id() [16]u8 {
     const schema = @embedFile("wire_schema");
     const hash = std.hash.Fnv1a_64.hash(schema);
     var out: [16]u8 = undefined;
-    _ = std.fmt.bufPrint(&out, "{x:0>16}", .{hash}) catch unreachable;
+    _ = std.mem.print(&out, "{x:0>16}", .{hash}) catch unreachable;
     return out;
 }
 
@@ -395,7 +395,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer h.arena.deinit();
     var id_bytes: [8]u8 = undefined;
     io.random(&id_bytes);
-    _ = std.fmt.bufPrint(&h.id, "h_{x:0>16}", .{std.mem.readInt(u64, &id_bytes, .little)}) catch unreachable;
+    _ = std.mem.print(&h.id, "h_{x:0>16}", .{std.mem.readInt(u64, &id_bytes, .little)}) catch unreachable;
     h.clients = gpa.alloc(Client, CLIENTS_MAX) catch return fail(config.error_out, "out of memory");
     defer gpa.free(h.clients);
     for (h.clients) |*entry| entry.* = .{};
@@ -481,7 +481,7 @@ const SOCKET_PATH_ERROR_BYTES = std.fs.max_path_bytes + 128;
 pub fn socket_path_text(buffer: *[SOCKET_PATH_ERROR_BYTES]u8, path: []const u8, err: unix_socket.PathError) []const u8 {
     const shown = path[0..@min(path.len, std.fs.max_path_bytes)];
     return switch (err) {
-        error.SocketPathTooLong => std.fmt.bufPrint(buffer, "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a shorter --state or --listen", .{ shown, path.len, unix_socket.PATH_MAX }) catch unreachable,
+        error.SocketPathTooLong => std.mem.print(buffer, "the socket path {s} has {d} bytes; a Unix socket path holds at most {d}: pass a shorter --state or --listen", .{ shown, path.len, unix_socket.PATH_MAX }) catch unreachable,
         error.SocketPathEmpty => "the socket path is empty",
         error.SocketPathHasZero => "the socket path has a zero byte",
     };
@@ -527,7 +527,7 @@ fn take_state_lock(gpa: std.mem.Allocator, io: std.Io, config: Config) ?WriterLo
         error.Busy => {
             var buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
             const pid = file_holder(gpa, lock_path);
-            const message = std.fmt.bufPrint(
+            const message = std.mem.print(
                 &buffer,
                 "another host (pid {d}) serves the state folder {s}",
                 .{ pid, config.state_root },
@@ -564,7 +564,7 @@ fn listen_socket(io: std.Io, error_out: ?*std.Io.Writer, path: []const u8) ?Fd {
         };
         // Clients accept only a private socket: owner read and write, nothing else.
         var path_z: [std.fs.max_path_bytes:0]u8 = undefined;
-        if (std.fmt.bufPrintSentinel(&path_z, "{s}", .{path}, 0)) |text| {
+        if (std.mem.printSentinel(&path_z, "{s}", .{path}, 0)) |text| {
             if (builtin.os.tag != .windows) _ = c.chmod(text, 0o600);
         } else |_| {}
         return fd;
@@ -1035,7 +1035,7 @@ fn reply_unsupported(h: *Host, ref: Ref, id: []const u8, method: []const u8) voi
 
 pub fn reply_overloaded(h: *Host, ref: Ref, id: []const u8, message: []const u8) void {
     var extra: [48]u8 = undefined;
-    const text = std.fmt.bufPrint(&extra, ",\"retry_after_ms\":{d}", .{work.RETRY_MS}) catch unreachable;
+    const text = std.mem.print(&extra, ",\"retry_after_ms\":{d}", .{work.RETRY_MS}) catch unreachable;
     reply_error_extra(h, ref, id, .overloaded, message, text);
 }
 
@@ -1154,7 +1154,7 @@ fn allowed(h: *Host, ref: Ref, id: []const u8, method: ?methods.Index, params: [
 /// forbidden with `data.need`, the least level of the method (ErrorData in the schema).
 pub fn reply_forbidden(h: *Host, ref: Ref, id: []const u8, need: Level) void {
     var extra: [32]u8 = undefined;
-    const text = std.fmt.bufPrint(&extra, ",\"need\":\"{s}\"", .{@tagName(need)}) catch unreachable;
+    const text = std.mem.print(&extra, ",\"need\":\"{s}\"", .{@tagName(need)}) catch unreachable;
     reply_error_extra(h, ref, id, .forbidden, "this client may only read the session", text);
 }
 
@@ -1339,7 +1339,7 @@ pub fn new_session_id(h: *Host, buffer: *[18]u8, prefix: []const u8) []const u8 
     assert(prefix.len == 2);
     var bytes: [8]u8 = undefined;
     h.io.random(&bytes);
-    return std.fmt.bufPrint(buffer, "{s}{x:0>16}", .{ prefix, std.mem.readInt(u64, &bytes, .little) }) catch unreachable;
+    return std.mem.print(buffer, "{s}{x:0>16}", .{ prefix, std.mem.readInt(u64, &bytes, .little) }) catch unreachable;
 }
 
 /// session/close {session, force}: ends the session's runner so its writer lock goes. Without

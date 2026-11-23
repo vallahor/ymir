@@ -365,8 +365,7 @@ pub fn mark_targets(
             rv.other_names.items[m.others]
         else
             "other";
-        outside = try std.fmt.allocPrint(
-            arena,
+        outside = try arena.print(
             "{d} {s} call{s} since the mark: only files under its paths are known",
             .{ others, name, if (others == 1) "" else "s" },
         );
@@ -406,8 +405,7 @@ pub fn apply(
         };
         rv.busy = false;
         if (failed.len > 0) {
-            try report.conflicts.append(arena, try std.fmt.allocPrint(
-                arena,
+            try report.conflicts.append(arena, try arena.print(
                 "{s} ({s})",
                 .{ path_shown, std.mem.trim(u8, failed, " \t\r\n") },
             ));

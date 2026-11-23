@@ -111,7 +111,7 @@ pub fn text(gpa: std.mem.Allocator, policy: *const Policy, on: bool) std.mem.All
 pub fn change_notice(gpa: std.mem.Allocator, sent: []const u8, current: []const u8) std.mem.Allocator.Error!?[]u8 {
     if (std.mem.eql(u8, sent, current)) return null;
     if (current.len == 0) return try gpa.dupe(u8, "[ymir policy] The security policy changed: no deny or ask rules apply now; the list in the system prompt no longer holds.");
-    return try std.fmt.allocPrint(gpa, "[ymir policy] The security policy changed; this list replaces the one in the system prompt.{s}", .{current});
+    return try gpa.print("[ymir policy] The security policy changed; this list replaces the one in the system prompt.{s}", .{current});
 }
 
 /// The rules a session has refused by once: the first refusal by a rule adds the guide line.

@@ -221,9 +221,9 @@ pub fn prerun(
     if (count == 0) return .{};
     if (count > CALLS_SHOWN) try shown.print(arena, " and {d} more", .{count - CALLS_SHOWN});
     const text = if (count == 1)
-        try std.fmt.allocPrint(arena, "{s} its {s} call.{s}", .{ REFUSED, shown.items, rules.items })
+        try arena.print("{s} its {s} call.{s}", .{ REFUSED, shown.items, rules.items })
     else
-        try std.fmt.allocPrint(arena, "{s} its {d} refused calls: {s}.{s}", .{ REFUSED, count, shown.items, rules.items });
+        try arena.print("{s} its {d} refused calls: {s}.{s}", .{ REFUSED, count, shown.items, rules.items });
     return .{ .text = text, .refused = refused.items };
 }
 

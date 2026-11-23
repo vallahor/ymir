@@ -312,7 +312,7 @@ test "policy log: a new session file has the table; reads are newest first with 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [256]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(
+    const path = try std.mem.printSentinel(
         &buffer,
         ".zig-cache/tmp/{s}/session.db",
         .{&tmp.sub_path},

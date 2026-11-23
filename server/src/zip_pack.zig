@@ -256,7 +256,7 @@ pub fn pack_folder(
     var encoder: Encoder = .{};
     defer encoder.deinit(gpa);
     for (files) |relative| {
-        const name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, relative });
+        const name = try arena.print("{s}/{s}", .{ prefix, relative });
         const data = try folder.readFileAlloc(io, relative, gpa, .limited(ENTRY_BYTES_MAX));
         defer gpa.free(data);
         const stat = try folder.statFile(io, relative, .{});
@@ -304,7 +304,7 @@ fn list_files(arena: Allocator, io: Io, folder: Io.Dir) ![][]const u8 {
             const path = if (relative.len == 0)
                 try arena.dupe(u8, entry.name)
             else
-                try std.fmt.allocPrint(arena, "{s}/{s}", .{ relative, entry.name });
+                try arena.print("{s}/{s}", .{ relative, entry.name });
             switch (entry.kind) {
                 .file => try files.append(arena, path),
                 .directory => {

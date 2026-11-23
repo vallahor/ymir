@@ -114,7 +114,7 @@ fn send_out(ev: *Eval, kind: Kind, s: []const u8) Error!void {
     assert(ev.output <= OUTPUT_LIMIT);
     if (s.len + 1 > OUTPUT_LIMIT - ev.output) {
         @branchHint(.cold);
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "output limit (4 MiB): {s} went out in {d} outputs before this one of {s}; print counts, pick fields or a part (s:sub(i, j)), or write the rest to a file", .{ try size_text(ev, ev.output), ev.outputs, try size_text(ev, s.len) }));
+        return eval.throw(ev, try ev.arena.print("output limit (4 MiB): {s} went out in {d} outputs before this one of {s}; print counts, pick fields or a part (s:sub(i, j)), or write the rest to a file", .{ try size_text(ev, ev.output), ev.outputs, try size_text(ev, s.len) }));
     }
     ev.output += s.len + 1;
     ev.outputs += 1;
@@ -127,7 +127,7 @@ fn cut_out(ev: *Eval, s: []const u8) Error![]const u8 {
         @branchHint(.likely);
         return s;
     }
-    const note = try std.fmt.allocPrint(ev.arena, "\n… (cut: {s} in all; print parts: {s})", .{ try size_text(ev, s.len), try parts_hint(ev, s.len) });
+    const note = try ev.arena.print("\n… (cut: {s} in all; print parts: {s})", .{ try size_text(ev, s.len), try parts_hint(ev, s.len) });
     return std.mem.concat(ev.arena, u8, &.{ s[0..utf8_floor(s, VALUE_LIMIT - note.len)], note });
 }
 
@@ -140,14 +140,14 @@ fn utf8_floor(s: []const u8, n: usize) usize {
 
 /// n bytes as text: "N bytes" under 1 MiB, else "N.N MiB".
 pub fn size_text(ev: *Eval, n: usize) Error![]const u8 {
-    if (n < MIB) return std.fmt.allocPrint(ev.arena, "{d} bytes", .{n});
+    if (n < MIB) return ev.arena.print("{d} bytes", .{n});
     const f: f64 = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(MIB));
-    return std.fmt.allocPrint(ev.arena, "{d:.1} MiB", .{f});
+    return ev.arena.print("{d:.1} MiB", .{f});
 }
 
 /// How to print a text of n bytes in parts of 1 MiB.
 pub fn parts_hint(ev: *Eval, n: usize) Error![]const u8 {
-    return std.fmt.allocPrint(ev.arena, "s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)", .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB });
+    return ev.arena.print("s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)", .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB });
 }
 
 /// A string as it is, nil as "nil", a text-like table by its text, a table with __tostring or

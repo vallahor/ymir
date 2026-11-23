@@ -217,7 +217,7 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
             }
             const index = current orelse continue;
             const f = &failures.items[index];
-            if (f.log_excerpt.len < TAP_EXCERPT_MAX) f.log_excerpt = try std.fmt.allocPrint(arena, "{s}\n{s}", .{ f.log_excerpt, s });
+            if (f.log_excerpt.len < TAP_EXCERPT_MAX) f.log_excerpt = try arena.print("{s}\n{s}", .{ f.log_excerpt, s });
             const indent = s.len - t.len;
             if (block) |key_indent| {
                 if (t.len == 0 or indent > key_indent) {
@@ -243,7 +243,7 @@ pub fn parse_tap(arena: Allocator, text: []const u8) Allocator.Error!Report {
                 .file => f.path = val,
                 .line => f.line = std.fmt.parseInt(u32, val, 10) catch 0,
                 .at, .location => {
-                    const place = try std.fmt.allocPrint(arena, "{s}: x", .{trim_prefix(val, "file://")});
+                    const place = try arena.print("{s}: x", .{trim_prefix(val, "file://")});
                     if (parse_line(place)) |d| f.path, f.line = .{ d.path, d.line };
                 },
             };
@@ -333,7 +333,7 @@ pub fn parse_junit(arena: Allocator, text: []const u8) Allocator.Error!Report {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| {
             const failures = try arena.alloc(Failure, 1);
-            failures[0] = .{ .name = "junit", .message = try std.fmt.allocPrint(arena, "the JUnit report is not XML: {s}", .{@errorName(e)}) };
+            failures[0] = .{ .name = "junit", .message = try arena.print("the JUnit report is not XML: {s}", .{@errorName(e)}) };
             return .{ .failed = 1, .failures = failures };
         },
     };

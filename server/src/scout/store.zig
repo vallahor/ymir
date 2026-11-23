@@ -113,7 +113,7 @@ pub fn put(
     const roots = try memory.alloc([]const u8, record.roots.len);
     for (record.roots, roots) |from, *to| to.* = try memory.dupe(u8, from);
     slot.record = .{
-        .short = try std.fmt.allocPrint(memory, "s{d}-{s}", .{ store.serial, &store.tag }),
+        .short = try memory.print("s{d}-{s}", .{ store.serial, &store.tag }),
         .session = try memory.dupe(u8, record.session),
         .scope = try memory.dupe(u8, record.scope),
         .text = try memory.dupe(u8, record.text),

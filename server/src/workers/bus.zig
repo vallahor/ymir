@@ -125,8 +125,7 @@ pub fn claim(
         });
         // The holder learns that someone waits.
         if (bus.held_by_other(who, pattern)) |holder| {
-            try bus.note(holder, try std.fmt.allocPrint(
-                bus.arena,
+            try bus.note(holder, try bus.arena.print(
                 "{s} waits for {s}, which you hold: release it (claim release) once you " ++
                     "are done with it.",
                 .{ who, pattern },
@@ -226,8 +225,7 @@ fn grant(bus: *Bus, now_ms: i64, skip: []const u8) Allocator.Error!void {
         try bus.holds.append(bus.arena, .{ .pattern = w.pattern, .who = w.who, .since = now_ms });
         done[i] = true;
         if (!eql(w.who, skip)) {
-            try bus.note(w.who, try std.fmt.allocPrint(
-                bus.arena,
+            try bus.note(w.who, try bus.arena.print(
                 "Your turn: {s} is yours now. Release it (claim release) when you are done; it " ++
                     "goes by itself when your run ends.",
                 .{w.pattern},
@@ -459,7 +457,7 @@ test "workers bus: the holds and wants together stop at CLAIMS_MAX; a long patte
     const arena = arena_state.allocator();
     var bus: Bus = try .decode(arena, "");
     for (0..CLAIMS_MAX - 1) |index| {
-        try testing.expect((try bus.claim("yw_a", try std.fmt.allocPrint(arena, "f{d}", .{index}), 0, 1)).granted);
+        try testing.expect((try bus.claim("yw_a", try arena.print("f{d}", .{index}), 0, 1)).granted);
     }
     // One place left: yw_b's want takes it.
     try testing.expect(!(try bus.claim("yw_b", "f0", 0, 2)).granted);

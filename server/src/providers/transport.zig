@@ -898,12 +898,12 @@ fn connect_addresses(job: *ConnectJob) ConnectJob.Result {
 /// The address without its port, as text that connects without a lookup.
 fn address_text(buffer: *[ADDRESS_TEXT_MAX]u8, address: IpAddress) []const u8 {
     return switch (address) {
-        .ip4 => |ip4| std.fmt.bufPrint(buffer, "{d}.{d}.{d}.{d}", .{ ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] }) catch unreachable,
+        .ip4 => |ip4| std.mem.print(buffer, "{d}.{d}.{d}.{d}", .{ ip4.bytes[0], ip4.bytes[1], ip4.bytes[2], ip4.bytes[3] }) catch unreachable,
         .ip6 => |ip6| text: {
             var length: usize = 0;
             for (0..8) |group| {
                 const value = std.mem.readInt(u16, ip6.bytes[group * 2 ..][0..2], .big);
-                const part = std.fmt.bufPrint(buffer[length..], "{s}{x}", .{ if (group == 0) "" else ":", value }) catch unreachable;
+                const part = std.mem.print(buffer[length..], "{s}{x}", .{ if (group == 0) "" else ":", value }) catch unreachable;
                 length += part.len;
             }
             break :text buffer[0..length];
@@ -962,7 +962,7 @@ const TransportError = ConnectFailure || std.Io.Writer.Error || std.http.Client.
 fn transport_failure(arena: std.mem.Allocator, step: []const u8, err: TransportError) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
         .class = .retryable,
-        .message = try std.fmt.allocPrint(arena, "transport failure ({s}): {t}", .{ step, err }),
+        .message = try arena.print("transport failure ({s}): {t}", .{ step, err }),
     } };
 }
 

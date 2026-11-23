@@ -165,7 +165,7 @@ fn helper_call(context: *anyopaque, arena: Allocator, helper: helpers_module.Hel
         .consult => coordination.consult(arena, args_json, stop),
         .backlog => coordination.backlog_call(arena, args_json),
         .search, .lessons, .lesson => coordination.lessons_call(arena, helper, args_json),
-        else => .{ .text = try std.fmt.allocPrint(arena, "{t}: not available in this server yet", .{helper}), .failed = true },
+        else => .{ .text = try arena.print("{t}: not available in this server yet", .{helper}), .failed = true },
     };
 }
 
@@ -208,7 +208,7 @@ fn claim(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
     }
     const args = std.json.parseFromSliceLeaky(ClaimArgs, arena, args_json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = try std.fmt.allocPrint(arena, "claim refused: bad arguments ({t}); {s}", .{ err, helpers_module.CLAIM_USAGE }), .failed = true },
+        else => return .{ .text = try arena.print("claim refused: bad arguments ({t}); {s}", .{ err, helpers_module.CLAIM_USAGE }), .failed = true },
     };
     if (args.paths.len == 0) return .{ .text = helpers_module.CLAIM_USAGE, .failed = true };
     const now = coordination.clock.wall_ms();
@@ -227,7 +227,7 @@ fn claim(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
     }
     return .{
         .text = text.written(),
-        .details_json = try std.fmt.allocPrint(arena, "{{\"outcome\":\"{s}\",\"count\":{d}}}", .{ if (busy > 0) "busy" else "granted", busy }),
+        .details_json = try arena.print("{{\"outcome\":\"{s}\",\"count\":{d}}}", .{ if (busy > 0) "busy" else "granted", busy }),
     };
 }
 
@@ -240,7 +240,7 @@ const MsgArgs = struct { to: []const u8 = "", text: []const u8 = "", call: bool 
 fn msg(coordination: *Coordination, arena: Allocator, args_json: []const u8) Allocator.Error!catalog_module.Result {
     var args = std.json.parseFromSliceLeaky(MsgArgs, arena, args_json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = try std.fmt.allocPrint(arena, "msg refused: bad arguments ({t}); msg{{to=\"yw_...\", text=\"...\"}}", .{err}), .failed = true },
+        else => return .{ .text = try arena.print("msg refused: bad arguments ({t}); msg{{to=\"yw_...\", text=\"...\"}}", .{err}), .failed = true },
     };
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) return .{ .text = "msg: text is required: msg{to=\"yw_...\", text=\"...\"}", .failed = true };
     if (args.reply == 0) {
@@ -249,9 +249,9 @@ fn msg(coordination: *Coordination, arena: Allocator, args_json: []const u8) All
             const ended = coordination.ended_child(args.to) catch |err| return failed(arena, "msg", err);
             if (ended) {
                 const reply = request(coordination, arena, .{ .kind = .@"resume", .id = args.to, .text = args.text }) catch |err| return failed(arena, "msg", err);
-                if (!reply.ok) return .{ .text = try std.fmt.allocPrint(arena, "msg: {s} had ended and did not resume: {s}", .{ args.to, reply.@"error" }), .failed = true };
+                if (!reply.ok) return .{ .text = try arena.print("msg: {s} had ended and did not resume: {s}", .{ args.to, reply.@"error" }), .failed = true };
                 // The resume line follows the text.
-                const text = try std.fmt.allocPrint(arena, "{s} had ended: resumed with the message. Done: resume {s}.", .{ args.to, args.to });
+                const text = try arena.print("{s} had ended: resumed with the message. Done: resume {s}.", .{ args.to, args.to });
                 return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .resumed = args.to, .text = text }, .{}) };
             }
         }
@@ -295,7 +295,7 @@ const ArgsError = std.json.ParseError(std.json.Scanner) || std.json.ParseFromVal
 
 fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: ArgsError) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return .{ .text = try std.fmt.allocPrint(arena, "{t} refused: bad arguments ({t}); {s}", .{ helper, err, helpers_module.SPECS.get(helper).usage }), .failed = true };
+    return .{ .text = try arena.print("{t} refused: bad arguments ({t}); {s}", .{ helper, err, helpers_module.SPECS.get(helper).usage }), .failed = true };
 }
 
 /// A call of the coordinator; its text joins its details, the helper's result table.
@@ -386,7 +386,7 @@ fn plan(coordination: *Coordination, arena: Allocator, args_json: []const u8) Al
     coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
     if (args.step != 0) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
-            return .{ .text = try std.fmt.allocPrint(arena, "plan: a step closes with close{{step={d}, checks={{{{n=1, pass=true}}}}}}, not state=\"done\".", .{args.step}), .failed = true };
+            return .{ .text = try arena.print("plan: a step closes with close{{step={d}, checks={{{{n=1, pass=true}}}}}}, not state=\"done\".", .{args.step}), .failed = true };
         const result = try coordination.forward(arena, .plan, .{ .step = args.step, .state = args.state, .brief = args.brief });
         if (result.failed) return result;
         return with_text(arena, result, .{ .text = result.text });
@@ -411,7 +411,7 @@ fn close(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
     coordination.use_plan(args.plan) catch |err| return failed(arena, "close", err);
     const id = coordination.coordinator.caller.plan;
     if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err))
-        return .{ .text = try std.fmt.allocPrint(arena, "close: step {d} is your own work; its owner closes it. End your work with done{{status=\"pass\", summary=\"...\", checks={{{{cmd=\"...\", exit=0}}}}}}.", .{n}), .failed = true };
+        return .{ .text = try arena.print("close: step {d} is your own work; its owner closes it. End your work with done{{status=\"pass\", summary=\"...\", checks={{{{cmd=\"...\", exit=0}}}}}}.", .{n}), .failed = true };
     var checks: std.ArrayList(CheckOut) = .empty;
     const loaded = planner.load(coordination.planner_db, arena, id) catch |err| return failed(arena, "close", err);
     if (loaded) |found| if (n <= found.steps.len) {
@@ -434,7 +434,7 @@ fn close(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
                     continue;
                 }
                 if (open_count != 1 or (check.exit orelse 1) != 0 or check.cmd.len == 0) return criteria_refusal(arena, n, criteria);
-                try checks.append(arena, .{ .n = which, .pass = true, .note = try std.fmt.allocPrint(arena, "{s} exit 0", .{check.cmd}) });
+                try checks.append(arena, .{ .n = which, .pass = true, .note = try arena.print("{s} exit 0", .{check.cmd}) });
             },
             else => {},
         };
@@ -468,7 +468,7 @@ fn review(coordination: *Coordination, arena: Allocator, args_json: []const u8) 
     var result = try coordination.forward(arena, .review, .{ .verdict = verdict, .text = args.text, .step = args.step });
     if (result.failed) return result;
     switch (verdict) {
-        .approve => result.text = try std.fmt.allocPrint(arena, "{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step }),
+        .approve => result.text = try arena.print("{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step }),
         .changes => {},
     }
     return with_text(arena, result, .{ .verdict = verdict, .text = result.text });
@@ -508,7 +508,7 @@ fn wait_helper(coordination: *Coordination, arena: Allocator, args_json: []const
         };
         const ended = coordination.wait_run(arena, id, if (notice.len == 0) wait_ms else 0, &notice, stop) catch |err| return failed(arena, "wait", err);
         const known = ended.state orelse return .{
-            .text = try std.fmt.allocPrint(arena, "worker: no worker {s}", .{id}),
+            .text = try arena.print("worker: no worker {s}", .{id}),
             .failed = true,
         };
         const state: []const u8 = @tagName(known);
@@ -578,7 +578,7 @@ fn runs_of(coordination: *Coordination, arena: Allocator, helper: helpers_module
         }
     }
     if (one) return .{ .text = if (count == 0) "no run" else text.written(), .details_json = if (count == 0) "null" else rows.written() };
-    return .{ .text = if (count == 0) "no runs" else text.written(), .details_json = try std.fmt.allocPrint(arena, "[{s}]", .{rows.written()}) };
+    return .{ .text = if (count == 0) "no runs" else text.written(), .details_json = try arena.print("[{s}]", .{rows.written()}) };
 }
 
 const WorkerArgs = struct { id: []const u8 = "", cancel: bool = false, model: ?[]const u8 = null, effort: ?[]const u8 = null, brief: bool = false };
@@ -592,23 +592,23 @@ fn worker(coordination: *Coordination, arena: Allocator, args_json: []const u8) 
     if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{ .text = "worker cancel: a consultant starts and commands no workers", .failed = true };
     if (!args.cancel and (args.model != null or args.effort != null)) return .{ .text = "worker model: a live model change is not built in this server yet", .failed = true };
     const found = coordination.run_state(arena, args.id) catch |err| return failed(arena, "worker", err);
-    const state = found.state orelse return .{ .text = try std.fmt.allocPrint(arena, "worker: no worker {s}", .{args.id}), .failed = true };
+    const state = found.state orelse return .{ .text = try arena.print("worker: no worker {s}", .{args.id}), .failed = true };
     if (args.cancel) {
         if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err)))
-            return .{ .text = try std.fmt.allocPrint(arena, "worker cancel: {s} is not a run you started", .{found.id}), .failed = true };
+            return .{ .text = try arena.print("worker cancel: {s} is not a run you started", .{found.id}), .failed = true };
         const reply = request(coordination, arena, .{ .kind = .cancel, .id = found.id }) catch |err| switch (err) {
             error.NoReply => return .{ .text = "worker: the session host's worker scheduler did not answer", .failed = true },
             else => return failed(arena, "worker", err),
         };
-        if (!reply.ok) return .{ .text = try std.fmt.allocPrint(arena, "worker cancel: {s}", .{reply.@"error"}), .failed = true };
-        const text = try std.fmt.allocPrint(arena, "Done: cancel {s}.", .{found.id});
+        if (!reply.ok) return .{ .text = try arena.print("worker cancel: {s}", .{reply.@"error"}), .failed = true };
+        const text = try arena.print("Done: cancel {s}.", .{found.id});
         return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = "cancelled", .text = text }, .{}) };
     }
     if (args.brief) {
         const task = coordination.task_of(arena, found.id) catch |err| return failed(arena, "worker", err);
         return .{ .text = task, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = state, .text = task }, .{}) };
     }
-    const text = try std.fmt.allocPrint(arena, "{s} · {t}{s}{s}", .{ found.id, state, if (found.text.len > 0) "\n\n" else "", found.text });
+    const text = try arena.print("{s} · {t}{s}{s}", .{ found.id, state, if (found.text.len > 0) "\n\n" else "", found.text });
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = found.id, .state = state, .text = text }, .{}) };
 }
 
@@ -669,7 +669,7 @@ fn done(coordination: *Coordination, arena: Allocator, args_json: []const u8) Al
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| return refused(arena, "{s} Form: {s}", .{ try problem.describe(arena, refusal), REPORT_FORM }),
     };
-    if (notes.items.len > 0) summary = try std.fmt.allocPrint(arena, "{s}\nCheck notes: {s}", .{ summary, try std.mem.join(arena, "; ", notes.items) });
+    if (notes.items.len > 0) summary = try arena.print("{s}\nCheck notes: {s}", .{ summary, try std.mem.join(arena, "; ", notes.items) });
     summary = try clip(arena, summary);
     if (status == .blocked and summary.len == 0) return .{ .text = "report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and what you need.", .failed = true };
     var lists: [2][]const []const u8 = undefined;
@@ -724,12 +724,12 @@ fn risk_classify(coordination: *Coordination, arena: Allocator, line: []const u8
         std.log.warn("report: the worktree of the run was not read: {t}", .{err});
         return "";
     };
-    const report = if (summary.len != 0) try std.fmt.allocPrint(arena, "{s}\n{s}", .{ line, summary }) else line;
+    const report = if (summary.len != 0) try arena.print("{s}\n{s}", .{ line, summary }) else line;
     var found = try risk_review.classify(arena, coordination.io, worktree, coordination.risk, report) orelse return "";
     if (found.model.len == 0) if (coordination.agent) |agent| {
         const models = try agent.models(arena);
         const names = try arena.alloc([]const u8, models.len);
-        for (models, names) |model, *name| name.* = try std.fmt.allocPrint(arena, "{s}/{s}", .{ model.provider, model.id });
+        for (models, names) |model, *name| name.* = try arena.print("{s}/{s}", .{ model.provider, model.id });
         const choice = risk_review.reviewer_model(try agent.selected(arena), names);
         found.model = choice.model;
         found.same_model = choice.same;
@@ -759,7 +759,7 @@ fn worktree_of(coordination: *Coordination, arena: Allocator) ![]const u8 {
 }
 
 fn refused(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!catalog_module.Result {
-    return .{ .text = try std.fmt.allocPrint(arena, format, args), .failed = true };
+    return .{ .text = try arena.print(format, args), .failed = true };
 }
 
 /// `text` cut to RESULT_TEXT_MAX bytes at a UTF-8 boundary, with "..." at the cut.
@@ -767,7 +767,7 @@ fn clip(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (text.len <= RESULT_TEXT_MAX) return text;
     var end: usize = RESULT_TEXT_MAX - 3;
     while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
-    return std.fmt.allocPrint(arena, "{s}...", .{text[0..end]});
+    return arena.print("{s}...", .{text[0..end]});
 }
 
 /// checks as agents write them: a list of {cmd, exit} (command= and name= for cmd, code=
@@ -809,8 +809,8 @@ fn result_checks(arena: Allocator, given: std.json.Value, checks: *std.ArrayList
             };
         }
         if (cmd.len == 0) if (object.get("n")) |n| switch (n) {
-            .integer => |i| cmd = try std.fmt.allocPrint(arena, "criterion {d}", .{i}),
-            .float => |f| cmd = try std.fmt.allocPrint(arena, "criterion {d}", .{f}),
+            .integer => |i| cmd = try arena.print("criterion {d}", .{i}),
+            .float => |f| cmd = try arena.print("criterion {d}", .{f}),
             else => {},
         };
         if (cmd.len == 0) return error.NoCmd;
@@ -847,10 +847,10 @@ const ChecksDiagnostics = struct {
     fn describe(detail: *const ChecksDiagnostics, arena: Allocator, err: ChecksError) Allocator.Error![]const u8 {
         switch (err) {
             error.NotList => return "report{}: checks is a list, as checks={...}.",
-            error.TooMany => return std.fmt.allocPrint(arena, "report{{}}: checks has {d} items; at most {d}.", .{ detail.count, RESULT_LIST_MAX }),
-            error.NoCmd => return std.fmt.allocPrint(arena, "report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{detail.k}),
-            error.ExitNotWhole => return std.fmt.allocPrint(arena, "report{{}}: check {f}: exit {d} is not a whole number.", .{ std.json.fmt(detail.cmd, .{}), detail.exit }),
-            error.NoExit => return std.fmt.allocPrint(arena, "report{{}}: check {f} has no exit: give the exit status you read, as {{cmd={f}, exit=0}}.", .{ std.json.fmt(detail.cmd, .{}), std.json.fmt(detail.cmd, .{}) }),
+            error.TooMany => return arena.print("report{{}}: checks has {d} items; at most {d}.", .{ detail.count, RESULT_LIST_MAX }),
+            error.NoCmd => return arena.print("report{{}}: check {d} has no cmd: each check is {{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{detail.k}),
+            error.ExitNotWhole => return arena.print("report{{}}: check {f}: exit {d} is not a whole number.", .{ std.json.fmt(detail.cmd, .{}), detail.exit }),
+            error.NoExit => return arena.print("report{{}}: check {f} has no exit: give the exit status you read, as {{cmd={f}, exit=0}}.", .{ std.json.fmt(detail.cmd, .{}), std.json.fmt(detail.cmd, .{}) }),
         }
     }
 };
@@ -900,13 +900,13 @@ fn result_texts(arena: Allocator, given: ?std.json.Value, name: []const u8) Allo
             return .{ .items = one };
         },
         .array => |list| list.items,
-        .object => |object| if (object.count() == 0) return .{ .items = &.{} } else return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} is a list, as {s}={{...}}.", .{ name, name }) },
-        else => return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} is a list, as {s}={{...}}.", .{ name, name }) },
+        .object => |object| if (object.count() == 0) return .{ .items = &.{} } else return .{ .why = try arena.print("report{{}}: {s} is a list, as {s}={{...}}.", .{ name, name }) },
+        else => return .{ .why = try arena.print("report{{}}: {s} is a list, as {s}={{...}}.", .{ name, name }) },
     };
-    if (items.len > RESULT_LIST_MAX) return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} has {d} items; at most {d}.", .{ name, items.len, RESULT_LIST_MAX }) };
+    if (items.len > RESULT_LIST_MAX) return .{ .why = try arena.print("report{{}}: {s} has {d} items; at most {d}.", .{ name, items.len, RESULT_LIST_MAX }) };
     var out: std.ArrayList([]const u8) = .empty;
     for (items) |item| {
-        if (item != .string) return .{ .why = try std.fmt.allocPrint(arena, "report{{}}: {s} holds texts, as {s}={{\"...\"}}.", .{ name, name }) };
+        if (item != .string) return .{ .why = try arena.print("report{{}}: {s} holds texts, as {s}={{\"...\"}}.", .{ name, name }) };
         const trimmed = std.mem.trim(u8, item.string, " \t\r\n");
         if (trimmed.len > 0) try out.append(arena, try clip(arena, trimmed));
     }
@@ -947,7 +947,7 @@ fn result_line(
         if (first.len > 120) {
             var end: usize = 117;
             while (end > 0 and (first[end] & 0xc0) == 0x80) end -= 1;
-            first = try std.fmt.allocPrint(arena, "{s}...", .{first[0..end]});
+            first = try arena.print("{s}...", .{first[0..end]});
         }
         w.print(" · {s}", .{first}) catch return error.OutOfMemory;
     }
@@ -975,7 +975,7 @@ fn decide(coordination: *Coordination, arena: Allocator, args_json: []const u8) 
         if (args.evidence == null) try problems.append(arena, "evidence is required");
     }
     if (problems.items.len > 0) return .{
-        .text = try std.fmt.allocPrint(arena, "decide: {s}; fields: {s}", .{ try std.mem.join(arena, "; ", problems.items), if (by_id) "id, result, plan" else "what, why, evidence, result, step, plan" }),
+        .text = try arena.print("decide: {s}; fields: {s}", .{ try std.mem.join(arena, "; ", problems.items), if (by_id) "id, result, plan" else "what, why, evidence, result, step, plan" }),
         .failed = true,
     };
     coordination.use_plan(args.plan) catch |err| return failed(arena, "decide", err);
@@ -984,7 +984,7 @@ fn decide(coordination: *Coordination, arena: Allocator, args_json: []const u8) 
     const now = coordination.clock.wall_ms();
     const decision: i64 = if (by_id) switch (planner.decision_result(coordination.planner_db, id, args.id, args.result.?, now) catch |err| return failed(arena, "decide", err)) {
         .ok => args.id,
-        .refused => |why| return .{ .text = try std.fmt.allocPrint(arena, "decide refused: {t}", .{why}), .failed = true },
+        .refused => |why| return .{ .text = try arena.print("decide refused: {t}", .{why}), .failed = true },
     } else switch (planner.decide(coordination.planner_db, id, .{
         .n = args.step orelse 0,
         .what = args.what.?,
@@ -994,9 +994,9 @@ fn decide(coordination: *Coordination, arena: Allocator, args_json: []const u8) 
         .author = coordination.coordinator.caller.id,
     }, now) catch |err| return failed(arena, "decide", err)) {
         .ok => |decision_id| decision_id,
-        .refused => |why| return .{ .text = try std.fmt.allocPrint(arena, "decide refused: {t}", .{why}), .failed = true },
+        .refused => |why| return .{ .text = try arena.print("decide refused: {t}", .{why}), .failed = true },
     };
-    const text = try std.fmt.allocPrint(arena, "P{d} decision D{d} saved", .{ id, decision });
+    const text = try arena.print("P{d} decision D{d} saved", .{ id, decision });
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .plan = id, .decision = decision, .text = text }, .{}) };
 }
 
@@ -1027,8 +1027,8 @@ fn decisions(coordination: *Coordination, arena: Allocator, args_json: []const u
     if (hits.len == 0) writer.writeAll("No earlier answers match.\n") catch return error.OutOfMemory;
     const now = coordination.clock.wall_ms();
     for (hits) |hit| {
-        const project = if (std.mem.eql(u8, hit.cwd, cwd)) "current-cwd" else try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(hit.cwd, .{})});
-        const row = try std.fmt.allocPrint(arena, "status=historical/unverified at_ms={d} source_day={s} project={s} key={f} question_bytes={d} answer_bytes={d}\nQ: {f}\nA: {f}\n", .{
+        const project = if (std.mem.eql(u8, hit.cwd, cwd)) "current-cwd" else try arena.print("{f}", .{std.json.fmt(hit.cwd, .{})});
+        const row = try arena.print("status=historical/unverified at_ms={d} source_day={s} project={s} key={f} question_bytes={d} answer_bytes={d}\nQ: {f}\nA: {f}\n", .{
             hit.at,
             try day_of(arena, now, hit.at),
             project,
@@ -1052,7 +1052,7 @@ fn day_of(arena: Allocator, now_ms: i64, at_ms: i64) Allocator.Error![]const u8 
     const days = @divTrunc(now_ms - at_ms, std.time.ms_per_day);
     if (days <= 0) return "today";
     if (days == 1) return "yesterday";
-    return std.fmt.allocPrint(arena, "{d} days ago", .{days});
+    return arena.print("{d} days ago", .{days});
 }
 
 /// ask_user{questions}: the user's card (ask_card.zig), with the caller's folder and
@@ -1098,7 +1098,7 @@ fn backlog_call(coordination: *Coordination, arena: Allocator, args_json: []cons
         const added = backlog.add(db, project, new, now) catch |err| return backlog_failed(arena, err);
         return switch (added) {
             .ok => |id| backlog_result(arena, db, project, id, "added"),
-            .refused => |refusal| .{ .text = try std.fmt.allocPrint(arena, "backlog: {s}", .{refusal.text()}), .failed = true },
+            .refused => |refusal| .{ .text = try arena.print("backlog: {s}", .{refusal.text()}), .failed = true },
         };
     }
     const id = args.id orelse return .{ .text = "backlog: give add, or id with done or blocked; " ++ usage, .failed = true };
@@ -1107,20 +1107,20 @@ fn backlog_call(coordination: *Coordination, arena: Allocator, args_json: []cons
     const result = backlog.set(db, project, id, change, now) catch |err| return backlog_failed(arena, err);
     return switch (result) {
         .ok => backlog_result(arena, db, project, id, @tagName(change)),
-        .refused => |refusal| .{ .text = try std.fmt.allocPrint(arena, "backlog: #{d}: {s}", .{ id, refusal.text() }), .failed = true },
+        .refused => |refusal| .{ .text = try arena.print("backlog: #{d}: {s}", .{ id, refusal.text() }), .failed = true },
     };
 }
 
 fn backlog_failed(arena: Allocator, err: backlog.Error) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return .{ .text = try std.fmt.allocPrint(arena, "backlog: planner.db failed: {t}", .{err}), .failed = true };
+    return .{ .text = try arena.print("backlog: planner.db failed: {t}", .{err}), .failed = true };
 }
 
 /// "backlog #3 added (task, open): Write the docs" and its details.
 fn backlog_result(arena: Allocator, db: db_module.Db, project: []const u8, id: i64, what: []const u8) Allocator.Error!catalog_module.Result {
     const found = backlog.get(db, arena, project, id) catch |err| return backlog_failed(arena, err);
-    const item = found orelse return .{ .text = try std.fmt.allocPrint(arena, "backlog: #{d}: {s}", .{ id, backlog.Refusal.no_item.text() }), .failed = true };
-    const text = try std.fmt.allocPrint(arena, "backlog #{d} {s} ({t}, {t}): {s}", .{ item.id, what, item.kind, item.state, item.text });
+    const item = found orelse return .{ .text = try arena.print("backlog: #{d}: {s}", .{ id, backlog.Refusal.no_item.text() }), .failed = true };
+    const text = try arena.print("backlog #{d} {s} ({t}, {t}): {s}", .{ item.id, what, item.kind, item.state, item.text });
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{ .id = item.id, .state = item.state, .text = text }, .{}) };
 }
 
@@ -1157,7 +1157,7 @@ fn wait_run(coordination: *Coordination, arena: Allocator, name: []const u8, wai
         if (state.terminal() and !found.held) return found;
         const unread = try db_module.mail_unread(coordination.db, coordination.coordinator.caller.id);
         if (unread > 0) {
-            notice.* = try std.fmt.allocPrint(arena, "{d} mail came while you waited: read it with wait{{mail=true}}", .{unread});
+            notice.* = try arena.print("{d} mail came while you waited: read it with wait{{mail=true}}", .{unread});
             return found;
         }
         const left = deadline - coordination.clock.wall_ms();
@@ -1192,7 +1192,7 @@ fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !R
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadReview => break :with_review first,
             };
-            break :with_review try std.fmt.allocPrint(arena, "{s}\n{s}", .{ first, try risk_review.notice_text(arena, review_state, &finished) });
+            break :with_review try arena.print("{s}\n{s}", .{ first, try risk_review.notice_text(arena, review_state, &finished) });
         },
     };
     return .{ .id = try arena.dupe(u8, statement.column_text(0)), .state = state, .text = text, .held = held };
@@ -1224,7 +1224,7 @@ fn wait_mail(coordination: *Coordination, arena: Allocator, call: i64, wait_ms: 
         _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
     }
     return .{
-        .text = try std.fmt.allocPrint(arena, "No mail after {d} s.", .{@divTrunc(wait_ms, 1000)}),
+        .text = try arena.print("No mail after {d} s.", .{@divTrunc(wait_ms, 1000)}),
         .details_json = "{\"outcome\":\"timeout\"}",
     };
 }
@@ -1289,7 +1289,7 @@ const FailError = Coordinator.RequestError || planner.Error;
 
 fn failed(arena: Allocator, name: []const u8, err: FailError) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return .{ .text = try std.fmt.allocPrint(arena, "{s} failed: {t}", .{ name, err }), .failed = true };
+    return .{ .text = try arena.print("{s} failed: {t}", .{ name, err }), .failed = true };
 }
 
 /// The claim pattern of `path`: an absolute path as it is, else under `cwd`. A folder
@@ -1298,7 +1298,7 @@ fn pattern_of(arena: Allocator, cwd: []const u8, path: []const u8) Allocator.Err
     if (std.fs.path.isAbsolute(path) or cwd.len == 0) return path;
     var rest = path;
     while (std.mem.startsWith(u8, rest, "./")) rest = rest[2..];
-    return std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
+    return arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, cwd, "/"), rest });
 }
 
 /// The errors of `db_module.claim_take`.
@@ -1306,9 +1306,9 @@ const ClaimFailError = db_module.Error || Bus.ClaimError;
 
 fn claim_failed(arena: Allocator, err: ClaimFailError) Allocator.Error!catalog_module.Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    if (err == error.TooManyClaims) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{Bus.CLAIMS_MAX}), .failed = true };
-    if (err == error.PatternTooLong) return .{ .text = try std.fmt.allocPrint(arena, "claim refused: a path longer than {d} bytes", .{Bus.PATTERN_BYTES_MAX}), .failed = true };
-    return .{ .text = try std.fmt.allocPrint(arena, "claim failed: {t}", .{err}), .failed = true };
+    if (err == error.TooManyClaims) return .{ .text = try arena.print("claim refused: the project has {d} claims (holds and wants), the most it keeps; release claims you are done with", .{Bus.CLAIMS_MAX}), .failed = true };
+    if (err == error.PatternTooLong) return .{ .text = try arena.print("claim refused: a path longer than {d} bytes", .{Bus.PATTERN_BYTES_MAX}), .failed = true };
+    return .{ .text = try arena.print("claim failed: {t}", .{err}), .failed = true };
 }
 
 /// Waits for a ring of the caller's bell: the host rings it when a row for it changes.
@@ -1426,9 +1426,9 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
     var system_clock: clock_module.SystemClock = .init(io);
 
     var refusal: store.Refusal = .{};
@@ -1516,9 +1516,9 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
     var project_buffer: [256]u8 = undefined;
     const tmp_dir = ".zig-cache/tmp/{s}/";
     const sub = .{&tmp.sub_path};
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, tmp_dir ++ "project.db", sub, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, tmp_dir ++ "planner.db", sub, 0);
     var system_clock: clock_module.SystemClock = .init(io);
 
     var refusal: store.Refusal = .{};
@@ -1574,7 +1574,7 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
     try testing.expect(!result.failed);
     const facts = (try git_facts.read(arena, io, tree)) orelse return error.NoFacts;
     const short = git_facts.short(facts.head);
-    const line = try std.fmt.allocPrint(arena, "pass · {s} · 1 check ok · uncommitted", .{short});
+    const line = try arena.print("pass · {s} · 1 check ok · uncommitted", .{short});
     try testing.expectEqualStrings(line, result.text);
     const Details = struct { git: git_facts.GitFacts };
     const loose: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -1605,7 +1605,7 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
     try testing.expectEqual(1, mails.len);
     const git_line = "\nGit: branch ymir/w · head {s} · 2 ahead, 0 behind main · " ++
         "1 uncommitted file";
-    const want = try std.fmt.allocPrint(arena, git_line, .{short});
+    const want = try arena.print(git_line, .{short});
     try testing.expect(std.mem.find(u8, mails[0].text, want) != null);
 }
 
@@ -1630,9 +1630,9 @@ test "runner coordination: a stop ends wait{} at once" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
     var system_clock: clock_module.SystemClock = .init(io);
     const clock = system_clock.clock();
 
@@ -1679,9 +1679,9 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
     var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
     var coordination: Coordination = undefined;
     try coordination.open(gpa, io, fake_clock.clock(), .{
@@ -1742,9 +1742,9 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
     var system_clock: clock_module.SystemClock = .init(io);
     const clock = system_clock.clock();
 
@@ -1823,9 +1823,9 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -1834,7 +1834,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     var system_clock: clock_module.SystemClock = .init(io);
 
     // The caller's history: two answered turns, then the assistant message of the consult call.
-    const caller_db = try std.fmt.allocPrintSentinel(arena, "{s}/caller.db", .{root}, 0);
+    const caller_db = try arena.printSentinel("{s}/caller.db", .{root}, 0);
     {
         var db = try sqlite.Db.open(caller_db, .read_write_create);
         defer db.close();
@@ -1919,7 +1919,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     try testing.expect(std.mem.find(u8, run.task, " Your context above is the caller's own context up to this question.\n\nQuestion:\nhow do runners wake?") != null);
     // Its session.db in its run folder holds the caller's paired history: the consult call's
     // own assistant message is left out.
-    const seeded = try std.fmt.allocPrintSentinel(arena, "{s}/.ymir/local/runs/{s}/session.db", .{ root, run.id }, 0);
+    const seeded = try arena.printSentinel("{s}/.ymir/local/runs/{s}/session.db", .{ root, run.id }, 0);
     var db = try sqlite.Db.open(seeded, .read_only);
     defer db.close();
     var message_log: MessageLog = .{ .db = db };
@@ -1937,9 +1937,9 @@ test "runner coordination: backlog{} adds, marks done or blocked; an answer or a
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;
-    const project_db = try std.fmt.bufPrintSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
+    const project_db = try std.mem.printSentinel(&project_buffer, ".zig-cache/tmp/{s}/project.db", .{&tmp.sub_path}, 0);
     var planner_buffer: [256]u8 = undefined;
-    const planner_db = try std.fmt.bufPrintSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+    const planner_db = try std.mem.printSentinel(&planner_buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
     var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
     var coordination: Coordination = undefined;
     try coordination.open(gpa, io, fake_clock.clock(), .{

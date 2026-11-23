@@ -224,14 +224,14 @@ pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
 /// the parent can do, and the run's last text.
 pub fn nudge_text(gpa: std.mem.Allocator, run: *const Run, last: []const u8) error{OutOfMemory}![]u8 {
     const name_space: []const u8 = if (run.name.len != 0) " " else "";
-    return std.fmt.allocPrint(gpa, "[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: report_nudge\n" ++
+    return gpa.print("[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: report_nudge\n" ++
         "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{ run.agent, run.id, name_space, run.name, last });
 }
 
 /// The mail a `monitor` link sends when the watched run ends.
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
-    if (run.@"error".len == 0) return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t}", .{ run.id, run.agent, run.state });
-    return std.fmt.allocPrint(gpa, "[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
+    if (run.@"error".len == 0) return gpa.print("[ymir down] {s} ({t}) ended: {t}", .{ run.id, run.agent, run.state });
+    return gpa.print("[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
 }
 
 /// The error of a running row that no entry held when the scheduler adopted it: no process
@@ -453,7 +453,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     scheduler.admit(gated) catch |err| {
         if (scheduler.actor.entries.items.len > index) {
             var buffer: [64]u8 = undefined;
-            const text = std.fmt.bufPrint(
+            const text = std.mem.print(
                 &buffer,
                 "the start was not admitted: {t}",
                 .{err},
@@ -620,8 +620,7 @@ fn limit_record(
     );
     const reasons = try limit_module.reasons_text(arena, answers);
     if (reasons.len == 0) return reasons;
-    const text = try std.fmt.allocPrint(
-        arena,
+    const text = try arena.print(
         LIMIT_PREFIX ++ "{s} {t}: {s}",
         .{ run_id, kind, reasons },
     );
@@ -640,7 +639,7 @@ fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
     var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text = try std.fmt.allocPrint(arena, CLEANUP_ASK_PREFIX ++
+    const text = try arena.print(CLEANUP_ASK_PREFIX ++
         "{s} ({d} of {d}): {s}. Merge {s}, or approve the removal of {s}: " ++
         "a request of kind cleanup, how approve. Then a person decides.", .{
         run.id,      run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why,
@@ -881,7 +880,7 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
         const index: u32 = @intCast(scheduler.actor.entries.items.len - 1);
         const run = scheduler.actor.get(index);
         var buffer: [64]u8 = undefined;
-        const text = std.fmt.bufPrint(
+        const text = std.mem.print(
             &buffer,
             "no scheduler held its live row ({t})",
             .{run.state},

@@ -86,7 +86,7 @@ pub fn wrap(
     if (relay) try out.appendSlice(arena, &.{ "--bind", socket, socket });
     try out.appendSlice(arena, &.{ "--die-with-parent", "--" });
     if (relay) {
-        const ports = try std.fmt.allocPrint(arena, "{d},{d}", .{ profile.net.http_port, profile.net.socks_port });
+        const ports = try arena.print("{d},{d}", .{ profile.net.http_port, profile.net.socks_port });
         try out.appendSlice(arena, &.{ relay_exe, "net-relay", "--socket", socket, "--listen", ports, "--" });
     }
     try out.appendSlice(arena, argv);

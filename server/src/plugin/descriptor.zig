@@ -125,11 +125,11 @@ const One = union(enum) {
 };
 
 fn refuse(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Parsed {
-    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .refused = try arena.print(format, args) };
 }
 
 fn one_refused(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!One {
-    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .refused = try arena.print(format, args) };
 }
 
 fn parse_one(arena: Allocator, item: std.json.Value) Allocator.Error!One {

@@ -39,7 +39,7 @@ const Fixture = struct {
         const base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
         fixture.root = try std.fs.path.join(arena, &.{ base, "root" });
         const home = try std.fs.path.join(arena, &.{ base, "home" });
-        const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try std.fmt.allocPrint(arena, "HOME={s}", .{home}) });
+        const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try arena.print("HOME={s}", .{home}) });
         try fixture.harness.init(.{
             .gpa = testing.allocator,
             .io = io,

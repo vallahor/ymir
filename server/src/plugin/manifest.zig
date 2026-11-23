@@ -88,7 +88,7 @@ fn refuse(comptime text: []const u8) Parsed {
 }
 
 fn refuse_fmt(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Parsed {
-    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .refused = try arena.print(format, args) };
 }
 
 fn string_of(v: std.json.Value) ?[]const u8 {

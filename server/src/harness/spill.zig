@@ -37,7 +37,7 @@ pub const Spill = struct {
         if (spill.dir.len == 0) return null;
         const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         const number = spill.number.fetchAdd(1, .monotonic) + 1;
-        const path = try std.fmt.allocPrint(arena, "{s}{c}{s}-{d}-{d}.log", .{ spill.dir, std.fs.path.sep, kind, spill.run, number });
+        const path = try arena.print("{s}{c}{s}-{d}-{d}.log", .{ spill.dir, std.fs.path.sep, kind, spill.run, number });
         Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
         Io.Dir.cwd().writeFile(spill.io, .{ .sub_path = path, .data = masked.text }) catch |err| return lost(path, err);
         return path;

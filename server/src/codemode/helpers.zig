@@ -465,7 +465,7 @@ pub fn path_shown(ev: *const Eval, v: Value) []const u8 {
 }
 
 pub fn exit_line_text(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "read_all({s}): this is the last line of a tools.bash result (its exit and time), not a path: skip lines that start with \"[exit \"", .{path});
+    return arena.print("read_all({s}): this is the last line of a tools.bash result (its exit and time), not a path: skip lines that start with \"[exit \"", .{path});
 }
 
 /// The table of named arguments of a helper: every key is one of its fields (or expect). A key that
@@ -530,9 +530,9 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             taken[taken_count] = .{ .key = k, .field = field };
             taken_count += 1;
         } else if (field.len > 0) {
-            try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s} (did you mean {s}? it is given too)", .{ k, field }));
+            try problems.append(ev.arena, try ev.arena.print("unknown field {s} (did you mean {s}? it is given too)", .{ k, field }));
         } else {
-            try problems.append(ev.arena, try std.fmt.allocPrint(ev.arena, "unknown field {s}", .{k}));
+            try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
         }
     }
     if (problems.items.len > 0) {
@@ -557,9 +557,9 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
         try put(ev, copy, name_of, next.v);
     }
     var took: std.ArrayList([]const u8) = .empty;
-    for (taken[0..taken_count]) |x| try took.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{s} as {s}", .{ x.key, x.field }));
+    for (taken[0..taken_count]) |x| try took.append(ev.arena, try ev.arena.print("{s} as {s}", .{ x.key, x.field }));
     if (took.items.len == 0) return .{ .table = copy };
-    return .{ .table = copy, .note = try std.fmt.allocPrint(ev.arena, "(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}) };
+    return .{ .table = copy, .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}) };
 }
 
 /// A wrapper note comes before the host text. Keep all other host details unchanged.
@@ -590,7 +590,7 @@ fn fail_at(
     comptime format: []const u8,
     args: anytype,
 ) LuaFailure {
-    const msg = try std.fmt.allocPrint(ev.arena, format, args);
+    const msg = try ev.arena.print(format, args);
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
 
@@ -660,7 +660,7 @@ const Call = struct {
     }
 
     fn failf(c: Call, comptime format: []const u8, args: anytype) LuaFailure {
-        return c.fail(try std.fmt.allocPrint(c.ev.arena, format, args));
+        return c.fail(try c.ev.arena.print(format, args));
     }
 
     /// A catalog tool of that name.
@@ -957,7 +957,7 @@ fn lua_pick(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     var i: i64 = 1;
     while (i <= shown_count) : (i += 1) {
         const item = if (single) r else at(ev, all, i);
-        if (!is_table(ev, item)) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "{s}; item {d} is a {s}", .{ PICK_USAGE, i, type_word(ev, item) }));
+        if (!is_table(ev, item)) return eval.throw(ev, try ev.arena.print("{s}; item {d} is a {s}", .{ PICK_USAGE, i, type_word(ev, item) }));
         const kept = try new_table(ev);
         const path = get(ev, item.u.t, "path");
         const line = get(ev, item.u.t, "line");
@@ -1026,7 +1026,7 @@ fn item_keys(ev: *Eval, t: TableId, keys: *std.ArrayList([]const u8)) LuaFailure
     const n = value.raw_len(&ev.o, t);
     if (n > 0) {
         var i: i64 = 1;
-        while (i <= n) : (i += 1) try keys.append(ev.arena, try std.fmt.allocPrint(ev.arena, "{d}", .{i}));
+        while (i <= n) : (i += 1) try keys.append(ev.arena, try ev.arena.print("{d}", .{i}));
         return;
     }
     var key = NIL;
@@ -1061,7 +1061,7 @@ fn pick_known(ev: *Eval, all: TableId, single: bool, count: i64, fields: []const
         if (!contains(names.items, k)) try names.append(ev.arena, k);
     }
     std.mem.sort([]const u8, names.items, {}, text_less);
-    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "pick: unknown field {s}; fields: {s}", .{ try std.mem.join(ev.arena, ", ", missing.items), try std.mem.join(ev.arena, ", ", names.items) }));
+    return eval.throw(ev, try ev.arena.print("pick: unknown field {s}; fields: {s}", .{ try std.mem.join(ev.arena, ", ", missing.items), try std.mem.join(ev.arena, ", ", names.items) }));
 }
 
 fn contains(list: []const []const u8, s: []const u8) bool {
@@ -1104,7 +1104,7 @@ fn cursor_next(ev: *Eval, context: *Context, t: TableId, name: []const u8, from_
         const page = try context.read_page(ev, path, next, get(ev, t, "next_byte").u.i);
         if (page.binary or page.err.len > 0) {
             const why = if (page.binary) "is a binary file" else page.err;
-            const msg = try std.fmt.allocPrint(ev.arena, "{s}({s}) line {d}: {s}", .{ name, path, it.n + 1, why });
+            const msg = try ev.arena.print("{s}({s}) line {d}: {s}", .{ name, path, it.n + 1, why });
             return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
         }
         // An empty page ends the file: no read repeats.
@@ -1191,7 +1191,7 @@ fn jsonl_pull(ev: *Eval, context: *Context, mt: TableId, from_lua: bool) LuaFail
             .ok => |v| return v,
             .err => {
                 const path = try text_of(ev, get(ev, mt, "path"));
-                const msg = try std.fmt.allocPrint(ev.arena, "jsonl({s}) line {d}: JSON decode failed", .{ path, get(ev, mt, "n").u.i });
+                const msg = try ev.arena.print("jsonl({s}) line {d}: JSON decode failed", .{ path, get(ev, mt, "n").u.i });
                 return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
             },
         }
@@ -1588,7 +1588,7 @@ fn contains_text(list: []const []const u8, text: []const u8) bool {
 }
 
 fn hit_key(arena: Allocator, path: []const u8, line: i64) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}\x00{d}", .{ path, line });
+    return arena.print("{s}\x00{d}", .{ path, line });
 }
 
 /// The last part of a qualified name (`go` of `S.go`).
@@ -1964,7 +1964,7 @@ fn unknown_tool(ev: *Eval, name: []const u8) LuaFailure {
         " No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and names the connected ones."
     else
         "";
-    return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas.{s} This is a runtime discovery miss; do not replay earlier effects.", .{ name, models }));
+    return eval.throw(ev, try ev.arena.print("unknown tool: {s}; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas.{s} This is a runtime discovery miss; do not replay earlier effects.", .{ name, models }));
 }
 
 /// The fields of a tool schema, sorted, and its required fields; null: no properties object.
@@ -2047,10 +2047,10 @@ const RE_SIGNATURE = "re.find(s, re, init?, flags?) -> start, end, captures... |
 fn signature_text(arena: Allocator, named: Named) Allocator.Error![]const u8 {
     return switch (named) {
         .tool => |t| if (t.nested_refusal) |why|
-            try std.fmt.allocPrint(arena, "{s}: {s}", .{ t.name, why })
+            try arena.print("{s}: {s}", .{ t.name, why })
         else
-            try std.fmt.allocPrint(arena, "tools.{s}{s}{s}{s}", .{ t.name, try schema_text(arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
-        .helper => |h| try std.fmt.allocPrint(arena, "{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
+            try arena.print("tools.{s}{s}{s}{s}", .{ t.name, try schema_text(arena, t.schema_json), if (t.description.len > 0) ": " else "", t.description }),
+        .helper => |h| try arena.print("{s} -> {s}", .{ SPECS.get(h).usage, SPECS.get(h).returns }),
         .none => unreachable,
     };
 }
@@ -2095,14 +2095,14 @@ fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
             return lib.ret1(ev, text_result(ev, out));
         }
         const tool_name = tool_part(name);
-        if (tool_name.len < name.len) return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools", .{tool_name}));
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers", .{name}));
+        if (tool_name.len < name.len) return eval.throw(ev, try ev.arena.print("contract: unknown tool tools.{s}; ALL_TOOLS lists the tools", .{tool_name}));
+        return eval.throw(ev, try ev.arena.print("contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers", .{name}));
     }
     switch (named) {
         .none => unreachable,
         .tool => |t| {
             const fields = try schema_fields(ev.arena, t.schema_json);
-            try put_text(ev, out, "name", try std.fmt.allocPrint(ev.arena, "tools.{s}", .{t.name}));
+            try put_text(ev, out, "name", try ev.arena.print("tools.{s}", .{t.name}));
             try put_text(ev, out, "kind", "tool");
             try put(ev, out, "fields", try text_list(ev, if (fields) |x| x.names else &.{}));
             try put(ev, out, "required", try text_list(ev, if (fields) |x| x.required else &.{}));
@@ -2488,10 +2488,10 @@ fn ms_text(arena: Allocator, ms: Value) Allocator.Error![]const u8 {
         else => return "?",
     };
     if (n < std.time.ms_per_s) {
-        if (ms.kind == .int) return std.fmt.allocPrint(arena, "{d} ms", .{ms.u.i});
-        return std.fmt.allocPrint(arena, "{d} ms", .{n});
+        if (ms.kind == .int) return arena.print("{d} ms", .{ms.u.i});
+        return arena.print("{d} ms", .{n});
     }
-    return std.fmt.allocPrint(arena, "{d:.1} s", .{n / std.time.ms_per_s});
+    return arena.print("{d:.1} s", .{n / std.time.ms_per_s});
 }
 
 /// gate{seconds?, wait?, job?}: the checks.json "gate" chain as one background job. The result
@@ -2619,7 +2619,7 @@ fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Al
         if (s.runner == null) continue;
         assert(log_dir.len > 0);
         if (logs == 0) try out.print(arena, "mkdir -p -m 700 {s}", .{try quote(arena, log_dir)});
-        const template = try std.fmt.allocPrint(arena, "{s}{c}gate-XXXXXX", .{ log_dir, std.fs.path.sep });
+        const template = try arena.print("{s}{c}gate-XXXXXX", .{ log_dir, std.fs.path.sep });
         try out.print(arena, " && log{d}=$(mktemp {s})", .{ n, try quote(arena, template) });
         logs += 1;
     }
@@ -2633,7 +2633,7 @@ fn gate_script(arena: Allocator, list: []const GateStep, log_dir: []const u8) Al
             try out.print(arena, "echo {s}; t=$SECONDS\n", .{try quote(arena, mark)});
             try out.print(arena, "{{ (\n{s}\n) 2>&1; echo $? > \"$log{d}.rc\"; }} | tee \"$log{d}\"; rc=$(cat \"$log{d}.rc\" 2>/dev/null || echo 127)\n", .{ s.command, n, n, n });
         } else {
-            const mark = try std.fmt.allocPrint(arena, "{s} {d} command - {s}", .{ GATE_MARK, n, s.name });
+            const mark = try arena.print("{s} {d} command - {s}", .{ GATE_MARK, n, s.name });
             try out.print(arena, "echo {s}; t=$SECONDS\n(\n{s}\n)\nrc=$?\n", .{ try quote(arena, mark), s.command });
         }
         try out.print(arena, "echo; echo \"{s}-end {d} $rc $((SECONDS-t))\"; [ \"$rc\" = 0 ] || exit \"$rc\"", .{ GATE_MARK, n });
@@ -2698,7 +2698,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep, started: u32)
             if (value.truthy(get(ev, row, "running"))) continue;
             try text.print(ev.arena, "\n{s} {s} · exit {s} · {s}", .{ try tostring(ev, get(ev, row, "name")), if (value.truthy(get(ev, row, "ok"))) "ok" else "FAIL", try tostring(ev, get(ev, row, "exit")), try ms_text(ev.arena, get(ev, row, "ms")) });
         }
-        const q = if (id.kind == .string) try std.fmt.allocPrint(ev.arena, "\"{s}\"", .{id_text}) else id_text;
+        const q = if (id.kind == .string) try ev.arena.print("\"{s}\"", .{id_text}) else id_text;
         try text.print(ev.arena, "\ngate{{job={s}}} waits for it again (wait=N, {d} s by default); bash{{job={s}, kill=true}} stops it", .{ q, GATE_WAIT_SECONDS, q });
         if (failed) |name| try put_text(ev, out, "failed", name);
         try put_text(ev, out, "text", text.items);
@@ -2725,7 +2725,7 @@ fn gate_job(c: Call, id: Value, wait: f64, list: []const GateStep, started: u32)
     var text = try steps_text(ev, "gate", failed, rows, count, not_run_names.items, list.len);
     if (!ended) {
         const nl = std.mem.findScalar(u8, text, '\n') orelse text.len;
-        text = try std.fmt.allocPrint(ev.arena, "{s}\nthe job {s}: {s}{s}", .{ text[0..nl], id_text, state, text[nl..] });
+        text = try ev.arena.print("{s}\nthe job {s}: {s}{s}", .{ text[0..nl], id_text, state, text[nl..] });
     }
     try put(ev, out, "ok", bool_value(ok));
     if (failed) |name| try put_text(ev, out, "failed", name);
@@ -3104,7 +3104,7 @@ fn whole_seconds(v: Value) ?i64 {
 /// The loop of wait_for: test every `every` seconds until the test holds or `seconds` pass;
 /// it prints "__FOUND__ N" or "__TIMEOUT__ N" with the seconds that passed.
 fn wait_loop(arena: Allocator, test_text: []const u8, seconds: i64, every: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, "s=$(date +%s); while :; do if {s}; then echo \"__FOUND__ $(( $(date +%s) - s ))\"; break; fi; if [ $(( $(date +%s) - s )) -ge {d} ]; then echo \"__TIMEOUT__ $(( $(date +%s) - s ))\"; break; fi; sleep {s}; done; ", .{ test_text, seconds, every });
+    return arena.print("s=$(date +%s); while :; do if {s}; then echo \"__FOUND__ $(( $(date +%s) - s ))\"; break; fi; if [ $(( $(date +%s) - s )) -ge {d} ]; then echo \"__TIMEOUT__ $(( $(date +%s) - s ))\"; break; fi; sleep {s}; done; ", .{ test_text, seconds, every });
 }
 
 /// wait_for{path|command|pid, match, seconds, every, regex}: polls until the log or the output
@@ -3139,18 +3139,18 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     const flag: []const u8 = if (value.truthy(get(ev, t, "regex"))) "-E" else "-F";
     var cmd: []const u8 = undefined;
     if (pid.kind != .nil) {
-        const test_text = try std.fmt.allocPrint(ev.arena, "! ps -p {d} >/dev/null 2>&1", .{pid.u.i});
-        cmd = try std.fmt.allocPrint(ev.arena, "{s}ps -o pid=,etime=,args= -p {d}", .{ try wait_loop(ev.arena, test_text, s, every_text), pid.u.i });
+        const test_text = try ev.arena.print("! ps -p {d} >/dev/null 2>&1", .{pid.u.i});
+        cmd = try ev.arena.print("{s}ps -o pid=,etime=,args= -p {d}", .{ try wait_loop(ev.arena, test_text, s, every_text), pid.u.i });
     } else {
         const m = try quote(ev.arena, try tostring(ev, pattern));
         if (path.kind != .nil) {
             const p = try quote(ev.arena, try tostring(ev, path));
-            const test_text = try std.fmt.allocPrint(ev.arena, "grep {s} -e {s} -q -- {s} 2>/dev/null", .{ flag, m, p });
-            cmd = try std.fmt.allocPrint(ev.arena, "{s}grep {s} -e {s} -n -m 1 -- {s} 2>/dev/null | sed \"s/^/__LINE__ /\"; tail -n 20 {s} 2>/dev/null", .{ try wait_loop(ev.arena, test_text, s, every_text), flag, m, p, p });
+            const test_text = try ev.arena.print("grep {s} -e {s} -q -- {s} 2>/dev/null", .{ flag, m, p });
+            cmd = try ev.arena.print("{s}grep {s} -e {s} -n -m 1 -- {s} 2>/dev/null | sed \"s/^/__LINE__ /\"; tail -n 20 {s} 2>/dev/null", .{ try wait_loop(ev.arena, test_text, s, every_text), flag, m, p, p });
         } else {
             const run = try tostring(ev, command);
-            const test_text = try std.fmt.allocPrint(ev.arena, "out=$( ({s}) 2>&1 ); printf \"%s\\n\" \"$out\" | grep {s} -e {s} -q", .{ run, flag, m });
-            cmd = try std.fmt.allocPrint(ev.arena, "{s}printf \"%s\\n\" \"$out\" | grep {s} -e {s} -n -m 1 | sed \"s/^/__LINE__ /\"; printf \"%s\\n\" \"$out\" | tail -n 20", .{ try wait_loop(ev.arena, test_text, s, every_text), flag, m });
+            const test_text = try ev.arena.print("out=$( ({s}) 2>&1 ); printf \"%s\\n\" \"$out\" | grep {s} -e {s} -q", .{ run, flag, m });
+            cmd = try ev.arena.print("{s}printf \"%s\\n\" \"$out\" | grep {s} -e {s} -n -m 1 | sed \"s/^/__LINE__ /\"; printf \"%s\\n\" \"$out\" | tail -n 20", .{ try wait_loop(ev.arena, test_text, s, every_text), flag, m });
         }
     }
     const bash_args = try new_table(ev);
@@ -3190,7 +3190,7 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
         const matched = line orelse try tostring(ev, pattern);
         try text.print(ev.arena, "found after {s} s: {s}", .{ marker.?.seconds, matched });
     } else {
-        const waited = if (marker) |m| m.seconds else try std.fmt.allocPrint(ev.arena, "{d}", .{s});
+        const waited = if (marker) |m| m.seconds else try ev.arena.print("{d}", .{s});
         const what = if (pid.kind != .nil) "the process still runs" else try tostring(ev, pattern);
         try text.print(ev.arena, "not found in {s} s ({s})", .{ waited, what });
     }
@@ -3438,7 +3438,7 @@ fn seconds_since(c: Call, job: Value, start_ms: f64) LuaFailure!f64 {
 fn job_log(c: Call, path: []const u8, max_secs: f64, elapsed: f64) LuaFailure![]const u8 {
     const ev = c.ev;
     // FIFOs, devices and folders are refused; the time limit also bounds a race after the test.
-    const command = try std.fmt.allocPrint(ev.arena, "if [ -e {s} ] && [ ! -f {s} ]; then echo \"wait_for: log is not a regular file\" >&2; exit 2; fi; if [ -f {s} ]; then tail -c {d} -- {s}; fi", .{ path, path, path, WAIT_WINDOW_BYTES + 1, path });
+    const command = try ev.arena.print("if [ -e {s} ] && [ ! -f {s} ]; then echo \"wait_for: log is not a regular file\" >&2; exit 2; fi; if [ -f {s} ]; then tail -c {d} -- {s}; fi", .{ path, path, path, WAIT_WINDOW_BYTES + 1, path });
     const timeout = @max(WAIT_MIN_SNAPSHOT_SECONDS, @min(WAIT_SNAPSHOT_SECONDS, max_secs - elapsed));
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", command);
@@ -3577,7 +3577,7 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const out = try new_table(ev);
     try put(ev, out, "items", value.table_value(items));
     if (count == 0) {
-        try put_text(ev, out, "text", try std.fmt.allocPrint(ev.arena, "no process holds {s}", .{pattern_text}));
+        try put_text(ev, out, "text", try ev.arena.print("no process holds {s}", .{pattern_text}));
     } else {
         try put_text(ev, out, "text", rows.items);
     }
@@ -3643,14 +3643,14 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         at_pid = parent;
     } else false;
     if (!owned) return c.failf("stacks: pid {d} is not a running process this agent started", .{pid});
-    const command = try std.fmt.allocPrint(ev.arena, "{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400", .{ pid, pid, pid, pid });
+    const command = try ev.arena.print("{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400", .{ pid, pid, pid, pid });
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", command);
     const r = try c.call_tool("bash", value.table_value(bash_args), true);
     const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
     const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
     if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try std.fmt.allocPrint(ev.arena, "stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux eu-stack or gdb; Python py-spy)", .{pid})));
+        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try ev.arena.print("stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux eu-stack or gdb; Python py-spy)", .{pid})));
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, output));
 }
@@ -3780,7 +3780,7 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
         if (value.truthy(get(ev, t, field))) return c.failf("{s}: {s}= is not available in this server yet", .{ c.name(), field });
     }
     const dir = get(ev, t, "dir");
-    const g = if (dir.kind == .string) try std.fmt.allocPrint(arena, "git -C {s}", .{try quote(arena, value.as_str(&ev.o, dir))}) else "git";
+    const g = if (dir.kind == .string) try arena.print("git -C {s}", .{try quote(arena, value.as_str(&ev.o, dir))}) else "git";
     var scope: std.ArrayList(u8) = .empty;
     const paths = get(ev, t, "paths");
     if (is_table(ev, paths)) {
@@ -3797,7 +3797,7 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
     const show = get(ev, t, "show");
     if (show.kind == .string) {
         const from = try git_count(c, t, "from", 1);
-        return std.fmt.allocPrint(arena, "{s} show {s} | awk -v f={d} 'NR>=f && NR<f+400 {{printf \"%6d\\t%s\\n\", NR, $0}}'", .{ g, try quote(arena, value.as_str(&ev.o, show)), from });
+        return arena.print("{s} show {s} | awk -v f={d} 'NR>=f && NR<f+400 {{printf \"%6d\\t%s\\n\", NR, $0}}'", .{ g, try quote(arena, value.as_str(&ev.o, show)), from });
     }
     const blame = get(ev, t, "blame");
     if (is_table(ev, blame)) {
@@ -3805,8 +3805,8 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
         if (path.kind != .string) return c.failf("{s}: blame={{path, from?, to?}} needs a path", .{c.name()});
         const from = get(ev, blame.u.t, "from");
         const to = get(ev, blame.u.t, "to");
-        const lines = if (from.kind == .int) try std.fmt.allocPrint(arena, " -L {d},{s}", .{ from.u.i, if (to.kind == .int) try std.fmt.allocPrint(arena, "{d}", .{to.u.i}) else "" }) else "";
-        return std.fmt.allocPrint(arena, "{s} blame{s} -- {s} | head -n 400", .{ g, lines, try quote(arena, value.as_str(&ev.o, path)) });
+        const lines = if (from.kind == .int) try arena.print(" -L {d},{s}", .{ from.u.i, if (to.kind == .int) try arena.print("{d}", .{to.u.i}) else "" }) else "";
+        return arena.print("{s} blame{s} -- {s} | head -n 400", .{ g, lines, try quote(arena, value.as_str(&ev.o, path)) });
     }
     var command: std.ArrayList(u8) = .empty;
     const rev = get(ev, t, "rev");
@@ -3846,7 +3846,7 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
     } else if (range.kind == .string) {
         const r = try quote(arena, value.as_str(&ev.o, range));
         try command.print(arena, "{s} log --oneline -n {d} {s}{s} && {s} diff --stat {s}{s}", .{ g, log, r, scope.items, g, r, scope.items });
-        patch_of = try std.fmt.allocPrint(arena, "{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
+        patch_of = try arena.print("{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
     } else return git_worktree(
         arena,
         g,
@@ -3975,7 +3975,7 @@ fn lua_lessons(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
         try put(ev, out, "symbol", get(ev, t, "symbol"));
         const since = get(ev, t, "since");
         switch (since.kind) {
-            .int, .float => try put_text(ev, out, "since", try std.fmt.allocPrint(ev.arena, "{s}d", .{try tostring(ev, since)})),
+            .int, .float => try put_text(ev, out, "since", try ev.arena.print("{s}d", .{try tostring(ev, since)})),
             else => try put(ev, out, "since", since),
         }
         try put(ev, out, "topic", get(ev, t, "topic"));

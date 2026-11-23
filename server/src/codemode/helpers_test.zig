@@ -183,14 +183,14 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
     if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
         const content = try arena.alloc(u8, file_helpers.READ_WHOLE_MAX + 1);
         @memset(content, '1');
-        return .{ .text = "", .details_json = try std.fmt.allocPrint(arena, "{{\"path\":\"big.json\",\"content\":\"{s}\"}}", .{content}) };
+        return .{ .text = "", .details_json = try arena.print("{{\"path\":\"big.json\",\"content\":\"{s}\"}}", .{content}) };
     }
     for (RULES) |rule| {
         if (std.mem.eql(u8, rule.name, name) and std.mem.find(u8, args, rule.has) != null) {
             return .{ .text = rule.text, .details_json = rule.details, .failed = rule.failed };
         }
     }
-    return .{ .text = try std.fmt.allocPrint(arena, "{s} {s}", .{ name, args }) };
+    return .{ .text = try arena.print("{s} {s}", .{ name, args }) };
 }
 
 const Fake = struct {
@@ -247,7 +247,7 @@ const Desk = struct {
 
     fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
-        desk.seen = try std.fmt.allocPrint(desk.arena, "{s} {s}", .{ @tagName(helper), args_json });
+        desk.seen = try desk.arena.print("{s} {s}", .{ @tagName(helper), args_json });
         if (helper == .claim) {
             if (std.mem.find(u8, args_json, "busy") != null) return .{ .text = try arena.dupe(u8, "2 paths busy\nbusy: a held by w1\r\nbusy: b held by w2"), .details_json = try arena.dupe(u8, "{\"outcome\":\"busy\",\"count\":2}") };
             if (std.mem.find(u8, args_json, "closed") != null) return .{ .text = try arena.dupe(u8, "the claim store is closed"), .details_json = "" };
@@ -887,7 +887,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
         // a coordination helper's error has no position; the arguments are checked before the
         // call (the fields, then the tool)
-        const expected = if (std.mem.eql(u8, name, "claim")) helpers.CLAIM_USAGE else try std.fmt.allocPrint(arena, "{s}: not available in this server yet", .{name});
+        const expected = if (std.mem.eql(u8, name, "claim")) helpers.CLAIM_USAGE else try arena.print("{s}: not available in this server yet", .{name});
         try testing.expectEqualStrings(expected, result.text);
     }
     var desk: Desk = .{ .arena = arena };
@@ -1020,9 +1020,9 @@ test "codemode helpers: stacks of this server's own process reads the stack thro
     // stacks refuses on Windows before it reads a pid.
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
     const pid = std.c.getpid();
-    const source = try std.fmt.allocPrint(testing.allocator, "return stacks({d})", .{pid});
+    const source = try testing.allocator.print("return stacks({d})", .{pid});
     defer testing.allocator.free(source);
-    const calls = try std.fmt.allocPrint(testing.allocator, "{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400\"}}\n", .{ PS_CALL, pid, pid, pid, pid });
+    const calls = try testing.allocator.print("{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400\"}}\n", .{ PS_CALL, pid, pid, pid, pid });
     defer testing.allocator.free(calls);
     try expect_cases(&.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }});
 }

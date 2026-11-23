@@ -53,7 +53,7 @@ fn re_call(ev: *Eval, op: u8, kind: Kind, sv: Value, pv: Value, repl: Value, fla
     if (sx.kind == .int or sx.kind == .float) sx = try value.str_copy(&ev.o, ev.arena, value.basic_tostring(&ev.o, &buf, sx));
     if (px.kind == .int or px.kind == .float) px = try value.str_copy(&ev.o, ev.arena, value.basic_tostring(&ev.o, &buf, px));
     if (sx.kind != .string or px.kind != .string) {
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "subject and pattern must be strings, got {s} and {s}", .{ value.type_name(sx), value.type_name(px) }));
+        return eval.throw(ev, try ev.arena.print("subject and pattern must be strings, got {s} and {s}", .{ value.type_name(sx), value.type_name(px) }));
     }
     if (flags.kind != .nil and flags.kind != .string) return eval.throw(ev, "flags must be a string of i (ignore case), m (per line), x (ignore spaces)");
     // every text first: a conversion appends to the byte store, so slices come after
@@ -229,7 +229,7 @@ fn re_gsub(ev: *Eval, kind: Kind, s: Value, p: Value, repl: Value, n: Value, fla
             };
             if (v.kind == .int or v.kind == .float) v = try meta.tostring_value(ev, v);
             if (value.truthy(v) and v.kind != .string) {
-                return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "invalid replacement value (a {s})", .{value.type_name(v)}));
+                return eval.throw(ev, try ev.arena.print("invalid replacement value (a {s})", .{value.type_name(v)}));
             }
             const base = 2 + k * 2 * @as(usize, @intCast(ri(r, 1)));
             try b.appendSlice(ev.arena, value.as_str(&ev.o, try sub_bytes(ev, str, pos + 1, ri(r, base))));
@@ -332,7 +332,7 @@ pub fn lib_lines(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     _ = f;
     const s = try as_text(ev, lib.arg(args, 0));
     if (s.kind != .string) {
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "string.lines: a string is required, got {s}", .{value.type_name(s)}));
+        return eval.throw(ev, try ev.arena.print("string.lines: a string is required, got {s}", .{value.type_name(s)}));
     }
     const it = try lib.builtin(ev, "?", lines_step);
     const vals = try ev.arena.alloc(Value, 2);
@@ -358,7 +358,7 @@ pub fn lib_trim(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const from_lua = ev.builtin_lua;
     const s = try as_text(ev, lib.arg(args, 0));
     if (!text_like(s)) {
-        return registry_fail(ev, from_lua, try std.fmt.allocPrint(ev.arena, "string.trim(s): s is a string, got {s}", .{value.type_name(s)}));
+        return registry_fail(ev, from_lua, try ev.arena.print("string.trim(s): s is a string, got {s}", .{value.type_name(s)}));
     }
     const t = value.as_str(&ev.o, try meta.tostring_value(ev, s));
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, std.mem.trim(u8, t, " \t\n\x0b\x0c\r")));
@@ -372,7 +372,7 @@ pub fn lib_replace(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     const old = lib.arg(args, 1);
     const new = lib.arg(args, 2);
     if (!text_like(s) or old.kind != .string or !text_like(new)) {
-        return registry_fail(ev, from_lua, try std.fmt.allocPrint(ev.arena, "string.replace(s, old, new): s, old and new are strings, got {s}, {s} and {s}", .{ value.type_name(s), value.type_name(old), value.type_name(new) }));
+        return registry_fail(ev, from_lua, try ev.arena.print("string.replace(s, old, new): s, old and new are strings, got {s}, {s} and {s}", .{ value.type_name(s), value.type_name(old), value.type_name(new) }));
     }
     const sv = try meta.tostring_value(ev, s);
     const wv = try meta.tostring_value(ev, new);
@@ -388,7 +388,7 @@ pub fn lib_replace(ev: *Eval, args: []const Value, f: FuncId) Error![]const Valu
     while (std.mem.find(u8, str_s[i..], o)) |k| {
         size += k + w.len;
         if (size > STRING_MAX) {
-            return registry_fail(ev, from_lua, try std.fmt.allocPrint(ev.arena, "string.replace: the result passes {s} at replacement {d}; replace in parts: {s}", .{ try cm_regex.size_text(ev.arena, STRING_MAX), n + 1, try cm_regex.parts_hint(ev.arena, str_s.len) }));
+            return registry_fail(ev, from_lua, try ev.arena.print("string.replace: the result passes {s} at replacement {d}; replace in parts: {s}", .{ try cm_regex.size_text(ev.arena, STRING_MAX), n + 1, try cm_regex.parts_hint(ev.arena, str_s.len) }));
         }
         try b.appendSlice(ev.arena, str_s[i .. i + k]);
         try b.appendSlice(ev.arena, w);

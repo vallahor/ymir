@@ -475,13 +475,13 @@ const FakeHttp = struct {
         if (initialize) {
             fake.sessions += 1;
             var id_buffer: [8]u8 = undefined;
-            const id = try std.fmt.bufPrint(&id_buffer, "s-{d}", .{fake.sessions});
-            const answer = try std.fmt.bufPrint(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"web\",\"version\":\"1\"}}}}}}", .{id_of(body)});
+            const id = try std.mem.print(&id_buffer, "s-{d}", .{fake.sessions});
+            const answer = try std.mem.print(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"web\",\"version\":\"1\"}}}}}}", .{id_of(body)});
             if (fake.mode == .late_id) return request.respond(answer, .{ .extra_headers = &.{json} });
             return request.respond(answer, .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = id } } });
         }
         var current_buffer: [8]u8 = undefined;
-        const current = try std.fmt.bufPrint(&current_buffer, "s-{d}", .{fake.sessions});
+        const current = try std.mem.print(&current_buffer, "s-{d}", .{fake.sessions});
         const matches = std.mem.eql(u8, session, current);
         if (matches) fake.session_seen += 1;
         if (!has(body, "\"id\":")) {
@@ -491,7 +491,7 @@ const FakeHttp = struct {
         if (!matches and fake.mode != .late_id) return request.respond("", .{ .status = .bad_request });
         if (has(body, "\"method\":\"tools/list\"")) {
             const name = if (fake.mode == .gone_changed and fake.sessions > 1) "fetch2" else "fetch";
-            const events = try std.fmt.bufPrint(&text_buffer, "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{s},\ndata: \"result\":{{\"tools\":[{{\"name\":\"{s}\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}\n\n", .{ id_of(body), name });
+            const events = try std.mem.print(&text_buffer, "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{s},\ndata: \"result\":{{\"tools\":[{{\"name\":\"{s}\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}\n\n", .{ id_of(body), name });
             const stream: std.http.Header = .{ .name = "content-type", .value = "text/event-stream" };
             if (fake.mode == .late_id) return request.respond(events, .{ .extra_headers = &.{ stream, .{ .name = "mcp-session-id", .value = "s-1" } } });
             return request.respond(events, .{ .extra_headers = &.{stream} });
@@ -508,7 +508,7 @@ const FakeHttp = struct {
             .gone_once, .gone_changed => if (fake.calls == 1) return request.respond("", .{ .status = .not_found }),
             else => {},
         }
-        const answer = try std.fmt.bufPrint(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"fetched\"}}]}}}}", .{id_of(body)});
+        const answer = try std.mem.print(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"fetched\"}}]}}}}", .{id_of(body)});
         if (fake.mode == .other_id) return request.respond(answer, .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = "s-9" } } });
         return request.respond(answer, .{ .extra_headers = &.{json} });
     }
@@ -535,7 +535,7 @@ const HttpFixture = struct {
         };
         fixture.web = .init(testing.allocator, io);
         var url_buffer: [64]u8 = undefined;
-        const url = std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{fixture.fake.port}) catch unreachable;
+        const url = std.mem.print(&url_buffer, "http://127.0.0.1:{d}/mcp", .{fixture.fake.port}) catch unreachable;
         fixture.channel_state = Channel.init(&fixture.web, url, &.{.{ .name = "Authorization", .value = "Bearer t" }}, client_module.MESSAGE_BYTES_DEFAULT) catch unreachable;
         fixture.system = .init(io);
         fixture.client = .init(io, fixture.system.clock(), fixture.channel_state.channel(), .{ .timeout_ms = timeout_ms });

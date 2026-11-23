@@ -188,7 +188,7 @@ pub fn parse_envelope(arena: Allocator, text: []const u8) Allocator.Error!Parsed
 }
 
 fn refuse(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Parsed {
-    return .{ .refused = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .refused = try arena.print(format, args) };
 }
 
 const One = union(enum) { request: Request, refused: []const u8 };
@@ -199,7 +199,7 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
     var it = item.object.iterator();
     while (it.next()) |member| {
         if (std.meta.stringToEnum(Field, member.key_ptr.*) == null) {
-            return .{ .refused = try std.fmt.allocPrint(arena, "a request has no field \"{s}\"", .{member.key_ptr.*}) };
+            return .{ .refused = try arena.print("a request has no field \"{s}\"", .{member.key_ptr.*}) };
         }
     }
     const method_value = item.object.get("method") orelse return .{ .refused = "the method is missing" };
@@ -341,7 +341,7 @@ pub fn call(
     args_json: []const u8,
     services: Services,
 ) Allocator.Error!Plugin.Outcome {
-    const built = try plugin.invoke(arena, try std.fmt.allocPrint(arena, "tool.{s}", .{tool_id}), args_json);
+    const built = try plugin.invoke(arena, try arena.print("tool.{s}", .{tool_id}), args_json);
     if (built.is_error) return built;
     const envelope = switch (try parse_envelope(arena, built.text)) {
         .envelope => |envelope| envelope,
@@ -350,7 +350,7 @@ pub fn call(
     const secret = services.credentials.get(service.key_env) orelse "";
     if (secret.len == 0) return .{ .is_error = true, .text = NO_CREDENTIAL_TEXT };
     check_credential(secret) catch |err| return failed(arena, "tool {s}: {s}", .{ tool_id, describe(err) });
-    const authorization = try std.fmt.allocPrint(arena, "Bearer {s}", .{secret});
+    const authorization = try arena.print("Bearer {s}", .{secret});
     const responses = try arena.alloc(Response, envelope.requests.len);
     var bytes: usize = 0;
     for (envelope.requests, responses, 1..) |request, *response, number| {
@@ -371,13 +371,13 @@ pub fn call(
     }
     const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{});
     if (input.len > Plugin.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
-    const result = try plugin.invoke(arena, try std.fmt.allocPrint(arena, "tool.{s}.response", .{tool_id}), input);
+    const result = try plugin.invoke(arena, try arena.print("tool.{s}.response", .{tool_id}), input);
     if (!result.is_error and result.text.len > Plugin.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
     return result;
 }
 
 fn failed(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Plugin.Outcome {
-    return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .is_error = true, .text = try arena.print(format, args) };
 }
 
 /// The production transport: one HTTP client for the process, no ambient proxy, no cookie
@@ -699,11 +699,11 @@ test "plugin service: the http transport adds the credential and does not follow
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{fake.port});
+    const origin = try arena.print("http://127.0.0.1:{d}", .{fake.port});
     const response = try http.transport().send(arena, .{
         .method = .GET,
         .origin = origin,
-        .url = try std.fmt.allocPrint(arena, "{s}/rest/search?q=a", .{origin}),
+        .url = try arena.print("{s}/rest/search?q=a", .{origin}),
         .headers = &.{.{ .name = "X-Test", .value = "1" }},
         .body = null,
         .authorization = "Bearer k1",

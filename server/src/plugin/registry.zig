@@ -129,13 +129,13 @@ pub const Diagnostics = struct {
 pub fn describe(arena: Allocator, err: PublishError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
-        error.PluginsMax => std.fmt.allocPrint(arena, "{d} plugins; at most {d}", .{ d.count, PLUGINS_MAX }),
-        error.DescriptorsMax => std.fmt.allocPrint(arena, "{d} plugin descriptors; at most {d} for all plugins together", .{ d.count, descriptor_module.DESCRIPTORS_MAX }),
-        error.PluginTwice => std.fmt.allocPrint(arena, "two packages have the plugin id {s}", .{d.plugin}),
-        error.ToolNameSpace => std.fmt.allocPrint(arena, "plugin {s}: the tool {s} claims the MCP name space", .{ d.plugin, d.id }),
-        error.ProviderBuiltIn => std.fmt.allocPrint(arena, "plugin {s}: the provider {s} is built in; set \"override\": true to replace it", .{ d.plugin, d.id }),
-        error.ProviderTwice => std.fmt.allocPrint(arena, "plugins {s} and {s} both register the provider {s}", .{ d.other, d.plugin, d.id }),
-        error.DescriptorTwice => std.fmt.allocPrint(arena, "plugin {s} registers the {t} {s} twice", .{ d.plugin, d.kind, d.id }),
+        error.PluginsMax => arena.print("{d} plugins; at most {d}", .{ d.count, PLUGINS_MAX }),
+        error.DescriptorsMax => arena.print("{d} plugin descriptors; at most {d} for all plugins together", .{ d.count, descriptor_module.DESCRIPTORS_MAX }),
+        error.PluginTwice => arena.print("two packages have the plugin id {s}", .{d.plugin}),
+        error.ToolNameSpace => arena.print("plugin {s}: the tool {s} claims the MCP name space", .{ d.plugin, d.id }),
+        error.ProviderBuiltIn => arena.print("plugin {s}: the provider {s} is built in; set \"override\": true to replace it", .{ d.plugin, d.id }),
+        error.ProviderTwice => arena.print("plugins {s} and {s} both register the provider {s}", .{ d.other, d.plugin, d.id }),
+        error.DescriptorTwice => arena.print("plugin {s} registers the {t} {s} twice", .{ d.plugin, d.kind, d.id }),
     };
 }
 
@@ -192,7 +192,7 @@ fn provider_owner(sorted: []const Batch, id: []const u8, batch_index: usize, at:
 
 /// `plugin__<plugin>__<tool>` in `arena`.
 pub fn tool_name(arena: Allocator, plugin: []const u8, tool: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena, TOOL_PREFIX ++ "{s}" ++ SEPARATOR ++ "{s}", .{ plugin, tool });
+    return arena.print(TOOL_PREFIX ++ "{s}" ++ SEPARATOR ++ "{s}", .{ plugin, tool });
 }
 
 pub const ToolName = struct { plugin: []const u8, tool: []const u8 };
@@ -318,7 +318,7 @@ test "plugin registry: context hooks run in plugin id order" {
 /// `count` tool descriptors with the ids t0, t1, ...
 fn tools_test(arena: Allocator, count: usize) ![]const Descriptor {
     const out = try arena.alloc(Descriptor, count);
-    for (out, 0..) |*slot, index| slot.* = .{ .tool = .{ .id = try std.fmt.allocPrint(arena, "t{d}", .{index}), .description = "", .input_schema = "{}" } };
+    for (out, 0..) |*slot, index| slot.* = .{ .tool = .{ .id = try arena.print("t{d}", .{index}), .description = "", .input_schema = "{}" } };
     return out;
 }
 

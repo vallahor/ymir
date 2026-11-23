@@ -52,10 +52,10 @@ pub const LspTool = struct {
     pub fn call(tool: *LspTool, arena: Allocator, args_json: []const u8, structured: bool) Allocator.Error!Result {
         const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return failure(try std.fmt.allocPrint(arena, "lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE })),
+            else => return failure(try arena.print("lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE })),
         };
         const kind = std.meta.stringToEnum(Kind, args.action) orelse {
-            return failure(try std.fmt.allocPrint(arena, "lsp: unknown action {s}; {s}", .{ args.action, USAGE }));
+            return failure(try arena.print("lsp: unknown action {s}; {s}", .{ args.action, USAGE }));
         };
         if (args.path.len == 0) return failure("lsp: a path is required; " ++ USAGE);
         const answer = try tool.client.ask(arena, tool.table, .{ .kind = kind, .path = args.path, .line = args.line, .symbol = args.symbol, .column = args.column });

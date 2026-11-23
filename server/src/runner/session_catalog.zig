@@ -497,7 +497,7 @@ const AgentTools = struct {
         var out: std.ArrayList(types.ToolSchema) = try .initCapacity(arena, inner.len + @min(entries.len, room) + last.len);
         out.appendSliceAssumeCapacity(inner[0..mcp_at]);
         if (agent_tools.bash_preferred) for (out.items) |*schema| {
-            if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try std.fmt.allocPrint(arena, "{s} {s}", .{ schema.description, description.BASH_PREFERENCE });
+            if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try arena.print("{s} {s}", .{ schema.description, description.BASH_PREFERENCE });
         };
         var plugin_tools: usize = 0;
         for (entries) |entry| {
@@ -738,7 +738,7 @@ const PluginCatalog = struct {
             if (entry.descriptor != .tool) continue;
             const tool = entry.descriptor.tool;
             out.appendAssumeCapacity(.{
-                .name = try std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ Registry.TOOL_PREFIX, entry.plugin, Registry.SEPARATOR, tool.id }),
+                .name = try arena.print("{s}{s}{s}{s}", .{ Registry.TOOL_PREFIX, entry.plugin, Registry.SEPARATOR, tool.id }),
                 .description = try arena.dupe(u8, tool.description),
                 .schema_json = try arena.dupe(u8, tool.input_schema),
                 // A plugin tool is not read-only: it counts as an effect.
@@ -815,7 +815,7 @@ const PolicyHooks = struct {
 fn gate_net_rule(context: *anyopaque, host: []const u8, port: u16) net.RuleDecision {
     const gate: *PolicyGate = @ptrCast(@alignCast(context));
     var buffer: [320]u8 = undefined;
-    const target = std.fmt.bufPrint(&buffer, "{s}:{d}", .{ host, port }) catch return .deny;
+    const target = std.mem.print(&buffer, "{s}:{d}", .{ host, port }) catch return .deny;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const verdict = gate.policy.decide(.{ .kind = .net, .target = target });
@@ -867,7 +867,7 @@ const EchoCatalog = struct {
     fn echo_start(context: *anyopaque, name: []const u8, args_json: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
         const echo: *EchoCatalog = @ptrCast(@alignCast(context));
         if (echo.count == PENDING_MAX) return error.OutOfMemory;
-        echo.results[echo.count] = try std.fmt.allocPrint(echo.arena.allocator(), "ran {s} {s}", .{ name, args_json });
+        echo.results[echo.count] = try echo.arena.allocator().print("ran {s} {s}", .{ name, args_json });
         echo.count += 1;
         return @fromBackingInt(echo.count - 1);
     }

@@ -76,7 +76,7 @@ pub fn entry_of_path(arena: Allocator, table: *const languages.Table, path: []co
 
 /// The server of a table entry, or why it has none.
 pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const languages.Entry) Allocator.Error!Resolved {
-    const lsp = try parse_lsp(arena, entry) orelse return .{ .missing = try std.fmt.allocPrint(arena, "the language table has no language server for {s}", .{entry.id}) };
+    const lsp = try parse_lsp(arena, entry) orelse return .{ .missing = try arena.print("the language table has no language server for {s}", .{entry.id}) };
     var command = lsp.command;
     var markers = lsp.markers;
     var init = lsp.init;
@@ -95,8 +95,8 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
             break;
         }
     }
-    const argv = command orelse return .{ .missing = try std.fmt.allocPrint(arena, "the language table gives no command for the language server of {s}", .{entry.id}) };
-    if (argv.len == 0 or argv[0].len == 0) return .{ .missing = try std.fmt.allocPrint(arena, "the language server command of {s} is empty", .{entry.id}) };
+    const argv = command orelse return .{ .missing = try arena.print("the language table gives no command for the language server of {s}", .{entry.id}) };
+    if (argv.len == 0 or argv[0].len == 0) return .{ .missing = try arena.print("the language server command of {s} is empty", .{entry.id}) };
     const language = if (entry.get("lsp_id")) |text| std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch entry.id else entry.id;
     const init_json = if (init) |value| try std.json.Stringify.valueAlloc(arena, value, .{}) else "null";
     return .{ .config = .{
@@ -112,7 +112,7 @@ pub fn of_entry(arena: Allocator, table: *const languages.Table, entry: *const l
 
 /// The server of `path`, or why it has none.
 pub fn of_path(arena: Allocator, table: *const languages.Table, path: []const u8) Allocator.Error!Resolved {
-    const entry = try entry_of_path(arena, table, path) orelse return .{ .missing = try std.fmt.allocPrint(arena, "no language in the language table reads {s}", .{std.fs.path.basename(path)}) };
+    const entry = try entry_of_path(arena, table, path) orelse return .{ .missing = try arena.print("no language in the language table reads {s}", .{std.fs.path.basename(path)}) };
     return of_entry(arena, table, entry);
 }
 

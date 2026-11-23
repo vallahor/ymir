@@ -79,10 +79,10 @@ pub fn take_usage(data: []u8, skip: *bool, sink: anytype) usize {
             sink.call(usage);
             continue;
         }
-        std.mem.copyForwards(u8, data[kept..], line);
+        @memmove(data[kept..][0..line.len], line);
         kept += line.len;
     }
-    std.mem.copyForwards(u8, data[kept..], data[complete..]);
+    @memmove(data[kept..][0 .. data.len - complete], data[complete..]);
     return kept + (data.len - complete);
 }
 

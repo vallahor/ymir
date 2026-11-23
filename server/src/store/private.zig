@@ -46,7 +46,7 @@ pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
     const c = std.c;
     const uid = c.getuid();
     var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const folder_z = std.fmt.bufPrintSentinel(&folder_buffer, "{s}", .{folder}, 0) catch return error.Unsafe;
+    const folder_z = std.mem.printSentinel(&folder_buffer, "{s}", .{folder}, 0) catch return error.Unsafe;
     const parent = meta_of(folder_z) orelse return error.Unsafe;
     if (parent.mode & c.S.IFMT != c.S.IFDIR or parent.uid != uid or parent.mode & 0o022 != 0) return error.Unsafe;
     if (meta_of(path)) |file| {
@@ -87,7 +87,7 @@ const testing = std.testing;
 fn temp_path(buffer: []u8, tmp: *std.testing.TmpDir, name: []const u8) ![:0]const u8 {
     var real: [std.fs.max_path_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(testing.io, &real);
-    return std.fmt.bufPrintSentinel(buffer, "{s}/{s}", .{ real[0..length], name }, 0);
+    return std.mem.printSentinel(buffer, "{s}/{s}", .{ real[0..length], name }, 0);
 }
 
 test "store private: each consent store is made for the user alone and opens again" {

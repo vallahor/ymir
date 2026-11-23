@@ -170,7 +170,7 @@ pub fn post(db: Db, now_ms: i64, origin: []const u8, holder: []const u8, nonce: 
 
 fn wake(db: Db, now_ms: i64, sender: []const u8, holder: []const u8, id: i64) Error!void {
     var buffer: [96]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, APPROVAL_PREFIX ++ "#{d} (ymir answers it; no reply)", .{id}) catch unreachable;
+    const text = std.mem.print(&buffer, APPROVAL_PREFIX ++ "#{d} (ymir answers it; no reply)", .{id}) catch unreachable;
     _ = try db_module.mail_send(db, .{ .sender = sender, .recipient = holder, .text = text }, now_ms);
 }
 
@@ -256,7 +256,7 @@ fn hand_to_model(db: Db, arena: std.mem.Allocator, now_ms: i64, row: Row, body: 
     try statement.bind_text(3, holder);
     _ = try statement.step();
     if (db.changes() != 1) return;
-    const text = try std.fmt.allocPrint(arena, ITEM_PREFIX ++ "#{d}: worker {s} asks to run {s}: {s}\n{s}\nWhy: {s}\nChain: {s}\nYour policy allows it; answer with approval{{id={d}, answer=\"allow\" or \"deny\", note=\"...\"}}.", .{
+    const text = try arena.print(ITEM_PREFIX ++ "#{d}: worker {s} asks to run {s}: {s}\n{s}\nWhy: {s}\nChain: {s}\nYour policy allows it; answer with approval{{id={d}, answer=\"allow\" or \"deny\", note=\"...\"}}.", .{
         row.id,
         row.origin,
         body.tool,
@@ -438,7 +438,7 @@ fn unanswerable(db: Db, arena: std.mem.Allocator, holder: []const u8, unattended
         if (unattended == .deny and !try listening(db, holder)) return "no user to ask";
         return null;
     }
-    if (try ended(db, holder)) return try std.fmt.allocPrint(arena, "{s} ended", .{holder});
+    if (try ended(db, holder)) return try arena.print("{s} ended", .{holder});
     return null;
 }
 
@@ -538,7 +538,7 @@ pub fn decide(arena: std.mem.Allocator, policy: *const layers.Policy, grants: ch
     return switch (strongest) {
         .allow => .allow,
         .ask => .{ .ask = verdict },
-        .deny => .{ .deny = if (verdict.why.len > 0) verdict.why else try std.fmt.allocPrint(arena, "the {s} policy rule \"{s}\"", .{ action.layer_name(verdict.layer), verdict.rule }) },
+        .deny => .{ .deny = if (verdict.why.len > 0) verdict.why else try arena.print("the {s} policy rule \"{s}\"", .{ action.layer_name(verdict.layer), verdict.rule }) },
     };
 }
 
@@ -644,12 +644,12 @@ pub const Server = struct {
 /// the top's own rule (not the asker's words) and the chain.
 pub fn card_text(arena: std.mem.Allocator, origin: []const u8, body: Body, rule: ?layers.Verdict) error{OutOfMemory}![]const u8 {
     const why = if (rule) |verdict|
-        try std.fmt.allocPrint(arena, "The {s} policy asks: {s}", .{ action.layer_name(verdict.layer), verdict.rule })
+        try arena.print("The {s} policy asks: {s}", .{ action.layer_name(verdict.layer), verdict.rule })
     else if (body.escalate == .user)
-        try std.fmt.allocPrint(arena, "An escalate entry sends it to you: {s}", .{if (body.why.len > 0) body.why else "no reason given"})
+        try arena.print("An escalate entry sends it to you: {s}", .{if (body.why.len > 0) body.why else "no reason given"})
     else
         "No rule of this session's policy covers it.";
-    return std.fmt.allocPrint(arena, "Allow for worker {s} ({s}): {s}?\n\n{s}\n\n{s}\nChain: {s}", .{
+    return arena.print("Allow for worker {s} ({s}): {s}?\n\n{s}\n\n{s}\nChain: {s}", .{
         origin,
         body.tool,
         try std.mem.join(arena, ", ", body.actions),

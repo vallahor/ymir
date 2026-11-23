@@ -213,7 +213,7 @@ pub fn details(arena: Allocator, packet: *const Packet, recall: []const u8) Allo
             group_out.* = .{ .path = g.path, .kind = @tagName(g.kind), .language = language, .symbols = symbols, .ranges = ranges };
         }
         var coverage: []const u8 = q.coverage.message();
-        if (q.incomplete) coverage = try std.fmt.allocPrint(arena, "{s}{s}", .{ coverage, INCOMPLETE_SCAN });
+        if (q.incomplete) coverage = try arena.print("{s}{s}", .{ coverage, INCOMPLETE_SCAN });
         out.* = .{
             .id = q.id,
             .op = @tagName(q.op),

@@ -101,11 +101,11 @@ pub fn fail_of(arena: Allocator, path: []const u8, text: []const u8) Allocator.E
     const low = try std.ascii.allocLowerString(arena, text);
     for ([_][]const u8{ "not_exist", "no such file", "not exist" }) |w| {
         if (std.mem.find(u8, low, w) != null) {
-            return .{ .msg = try std.fmt.allocPrint(arena, "{s}: No such file or directory", .{path}), .errno = ENOENT };
+            return .{ .msg = try arena.print("{s}: No such file or directory", .{path}), .errno = ENOENT };
         }
     }
     const t = std.mem.trim(u8, text, " \t\r\n");
-    return .{ .msg = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, t }), .errno = EACCES };
+    return .{ .msg = try arena.print("{s}: {s}", .{ path, t }), .errno = EACCES };
 }
 
 /// Lua's l_checkmode: [rwa]%+?b*
@@ -123,10 +123,10 @@ pub const Loaded = union(enum) { data: []const u8, fail: []const u8 };
 pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!Loaded {
     const data = std.Io.Dir.cwd().readFileAlloc(io.sys, path, arena, .limited(FILE_MAX + 1)) catch |e| return .{ .fail = switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound => try std.fmt.allocPrint(arena, "no such file: {s}", .{path}),
-        error.IsDir => try std.fmt.allocPrint(arena, "{s}: Is a directory", .{path}),
-        error.StreamTooLong => try std.fmt.allocPrint(arena, "{s}: over {d} bytes", .{ path, FILE_MAX }),
-        else => try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, @errorName(e) }),
+        error.FileNotFound => try arena.print("no such file: {s}", .{path}),
+        error.IsDir => try arena.print("{s}: Is a directory", .{path}),
+        error.StreamTooLong => try arena.print("{s}: over {d} bytes", .{ path, FILE_MAX }),
+        else => try arena.print("{s}: {s}", .{ path, @errorName(e) }),
     } };
     return .{ .data = data };
 }
@@ -134,7 +134,7 @@ pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!L
 /// content stored whole at path; "" done, else why not.
 fn save(io: *const Io, arena: Allocator, path: []const u8, content: []const u8) Allocator.Error![]const u8 {
     std.Io.Dir.cwd().writeFile(io.sys, .{ .sub_path = path, .data = content }) catch |e| {
-        return std.fmt.allocPrint(arena, "{s}: cannot write: {s}", .{ path, @errorName(e) });
+        return arena.print("{s}: cannot write: {s}", .{ path, @errorName(e) });
     };
     return "";
 }
@@ -348,8 +348,8 @@ pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Allocator.Erro
         }
     }
     if (fail.len > 0) {
-        if (ending) return .{ .err = try std.fmt.allocPrint(arena, "io: {s} was not written at the end of the script: {s}", .{ f.path, fail }) };
-        return .{ .err = try std.fmt.allocPrint(arena, "io: {s} was not written: {s}", .{ f.path, fail }) };
+        if (ending) return .{ .err = try arena.print("io: {s} was not written at the end of the script: {s}", .{ f.path, fail }) };
+        return .{ .err = try arena.print("io: {s} was not written: {s}", .{ f.path, fail }) };
     }
     return .done;
 }
@@ -358,7 +358,7 @@ pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Allocator.Erro
 pub fn flush(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const u8 {
     if (f.kind != .disk or !f.dirty) return "";
     const fail = try store(io, arena, f);
-    if (fail.len > 0) return std.fmt.allocPrint(arena, "io: {s} was not written: {s}", .{ f.path, fail });
+    if (fail.len > 0) return arena.print("io: {s} was not written: {s}", .{ f.path, fail });
     return "";
 }
 
@@ -394,9 +394,9 @@ const OsError = std.Io.Dir.DeleteFileError || std.Io.Dir.DeleteDirError || std.I
 /// The message and errno of a failed remove or rename of path.
 fn os_fail(arena: Allocator, path: []const u8, cmd_text: []const u8, e: OsError) Allocator.Error!Fail {
     if (e == error.FileNotFound) {
-        return .{ .msg = try std.fmt.allocPrint(arena, "{s}: No such file or directory", .{path}), .errno = ENOENT };
+        return .{ .msg = try arena.print("{s}: No such file or directory", .{path}), .errno = ENOENT };
     }
-    return .{ .msg = try std.fmt.allocPrint(arena, "{s}: {s}", .{ cmd_text, @errorName(e) }), .errno = EACCES };
+    return .{ .msg = try arena.print("{s}: {s}", .{ cmd_text, @errorName(e) }), .errno = EACCES };
 }
 
 /// os.remove(path): a file or an empty directory.
@@ -404,9 +404,9 @@ pub fn os_remove(io: *const Io, arena: Allocator, path: []const u8) Allocator.Er
     const dir = std.Io.Dir.cwd();
     dir.deleteFile(io.sys, path) catch |e| switch (e) {
         error.IsDir => dir.deleteDir(io.sys, path) catch |d| {
-            return try os_fail(arena, path, try std.fmt.allocPrint(arena, "remove {s}", .{path}), d);
+            return try os_fail(arena, path, try arena.print("remove {s}", .{path}), d);
         },
-        else => return try os_fail(arena, path, try std.fmt.allocPrint(arena, "remove {s}", .{path}), e),
+        else => return try os_fail(arena, path, try arena.print("remove {s}", .{path}), e),
     };
     return null;
 }
@@ -415,7 +415,7 @@ pub fn os_remove(io: *const Io, arena: Allocator, path: []const u8) Allocator.Er
 pub fn os_rename(io: *const Io, arena: Allocator, from: []const u8, to: []const u8) Allocator.Error!?Fail {
     const dir = std.Io.Dir.cwd();
     std.Io.Dir.rename(dir, from, dir, to, io.sys) catch |e| {
-        return try os_fail(arena, from, try std.fmt.allocPrint(arena, "rename {s} to {s}", .{ from, to }), e);
+        return try os_fail(arena, from, try arena.print("rename {s} to {s}", .{ from, to }), e);
     };
     return null;
 }
@@ -434,7 +434,7 @@ pub fn os_tmpname(io: *Io, arena: Allocator) Allocator.Error![]const u8 {
     const dir = os_getenv(io, "TMPDIR") orelse os_getenv(io, "TEMP") orelse os_getenv(io, "TMP") orelse fallback;
     io.tmp_count += 1;
     const tag = @intFromPtr(io) & 0xffffff; // a short tag of this run
-    return std.fmt.allocPrint(arena, "{s}/lua_{x}_{x}_{d}", .{ std.mem.trimEnd(u8, dir, "/\\"), os_date.now(), tag, io.tmp_count });
+    return arena.print("{s}/lua_{x}_{x}_{d}", .{ std.mem.trimEnd(u8, dir, "/\\"), os_date.now(), tag, io.tmp_count });
 }
 
 test "io buffers read, write and seek" {

@@ -85,7 +85,7 @@ pub const State = struct {
                 const goal = string_of(args.get("goal"));
                 state.pending = true;
                 state.rewound = false;
-                return .{ .text = try std.fmt.allocPrint(arena, "Checkpoint set ({s}). Explore, then call rewind with a report.", .{goal[0..@min(goal.len, GOAL_BYTES_MAX)]}) };
+                return .{ .text = try arena.print("Checkpoint set ({s}). Explore, then call rewind with a report.", .{goal[0..@min(goal.len, GOAL_BYTES_MAX)]}) };
             },
             .rewind => {
                 if (state.mark == .none and !state.pending) {
@@ -98,7 +98,7 @@ pub const State = struct {
                 // A model that names the field otherwise: its one text is the report.
                 if (report.len == 0 and args.count() == 1) report = string_of(args.values()[0]);
                 if (report.len == 0) return .{ .text = "rewind: the report is empty (pass {\"report\": \"...\"})", .is_error = true };
-                if (report.len > REPORT_BYTES_MAX) return .{ .text = try std.fmt.allocPrint(arena, "rewind: the report has {d} bytes, over the limit of {d}: make it shorter", .{ report.len, REPORT_BYTES_MAX }), .is_error = true };
+                if (report.len > REPORT_BYTES_MAX) return .{ .text = try arena.print("rewind: the report has {d} bytes, over the limit of {d}: make it shorter", .{ report.len, REPORT_BYTES_MAX }), .is_error = true };
                 state.report.clearRetainingCapacity();
                 try state.report.appendSlice(gpa, report);
                 state.files = bool_of(args.get("files"));
@@ -120,8 +120,8 @@ pub const State = struct {
 pub fn note(arena: std.mem.Allocator, dropped: ?usize, report: []const u8, files: []const u8) error{OutOfMemory}![]const u8 {
     const separator: []const u8 = if (files.len > 0) "\n" else "";
     const tail = "\n(Rewind done: do not call rewind again.)";
-    if (dropped) |count| return std.fmt.allocPrint(arena, "[ymir rewind] Exploration report (the {d} messages since the checkpoint left the context):\n{s}{s}{s}" ++ tail, .{ count, report, separator, files });
-    return std.fmt.allocPrint(arena, "[ymir rewind] Exploration report (kept):\n{s}{s}{s}" ++ tail, .{ report, separator, files });
+    if (dropped) |count| return arena.print("[ymir rewind] Exploration report (the {d} messages since the checkpoint left the context):\n{s}{s}{s}" ++ tail, .{ count, report, separator, files });
+    return arena.print("[ymir rewind] Exploration report (kept):\n{s}{s}{s}" ++ tail, .{ report, separator, files });
 }
 
 /// The notice for the client after a rewind dropped `messages`: their count and size.
@@ -144,7 +144,7 @@ pub fn notice(arena: std.mem.Allocator, messages: []const types.Message) error{O
         };
     };
     // About 4 characters a token.
-    return std.fmt.allocPrint(arena, "Rewound {d} messages (~{d}K tokens) into a report", .{ messages.len, chars / 4000 });
+    return arena.print("Rewound {d} messages (~{d}K tokens) into a report", .{ messages.len, chars / 4000 });
 }
 
 const EMPTY: std.json.ObjectMap = .empty;
@@ -189,7 +189,7 @@ test "rewind: no checkpoint, a checkpoint, an empty report and a report over the
     try testing.expectEqualStrings("rewind: the report is empty (pass {\"report\": \"...\"})", empty.text);
     const long = try arena.alloc(u8, REPORT_BYTES_MAX + 1);
     @memset(long, 'a');
-    const over = try state.call(testing.allocator, arena, .rewind, try std.fmt.allocPrint(arena, "{{\"report\":\"{s}\"}}", .{long}));
+    const over = try state.call(testing.allocator, arena, .rewind, try arena.print("{{\"report\":\"{s}\"}}", .{long}));
     try testing.expect(over.is_error);
     try testing.expectEqual(@as(usize, 0), state.report.items.len);
 }

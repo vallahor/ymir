@@ -247,7 +247,7 @@ pub fn take_stdout(self: *Child, n: usize) void {
     const data = &self.stdout.data;
     assert(n <= data.items.len);
     const rest = data.items.len - n;
-    std.mem.copyForwards(u8, data.items[0..rest], data.items[n..]);
+    @memmove(data.items[0..rest], data.items[n..]);
     data.shrinkRetainingCapacity(rest);
     if (self.stdout_paused and self.stdout.max - rest >= STDOUT_BURST_MAX) {
         // A resume that fails ends the stream; either way the stream is no longer paused.

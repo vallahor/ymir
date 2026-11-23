@@ -183,7 +183,7 @@ pub fn encode(ev: *Eval, args: []const Value) Error![]const u8 {
     switch (v.kind) {
         .nil => return "null",
         .function, .thread, .pending => {
-            const msg = try std.fmt.allocPrint(ev.arena, "json.encode: {s} is not a JSON value", .{value.type_name(v)});
+            const msg = try ev.arena.print("json.encode: {s} is not a JSON value", .{value.type_name(v)});
             return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
         },
         else => {},
@@ -521,7 +521,7 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
     const from_lua = ev.builtin_lua;
     try eval.check_stop(ev, 0);
     if (v.kind != .string) {
-        return eval.throw(ev, try std.fmt.allocPrint(ev.arena, "bad argument #1 to '?' (string expected, got {s})", .{value.type_name(v)}));
+        return eval.throw(ev, try ev.arena.print("bad argument #1 to '?' (string expected, got {s})", .{value.type_name(v)}));
     }
     const first = switch (try decode_text(ev, v, v.n)) {
         .ok => |x| return x,
@@ -530,7 +530,7 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
     const s = value.as_str(&ev.o, v);
     if (std.mem.find(u8, s, "[ymir: output cut here;")) |at| {
         const end = std.mem.findScalar(u8, s[at..], '\n') orelse s.len - at;
-        const msg = try std.fmt.allocPrint(ev.arena, "json.decode: {s}", .{s[at..][0..end]});
+        const msg = try ev.arena.print("json.decode: {s}", .{s[at..][0..end]});
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }
     if (db_cut(s)) {

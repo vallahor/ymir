@@ -110,7 +110,7 @@ pub const Refused = union(enum) {
     /// The text of the refusal; `buffer` holds a git line.
     pub fn text(refused: Refused, buffer: []u8) []const u8 {
         return switch (refused) {
-            .git => |line| std.fmt.bufPrint(buffer, "git worktree remove failed: {s}", .{line[0..@min(line.len, ERROR_MAX / 2)]}) catch "git worktree remove",
+            .git => |line| std.mem.print(buffer, "git worktree remove failed: {s}", .{line[0..@min(line.len, ERROR_MAX / 2)]}) catch "git worktree remove",
             .path_exists => "the worktree path still exists",
             .still_listed => "git still lists the worktree",
         };
@@ -335,7 +335,7 @@ fn run_job(context: *anyopaque) void {
                 return;
             },
             else => {
-                job.why = std.fmt.bufPrint(
+                job.why = std.mem.print(
                     &job.why_buffer,
                     Why.PENDING ++ "git did not run: {t}",
                     .{err},
@@ -348,7 +348,7 @@ fn run_job(context: *anyopaque) void {
                 job.cleanup = .done;
                 job.why = Why.DISCARDED;
             },
-            .refused => |refused| job.why = std.fmt.bufPrint(&job.why_buffer, Why.NEEDS_YOU ++ "{s}", .{refused.text(&job.error_buffer)}) catch Why.NEEDS_YOU ++ "git refused",
+            .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.NEEDS_YOU ++ "{s}", .{refused.text(&job.error_buffer)}) catch Why.NEEDS_YOU ++ "git refused",
         }
         return;
     }
@@ -365,7 +365,7 @@ fn run_job(context: *anyopaque) void {
             return;
         },
         else => {
-            job.why = std.fmt.bufPrint(
+            job.why = std.mem.print(
                 &job.why_buffer,
                 Why.PENDING ++ "git status failed in {s}: {t}",
                 .{ job.path, err },
@@ -392,7 +392,7 @@ fn run_job(context: *anyopaque) void {
             return;
         },
         else => {
-            job.why = std.fmt.bufPrint(
+            job.why = std.mem.print(
                 &job.why_buffer,
                 Why.PENDING ++ "git did not run: {t}",
                 .{err},
@@ -404,11 +404,11 @@ fn run_job(context: *anyopaque) void {
         .removed => |branch_deleted| {
             job.cleanup = .done;
             job.why = if (branch_deleted)
-                std.fmt.bufPrint(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
+                std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
             else
-                std.fmt.bufPrint(&job.why_buffer, "removed: {s}; the branch {s} stays", .{ job.path, job.branch }) catch "removed";
+                std.mem.print(&job.why_buffer, "removed: {s}; the branch {s} stays", .{ job.path, job.branch }) catch "removed";
         },
-        .refused => |refused| job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "{s}", .{refused.text(&job.error_buffer)}) catch Why.PENDING ++ "git refused",
+        .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.PENDING ++ "{s}", .{refused.text(&job.error_buffer)}) catch Why.PENDING ++ "git refused",
     }
 }
 
@@ -477,7 +477,7 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     _ = try git(io, memory, root, &.{ "init", "-q" });
     try testing.expect((try git(io, memory, root, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
     var path_buffer: [1024]u8 = undefined;
-    const tree = try std.fmt.bufPrint(&path_buffer, "{s}/wt_c", .{root});
+    const tree = try std.mem.print(&path_buffer, "{s}/wt_c", .{root});
     try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_c", tree, "HEAD" })) == .succeeded);
     try testing.expect((try git(io, memory, tree, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
 
@@ -558,9 +558,9 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     _ = try git(io, memory, root, &.{ "init", "-q" });
     try testing.expect((try git(io, memory, root, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
     var keep_buffer: [1024]u8 = undefined;
-    const keep_tree = try std.fmt.bufPrint(&keep_buffer, "{s}/wt_k", .{root});
+    const keep_tree = try std.mem.print(&keep_buffer, "{s}/wt_k", .{root});
     var discard_buffer: [1024]u8 = undefined;
-    const discard_tree = try std.fmt.bufPrint(&discard_buffer, "{s}/wt_d", .{root});
+    const discard_tree = try std.mem.print(&discard_buffer, "{s}/wt_d", .{root});
     try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_k", keep_tree, "HEAD" })) == .succeeded);
     try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_d", discard_tree, "HEAD" })) == .succeeded);
     try testing.expect((try git(io, memory, keep_tree, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
@@ -694,7 +694,7 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     try testing.expect((try git(io, memory, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init" })) == .succeeded);
 
     var path_buffer: [1024]u8 = undefined;
-    const merged_path = try std.fmt.bufPrint(&path_buffer, "{s}/wt_a", .{root});
+    const merged_path = try std.mem.print(&path_buffer, "{s}/wt_a", .{root});
     try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/a", merged_path, "HEAD" })) == .succeeded);
     const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "");
     try testing.expect(facts.merged and !facts.dirty);
@@ -702,7 +702,7 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, merged_path, .{}));
 
     var dirty_buffer: [1024]u8 = undefined;
-    const dirty_path = try std.fmt.bufPrint(&dirty_buffer, "{s}/wt_b", .{root});
+    const dirty_path = try std.mem.print(&dirty_buffer, "{s}/wt_b", .{root});
     try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/b", dirty_path, "HEAD" })) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "wt_b/new.txt", .data = "work" });
     const dirty_facts = try facts_of(io, memory, root, dirty_path, "ymir/b", "");

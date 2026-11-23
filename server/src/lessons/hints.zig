@@ -262,7 +262,7 @@ test "lesson hints: an edit of a lesson file reads the lessons again" {
     // An edit of a file outside the lessons folder keeps them.
     _ = try hints.hint(arena, "edit", "{\"path\":\"src/a.zig\"}", "ok", false);
     try testing.expectEqualStrings("", try hints.hint(arena, "bash", "{}", ORBIT_FAILURE, true));
-    const path = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/" ++ lesson.DEFAULT_DIR ++ "/physics/orbit-drift.md\"}}", .{fixture.top});
+    const path = try arena.print("{{\"path\":\"{s}/" ++ lesson.DEFAULT_DIR ++ "/physics/orbit-drift.md\"}}", .{fixture.top});
     _ = try hints.hint(arena, "edit", path, "ok", false);
     try testing.expectEqualStrings(try line(arena, id, fixture.clock.wall, "Orbit drift"), try hints.hint(arena, "bash", "{}", ORBIT_FAILURE, true));
 }

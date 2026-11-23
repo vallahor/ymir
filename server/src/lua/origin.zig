@@ -226,7 +226,7 @@ fn source_line(arena: Allocator, w: *Out, c: *const Code, line: i32, id: NodeId,
     const n = eval_ast.full(c, id);
     const what = switch (n.kind) {
         .call => try expr_text(arena, c, n.a),
-        .method_call => try std.fmt.allocPrint(arena, "{s}:{s}", .{ try expr_text(arena, c, n.a), eval_ast.name_text(c, n.name) }),
+        .method_call => try arena.print("{s}:{s}", .{ try expr_text(arena, c, n.a), eval_ast.name_text(c, n.name) }),
         else => try expr_text(arena, c, id),
     };
     if (what.len == 0) return;
@@ -479,10 +479,10 @@ fn value_desc(arena: Allocator, ev: *const Eval, v: Value) Allocator.Error![]con
     return switch (v.kind) {
         .nil => "nil",
         .bool => if (v.u.b) "true" else "false",
-        .int => std.fmt.allocPrint(arena, "the number {d}", .{v.u.i}),
+        .int => arena.print("the number {d}", .{v.u.i}),
         .float => blk: {
             var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
-            break :blk std.fmt.allocPrint(arena, "the number {s}", .{value.fmt_float(&buf, v.u.f)});
+            break :blk arena.print("the number {s}", .{value.fmt_float(&buf, v.u.f)});
         },
         .string => "a string",
         .function => "a function",

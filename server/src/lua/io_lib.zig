@@ -125,7 +125,7 @@ fn write_stdout(ev: *Eval, s: []const u8) Error!void {
     const last = start + nl;
     defer {
         const rest = line.items.len - (last + 1);
-        std.mem.copyForwards(u8, line.items[0..rest], line.items[last + 1 ..]);
+        @memmove(line.items[0..rest], line.items[last + 1 ..]);
         line.shrinkRetainingCapacity(rest);
     }
     try host.out(ev, .text, line.items[0..last]);
@@ -284,7 +284,7 @@ fn file_seek(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (lib.arg(args, 1).kind != .nil) whence = try check_path(ev, args, 1, "seek");
     const offset = try lib.opt_int(ev, args, 2, "seek", 0);
     switch (cm_io.seek(ev.io.core.get(id), whence, offset)) {
-        .bad_whence => return lib.arg_error(ev, 1, "seek", try std.fmt.allocPrint(ev.arena, "invalid option '{s}'", .{whence})),
+        .bad_whence => return lib.arg_error(ev, 1, "seek", try ev.arena.print("invalid option '{s}'", .{whence})),
         .fail => |fl| return result_fail(ev, fl),
         .pos => |p| return lib.ret1(ev, value.int_value(p)),
     }

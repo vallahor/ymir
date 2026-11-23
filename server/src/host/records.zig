@@ -13,7 +13,7 @@ const RECORDS_MAX = 4096;
 
 /// The record path; null: it does not fit `buffer`, so that runner has no record.
 fn record_name(buffer: []u8, dir: []const u8, owner: i64, group: i64) ?[:0]const u8 {
-    return std.fmt.bufPrintSentinel(buffer, "{s}/{d}-{d}", .{ dir, owner, group }, 0) catch |err| switch (err) {
+    return std.mem.printSentinel(buffer, "{s}/{d}-{d}", .{ dir, owner, group }, 0) catch |err| switch (err) {
         error.NoSpaceLeft => null,
     };
 }
@@ -81,7 +81,7 @@ pub fn finish(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) void {
     var folder = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return;
     defer folder.close(io);
     var prefix_buffer: [24]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&prefix_buffer, "{d}-", .{self_pid()}) catch return;
+    const prefix = std.mem.print(&prefix_buffer, "{d}-", .{self_pid()}) catch return;
     var iterator = folder.iterate();
     var count: u32 = 0;
     while (count < RECORDS_MAX) : (count += 1) {
