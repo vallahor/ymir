@@ -139,7 +139,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         .padding_x = .md,
         .fill = if (subtle) .background else .raised,
         .border = .thin,
-        .border_color = if (subtle) .border_hot else .focus,
+        .border_color = if (subtle) .border_focus else .focus,
         .radius = .chip,
     };
     var decl = element.box_declaration(ctx, card);

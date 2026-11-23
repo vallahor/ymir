@@ -35,7 +35,7 @@ rectangle 412,150 28x28 color=border radius=pill tag=send
 text 418,156 16x16 role=ui color=surface "↑" icon=arrow_up
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-border 10,90 438x96 color=focus_ring kind=focus radius=pill width=2,2,2,2 tag=prompt_card
+border 10,90 438x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_start 458,32 540x166

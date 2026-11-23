@@ -95,7 +95,7 @@ const TERMINAL_DEFAULT: Rgba = .{ .a = 1 };
 
 pub const PRESETS: std.EnumArray(ThemeId, Preset) = presets: {
     // Each preset fills two enum arrays at compile time.
-    @setEvalBranchQuota(20_000);
+    @setEvalBranchQuota(60_000);
     break :presets .init(.{
         .terminal = TERMINAL,
         .targino = TARGINO,
@@ -131,6 +131,28 @@ pub fn preset(id: ThemeId) *const Preset {
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
     return .{ .colors = chosen.colors, .code = chosen.code, .source = chosen.source };
+}
+
+/// Derive each adjustment from the chosen palette. Terminal colors are SGR indices, not RGB.
+pub fn theme_at_contrast(id: ThemeId, percent: i32) Theme {
+    var result = theme(id);
+    if (result.source == .terminal or percent == 100) return result;
+    const pct = std.math.clamp(percent, 50, 200);
+    const surface = result.rgba(.surface);
+    for ([_]ColorToken{
+        .text,  .strong, .muted,    .faint_text,  .faint, .border, .border_focus,
+        .focus, .off,    .splitter, .pane_border,
+    }) |role| {
+        const color = result.colors.getPtr(role);
+        if (color.a == 0) continue;
+        inline for (.{ "r", "g", "b" }) |name| {
+            const origin: i32 = @field(surface, name);
+            const delta = @as(i32, @field(color, name)) - origin;
+            const value = origin + @divFloor(delta * pct + 50, 100);
+            @field(color, name) = @intCast(std.math.clamp(value, 0, 255));
+        }
+    }
+    return result;
 }
 
 /// The id of a setting's text; null: no preset has that id.
@@ -175,6 +197,32 @@ fn with_alpha(color: Rgba, alpha: u8) Rgba {
     return result;
 }
 
+/// Fill the chrome roles from each family's palette once, not for each drawn element.
+fn semantic_colors(base: anytype) Colors {
+    @setEvalBranchQuota(10_000);
+    const terminal = base.surface.a != 255;
+    var colors: Colors = undefined;
+    inline for (std.enums.values(ColorToken)) |token| {
+        const name = @tagName(token);
+        const color: Rgba = if (@hasField(@TypeOf(base), name))
+            @field(base, name)
+        else switch (token) {
+            .pane_border, .clear => .{},
+            .input => base.surface,
+            .faint_text => if (terminal) base.text else base.muted,
+            .border_focus => if (terminal) ANSI_16[7] else mix(base.border, base.text, 15),
+            .bubble => if (terminal) base.surface else mix(base.surface, base.text, 6),
+            .code => if (terminal) base.surface else mix(base.surface, base.text, 4),
+            .tab_hover => if (terminal) base.hover else mix(base.surface, base.text, 3),
+            .off => if (terminal) base.faint else mix(base.surface, base.text, 56),
+            .splitter => if (terminal) base.border else mix(base.surface, base.text, 28),
+            else => @compileError("missing color: " ++ name),
+        };
+        colors.set(token, color);
+    }
+    return colors;
+}
+
 /// The terminal's own colors: the canvas, the text and the surfaces are the terminal's
 /// default; the accents, the diff fills and the code are ANSI colors; a selection is a fill
 /// that a terminal shows in reverse video, and the focus fill (`hover`) has no color, which a
@@ -184,8 +232,8 @@ const TERMINAL: Preset = .{
     .tone = .dark,
     .reach = .terminal_only,
     .source = .terminal,
-    .colors = .init(.{
-        .none = .{},
+    .colors = semantic_colors(.{
+        .none = Rgba{},
         .background = TERMINAL_DEFAULT,
         .surface = TERMINAL_DEFAULT,
         .raised = TERMINAL_DEFAULT,
@@ -194,8 +242,6 @@ const TERMINAL: Preset = .{
         .muted = ANSI_16[8],
         .accent = ANSI_16[4],
         .focus = ANSI_16[6],
-        .border_hot = ANSI_16[7],
-        .focus_ring = ANSI_16[6],
         .danger = ANSI_16[1],
         .success = ANSI_16[2],
         .warning = ANSI_16[3],
@@ -241,8 +287,8 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
-    .colors = .init(.{
-        .none = .{},
+    .colors = semantic_colors(.{
+        .none = Rgba{},
         .background = hex("#121112"), // zed background, panel.background, editor.background
         .surface = hex("#191319"), // zed elevated_surface.background
         .raised = hex("#3f303f"), // zed tab.active_background
@@ -251,8 +297,6 @@ const TARGINO: Preset = .{
         .muted = hex("#7e706c"), // zed text.muted
         .accent = hex("#995464"), // zed text.accent
         .focus = hex("#a98d92"), // zed text: a focus ring (border.focused is too faint)
-        .border_hot = hex("#715569"),
-        .focus_ring = hex("#a98d92"),
         .danger = hex("#d98592"),
         .success = hex("#82af5f"),
         .warning = hex("#af7c55"),
@@ -398,9 +442,9 @@ const CATPPUCCIN_LATTE: CatppuccinPalette = .{
 
 /// The Catppuccin rule, from its style guide (docs/style-guide.md of catppuccin/catppuccin):
 /// the canvas is `base`, panes `mantle`, surface elements `surface0` and `surface1`, the
-/// control edges use text at 12% and 24% over the pane to distinguish rest and hover,
-/// the body text `text`, labels `subtext0`, links `blue`, the
-/// active border `lavender`, the cursor `rosewater`, success `green`, warnings `yellow`,
+/// divider and hot border `text` at 9 and 23 percent over `mantle`, the body text `text`,
+/// labels `subtext0`, links `blue`, the focus ring `blue` at 60 percent over `mantle`,
+/// the cursor `rosewater`, success `green`, warnings `yellow`,
 /// errors `red`, the selection `overlay2` at 25 % (the guide: 20 to 30 %), the scrim
 /// `crust`. The code: keywords `mauve`, strings `green`, escape sequences `pink`, numbers,
 /// booleans and constants `peach`, types and attributes `yellow`, functions `blue`, builtins
@@ -413,18 +457,19 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
         .tone = tone,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = palette.base,
             .surface = palette.mantle,
             .raised = palette.surface1,
-            .border = mix(palette.mantle, palette.text, 12),
+            .border = mix(palette.mantle, palette.text, 9),
             .text = palette.text,
             .muted = palette.subtext0,
             .accent = palette.blue,
-            .focus = palette.lavender,
-            .border_hot = mix(palette.mantle, palette.text, 24),
-            .focus_ring = mix(palette.mantle, palette.blue, 60),
+            .focus = mix(palette.mantle, palette.blue, 60),
+            .border_focus = mix(palette.mantle, palette.text, 23),
+            .faint_text = palette.overlay2,
+            .input = mix(palette.crust, palette.mantle, 50),
             .danger = palette.red,
             .success = palette.green,
             .warning = palette.yellow,
@@ -434,7 +479,7 @@ fn catppuccin(palette: CatppuccinPalette, name: []const u8, tone: Tone) Preset {
             .diff_remove = mix(palette.base, palette.red, 15),
             .hover = mix(palette.base, palette.overlay2, 10),
             .strong = palette.rosewater,
-            .faint = palette.overlay1,
+            .faint = palette.overlay0,
             .scrim = with_alpha(palette.crust, 0xa0),
         }),
         .code = .init(.{
@@ -550,8 +595,8 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
         .tone = tone,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = palette.base,
             .surface = palette.surface,
             .raised = palette.overlay,
@@ -560,8 +605,6 @@ fn rose_pine(palette: RosePinePalette, name: []const u8, tone: Tone) Preset {
             .muted = palette.subtle,
             .accent = palette.iris,
             .focus = palette.rose,
-            .border_hot = mix(palette.muted, palette.text, 24),
-            .focus_ring = palette.rose,
             .danger = palette.love,
             .success = palette.foam,
             .warning = palette.gold,
@@ -630,8 +673,8 @@ const NORD: Preset = nord: {
     break :nord .{
         .name = "Nord",
         .tone = .dark,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = nord0,
             .surface = nord1,
             .raised = nord2,
@@ -640,8 +683,6 @@ const NORD: Preset = nord: {
             .muted = mix(nord0, nord4, 60),
             .accent = nord8,
             .focus = nord8,
-            .border_hot = mix(nord3, nord4, 24),
-            .focus_ring = nord8,
             .danger = nord11,
             .success = nord14,
             .warning = nord13,
@@ -711,8 +752,8 @@ const DRACULA: Preset = dracula: {
     break :dracula .{
         .name = "Dracula",
         .tone = .dark,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = bg,
             .surface = bg_dark,
             .raised = bg_light,
@@ -721,8 +762,6 @@ const DRACULA: Preset = dracula: {
             .muted = comment,
             .accent = purple,
             .focus = comment,
-            .border_hot = mix(selection, fg, 24),
-            .focus_ring = comment,
             .danger = red,
             .success = green,
             .warning = cyan,
@@ -802,8 +841,8 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
     break :kanagawa .{
         .name = "Kanagawa Wave",
         .tone = .dark,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = sumi_ink3,
             .surface = sumi_ink1,
             .raised = sumi_ink4,
@@ -812,8 +851,6 @@ const KANAGAWA_WAVE: Preset = kanagawa: {
             .muted = old_white,
             .accent = crystal_blue,
             .focus = spring_violet1,
-            .border_hot = mix(sumi_ink6, fuji_white, 24),
-            .focus_ring = spring_violet1,
             .danger = samurai_red,
             .success = spring_green,
             .warning = ronin_yellow,
@@ -886,8 +923,8 @@ const EVERFOREST_DARK: Preset = everforest: {
     break :everforest .{
         .name = "Everforest Dark",
         .tone = .dark,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = bg0,
             .surface = bg_dim,
             .raised = bg2,
@@ -896,8 +933,6 @@ const EVERFOREST_DARK: Preset = everforest: {
             .muted = grey1,
             .accent = blue,
             .focus = green,
-            .border_hot = mix(bg4, fg, 24),
-            .focus_ring = green,
             .danger = red,
             .success = green,
             .warning = yellow,
@@ -968,8 +1003,8 @@ const ONE_DARK: Preset = one_dark: {
     break :one_dark .{
         .name = "One Dark",
         .tone = .dark,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = background,
             .surface = cursor_grey,
             .raised = menu_grey,
@@ -978,8 +1013,6 @@ const ONE_DARK: Preset = one_dark: {
             .muted = mix(background, foreground, 70),
             .accent = blue,
             .focus = blue,
-            .border_hot = mix(vertsplit, foreground, 24),
-            .focus_ring = blue,
             .danger = red,
             .success = green,
             .warning = yellow,
@@ -1086,8 +1119,8 @@ fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
         .tone = tone,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = base.rebase03,
             .surface = base.rebase02,
             .raised = base.rebase02,
@@ -1096,8 +1129,6 @@ fn solarized(base: SolarizedBase, name: []const u8, tone: Tone) Preset {
             .muted = base.rebase0,
             .accent = SOLARIZED_BLUE,
             .focus = SOLARIZED_CYAN,
-            .border_hot = mix(base.rebase01, base.rebase1, 24),
-            .focus_ring = SOLARIZED_CYAN,
             .danger = SOLARIZED_RED,
             .success = SOLARIZED_GREEN,
             .warning = SOLARIZED_YELLOW,
@@ -1242,8 +1273,8 @@ fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
         .tone = tone,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = canvas,
             .surface = palette.canvas_inset,
             .raised = palette.canvas_subtle,
@@ -1252,8 +1283,6 @@ fn github(palette: GitHubPalette, name: []const u8, tone: Tone) Preset {
             .muted = palette.fg3,
             .accent = palette.accent_fg,
             .focus = palette.accent_fg,
-            .border_hot = mix(palette.border_default, palette.fg_default, 24),
-            .focus_ring = palette.accent_fg,
             .danger = palette.danger_fg,
             .success = palette.success_fg,
             .warning = palette.attention_fg,
@@ -1421,8 +1450,8 @@ fn tokyo_night(palette: TokyoNightPalette, name: []const u8, tone: Tone) Preset 
     return .{
         .name = name,
         .tone = tone,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = palette.bg,
             .surface = palette.bg_dark,
             .raised = palette.bg_highlight,
@@ -1431,8 +1460,6 @@ fn tokyo_night(palette: TokyoNightPalette, name: []const u8, tone: Tone) Preset 
             .muted = palette.fg_dark,
             .accent = palette.blue,
             .focus = palette.blue1,
-            .border_hot = mix(palette.fg_gutter, palette.fg, 24),
-            .focus_ring = palette.blue1,
             .danger = palette.@"error",
             .success = palette.green,
             .warning = palette.warning,
@@ -1549,8 +1576,8 @@ fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
     return .{
         .name = name,
         .tone = tone,
-        .colors = .init(.{
-            .none = .{},
+        .colors = semantic_colors(.{
+            .none = Rgba{},
             .background = palette.bg0,
             .surface = palette.bg1,
             .raised = palette.bg2,
@@ -1559,8 +1586,6 @@ fn gruvbox(palette: GruvboxPalette, name: []const u8, tone: Tone) Preset {
             .muted = palette.fg4,
             .accent = palette.blue,
             .focus = palette.blue,
-            .border_hot = mix(palette.bg3, palette.fg1, 24),
-            .focus_ring = palette.blue,
             .danger = palette.red,
             .success = palette.green,
             .warning = palette.yellow,

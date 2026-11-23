@@ -114,10 +114,10 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     .filled = .{
         .looks = looks(.{
             .normal = .{ .fill = .surface, .text = .text, .border = .border },
-            .hover = .{ .fill = .hover, .text = .strong, .border = .border_hot },
+            .hover = .{ .fill = .hover, .text = .strong, .border = .border_focus },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .border = .focus_ring, .text = .strong },
+            .focus = .{ .border = .focus, .text = .strong },
             .disabled = .{ .fill = .surface, .text = .faint },
         }),
         .border = .thin,
@@ -129,7 +129,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .fill = .hover, .text = .strong },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .text = .strong, .border = .focus_ring },
+            .focus = .{ .text = .strong, .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .radius = .round,
@@ -140,7 +140,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .fill = .hover, .text = .strong },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .text = .strong, .border = .focus_ring },
+            .focus = .{ .text = .strong, .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .radius = .round,
@@ -151,7 +151,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .fill = .hover },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .text = .strong, .border = .focus_ring },
+            .focus = .{ .text = .strong, .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .radius = .round,
@@ -159,9 +159,9 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     .toggle = .{
         .looks = looks(.{
             .normal = .{ .fill = .border, .text = .muted },
-            .hover = .{ .fill = .border_hot },
+            .hover = .{ .fill = .border_focus },
             .on = .{ .fill = .accent, .text = .strong },
-            .focus = .{ .border = .focus_ring },
+            .focus = .{ .border = .focus },
             .disabled = .{ .fill = .border, .text = .faint },
         }),
         .radius = .round,
@@ -177,7 +177,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     .segment = .{
         .looks = looks(.{
             .normal = .{ .text = .muted },
-            .focus = .{ .border = .focus_ring },
+            .focus = .{ .border = .focus },
             .hover = .{ .fill = .hover, .text = .text },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
@@ -187,7 +187,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     .input = .{
         .looks = looks(.{
             .normal = .{ .fill = .surface, .text = .text, .border = .border },
-            .focus = .{ .border = .focus_ring },
+            .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .border = .thin,
@@ -204,7 +204,7 @@ test "ymui style: the looks stack from normal to disabled" {
     try testing.expectEqual(Look{ .fill = .selection, .text = .strong }, list.resolve(.{ .on = true, .hover = true }));
     // The focus look is over the selected look.
     try testing.expectEqual(
-        Look{ .fill = .selection, .text = .strong, .border = .focus_ring },
+        Look{ .fill = .selection, .text = .strong, .border = .focus },
         list.resolve(.{ .on = true, .focus = true }),
     );
     // Disabled drops hover and active, and keeps on.
@@ -213,7 +213,7 @@ test "ymui style: the looks stack from normal to disabled" {
         list.resolve(.{ .on = true, .hover = true, .active = true, .disabled = true }),
     );
     const filled = defaults.get(.filled);
-    try testing.expectEqual(ColorToken.border_hot, filled.resolve(.{ .hover = true }).border);
+    try testing.expectEqual(ColorToken.border_focus, filled.resolve(.{ .hover = true }).border);
 }
 
 test "ymui style: the ring is a border kind that never moves the content" {

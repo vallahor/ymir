@@ -26,13 +26,15 @@ pub const Space = enum(u8) {
     text_pad,
     /// Separation of a name and its secondary label, including room for the glyph bearing.
     label_gap,
+    compact_height,
+    section_pad,
 };
 
 /// A border: none, a thin line, or the focus ring.
 pub const BorderKind = enum(u8) { none, thin, focus };
 
 /// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
-pub const Radius = enum(u8) { none, round, card, group, inner, pill, bubble, chip };
+pub const Radius = enum(u8) { none, round, card, group, inner, pill, bubble, chip, checkbox };
 
 /// The text role picks a font in pixels and SGR attributes in cells.
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3, medium };
@@ -204,6 +206,8 @@ pub const Metrics = struct {
                 .file_icon_gap = 0,
                 .text_pad = 0,
                 .label_gap = 1,
+                .compact_height = 1,
+                .section_pad = 2,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
             .radii = .init(.{
@@ -215,6 +219,7 @@ pub const Metrics = struct {
                 .pill = 1,
                 .bubble = 1,
                 .chip = 1,
+                .checkbox = 1,
             }),
             .line = 1,
             .side_panel_width = 28,
@@ -225,7 +230,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -245,6 +250,7 @@ pub const Metrics = struct {
                 .pill = 16 * scale,
                 .bubble = 10 * scale,
                 .chip = 4 * scale,
+                .checkbox = 3 * scale,
             }),
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
@@ -303,8 +309,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0, 0, 0, 1 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 2 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {
