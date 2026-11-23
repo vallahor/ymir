@@ -69,7 +69,8 @@ const ONCE_SOURCE =
 const PLUGINS_MAX = 2;
 
 /// What the usage sink saw: the counts, not the strings (they live for the call only).
-const Seen = struct { point: protocol.UsagePoint, call_input: i64, run_input: i64, tree_input: i64, run_calls: i64 };
+const Seen = struct { point: protocol
+    .UsagePoint, call_input: i64, run_input: i64, tree_input: i64, run_calls: i64 };
 
 const Rig = struct {
     t: db_module.TestDb,
@@ -85,7 +86,11 @@ const Rig = struct {
     seen: std.ArrayList(Seen) = .empty,
 
     fn init() !Rig {
-        return .{ .t = try db_module.TestDb.init(), .arena = .init(testing.allocator), .registry = .init(testing.allocator, &.{}) };
+        return .{
+            .t = try db_module.TestDb.init(),
+            .arena = .init(testing.allocator),
+            .registry = .init(testing.allocator, &.{}),
+        };
     }
 
     fn deinit(rig: *Rig) void {
@@ -107,12 +112,23 @@ const Rig = struct {
         const slot = rig.count;
         rig.tmps[slot] = testing.tmpDir(.{});
         const tmp = &rig.tmps[slot];
-        const manifest = try arena.print("{{\"id\":\"{s}\",\"version\":\"0.1.0\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}}", .{id});
+        const manifest = try arena.print("{{\"id\":\"{s}\",\"version\":\"0.1.0\",\"contract\":1," ++
+            "\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"serv" ++
+            "er\"}}", .{id});
         try tmp.dir.writeFile(testing.io, .{ .sub_path = Package.MANIFEST_NAME, .data = manifest });
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin.lua", .data = source });
         const root = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
         var refused: Package.Diagnostics = .{};
-        rig.packages[slot].load(testing.allocator, arena, testing.io, tmp.dir, root, "{}", null, &refused) catch |err| switch (err) {
+        rig.packages[slot].load(
+            testing.allocator,
+            arena,
+            testing.io,
+            tmp.dir,
+            root,
+            "{}",
+            null,
+            &refused,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |refusal| {
                 tmp.cleanup();
@@ -136,7 +152,11 @@ const Rig = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.PluginRefused,
         };
-        rig.route.targets = try limit_module.targets_of(arena, rig.registry.entries, named[0..rig.count]);
+        rig.route.targets = try limit_module.targets_of(
+            arena,
+            rig.registry.entries,
+            named[0..rig.count],
+        );
     }
 
     fn scheduler(rig: *Rig) Scheduler {
@@ -209,10 +229,22 @@ test "workers limit route: one usage event per call and per end, with run and tr
     // The end line's calls count before the end, so the end event has them.
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "ok" }, .usage = call(3) } });
     try testing.expectEqual(@as(usize, 4), rig.seen.items.len);
-    try testing.expectEqual(Seen{ .point = .call, .call_input = 10, .run_input = 10, .tree_input = 10, .run_calls = 1 }, rig.seen.items[0]);
-    try testing.expectEqual(Seen{ .point = .call, .call_input = 5, .run_input = 5, .tree_input = 15, .run_calls = 1 }, rig.seen.items[1]);
-    try testing.expectEqual(Seen{ .point = .call, .call_input = 3, .run_input = 13, .tree_input = 18, .run_calls = 2 }, rig.seen.items[2]);
-    try testing.expectEqual(Seen{ .point = .end, .call_input = 0, .run_input = 13, .tree_input = 18, .run_calls = 2 }, rig.seen.items[3]);
+    try testing.expectEqual(
+        Seen{ .point = .call, .call_input = 10, .run_input = 10, .tree_input = 10, .run_calls = 1 },
+        rig.seen.items[0],
+    );
+    try testing.expectEqual(
+        Seen{ .point = .call, .call_input = 5, .run_input = 5, .tree_input = 15, .run_calls = 1 },
+        rig.seen.items[1],
+    );
+    try testing.expectEqual(
+        Seen{ .point = .call, .call_input = 3, .run_input = 13, .tree_input = 18, .run_calls = 2 },
+        rig.seen.items[2],
+    );
+    try testing.expectEqual(
+        Seen{ .point = .end, .call_input = 0, .run_input = 13, .tree_input = 18, .run_calls = 2 },
+        rig.seen.items[3],
+    );
 }
 
 test "workers limit route: with no limit plugin nothing stops for usage" {
@@ -254,9 +286,15 @@ test "workers limit route: each decision writes one audit row and shows its reas
     try rig.load("cap", CAP_SOURCE);
     var s = rig.scheduler();
     defer s.deinit();
-    try testing.expectError(error.LimitRefused, s.start(try new_run("yw_c", "sup:s1", "refuse me")));
+    try testing.expectError(
+        error.LimitRefused,
+        s.start(try new_run("yw_c", "sup:s1", "refuse me")),
+    );
     try testing.expectEqual(@as(usize, 1), try rig.audit_count("yw_c"));
-    try testing.expectEqualStrings("[ymir limit] yw_c run_start: cap/tokens refuse: no starts today", try rig.last_mail("sup:s1"));
+    try testing.expectEqualStrings(
+        "[ymir limit] yw_c run_start: cap/tokens refuse: no starts today",
+        try rig.last_mail("sup:s1"),
+    );
 }
 
 test "workers limit route: a stop ends the run cancelled with cause limit and the reason in error" {
@@ -374,7 +412,11 @@ test "workers limit route: a failed limit call continues with an error line" {
     try s.send(.{ .usage = .{ .run = w, .call = call(1500) } });
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
     const mail = try rig.last_mail("sup:s1");
-    try testing.expect(std.mem.startsWith(u8, mail, "[ymir limit] yw_w usage: cap/tokens continue: the limit call failed: "));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        mail,
+        "[ymir limit] yw_w usage: cap/tokens continue: the limit call failed: ",
+    ));
     const rows = try limit_module.audit_read(rig.t.db, rig.arena.allocator(), "yw_w");
     try testing.expect(std.mem.find(u8, rows[rows.len - 1], "\"failed\":true") != null);
 }
@@ -390,7 +432,10 @@ test "workers limit route: when two plugins answer, the strictest wins" {
     try s.send(.{ .usage = .{ .run = w, .call = call(120) } });
     // tree says hold, cap says stop: stop wins, and both reasons are kept.
     try testing.expectEqual(run_module.State.cancelled, s.actor.get(w).state);
-    try testing.expectEqualStrings("cap/tokens stop: over 100 tokens; tree/tree hold: the tree is over 100 tokens", s.actor.get(w).@"error");
+    try testing.expectEqualStrings(
+        "cap/tokens stop: over 100 tokens; tree/tree hold: the tree is over 100 tokens",
+        s.actor.get(w).@"error",
+    );
 }
 
 /// Answers without reading its input: its call is the evaluator's own cost.
@@ -427,11 +472,33 @@ test "workers limit route: the parts of one limit round trip (Debug timing)" {
         sample.* = since(start);
     }
     try rig.load("noop", NOOP_SOURCE);
-    const count: protocol.UsageCount = .{ .input = 10, .output = 2, .cache_read = 0, .cache_write = 0, .calls = 1 };
-    const data: protocol.UsageData = .{ .run = "yw_w", .session = "s1", .parent = "sup:s1", .worker = "", .model = "m", .point = .call, .call = count, .turns = 0, .wall_ms = 5, .run_total = count, .tree_total = count };
+    const count: protocol.UsageCount = .{
+        .input = 10,
+        .output = 2,
+        .cache_read = 0,
+        .cache_write = 0,
+        .calls = 1,
+    };
+    const data: protocol.UsageData = .{
+        .run = "yw_w",
+        .session = "s1",
+        .parent = "sup:s1",
+        .worker = "",
+        .model = "m",
+        .point = .call,
+        .call = count,
+        .turns = 0,
+        .wall_ms = 5,
+        .run_total = count,
+        .tree_total = count,
+    };
     const cap = rig.packages[0].as_plugin();
     const noop = rig.packages[1].as_plugin();
-    const target: limit_module.Target = .{ .plugin_id = "cap", .limit_id = "tokens", .plugin = cap };
+    const target: limit_module.Target = .{
+        .plugin_id = "cap",
+        .limit_id = "tokens",
+        .plugin = cap,
+    };
     var encode: [ROUNDS]u64 = undefined;
     var evaluator: [ROUNDS]u64 = undefined;
     var plugin_call: [ROUNDS]u64 = undefined;
@@ -472,8 +539,15 @@ test "workers limit route: the parts of one limit round trip (Debug timing)" {
         _ = try cap.invoke(fresh.allocator(), "limit.tokens", input);
         sample.* = since(start);
     }
-    try metric.line("[metric] limit round trip parts p50 us: round {d:.3}; encode {d:.3}, evaluator (no-op call) {d:.3}, plugin call {d:.3} (in a new arena {d:.3}), decode {d:.3}, db audit {d:.3}, run row {d:.3}", .{
-        p50(&round), p50(&encode), p50(&evaluator), p50(&plugin_call), p50(&fresh_call), p50(&decode), p50(&audit), p50(&run_row),
+    try metric.line("[metric] limit round trip parts p50 us: round {d:.3}; encode {d:.3}, " ++
+        "evaluator (no-op call) {d:.3}, plugin call {d:.3} (in a new arena {d:.3}), decode " ++
+        "{d:.3}, db audit {d:.3}, run row {d:.3}", .{
+        p50(&round),      p50(&encode), p50(&evaluator),
+        p50(
+            &plugin_call,
+        ),
+        p50(&fresh_call), p50(&decode), p50(&audit),
+        p50(&run_row),
     });
 }
 
@@ -496,7 +570,8 @@ test "workers limit route: the persisted limit round trip (Debug timing)" {
     // One row for the start, one per round.
     try testing.expectEqual(@as(usize, ROUNDS + 1), try rig.audit_count("yw_w"));
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-    try metric.line("[metric] limit plugin round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{
+    try metric.line("[metric] limit plugin round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} " ++
+        "us", .{
         @as(f64, @floatFromInt(samples[ROUNDS / 2])) / 1000.0,
         @as(f64, @floatFromInt(samples[ROUNDS * 99 / 100])) / 1000.0,
         @as(f64, @floatFromInt(samples[ROUNDS - 1])) / 1000.0,

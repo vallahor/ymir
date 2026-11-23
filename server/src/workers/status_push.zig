@@ -44,7 +44,13 @@ pub const Child = struct { text: []const u8, signature: u64 };
 
 /// The status of `run`: `step` its plan step's state (null: no step), `open_call` the id of
 /// its unanswered call to this agent (0: none).
-pub fn child_status(arena: Allocator, run: *const Run, step: ?planner.StepState, open_call: i64, now_ms: i64) Allocator.Error!Child {
+pub fn child_status(
+    arena: Allocator,
+    run: *const Run,
+    step: ?planner.StepState,
+    open_call: i64,
+    now_ms: i64,
+) Allocator.Error!Child {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, @tagName(run.state));
     if (run.state == .sleeping) switch (run.wait_kind) {
@@ -55,21 +61,34 @@ pub fn child_status(arena: Allocator, run: *const Run, step: ?planner.StepState,
             if (run.wait_arg.len > 0) try text.print(arena, " {s}", .{run.wait_arg});
         },
     };
-    if (run.state == .queued and run.held != .none) try text.print(arena, " · held by the {t} limit", .{run.held});
+    if (run.state == .queued and
+        run.held != .none) try text.print(arena, " · held by the {t} limit", .{run.held});
     if (step) |state| {
         if (state != .active) try text.print(arena, " · step {d} {t}", .{ run.step, state });
     }
-    if (open_call != 0) try text.print(arena, " · asks you #{d} (msg reply id={d})", .{ open_call, open_call });
-    const idle = run.state == .running and (run.stalled or (run.heard_ms > 0 and now_ms - run.heard_ms > IDLE_MS));
+    if (open_call != 0)
+        try text.print(arena, " · asks you #{d} (msg reply id={d})", .{ open_call, open_call });
+    const idle = run.state == .running and (run.stalled or (run.heard_ms > 0 and
+        now_ms - run.heard_ms > IDLE_MS));
     if (idle) {
         if (run.heard_ms > 0) {
-            try text.print(arena, " · idle {d} min", .{@divFloor(@max(now_ms - run.heard_ms, 0), MS_PER_MIN)});
+            try text.print(
+                arena,
+                " · idle {d} min",
+                .{@divFloor(@max(now_ms - run.heard_ms, 0), MS_PER_MIN)},
+            );
         } else {
             try text.appendSlice(arena, " · idle");
         }
     }
     var hasher: std.hash.Wyhash = .init(0);
-    for ([_][]const u8{ @tagName(run.state), @tagName(run.wait_kind), run.wait_arg, @tagName(run.held), if (step) |state| @tagName(state) else "-" }) |part| {
+    for ([_][]const u8{
+        @tagName(run.state),
+        @tagName(run.wait_kind),
+        run.wait_arg,
+        @tagName(run.held),
+        if (step) |state| @tagName(state) else "-",
+    }) |part| {
         hasher.update(part);
         hasher.update("|");
     }
@@ -80,7 +99,8 @@ pub fn child_status(arena: Allocator, run: *const Run, step: ?planner.StepState,
 
 /// A run id `yw_` and 16 hex digits as shown: `yw_` and its first 6 digits. Other ids as they are.
 pub fn short_id(id: []const u8) []const u8 {
-    if (id.len != RUN_ID_PREFIX.len + RUN_ID_HEX or !std.mem.startsWith(u8, id, RUN_ID_PREFIX)) return id;
+    if (id.len != RUN_ID_PREFIX.len + RUN_ID_HEX or
+        !std.mem.startsWith(u8, id, RUN_ID_PREFIX)) return id;
     for (id[RUN_ID_PREFIX.len..]) |c| {
         if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return id;
     }
@@ -129,7 +149,12 @@ fn open_call_of(calls: []const db_module.OpenCall, id: []const u8) i64 {
 
 /// The state of `run`'s plan step; null: no step, no planner.db, or no such plan or step.
 /// `plans` keeps each plan read in this push.
-fn step_of(arena: Allocator, planner_db: ?Db, plans: *std.AutoHashMapUnmanaged(i64, ?planner.Plan), run: *const Run) Error!?planner.StepState {
+fn step_of(
+    arena: Allocator,
+    planner_db: ?Db,
+    plans: *std.AutoHashMapUnmanaged(i64, ?planner.Plan),
+    run: *const Run,
+) Error!?planner.StepState {
     const db = planner_db orelse return null;
     if (run.plan == 0 or run.step == 0) return null;
     const slot = try plans.getOrPut(arena, run.plan);
@@ -233,10 +258,20 @@ test "status push: a child seen first gets no line, a change one line, no change
     // Another agent's child is not this agent's.
     try put(db, .{ .id = "yw_b", .parent = "sup:s_2", .state = .running });
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 10_000));
-    try put(db, .{ .id = "yw_0123456789abcdef", .parent = ME, .name = "fixer", .state = .sleeping, .wait_kind = .reply, .wait_arg = "7" });
+    try put(db, .{
+        .id = "yw_0123456789abcdef",
+        .parent = ME,
+        .name = "fixer",
+        .state = .sleeping,
+        .wait_kind = .reply,
+        .wait_arg = "7",
+    });
     // Too soon after the last read.
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 10_000 + PUSH_MS - 1));
-    try testing.expectEqualStrings("[ymir status] fixer (yw_012345): sleeping · waits for the answer to #7", try push.lines(arena, db, null, 20_000));
+    try testing.expectEqualStrings(
+        "[ymir status] fixer (yw_012345): sleeping · waits for the answer to #7",
+        try push.lines(arena, db, null, 20_000),
+    );
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 30_000));
 }
 
@@ -248,16 +283,33 @@ test "status push: the step, the hold, the call to this agent and idle are in th
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const plan = (try planner.create(planner_db, "/p", "s_1", "Plan", "", &.{ .{ .title = "a" }, .{ .title = "b" } }, 10)).ok;
+    const plan = (try planner.create(
+        planner_db,
+        "/p",
+        "s_1",
+        "Plan",
+        "",
+        &.{ .{ .title = "a" }, .{ .title = "b" } },
+        10,
+    )).ok;
     var push: Push = .{ .gpa = testing.allocator, .me = ME };
     defer push.deinit();
-    try put(db, .{ .id = "yw_s", .parent = ME, .state = .running, .plan = plan, .step = 2, .heard_ms = 1 });
+    try put(
+        db,
+        .{ .id = "yw_s", .parent = ME, .state = .running, .plan = plan, .step = 2, .heard_ms = 1 },
+    );
     try put(db, .{ .id = "yw_q", .parent = ME, .state = .queued });
     _ = try push.lines(arena, db, planner_db, 1000);
     const now = 1 + IDLE_MS + 3 * MS_PER_MIN;
     try put(db, .{ .id = "yw_q", .parent = ME, .state = .queued, .held = .session });
-    const call = try db_module.mail_send(db, .{ .sender = "yw_s", .recipient = ME, .text = "which one?", .call = true }, 5);
-    const want = try arena.print("[ymir status] yw_q: queued · held by the session limit\n[ymir status] yw_s: running · step 2 todo · asks you #{d} (msg reply id={d}) · idle 8 min", .{ call, call });
+    const call = try db_module.mail_send(
+        db,
+        .{ .sender = "yw_s", .recipient = ME, .text = "which one?", .call = true },
+        5,
+    );
+    const want = try arena.print("[ymir status] yw_q: queued · held by the session limit\n" ++
+        "[ymir status] yw_s: running · step 2 todo · asks you #{d} (msg reply id={d}) · idle " ++
+        "8 min", .{ call, call });
     try testing.expectEqualStrings(want, try push.lines(arena, db, planner_db, now));
 }
 
@@ -275,7 +327,11 @@ test "status push: past the lines of one push one line counts the rest; an ended
     for (ids) |id| try put(db, .{ .id = id, .parent = ME, .state = .sleeping });
     const text = try push.lines(arena, db, null, PUSH_MS);
     try testing.expectEqual(PUSH_LINES + 1, std.mem.count(u8, text, "\n") + 1);
-    try testing.expect(std.mem.endsWith(u8, text, "\n[ymir status] 2 more changed: children{} lists them"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        text,
+        "\n[ymir status] 2 more changed: children{} lists them",
+    ));
     // An ended child gets no line and leaves the push state.
     try put(db, .{ .id = "yw_1", .parent = ME, .state = .done });
     try testing.expectEqualStrings("", try push.lines(arena, db, null, 2 * PUSH_MS));

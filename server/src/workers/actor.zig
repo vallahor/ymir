@@ -56,15 +56,21 @@ pub const Wake = union(enum) {
     fn text(reason: Wake, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
         return switch (reason) {
             .message => gpa.dupe(u8, WAKE_PREFIX ++ "a message came"),
-            .answer => |call| gpa.print(WAKE_PREFIX ++ "the answer to your call #{s} came", .{call}),
+            .answer => |call| gpa.print(WAKE_PREFIX ++
+                "the answer to your call #{s} came", .{call}),
             .time => gpa.dupe(u8, WAKE_PREFIX ++ "the time came"),
             .time_limit => |t| if (t.state) |state|
-                gpa.print(WAKE_PREFIX ++ "waited until the time limit ({t} {s}); {s} is {t}", .{ t.kind, t.arg, t.arg, state })
+                gpa.print(
+                    WAKE_PREFIX ++ "waited until the time limit ({t} {s}); {s} is {t}",
+                    .{ t.kind, t.arg, t.arg, state },
+                )
             else
-                gpa.print(WAKE_PREFIX ++ "waited until the time limit ({t} {s})", .{ t.kind, t.arg }),
+                gpa.print(WAKE_PREFIX ++
+                    "waited until the time limit ({t} {s})", .{ t.kind, t.arg }),
             .worker_ended => |id| gpa.print(WAKE_PREFIX ++ "{s} ended", .{id}),
             .children_ended => gpa.dupe(u8, WAKE_PREFIX ++ "all your workers ended"),
-            .limit_released => gpa.dupe(u8, WAKE_PREFIX ++ "the limit hold ended; go on with your task"),
+            .limit_released => gpa.dupe(u8, WAKE_PREFIX ++
+                "the limit hold ended; go on with your task"),
         };
     }
 };
@@ -146,7 +152,8 @@ pub const Msg = union(enum) {
     tick,
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
-    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8, ask_parent: bool = false },
+    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8, ask_parent: bool =
+        false },
     /// The parent or a person decided a cleanup that waits (checked: cleanup.refusal).
     cleanup_decide: struct { run: u32, how: run_module.CleanupHow },
     /// The runner reported a model call (or the calls since its last report).
@@ -830,8 +837,18 @@ const Fixture = struct {
         fixture.actor.deinit();
     }
 
-    fn admit(fixture: *Fixture, id: []const u8, parent: []const u8, fields: struct { worktree: bool = false, group: []const u8 = "", strategy: run_module.Strategy = .one_for_all, restart: run_module.Restart = .transient }) !u32 {
-        var run: Run = .{ .worktree = fields.worktree, .strategy = fields.strategy, .restart = fields.restart };
+    fn admit(
+        fixture: *Fixture,
+        id: []const u8,
+        parent: []const u8,
+        fields: struct { worktree: bool = false, group: []const u8 = "", strategy: run_module
+            .Strategy = .one_for_all, restart: run_module.Restart = .transient },
+    ) !u32 {
+        var run: Run = .{
+            .worktree = fields.worktree,
+            .strategy = fields.strategy,
+            .restart = fields.restart,
+        };
         errdefer run.deinit(testing.allocator);
         try run.set(testing.allocator, "id", id);
         try run.set(testing.allocator, "parent", parent);
@@ -874,13 +891,25 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try testing.expectEqualStrings("cleanup pending: the run ended", f.actor.get(a).cleanup_why);
     try testing.expectEqual(Cleanup.none, f.actor.get(b).cleanup);
     // A check that asks the parent counts the ask.
-    try f.send(.{ .cleaned = .{ .run = a, .from = .waiting, .cleanup = .waiting, .why = "cleanup waits for approval: x", .ask_parent = true } });
+    try f.send(.{ .cleaned = .{
+        .run = a,
+        .from = .waiting,
+        .cleanup = .waiting,
+        .why = "cleanup waits for approval: x",
+        .ask_parent = true,
+    } });
     try testing.expect(f.has(.{ .cleanup_ask = a }));
     try testing.expectEqual(@as(u32, 1), f.actor.get(a).cleanup_asks);
     // A check that began before a decision is dropped.
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .approve } });
     try testing.expectEqualStrings("approved: cleaning up", f.actor.get(a).cleanup_why);
-    try f.send(.{ .cleaned = .{ .run = a, .from = .waiting, .cleanup = .waiting, .why = "cleanup waits for approval: x", .ask_parent = true } });
+    try f.send(.{ .cleaned = .{
+        .run = a,
+        .from = .waiting,
+        .cleanup = .waiting,
+        .why = "cleanup waits for approval: x",
+        .ask_parent = true,
+    } });
     try testing.expectEqual(Cleanup.approved, f.actor.get(a).cleanup);
     try testing.expect(!f.has(.{ .cleanup_ask = a }));
     // A retry spends the asks; keep ends the cleanup.
@@ -888,7 +917,10 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try testing.expectEqual(run_module.CLEANUP_ASKS, f.actor.get(a).cleanup_asks);
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .keep } });
     try testing.expectEqual(Cleanup.done, f.actor.get(a).cleanup);
-    try testing.expectEqualStrings("kept by you: its worktrees and branches stay", f.actor.get(a).cleanup_why);
+    try testing.expectEqualStrings(
+        "kept by you: its worktrees and branches stay",
+        f.actor.get(a).cleanup_why,
+    );
     try testing.expectEqual(State.done, f.state(a));
     try f.send(.{ .@"resume" = .{ .run = a, .text = "more" } });
     try testing.expectEqual(@as(u32, 0), f.actor.get(a).cleanup_asks);
@@ -918,7 +950,12 @@ test "workers actor: a tree limit replaces the global and session limits for its
     try testing.expectEqual(State.running, f.state(other));
     // s1's tree runs 3 at once although the global limit is full.
     var ids: [4]u32 = undefined;
-    for (&ids, [_][]const u8{ "yw_1", "yw_2", "yw_3", "yw_4" }) |*index, id| index.* = try f.admit(id, "sup:s1", .{});
+    for (&ids, [_][]const u8{
+        "yw_1",
+        "yw_2",
+        "yw_3",
+        "yw_4",
+    }) |*index, id| index.* = try f.admit(id, "sup:s1", .{});
     for (ids[0..3]) |index| try testing.expectEqual(State.running, f.state(index));
     try testing.expectEqual(State.queued, f.state(ids[3]));
     try testing.expectEqual(run_module.Held.tree, f.actor.get(ids[3]).held);
@@ -972,7 +1009,10 @@ test "workers actor: a worktree is prepared before the run takes a slot" {
     try testing.expect(!f.has(.{ .spawn = a }));
     try f.send(.tick);
     try testing.expect(!f.has(.{ .prepare = a }));
-    try f.send(.{ .prepared = .{ .run = a, .outcome = .{ .ready = .{ .path = "/w/yw_a", .branch = "ymir/yw_a" } } } });
+    try f.send(.{ .prepared = .{
+        .run = a,
+        .outcome = .{ .ready = .{ .path = "/w/yw_a", .branch = "ymir/yw_a" } },
+    } });
     try testing.expect(f.has(.{ .spawn = a }));
     try testing.expectEqualStrings("/w/yw_a", f.actor.get(a).wt_path);
     const b = try f.admit("yw_b", "sup:s1", .{ .worktree = true });
@@ -987,7 +1027,10 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     const p = try f.admit("yw_p", "sup:s1", .{});
     const c = try f.admit("yw_c", "yw_p", .{});
     // message from one sender
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .message, .arg = "yw_c" } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .message, .arg = "yw_c" } },
+    } });
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .mail = .{ .run = p, .sender = "yw_x" } });
     try testing.expectEqual(State.sleeping, f.state(p));
@@ -997,14 +1040,23 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expectEqualStrings("[ymir wake] a message came", f.actor.get(p).resume_text);
     try testing.expect(!f.actor.get(p).resume_task);
     // reply to call 42
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .reply, .arg = "42" } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .reply, .arg = "42" } },
+    } });
     try f.send(.{ .mail = .{ .run = p, .sender = "yw_c", .reply_to = 41 } });
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .mail = .{ .run = p, .sender = "yw_c", .reply_to = 42 } });
     try testing.expectEqual(State.running, f.state(p));
-    try testing.expectEqualStrings("[ymir wake] the answer to your call #42 came", f.actor.get(p).resume_text);
+    try testing.expectEqualStrings(
+        "[ymir wake] the answer to your call #42 came",
+        f.actor.get(p).resume_text,
+    );
     // timer
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .timer, .until_ms = f.now_ms + 50 } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .timer, .until_ms = f.now_ms + 50 } },
+    } });
     try f.send(.tick);
     try testing.expectEqual(State.sleeping, f.state(p));
     f.now_ms += 50;
@@ -1012,7 +1064,10 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     try testing.expectEqual(State.running, f.state(p));
     try testing.expectEqualStrings("[ymir wake] the time came", f.actor.get(p).resume_text);
     // worker: wakes only when the end is told, not when it happens
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+    } });
     f.actor.get(c).report = .pass;
     try f.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "ok" } } });
     try testing.expectEqual(State.sleeping, f.state(p));
@@ -1022,19 +1077,37 @@ test "workers actor: sleep has no process and each wait kind wakes" {
     // children: none live, wakes at once
     try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .children } } } });
     try testing.expectEqual(State.running, f.state(p));
-    try testing.expectEqualStrings("[ymir wake] all your workers ended", f.actor.get(p).resume_text);
+    try testing.expectEqualStrings(
+        "[ymir wake] all your workers ended",
+        f.actor.get(p).resume_text,
+    );
     // time limit: the wait's kind and argument, and the state of the run it names
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .message, .arg = "yw_c", .until_ms = f.now_ms + 10 } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .message, .arg = "yw_c", .until_ms = f.now_ms + 10 } },
+    } });
     f.now_ms += 10;
     try f.send(.tick);
-    try testing.expectEqualStrings("[ymir wake] waited until the time limit (message yw_c); yw_c is done", f.actor.get(p).resume_text);
+    try testing.expectEqualStrings(
+        "[ymir wake] waited until the time limit (message yw_c); yw_c is done",
+        f.actor.get(p).resume_text,
+    );
     // a reply wait names a call, not a run: no state
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .reply, .arg = "42", .until_ms = f.now_ms + 10 } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .reply, .arg = "42", .until_ms = f.now_ms + 10 } },
+    } });
     f.now_ms += 10;
     try f.send(.tick);
-    try testing.expectEqualStrings("[ymir wake] waited until the time limit (reply 42)", f.actor.get(p).resume_text);
+    try testing.expectEqualStrings(
+        "[ymir wake] waited until the time limit (reply 42)",
+        f.actor.get(p).resume_text,
+    );
     // paused: a tick never wakes it, only a resume
-    try f.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .paused, .until_ms = 1 } } } });
+    try f.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .paused, .until_ms = 1 } },
+    } });
     try f.send(.tick);
     try testing.expectEqual(State.sleeping, f.state(p));
     try f.send(.{ .@"resume" = .{ .run = p, .text = "go on" } });
@@ -1050,10 +1123,16 @@ test "workers actor: transient causes retry, others end the run" {
         try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{ .cause = .overload } } } });
         try testing.expectEqual(State.running, f.state(a));
     }
-    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{ .cause = .overload, .@"error" = "HTTP 529" } } } });
+    try f.send(.{ .turn_ended = .{ .run = a, .end = .{ .failed = .{
+        .cause = .overload,
+        .@"error" = "HTTP 529",
+    } } } });
     try testing.expectEqual(State.failed, f.state(a));
     const b = try f.admit("yw_b", "sup:s1", .{});
-    try f.send(.{ .turn_ended = .{ .run = b, .end = .{ .failed = .{ .cause = .quota, .@"error" = "HTTP 429: usage limit" } } } });
+    try f.send(.{ .turn_ended = .{ .run = b, .end = .{ .failed = .{
+        .cause = .quota,
+        .@"error" = "HTTP 429: usage limit",
+    } } } });
     try testing.expectEqual(State.failed, f.state(b));
     try testing.expectEqual(EndCause.quota, f.actor.get(b).cause);
     try testing.expectEqualStrings("HTTP 429: usage limit", f.actor.get(b).@"error");
@@ -1081,9 +1160,15 @@ test "workers actor: a death takes its cause from its exit text, else crash" {
     try f.send(.{ .exited = .{ .run = a } });
     try testing.expectEqual(EndCause.crash, f.actor.get(a).cause);
     const b = try f.admit("yw_b", "sup:s1", .{});
-    try f.send(.{ .exited = .{ .run = b, .why = "killed by signal 9 · connection reset by peer" } });
+    try f.send(.{ .exited = .{
+        .run = b,
+        .why = "killed by signal 9 · connection reset by peer",
+    } });
     try testing.expectEqual(EndCause.connection, f.actor.get(b).cause);
-    try testing.expectEqualStrings("killed by signal 9 · connection reset by peer", f.actor.get(b).@"error");
+    try testing.expectEqualStrings(
+        "killed by signal 9 · connection reset by peer",
+        f.actor.get(b).@"error",
+    );
     const c = try f.admit("yw_c", "sup:s1", .{});
     try f.send(.{ .exited = .{ .run = c, .why = "tool call panicked" } });
     try testing.expectEqual(EndCause.crash, f.actor.get(c).cause);
@@ -1128,7 +1213,10 @@ test "workers actor: usage adds to the run and its tree; a limit stops or holds 
     const p = try f.admit("yw_p", "sup:s1", .{});
     const c = try f.admit("yw_c", "yw_p", .{});
     const other = try f.admit("yw_o", "sup:s2", .{});
-    try f.send(.{ .usage = .{ .run = c, .call = .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 } } });
+    try f.send(.{ .usage = .{
+        .run = c,
+        .call = .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 },
+    } });
     try testing.expect(f.has(.{ .usage = .{ .run = c, .point = .call } }));
     try f.send(.{ .usage = .{ .run = p, .call = .{ .input = 1, .calls = 1 } } });
     try f.send(.{ .usage = .{ .run = other, .call = .{ .input = 100, .calls = 1 } } });

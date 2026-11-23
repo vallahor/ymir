@@ -42,8 +42,14 @@ pub fn write_usage(out: *std.Io.Writer, usage: run_module.Usage) std.Io.Writer.E
 }
 
 fn write_count(out: *std.Io.Writer, u: run_module.Usage) std.Io.Writer.Error!void {
-    try out.print(",\"usage\":{{\"input\":{d},\"output\":{d},\"cache_read\":{d},\"cache_write\":{d},\"cost\":{d},\"calls\":{d}}}", .{
-        u.input, u.output, u.cache_read, u.cache_write, if (std.math.isFinite(u.cost)) u.cost else 0, u.calls,
+    try out.print(",\"usage\":{{\"input\":{d},\"output\":{d},\"cache_read\":{d},\"cache_write\":" ++
+        "{d},\"cost\":{d},\"calls\":{d}}}", .{
+        u.input, u.output, u.cache_read, u.cache_write,
+        if (std.math.isFinite(u.cost))
+            u.cost
+        else
+            0,
+        u.calls,
     });
 }
 
@@ -54,7 +60,12 @@ pub fn parse_usage(line: []const u8) ?run_module.Usage {
     var buffer: [2 * USAGE_LINE_BYTES_MAX]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const Line = struct { usage: run_module.Usage };
-    const parsed = std.json.parseFromSliceLeaky(Line, fixed.allocator(), line, .{ .ignore_unknown_fields = true }) catch return null;
+    const parsed = std.json.parseFromSliceLeaky(
+        Line,
+        fixed.allocator(),
+        line,
+        .{ .ignore_unknown_fields = true },
+    ) catch return null;
     return parsed.usage;
 }
 
@@ -68,7 +79,12 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
     var at: usize = 0;
     // Each pass takes one line: `complete` bounds the passes.
     while (at < complete) {
-        const line_end = (std.mem.findScalarPos(u8, data[0..complete], at, '\n') orelse unreachable) + 1;
+        const line_end = (std.mem.findScalarPos(
+            u8,
+            data[0..complete],
+            at,
+            '\n',
+        ) orelse unreachable) + 1;
         const line = data[at..line_end];
         at = line_end;
         if (skip.*) {
@@ -88,13 +104,24 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
 
 /// The last end line in `output`; null: the runner wrote none. Strings live in `arena`.
 pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
-    const Line = struct { type: []const u8 = "", status: ?Status = null, text: []const u8 = "", usage: run_module.Usage = .{} };
+    const Line = struct { type: []const u8 = "", status: ?Status = null, text: []const u8 =
+        "",
+        usage: run_module.Usage = .{} };
     var found: ?End = null;
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, "{\"type\":\"" ++ TYPE_END ++ "\"")) continue;
-        const parsed = std.json.parseFromSliceLeaky(Line, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
-        found = .{ .status = parsed.status orelse continue, .text = parsed.text, .usage = parsed.usage };
+        const parsed = std.json.parseFromSliceLeaky(
+            Line,
+            arena,
+            line,
+            .{ .ignore_unknown_fields = true },
+        ) catch continue;
+        found = .{
+            .status = parsed.status orelse continue,
+            .text = parsed.text,
+            .usage = parsed.usage,
+        };
     }
     return found;
 }
@@ -106,7 +133,12 @@ pub fn find_failed(arena: std.mem.Allocator, output: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
         if (std.mem.find(u8, line, "\"runner/failed\"") == null) continue;
-        const parsed = std.json.parseFromSliceLeaky(Line, arena, line, .{ .ignore_unknown_fields = true }) catch continue;
+        const parsed = std.json.parseFromSliceLeaky(
+            Line,
+            arena,
+            line,
+            .{ .ignore_unknown_fields = true },
+        ) catch continue;
         return parsed.params.message;
     }
     return null;
@@ -117,16 +149,27 @@ const testing = std.testing;
 test "workers wire: the end line goes out and comes back; other lines are skipped" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
-    try buffer.writer.writeAll("noise\n{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":\"s\",\"message\":\"busy\"}}\n");
-    try write_end(&buffer.writer, .{ .status = .completed, .text = "all \"done\"\n", .usage = .{ .input = 7, .output = 2, .cost = 0.25, .calls = 3 } });
+    try buffer.writer.writeAll("noise\n{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"param" ++
+        "s\":{\"session\":\"s\",\"message\":\"busy\"}}\n");
+    try write_end(&buffer.writer, .{
+        .status = .completed,
+        .text = "all \"done\"\n",
+        .usage = .{ .input = 7, .output = 2, .cost = 0.25, .calls = 3 },
+    });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const end = find_end(arena.allocator(), buffer.written()).?;
     try testing.expectEqual(Status.completed, end.status);
     try testing.expectEqualStrings("all \"done\"\n", end.text);
-    try testing.expectEqual(run_module.Usage{ .input = 7, .output = 2, .cost = 0.25, .calls = 3 }, end.usage);
+    try testing.expectEqual(
+        run_module.Usage{ .input = 7, .output = 2, .cost = 0.25, .calls = 3 },
+        end.usage,
+    );
     try testing.expectEqualStrings("busy", find_failed(arena.allocator(), buffer.written()).?);
-    try testing.expect(find_end(arena.allocator(), "{\"type\":\"end\",\"status\":\"odd\"}\n") == null);
+    try testing.expect(find_end(
+        arena.allocator(),
+        "{\"type\":\"end\",\"status\":\"odd\"}\n",
+    ) == null);
 }
 
 test "workers wire: usage lines go to the sink in order; other lines and a partial line stay" {
@@ -150,9 +193,18 @@ test "workers wire: usage lines go to the sink in order; other lines and a parti
     const data = buffer.written();
     const kept = take_usage(*Sink, data, &skip, &sink);
     try testing.expectEqual(@as(u32, 2), sink.count);
-    try testing.expectEqual(run_module.Usage{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 }, sink.calls[0]);
-    try testing.expectEqual(run_module.Usage{ .input = 20, .cache_read = 4, .calls = 2 }, sink.calls[1]);
-    try testing.expectEqualStrings("noise\n{\"type\":\"end\",\"status\":\"completed\",\"text\":\"done\",\"usage\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n{\"type\":\"usa", data[0..kept]);
+    try testing.expectEqual(
+        run_module.Usage{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 },
+        sink.calls[0],
+    );
+    try testing.expectEqual(
+        run_module.Usage{ .input = 20, .cache_read = 4, .calls = 2 },
+        sink.calls[1],
+    );
+    try testing.expectEqualStrings("noise\n{\"type\":\"end\",\"status\":\"completed\",\"text\":" ++
+        "\"done\",\"usage\":" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n" ++
+        "{\"type\":\"usa", data[0..kept]);
     // The rest of a line too long to keep is dropped up to its LF.
     var rest = "ge\":{}}\nnext\n".*;
     skip = true;

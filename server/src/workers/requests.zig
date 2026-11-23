@@ -65,15 +65,28 @@ pub const Reply = struct {
 
 /// The reply of a reply row's text. A stored row follows the rule of a stored file: an unknown
 /// member, from a newer or older build, is ignored. Strings can point into `text`.
-pub fn parse_reply(arena: std.mem.Allocator, text: []const u8) std.json.ParseError(std.json.Scanner)!Reply {
+pub fn parse_reply(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) std.json.ParseError(std.json.Scanner)!Reply {
     return std.json.parseFromSliceLeaky(Reply, arena, text, .{ .ignore_unknown_fields = true });
 }
 
 /// Writes a request row and returns its call id; ring `HOST` after this returns.
-pub fn send(db: Db, gpa: std.mem.Allocator, sender: []const u8, request: Request, now_ms: i64) db_module.Error!i64 {
+pub fn send(
+    db: Db,
+    gpa: std.mem.Allocator,
+    sender: []const u8,
+    request: Request,
+    now_ms: i64,
+) db_module.Error!i64 {
     const text = try std.json.Stringify.valueAlloc(gpa, request, .{});
     defer gpa.free(text);
-    return db_module.mail_send(db, .{ .sender = sender, .recipient = HOST, .text = text, .call = true }, now_ms);
+    return db_module.mail_send(
+        db,
+        .{ .sender = sender, .recipient = HOST, .text = text, .call = true },
+        now_ms,
+    );
 }
 
 /// Takes the open requests and answers each with a reply row. Returns how many it served.
@@ -86,7 +99,11 @@ pub fn serve(scheduler: *Scheduler) Scheduler.Error!u32 {
         defer arena.deinit();
         const reply = try handle(scheduler, arena.allocator(), mail.sender, mail.text);
         const text = try std.json.Stringify.valueAlloc(arena.allocator(), reply, .{});
-        _ = try db_module.mail_send(scheduler.db, .{ .sender = HOST, .recipient = mail.sender, .text = text, .reply_to = mail.id }, scheduler.clock.wall_ms());
+        _ = try db_module.mail_send(
+            scheduler.db,
+            .{ .sender = HOST, .recipient = mail.sender, .text = text, .reply_to = mail.id },
+            scheduler.clock.wall_ms(),
+        );
         if (scheduler.options.ring) |r| r.ring_fn(r.context, mail.sender);
     }
     return @as(u32, @intCast(mails.len)) + try serve_rows(scheduler);
@@ -101,7 +118,10 @@ fn serve_rows(scheduler: *Scheduler) Scheduler.Error!u32 {
     for (rows) |row| {
         const why = try handle_row(scheduler, arena, row);
         if (row.reply.len == 0) continue;
-        try db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0) "ok" else why, scheduler.clock.wall_ms());
+        try db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0)
+            "ok"
+        else
+            why, scheduler.clock.wall_ms());
         if (scheduler.options.ring) |r| r.ring_fn(r.context, row.sender);
     }
     return @intCast(rows.len);
@@ -113,12 +133,25 @@ fn handle_row(
     arena: std.mem.Allocator,
     row: db_module.RequestRow,
 ) Scheduler.Error![]const u8 {
-    const op = std.meta.stringToEnum(RowOp, row.op) orelse return arena.print("unknown request {s}", .{row.op});
+    const op = std.meta.stringToEnum(RowOp, row.op) orelse return arena.print(
+        "unknown request {s}",
+        .{row.op},
+    );
     switch (op) {
         .cleanup_resolve => {
-            const how = RESOLVE_HOWS.get(row.body) orelse return arena.print("unknown \"{s}\": keep, discard or retry", .{row.body});
-            const index = scheduler.actor.find(row.run) orelse return arena.print("no worker \"{s}\"", .{row.run});
-            cleanup.may_decide(scheduler.actor.get(index), row.sender, how) catch |err| return cleanup.refusal_text(err);
+            const how = RESOLVE_HOWS.get(row.body) orelse return arena.print(
+                "unknown \"{s}\": keep, discard or retry",
+                .{row.body},
+            );
+            const index = scheduler.actor.find(row.run) orelse return arena.print(
+                "no worker \"{s}\"",
+                .{row.run},
+            );
+            cleanup.may_decide(
+                scheduler.actor.get(index),
+                row.sender,
+                how,
+            ) catch |err| return cleanup.refusal_text(err);
             try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return "";
         },
@@ -131,23 +164,35 @@ fn handle(
     sender: []const u8,
     text: []const u8,
 ) Scheduler.Error!Reply {
-    const request = std.json.parseFromSliceLeaky(Request, arena, text, .{ .ignore_unknown_fields = true }) catch
+    const request = std.json.parseFromSliceLeaky(
+        Request,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true },
+    ) catch
         return .{ .ok = false, .@"error" = "bad request" };
     switch (request.kind) {
         .start => {
             const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
-            if (scheduler.actor.find(run.id) != null) return .{ .ok = false, .@"error" = "run id in use" };
+            if (scheduler.actor.find(run.id) != null)
+                return .{ .ok = false, .@"error" = "run id in use" };
             const owned = try run.clone(scheduler.gpa);
             _ = scheduler.start(owned) catch |err| switch (err) {
-                error.LimitRefused => return .{ .ok = false, .@"error" = try arena.dupe(u8, scheduler.refused()) },
+                error.LimitRefused => return .{
+                    .ok = false,
+                    .@"error" = try arena.dupe(u8, scheduler.refused()),
+                },
                 else => |e| return e,
             };
             return .{ .ok = true, .id = run.id };
         },
         .cancel, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
-            const index = (try scheduler.find_or_adopt(request.id)) orelse return .{ .ok = false, .@"error" = "no such run" };
+            const index = (try scheduler.find_or_adopt(request.id)) orelse return .{
+                .ok = false,
+                .@"error" = "no such run",
+            };
             // A done run's held end notice goes at once: its waiters are released.
             if (request.kind == .cancel) {
                 _ = try risk_review.cancel(scheduler, arena, index);
@@ -156,16 +201,32 @@ fn handle(
             return .{ .ok = true, .id = request.id };
         },
         .cleanup => {
-            const how = request.how orelse return .{ .ok = false, .@"error" = "cleanup needs how: approve, keep or retry" };
-            const index = scheduler.actor.find(request.id) orelse return .{ .ok = false, .@"error" = "no such run" };
-            cleanup.may_decide(scheduler.actor.get(index), sender, how) catch |err| return .{ .ok = false, .@"error" = cleanup.refusal_text(err) };
+            const how = request.how orelse return .{
+                .ok = false,
+                .@"error" = "cleanup needs how: approve, keep or retry",
+            };
+            const index = scheduler.actor.find(request.id) orelse return .{
+                .ok = false,
+                .@"error" = "no such run",
+            };
+            cleanup.may_decide(
+                scheduler.actor.get(index),
+                sender,
+                how,
+            ) catch |err| return .{ .ok = false, .@"error" = cleanup.refusal_text(err) };
             try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
             return .{ .ok = true, .id = request.id };
         },
         // A run reports for itself only: the sender is the run.
         .report => {
-            const status = request.status orelse return .{ .ok = false, .@"error" = "report needs a status: pass, issues or blocked" };
-            const index = scheduler.actor.find(sender) orelse return .{ .ok = false, .@"error" = "no such run" };
+            const status = request.status orelse return .{
+                .ok = false,
+                .@"error" = "report needs a status: pass, issues or blocked",
+            };
+            const index = scheduler.actor.find(sender) orelse return .{
+                .ok = false,
+                .@"error" = "no such run",
+            };
             const git = if (request.git) |facts|
                 try std.json.Stringify.valueAlloc(arena, facts, .{})
             else
@@ -225,7 +286,10 @@ const NoRunners = struct {
 test "workers requests: a reply row with an unknown member still reads" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const reply = try parse_reply(arena.allocator(), "{\"ok\":true,\"id\":\"yw_1\",\"error\":\"\",\"later\":1}");
+    const reply = try parse_reply(
+        arena.allocator(),
+        "{\"ok\":true,\"id\":\"yw_1\",\"error\":\"\",\"later\":1}",
+    );
     try testing.expect(reply.ok);
     try testing.expectEqualStrings("yw_1", reply.id);
 }
@@ -248,7 +312,10 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     var fake: clock_module.FakeClock = .{ .wall = 5 };
     var context: u8 = 0;
     var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
     defer s.deinit();
@@ -260,7 +327,13 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_c\",\"error\":\"\"}", cancelled.text);
     try testing.expectEqual(run_module.State.cancelled, s.actor.get(s.actor.find("yw_c").?).state);
     try live_row(t.db, "yw_s", .sleeping);
-    const resumed = try send(t.db, gpa, "yw_p", .{ .kind = .@"resume", .id = "yw_s", .text = "go on" }, 2);
+    const resumed = try send(
+        t.db,
+        gpa,
+        "yw_p",
+        .{ .kind = .@"resume", .id = "yw_s", .text = "go on" },
+        2,
+    );
     try testing.expectEqual(@as(u32, 1), try serve(&s));
     var reply = (try db_module.reply_take(t.db, gpa, resumed)).?;
     defer reply.deinit(gpa);
@@ -284,7 +357,10 @@ test "workers requests: a start request survives until served and gets a reply r
     // Nothing answers until the scheduler serves: a delivered request is not an answer.
     try testing.expectEqual(@as(?db_module.Mail, null), try db_module.reply_take(t.db, gpa, call));
     var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
     defer s.deinit();

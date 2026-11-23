@@ -4,8 +4,10 @@
 //! Rules: a tree goes only after its run ended and its branch is in the base. A dirty tree or
 //! a branch that is not merged waits: the parent is asked first, at most `CLEANUP_ASKS`
 //! times; then only a person decides (`cleanup_why` starts with `needs you: `). An approval
-//! of the parent or the person removes it. Git never forces: `git worktree remove` and `git branch -d`, never `--force`,
-//! `-D` or a repository-wide prune; only a person's discard forces (`--force`, `-D`). Removal is verified (the path and the git registry entry
+//! of the parent or the person removes it. Git never forces: `git worktree remove` and `git branch
+//! -d`, never `--force`,
+//! `-D` or a repository-wide prune; only a person's discard forces (`--force`, `-D`). Removal is
+//! verified (the path and the git registry entry
 //! are gone) before the run is saved `done`. The git work runs on a pool thread, like the
 //! start's preparation.
 
@@ -64,9 +66,11 @@ pub fn next(run: *const Run, facts: Facts) Next {
         .waiting, .asked => if (!facts.dirty and facts.merged)
             .{ .cleanup = .approved, .why = Why.APPROVED }
         else if (run.cleanup_asks < run_module.CLEANUP_ASKS)
-            .{ .cleanup = .waiting, .why = if (facts.dirty) Why.WAITS ++ "the worktree holds files" else Why.WAITS ++ "the branch is not merged", .ask_parent = true }
+            .{ .cleanup = .waiting, .why = if (facts.dirty) Why.WAITS ++ "the worktree holds " ++
+                "files" else Why.WAITS ++ "the branch is not merged", .ask_parent = true }
         else
-            .{ .cleanup = .waiting, .why = if (facts.dirty) Why.NEEDS_YOU ++ "the worktree holds files" else Why.NEEDS_YOU ++ "the branch is not merged" },
+            .{ .cleanup = .waiting, .why = if (facts.dirty) Why.NEEDS_YOU ++
+                "the worktree holds files" else Why.NEEDS_YOU ++ "the branch is not merged" },
     };
 }
 
@@ -110,7 +114,11 @@ pub const Refused = union(enum) {
     /// The text of the refusal; `buffer` holds a git line.
     pub fn text(refused: Refused, buffer: []u8) []const u8 {
         return switch (refused) {
-            .git => |line| std.mem.print(buffer, "git worktree remove failed: {s}", .{line[0..@min(line.len, ERROR_MAX / 2)]}) catch "git worktree remove",
+            .git => |line| std.mem.print(
+                buffer,
+                "git worktree remove failed: {s}",
+                .{line[0..@min(line.len, ERROR_MAX / 2)]},
+            ) catch "git worktree remove",
             .path_exists => "the worktree path still exists",
             .still_listed => "git still lists the worktree",
         };
@@ -145,15 +153,28 @@ fn git(io: Io, memory: []u8, root: []const u8, args: []const []const u8) !Git {
         .stderr_limit = .limited(OUTPUT_MAX),
         .timeout = prep_module.git_deadline(io),
     });
-    return if (result.term.success()) .{ .succeeded = result.stdout } else .{ .failed = result.stderr };
+    return if (result.term.success())
+        .{ .succeeded = result.stdout }
+    else
+        .{ .failed = result.stderr };
 }
 
 /// Reads the facts of a tree (on a pool thread). `base` empty: HEAD of the root.
-pub fn facts_of(io: Io, memory: []u8, root: []const u8, path: []const u8, branch: []const u8, base: []const u8) !Facts {
+pub fn facts_of(
+    io: Io,
+    memory: []u8,
+    root: []const u8,
+    path: []const u8,
+    branch: []const u8,
+    base: []const u8,
+) !Facts {
     const merged = if (branch.len == 0)
         true
     else
-        (try git(io, memory, root, &.{ "merge-base", "--is-ancestor", branch, if (base.len == 0) "HEAD" else base })) == .succeeded;
+        (try git(io, memory, root, &.{ "merge-base", "--is-ancestor", branch, if (base.len == 0)
+            "HEAD"
+        else
+            base })) == .succeeded;
     const status = switch (try git(io, memory, path, &.{ "status", "--porcelain" })) {
         .succeeded => |stdout| stdout,
         .failed => return error.GitFailed,
@@ -163,16 +184,29 @@ pub fn facts_of(io: Io, memory: []u8, root: []const u8, path: []const u8, branch
 
 /// Removes an approved tree and its branch, then verifies the removal (on a pool thread).
 /// `force`: a person's discard (`--force`, `-D`).
-pub fn remove(io: Io, memory: []u8, root: []const u8, path: []const u8, branch: []const u8, force: bool) !Outcome {
+pub fn remove(
+    io: Io,
+    memory: []u8,
+    root: []const u8,
+    path: []const u8,
+    branch: []const u8,
+    force: bool,
+) !Outcome {
     const removed = if (force)
         try git(io, memory, root, &.{ "worktree", "remove", "--force", path })
     else
         try git(io, memory, root, &.{ "worktree", "remove", path });
     switch (removed) {
         .succeeded => {},
-        .failed => |stderr| return .{ .refused = .{ .git = std.mem.sliceTo(std.mem.trim(u8, stderr, " \r\n"), '\n') } },
+        .failed => |stderr| return .{ .refused = .{ .git = std.mem.sliceTo(
+            std.mem.trim(u8, stderr, " \r\n"),
+            '\n',
+        ) } },
     }
-    const branch_deleted = branch.len != 0 and (try git(io, memory, root, &.{ "branch", if (force) "-D" else "-d", branch })) == .succeeded;
+    const branch_deleted = branch.len != 0 and (try git(io, memory, root, &.{ "branch", if (force)
+        "-D"
+    else
+        "-d", branch })) == .succeeded;
     // Verified, not assumed: no file at the path and no registry entry.
     if (Io.Dir.cwd().statFile(io, path, .{})) |_| {
         return .{ .refused = .path_exists };
@@ -186,7 +220,8 @@ pub fn remove(io: Io, memory: []u8, root: []const u8, path: []const u8, branch: 
     var count: usize = 0;
     while (lines.next()) |line| : (count += 1) {
         if (count > 4096) break;
-        if (std.mem.startsWith(u8, line, "worktree ") and std.mem.eql(u8, line["worktree ".len..], path))
+        if (std.mem.startsWith(u8, line, "worktree ") and
+            std.mem.eql(u8, line["worktree ".len..], path))
             return .{ .refused = .still_listed };
     }
     return .{ .removed = branch_deleted };
@@ -236,9 +271,22 @@ pub const Cleaner = struct {
     /// The next sweep; 0: at the next call.
     check_at_ms: i64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, io: Io, executor: prep_module.Executor, root: []const u8, token_base: Token) error{OutOfMemory}!Cleaner {
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: Io,
+        executor: prep_module.Executor,
+        root: []const u8,
+        token_base: Token,
+    ) error{OutOfMemory}!Cleaner {
         const memory = try gpa.alloc(u8, CLEAN_MAX * JOB_MEMORY);
-        return .{ .gpa = gpa, .io = io, .executor = executor, .root = root, .token_base = token_base, .memory = memory };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .executor = executor,
+            .root = root,
+            .token_base = token_base,
+            .memory = memory,
+        };
     }
 
     /// Call it after the executor has no job of this Cleaner left.
@@ -287,13 +335,28 @@ pub const Cleaner = struct {
 
     fn begin(cleaner: *Cleaner, slot: u32, index: u32, run: *const Run) void {
         const job = &cleaner.jobs[slot];
-        if (run.wt_path.len > prep_module.PATH_MAX or run.wt_branch.len > prep_module.PATH_MAX or run.wt_base.len > prep_module.PATH_MAX) return;
-        job.* = .{ .used = true, .io = cleaner.io, .index = index, .root = cleaner.root, .from = run.cleanup, .state = run.state, .asks = run.cleanup_asks, .force = std.mem.eql(u8, run.cleanup_why, Why.DISCARDING), .memory = cleaner.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY] };
+        if (run.wt_path.len > prep_module.PATH_MAX or run.wt_branch.len > prep_module.PATH_MAX or
+            run.wt_base.len > prep_module.PATH_MAX) return;
+        job.* = .{
+            .used = true,
+            .io = cleaner.io,
+            .index = index,
+            .root = cleaner.root,
+            .from = run.cleanup,
+            .state = run.state,
+            .asks = run.cleanup_asks,
+            .force = std.mem.eql(u8, run.cleanup_why, Why.DISCARDING),
+            .memory = cleaner.memory[slot * JOB_MEMORY ..][0..JOB_MEMORY],
+        };
         job.path = copy(&job.path_buffer, run.wt_path);
         job.branch = copy(&job.branch_buffer, run.wt_branch);
         job.base = copy(&job.base_buffer, run.wt_base);
         // A full or stopping executor frees the job: the next sweep tries again.
-        cleaner.executor.submit(.{ .run = run_job, .context = job, .token = cleaner.token_base + slot }) catch |err| switch (err) {
+        cleaner.executor.submit(.{
+            .run = run_job,
+            .context = job,
+            .token = cleaner.token_base + slot,
+        }) catch |err| switch (err) {
             error.QueueFull, error.Stopping => job.* = .{},
         };
     }
@@ -308,7 +371,13 @@ pub const Cleaner = struct {
         if (job.canceled) return;
         // A decision or a resume came while git ran: look again with the new state.
         if (scheduler.actor.get(job.index).cleanup != job.from) cleaner.kick();
-        try scheduler.send(.{ .cleaned = .{ .run = job.index, .from = job.from, .cleanup = job.cleanup, .why = job.why, .ask_parent = job.ask_parent } });
+        try scheduler.send(.{ .cleaned = .{
+            .run = job.index,
+            .from = job.from,
+            .cleanup = job.cleanup,
+            .why = job.why,
+            .ask_parent = job.ask_parent,
+        } });
     }
 };
 
@@ -348,7 +417,8 @@ fn run_job(context: *anyopaque) void {
                 job.cleanup = .done;
                 job.why = Why.DISCARDED;
             },
-            .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.NEEDS_YOU ++ "{s}", .{refused.text(&job.error_buffer)}) catch Why.NEEDS_YOU ++ "git refused",
+            .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.NEEDS_YOU ++
+                "{s}", .{refused.text(&job.error_buffer)}) catch Why.NEEDS_YOU ++ "git refused",
         }
         return;
     }
@@ -373,7 +443,12 @@ fn run_job(context: *anyopaque) void {
             return;
         },
     };
-    const run: Run = .{ .state = job.state, .wt_path = job.path, .cleanup = job.from, .cleanup_asks = job.asks };
+    const run: Run = .{
+        .state = job.state,
+        .wt_path = job.path,
+        .cleanup = job.from,
+        .cleanup_asks = job.asks,
+    };
     const step = next(&run, facts);
     job.cleanup = step.cleanup;
     job.why = step.why;
@@ -404,11 +479,20 @@ fn run_job(context: *anyopaque) void {
         .removed => |branch_deleted| {
             job.cleanup = .done;
             job.why = if (branch_deleted)
-                std.mem.print(&job.why_buffer, "removed: {s} and the branch {s}", .{ job.path, job.branch }) catch "removed"
+                std.mem.print(
+                    &job.why_buffer,
+                    "removed: {s} and the branch {s}",
+                    .{ job.path, job.branch },
+                ) catch "removed"
             else
-                std.mem.print(&job.why_buffer, "removed: {s}; the branch {s} stays", .{ job.path, job.branch }) catch "removed";
+                std.mem.print(
+                    &job.why_buffer,
+                    "removed: {s}; the branch {s} stays",
+                    .{ job.path, job.branch },
+                ) catch "removed";
         },
-        .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.PENDING ++ "{s}", .{refused.text(&job.error_buffer)}) catch Why.PENDING ++ "git refused",
+        .refused => |refused| job.why = std.mem.print(&job.why_buffer, Why.PENDING ++
+            "{s}", .{refused.text(&job.error_buffer)}) catch Why.PENDING ++ "git refused",
     }
 }
 
@@ -425,20 +509,42 @@ fn refused_text(run: *const Run, sender: []const u8, how: How) []const u8 {
 }
 
 test "workers cleanup: the parent approves while the asks last; keep and retry are a person's" {
-    var run: Run = .{ .id = "yw_c", .parent = "yw_p", .state = .done, .wt_path = "/w/c", .cleanup = .waiting, .cleanup_why = "cleanup waits for approval: x" };
+    var run: Run = .{
+        .id = "yw_c",
+        .parent = "yw_p",
+        .state = .done,
+        .wt_path = "/w/c",
+        .cleanup = .waiting,
+        .cleanup_why = "cleanup waits for approval: x",
+    };
     try may_decide(&run, "yw_p", .approve);
-    try testing.expectEqualStrings("only the run's parent or a person decides its cleanup", refused_text(&run, "yw_x", .approve));
-    try testing.expectEqualStrings("only a person keeps or retries a cleanup", refused_text(&run, "yw_p", .keep));
+    try testing.expectEqualStrings(
+        "only the run's parent or a person decides its cleanup",
+        refused_text(&run, "yw_x", .approve),
+    );
+    try testing.expectEqualStrings(
+        "only a person keeps or retries a cleanup",
+        refused_text(&run, "yw_p", .keep),
+    );
     try may_decide(&run, PERSON, .keep);
     try may_decide(&run, PERSON, .retry);
     run.cleanup_why = "needs you: the branch is not merged";
-    try testing.expectEqualStrings("the asks are spent: a person decides now", refused_text(&run, "yw_p", .approve));
+    try testing.expectEqualStrings(
+        "the asks are spent: a person decides now",
+        refused_text(&run, "yw_p", .approve),
+    );
     try may_decide(&run, PERSON, .approve);
     run.cleanup = .done;
-    try testing.expectEqualStrings("the run does not wait for its cleanup", refused_text(&run, PERSON, .keep));
+    try testing.expectEqualStrings(
+        "the run does not wait for its cleanup",
+        refused_text(&run, PERSON, .keep),
+    );
     run.cleanup = .waiting;
     run.state = .running;
-    try testing.expectEqualStrings("the run does not wait for its cleanup", refused_text(&run, PERSON, .keep));
+    try testing.expectEqualStrings(
+        "the run does not wait for its cleanup",
+        refused_text(&run, PERSON, .keep),
+    );
 }
 
 /// Runs each job at once and keeps its token for the test to finish.
@@ -475,18 +581,28 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     defer gpa.free(memory);
     const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
     _ = try git(io, memory, root, &.{ "init", "-q" });
-    try testing.expect((try git(io, memory, root, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+    try testing.expect((try git(io, memory, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
     var path_buffer: [1024]u8 = undefined;
     const tree = try std.mem.print(&path_buffer, "{s}/wt_c", .{root});
-    try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_c", tree, "HEAD" })) == .succeeded);
-    try testing.expect((try git(io, memory, tree, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_c", tree, "HEAD" },
+    )) == .succeeded);
+    try testing.expect((try git(io, memory, tree, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
 
     var t = try db_module.TestDb.init();
     defer t.deinit();
     var fake: clock_module.FakeClock = .{ .wall = 5 };
     var context: u8 = 0;
     var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
     defer s.deinit();
@@ -506,11 +622,15 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     // Not merged: the parent is asked once, by mail; the tree stays.
     try testing.expectEqual(Cleanup.waiting, s.actor.get(index).cleanup);
     try testing.expectEqual(@as(u32, 1), s.actor.get(index).cleanup_asks);
-    try testing.expectEqualStrings("cleanup waits for approval: the branch is not merged", s.actor.get(index).cleanup_why);
+    try testing.expectEqualStrings(
+        "cleanup waits for approval: the branch is not merged",
+        s.actor.get(index).cleanup_why,
+    );
     const mails = try db_module.mail_take(t.db, gpa, "sup:s1", 8);
     defer db_module.Mail.free_all(gpa, mails);
     const asked = for (mails) |mail| {
-        if (std.mem.startsWith(u8, mail.text, scheduler_module.CLEANUP_ASK_PREFIX ++ "yw_c (1 of 2): cleanup waits for approval")) break true;
+        if (std.mem.startsWith(u8, mail.text, scheduler_module.CLEANUP_ASK_PREFIX ++
+            "yw_c (1 of 2): cleanup waits for approval")) break true;
     } else false;
     try testing.expect(asked);
     _ = try Io.Dir.cwd().statFile(io, tree, .{});
@@ -519,8 +639,20 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     try testing.expectEqual(@as(usize, 1), inline_executor.count);
 
     // Only its parent approves.
-    const stranger = try requests.send(t.db, gpa, "yw_x", .{ .kind = .cleanup, .id = "yw_c", .how = .approve }, 20);
-    const parent = try requests.send(t.db, gpa, "sup:s1", .{ .kind = .cleanup, .id = "yw_c", .how = .approve }, 21);
+    const stranger = try requests.send(
+        t.db,
+        gpa,
+        "yw_x",
+        .{ .kind = .cleanup, .id = "yw_c", .how = .approve },
+        20,
+    );
+    const parent = try requests.send(
+        t.db,
+        gpa,
+        "sup:s1",
+        .{ .kind = .cleanup, .id = "yw_c", .how = .approve },
+        21,
+    );
     try testing.expectEqual(@as(u32, 2), try requests.serve(&s));
     var refused = (try db_module.reply_take(t.db, gpa, stranger)).?;
     defer refused.deinit(gpa);
@@ -537,8 +669,17 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     try testing.expectEqual(Cleanup.done, s.actor.get(index).cleanup);
     try testing.expectEqual(run_module.State.done, s.actor.get(index).state);
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, tree, .{}));
-    try testing.expect(std.mem.endsWith(u8, s.actor.get(index).cleanup_why, "; the branch ymir/yw_c stays"));
-    try testing.expect((try git(io, memory, root, &.{ "rev-parse", "--verify", "-q", "ymir/yw_c" })) == .succeeded);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        s.actor.get(index).cleanup_why,
+        "; the branch ymir/yw_c stays",
+    ));
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "rev-parse", "--verify", "-q", "ymir/yw_c" },
+    )) == .succeeded);
     // Done: no more checks.
     cleaner.kick();
     cleaner.sweep(&s, 13);
@@ -556,15 +697,28 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     defer gpa.free(memory);
     const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
     _ = try git(io, memory, root, &.{ "init", "-q" });
-    try testing.expect((try git(io, memory, root, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+    try testing.expect((try git(io, memory, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
     var keep_buffer: [1024]u8 = undefined;
     const keep_tree = try std.mem.print(&keep_buffer, "{s}/wt_k", .{root});
     var discard_buffer: [1024]u8 = undefined;
     const discard_tree = try std.mem.print(&discard_buffer, "{s}/wt_d", .{root});
-    try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_k", keep_tree, "HEAD" })) == .succeeded);
-    try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/yw_d", discard_tree, "HEAD" })) == .succeeded);
-    try testing.expect((try git(io, memory, keep_tree, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
-    try testing.expect((try git(io, memory, discard_tree, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_k", keep_tree, "HEAD" },
+    )) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_d", discard_tree, "HEAD" },
+    )) == .succeeded);
+    try testing.expect((try git(io, memory, keep_tree, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
+    try testing.expect((try git(io, memory, discard_tree, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "wt_d/new.txt", .data = "work" });
 
     var t = try db_module.TestDb.init();
@@ -572,12 +726,18 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     var fake: clock_module.FakeClock = .{ .wall = 5 };
     var context: u8 = 0;
     var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
     defer s.deinit();
     var indices: [2]u32 = undefined;
-    for ([_][]const u8{ "yw_k", "yw_d" }, [_][]const u8{ keep_tree, discard_tree }, [_][]const u8{ "ymir/yw_k", "ymir/yw_d" }, 0..) |id, tree, branch, i| {
+    for ([_][]const u8{ "yw_k", "yw_d" }, [_][]const u8{ keep_tree, discard_tree }, [_][]const u8{
+        "ymir/yw_k",
+        "ymir/yw_d",
+    }, 0..) |id, tree, branch, i| {
         const run: Run = .{ .id = id, .parent = "sup:s1", .task = "t" };
         indices[i] = try s.start(try run.clone(gpa));
         try s.actor.get(indices[i]).set(gpa, "wt_path", tree);
@@ -594,11 +754,46 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     try testing.expectEqual(Cleanup.waiting, s.actor.get(indices[1]).cleanup);
 
     const rows = [_]db_module.RequestRow{
-        .{ .seq = 0, .op = "cleanup_resolve", .sender = PERSON, .run = "yw_k", .body = "keep", .reply = "k1" },
-        .{ .seq = 0, .op = "cleanup_resolve", .sender = "sup:s1", .run = "yw_d", .body = "discard", .reply = "p1" },
-        .{ .seq = 0, .op = "cleanup_resolve", .sender = PERSON, .run = "yw_d", .body = "erase", .reply = "b1" },
-        .{ .seq = 0, .op = "cleanup_resolve", .sender = PERSON, .run = "yw_none", .body = "keep", .reply = "n1" },
-        .{ .seq = 0, .op = "cleanup_resolve", .sender = PERSON, .run = "yw_d", .body = "discard", .reply = "d1" },
+        .{
+            .seq = 0,
+            .op = "cleanup_resolve",
+            .sender = PERSON,
+            .run = "yw_k",
+            .body = "keep",
+            .reply = "k1",
+        },
+        .{
+            .seq = 0,
+            .op = "cleanup_resolve",
+            .sender = "sup:s1",
+            .run = "yw_d",
+            .body = "discard",
+            .reply = "p1",
+        },
+        .{
+            .seq = 0,
+            .op = "cleanup_resolve",
+            .sender = PERSON,
+            .run = "yw_d",
+            .body = "erase",
+            .reply = "b1",
+        },
+        .{
+            .seq = 0,
+            .op = "cleanup_resolve",
+            .sender = PERSON,
+            .run = "yw_none",
+            .body = "keep",
+            .reply = "n1",
+        },
+        .{
+            .seq = 0,
+            .op = "cleanup_resolve",
+            .sender = PERSON,
+            .run = "yw_d",
+            .body = "discard",
+            .reply = "d1",
+        },
     };
     for (rows) |row| try db_module.request_row_post(t.db, row, 20);
     try testing.expectEqual(@as(u32, 5), try requests.serve(&s));
@@ -618,7 +813,10 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     }
     // Keep: done at once, the tree stays.
     try testing.expectEqual(Cleanup.done, s.actor.get(indices[0]).cleanup);
-    try testing.expectEqualStrings("kept by you: its worktrees and branches stay", s.actor.get(indices[0]).cleanup_why);
+    try testing.expectEqualStrings(
+        "kept by you: its worktrees and branches stay",
+        s.actor.get(indices[0]).cleanup_why,
+    );
     _ = try Io.Dir.cwd().statFile(io, keep_tree, .{});
     // Discard: the next check removes the dirty, unmerged tree and its branch with force.
     cleaner.kick();
@@ -628,7 +826,12 @@ test "workers cleanup: a person's cleanup_resolve request row keeps or discards;
     try testing.expectEqual(Cleanup.done, s.actor.get(indices[1]).cleanup);
     try testing.expectEqualStrings("discarded by you", s.actor.get(indices[1]).cleanup_why);
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, discard_tree, .{}));
-    try testing.expect((try git(io, memory, root, &.{ "rev-parse", "--verify", "-q", "ymir/yw_d" })) == .failed);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "rev-parse", "--verify", "-q", "ymir/yw_d" },
+    )) == .failed);
 }
 
 test "workers cleanup: the next step waits for the end and the merge; the parent is asked, then a person" {
@@ -644,7 +847,10 @@ test "workers cleanup: the next step waits for the end and the merge; the parent
     const open = next(&run, clean_open);
     try testing.expectEqual(Cleanup.waiting, open.cleanup);
     try testing.expect(open.ask_parent);
-    try testing.expectEqualStrings("cleanup waits for approval: the branch is not merged", open.why);
+    try testing.expectEqualStrings(
+        "cleanup waits for approval: the branch is not merged",
+        open.why,
+    );
     run.cleanup_asks = run_module.CLEANUP_ASKS;
     const after = next(&run, clean_open);
     try testing.expect(!after.ask_parent);
@@ -663,10 +869,19 @@ test "workers cleanup: the next step waits for the end and the merge; the parent
 }
 
 test "workers cleanup: the state is JSON text in the run data; none is the empty text" {
-    var run: Run = .{ .id = "yw_1", .cleanup = .waiting, .cleanup_why = "needs you: x", .cleanup_asks = 2 };
+    var run: Run = .{
+        .id = "yw_1",
+        .cleanup = .waiting,
+        .cleanup_why = "needs you: x",
+        .cleanup_asks = 2,
+    };
     const data = try run.encode(testing.allocator);
     defer testing.allocator.free(data);
-    try testing.expect(std.mem.find(u8, data, "\"cleanup\":\"waiting\",\"cleanup_why\":\"needs you: x\",\"cleanup_asks\":2") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        data,
+        "\"cleanup\":\"waiting\",\"cleanup_why\":\"needs you: x\",\"cleanup_asks\":2",
+    ) != null);
     var back = try Run.decode(testing.allocator, data);
     defer back.deinit(testing.allocator);
     try testing.expectEqual(Cleanup.waiting, back.cleanup);
@@ -678,7 +893,10 @@ test "workers cleanup: the state is JSON text in the run data; none is the empty
     var none = try Run.decode(testing.allocator, empty);
     defer none.deinit(testing.allocator);
     try testing.expectEqual(Cleanup.none, none.cleanup);
-    try testing.expectError(error.BadRow, Run.decode(testing.allocator, "{\"cleanup\":\"needs_you\"}"));
+    try testing.expectError(error.BadRow, Run.decode(
+        testing.allocator,
+        "{\"cleanup\":\"needs_you\"}",
+    ));
 }
 
 test "workers cleanup: a merged clean tree is removed and verified; a dirty one is not forced" {
@@ -691,19 +909,42 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     defer testing.allocator.free(memory);
     var error_buffer: [ERROR_MAX]u8 = undefined;
     _ = try git(io, memory, root, &.{ "init", "-q" });
-    try testing.expect((try git(io, memory, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init" })) == .succeeded);
+    try testing.expect((try git(io, memory, root, &.{
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    })) == .succeeded);
 
     var path_buffer: [1024]u8 = undefined;
     const merged_path = try std.mem.print(&path_buffer, "{s}/wt_a", .{root});
-    try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/a", merged_path, "HEAD" })) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/a", merged_path, "HEAD" },
+    )) == .succeeded);
     const facts = try facts_of(io, memory, root, merged_path, "ymir/a", "");
     try testing.expect(facts.merged and !facts.dirty);
-    try testing.expectEqual(Outcome{ .removed = true }, try remove(io, memory, root, merged_path, "ymir/a", false));
+    try testing.expectEqual(
+        Outcome{ .removed = true },
+        try remove(io, memory, root, merged_path, "ymir/a", false),
+    );
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, merged_path, .{}));
 
     var dirty_buffer: [1024]u8 = undefined;
     const dirty_path = try std.mem.print(&dirty_buffer, "{s}/wt_b", .{root});
-    try testing.expect((try git(io, memory, root, &.{ "worktree", "add", "-q", "-b", "ymir/b", dirty_path, "HEAD" })) == .succeeded);
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/b", dirty_path, "HEAD" },
+    )) == .succeeded);
     try tmp.dir.writeFile(io, .{ .sub_path = "wt_b/new.txt", .data = "work" });
     const dirty_facts = try facts_of(io, memory, root, dirty_path, "ymir/b", "");
     try testing.expect(dirty_facts.dirty);
@@ -712,6 +953,10 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     // Without --force git keeps the dirty tree.
     const outcome = try remove(io, memory, root, dirty_path, "ymir/b", false);
     try testing.expect(outcome == .refused);
-    try testing.expect(std.mem.startsWith(u8, outcome.refused.text(&error_buffer), "git worktree remove failed"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        outcome.refused.text(&error_buffer),
+        "git worktree remove failed",
+    ));
     _ = try Io.Dir.cwd().statFile(io, dirty_path, .{});
 }
