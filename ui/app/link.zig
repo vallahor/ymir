@@ -294,6 +294,13 @@ fn perform_intent(
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
     if (app.palette.providers.take_wanted()) |call| try provider_call(app, client, arena, call);
+    // Settings uses the current main session's runner. No session is not a host refusal.
+    if (app.current()) |session| {
+        if (app.settings_window.fff.take_command()) |command| {
+            const result = try @import("settings_fff_link.zig").request(client, arena, session, command);
+            app.settings_window.fff.accept(result);
+        }
+    }
 }
 
 /// The live working tree, including staged changes. `call` queues intervening events;

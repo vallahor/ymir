@@ -6,6 +6,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
 const controls = @import("settings_controls.zig");
+const settings_fff = @import("settings_fff.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const schema_file = @import("schema.zig");
@@ -42,10 +43,6 @@ const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: eve
 /// The keys of the Models rows that have no schema entry of their own, after the row keys.
 const PROJECT_MODEL_KEY = 0x100;
 const REOPEN_KEY = 0x101;
-const FFF_KEY = 0x102;
-const FFF_TITLE = "fff library";
-const FFF_NOTE = "The version the server searches with. Not available yet: the server does " ++
-    "not report its fff library or check for updates.";
 
 const Sizes = struct {
     header: f32,
@@ -107,6 +104,7 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
+    fff: settings_fff.State = .{},
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -769,7 +767,7 @@ pub const Window = struct {
                 .row => |row| {
                     const action = try window.schema_row(ctx, palette, status, row, anchored);
                     if (chosen == null) chosen = action;
-                    if (palette.catalog.field_of(row) == .search) try fff_row(ctx);
+                    if (palette.catalog.field_of(row) == .search) try window.fff.draw(ctx);
                 },
             }
         }
@@ -864,18 +862,6 @@ pub const Window = struct {
                 return palette.edit_field(row, status);
             },
         }
-    }
-
-    /// The row of the search library under "Search with". The server has no key or method for
-    /// it: the title and an honest note, no control.
-    fn fff_row(ctx: *Context) Error!void {
-        _ = try controls.settings_row_begin(ctx, @src(), .{
-            .key = .{ .number = FFF_KEY },
-            .tag = "settings_row",
-            .title = FFF_TITLE,
-            .description = FFF_NOTE,
-        });
-        controls.settings_row_end(ctx);
     }
 
     /// A closed set: a switch for on and off, a segmented control for a few values, else a

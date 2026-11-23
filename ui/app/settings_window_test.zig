@@ -821,6 +821,53 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try testing.expect(screen.app.shadows);
 }
 
+test "fff settings: the release buttons send only the command and render the host reply" {
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    const fff = &s.app.settings_window.fff;
+    // A live GUI starts without a current session. The Settings gear needs an open main one.
+    try s.click("side_settings");
+    try testing.expect(!s.has("settings_window"));
+    try testing.expectEqual(null, fff.take_command());
+    try s.app.set_sessions(&.{.{ .id = "s_settings", .title = "Draft", .status = .idle }});
+    try s.app.set_current("s_settings");
+    try s.settle();
+    try s.click("side_settings");
+    try testing.expectEqual(.palette_load, s.app.take_intent());
+    try s.query("Search with");
+    try s.press(.enter);
+    try testing.expectEqual(.status, fff.take_command());
+    fff.accept(.{ .local = .{ .version = "0.11.0", .installed = false, .loads = false } });
+    try s.settle();
+    try testing.expect(s.shows("Version 0.11.0"));
+    try testing.expect(s.shows("not found:"));
+    try s.click("fff_check");
+    try testing.expectEqual(.check, fff.take_command());
+    try testing.expectEqual(.none, s.app.take_intent());
+    fff.accept(.{ .busy = true });
+    try s.settle();
+    try testing.expect(s.shows("Checking…"));
+    fff.accept(.{ .latest = "nightly", .nightly = true, .notice = .checked });
+    try s.settle();
+    try testing.expect(s.shows("fff nightly is available"));
+    try testing.expect(s.shows("fff publishes only nightly builds now"));
+    try s.click("fff_install");
+    try testing.expectEqual(.install, fff.take_command());
+    fff.accept(.{
+        .local = .{ .version = "nightly", .installed = true, .loads = true },
+        .latest = "nightly",
+        .notice = .changed,
+    });
+    try s.settle();
+    try testing.expect(s.shows("Version nightly"));
+    try testing.expect(s.shows("installed from GitHub"));
+    try testing.expect(!s.has("fff_install"));
+    try s.click("fff_previous");
+    try testing.expectEqual(.previous, fff.take_command());
+}
+
 test "settings window: a click on a segment writes the setting" {
     // Narrow: the jump scrolls the page to the row.
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
