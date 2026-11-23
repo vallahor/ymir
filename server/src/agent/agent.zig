@@ -90,6 +90,8 @@ rewritten: bool = false,
 /// Why the last prefix was fresh; null: the pin went out as it was.
 pin_why: ?prompt.Why = null,
 last_request_ms: ?i64 = null,
+skill_fold_floor: ?i64 = null,
+skill_last_thinking: ?thinking_module.Level = null,
 /// The newest log row that this process wrote (task thread), and the one of the last
 /// request: the capture an oracle seed names. Read from the runner's thread.
 last_row: i64 = 0,
@@ -228,6 +230,7 @@ pub const PinStore = struct {
 };
 
 pub const Config = struct {
+    skills: ?*@import("../runner/skill_session.zig") = null,
     descriptor: *const Descriptor,
     credential: adapter.Credential = .{},
     /// The model id without the provider part.
@@ -817,6 +820,7 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
     native.saved_blocks = if (messages.len > 0) @intCast(
         messages[messages.len - 1].blocks.len,
     ) else 0;
+    native.skill_fold_floor = if (loader.note) |note| note.row.fold_keep else null;
     native.history_loaded = true;
 }
 
@@ -881,6 +885,7 @@ fn save_fold(native: *Native, keep: usize) error{OutOfMemory}!void {
     defer arena_state.deinit();
     const at_ms = native.clock.wall_ms();
     const keep_row = if (keep < rows.len) rows[keep] else transcript.KEEP_NONE;
+    native.skill_fold_floor = keep_row;
     const note_rows = try transcript.rows_of(arena_state.allocator(), messages[0], null, .{
         .fold_keep = keep_row,
     }, at_ms);
@@ -975,6 +980,10 @@ fn run_task(native: *Native) void {
             native.save(false) catch |err| switch (err) {
                 error.OutOfMemory => {},
             };
+            native.flush_skills() catch |err| std.log.warn(
+                "agent: skill history did not save: {t}",
+                .{err},
+            );
             // Before the turn's end goes out: a reader of the end finds the line.
             telemetry.append_run(
                 native.io,
@@ -1026,6 +1035,7 @@ fn turn(native: *Native) TurnError!void {
             const more = native.steers.items.len > 0;
             native.unlock();
             if (more) continue;
+            if (native.config.skills) |skills| if (skills.pending()) continue;
             return;
         }
         const batch_ns = native.clock.monotonic_ns();
@@ -1152,10 +1162,38 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     return &native.pin.?;
 }
 
+fn flush_skills(native: *Native) error{OutOfMemory}!void {
+    const skills = native.config.skills orelse return;
+    var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+    defer scratch.deinit();
+    native.note_row(try skills.flush(scratch.allocator(), native.log, native.clock.wall_ms()));
+}
+
+fn rewrite_skills(native: *Native) error{OutOfMemory}!void {
+    const skills = native.config.skills orelse return;
+    const level = native.thinking_level.load(.acquire);
+    const changed = if (native.skill_last_thinking) |previous| previous != level else false;
+    const rewritten = if (native.pin_why) |why| switch (why) {
+        .rewrite, .model, .cold, .new => true,
+        .user, .tools => false,
+    } else false;
+    native.skill_last_thinking = level;
+    if (!changed and !rewritten) return;
+    const messages = native.history.items();
+    if (messages.len > 0 and messages[messages.len - 1].role == .assistant) return;
+    try skills.rewrite();
+}
+
 fn request_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
     OutOfMemory,
 }!types.Request {
-    const messages = native.history.items();
+    const history = native.history.items();
+    const messages = if (native.config.skills) |skills| try skills.project(
+        arena,
+        history,
+        native.message_rows.items,
+        native.skill_fold_floor,
+    ) else history;
     var marks: []const u32 = &.{};
     if (native.config.descriptor.flags.cache_marks == .explicit and messages.len > 0) {
         const mark = try arena.alloc(u32, 1);
@@ -1223,6 +1261,8 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     const pin = try native.prefix(arena);
     call.pre_end_ns = native.clock.monotonic_ns();
     try native.save(false);
+    try native.rewrite_skills();
+    try native.flush_skills();
     native.capture_row.store(native.last_row, .release);
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
@@ -1382,6 +1422,7 @@ fn fold_if_due(native: *Native) TurnError!void {
     if (keep == 0) return;
     // The note row names the first row of the kept messages: each needs its row first.
     try native.save(false);
+    try native.flush_skills();
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

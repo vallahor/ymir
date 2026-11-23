@@ -79,6 +79,7 @@ pub const Parts = struct {
     /// YYYY-MM-DD.
     date: []const u8,
     instructions: []const Instruction = &.{},
+    skills: []const u8 = "",
     /// The working-tree root that is not trusted (settings/trust.zig): the tail says that its
     /// files do not steer the agent. "": the tree is trusted.
     untrusted_root: []const u8 = "",
@@ -107,6 +108,7 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
             .{ instruction.path, instruction.text },
         );
     }
+    try w.writeAll(parts.skills);
 }
 
 /// SHA-256 over the user parts (the working folder and the instruction files), each framed by
@@ -120,6 +122,7 @@ pub fn user_digest(parts: Parts) [Sha256.digest_length]u8 {
         frame(&hash, instruction.path);
         frame(&hash, instruction.text);
     }
+    if (parts.skills.len > 0) frame(&hash, parts.skills);
     var out: [Sha256.digest_length]u8 = undefined;
     hash.final(&out);
     return out;

@@ -1333,7 +1333,29 @@ const GrepItem = struct {
     line: u32,
     col: u32,
     text: []const u8,
+    symbol: ?[]const u8 = null,
+    kind: ?HitKind = null,
     def: ?read_defs.Enclosing = null,
+};
+
+const HitKind = enum {
+    definition,
+    call,
+    use,
+    comment,
+    string,
+    @"test",
+
+    fn of(role: hit_role.Role) HitKind {
+        return switch (role) {
+            .def => .definition,
+            .ref => .use,
+            .call => .call,
+            .comment => .comment,
+            .string => .string,
+            .@"test" => .@"test",
+        };
+    }
 };
 
 /// A matched line of one file: its index (from 0) and the byte column of the match.
@@ -1410,18 +1432,24 @@ const GrepRun = struct {
             else
                 "";
             const shown_text = try hit_text(run.arena, text);
+            const role = hit_role.of(file.shown, text, match.column, entries, enclosing, line);
+            const symbol = try run.arena.dupe(u8, enclosing);
             try run.rows.append(run.arena, .{
                 .path = file.shown,
                 .line = line,
                 .text = shown_text,
-                .role = hit_role.of(file.shown, text, match.column, entries, enclosing, line),
-                .enclosing = try run.arena.dupe(u8, enclosing),
+                .role = role,
+                .enclosing = symbol,
                 .col = if (run.column) match.column + 1 else null,
             });
-            try run.items.append(
-                run.arena,
-                .{ .path = file.shown, .line = line, .col = match.column + 1, .text = shown_text },
-            );
+            try run.items.append(run.arena, .{
+                .path = file.shown,
+                .line = line,
+                .col = match.column + 1,
+                .text = shown_text,
+                .symbol = if (symbol.len > 0) symbol else null,
+                .kind = .of(role),
+            });
             if (file.grammar) run.code_hits += 1;
         }
     }
@@ -1504,11 +1532,20 @@ const GrepRun = struct {
                     );
                     continue;
                 }
+                const column = matched_column(file.matches, index);
+                const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
+                const symbol = if (read_defs.innermost(entries, line, false)) |entry|
+                    try run.arena.dupe(u8, entry.name)
+                else
+                    null;
+                const role = hit_role.of(file.shown, text, column, entries, symbol orelse "", line);
                 try run.items.append(run.arena, .{
                     .path = file.shown,
                     .line = line,
-                    .col = matched_column(file.matches, index) + 1,
+                    .col = column + 1,
                     .text = text,
+                    .symbol = symbol,
+                    .kind = .of(role),
                     .def = definition,
                 });
             }
@@ -2948,8 +2985,9 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
         \\
     , hits.text);
     try testing.expectEqualStrings("{\"items\":[{\"path\":\"src/a.zig\",\"line\":1,\"col\":4," ++
-        "\"text\":\"fn main() void {}\"},{\"path\":\"src/a.zig\",\"line\":2,\"col\":11," ++
-        "\"text\":\"const x = main;\"}],\"truncated\":false}", hits.details_json);
+        "\"text\":\"fn main() void {}\",\"symbol\":\"main\",\"kind\":\"definition\"}," ++
+        "{\"path\":\"src/a.zig\",\"line\":2,\"col\":11,\"text\":\"const x = main;\"," ++
+        "\"symbol\":\"x\",\"kind\":\"use\"}],\"truncated\":false}", hits.details_json);
     // The bench's control arm (YMIR_GREP_COL=1): the rows show the column again.
     fixture.context.grep_column = true;
     const columns = try fixture.search(

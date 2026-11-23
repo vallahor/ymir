@@ -636,6 +636,21 @@ pub fn thinking_level(
     return std.meta.stringToEnum(ThinkingLevel, plain_string(merged.value.?).?).?;
 }
 
+/// An explicit session pick wins over the parent's effort. The parent wins over other layers.
+pub fn thinking_level_with_parent(
+    gpa: std.mem.Allocator,
+    stack: *const Stack,
+    parent: ?ThinkingLevel,
+) std.mem.Allocator.Error!ThinkingLevel {
+    if (stack.get(.session).get("thinking")) |json| {
+        if (plain_string(json)) |text| {
+            if (ThinkingLevel.parse(text)) |level| return level;
+        }
+    }
+    if (parent) |level| return level;
+    return thinking_level(gpa, stack);
+}
+
 comptime {
     assert(table.THINKING_VALUES.len == std.enums.values(ThinkingLevel).len);
     for (table.THINKING_VALUES) |text| assert(std.meta.stringToEnum(ThinkingLevel, text) != null);

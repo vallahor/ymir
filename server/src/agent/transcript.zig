@@ -57,6 +57,8 @@ pub const Log = struct {
     /// Gives the rows to `visit` from the newest back until it returns false. A missing table
     /// has no rows.
     newest_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
+    /// Gives the skill marks only, oldest first, including those before the last fold.
+    skills_fn: ?*const fn (context: ?*anyopaque, visit: Visit) error{LogFailed}!void = null,
 
     pub const none: Log = .{};
 };

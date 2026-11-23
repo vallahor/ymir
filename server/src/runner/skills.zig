@@ -19,6 +19,15 @@ pub const FILE_BYTES_MAX = 1 << 20;
 const INDEX = "SKILL.md";
 const FOLDERS = [_][2][]const u8{ .{ ".ymir", "skills" }, .{ ".agents", "skills" } };
 const SPACE = " \t";
+const ENTRIES_MAX = 5000;
+
+pub const Entry = struct {
+    info: protocol.SkillInfo,
+    hidden: bool,
+    sub: bool,
+};
+
+pub const ListError = std.mem.Allocator.Error || error{CatalogFull};
 
 /// The skills seen from `work`, then from `home`, sorted by name; an empty folder gives none
 /// (`work` of an untrusted working tree). Each value is allocated in `arena`.
@@ -27,7 +36,19 @@ pub fn list(
     io: std.Io,
     work: []const u8,
     home: []const u8,
-) ![]protocol.SkillInfo {
+) ListError![]protocol.SkillInfo {
+    const entries = try discover(arena, io, work, home);
+    const out = try arena.alloc(protocol.SkillInfo, entries.len);
+    for (entries, out) |entry, *info| info.* = entry.info;
+    return out;
+}
+
+pub fn discover(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    work: []const u8,
+    home: []const u8,
+) ListError![]const Entry {
     var catalog: Catalog = .{ .arena = arena, .io = io };
     var folder = work;
     const levels: usize = if (work.len > 0) LEVELS_MAX else 0;
@@ -41,29 +62,49 @@ pub fn list(
         folder = parent;
     }
     if (home.len > 0) try catalog.scan_folders(home);
-    std.mem.sort(protocol.SkillInfo, catalog.skills.items, {}, by_name);
+    std.mem.sort(Entry, catalog.skills.items, {}, by_name);
     return catalog.skills.items;
 }
 
-fn by_name(_: void, a: protocol.SkillInfo, b: protocol.SkillInfo) bool {
-    return std.mem.lessThan(u8, a.name, b.name);
+fn by_name(_: void, a: Entry, b: Entry) bool {
+    return std.mem.lessThan(u8, a.info.name, b.info.name);
 }
 
 const Catalog = struct {
     arena: std.mem.Allocator,
     io: std.Io,
-    skills: std.ArrayList(protocol.SkillInfo) = .empty,
+    skills: std.ArrayList(Entry) = .empty,
+    visited: u32 = 0,
     seen: std.StringHashMapUnmanaged(void) = .empty,
 
     /// False: a nearer skill has the name.
-    fn add(catalog: *Catalog, name: []const u8, description: []const u8, path: []const u8) !bool {
+    fn add(
+        catalog: *Catalog,
+        name: []const u8,
+        path: []const u8,
+        text: []const u8,
+        sub: bool,
+        group: bool,
+    ) ListError!bool {
         const entry = try catalog.seen.getOrPut(catalog.arena, name);
         if (entry.found_existing) return false;
-        try catalog.skills.append(
-            catalog.arena,
-            .{ .name = name, .description = description, .path = path, .on = true },
+        const description = try field(catalog.arena, text, "description");
+        const hidden = if (group) false else std.mem.eql(
+            u8,
+            try field(catalog.arena, text, "disable-model-invocation"),
+            "true",
         );
+        try catalog.skills.append(catalog.arena, .{
+            .info = .{ .name = name, .description = description, .path = path, .on = true },
+            .hidden = hidden,
+            .sub = sub,
+        });
         return true;
+    }
+
+    fn visit(catalog: *Catalog) error{CatalogFull}!void {
+        if (catalog.visited >= ENTRIES_MAX) return error.CatalogFull;
+        catalog.visited += 1;
     }
 
     /// Null: no file at `path` (most folders have none), or a file that does not read (logged).
@@ -90,14 +131,14 @@ const Catalog = struct {
         };
     }
 
-    fn scan_folders(catalog: *Catalog, folder: []const u8) !void {
+    fn scan_folders(catalog: *Catalog, folder: []const u8) ListError!void {
         for (FOLDERS) |sub| try catalog.scan(
             try std.fs.path.join(catalog.arena, &.{ folder, sub[0], sub[1] }),
             0,
         );
     }
 
-    fn scan(catalog: *Catalog, folder: []const u8, depth: u32) !void {
+    fn scan(catalog: *Catalog, folder: []const u8, depth: u32) ListError!void {
         if (depth > DEPTH_MAX) return;
         const index = try std.fs.path.join(catalog.arena, &.{ folder, INDEX });
         if (catalog.read(index)) |text| {
@@ -108,6 +149,7 @@ const Catalog = struct {
         defer dir.close(catalog.io);
         var iterator = dir.iterate();
         while (catalog.next_entry(&iterator)) |entry| {
+            try catalog.visit();
             if (entry.kind == .directory) {
                 if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "node_modules")) continue;
                 try catalog.scan(
@@ -119,8 +161,10 @@ const Catalog = struct {
                 const name = try field(catalog.arena, text, "name");
                 _ = try catalog.add(
                     if (name.len > 0) name else std.fs.path.basename(folder),
-                    try field(catalog.arena, text, "description"),
                     index,
+                    text,
+                    false,
+                    false,
                 );
             }
         }
@@ -131,17 +175,18 @@ const Catalog = struct {
         folder: []const u8,
         index: []const u8,
         text: []const u8,
-    ) !void {
+    ) ListError!void {
         if (std.mem.eql(u8, try field(catalog.arena, text, "ymir-off"), "true")) return;
         const named = try field(catalog.arena, text, "name");
         const group = if (named.len > 0) named else std.fs.path.basename(folder);
-        if (!try catalog.add(group, try field(catalog.arena, text, "description"), index)) return;
+        if (!try catalog.add(group, index, text, false, true)) return;
         var subs = std.mem.tokenizeAny(u8, try field(catalog.arena, text, "ymir-skills"), SPACE);
         while (subs.next()) |sub| {
+            try catalog.visit();
             const path = try std.fs.path.join(catalog.arena, &.{ folder, sub, INDEX });
             const sub_text = catalog.read(path) orelse continue;
             const name = try catalog.arena.print("{s}/{s}", .{ group, sub });
-            _ = try catalog.add(name, try field(catalog.arena, sub_text, "description"), path);
+            _ = try catalog.add(name, path, sub_text, true, false);
         }
     }
 };
@@ -203,6 +248,59 @@ pub fn load_text(
         "<skill name=\"{s}\" location=\"{s}\">\nReferences are relative to {s}.\n\n{s}\n</skill>",
         .{ name, path, folder, body(file) },
     );
+}
+
+const PROMPT_HEAD =
+    "\n\n<skills>\nThis is the installed skill catalog, not permission to activate " ++
+    "skills. Select or load a skill only when the user explicitly asks for it in their " ++
+    "prompt, when the project's instruction files (AGENTS.md, CLAUDE.md and the like) " ++
+    "ask for it by name, or when it was already selected through the client or " ++
+    "inherited from that user selection. Never select or load a new skill merely " ++
+    "because its description, language, paths or commands match the task. Use " ++
+    "skill{select=\"name\"} to record an explicit user request without loading text. " ++
+    "Plan steps and workers may choose when to load an already selected skill, but " ++
+    "their metadata never authorizes an additional skill. Delegate selected skills as " ++
+    "dormant authorization, not forced loads. Use codemode's skill{load=\"name\"} when " ++
+    "needed (not a read of its file: a read is not tracked and cannot be dropped). " ++
+    "Active skills stay loaded across step endings and folds until an explicit " ++
+    "unload/remove command or request. drop unloads text but preserves task selection; " ++
+    "only an explicit client Remove or user-requested deselect revokes it. Paths in a " ++
+    "skill are relative to its folder.\n<available_skills>\n";
+const DESCRIPTION_BYTES_MAX = 150;
+
+fn description_head(description: []const u8) []const u8 {
+    if (description.len <= DESCRIPTION_BYTES_MAX) return description;
+    var cut = std.mem.findScalarLast(u8, description[0 .. DESCRIPTION_BYTES_MAX + 1], ' ') orelse 0;
+    if (cut < DESCRIPTION_BYTES_MAX / 2) {
+        cut = DESCRIPTION_BYTES_MAX;
+        // A UTF-8 code point has at most three continuation bytes.
+        for (0..3) |_| {
+            if (description[cut] & 0xc0 != 0x80) break;
+            cut -= 1;
+        }
+    }
+    return std.mem.trimEnd(u8, description[0..cut], " ,;:.-");
+}
+
+pub fn prompt(arena: std.mem.Allocator, entries: []const Entry) error{OutOfMemory}![]const u8 {
+    std.debug.assert(entries.len <= ENTRIES_MAX);
+    var out: std.ArrayList(u8) = .empty;
+    for (entries) |entry| {
+        if (entry.hidden or entry.sub) continue;
+        if (out.items.len == 0) try out.appendSlice(arena, PROMPT_HEAD);
+        const description = entry.info.description;
+        try out.print(
+            arena,
+            "  <skill>\n    <name>{s}</name>\n    <description>{s}{s}</description>\n  </skill>\n",
+            .{
+                entry.info.name,
+                description_head(description),
+                if (description.len > DESCRIPTION_BYTES_MAX) "…" else "",
+            },
+        );
+    }
+    if (out.items.len > 0) try out.appendSlice(arena, "</available_skills>\n</skills>");
+    return out.items;
 }
 
 const testing = std.testing;

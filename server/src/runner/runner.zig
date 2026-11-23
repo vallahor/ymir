@@ -178,8 +178,9 @@ user_command: ?UserCommand = null,
 command_context: std.ArrayList(u8) = .empty,
 /// Never set: the wait on an ended shell line has no stop.
 command_stop: std.atomic.Value(bool) = .init(false),
-/// The skills that `/ymir-skill` put in the context; the names are owned.
-skill_states: std.StringHashMapUnmanaged(SkillState) = .empty,
+/// The client and the model share one session's skill selection and payload.
+skills: ?*@import("skill_session.zig") = null,
+coordinator: ?*@import("../workers/tools.zig") = null,
 /// The agent's totals at the last usage report.
 calls_seen: agent_module.Stats = .{},
 /// The model calls of the last usage report, and the reports so far (a worker runner sends
@@ -300,12 +301,6 @@ const TRUST_COMMAND = "/ymir-trust";
 /// `/reload_settings` as a whole `turn/start` text, idle only: the settings files and
 /// checks.json are read again, as `x-ymir/settings/reload` does. No turn and no user item.
 const RELOAD_COMMAND = "/reload_settings";
-const SKILL_OFF_TEXT =
-    "Stop using the {s} skill: disregard its instructions from now on, unless it is loaded again.";
-const SKILL_AGAIN_TEXT = "Use the {s} skill again: its instructions above apply again.";
-/// A skill's place in the agent's context: `active` is in use; `pending` was taken out with a
-/// stop text, but its text is still in the context. A skill with no state is not in it.
-const SkillState = enum { active, pending };
 /// The session key of the client's start settings, `{env?, model?, thinking?, fallback?}`:
 /// write only, kept in memory.
 pub const START_KEY = "x-ymir/start";
@@ -1019,9 +1014,6 @@ pub fn close(runner: *Runner) void {
     runner.message_id.deinit(runner.gpa);
     runner.message_text.deinit(runner.gpa);
     runner.last_text.deinit(runner.gpa);
-    var skill_names = runner.skill_states.keyIterator();
-    while (skill_names.next()) |name| runner.gpa.free(name.*);
-    runner.skill_states.deinit(runner.gpa);
     runner.settings_arena.deinit();
     runner.settings_set_arena.deinit();
     runner.languages_arena.deinit();
@@ -3042,6 +3034,9 @@ fn turn_start(
     if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), RELOAD_COMMAND)) {
         return runner.reload_command(arena, message);
     }
+    if (command_rest(params.input.text, "/ymir-workers")) |routes| {
+        if (runner.coordinator) |coordinator| try coordinator.workers_routes(arena, routes);
+    }
     if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
         return runner.reply(
             message.id,
@@ -3855,38 +3850,17 @@ fn skill_command(
         ),
     };
     if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
-    const state = runner.skill_states.get(skill.name);
-    const unchanged = if (off) state != .active else state == .active;
-    if (unchanged) return runner.reply(
+    const skills = runner.skills orelse return runner.reply_kind(
         message.id,
-        protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
+        .unsupported,
+        "skills are not available in this session",
     );
-    const text = if (off) try arena.print(SKILL_OFF_TEXT, .{skill.name}) else if (state == .pending)
-        try arena.print(SKILL_AGAIN_TEXT, .{skill.name})
-    else load: {
-        const file = std.Io.Dir.cwd().readFileAlloc(
-            runner.io,
-            skill.path,
-            arena,
-            .limited(skills_module.FILE_BYTES_MAX),
-        ) catch {
-            return runner.reply_kind(
-                message.id,
-                .invalid_params,
-                try arena.print("cannot read the skill {s}", .{skill.name}),
-            );
-        };
-        break :load try skills_module.load_text(arena, skill.name, skill.path, file);
-    };
-    try runner.agent.notice(text);
-    const entry = try runner.skill_states.getOrPut(runner.gpa, skill.name);
-    if (!entry.found_existing) {
-        entry.key_ptr.* = runner.gpa.dupe(u8, skill.name) catch |err| {
-            runner.skill_states.removeByPtr(entry.key_ptr);
-            return err;
-        };
+    const result = try skills.client(arena, skill.name, skill.path, off);
+    if (result.failed) return runner.reply_kind(message.id, .invalid_params, result.text);
+    if (!runner.busy()) {
+        var message_log: @import("message_log.zig") = .{ .db = runner.writer.db };
+        _ = try skills.flush(arena, message_log.log(), runner.clock.wall_ms());
     }
-    entry.value_ptr.* = if (off) .pending else .active;
     try runner.reply(
         message.id,
         protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
