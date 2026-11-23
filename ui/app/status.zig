@@ -403,7 +403,7 @@ pub const Status = struct {
             action = try status.more.draw(ctx, availability, width, leading);
         } else {
             status.more = .{};
-            _ = try ymui.label(ctx, @src(), "…", small);
+            if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
         }
         try ymui.spacer(ctx, @src(), .none);
         if (skills) |button| {

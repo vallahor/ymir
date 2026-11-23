@@ -1280,10 +1280,12 @@ pub const App = struct {
 
     fn draw_status(app: *App, ctx: *Context, center: Center) Error!void {
         const button = app.skills_button();
-        const eligible = ctx.metrics.unit == .pixel and !app.palette.skill_rows and
-            app.current() != null and (center.popup == .none or center.popup == .skills);
+        const eligible = ctx.metrics.unit == .pixel and
+            (center.popup == .none or center.popup == .skills);
         const availability: ?status_file.StatusMore.Skills = if (!eligible)
             null
+        else if (app.current() == null or app.palette.skill_rows)
+            .empty
         else if (!app.palette.loaded)
             .loading
         else if (button == null)

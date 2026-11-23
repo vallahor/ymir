@@ -72,13 +72,13 @@ pub fn draw(
     const width = (if (tab) @as(f32, MORE_TAB_TOP) else PLAIN_WIDTH) * scale;
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .{ .fixed = free + slot },
-        .height = .grow,
+        .height = .{ .fixed = ctx.metrics.line },
         .align_x = .end,
     });
     defer ymui.row_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .{ .fixed = slot },
-        .height = .grow,
+        .height = .{ .fixed = ctx.metrics.line },
         .align_x = .center,
         .align_y = .center,
     });
@@ -99,7 +99,7 @@ pub fn draw(
         .accessible_label = "More",
         .states = hit.states(open, false),
         .width = .{ .fixed = width },
-        .height = .grow,
+        .height = .{ .fixed = ctx.metrics.line },
         .align_x = .center,
         .align_y = if (tab) .end else .center,
     });
@@ -131,7 +131,7 @@ pub fn draw(
     ymui.row_end(ctx);
     ymui.box_end(ctx);
     if (!open) {
-        if (hit.hovered) try ymui.tooltip.request(ctx, id, "Skills, plugins", .above);
+        if (hit.hovered) try ymui.tooltip(ctx, id, "Skills, plugins", .above);
         return .none;
     }
     var options: ymui.layer.LayerOptions = .{ .placement = .above, .trap = true };
