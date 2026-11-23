@@ -109,10 +109,10 @@ pub const Tools = struct {
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.
-    pub const none: Tools = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &none_vtable };
+    pub const none: Tools = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .vtable = &none_vtable };
 };
 
-const none_state: u8 = 0;
+const NONE_STATE: u8 = 0;
 const none_vtable: Tools.VTable = .{ .schemas = none_schemas, .lane = none_lane, .run = none_run };
 
 fn none_schemas(_: *anyopaque) []const types.ToolSchema {
@@ -153,7 +153,7 @@ pub const Hooks = struct {
         rewind_files: ?*const fn (context: *anyopaque, arena: std.mem.Allocator, force: bool) []const u8 = null,
     };
 
-    pub const none: Hooks = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &hooks_none_vtable };
+    pub const none: Hooks = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .vtable = &hooks_none_vtable };
 };
 
 const hooks_none_vtable: Hooks.VTable = .{ .before_writes = hooks_none_calls, .after_writes = hooks_none_calls, .turn_end = hooks_none_end, .idle = hooks_none_idle };

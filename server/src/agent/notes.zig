@@ -53,10 +53,10 @@ pub const Sources = struct {
         focus: *const fn (context: *anyopaque, arena: Allocator, calls: []const Call) Allocator.Error![]const u8,
     };
 
-    pub const none: Sources = .{ .context = @ptrCast(@constCast(&none_state)), .vtable = &none_vtable };
+    pub const none: Sources = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .vtable = &none_vtable };
 };
 
-const none_state: u8 = 0;
+const NONE_STATE: u8 = 0;
 const none_vtable: Sources.VTable = .{
     .nav = none_call,
     .lesson = none_call,

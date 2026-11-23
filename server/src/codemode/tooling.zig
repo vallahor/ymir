@@ -54,10 +54,10 @@ pub const Probe = struct {
     covers: *const fn (context: *anyopaque, language: Language, tool: Tool) bool,
 
     /// No tool covers any language: the block is empty.
-    pub const none: Probe = .{ .context = @ptrCast(@constCast(&none_state)), .covers = covers_none };
+    pub const none: Probe = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .covers = covers_none };
 };
 
-const none_state: u8 = 0;
+const NONE_STATE: u8 = 0;
 
 /// The tooling block now, for the recheck at a request: the session's file types against the
 /// probe. The text lives in `arena`.
@@ -316,7 +316,7 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try testing.expectEqualStrings(".lua", types[0].extension);
     try testing.expectEqualStrings(".sh", types[1].extension);
     try testing.expectEqualStrings(".zig", types[2].extension);
-    const probe: Probe = .{ .context = @ptrCast(@constCast(&none_state)), .covers = FakeProbe.covers };
+    const probe: Probe = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .covers = FakeProbe.covers };
     const text = try section(arena, types, probe);
     try testing.expectEqualStrings(OPEN ++
         "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these files.\n" ++

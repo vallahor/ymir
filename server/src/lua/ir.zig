@@ -737,7 +737,7 @@ const Lower = struct {
                 _ = try l.emit(.nil, r, 1, 0, id);
                 _ = try l.emit(.bind, v, r, 0, id);
                 _ = try l.emit(.closure, r, d.lhs, 0, id);
-                try l.assign_to(lv_node_none, v, r, id);
+                try l.assign_to(LV_NODE_NONE, v, r, id);
             },
             .assign => try l.assign(id),
             .call_stmt => try l.call(d.lhs, null, 0, false),
@@ -948,7 +948,7 @@ const Lower = struct {
     /// Target node t (or var v when t is none) gets R[r]: a plain local by a move, else by the
     /// assign instruction.
     fn assign_to(l: *Lower, t: NodeId, v: ast.VarId, r: u32, src: NodeId) Fail!void {
-        if (t != lv_node_none) {
+        if (t != LV_NODE_NONE) {
             if (l.kind(t) == .global and l.data(t).lhs != 0) {
                 // the _ENV expression is read when the assignment happens
                 const env = try l.operand(l.data(t).lhs);
@@ -987,7 +987,7 @@ const Label = struct {
 };
 
 /// assign_to without a target node.
-const lv_node_none: NodeId = 0;
+const LV_NODE_NONE: NodeId = 0;
 
 fn op_tag(op: ast.Op) Tag {
     return switch (op) {
