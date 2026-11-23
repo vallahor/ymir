@@ -35,6 +35,7 @@ pub const Page = enum(u8) {
     themes,
     overlays,
     chat,
+    content,
 };
 
 page: Page = .none,
@@ -104,6 +105,15 @@ overlay_toasts: @import("toast_host.zig").Toasts = .{},
 chat_cache: @import("message_scroller.zig").Cache = .{},
 chat_count: u32 = 6,
 chat_attachment: bool = true,
+// content: the example owns only the values; controls manage their own transient state.
+content_search: [80]u8 = undefined,
+content_entry: [80]u8 = undefined,
+content_query_len: u32 = 0,
+content_name_len: u32 = 0,
+content_saved: bool = false,
+content_tag: bool = true,
+content_toggle: bool = false,
+content_modes: @import("toggle.zig").Selection = .{ .single = 0 },
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -147,6 +157,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
             => unreachable,
             else => |context_error| return context_error,
         },
+        .content => try kit.content_page(ctx),
     }
     component.column_end(ctx);
 }
@@ -1067,4 +1078,82 @@ fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
     if (!user) try @import("marker.zig").marker(ctx, @src(), "Uploading", .{ .tone = .accent });
     try bubble.bubble_end(ctx, bubble_frame);
     if (try message.message_end(ctx, frame) != null) try ctx.copy(body);
+}
+fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    const shimmer = @import("shimmer.zig");
+    const skeleton = @import("skeleton.zig");
+    const descriptions = @import("description_list.zig");
+    const groups = @import("input_group.zig");
+    const toggle = @import("toggle.zig");
+    const empty = @import("empty_state.zig");
+
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
+    try skeleton.skeleton(ctx, @src(), .{ .circle = 2 }, .{});
+    try skeleton.skeleton(ctx, @src(), .{ .lines = .{ .count = 2, .width = 7 } }, .{});
+    try skeleton.skeleton(ctx, @src(), .{ .block = .{ .width = 2, .height = 2 } }, .{});
+    try shimmer.shimmer_text(ctx, @src(), "Loading preview", .{});
+    ctx.close();
+
+    try descriptions.description_list(ctx, @src(), &.{
+        .{ .label = "Project", .value = "ymui" },
+        .{ .label = "Build", .value = "wave 4b", .copy = .{ .tag = "content_copy" } },
+    }, .{});
+    var query: text_input.TextBuffer = .init(&kit.content_search);
+    query.len = kit.content_query_len;
+    _ = try groups.search_input(ctx, @src(), &query, .{
+        .input = .{ .tag = "content_search", .placeholder = "Search content" },
+        .clear_tag = "content_clear",
+    });
+    kit.content_query_len = query.len;
+    try kit.content_form(ctx);
+
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
+    _ = try toggle.toggle_button(ctx, @src(), .{ .text = "Pinned" }, &kit.content_toggle, .{
+        .tag = "content_toggle",
+    });
+    _ = try toggle.toggle_group(ctx, @src(), &kit.content_modes, &.{
+        .{ .face = .{ .text = "List" } },
+        .{ .face = .{ .text = "Grid" } },
+    }, .{});
+    if (kit.content_tag and try badges.tag(ctx, @src(), "Zig", .{
+        .tone = .accent,
+        .remove_tag = "content_remove",
+        .remove_label = "Remove Zig",
+    })) {
+        kit.content_tag = false;
+        ctx.refresh(@src());
+    }
+    ctx.close();
+    if (try empty.empty_state(ctx, @src(), "No results", .{
+        .description = "No matching items. Try another search.",
+        .action = .{ .label = "Restore tag", .tag = "content_restore" },
+    })) {
+        kit.content_tag = true;
+        ctx.refresh(@src());
+    }
+}
+
+fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
+    const Form = @import("form.zig");
+    const groups = @import("input_group.zig");
+    var name: text_input.TextBuffer = .init(&kit.content_entry);
+    name.len = kit.content_name_len;
+    var form = try Form.form_begin(ctx, @src(), .{ .label_width = 7 * ctx.metrics.line });
+    const invalid = name.len == 0;
+    const row = try form.field_begin(ctx, @src(), .{
+        .label = "Path",
+        .required = true,
+        .error_text = if (invalid) "Enter a path" else "",
+    });
+    const result = try groups.input_group(ctx, @src(), &name, .{
+        .prefix = .{ .text = "/" },
+        .input = .{ .tag = "content_path", .invalid = row.invalid },
+    });
+    kit.content_name_len = name.len;
+    form.field_end(ctx, @src(), .{ .id = result.input.id, .submitted = result.input.submitted });
+    if (try form.form_end(ctx, @src(), .{ .tag = "content_submit" })) {
+        kit.content_saved = true;
+        ctx.refresh(@src());
+    }
+    if (kit.content_saved) _ = try element.label(ctx, @src(), "Saved", .{ .color = .success });
 }

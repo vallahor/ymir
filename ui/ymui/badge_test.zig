@@ -203,7 +203,8 @@ const Tag = struct {
 };
 
 test "ymui badge: a tag lays out its close button and removes only on activation" {
-    for ([_]Metrics{ cells, pixels }, [_]f32{ 1, 18 }, [_]f32{ 6, 49 }) |frame_metrics, height, width| {
+    const sizes = [_]Metrics{ cells, pixels };
+    for (sizes, [_]f32{ 1, 18 }, [_]f32{ 6, 49 }) |frame_metrics, height, width| {
         var probe: Probe(Tag) = try .init(frame_metrics, .{});
         defer probe.deinit();
         var fired: u32 = 0;
