@@ -482,7 +482,7 @@ test "app palette: with no model listed the models level says to type provider/i
     defer screen.deinit();
     const app = &screen.app;
     try app.palette.fill(gpa, .{}, .{}, &.{});
-    try open_settings(&screen);
+    try open_navigation(&screen);
     try screen.t.write_text("model");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -506,7 +506,7 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
         .{ .key = "auto_download", .type = .boolean, .scopes = &.{ .global, .project } },
     };
     try app.palette.fill(gpa, .{}, .{}, &settings);
-    try open_settings(&screen);
+    try open_navigation(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -519,12 +519,21 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
     try testing.expectEqual(wire.WriteScope.project, write.scope);
     // The written value shows beside the key; Enter on it again turns it off.
     app.take_setting(.{ .key = "auto_download", .value = .{ .bool = true } });
-    try open_settings(&screen);
+    try open_navigation(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     const off: palette_file.Chosen = .{ .toggle = .{ .entry = 0, .on = false } };
     try testing.expectEqual(Intent{ .write_setting = off }, app.take_intent());
+}
+
+/// The settings navigation of a palette without skills: no opener shows, so the test opens the
+/// navigation itself. The tests that use it are about the palette, not about its opener.
+fn open_navigation(screen: *Screen) !void {
+    screen.app.palette.open_settings();
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    try testing.expectEqual(.settings, screen.app.palette.level);
 }
 
 /// The theme setting opens the picker with the cursor on the theme in force.
