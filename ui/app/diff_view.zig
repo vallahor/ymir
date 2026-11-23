@@ -767,7 +767,8 @@ fn draw_toolbar(
         if (try square(ctx, @src(), .wrap, sizes.tool_button, view.wrap, false, "wrap")) {
             view.wrap = !view.wrap;
         }
-        if (try square(ctx, @src(), .whitespace, sizes.tool_button, !view.whitespace, false, "ws")) {
+        const ws_on = !view.whitespace;
+        if (try square(ctx, @src(), .whitespace, sizes.tool_button, ws_on, false, "ws")) {
             view.whitespace = !view.whitespace;
         }
         if (try square(ctx, @src(), .tree, sizes.tool_button, view.tree, false, "tree")) {
@@ -1167,7 +1168,8 @@ fn square_with(
     const id = try ctx.make_id(src, key);
     const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null, .disabled = disabled });
     const row_action = key == .number;
-    var resolved = ymui.element.resolve(ctx, .icon, .none, hit.states(on and !row_action, disabled));
+    const states = hit.states(on and !row_action, disabled);
+    var resolved = ymui.element.resolve(ctx, .icon, .none, states);
     if (row_action) {
         resolved.radius = .chip;
         resolved.look.fill = if (hit.hovered) .hover else .none;
