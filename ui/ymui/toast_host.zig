@@ -184,13 +184,18 @@ const StackCard = struct {
     offset: f32,
 };
 
+fn edge_inset(frame: metrics.Metrics) f32 {
+    // In cells .xl and .xxl have the same size; use the next larger step.
+    return frame.gap(if (frame.unit == .cell) .xxxl else .xxl);
+}
+
 const StackSpans = std.EnumArray(Placement, f32);
 const StackLayout = struct {
     cards: [TOASTS_MAX]?StackCard = @splat(null),
     heights: StackSpans = .initFill(0),
 
     fn origin(layout: *const StackLayout, frame: metrics.Metrics, card: StackCard) metrics.Point {
-        const inset = frame.gap(.xl);
+        const inset = edge_inset(frame);
         const width = card.options.width.fixed;
         const bottom = frame.size.height - inset - card.options.height.fixed;
         const middle = (frame.size.height - layout.heights.get(card.placement)) / 2;
@@ -218,7 +223,7 @@ fn measure_stacks(
 ) StackLayout {
     assert(entries.len <= TOASTS_MAX);
     const gap = ctx.metrics.gap(.md);
-    const height_max = ctx.metrics.size.height - 2 * ctx.metrics.gap(.xl);
+    const height_max = ctx.metrics.size.height - 2 * edge_inset(ctx.metrics);
     var layout: StackLayout = .{};
     var offsets: StackSpans = .initFill(0);
     // Measure each anchor separately so a side stack can center all its visible cards.
@@ -292,10 +297,9 @@ fn card_options(
         .danger => .danger,
     };
     const cell = ctx.metrics.unit == .cell;
-    const inset = ctx.metrics.gap(.xl);
     var card: element.BoxOptions = if (cell) .{
         .key = key,
-        .width = .{ .fixed = @min(40, @max(0, ctx.metrics.size.width - 2 * inset)) },
+        .width = .{ .fixed = 40 },
         .height = .{ .fixed = 3 },
         .gap = .sm,
         .align_y = .center,
@@ -304,6 +308,9 @@ fn card_options(
         .border_color = border,
         .radius = .card,
     } else toast_card.pixels(ctx, key, border);
+    const available = @max(0, ctx.metrics.size.width - 2 * edge_inset(ctx.metrics));
+    card.width.fixed = @min(card.width.fixed, available);
+    card.padding_x = if (cell) .sm else .xl;
     card.tag = tag;
     card.clip_x = true;
     card.clip_y = true;

@@ -91,7 +91,7 @@ fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
         .action = "Undo",
         .ms = null,
     });
-    const inset = frame.gap(.xl);
+    const inset: f32 = if (frame.unit == .cell) 4 else 24;
     const gap = frame.gap(.md);
     const titled_height = height + frame.line;
     const right = frame.size.width - inset - width;
@@ -100,7 +100,7 @@ fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
     const middle = (frame.size.height - (titled_height + gap + height)) / 2;
     for (std.enums.values(host.Placement)) |placement| {
         probe.model.options.placement = placement;
-        _ = try probe.frame(0);
+        const rendered = try probe.frame(0);
         const x: f32, const y: f32, const older_y: f32 = switch (placement) {
             .top_left => .{ inset, inset, inset + titled_height + gap },
             .top_right => .{ right, inset, inset + titled_height + gap },
@@ -120,7 +120,13 @@ fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
             .width = width,
             .height = height,
         }, "warning");
-        try probe.recorded("\"Success\"");
+        const text_inset: f32 = if (frame.unit == .cell) 1 else 16;
+        for (rendered.commands) |item| {
+            if (item.kind != .text) continue;
+            if (!std.mem.eql(u8, rendered.bytes(item.kind.text.text), "Success")) continue;
+            try equal(x + text_inset, item.box.x);
+            break;
+        } else return error.TitleNotFound;
         try probe.recorded("\"Saved\"");
         try probe.recorded("\"Undo\"");
         try expect(newest.contains((try probe.box("toast_action")).center()));
@@ -152,19 +158,19 @@ test "ymui toast_host: placement overrides stack separately but use one queue" {
         });
         const start = try probe.frame(100);
         try equal(130, start.wake_at_ms.?);
-        const newest: metrics.Rect = .{ .x = 60, .y = 16, .width = 380, .height = 36 };
+        const newest: metrics.Rect = .{ .x = 60, .y = 24, .width = 380, .height = 36 };
         try equal(newest, try probe.box("toast"));
         try expect_card(&probe, newest, "success");
         var older = newest;
         older.y += 44;
         try expect_card(&probe, older, "warning");
         var base = newest;
-        base.x = 104;
-        base.y = 188;
+        base.x = 96;
+        base.y = 180;
         try expect_card(&probe, base, "border_focus");
         probe.model.options.placement = .bottom_left;
         _ = try probe.frame(110);
-        base.x = 16;
+        base.x = 24;
         try expect_card(&probe, base, "border_focus");
         try equal(newest, try probe.box("toast"));
         try probe.ui.press_key(.escape, .{});
