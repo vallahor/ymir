@@ -102,6 +102,7 @@ pub fn lua_string(w: *Writer, text: []const u8) Writer.Error!void {
         } else if (c < ' ' or c == 127) {
             try w.print("\\{d:0>3}", .{c});
         } else if (std.mem.startsWith(u8, text[i..], "\u{2028}") or std.mem.startsWith(u8, text[i..], "\u{2029}")) {
+            assert(i + 2 < text.len);
             try w.print("\\{d:0>3}\\{d:0>3}\\{d:0>3}", .{ text[i], text[i + 1], text[i + 2] });
             i += 2;
         } else {
@@ -316,6 +317,7 @@ fn common_dir(arena: Allocator, groups: []const Group) Allocator.Error![]const u
         common = common[0..n];
     }
     const cut = std.mem.findScalarLast(u8, common, '/') orelse return "";
+    assert(cut < common.len);
     return common[0 .. cut + 1];
 }
 

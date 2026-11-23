@@ -3,6 +3,7 @@
 //! helper. The rules read the error message and the script; "" when no rule matches.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const helpers = @import("helpers.zig");
 const lua_lib = @import("../lua/lib.zig");
@@ -381,11 +382,13 @@ pub fn edit_distance(a: []const u8, b: []const u8) usize {
         }
         @memcpy(prev[0 .. b.len + 1], cur[0 .. b.len + 1]);
     }
+    assert(prev[b.len] <= @max(a.len, b.len));
     return prev[b.len];
 }
 
 /// The 1-based line of byte `at`.
 pub fn line_at(s: []const u8, at: usize) u32 {
+    assert(at <= s.len);
     return @intCast(std.mem.count(u8, s[0..at], "\n") + 1);
 }
 
@@ -410,6 +413,7 @@ fn syntax_line(code: []const u8, msg: []const u8) ?NamedLine {
 
 /// The index after a Lua string or comment that starts at `i`; `i` when none starts there.
 pub fn lua_skip(code: []const u8, i: usize) usize {
+    assert(i < code.len);
     if (std.mem.startsWith(u8, code[i..], "--")) {
         if (i + 2 < code.len and code[i + 2] == '[') {
             const e = long_end(code, i + 2);
@@ -460,6 +464,7 @@ pub fn open_bracket(code: []const u8, msg: []const u8) ?Open {
         while (k < named.n) : (k += 1) start = (std.mem.findScalarPos(u8, code, start, '\n') orelse return null) + 1;
         upto = start + (std.mem.find(u8, named.text, token) orelse return null);
     }
+    assert(upto <= code.len);
     // The open brackets at `upto`: the depth, then the last opener at that depth stays open.
     var depth: usize = 0;
     var i: usize = 0;
@@ -496,6 +501,8 @@ pub fn open_bracket(code: []const u8, msg: []const u8) ?Open {
         }
         i += 1;
     }
+    // the second walk meets the depth of the first walk
+    assert(code[last] == '{' or code[last] == '(');
     var b = last;
     while (b > 0 and is_name_byte(code[b - 1])) b -= 1;
     return .{ .bracket = code[last], .at = last, .before = code[b..last] };
@@ -680,6 +687,7 @@ pub fn error_excerpt(arena: Allocator, code: []const u8, open: u32, line: u32) A
 
 fn quote(out: *std.ArrayList(u8), arena: Allocator, mark: []const u8, n: u32, text: []const u8) Allocator.Error!void {
     if (text.len <= EXCERPT_LINE_MAX) return out.print(arena, "\n{s}{d:>4} | {s}", .{ mark, n, text });
+    assert(text.len > EXCERPT_LINE_MAX);
     var cut: usize = EXCERPT_LINE_MAX;
     // not inside a UTF-8 sequence
     while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;

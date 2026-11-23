@@ -6,6 +6,7 @@
 //! in project.db's kv. A missing mark (or another planner.db) means a full scan.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const search = @import("search.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -317,6 +318,7 @@ fn task_line(task: []const u8) []const u8 {
     if (line.len <= TASK_TITLE_MAX) return line;
     var end: usize = TASK_TITLE_MAX;
     while (end > 0 and (line[end] & 0xc0) == 0x80) end -= 1;
+    assert(end <= TASK_TITLE_MAX);
     return line[0..end];
 }
 

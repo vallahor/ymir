@@ -138,6 +138,7 @@ pub fn mm_call(ev: *Eval, h: Value, args: []const Value) Error![]const Value {
     @memcpy(copy, args);
     const t = try call_target(ev, h, copy) orelse
         return eval.rt_errorf(ev, eval.current_line(ev), "attempt to call a {s} value", .{value.type_name(h)});
+    assert(t.args.len >= args.len);
     ev.lua_call = true;
     return eval.call_function(ev, t.f, t.args);
 }
@@ -227,6 +228,7 @@ pub fn eq_values(ev: *Eval, a: Value, b: Value) Error!bool {
 /// The text of a text-tagged table: t[text_key] (nil gives "", another value its
 /// tostring), as a string value.
 fn text_of(ev: *Eval, t: TableId) Error!Value {
+    assert(ev.o.tables.items(.meta)[@backingInt(t)] == .text);
     const key = ev.o.tables.items(.text_key)[@backingInt(t)];
     const s = if (key.n > 0)
         value.raw_get(&ev.o, t, value.str_value(key))
@@ -287,8 +289,10 @@ fn meta_of_tag(ev: *Eval, m: value.Meta) Error!Value {
         .none => return NIL,
         else => {},
     }
+    assert(m != .none);
     const slot = &ev.tag_mts[@backingInt(m)];
     if (slot.* == .none) slot.* = try value.new_table(&ev.o, ev.arena, 0, .none);
+    assert(slot.* != .none);
     return value.table_value(slot.*);
 }
 
@@ -337,10 +341,12 @@ pub fn set_metatable(ev: *Eval, t: TableId, mt: TableId) void {
     for (ev.tag_mts, 0..) |tag_mt, m| {
         if (m != 0 and tag_mt == mt) {
             ev.o.tables.items(.meta)[ti] = @fromBackingInt(@as(u8, @intCast(m)));
+            assert(ev.o.tables.items(.mt)[ti] == .none);
             return;
         }
     }
     ev.o.tables.items(.mt)[ti] = mt;
+    assert(ev.o.tables.items(.meta)[ti] == .none);
 }
 
 /// The string metatable, as lstrlib.c makes it: __index is the string library. Sets
@@ -350,6 +356,7 @@ pub fn string_metatable(ev: *Eval, string_lib: TableId) Error!void {
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", value.table_value(string_lib));
     ev.string_mt = mt;
     ev.string_index = @intCast(value.hash_find(&ev.o, mt, try value.str_copy(&ev.o, ev.arena, "__index")).?);
+    assert(string_mt_index(ev).kind == .table);
 }
 
 /// The string metatable's __index value.

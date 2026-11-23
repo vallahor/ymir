@@ -180,6 +180,7 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
         if (base.len == 0 or base[0] == '.') continue;
         const dot = std.mem.findScalarLast(u8, base, '.') orelse continue;
         const extension = base[dot..];
+        assert(extension[0] == '.');
         if (extension.len > EXTENSION_MAX) continue;
         const language = language_of(base) orelse continue;
         if (!is_code(language)) continue;
@@ -196,6 +197,8 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
             try counts.append(arena, .{ .extension = try arena.dupe(u8, lower), .language = language, .files = 1 });
         }
     }
+    assert(counts.items.len <= TYPES_MAX);
+    assert(total <= files);
     var out: std.ArrayList(FileType) = .empty;
     for (counts.items) |count| {
         if (count.files * 100 < total * SHARE_MIN_PERCENT) continue;
@@ -222,6 +225,7 @@ pub fn section(arena: Allocator, types: []const FileType, probe: Probe) Allocato
         if (covered.items.len > 0) try out.print(arena, comptime tool.line(), .{covered.items});
     }
     if (out.items.len == 0) return "";
+    assert(out.items[out.items.len - 1] == '\n');
     return std.mem.concat(arena, u8, &.{ OPEN, out.items, CLOSE });
 }
 
@@ -267,6 +271,7 @@ pub const Block = struct {
         try block.sent.appendSlice(gpa, block.now.items);
         block.known.clearRetainingCapacity();
         try block.known.appendSlice(gpa, block.now.items);
+        assert(std.mem.eql(u8, block.sent.items, block.known.items));
     }
 
     /// The notice for a block the model does not know yet, in `arena`; null: none. `sent` is the
@@ -277,6 +282,7 @@ pub const Block = struct {
         block.known.clearRetainingCapacity();
         try block.known.appendSlice(gpa, block.now.items);
         const now = block.now.items;
+        assert(std.mem.eql(u8, block.known.items, now));
         if (now.len == 0) return NOTICE_NONE;
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, NOTICE);

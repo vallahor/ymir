@@ -11,6 +11,7 @@
 //! field the count of failures is the failed count.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const engine = @import("../lua/engine.zig");
 const lua_host = @import("../lua/host.zig");
@@ -74,6 +75,7 @@ pub fn format_names(arena: Allocator, parsers: []const checks_config.Parser) All
         if (!known) try extra.append(arena, parser.name);
     }
     std.mem.sort([]const u8, extra.items, {}, less_than);
+    assert(extra.items.len >= 5);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "tap, junit, lines, headless");
     for (extra.items) |name| try out.print(arena, ", {s}", .{name});
@@ -119,6 +121,7 @@ fn run_parser(arena: Allocator, parser: checks_config.Parser, text: []const u8, 
     if (end == .done) {
         if (run.report) |report| return report;
     }
+    if (end == .done) assert(run.report == null);
     if (end == .exited) why = "the Lua chunk failed";
     var report = try test_report.parse(arena, .lines, text);
     var failures: std.ArrayList(Failure) = .empty;
@@ -219,6 +222,8 @@ fn take(ev: *Eval, results: []const Value) Error!void {
             .after_crash = flag(ev, row, "after_crash"),
         });
     }
+    assert(failures.items.len <= test_report.FAILURES_MAX);
+    assert(leaks.items.len <= test_report.FAILURES_MAX);
     report.failures = failures.items;
     report.leaks = leaks.items;
     report.failed = if (value.raw_get_str(&ev.o, t, "failed").kind != .nil) count(ev, t, "failed") else @intCast(failures.items.len);
@@ -258,6 +263,7 @@ fn list(ev: *Eval, t: TableId, key: []const u8) List {
     while (n < test_report.FAILURES_MAX) : (n += 1) {
         if (value.raw_get(&ev.o, v.u.t, value.int_value(@intCast(n + 1))).kind == .nil) break;
     }
+    assert(n <= test_report.FAILURES_MAX);
     return .{ .t = v.u.t, .len = n };
 }
 
@@ -412,6 +418,7 @@ fn leading(s: []const u8) struct { i64, usize } {
     var k: usize = 0;
     while (k < s.len and std.ascii.isDigit(s[k])) k += 1;
     if (k == 0) return .{ 0, 0 };
+    assert(k <= s.len);
     return .{ std.fmt.parseInt(i64, s[0..k], 10) catch 0, k };
 }
 
@@ -445,6 +452,7 @@ fn lua_loc_of(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     out[0], out[1], out[2], out[3] = .{ try new_string(ev, ""), value.int_value(0), value.int_value(0), value.FALSE };
     const colon = std.mem.findScalar(u8, t, ':') orelse return out;
     if (colon == 0) return out;
+    assert(colon < t.len);
     const line, const k = leading(t[colon + 1 ..]);
     if (k == 0) return out;
     const rest = t[colon + 1 + k ..];

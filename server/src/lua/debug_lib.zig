@@ -89,6 +89,8 @@ fn visible(ev: *Eval, cs: *const CallStack) Error![]const u32 {
         out[n] = @intCast(i);
         n += 1;
     }
+    // the top frame made no tail call yet: it is always visible
+    if (tail.len > 0) assert(n > 0);
     return out[0..n];
 }
 
@@ -97,7 +99,9 @@ fn visible(ev: *Eval, cs: *const CallStack) Error![]const u32 {
 fn level_frame(view: View, level: i64) ?usize {
     const n: i64 = @intCast(view.frames.len);
     if (level < 1 or level > n) return null;
-    return @intCast(n - level);
+    const at: usize = @intCast(n - level);
+    assert(at < view.frames.len);
+    return at;
 }
 
 fn frame_line(cs: *const CallStack, k: u32) i32 {
@@ -141,6 +145,7 @@ const CallName = struct { name: []const u8 = "", what: []const u8 = "" };
 
 /// The name the call gave the function of view.frames[at] (getfuncname), or none.
 fn call_name(ev: *const Eval, view: View, at: usize) CallName {
+    assert(at < view.frames.len);
     const s = view.cs.frames.slice();
     const k = view.frames[at];
     const site = s.items(.site)[k];
@@ -190,6 +195,7 @@ fn lib_traceback(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
     } else if (level == 0) {
         try lines.append(ev.arena, "[C]: in function 'debug.traceback'");
     }
+    assert(top < n);
     var i = top;
     while (i >= 0) : (i -= 1) {
         const at: usize = @intCast(i);
@@ -350,6 +356,7 @@ fn lib_getlocal(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (n < 0) {
         const nva = s.items(.nvarargs)[k];
         if (n < -@as(i64, nva)) return lib.ret1(ev, NIL);
+        assert(-n - 1 < @as(i64, nva));
         const slot = base + s.items(.nslots)[k] + @as(u32, @intCast(-n - 1));
         const name = try value.str_copy(&ev.o, ev.arena, "(vararg)");
         return lib.ret2(ev, name, view.cs.slots.items[slot]);
