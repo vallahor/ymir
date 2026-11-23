@@ -147,7 +147,13 @@ test "settings shortcut: Command comma toggles the page unless a card owns the k
     try testing.expect(screen.ctx.find_tag("card_body") != null);
     try testing.expect(screen.ctx.find_tag("settings_window") == null);
     try testing.expectEqual(Intent.none, screen.app.take_intent());
-    try screen.t.type_char('y');
+    for (screen.ctx.commands.items) |item| {
+        if (item.kind != .text) continue;
+        const label = screen.ctx.event_text(item.kind.text.text);
+        if (!std.mem.eql(u8, label, "y  Allow once")) continue;
+        try screen.t.click(item.box.center());
+        break;
+    } else return error.DecisionNotVisible;
     try screen.settle();
     try testing.expectEqual(Intent{ .respond = .{ .decision = .once } }, screen.app.take_intent());
 }
