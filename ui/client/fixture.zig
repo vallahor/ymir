@@ -6,11 +6,17 @@
 //! `YMIR_STATE_DIR=ROOT` finds it as it finds the host of a machine.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const test_options = @import("test_options");
 const discover = @import("discover.zig");
 
 pub const TIMEOUT_MS: u32 = 20_000;
 const PATH_BYTES_MAX = 96;
+/// The test harness of the server's lifeline (server/src/platform/lifeline.zig): a host, its
+/// runners and a host that ymir-tui starts end when the test process is gone, also when the
+/// test process was killed and ran no teardown.
+pub const HARNESS_ENV = "YMIR_PROC_HARNESS";
+const STOP_POLL_MS = 10;
 
 /// A private root with a HOME and a project, the fake provider and a host.
 pub const Fixture = struct {
@@ -54,11 +60,21 @@ pub const Fixture = struct {
             base, std.mem.readInt(u32, &random, .little),
         });
         fixture.root_len = root_path.len;
+        errdefer fixture.stop(io);
         const cwd = std.Io.Dir.cwd();
         var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        // The root's .git ends the project walk of every folder in the fixture: a fixture
+        // under a git checkout never takes the checkout (and its .ymir/local) as its project.
+        try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/.git", .{root_path}));
         try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/h", .{root_path}));
         try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/p/.git", .{root_path}));
         fixture.project_len = (try std.mem.print(&fixture.project_buffer, "{s}/p", .{root_path})).len;
+        const home = try std.mem.print(&path_buffer, "{s}/h", .{root_path});
+        if (!std.mem.eql(u8, project_root_of(io, home), root_path)) return error.FixtureNotBounded;
+        const project_path = fixture.project();
+        if (!std.mem.eql(u8, project_root_of(io, project_path), project_path)) {
+            return error.FixtureNotBounded;
+        }
 
         var fake_argv: [8][]const u8 = undefined;
         fake_argv[0] = server;
@@ -82,6 +98,8 @@ pub const Fixture = struct {
         try environ_map.put("YMIR_PROVIDER_FAKE_URL", fixture.url_buffer[0..url.len]);
         try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
         try environ_map.put("YMIR_MODEL", "fake/m");
+        var pid_buffer: [24]u8 = undefined;
+        try environ_map.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{self_pid()}));
         if (fixture.capture_body) {
             const path = try std.mem.print(&path_buffer, "{s}/" ++ BODY_FILE, .{root_path});
             try environ_map.put("YMIR_CALL_BODY", path);
@@ -97,15 +115,68 @@ pub const Fixture = struct {
         });
     }
 
+    /// Ends the host, its runners and the fake provider, and removes the root. A second call
+    /// does nothing.
     pub fn stop(fixture: *Fixture, io: std.Io) void {
-        if (fixture.host) |*host| {
-            const term = host.stop(io) catch |err| switch (err) {
-                error.AccessDenied, error.Canceled, error.Unexpected => std.process.Child.Term{ .unknown = 0 },
-            };
-            if (!term.success()) std.log.warn("client test: the host ended: {f}", .{term});
-        }
+        if (fixture.host) |*host| end_host(host, io);
+        fixture.host = null;
         if (fixture.fake) |*fake| fake.kill(io);
+        fixture.fake = null;
         if (fixture.root_len > 0) std.Io.Dir.cwd().deleteTree(io, fixture.root()) catch |err|
             std.log.warn("client test: {s} stays: {t}", .{ fixture.root(), err });
+        fixture.root_len = 0;
     }
 };
+
+/// The pid of the test process, for `HARNESS_ENV`.
+pub fn self_pid() i64 {
+    return switch (builtin.os.tag) {
+        .linux => std.os.linux.getpid(),
+        .windows => 0,
+        else => std.c.getpid(),
+    };
+}
+
+/// The project root the host takes for `folder` (`project_root` in
+/// server/src/platform/paths.zig): the first folder at or above it with a `.git` entry; with
+/// none, `folder` itself.
+fn project_root_of(io: std.Io, folder: []const u8) []const u8 {
+    var at: []const u8 = folder;
+    var git_buffer: [PATH_BYTES_MAX + 8]u8 = undefined;
+    while (true) {
+        const git = std.mem.print(&git_buffer, "{s}/.git", .{at}) catch return folder;
+        if (std.Io.Dir.cwd().access(io, git, .{})) {
+            return at;
+        } else |_| {}
+        at = std.fs.path.dirname(at) orelse return folder;
+    }
+}
+
+/// SIGTERM ends the host and its runners, which are in its process group. A host that has not
+/// ended after `TIMEOUT_MS` gets SIGKILL to its group, so its stop never holds the test; what
+/// stays in the group after the host's end gets SIGKILL too.
+fn end_host(host: *discover.Host, io: std.Io) void {
+    if (builtin.os.tag == .windows) return host.child.kill(io);
+    const pid = host.child.id orelse return;
+    var ended: std.atomic.Value(bool) = .init(false);
+    const watchdog = std.Thread.spawn(.{}, kill_late, .{ io, pid, &ended }) catch |err| blk: {
+        std.log.warn("client test: no stop watchdog: {t}", .{err});
+        break :blk null;
+    };
+    const term = host.stop(io) catch |err| switch (err) {
+        error.AccessDenied, error.Canceled, error.Unexpected => std.process.Child.Term{ .unknown = 0 },
+    };
+    ended.store(true, .release);
+    if (watchdog) |thread| thread.join();
+    if (!term.success()) std.log.warn("client test: the host ended: {f}", .{term});
+    std.posix.kill(-pid, .KILL) catch {};
+}
+
+fn kill_late(io: std.Io, pid: std.posix.pid_t, ended: *const std.atomic.Value(bool)) void {
+    for (0..TIMEOUT_MS / STOP_POLL_MS) |_| {
+        if (ended.load(.acquire)) return;
+        io.sleep(.fromMilliseconds(STOP_POLL_MS), .awake) catch return;
+    }
+    std.log.warn("client test: the host did not end in {d} ms: SIGKILL", .{TIMEOUT_MS});
+    std.posix.kill(-pid, .KILL) catch {};
+}

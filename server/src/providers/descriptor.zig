@@ -65,6 +65,8 @@ pub const Flags = struct {
 pub const Descriptor = struct {
     /// The `provider` part of `provider/model`.
     id: []const u8,
+    /// The name a client shows; empty: the id.
+    name: []const u8 = "",
     /// The endpoint base; the adapter appends its path.
     base_url: []const u8,
     auth: Auth,
@@ -81,6 +83,7 @@ const CHAT_FLAGS: Flags = .{ .effort_cache_safe = .unknown };
 pub const BUILT_IN = [_]Descriptor{
     .{
         .id = "anthropic",
+        .name = "Anthropic",
         .base_url = "https://api.anthropic.com/v1",
         .auth = .api_key_header,
         .wire = .anthropic,
@@ -96,6 +99,7 @@ pub const BUILT_IN = [_]Descriptor{
     },
     .{
         .id = "openai-chatgpt",
+        .name = "ChatGPT Subscription (direct API)",
         .base_url = "https://api.openai.com/v1",
         .auth = .subscription,
         .wire = .responses,
@@ -105,6 +109,7 @@ pub const BUILT_IN = [_]Descriptor{
     },
     .{
         .id = "openai",
+        .name = "OpenAI",
         .base_url = "https://api.openai.com/v1",
         .auth = .bearer,
         .wire = .chat,
@@ -112,29 +117,66 @@ pub const BUILT_IN = [_]Descriptor{
         .quirks = .{ .completion_tokens_field = true },
         .flags = .{ .effort_cache_safe = .yes },
     },
-    chat("openrouter", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", .{ .router_headers = true }),
-    chat("google", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", .{}),
-    chat("deepseek", "https://api.deepseek.com", "DEEPSEEK_API_KEY", .{ .images = .none }),
-    chat("mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", .{}),
-    chat("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", .{}),
-    chat("cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", .{}),
-    chat("fireworks", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", .{}),
-    chat("together", "https://api.together.xyz/v1", "TOGETHER_API_KEY", .{}),
-    chat("xai", "https://api.x.ai/v1", "XAI_API_KEY", .{}),
-    chat("nvidia", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", .{}),
-    chat("vercel-ai-gateway", "https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY", .{}),
-    chat("moonshotai", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", .{}),
-    glm("zai", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY"),
-    glm("zai-api", "https://api.z.ai/api/paas/v4", "ZAI_GENERAL_API_KEY"),
+    chat(
+        "openrouter",
+        "OpenRouter",
+        "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY",
+        .{ .router_headers = true },
+    ),
+    chat(
+        "google",
+        "Google AI Studio",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "GEMINI_API_KEY",
+        .{},
+    ),
+    chat(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com",
+        "DEEPSEEK_API_KEY",
+        .{ .images = .none },
+    ),
+    chat("mistral", "Mistral", "https://api.mistral.ai/v1", "MISTRAL_API_KEY", .{}),
+    chat("groq", "Groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY", .{}),
+    chat("cerebras", "Cerebras", "https://api.cerebras.ai/v1", "CEREBRAS_API_KEY", .{}),
+    chat(
+        "fireworks",
+        "Fireworks",
+        "https://api.fireworks.ai/inference/v1",
+        "FIREWORKS_API_KEY",
+        .{},
+    ),
+    chat("together", "Together AI", "https://api.together.xyz/v1", "TOGETHER_API_KEY", .{}),
+    chat("xai", "xAI", "https://api.x.ai/v1", "XAI_API_KEY", .{}),
+    chat("nvidia", "NVIDIA", "https://integrate.api.nvidia.com/v1", "NVIDIA_API_KEY", .{}),
+    chat(
+        "vercel-ai-gateway",
+        "Vercel AI Gateway",
+        "https://ai-gateway.vercel.sh/v1",
+        "AI_GATEWAY_API_KEY",
+        .{},
+    ),
+    chat("moonshotai", "Moonshot", "https://api.moonshot.ai/v1", "MOONSHOT_API_KEY", .{}),
+    glm("zai", "Z.ai Coding Plan", "https://api.z.ai/api/coding/paas/v4", "ZAI_API_KEY"),
+    glm("zai-api", "Z.ai API", "https://api.z.ai/api/paas/v4", "ZAI_GENERAL_API_KEY"),
 };
 
-fn chat(id: []const u8, base_url: []const u8, key_env: []const u8, quirks: Quirks) Descriptor {
-    return .{ .id = id, .base_url = base_url, .auth = .bearer, .wire = .chat, .key_env = key_env, .quirks = quirks, .flags = CHAT_FLAGS };
+fn chat(
+    id: []const u8,
+    name: []const u8,
+    base_url: []const u8,
+    key_env: []const u8,
+    quirks: Quirks,
+) Descriptor {
+    return .{ .id = id, .name = name, .base_url = base_url, .auth = .bearer, .wire = .chat, .key_env = key_env, .quirks = quirks, .flags = CHAT_FLAGS };
 }
 
-fn glm(id: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {
+fn glm(id: []const u8, name: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {
     return .{
         .id = id,
+        .name = name,
         .base_url = base_url,
         .auth = .bearer,
         .wire = .chat,
@@ -142,6 +184,37 @@ fn glm(id: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {
         .quirks = .{ .glm = true, .images = .glm_vision },
         .flags = .{ .effort_levels = false, .thinking_in_history = true, .effort_cache_safe = .not_applicable },
     };
+}
+
+/// A published model of a built-in provider.
+pub const Listed = struct {
+    /// The `id` of a built-in descriptor.
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8,
+    window: u32,
+};
+
+/// The published models of the built-in providers. `model/list` shows them also when the key
+/// is not set, so that a client can offer them and lead to the key. Not an entitlement check:
+/// the provider checks access at the first request.
+pub const CATALOG = [_]Listed{
+    listed("anthropic", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
+    listed("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
+    listed("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
+    listed("anthropic", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
+    listed("anthropic", "claude-opus-4-7", "Claude Opus 4.7", 1_000_000),
+    listed("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000),
+    listed("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
+    listed("openai-chatgpt", "gpt-5", "GPT-5 (ChatGPT)", 272_000),
+    listed("openai", "gpt-5", "GPT-5", 272_000),
+    listed("openai", "gpt-5-codex", "GPT-5 Codex", 272_000),
+    listed("zai", "glm-5.3", "GLM 5.3", 1_000_000),
+    listed("zai-api", "glm-5.3", "GLM 5.3", 1_000_000),
+};
+
+fn listed(provider: []const u8, id: []const u8, name: []const u8, window: u32) Listed {
+    return .{ .provider = provider, .id = id, .name = name, .window = window };
 }
 
 /// The built-in descriptor with this id.
@@ -203,6 +276,14 @@ test "providers descriptor: built-ins are valid and unique" {
     for (BUILT_IN) |descriptor| if (descriptor.flags.keepwarm) try testing.expectEqual(Wire.anthropic, descriptor.wire);
     try testing.expect(find("claude-subscription") == null);
     try testing.expect(find("openai-codex") == null);
+}
+
+test "providers descriptor: each catalog model names a built-in provider" {
+    for (CATALOG) |model| {
+        try std.testing.expect(find(model.provider) != null);
+        try std.testing.expect(model.id.len > 0);
+        try std.testing.expect(model.window > 0);
+    }
 }
 
 test "providers descriptor: the JSON form" {

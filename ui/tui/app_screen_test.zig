@@ -78,7 +78,19 @@ const Tui = struct {
         else
             null;
         const argv = [_:null]?[*:0]const u8{ program.ptr, folder_z };
-        const envp = [_:null]?[*:0]const u8{ home.ptr, state.ptr, "PATH=/usr/bin:/bin", "TERM=xterm-256color" };
+        // A host that ymir-tui starts ends with the test process too.
+        var harness_buffer: [64]u8 = undefined;
+        const harness = try std.mem.printSentinel(&harness_buffer, "{s}={d}", .{
+            ymir_client.fixture.HARNESS_ENV,
+            ymir_client.fixture.self_pid(),
+        }, 0);
+        const envp = [_:null]?[*:0]const u8{
+            home.ptr,
+            state.ptr,
+            harness.ptr,
+            "PATH=/usr/bin:/bin",
+            "TERM=xterm-256color",
+        };
         const terminal = pty.path();
         const pid = c.fork();
         if (pid < 0) return error.ForkFailed;
@@ -750,6 +762,11 @@ test "tui app: a folder the host refuses gives notices and the app goes on; a mi
     // The home folder is no project: each refused call is one notice line, not an end.
     var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const home = try std.mem.print(&home_buffer, "{s}/h", .{fixture.root()});
+    // A .git of its own makes the home its own project root, also when the fixture lies in a
+    // git worktree: the host then sees the home itself and refuses it.
+    var git_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const git = try std.mem.print(&git_buffer, "{s}/.git", .{home});
+    try std.Io.Dir.cwd().createDirPath(io, git);
     var refused: Side = .{};
     try refused.start(&fixture, home);
     defer refused.stop();

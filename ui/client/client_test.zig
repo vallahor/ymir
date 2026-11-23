@@ -229,6 +229,48 @@ test "client: a real host: after a link loss the client subscribes after its las
     try expect_answered(&timeline);
 }
 
+test "fixture: stop ends the host, its runners and the fake provider during a turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "t ", "--deltas", "400", "--delay", "50" });
+
+    var client: Client = try .init(gpa, io, .{ .name = "client-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const host_pid: std.posix.pid_t = @intCast(hello.server_info.pid);
+    try testing.expectEqual(fixture.host.?.child.id.?, host_pid);
+    const fake_pid = fixture.fake.?.id.?;
+    const session = (try client.call(arena, .@"session/create", .{ .root = fixture.project() })).session.id;
+    var timeline: timeline_module.Timeline = .init(gpa);
+    defer timeline.deinit();
+    _ = try client.subscribe(arena, .{ .session = session, .snapshot = .none });
+    _ = try client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = "hello" } });
+    // Deltas come: a runner runs the turn, in the host's process group.
+    var seen: TurnSeen = .{};
+    try seen.read(&client, arena, &timeline, 2);
+    try testing.expectEqual(null, seen.status);
+
+    fixture.stop(io);
+    const probe: std.posix.SIG = @fromBackingInt(@intCast(0));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(host_pid, probe));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(fake_pid, probe));
+    // Nothing of the host's group stays: a killed runner leaves when its new parent reaps it.
+    for (0..POLLS_MAX) |_| {
+        std.posix.kill(-host_pid, probe) catch |err| switch (err) {
+            error.ProcessNotFound => break,
+            else => return err,
+        };
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.GroupStays;
+}
+
 test "client: poll_message never waits, keeps a partial line, skips a reply, and ends with Closed" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

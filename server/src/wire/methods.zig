@@ -140,6 +140,9 @@ pub const table = [_]Method{
     // The project's languages and their grammars; the user's install of pinned grammars.
     entry("x-ymir/grammars/status", .view, .client, experimental, .runner),
     entry("x-ymir/grammars/install", .drive, .client, experimental, .runner),
+    // The built-in providers with their key state; a key set or removed in ymir's env file.
+    entry("x-ymir/providers/list", .view, .client, experimental, .runner),
+    entry("x-ymir/providers/key", .admin, .client, experimental, .runner),
 };
 
 /// A method of `table`: the tag is the method name and the value is its position in `table`.
@@ -194,7 +197,7 @@ comptime {
 
 test "methods: table lookups and the advertised list" {
     const testing = std.testing;
-    try testing.expectEqual(@as(usize, 81), table.len);
+    try testing.expectEqual(@as(usize, 83), table.len);
     const start = get(find("turn/start").?);
     try testing.expectEqual(Served.runner, start.served);
     try testing.expect(start.flags.mutating);
@@ -207,7 +210,7 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.runner, get(find("x-ymir/settings/reload").?).served);
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
-    try testing.expectEqual(@as(usize, 51), advertised.len);
+    try testing.expectEqual(@as(usize, 53), advertised.len);
     try testing.expectEqual(Served.runner, get(find("settings/schema").?).served);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);
@@ -228,6 +231,9 @@ test "methods: table lookups and the advertised list" {
     try testing.expect(install.flags.experimental);
     try testing.expectEqual(Served.runner, install.served);
     try testing.expectEqual(Level.drive, get(find("x-ymir/backlog/answer").?).level);
+    // A key goes to the user's env file: admin, as a global settings write.
+    try testing.expectEqual(Level.view, get(find("x-ymir/providers/list").?).level);
+    try testing.expectEqual(Level.admin, get(find("x-ymir/providers/key").?).level);
     try testing.expect(find("backlog/list") == null);
     const undo = get(find("files/undo").?);
     try testing.expectEqual(Level.drive, undo.level);

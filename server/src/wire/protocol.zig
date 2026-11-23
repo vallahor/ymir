@@ -1140,6 +1140,33 @@ pub const XGrammarsStatusResult = struct {
     truncated: bool,
 };
 
+/// Where a provider's key comes from: none, the shell's environment, or ymir's env file.
+pub const XKeySource = enum { none, shell, file };
+
+pub const XProvider = struct {
+    /// The `provider` part of `provider/model`.
+    id: []const u8,
+    name: []const u8,
+    /// The variable of its key.
+    key_env: []const u8,
+    key: XKeySource,
+};
+
+pub const XProvidersResult = struct {
+    /// The built-in providers, in their table order.
+    providers: []const XProvider,
+    /// The path of ymir's env file, where a key that a client sets goes.
+    env_file: []const u8,
+};
+
+pub const XProviderKeyParams = struct {
+    session: []const u8,
+    /// A built-in provider id.
+    provider: []const u8,
+    /// The key; null removes the key of ymir's env file.
+    key: ?[]const u8 = null,
+};
+
 pub const XGrammarsInstallParams = struct {
     session: []const u8,
     /// Pinned grammar ids; at most one of each.
@@ -1743,6 +1770,8 @@ pub const method_types = [_]MethodTypes{
     types("x-ymir/symbols/find", XSymbolsFindParams, XSymbolsFindResult),
     types("x-ymir/grammars/status", SessionParams, XGrammarsStatusResult),
     types("x-ymir/grammars/install", XGrammarsInstallParams, XGrammarsInstallResult),
+    types("x-ymir/providers/list", SessionParams, XProvidersResult),
+    types("x-ymir/providers/key", XProviderKeyParams, XProvidersResult),
 };
 
 comptime {
