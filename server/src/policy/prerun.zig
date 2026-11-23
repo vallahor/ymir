@@ -56,6 +56,7 @@ pub fn literal_calls_from(arena: std.mem.Allocator, ast: *const Ast, first: u32)
         if (ast.nodes.items(.kind)[args[0]] != .table) continue;
         var json: std.Io.Writer.Allocating = .init(arena);
         const literal = write_literal(ast, &json.writer, args[0], 0) catch |err| switch (err) {
+            error.LiteralDepthLimit => continue,
             error.WriteFailed => return error.OutOfMemory,
         };
         if (!literal) continue;
@@ -81,9 +82,12 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     }
 }
 
+const LiteralError = std.Io.Writer.Error || error{LiteralDepthLimit};
+
 /// Writes the literal value at `id` as JSON; false: it is not a literal.
-fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) std.Io.Writer.Error!bool {
-    if (depth > TABLE_DEPTH_MAX) return false;
+fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) LiteralError!bool {
+    // At most ten frames of scalar and slice locals fit on the normal thread stack.
+    if (depth > TABLE_DEPTH_MAX) return error.LiteralDepthLimit;
     const node = ast.full(id);
     switch (node.kind) {
         .string => try codec.write_string(w, ast.str_text(@intCast(node.v))),
@@ -312,6 +316,23 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     defer open.deinit();
     const opened = try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, "c1");
     try testing.expectEqualStrings("", opened.text);
+}
+
+test "policy_prerun: keep the literal table depth boundary" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source = comptime source: {
+        var table: []const u8 = "1";
+        for (0..TABLE_DEPTH_MAX) |_| table = "{" ++ table ++ "}";
+        break :source "tools.read" ++ table ++ "; tools.read{" ++ table ++ "}";
+    };
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(1, calls.len);
+    try testing.expectEqualStrings("read", calls[0].name);
 }
 
 test "policy_prerun: one audit row per refused call" {
