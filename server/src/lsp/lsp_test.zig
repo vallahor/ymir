@@ -619,6 +619,22 @@ test "lsp tool D27: both outlines prove that the declaration moved" {
     try fixture.expect_tool_text(args, "repaired.zig:2:4: fn alpha() {\n      beta(alpha)\n    }");
 }
 
+test "lsp tool D27: a failed outline keeps the server position with a warning" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.use_cached_definition_server();
+    try fixture.write("ws/broken_outline.zig", SOURCE);
+    const args =
+        \\{"action":"definition","path":"broken_outline.zig","symbol":"alpha"}
+    ;
+    const first = try fixture.call(args);
+    try testing.expect(!first.failed);
+    try fixture.write("ws/broken_outline.zig", "fn alpha() void {\n  beta(alpha)\n}\n");
+    try fixture.expect_tool_text(args, "broken_outline.zig:1:4: fn alpha() void { (file changed; position may be stale)");
+}
+
 test "lsp tool D29: an unknown action names the allowed actions" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

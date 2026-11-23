@@ -1811,7 +1811,7 @@ const Rows = struct {
         requested_line: u32,
         session_index: usize,
         deadline: u64,
-    ) (Allocator.Error || Broken)!Answer {
+    ) Allocator.Error!Answer {
         assert(request.kind == .definition or request.kind == .references);
         const arena = rows.arena;
         var locations: std.ArrayList(Location) = .empty;
@@ -1835,6 +1835,8 @@ const Rows = struct {
             try write_reference_summary(arena, &out, locations.items, server);
         }
         const count = @min(locations.items.len, ROWS_MAX);
+        var outline_failed = false;
+        defer if (outline_failed) rows.client.drop(session_index);
         const body_budget: u32 = switch (locations.items.len) {
             1 => DEFINITION_BODY_LINES_MAX,
             2, 3 => SHARED_BODY_LINES_MAX,
@@ -1847,7 +1849,19 @@ const Rows = struct {
             const stale = if (references or !rows.client.sessions.items[session_index].repair_definitions)
                 false
             else
-                try rows.repair_definition(session_index, &location, file_index, request.symbol, deadline);
+                rows.repair_definition(
+                    session_index,
+                    &location,
+                    file_index,
+                    request.symbol,
+                    if (outline_failed) null else deadline,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Closed, error.Timeout, error.BadMessage => failed: {
+                        outline_failed = true;
+                        break :failed true;
+                    },
+                };
             const line = location.position.line + 1;
             const raw = if (file_index) |file| rows.files.items[file].line_at(line) else "";
             const text = source_line(raw);
@@ -1903,7 +1917,7 @@ const Rows = struct {
         location: *Location,
         file_index: ?usize,
         name: []const u8,
-        deadline: u64,
+        outline_deadline: ?u64,
     ) (Allocator.Error || Broken)!bool {
         const client = rows.client;
         const arena = rows.arena;
@@ -1913,6 +1927,7 @@ const Rows = struct {
             if (!std.mem.eql(u8, doc.uri, uri)) continue;
             const before = doc.definition_before orelse return false;
             const file = file_index orelse return true;
+            const deadline = outline_deadline orelse return true;
             if (name.len == 0 or before.symbols.len == 0 or before.source.len == 0) return true;
             const old = try parse(arena, before.symbols);
             const new = try client.definition_symbols(arena, session_index, uri, deadline);

@@ -33,6 +33,7 @@ pub fn main(init: std.process.Init) !u8 {
     var root_uri: std.ArrayList(u8) = .empty;
     defer root_uri.deinit(init.gpa);
     var definition_moved = false;
+    var outline_broken = false;
     var messages: u32 = 0;
     while (messages < MESSAGES_MAX) : (messages += 1) {
         var scratch: std.heap.ArenaAllocator = .init(init.gpa);
@@ -72,6 +73,7 @@ pub fn main(init: std.process.Init) !u8 {
             const uri = document.object.get("uri").?.string;
             const version = document.object.get("version").?.integer;
             if (std.mem.endsWith(u8, uri, "/repaired.zig")) definition_moved = version > 1;
+            if (std.mem.endsWith(u8, uri, "/broken_outline.zig")) outline_broken = version > 1;
             if (mode == .pull) continue;
             // A log line first: the client skips notifications it does not use.
             try send(arena, out, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\"," ++
@@ -102,6 +104,8 @@ pub fn main(init: std.process.Init) !u8 {
         const document = (params.object.get("textDocument") orelse .null);
         const uri = if (document == .object) document.object.get("uri").?.string else "";
         if (std.mem.eql(u8, method, "textDocument/definition") and std.mem.endsWith(u8, uri, "/blank_markup.fk")) return 4;
+        if (outline_broken and std.mem.eql(u8, method, "textDocument/documentSymbol") and
+            std.mem.endsWith(u8, uri, "/broken_outline.zig")) return 5;
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
             try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))
