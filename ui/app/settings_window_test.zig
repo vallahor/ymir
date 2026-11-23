@@ -82,6 +82,17 @@ const Screen = struct {
         return error.TagNotFound;
     }
 
+    fn text_rect(s: *const Screen, text: []const u8, bounds: ymui.metrics.Rect) !ymui.metrics.Rect {
+        for (s.ctx.commands.items) |command| {
+            if (command.kind != .text or !bounds.contains(command.box.center())) continue;
+            const span = command.kind.text.text;
+            const bytes = s.ctx.text.items[span.start..][0..span.len];
+            if (std.mem.eql(u8, text, bytes)) return command.box;
+        }
+        std.debug.print("no text {s} in {any}\n", .{ text, bounds });
+        return error.TextNotFound;
+    }
+
     fn on_screen(s: *const Screen, tag: []const u8) !void {
         const box = try s.rect(tag);
         errdefer std.debug.print("not on the screen: {s} {any}\n", .{ tag, box });
@@ -201,6 +212,77 @@ test "settings window: nav pages are inset round cards; icons and headings start
     try testing.expectEqual(general.x + 8, icon_x.?);
     try testing.expect(label_x.? > icon_x.? + 8);
     try testing.expectEqual(icon_x.?, heading_x.?);
+}
+
+test "settings window: search pixel geometry and slash shortcut" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        // Device density must not change the layout at a fixed logical size and UI scale.
+        s.renderer.frame_metrics = WIDE.with_density(density);
+        try s.settle();
+
+        const nav = try s.rect("settings_nav");
+        const field = try s.rect("settings_search");
+        const top = field.y - nav.y;
+        const left = field.x - nav.x;
+        const right = nav.x + nav.width - (field.x + field.width);
+        try testing.expectEqual(208, nav.width);
+        try testing.expectEqual(8, top);
+        try testing.expectEqual(top, left);
+        try testing.expectEqual(top, right);
+        try testing.expectEqual(32, field.height);
+        try testing.expectEqual((try s.rect("general")).x, field.x);
+
+        // Keep the command golden local to the field, not to the surrounding window.
+        const icon = try s.rect("settings_search_icon");
+        const placeholder = try s.text_rect("Search settings", field);
+        const hint = try s.rect("settings_search_hint");
+        const Rect = ymui.metrics.Rect;
+        const Point = ymui.metrics.Point;
+        try testing.expectEqual(Rect{
+            .x = field.x + 9,
+            .y = field.y + 10,
+            .width = 12,
+            .height = 12,
+        }, icon);
+        try testing.expectEqual(Rect{
+            .x = field.x + 30,
+            .y = field.y + 8,
+            .width = 120,
+            .height = 16,
+        }, placeholder);
+        try testing.expectEqual(Rect{
+            .x = field.x + 178,
+            .y = field.y + 8,
+            .width = 8,
+            .height = 16,
+        }, hint);
+        // Center the icon in its 14 px slot and all three commands on the field's centerline.
+        const center_y = field.center().y;
+        try testing.expectEqual(Point{ .x = field.x + 15, .y = center_y }, icon.center());
+        try testing.expectEqual(Point{ .x = field.x + 90, .y = center_y }, placeholder.center());
+        try testing.expectEqual(Point{ .x = field.x + 182, .y = center_y }, hint.center());
+        try testing.expect(s.shows("icon=search tag=settings_search_icon"));
+        try testing.expect(s.shows("\"/\" tag=settings_search_hint"));
+
+        try s.renderer.type_char('/');
+        try s.settle();
+        try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
+        try testing.expect(!s.has("settings_search_hint"));
+        try testing.expect(!s.has("settings_hits"));
+        try testing.expectEqual(placeholder, try s.text_rect("Search settings", field));
+
+        try s.renderer.write_text("model selection");
+        try s.settle();
+        const query = try s.text_rect("model selection", field);
+        try testing.expectEqual(placeholder.x, query.x);
+        try testing.expectEqual(center_y, query.center().y);
+        try testing.expect(s.has("settings_hit_selected"));
+        try testing.expect(!s.has("settings_search_hint"));
+        try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
+    }
 }
 
 test "settings window: a select pads its value 8 px and ends with a chevron 6 px in" {

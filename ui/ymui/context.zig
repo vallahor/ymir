@@ -1406,7 +1406,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             .flush_left = if (data.join == .flush_left) ctx.metrics.radius(.card) else 0,
         } },
         .border => .{ .border = .{
-            .color = theme.rgba(data.border_color),
+            .color = data.border_override orelse theme.rgba(data.border_color),
             .width = .{
                 .left = render.border.width.left,
                 .right = render.border.width.right,

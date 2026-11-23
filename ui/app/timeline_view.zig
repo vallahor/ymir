@@ -38,6 +38,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
+const Images = @import("Images.zig");
 const DiffView = @import("diff_view.zig").DiffView;
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
@@ -1647,7 +1648,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .work, .tool, .rule => .center,
                 else => .start,
             },
-            .fill = if (selected and !keeps_fill(line.kind)) .selection else fill_of(line.kind),
+            .fill = if (selected and !keeps_fill(line.kind))
+                .selection
+            else
+                fill_of(line.kind, cells),
         });
         try draw_line(
             view,
@@ -1826,7 +1830,7 @@ fn draw_fence(
     const card = try ymui.column_begin(ctx, @src(), .{
         .key = .{ .number = first },
         .tag = "markdown_fence",
-        .fill = .raised,
+        .fill = .code,
         .radius = .card,
         .width = .{ .fixed = width },
         .clip_x = true,
@@ -2109,9 +2113,10 @@ fn draw_grid(
     return stop - 1;
 }
 
-fn fill_of(kind: LineKind) ColorToken {
+fn fill_of(kind: LineKind, cells: bool) ColorToken {
     return switch (kind) {
-        .code, .language => .raised,
+        .code, .language => if (cells) .raised else .code,
+        .script, .output => if (cells) .none else .code,
         .diff_add => .diff_add,
         .diff_remove => .diff_remove,
         else => .none,
@@ -2261,7 +2266,7 @@ fn bubble(
         .width = .{ .fixed = width },
         .padding_x = .lg,
         .border = .thin,
-        .fill = .raised,
+        .fill = .bubble,
         .radius = .bubble,
         .tag = "user_bubble",
     });
@@ -2279,10 +2284,7 @@ fn bubble(
             line.start + line.piece_start,
             line.start + line.piece_end,
         );
-        try marks.label(ctx, @src(), piece_of(part_of(line, row), line), .{
-            .color = .strong,
-            .wrap = .none,
-        });
+        try bubble_text(ctx, marks, piece_of(part_of(line, row), line));
         ymui.row_end(ctx);
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
@@ -2312,6 +2314,45 @@ fn bubble(
     try icon_label(ctx, @src(), .copy);
     ymui.box_end(ctx);
     if (hit.fired()) try ctx.copy(copy_text(row));
+}
+
+const BUBBLE_INK: ymui.element.LabelOptions = .{ .color = .strong, .wrap = .none };
+
+/// Use the same chip surface for the wire's numbered image markers. Keep the marker's
+/// advance and original bytes for selection and copy.
+fn bubble_text(ctx: *Context, marks: Marks, text: []const u8) Error!void {
+    const prefix = "[Image #";
+    var start: u32 = 0;
+    var scan: u32 = 0;
+    for (0..text.len) |_| {
+        const open: u32 = @intCast(std.mem.findPos(u8, text, scan, prefix) orelse break);
+        const first = open + @as(u32, prefix.len);
+        scan = first;
+        var end = first;
+        var number: u16 = 0;
+        for (text[first..][0..@min(3, text.len - first)]) |char| {
+            if (!std.ascii.isDigit(char)) break;
+            number = number * 10 + (char - '0');
+            end += 1;
+        }
+        if (number == 0 or end == text.len or text[end] != ']') continue;
+        if (start < open) try marks.label(ctx, @src(), text[start..open], BUBBLE_INK);
+        const id = try ctx.make_id(@src(), .{ .number = open });
+        var name_buffer: [9]u8 = undefined;
+        const name = std.mem.print(&name_buffer, "Image {d}", .{number}) catch unreachable;
+        const advance = ctx.text_size(.ui, text[open .. end + 1]).width;
+        const name_width = ctx.text_size(.ui, name).width;
+        const lead = ctx.text_size(.ui, @import("mention.zig").TOK_PAD).width;
+        try Images.draw_chip(ctx, id, name, .{
+            .advance = advance,
+            .lead = @min(lead, @max(1, advance - name_width - ctx.metrics.line / 10)),
+            .ink = .strong,
+            .tag = "message_image_chip",
+        });
+        start = @intCast(end + 1);
+        scan = start;
+    }
+    if (start < text.len) try marks.label(ctx, @src(), text[start..], BUBBLE_INK);
 }
 
 fn draw_line(

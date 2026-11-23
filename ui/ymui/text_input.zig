@@ -318,6 +318,8 @@ pub const InputOptions = struct {
     /// The parent draws the border.
     embedded: bool = false,
     placeholder: []const u8 = "",
+    placeholder_focused: bool = false,
+    fill: ?command.ColorToken = null,
     disabled: bool = false,
     /// The value is not valid: the field shows the invalid look (a form field's error).
     invalid: bool = false,
@@ -342,13 +344,14 @@ pub const PasteHook = struct {
     function: *const fn (context: *anyopaque, pasted: []const u8) ?[]const u8,
 };
 
-/// During this call the owner formats a matched path for insertion at the current caret.
-/// Null refuses the drop. The supplied scratch never aliases the text being edited.
+/// Draws a complete token in place of the default chip when it returns true.
 pub const ChipHook = struct {
     context: *anyopaque,
-    draw: *const fn (*anyopaque, []const u8, Id) void,
+    draw: *const fn (*anyopaque, *Context, []const u8, Id, u32, metrics.LabelType) Error!bool,
 };
 
+/// During this call the owner formats a matched path for insertion at the current caret.
+/// Null refuses the drop. The supplied scratch never aliases the text being edited.
 pub const DropHook = struct {
     target_id: Id,
     context: *anyopaque,
@@ -516,12 +519,13 @@ pub fn text_input(
         if (buffer.len > 0 and !options.disabled) ctx.refresh(src);
     }
 
-    const resolved = element.resolve(ctx, .input, .xs, .{
+    var resolved = element.resolve(ctx, .input, .xs, .{
         .hover = hit.hovered,
         .focus = hit.focused,
         .disabled = options.disabled,
         .invalid = options.invalid,
     });
+    if (options.fill) |fill| resolved.look.fill = fill;
     const height = line_height * @as(f32, @floatFromInt(options.lines)) + padding * 2;
     const box: element.BoxOptions = .{
         .tag = options.tag,
@@ -540,7 +544,9 @@ pub fn text_input(
     } else {
         try element.styled_open(ctx, id, resolved, box);
     }
-    if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
+    if (buffer.len == 0 and options.placeholder.len > 0 and
+        (!hit.focused or (options.placeholder_focused and ctx.composition()[0].len == 0)))
+    {
         _ = try element.label(ctx, src, options.placeholder, .{
             .role = options.role,
             .type_style = options.type_style,
@@ -733,23 +739,22 @@ fn draw_part(
                 .wrap = .none,
             });
         }
-        const id = try element.box_begin(ctx, src, .{
-            .key = .{ .number = chip_start },
-            .tag = "chip",
-            .fill = .raised,
-        });
-        if (hook) |take| {
-            if (chip_start == chip.start and chip_end == chip.end) {
-                take.draw(take.context, text[chip_start..chip_end], id);
-            }
+        const token = text[chip_start..chip_end];
+        const id = try ctx.make_id(src, .{ .number = chip_start });
+        const drawn = if (hook) |take| drawn: {
+            if (chip_start != chip.start or chip_end != chip.end) break :drawn false;
+            break :drawn try take.draw(take.context, ctx, token, id, chip_start, kind);
+        } else false;
+        if (!drawn) {
+            try element.box_open(ctx, id, .{ .tag = "chip", .fill = .raised });
+            _ = try element.label(ctx, src, token, .{
+                .role = kind.role,
+                .type_style = kind.style,
+                .color = .accent,
+                .wrap = .none,
+            });
+            element.box_end(ctx);
         }
-        _ = try element.label(ctx, src, text[chip_start..chip_end], .{
-            .role = kind.role,
-            .type_style = kind.style,
-            .color = .accent,
-            .wrap = .none,
-        });
-        element.box_end(ctx);
         at = chip_end;
         chip = chips(text, chip.end) orelse break;
         if (chip.start >= end) break;

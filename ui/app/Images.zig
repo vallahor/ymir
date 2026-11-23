@@ -1,6 +1,7 @@
 //! Bounded storage for image chips shared by the editor, its undo steps and queued drafts.
 const Images = @This();
 const std = @import("std");
+const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
 const mention = @import("mention.zig");
 const markdown = @import("markdown.zig");
@@ -115,7 +116,14 @@ pub fn read_file(io: std.Io, gpa: Allocator, path: []const u8) Error![]u8 {
         };
 }
 
-const Chip = struct { source: ?[]const u8, data: []const u8, text: []const u8, caret: u32 };
+const Chip = struct {
+    source: ?[]const u8,
+    data: []const u8,
+    text: []const u8,
+    caret: u32,
+    ctx: ?*const ymui.Context = null,
+    width: f32 = 0,
+};
 
 /// `source` is the basename for a file, or null for an image pasted from the clipboard.
 /// The returned text is one atomic chip and its separating spaces.
@@ -134,8 +142,10 @@ pub fn insert(
     if (images.entries.len == STORAGE_COUNT_MAX or
         chip.data.len > STORAGE_BYTES_MAX - images.bytes.items.len) return error.StorageFull;
     var name_buffer: [mention.LABEL_BYTES_MAX - ID_BYTES]u8 = undefined;
-    const name = if (chip.source) |source| sanitize(&name_buffer, source) else std.mem.print(&name_buffer, "pasted-{d}.{t}", .{ images.pasted + 1, mime }) catch
+    const filename = if (chip.source) |source| sanitize(&name_buffer, source) else std.mem.print(&name_buffer, "pasted-{d}.{t}", .{ images.pasted + 1, mime }) catch
         unreachable; // The count never exceeds STORAGE_COUNT_MAX.
+    var short: [name_buffer.len]u8 = undefined;
+    const name = if (chip.ctx) |ctx| fit_name(ctx, filename, chip.width, &short) else filename;
     const id: ImageId = @fromBackingInt(@as(u16, @intCast(images.entries.len)));
     const lead = chip.caret > 0 and !std.ascii.isWhitespace(chip.text[chip.caret - 1]);
     const value = chip_text(scratch, .{ .lead = lead, .name = name, .id = id }) orelse
@@ -161,6 +171,27 @@ fn sanitize(buffer: []u8, name: []const u8) []const u8 {
     }
     if (std.mem.find(u8, kept, mention.TOK_END) != null) return "Image";
     return if (kept.len == 0) "Image" else buffer[0..kept.len];
+}
+
+const CHIP_WIDTH_MAX: f32 = 240;
+
+fn fit_name(ctx: *const ymui.Context, name: []const u8, width: f32, out: []u8) []const u8 {
+    if (ctx.metrics.unit != .pixel) return name;
+    const scale = ctx.metrics.line / 20;
+    const padding = ctx.text_size(.ui, mention.TOK_PAD ++ mention.TOK_END).width;
+    const available = @min(width, CHIP_WIDTH_MAX * scale) - padding;
+    if (ctx.text_size(.ui, name).width <= available) return name;
+    const ellipsis = "…";
+    var end = @min(name.len, out.len - ellipsis.len);
+    for (0..name.len) |_| {
+        const prefix = markdown.clip_utf8(name, end);
+        @memcpy(out[0..prefix.len], prefix);
+        @memcpy(out[prefix.len..][0..ellipsis.len], ellipsis);
+        const short = out[0 .. prefix.len + ellipsis.len];
+        if (prefix.len == 0 or ctx.text_size(.ui, short).width <= available) return short;
+        end = prefix.len - 1;
+    }
+    return ellipsis;
 }
 
 const Label = struct { lead: bool, name: []const u8, id: ImageId };
@@ -195,6 +226,103 @@ pub fn image_id(images: *const Images, token: []const u8) ?ImageId {
     }
     if (id >= images.entries.len) return null;
     return @fromBackingInt(id);
+}
+
+/// Read the displayed name after `image_id` validates the token.
+pub fn chip_label(token: []const u8) []const u8 {
+    assert(token.len > mention.TOK_PAD.len + mention.TOK_END.len + ID_BYTES);
+    return token[mention.TOK_PAD.len .. token.len - mention.TOK_END.len - ID_BYTES];
+}
+
+pub const ChipLook = struct {
+    kind: ymui.metrics.LabelType = .{ .role = .ui },
+    advance: f32,
+    lead: f32,
+    ink: ymui.command.ColorToken,
+    tag: []const u8 = "chip",
+    remove: ?ymui.Id = null,
+};
+
+/// The chip sits inside the text line. Its advance includes the 2 px after the outline.
+pub fn draw_chip(
+    ctx: *ymui.Context,
+    id: ymui.Id,
+    name: []const u8,
+    look: ChipLook,
+) ymui.context.Error!void {
+    assert(ctx.metrics.unit == .pixel);
+    assert(look.advance > 0);
+    const scale = ctx.metrics.line / 20;
+    const inset = @min(2 * scale, look.advance);
+    const width = look.advance - inset;
+    const height = ctx.label_size(look.kind, " ").height;
+    const options: ymui.element.BoxOptions = .{
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = height },
+        .fill = .accent,
+        .radius = .inner,
+        .border = .thin,
+        .border_color = .accent,
+        .overlay_border = true,
+        .align_y = .center,
+        .clip_x = true,
+    };
+    var border = ctx.options.theme.rgba(.accent);
+    border.a = 90;
+    try ctx.open(id, ymui.element.box_declaration(ctx, options), .{
+        .tag = try ctx.add_tag(id, look.tag),
+        .color = .accent,
+        .border_color = .accent,
+        .border_override = border,
+        .border = .thin,
+        .radius = .inner,
+        .fill_alpha_max = 40,
+        .paint_inset_y = scale,
+    });
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = .{ .fixed = look.lead },
+        .height = .{ .fixed = height },
+        .align_y = .center,
+    });
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = 5 * scale } });
+    ymui.box_end(ctx);
+    if (look.remove == null) _ = try ymui.label(ctx, @src(), ymui.command.Icon.file.glyph(), .{
+        .icon = .file,
+        .file_icon = .image,
+        .color = .accent,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    _ = try ymui.label(ctx, @src(), name, .{
+        .role = look.kind.role,
+        .type_style = look.kind.style,
+        .color = look.ink,
+        .wrap = .none,
+    });
+    if (look.remove) |remove| {
+        // Replace the file icon while the pointer is over the chip. The advance stays fixed.
+        var overlay = ymui.element.box_declaration(ctx, .{
+            .width = .{ .fixed = look.lead },
+            .height = .{ .fixed = height },
+            .align_x = .center,
+            .align_y = .center,
+        });
+        overlay.floating = .{ .attach_to = .parent };
+        try ctx.open(remove, overlay, .{
+            .tag = try ctx.add_tag(remove, "remove_image"),
+            .semantic = .button,
+        });
+        _ = try ymui.label(ctx, @src(), ymui.command.Icon.close.glyph(), .{
+            .icon = .close,
+            .icon_size = .small,
+            .color = .accent,
+            .wrap = .none,
+        });
+        ctx.close();
+    }
+    ctx.close();
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = inset } });
+    ymui.box_end(ctx);
 }
 
 const Scan = struct {

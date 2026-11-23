@@ -73,7 +73,10 @@ const Sizes = struct {
             .nav_gap = m.gap(.xs),
             .narrow = narrow,
             // The icons-only nav of the reference: 52 logical pixels.
-            .rail = if (!narrow) m.side_panel_width else if (pixel) 52 * scale else row + inset,
+            .rail = if (pixel) (if (narrow) @as(f32, 52) else 208) * scale else if (narrow)
+                row + inset
+            else
+                m.side_panel_width,
             .search = if (narrow) row + 2 * search_padding else 0,
         };
     }
@@ -220,7 +223,7 @@ pub const Window = struct {
             .clip_x = true,
             .clip_y = true,
             .padding_x = if (pixel) .md else .none,
-            .padding_top = if (pixel) .sm else .none,
+            .padding_top = if (pixel) .md else .none,
             .padding_bottom = if (pixel) .md else .none,
         });
         if (!sizes.narrow) {
@@ -386,29 +389,67 @@ pub const Window = struct {
             ctx.handle(event, @src());
             ctx.refresh(@src());
         }
+        try window.search_box(ctx, sizes, id != .none and ctx.focus == id);
+    }
+
+    fn search_box(window: *Window, ctx: *Context, sizes: Sizes, focused: bool) Error!void {
+        const pixels = ctx.metrics.unit == .pixel;
+        const scale = ctx.metrics.line / 20;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_search",
             .width = .grow,
-            .height = .{ .fixed = sizes.row },
+            .height = .{ .fixed = if (pixels) 32 * scale else sizes.row },
             .align_y = .center,
-            .padding_x = .sm,
-            .fill = .surface,
+            .padding_left = if (pixels) .md else .sm,
+            .padding_right = if (pixels) .toolbar_pad else .sm,
+            .gap = if (pixels) .xs else .none,
+            .fill = if (pixels) ctx.options.theme.title_fill else .surface,
             .border = .thin,
-            .border_color = if (id != .none and ctx.focus == id) .focus else .border,
+            .border_color = if (focused) .border_focus else .border,
+            .overlay_border = pixels,
             .clip_x = true,
-            .radius = .inner,
+            .radius = if (pixels) .group else .inner,
         });
         defer ymui.row_end(ctx);
+        if (pixels) {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 14 * scale },
+                .align_x = .center,
+                .align_y = .center,
+            });
+            _ = try ymui.label(ctx, @src(), ymui.command.Icon.search.glyph(), .{
+                .tag = "settings_search_icon",
+                .icon = .search,
+                .icon_size = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            ymui.box_end(ctx);
+        }
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
+        const line = ctx.label_size(.{ .role = .ui }, " ").height;
         const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
             .tag = "settings_search_input",
             .accessible_label = "Search settings",
             .placeholder = "Search settings",
+            .placeholder_focused = pixels,
             .embedded = true,
-            .height = .grow,
+            .embedded_padding = if (pixels) .toolbar_pad else .none,
+            .height = if (pixels) .{ .fixed = line + 2 * padding } else .grow,
         });
         window.len = buffer.len;
-        if (typed.changed) window.cursor = 0;
+        if (typed.changed) {
+            window.cursor = 0;
+            ctx.refresh(@src());
+        }
+        if (pixels and !typed.focused and window.len == 0) {
+            _ = try ymui.label(ctx, @src(), "/", .{
+                .tag = "settings_search_hint",
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        }
     }
 
     fn result_key(
@@ -997,7 +1038,7 @@ fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
         .height = .{ .fixed = if (pixel) 28 * ctx.metrics.line / 20 else 1 },
         .align_y = .center,
         .padding_x = .sm,
-        .fill = .input,
+        .fill = if (pixel) ctx.options.theme.title_fill else .input,
         .border = .thin,
         .border_color = if (hit.ring) .focus else if (hit.hovered) .border_focus else .border,
         .radius = .inner,

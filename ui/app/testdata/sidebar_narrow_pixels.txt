@@ -1,5 +1,6 @@
 frame pixel 700x200
 rectangle 0,0 700x200 color=background radius=none tag=app
+rectangle 2,2 696x30 color=surface radius=none tag=title
 scissor_start 290.5,5 98x24
 text 294.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -9,7 +10,8 @@ rectangle 651,7 20x20 color=selection radius=inner tag=toggle_side
 text 653,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 675,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 60x166
-rectangle 2,34 60x164 color=surface radius=card
+rectangle 2,34 60x164 color=background radius=card
+rectangle 14,46 42x32 color=surface radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 67,55 14x14 role=ui color=muted "◉" icon=eye
 text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
@@ -34,14 +36,14 @@ text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
 scissor_start 64,32 634x166
 rectangle 64,32 634x32 color=background radius=none tag=center_tabs
-rectangle 64,34 48x30 color=surface radius=round tag=main_tab
+rectangle 64,34 48x30 color=background radius=round tag=main_tab
 text 74,41.5 28x14 role=small color=text "Main"
 text 120,41.5 14x14 role=ui color=muted "+" icon=plus
-rectangle 64,64 634x134 color=surface radius=card
+rectangle 64,64 634x134 color=background radius=card
 composer_hill 365,72 32x18
 text 374,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 72,90 618x96
-rectangle 72,90 618x96 color=input radius=pill tag=prompt_card
+rectangle 72,90 618x96 color=surface radius=pill tag=prompt_card
 scissor_start 78,94 606x56
 scissor_end 0,0 0x0
 scissor_start 72,150 618x36
