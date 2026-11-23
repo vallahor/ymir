@@ -1514,7 +1514,7 @@ pub const App = struct {
                 try app.composer.apply(app.gpa, edit, ctx.now_ms);
                 app.focus = .composer;
             },
-            .settings, .themes, .grammars, .open, .chosen => unreachable,
+            .settings, .themes, .grammars, .open, .chosen, .models, .page => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
@@ -1679,12 +1679,27 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    /// ⌘K: the command palette of a main session, with its lists.
+    fn open_command_palette(app: *App, ctx: *Context) void {
+        if (app.current() == null or app.active_worker_tab() != null) {
+            app.composer.set_notice(.info, "Open a main session to use the command palette", .{});
+        } else {
+            app.palette.open_command();
+            if (!app.palette.loaded) app.ask(.palette_load);
+        }
+        ctx.refresh(@src());
+    }
+
     /// What the navigation's Enter chose: a model or a value goes to the server.
     fn palette_action(app: *App, action: palette_file.Action) void {
         switch (action) {
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
+            .page => |page| {
+                app.settings_window.open_page(page);
+                if (!app.palette.loaded) app.ask(.palette_load);
+            },
             // The navigation opens its own levels; the top rows are the menu's.
-            .settings, .themes, .open, .builtin, .insert, .grammars => {},
+            .settings, .themes, .open, .builtin, .insert, .grammars, .models => {},
         }
     }
 
@@ -1787,6 +1802,11 @@ pub const App = struct {
             if (SettingsWindow.shortcut(key)) {
                 ctx.handle(event, @src());
                 app.open_settings_window(ctx);
+                return;
+            }
+            if (palette_file.Palette.shortcut(key)) {
+                ctx.handle(event, @src());
+                app.open_command_palette(ctx);
                 return;
             }
             const pane = app.focus;

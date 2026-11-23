@@ -17,9 +17,12 @@ const std = @import("std");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const status_file = @import("status.zig");
-const Catalog = @import("settings_index.zig").Catalog;
+const settings_index = @import("settings_index.zig");
+const Catalog = settings_index.Catalog;
+const Page = settings_index.Page;
 const schema_file = @import("schema.zig");
 const markdown = @import("markdown.zig");
+const providers_file = @import("settings_providers.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -63,8 +66,14 @@ comptime {
 
 /// A level of rows. `root` holds the commands, the skills and the own rows: the slash menu shows
 /// it. The navigation shows the others: `settings` lists the settings alone; `models`, `themes`,
-/// `values` and `edit` belong to one setting (`Palette.setting`).
-pub const Level = enum(u8) { root, settings, models, access, themes, values, edit };
+/// `values` and `edit` belong to one setting (`Palette.setting`). `command` is the command
+/// palette (⌘K): its Actions open the models or a Settings page.
+pub const Level = enum(u8) { root, settings, models, access, themes, values, edit, command };
+
+/// The models level's filter line when it is empty.
+pub const MODEL_PLACEHOLDER = "Filter models…";
+/// The heading of the command palette's rows.
+pub const ACTIONS_HEADING = "Actions";
 
 /// The filter line of the themes when it is empty.
 pub const THEME_PLACEHOLDER = "Select Theme...";
@@ -130,6 +139,10 @@ pub const Action = union(enum) {
     chosen: Chosen,
     /// The grammar card of the project's languages.
     grammars,
+    /// The command palette's "Model…": the models level, as its first level.
+    models,
+    /// The command palette's "Settings: PAGE": the Settings window at this page.
+    page: Page,
 };
 
 pub const Row = struct {
@@ -137,6 +150,9 @@ pub const Row = struct {
     detail: []const u8 = "",
     /// The value in force.
     marked: bool = false,
+    /// More than 0: the label shows as two texts, split at this byte, with no match marks
+    /// ("Settings:" and " Models").
+    split: u8 = 0,
     action: Action,
     /// How well the filter matches the label (`match_score`): the higher first.
     score: i32 = 0,
@@ -188,6 +204,8 @@ pub const Palette = struct {
     /// Why the typed value was refused; empty: no note.
     note_bytes: [NOTE_BYTES_MAX]u8 = undefined,
     note_len: u8 = 0,
+    /// The Providers page of Settings.
+    providers: providers_file.Providers = .{},
 
     pub fn deinit(palette: *Palette, gpa: Allocator) void {
         palette.entries.deinit(gpa);
@@ -215,6 +233,31 @@ pub const Palette = struct {
     pub fn open_settings(palette: *Palette) void {
         palette.shown = true;
         palette.top();
+    }
+
+    /// The command palette (⌘K), at its Actions.
+    pub fn open_command(palette: *Palette) void {
+        palette.open_settings();
+        palette.level = .command;
+    }
+
+    /// The models as the first level: Escape closes them. With no model setting in the schema
+    /// list the palette closes.
+    pub fn open_models(palette: *Palette) void {
+        palette.open_settings();
+        const index = palette.schema.find("model") orelse return palette.close();
+        palette.level = .models;
+        palette.setting = index;
+    }
+
+    /// Ctrl+K, ⌘K on macOS: the command palette.
+    pub fn shortcut(key: ymui.event.Key) bool {
+        const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+            .{ .super = true }
+        else
+            .{ .ctrl = true };
+        return key.action == .press and key.code == .codepoint and
+            key.codepoint == 'k' and key.mods.eql(command);
     }
 
     pub const FooterMenu = enum { model, access };
@@ -289,6 +332,7 @@ pub const Palette = struct {
             .root => "/",
             .settings => "Settings",
             .access => "Access",
+            .command => "⌘K",
             .models, .themes, .values, .edit => {
                 const key = palette.schema.entries[palette.setting].key();
                 return std.mem.print(buffer, "Settings › {s}", .{key}) catch "Settings";
@@ -410,7 +454,7 @@ pub const Palette = struct {
                 .setting => |setting| @fromBackingInt(setting.value),
                 .model, .typed, .toggle, .number, .text, .reset, .model_of => null,
             },
-            .settings, .themes, .open, .builtin, .insert, .grammars => null,
+            .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
         };
     }
 
@@ -468,7 +512,7 @@ pub const Palette = struct {
         palette.catalog = Catalog.init(&palette.schema);
         palette.schema_revision +%= 1;
         switch (palette.level) {
-            .root, .settings => {},
+            .root, .settings, .command => {},
             .access => palette.open_footer(.access),
             .models, .themes, .values, .edit => {
                 palette.setting = palette.schema.find(key_buffer[0..key.len]) orelse
@@ -679,23 +723,58 @@ pub const Palette = struct {
             },
             // The filter line is the typed value.
             .edit => return buffer[0..0],
+            .command => {
+                buffer[count] = .{ .label = "Model…", .action = .models };
+                count += 1;
+                for (std.enums.values(Page), PAGE_LABELS) |page, label| {
+                    buffer[count] = .{ .label = label, .split = PAGE_SPLIT, .action = .{
+                        .page = page,
+                    } };
+                    count += 1;
+                }
+            },
         }
-        return ranked(buffer, count, needle);
+        // A model's name matches as well as its provider/id. The models stay in the list's
+        // order: grouped by their provider.
+        const order: Order = if (level == .models) .listed else .score;
+        return ranked_by(buffer, count, needle, order);
     }
 
     fn ranked(buffer: *[ROWS_MAX]Row, count: usize, needle: []const u8) []const Row {
+        return ranked_by(buffer, count, needle, .score);
+    }
+
+    /// The order of the matched rows: the better first, or the list's (the models: their
+    /// provider groups stay).
+    const Order = enum(u8) { score, listed };
+
+    /// The rows whose label `needle` matches; the models also by their detail (the name).
+    fn ranked_by(
+        buffer: *[ROWS_MAX]Row,
+        count: usize,
+        needle: []const u8,
+        order: Order,
+    ) []const Row {
+        const details = order == .listed;
         assert(count <= ROWS_MAX);
         var kept: usize = 0;
         var runs: [FILTER_BYTES_MAX]Span = undefined;
         for (buffer[0..count]) |row| {
-            const found = fuzzy_match(row.label, needle, &runs) orelse continue;
+            const score = if (fuzzy_match(row.label, needle, &runs)) |found|
+                match_score(row.label, found)
+            else if (!details)
+                continue
+            else if (fuzzy_match(row.detail, needle, &runs)) |found|
+                match_score(row.detail, found)
+            else
+                continue;
             buffer[kept] = row;
-            buffer[kept].score = match_score(row.label, found);
+            buffer[kept].score = score;
             kept += 1;
         }
         // Stable: rows of one score keep their order. A block sort: no quadratic cost at
         // ROWS_MAX rows.
-        std.mem.sort(Row, buffer[0..kept], {}, score_greater);
+        if (order == .score) std.mem.sort(Row, buffer[0..kept], {}, score_greater);
         return buffer[0..kept];
     }
 
@@ -743,21 +822,7 @@ pub const Palette = struct {
                 var buffer: [ROWS_MAX]Row = undefined;
                 const listed = palette.rows(status, &buffer);
                 if (listed.len == 0) return null;
-                const action = listed[@min(palette.cursor, listed.len - 1)].action;
-                switch (action) {
-                    .open => |index| {
-                        const toggled = palette.open_setting(index, status) orelse return null;
-                        palette.close();
-                        return toggled;
-                    },
-                    // The top rows show in the slash menu, not in the navigation.
-                    .settings, .themes, .builtin, .insert, .grammars => unreachable,
-                    .chosen => |chosen| {
-                        if (chosen == .typed) palette.keep_typed(palette.filter());
-                        palette.close();
-                        return action;
-                    },
-                }
+                return palette.take(listed[@min(palette.cursor, listed.len - 1)].action, status);
             },
             .codepoint => if (typing) {
                 const typed_text = ctx.event_text(pressed.text);
@@ -772,6 +837,33 @@ pub const Palette = struct {
             else => {},
         }
         return null;
+    }
+
+    /// Enter or a click on a row with `action`: a level opens in place, or the palette closes
+    /// and returns what the app does.
+    fn take(palette: *Palette, action: Action, status: *const Status) ?Action {
+        switch (action) {
+            .open => |index| {
+                const toggled = palette.open_setting(index, status) orelse return null;
+                palette.close();
+                return toggled;
+            },
+            // The top rows show in the slash menu, not in the navigation.
+            .settings, .themes, .builtin, .insert, .grammars => unreachable,
+            .models => {
+                palette.open_models();
+                return null;
+            },
+            .page => {
+                palette.close();
+                return action;
+            },
+            .chosen => |chosen| {
+                if (chosen == .typed) palette.keep_typed(palette.filter());
+                palette.close();
+                return action;
+            },
+        }
     }
 
     /// The `settings/write` of `chosen`, at the scope of its key; null: the entry is gone.
@@ -849,12 +941,16 @@ pub const Palette = struct {
         const count = palette.rows(status, &buffer).len;
         const body: usize = if (palette.level == .edit) 1 else @max(1, @min(count, ROWS_SHOWN));
         const note_lines: usize = if (palette.note_len > 0) 1 else 0;
-        return @intCast(body + note_lines + 4);
+        const heading: usize = if (palette.level == .command and count > 0) 1 else 0;
+        return @intCast(body + note_lines + heading + 4);
     }
 
     /// The breadcrumb and the filter line, the rows in view and the hint.
     pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!?Action {
-        return palette.draw_list(ctx, status, palette.from_footer, ROWS_SHOWN);
+        // The settings rows open levels in place: Enter only.
+        const clickable = palette.from_footer or palette.level == .models or
+            palette.level == .command;
+        return palette.draw_list(ctx, status, clickable, ROWS_SHOWN);
     }
 
     pub fn draw_list(
@@ -911,14 +1007,27 @@ pub const Palette = struct {
             };
             _ = try ymui.label(ctx, @src(), THEME_PLACEHOLDER, placeholder);
         }
+        if (palette.level == .models and palette.filter_len == 0) {
+            const placeholder: ymui.element.LabelOptions = .{
+                .tag = "model_placeholder",
+                .color = .faint,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), MODEL_PLACEHOLDER, placeholder);
+        }
         ymui.row_end(ctx);
         if (palette.level == .edit) {
             const about = palette.edit_about();
             _ = try ymui.label(ctx, @src(), about, .{ .color = .muted, .wrap = .none });
         } else if (listed.len == 0) {
             const empty = switch (palette.level) {
-                .models => if (palette.loaded) NO_MODEL_TEXT else "Loading",
-                .root, .settings, .access, .themes, .values, .edit => "No match",
+                .models => if (!palette.loaded)
+                    "Loading models…"
+                else if (palette.has_models())
+                    "No matching models"
+                else
+                    NO_MODEL_TEXT,
+                .root, .settings, .access, .themes, .values, .edit, .command => "No match",
             };
             _ = try ymui.label(ctx, @src(), empty, .{ .color = .muted, .wrap = .none });
         }
@@ -930,11 +1039,26 @@ pub const Palette = struct {
             };
             _ = try ymui.label(ctx, @src(), palette.note(), note_options);
         }
+        if (palette.level == .command and listed.len > 0) {
+            const heading: ymui.element.LabelOptions = .{
+                .tag = "palette_heading",
+                .color = .muted,
+                .wrap = .none,
+            };
+            _ = try ymui.label(ctx, @src(), ACTIONS_HEADING, heading);
+        }
         assert(rows_shown > 0);
         const first = (palette.cursor + 1) -| rows_shown;
         const end = @min(listed.len, first + rows_shown);
+        const grouped = palette.level == .models and providers_count(listed) > 1;
         for (listed[first..end], first..) |row, index| {
             const selected = index == palette.cursor;
+            // A heading over each provider's models, and over the first row in view.
+            if (grouped) if (row_provider(row)) |provider| {
+                const before = if (index > first) row_provider(listed[index - 1]) else null;
+                const same = if (before) |other| std.mem.eql(u8, other, provider) else false;
+                if (!same) try palette.draw_heading(ctx, provider, @intCast(index), status);
+            };
             const row_id = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "palette_selected" else "",
@@ -951,18 +1075,68 @@ pub const Palette = struct {
             const mark = if (row.marked) "●" else " ";
             _ = try ymui.label(ctx, @src(), mark, .{ .color = .accent, .wrap = .none });
             const color: ymui.command.ColorToken = if (selected) .strong else .text;
-            try draw_matched(ctx, row.label, palette.filter(), color, .ui);
+            if (row.split > 0) {
+                const head = row.label[0..row.split];
+                const tail = row.label[row.split..];
+                _ = try ymui.label(ctx, @src(), head, .{ .color = color, .wrap = .none });
+                _ = try ymui.label(ctx, @src(), tail, .{ .color = color, .wrap = .none });
+            } else {
+                try draw_matched(ctx, row.label, palette.filter(), color, .ui);
+            }
             _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             ymui.row_end(ctx);
         }
         _ = try ymui.label(ctx, @src(), hint(palette.level), .{ .color = .faint, .wrap = .none });
         ymui.column_end(ctx);
-        if (picked) |action| {
-            if (action.chosen == .typed) palette.keep_typed(palette.filter());
-            palette.close();
-            ctx.refresh(@src());
+        const action = picked orelse return null;
+        ctx.refresh(@src());
+        return palette.take(action, status);
+    }
+
+    /// A provider's heading in the models level: its name, a check on the provider of the
+    /// model in force, and the no-key mark of a provider whose key is not set.
+    fn draw_heading(
+        palette: *const Palette,
+        ctx: *Context,
+        provider: []const u8,
+        index: u32,
+        status: *const Status,
+    ) Error!void {
+        const model = status.model();
+        const active = model.len > provider.len and model[provider.len] == '/' and
+            std.mem.startsWith(u8, model, provider);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = index },
+            .width = .grow,
+            .height = .{ .fixed = ctx.metrics.line },
+            .gap = .sm,
+        });
+        const name = palette.providers.name_of(provider) orelse provider_label(provider);
+        _ = try ymui.label(ctx, @src(), name, .{
+            .tag = "palette_provider",
+            .role = .small,
+            .color = if (active) .accent else .faint,
+            .wrap = .none,
+        });
+        if (active) {
+            _ = try ymui.label(ctx, @src(), "✓", .{ .color = .accent, .wrap = .none });
         }
-        return picked;
+        if (palette.providers.key_missing(provider)) {
+            _ = try ymui.label(ctx, @src(), NO_KEY_MARK, .{
+                .tag = "palette_no_key",
+                .role = .small,
+                .color = .warning,
+                .wrap = .none,
+            });
+        }
+        ymui.row_end(ctx);
+    }
+
+    fn has_models(palette: *const Palette) bool {
+        for (palette.entries.items) |entry| {
+            if (entry.kind == .model) return true;
+        }
+        return false;
     }
 
     /// What the typed value of the `edit` level takes.
@@ -991,6 +1165,20 @@ const OWN = [OWN_ROWS]Row{
         .action = .grammars,
     },
 };
+
+/// The command palette's rows of the Settings pages: "Settings: PAGE", in page order.
+const PAGE_LABELS = blk: {
+    const pages = std.enums.values(Page);
+    var labels: [pages.len][]const u8 = undefined;
+    for (pages, &labels) |page, *label| label.* = "Settings: " ++ page.title();
+    break :blk labels;
+};
+/// The byte where a page row's second text (" PAGE") starts.
+const PAGE_SPLIT = "Settings:".len;
+
+comptime {
+    assert(1 + PAGE_LABELS.len <= ROWS_MAX);
+}
 
 /// The values a number key takes, as a note says them.
 const NUMBER_ABOUT =
@@ -1057,7 +1245,7 @@ pub fn draw_matched(
 
 fn hint(level: Level) []const u8 {
     return switch (level) {
-        .root => "type to filter · ↑↓ · Enter run · Esc close",
+        .root, .command => "type to filter · ↑↓ · Enter run · Esc close",
         .settings => "type to filter · ↑↓ · Enter open or toggle · Esc close",
         .models, .access, .values => "type to filter · ↑↓ · Enter choose · Esc back",
         .themes => "type to filter · ↑↓ preview · Enter choose · Esc restore",
@@ -1066,6 +1254,37 @@ fn hint(level: Level) []const u8 {
 }
 
 /// The models level with no row: a model of a provider with a key is typed, not listed.
+/// The mark of a provider with no key: its models are listed, but a turn needs the key.
+pub const NO_KEY_MARK = "no key: connect it in Settings → Providers";
+
+/// The name of a provider that the server's provider list does not name.
+fn provider_label(provider: []const u8) []const u8 {
+    if (std.mem.eql(u8, provider, "claude-code")) return "Claude Code";
+    if (std.mem.eql(u8, provider, "claude-subscription")) return "Claude Subscription (native)";
+    return provider;
+}
+
+/// The provider part of a models-level row; null: a typed row.
+fn row_provider(row: Row) ?[]const u8 {
+    if (row.action != .chosen or row.action.chosen != .model) return null;
+    const slash = std.mem.findScalar(u8, row.label, '/') orelse return null;
+    return row.label[0..slash];
+}
+
+/// The providers of `rows`, counted up to 2.
+fn providers_count(rows: []const Row) u8 {
+    var first: ?[]const u8 = null;
+    for (rows) |row| {
+        const provider = row_provider(row) orelse continue;
+        const seen = first orelse {
+            first = provider;
+            continue;
+        };
+        if (!std.mem.eql(u8, seen, provider)) return 2;
+    }
+    return if (first == null) 0 else 1;
+}
+
 pub const NO_MODEL_TEXT = "No model listed: type provider/id, such as anthropic/MODEL";
 
 /// `provider/id`: a provider, a slash and an id, with no space or control byte.
@@ -1217,6 +1436,7 @@ const testing = std.testing;
 
 test {
     _ = @import("settings_window_test.zig");
+    _ = providers_file;
 }
 
 /// A filter typed in place.
@@ -1544,6 +1764,133 @@ test "palette: a reset writes null at its scope; a model_of writes the entry's m
     try testing.expectEqual(null, palette.write_of(lost));
     const gone: Chosen = .{ .model_of = .{ .entry = 0, .model = 7, .scope = .session } };
     try testing.expectEqual(null, palette.write_of(gone));
+}
+
+test "palette: the model chip opens the models level; it lists the models with no key set" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    // A fresh project: no model, no key; model/list gives the published models.
+    const models: wire.ModelListResult = .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus-4-7", .name = "Claude Opus 4.7" },
+        .{ .provider = "zai", .id = "glm-5.3", .name = "GLM 5.3" },
+    } };
+    try palette.fill(gpa, .{}, models, &.{});
+    palette.open_footer(.model);
+    try testing.expect(palette.shown);
+    try testing.expect(palette.from_footer);
+    try testing.expectEqual(Level.models, palette.level);
+    var buffer: [ROWS_MAX]Row = undefined;
+    const listed = palette.rows(&status, &buffer);
+    try labels_equal(&.{ "anthropic/claude-opus-4-7", "zai/glm-5.3" }, listed);
+    try testing.expectEqualStrings("GLM 5.3", listed[1].detail);
+    const write = palette.write_of(listed[1].action.chosen).?;
+    try testing.expectEqualStrings("model", write.key);
+    try testing.expectEqualStrings("zai/glm-5.3", write.value.string);
+}
+
+test "palette: the models stay grouped by provider under a filter; a provider with no key is marked" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    const models: wire.ModelListResult = .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus-5-5", .name = "Claude Opus 5.5" },
+        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .name = "Claude Sonnet 4.6" },
+        .{ .provider = "zai", .id = "glm-5.3", .name = "GLM 5.3" },
+    } };
+    try palette.fill(gpa, .{}, models, &.{});
+    const listed = [_]wire.ProviderInfo{
+        .{ .id = "anthropic", .name = "Anthropic", .key_env = "ANTHROPIC_API_KEY" },
+        .{ .id = "zai", .name = "Z.ai Coding Plan", .key_env = "ZAI_API_KEY", .key = .file },
+    };
+    palette.providers.fill(.{ .providers = &listed }, .list);
+    palette.open_footer(.model);
+    var buffer: [ROWS_MAX]Row = undefined;
+    // The list's order, not the best match first: "5" matches glm-5.3 sooner.
+    set_filter(&palette, "5");
+    const rows = palette.rows(&status, &buffer);
+    try labels_equal(&.{ "anthropic/claude-opus-5-5", "zai/glm-5.3" }, rows);
+    try testing.expectEqual(2, providers_count(rows));
+    try testing.expectEqualStrings("zai", row_provider(rows[1]).?);
+    try testing.expectEqual(1, providers_count(rows[0..1]));
+    set_filter(&palette, "");
+    try testing.expectEqual(3, palette.rows(&status, &buffer).len);
+    // The headings: the server's names, and the no-key mark of a provider with no key.
+    try testing.expectEqualStrings("Anthropic", palette.providers.name_of("anthropic").?);
+    try testing.expect(palette.providers.key_missing("anthropic"));
+    try testing.expect(!palette.providers.key_missing("zai"));
+    // A provider the list does not hold: its own label, no mark.
+    try testing.expect(!palette.providers.key_missing("claude-subscription"));
+    try testing.expectEqual(null, palette.providers.name_of("claude-subscription"));
+    const native = "Claude Subscription (native)";
+    try testing.expectEqualStrings(native, provider_label("claude-subscription"));
+    // A typed provider/id has no provider heading.
+    set_filter(&palette, "openai/gpt-x");
+    const typed = palette.rows(&status, &buffer);
+    try testing.expectEqual(null, row_provider(typed[typed.len - 1]));
+}
+
+test "palette: ⌘K: model shows the Model action; Enter opens the models, filtered by name or id" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    const provider = "claude-subscription";
+    const models: wire.ModelListResult = .{ .models = &.{
+        .{ .provider = provider, .id = "claude-fable-5-1", .name = "Claude Fable 5.1" },
+        .{ .provider = provider, .id = "claude-opus-4-7", .name = "Claude Opus 4.7" },
+    } };
+    try palette.fill(gpa, .{}, models, &.{});
+    palette.open_command();
+    try testing.expectEqual(Level.command, palette.level);
+    set_filter(&palette, "model");
+    var buffer: [ROWS_MAX]Row = undefined;
+    const actions = palette.rows(&status, &buffer);
+    try testing.expectEqualStrings("Model…", actions[0].label);
+    try testing.expectEqual(Action.models, actions[0].action);
+    // Enter: the models as the first level, with an empty filter.
+    try testing.expectEqual(null, palette.take(actions[0].action, &status));
+    try testing.expect(palette.shown);
+    try testing.expectEqual(Level.models, palette.level);
+    try testing.expectEqual(0, palette.depth);
+    try testing.expectEqual(0, palette.filter().len);
+    try testing.expectEqual(2, palette.rows(&status, &buffer).len);
+    // The id matches, and the name.
+    set_filter(&palette, "4-7");
+    try labels_equal(&.{"claude-subscription/claude-opus-4-7"}, palette.rows(&status, &buffer));
+    set_filter(&palette, "Fable 5.1");
+    try labels_equal(&.{"claude-subscription/claude-fable-5-1"}, palette.rows(&status, &buffer));
+    set_filter(&palette, "zzz");
+    try testing.expectEqual(0, palette.rows(&status, &buffer).len);
+    // Escape closes.
+    palette.back();
+    try testing.expect(!palette.shown);
+}
+
+test "palette: ⌘K: a Settings row per page, drawn as two texts; Enter returns its page" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    palette.open_command();
+    set_filter(&palette, "Settings:");
+    var buffer: [ROWS_MAX]Row = undefined;
+    const listed = palette.rows(&status, &buffer);
+    const pages = std.enums.values(Page);
+    try testing.expectEqual(pages.len, listed.len);
+    // The shorter label ranks first: each page has its row, in some order.
+    for (pages) |page| {
+        const row = for (listed) |row| {
+            if (row.action == .page and row.action.page == page) break row;
+        } else return error.TestExpectedEqual;
+        try testing.expectEqualStrings("Settings:", row.label[0..row.split]);
+        try testing.expectEqualStrings(page.title(), row.label[row.split + 1 ..]);
+    }
+    const chosen = palette.take(listed[0].action, &status).?;
+    try testing.expectEqual(listed[0].action, chosen);
+    try testing.expect(!palette.shown);
 }
 
 test "palette: a typed provider/id that the list does not hold is a row; a listed one or a word is not" {
