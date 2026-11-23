@@ -3695,7 +3695,7 @@ fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: 
         "{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},",
     );
     try writer.writeAll("{\"type\":\"text\",\"text\":\"System.\"" ++ ANTHROPIC_CACHE ++ "}," ++
-        "{\"type\":\"text\",\"text\":\"Working directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
+        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
     for (rewind.SCHEMAS, 0..) |tool, index| {
         if (index != 0) try writer.writeByte(',');
         try writer.print("{{\"name\":\"{s}{s}\",\"description\":\"{s}\",\"input_schema\":{s}}}", .{
