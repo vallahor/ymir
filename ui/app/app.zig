@@ -758,6 +758,8 @@ pub const App = struct {
             .palette
         else if (app.skills_shown())
             .skills
+        else if (app.composer.field_menu.open)
+            .none
         else if (app.menu_shown())
             .menu
         else if (app.mention.visible() and app.focus == .composer)
@@ -1101,6 +1103,7 @@ pub const App = struct {
             ctx.metrics.unit == .pixel;
         if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
+            .can_find_files = app.current() != null,
             .focused = app.focus == .composer and (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
             .height = center.prompt_height,

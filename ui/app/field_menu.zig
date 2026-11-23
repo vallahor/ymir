@@ -3,6 +3,30 @@ const std = @import("std");
 const ymui = @import("ymui");
 const input = ymui.text_input;
 
+const Row = enum(u8) {
+    cut,
+    copy,
+    paste,
+    select_all,
+    attach,
+    mention,
+    dictate,
+    clear,
+
+    fn label(row: Row) []const u8 {
+        return switch (row) {
+            .cut => "Cut selection",
+            .copy => "Copy selection",
+            .paste => "Paste clipboard",
+            .select_all => "Select All",
+            .attach => "Attach files…",
+            .mention => "Insert file (@)",
+            .dictate => "Dictate",
+            .clear => "Clear prompt",
+        };
+    }
+};
+
 pub const Menu = struct {
     field: ymui.Id = .none,
     card: ymui.Id = .none,
@@ -29,6 +53,7 @@ pub const Menu = struct {
                         if (mouse.button != .right or menu.field == .none) continue;
                         const target = ctx.target_of(menu.field) orelse continue;
                         if (ctx.match(event, target) != .yes) continue;
+                        ctx.focus = menu.field;
                         menu.open = true;
                         ctx.handle(event, @src());
                     }
@@ -54,13 +79,18 @@ pub const Menu = struct {
         ctx: *ymui.Context,
         src: std.lang.SourceLocation,
         buffer: *input.TextBuffer,
+        can_find_files: bool,
         options: input.InputOptions,
     ) ymui.context.Error!input.InputResult {
-        const result = try input.text_input(ctx, src, buffer, options);
+        var result = try input.text_input(ctx, src, buffer, options);
         menu.field = result.id;
         if (!result.focused) menu.open = false;
         if (!menu.open) return result;
-        const width = ctx.text_size(.ui, "Copy selection").width + 2 * ctx.metrics.line;
+        var widest: f32 = 0;
+        for (std.enums.values(Row)) |row| {
+            widest = @max(widest, ctx.text_size(.ui, row.label()).width);
+        }
+        const width = widest + 2 * ctx.metrics.line;
         menu.card = try ymui.layer_begin(ctx, @src(), .{
             .placement = .above,
             .card = .{
@@ -74,13 +104,39 @@ pub const Menu = struct {
             },
         });
         defer ymui.layer_end(ctx);
-        if (try ymui.list_item(ctx, @src(), "Copy selection", .{
-            .tag = "field_copy",
-            .disabled = result.anchor == result.caret,
-        })) {
-            const start = @min(result.anchor, result.caret);
-            const end = @max(result.anchor, result.caret);
-            try ctx.copy(buffer.text()[start..end]);
+        const start = @min(result.anchor, result.caret);
+        const end = @max(result.anchor, result.caret);
+        var picked: ?Row = null;
+        inline for (std.enums.values(Row)) |row| {
+            const enabled = switch (row) {
+                .cut, .copy => start != end,
+                .paste => ctx.clipboard.available(),
+                .select_all, .clear => buffer.len > 0,
+                .mention => can_find_files,
+                .attach, .dictate => false,
+            };
+            if (try ymui.list_item(ctx, @src(), row.label(), .{
+                .key = .{ .number = @backingInt(row) },
+                .tag = "field_" ++ @tagName(row),
+                .disabled = !enabled,
+            })) picked = row;
+        }
+        if (picked) |row| {
+            switch (row) {
+                .cut, .copy => {
+                    try ctx.copy(buffer.text()[start..end]);
+                    if (row == .cut) try result.apply(ctx, buffer, options, .{
+                        .replace_selection = "",
+                    });
+                },
+                .paste => try paste(ctx, buffer, options, &result),
+                .select_all => try result.apply(ctx, buffer, options, .select_all),
+                .clear => try result.apply(ctx, buffer, options, .clear),
+                .mention => try result.apply(ctx, buffer, options, .{
+                    .replace_selection = mention_prefix(buffer.text(), start),
+                }),
+                .attach, .dictate => unreachable, // Disabled until a service can do the work.
+            }
             ctx.focus = result.id;
             menu.open = false;
             ctx.refresh(@src());
@@ -88,6 +144,26 @@ pub const Menu = struct {
         return result;
     }
 };
+
+fn mention_prefix(text: []const u8, at: u32) []const u8 {
+    if (at == 0) return "@";
+    const edit = ymui.text_edit;
+    const before = edit.code_point_at(text, edit.previous_boundary(text, at));
+    return if (edit.is_space(before)) "@" else " @";
+}
+
+fn paste(
+    ctx: *ymui.Context,
+    buffer: *input.TextBuffer,
+    options: input.InputOptions,
+    result: *input.InputResult,
+) ymui.context.Error!void {
+    var scratch: [@import("composer.zig").TEXT_BYTES_MAX]u8 = undefined;
+    const raw = ctx.clipboard.read(&scratch) orelse return;
+    if (raw.len == 0) return;
+    const chip = if (options.paste_hook) |hook| hook.function(hook.context, raw) else null;
+    try result.apply(ctx, buffer, options, .{ .replace_selection = chip orelse raw });
+}
 
 test {
     _ = @import("field_menu_test.zig");

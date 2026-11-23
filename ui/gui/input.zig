@@ -15,6 +15,28 @@ const EventList = ymui.EventList;
 const Modifiers = event.Modifiers;
 const KeyCode = event.KeyCode;
 
+pub const clipboard: ymui.context.Clipboard = .{ .platform = .{
+    .has_text = has_clipboard_text,
+    .read = read_clipboard,
+} };
+
+fn has_clipboard_text() bool {
+    return c.SDL_HasClipboardText();
+}
+
+fn read_clipboard(scratch: []u8) ?[]const u8 {
+    const raw = c.SDL_GetClipboardText();
+    if (raw == null) return null;
+    defer c.SDL_free(raw);
+    for (0..scratch.len + 1) |end| {
+        if (raw[end] != 0) continue;
+        if (end == 0 or !std.unicode.utf8ValidateSlice(raw[0..end])) return null;
+        @memcpy(scratch[0..end], raw[0..end]);
+        return scratch[0..end];
+    }
+    return null;
+}
+
 /// The longest text of one SDL text event that the list takes; SDL's own is far shorter.
 pub const TEXT_BYTES_MAX = 1024;
 

@@ -322,6 +322,50 @@ pub const InputResult = struct {
     focused: bool = false,
     /// The caret after this frame's events.
     caret: u32 = 0,
+
+    pub const Change = union(enum) { select_all, replace_selection: []const u8, clear };
+
+    /// Apply a field command before leaving the frame that drew this input. Do not keep a
+    /// second selection in the menu. A replacement either fits in full or leaves the text alone.
+    pub fn apply(
+        result: *InputResult,
+        ctx: *Context,
+        buffer: *TextBuffer,
+        options: InputOptions,
+        change: Change,
+    ) Error!void {
+        assert(result.focused);
+        const edit = try ctx.state(Edit, result.id, 0, .{});
+        assert(edit.anchor == result.anchor);
+        assert(edit.caret == result.caret);
+        switch (change) {
+            .select_all => {
+                edit.anchor = 0;
+                edit.move(buffer.len, true);
+                moved(options);
+            },
+            .clear, .replace_selection => {
+                const from, const to = edit.selection();
+                const start = if (change == .clear) 0 else from;
+                const end = if (change == .clear) buffer.len else to;
+                const bytes = if (change == .clear) "" else change.replace_selection;
+                if (buffer.bytes.len - (buffer.len - (end - start)) < bytes.len) return;
+                const first: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
+                const full_selection = start == 0 and end == buffer.len;
+                record(ctx, buffer, edit, options, .step, true);
+                edit.anchor = start;
+                edit.caret = end;
+                insert(buffer, edit, bytes);
+                const next: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
+                if (first != next or full_selection) {
+                    result.prefix_since = @intCast(ctx.frame_events().len);
+                }
+                result.changed = true;
+            },
+        }
+        result.anchor = edit.anchor;
+        result.caret = edit.caret;
+    }
 };
 
 /// A text input over `buffer`. Tab reaches it and leaves it; Escape drops a selection.
