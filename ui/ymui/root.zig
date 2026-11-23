@@ -187,6 +187,16 @@ pub const data_table_begin = DataTable.data_table_begin;
 pub const command_palettes = @import("command_palette.zig");
 pub const command_palette = command_palettes.command_palette;
 
+pub const sidebar = @import("sidebar.zig");
+pub const sidebar_begin = sidebar.sidebar_begin;
+pub const sidebar_end = sidebar.sidebar_end;
+pub const status_bar = @import("status_bar.zig");
+pub const status_bar_begin = status_bar.status_bar_begin;
+pub const status_bar_end = status_bar.status_bar_end;
+pub const title_bar = @import("title_bar.zig");
+pub const title_bar_begin = title_bar.title_bar_begin;
+pub const title_bar_end = title_bar.title_bar_end;
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("frame_test.zig");
@@ -235,4 +245,7 @@ test {
     _ = @import("scroll_area_test.zig");
     _ = @import("split_test.zig");
     _ = @import("toolbar_test.zig");
+    _ = @import("sidebar_test.zig");
+    _ = @import("status_bar_test.zig");
+    _ = @import("title_bar_test.zig");
 }
