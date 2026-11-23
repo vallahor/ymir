@@ -108,6 +108,12 @@ pub const Chosen = union(enum) {
     number: struct { entry: u8, value: i64 },
     /// The text setting at this index of the schema list takes the typed text (`Palette.typed`).
     text: u8,
+    /// The setting at this index of the schema list loses its value at `scope`: the layers
+    /// below count again.
+    reset: struct { entry: u8, scope: wire.WriteScope },
+    /// The model setting at this index of the schema list (`model`, `fallback`,
+    /// `review_model`) takes the model at entry `model`, at `scope`.
+    model_of: struct { entry: u8, model: u32, scope: wire.WriteScope },
 };
 
 /// What a row does on Enter.
@@ -402,7 +408,7 @@ pub const Palette = struct {
         return switch (listed[@min(palette.cursor, listed.len - 1)].action) {
             .chosen => |chosen| switch (chosen) {
                 .setting => |setting| @fromBackingInt(setting.value),
-                .model, .typed, .toggle, .number, .text => null,
+                .model, .typed, .toggle, .number, .text, .reset, .model_of => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars => null,
         };
@@ -820,6 +826,18 @@ pub const Palette = struct {
                     .value = .{ .string = palette.typed() },
                     .scope = entry.scope,
                 };
+            },
+            .reset => |reset| {
+                if (reset.entry >= schema.len) return null;
+                const entry = &schema.entries[reset.entry];
+                return .{ .key = entry.key(), .value = .null, .scope = reset.scope };
+            },
+            .model_of => |pick| {
+                if (pick.entry >= schema.len) return null;
+                if (pick.model >= palette.entries.items.len) return null;
+                const entry = &schema.entries[pick.entry];
+                const name = palette.text(palette.entries.items[pick.model].name);
+                return .{ .key = entry.key(), .value = .{ .string = name }, .scope = pick.scope };
             },
         }
     }
@@ -1499,6 +1517,33 @@ test "palette: new settings keep a setting's level on its key; with no such key 
     try palette.fill(gpa, .{}, .{}, &without);
     try testing.expectEqual(Level.settings, palette.level);
     try testing.expectEqual(0, palette.depth);
+}
+
+test "palette: a reset writes null at its scope; a model_of writes the entry's model at its scope" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    const models: wire.ModelListResult = .{
+        .models = &.{.{ .provider = "zai", .id = "glm-5.3", .name = "GLM 5.3" }},
+    };
+    const settings = [_]wire.SettingSchema{
+        .{ .key = "fallback", .type = .string, .scopes = &.{ .global, .session } },
+    };
+    try palette.fill(gpa, .{}, models, &settings);
+    const reset = palette.write_of(.{ .reset = .{ .entry = 0, .scope = .global } }).?;
+    try testing.expectEqualStrings("fallback", reset.key);
+    try testing.expectEqual(wire.Value.null, reset.value);
+    try testing.expectEqual(wire.WriteScope.global, reset.scope);
+    const pick: Chosen = .{ .model_of = .{ .entry = 0, .model = 0, .scope = .project } };
+    const picked = palette.write_of(pick).?;
+    try testing.expectEqualStrings("fallback", picked.key);
+    try testing.expectEqualStrings("zai/glm-5.3", picked.value.string);
+    try testing.expectEqual(wire.WriteScope.project, picked.scope);
+    // An entry or a model that is gone: no write.
+    const lost: Chosen = .{ .reset = .{ .entry = 9, .scope = .global } };
+    try testing.expectEqual(null, palette.write_of(lost));
+    const gone: Chosen = .{ .model_of = .{ .entry = 0, .model = 7, .scope = .session } };
+    try testing.expectEqual(null, palette.write_of(gone));
 }
 
 test "palette: the model chip opens the models level; it lists the models with no key set" {
