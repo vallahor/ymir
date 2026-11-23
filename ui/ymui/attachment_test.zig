@@ -10,12 +10,14 @@ const Screen = struct {
     interactive: bool = false,
     disabled: bool = false,
     state: attachment.State = .done,
+    variant: attachment.Variant = .chip,
 
     pub fn run(screen: Screen, ctx: *context.Context) context.Error!void {
         screen.result.* = try attachment.attachment(ctx, @src(), "a.txt", .{
             .tag = "file",
             .size = 1024,
             .state = screen.state,
+            .variant = screen.variant,
             .openable = screen.interactive,
             .removable = screen.interactive,
             .retryable = screen.interactive,
@@ -46,6 +48,53 @@ test "ymui attachment: file, size and progress in cells" {
 
 test "ymui attachment: file, size and progress in pixels" {
     try geometry(.pixels(.{ .width = 320, .height = 200 }, 1), 70, 40);
+}
+
+test "ymui attachment: the upload track and header share all four insets" {
+    const logical: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var result: attachment.Result = .{};
+        const screen: Screen = .{
+            .result = &result,
+            .state = .{ .uploading = 0.6 },
+            .interactive = true,
+            .variant = .card,
+        };
+        _ = try setup.settle(ctx, screen);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, screen);
+        const card = ctx.box_of(ctx.find_tag("file").?).?;
+        const remove = ctx.box_of(ctx.find_tag("attachment_remove").?).?;
+        const track = ctx.box_of(ctx.find_tag("attachment_progress").?).?;
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(inset, remove.y - card.y);
+        try std.testing.expectEqual(inset, card.x + card.width - remove.x - remove.width);
+        try std.testing.expectEqual(inset, track.x - card.x);
+        try std.testing.expectEqual(inset, card.x + card.width - track.x - track.width);
+        try std.testing.expectEqual(inset, card.y + card.height - track.y - track.height);
+        var media: ?metrics.Rect = null;
+        var name: ?metrics.Rect = null;
+        var size: ?metrics.Rect = null;
+        for (frame.commands) |item| {
+            if (item.kind != .text) continue;
+            const data = frame.user_data(&item) orelse continue;
+            if (data.icon == .file) media = item.box;
+            const bytes = frame.bytes(item.kind.text.text);
+            if (std.mem.eql(u8, bytes, "a.txt")) name = item.box;
+            if (std.mem.eql(u8, bytes, "1024 B")) size = item.box;
+        }
+        const glyph = media orelse return error.LabelNotFound;
+        const title = name orelse return error.LabelNotFound;
+        const caption = size orelse return error.LabelNotFound;
+        try std.testing.expectEqual(inset, glyph.x - card.x);
+        const center = (title.y + caption.y + caption.height) / 2;
+        try std.testing.expectApproxEqAbs(center, glyph.center().y, 0.5);
+        try std.testing.expectEqual(inset, title.y - card.y);
+        try std.testing.expect(track.y >= caption.y + caption.height + ctx.metrics.gap(.sm));
+    }
 }
 
 test "ymui attachment: remove and retry do not also open the card" {
