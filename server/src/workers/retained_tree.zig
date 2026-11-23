@@ -58,10 +58,13 @@ pub const Refusal = enum {
 /// Decode only the pinned refusal texts at the DB boundary. Other cleanup text is not
 /// part of the worker status contract.
 pub fn cleanup_refusal(why: []const u8) ?Refusal {
-    inline for (std.enums.values(Refusal)) |refusal| {
-        if (eql(u8, why, comptime refusal.cleanup_text())) return refusal;
-    }
-    return null;
+    const map = comptime blk: {
+        const tags = std.meta.tags(Refusal);
+        var entries: [tags.len]struct { []const u8, Refusal } = undefined;
+        for (tags, &entries) |refusal, *entry| entry.* = .{ refusal.cleanup_text(), refusal };
+        break :blk std.StaticStringMap(Refusal).initComptime(entries);
+    };
+    return map.get(why);
 }
 
 pub const Git = union(enum) { succeeded: []const u8, failed: []const u8 };
@@ -97,7 +100,7 @@ fn output(io: Io, memory: []u8, root: []const u8, args: []const []const u8) Erro
 }
 
 fn line(bytes: []const u8) []const u8 {
-    return std.mem.trimEnd(u8, bytes, "\r\n");
+    return std.mem.cutSuffix(u8, bytes, "\n") orelse bytes;
 }
 
 pub fn canonical(io: Io, path: []const u8, buffer: []u8) Error!?[]const u8 {
@@ -180,9 +183,8 @@ fn registry_contains(io: Io, memory: []u8, repo: []const u8, tree: []const u8) E
         if (eql(u8, path, tree)) return true;
         if (!std.fs.path.isAbsolute(path)) return null;
         var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        if (try canonical(io, path, &path_buffer)) |resolved| {
-            if (eql(u8, resolved, tree)) return true;
-        }
+        const resolved = (try canonical(io, path, &path_buffer)) orelse return null;
+        if (eql(u8, resolved, tree)) return true;
     }
     return false;
 }
@@ -337,5 +339,15 @@ pub fn remove_merged_branch(io: Io, memory: []u8, saved: *const Run, id: []const
     if (!eql(u8, ref["refs/heads/".len..], saved.wt_branch)) return false;
     if (try output(io, memory, saved.wt_repo, &.{ "merge-base", "--is-ancestor", saved.wt_tip, base }) == null)
         return false;
+    const registry = (try output(io, memory, saved.wt_repo, &.{
+        "worktree", "list", "--porcelain", "-z",
+    })) orelse return false;
+    if (!std.mem.startsWith(u8, registry, "worktree ") or
+        !std.mem.endsWith(u8, registry, "\x00\x00")) return false;
+    var entries = std.mem.splitScalar(u8, registry, 0);
+    while (entries.next()) |entry| {
+        const branch = std.mem.cutPrefix(u8, entry, "branch ") orelse continue;
+        if (eql(u8, branch, ref)) return false;
+    }
     return (try output(io, memory, saved.wt_repo, &.{ "update-ref", "--no-deref", "-d", ref, saved.wt_tip })) != null;
 }

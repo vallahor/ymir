@@ -19,6 +19,7 @@ const requests = @import("../workers/requests.zig");
 const Coordinator = @import("../workers/tools.zig");
 const db_read = @import("db_read.zig");
 const run_module = @import("../workers/run.zig");
+const retained_tree = @import("../workers/retained_tree.zig");
 const planner = @import("../workers/planner.zig");
 const ymir_db_module = @import("../store/ymir_db.zig");
 const sqlite = @import("../store/sqlite.zig");
@@ -1244,6 +1245,10 @@ fn worker(
             error.WriteFailed => return error.OutOfMemory,
             else => |store_error| return failed(arena, "worker", store_error),
         }
+    else if (found.retained_status) |retained_status|
+        try arena.print("\ncleanup {t}, waiting: {s}", .{
+            retained_status.cleanup, retained_status.refusal.cleanup_text(),
+        })
     else
         "";
     const text = try arena.print(
@@ -2218,6 +2223,7 @@ const RunState = struct {
     state: ?run_module.State,
     text: []const u8,
     deleted_why: ?[]const u8 = null,
+    retained_status: ?struct { cleanup: run_module.Cleanup, refusal: retained_tree.Refusal } = null,
     held: bool = false,
     steered: bool = false,
 };
@@ -2265,8 +2271,8 @@ fn wait_run(
 fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
     var statement = try coordination.db.prepare("SELECT id, state, answer, json_extract(data, " ++
         "'$.risk_review_state'), json_extract(data, '$.told'), json_extract(data, '$.risk_review" ++
-        "'), CASE json_extract(data, '$.cleanup') WHEN 'deleted' THEN " ++
-        "coalesce(json_extract(data, '$.cleanup_why'), '') END FROM run " ++
+        "'), coalesce(json_extract(data, '$.cleanup'), ''), " ++
+        "coalesce(json_extract(data, '$.cleanup_why'), '') FROM run " ++
         "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
     try statement.bind_text(1, name);
@@ -2306,12 +2312,20 @@ fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !R
             );
         },
     };
+    const cleanup = std.meta.stringToEnum(run_module.Cleanup, statement.column_text(6)) orelse
+        .none;
+    const cleanup_why = statement.column_text(7);
+    const refusal = if (state.terminal() and cleanup == .approved)
+        retained_tree.cleanup_refusal(cleanup_why)
+    else
+        null;
     return .{
         .id = try arena.dupe(u8, statement.column_text(0)),
         .state = state,
         .text = text,
         .held = held,
-        .deleted_why = if (statement.column_type(6) == .null) null else try arena.dupe(u8, statement.column_text(6)),
+        .deleted_why = if (cleanup == .deleted) try arena.dupe(u8, cleanup_why) else null,
+        .retained_status = if (refusal) |reason| .{ .cleanup = cleanup, .refusal = reason } else null,
     };
 }
 
@@ -2803,6 +2817,329 @@ const TestHost = struct {
         }
     }
 };
+
+/// Keep real jobs between phases so the test can inspect the committed row from the
+/// separate receiver connection and change ordinary Git, file or DB state.
+const RetainedFixture = struct {
+    const Cleaner = @import("../workers/cleanup.zig").Cleaner;
+    const Pool = @import("../loop/pool.zig");
+    const stdio = testing.io;
+    const gpa = testing.allocator;
+    const ref = "refs/ymir/retained/yw_source/3";
+    const work_branch = "ymir/w";
+
+    root: []const u8 = "",
+    tree: []const u8 = "",
+    repo: []const u8 = "",
+    db: db_module.Db = undefined,
+    runner: Coordination = undefined,
+    scheduler: Scheduler = undefined,
+    cleaner: Cleaner = undefined,
+    clock: clock_module.FakeClock = .{ .wall = 50 },
+    pending: ?Pool.Job = null,
+
+    fn init(fixture: *RetainedFixture, arena: Allocator, tmp: *testing.TmpDir) !void {
+        const nested = try git_facts.test_repo(arena, stdio, tmp);
+        fixture.root = std.fs.path.dirname(nested).?;
+        fixture.repo = try arena.print("{s}/.git", .{fixture.root});
+        const base = try tmp.dir.realPathFileAlloc(stdio, ".", arena);
+        fixture.tree = try arena.print("{s}/linked", .{base});
+        try tmp.dir.writeFile(stdio, .{ .sub_path = "repo/wt/readme.md", .data = "a\n" });
+        _ = try git_line(arena, fixture.root, &.{ "worktree", "move", nested, fixture.tree });
+        const db_path = try arena.printSentinel("{s}/project.db", .{base}, 0);
+        var refusal: store.Refusal = .{};
+        fixture.db = try store.open(.project, db_path, .read_write, &refusal);
+        errdefer fixture.db.close();
+        try fixture.runner.open(gpa, stdio, fixture.clock.clock(), .{
+            .project_db = db_path,
+            .planner_db = ":memory:",
+            .root = fixture.root,
+            .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = fixture.root },
+        });
+        errdefer fixture.runner.deinit();
+        fixture.scheduler = .init(gpa, fixture.db, fixture.clock.clock(), .{
+            .runners = .{ .context = fixture, .vtable = &.{
+                .spawn = TestHost.spawn,
+                .kill = TestHost.kill,
+            } },
+            .preparer = .{ .context = fixture, .begin_fn = TestHost.begin },
+        });
+        errdefer fixture.scheduler.deinit();
+        fixture.cleaner = try Cleaner.init(gpa, stdio, .{
+            .context = fixture,
+            .submit_fn = submit,
+        }, fixture.root, 100);
+    }
+
+    fn deinit(fixture: *RetainedFixture) void {
+        fixture.cleaner.deinit();
+        fixture.scheduler.deinit();
+        fixture.runner.deinit();
+        fixture.db.close();
+    }
+
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
+        const fixture: *RetainedFixture = @ptrCast(@alignCast(context));
+        if (fixture.pending != null) return error.QueueFull;
+        fixture.pending = job;
+    }
+
+    fn seed(fixture: *RetainedFixture, run: *const run_module.Run) !void {
+        try fixture.scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
+        fixture.scheduler.actor.entries.appendAssumeCapacity(.{ .run = try run.clone(gpa) });
+        try db_module.run_put(fixture.db, gpa, run, "s_1", "kept answer\nafter the first line");
+        fixture.cleaner.sweep(&fixture.scheduler, fixture.clock.wall);
+        try testing.expect(fixture.cleaner.reserves(0));
+    }
+
+    fn row(fixture: *const RetainedFixture) run_module.Run {
+        return .{
+            .id = "yw_source",
+            .parent = "sup:s_1",
+            .cwd = fixture.root,
+            .state = .done,
+            .cleanup = .approved,
+            .cleanup_why = run_module.CleanupWhy.APPROVED,
+            .wt_path = fixture.tree,
+            .wt_branch = work_branch,
+            .wt_base = "main",
+            .attempts = 3,
+        };
+    }
+
+    fn run_job(fixture: *RetainedFixture) !Pool.Job {
+        const job = fixture.pending orelse return error.NoCleanupJob;
+        fixture.pending = null;
+        job.run(job.context);
+        return job;
+    }
+
+    fn finish(fixture: *RetainedFixture, job: Pool.Job) !void {
+        try fixture.cleaner.finish(&fixture.scheduler, job.token);
+    }
+
+    fn expect_refusal(fixture: *RetainedFixture, arena: Allocator, expected: []const u8, original: *const run_module.Run) !void {
+        try testing.expect(!fixture.cleaner.reserves(0));
+        try testing.expect(fixture.pending == null);
+        _ = try std.Io.Dir.cwd().statFile(stdio, original.wt_path, .{});
+        const rows = try db_module.run_load(fixture.runner.db, arena, false);
+        for (rows) |saved| {
+            if (!std.mem.eql(u8, saved.id, original.id)) continue;
+            try testing.expectEqualStrings(original.wt_path, saved.wt_path);
+            try testing.expectEqual(.approved, saved.cleanup);
+            try testing.expectEqualStrings(expected, saved.cleanup_why);
+            break;
+        } else return error.NoRetainedRow;
+        const stop_flag: std.atomic.Value(bool) = .init(false);
+        const result = try codemode.run(gpa, arena, .{
+            .context = fixture,
+            .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+        }, try arena.print(
+            \\local id = '{s}'
+            \\local got = tools.worker{{id=id}}
+            \\assert(type(got) == 'table' and got.id == id and got.state == 'done')
+            \\return got.text
+        , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings(try arena.print(
+            "{s} · done\ncleanup approved, waiting: {s}\n\nkept answer",
+            .{ original.id, expected },
+        ), result.text);
+    }
+
+    fn git_line(arena: Allocator, root: []const u8, args: []const []const u8) ![]const u8 {
+        const git = @import("../workers/risk_review.zig").git;
+        const result = (try git(arena, stdio, root, args)) orelse return error.GitFailed;
+        return std.mem.trimEnd(u8, result, "\r\n");
+    }
+};
+
+test "workers retained source K: commit the generation before removing the checkout" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: RetainedFixture = .{};
+    try fixture.init(arena, &tmp);
+    defer fixture.deinit();
+    const row = fixture.row();
+    const scratch = try arena.alloc(u8, 4 * retained_tree.OUTPUT_BYTES_MAX);
+    const missing = try retained_tree.validate(testing.io, scratch, &row, .{});
+    try testing.expectEqual(@as(?retained_tree.Refusal, .incomplete), missing);
+    try testing.expectEqualStrings("retained source identity is incomplete", missing.?.text());
+    const tip = try RetainedFixture.git_line(arena, fixture.tree, &.{ "rev-parse", "HEAD" });
+    try fixture.seed(&row);
+    const check_job = try fixture.run_job();
+    const before = try db_module.run_load(fixture.runner.db, arena, false);
+    try testing.expectEqual(@as(usize, 1), before.len);
+    try testing.expectEqualStrings("", before[0].wt_ref);
+    try testing.expectEqualStrings(tip, try RetainedFixture.git_line(arena, fixture.repo, &.{
+        "rev-parse", "--verify", RetainedFixture.ref,
+    }));
+    try fixture.finish(check_job);
+    try testing.expect(fixture.cleaner.reserves(0));
+    const saved = try db_module.run_load(fixture.runner.db, arena, false);
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqualStrings(RetainedFixture.ref, saved[0].wt_ref);
+    try testing.expectEqualStrings(tip, saved[0].wt_tip);
+    try testing.expectEqualStrings(fixture.repo, saved[0].wt_repo);
+    try testing.expectEqualStrings(fixture.tree, saved[0].wt_saved_path);
+    try testing.expectEqualStrings(fixture.tree, saved[0].wt_path);
+    try testing.expectEqualStrings(RetainedFixture.work_branch, saved[0].wt_branch);
+    var ids: retained_tree.Identities = .{};
+    try testing.expect(try retained_tree.identity(testing.io, scratch, fixture.tree, fixture.repo, &ids));
+    try testing.expectEqualStrings(ids.tree(), saved[0].wt_identity);
+    try testing.expectEqualStrings(ids.admin(), saved[0].wt_admin_identity);
+    try testing.expectEqual(@as(?retained_tree.Refusal, null), try retained_tree.validate(testing.io, scratch, &saved[0], .{}));
+    try fixture.finish(try fixture.run_job());
+    try testing.expect(!fixture.cleaner.reserves(0));
+    try testing.expect(try retained_tree.registry_absent(testing.io, scratch, fixture.repo, fixture.tree));
+    const after = try db_module.run_load(fixture.runner.db, arena, false);
+    try testing.expectEqual(@as(usize, 1), after.len);
+    try testing.expectEqual(.done, after[0].cleanup);
+    try testing.expectEqualStrings("", after[0].wt_path);
+    try testing.expectEqualStrings(saved[0].wt_ref, after[0].wt_ref);
+    try testing.expectEqualStrings(saved[0].wt_saved_path, after[0].wt_saved_path);
+    try testing.expectEqualStrings(tip, try RetainedFixture.git_line(arena, fixture.repo, &.{
+        "rev-parse", "--verify", RetainedFixture.ref,
+    }));
+    try testing.expectEqualStrings(tip, try RetainedFixture.git_line(arena, fixture.repo, &.{
+        "rev-parse", "--verify", RetainedFixture.work_branch,
+    }));
+    try testing.expectEqualStrings("kept answer\nafter the first line", (try db_module.run_answer(
+        fixture.runner.db,
+        arena,
+        "yw_source",
+    )).?);
+}
+
+test "workers retained source K: exact receiver refusals for repository, ref and identities" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const cases = [_]struct { row: u8, expected: []const u8 }{
+        .{ .row = 2, .expected = "cleanup pending: retained source ref is missing or changed" },
+        .{ .row = 3, .expected = "cleanup pending: retained source branch is missing or changed; no replacement was adopted" },
+        .{ .row = 25, .expected = "cleanup pending: cannot resolve source repository" },
+        .{ .row = 27, .expected = "cleanup pending: invalid retained source ref" },
+        .{ .row = 28, .expected = "cleanup pending: retained generation identity changed" },
+        .{ .row = 29, .expected = "cleanup pending: retained source ref conflicts or could not be created" },
+        .{ .row = 30, .expected = "cleanup pending: source directory identity is uncertain" },
+        .{ .row = 31, .expected = "cleanup pending: source directory identity changed" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("retained source K{d}\n", .{case.row});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fixture: RetainedFixture = .{};
+        try fixture.init(arena, &tmp);
+        defer fixture.deinit();
+        var row = fixture.row();
+        const head = try RetainedFixture.git_line(arena, fixture.tree, &.{ "rev-parse", "HEAD" });
+        const base = try RetainedFixture.git_line(arena, fixture.root, &.{ "rev-parse", "HEAD" });
+        switch (case.row) {
+            2, 28, 31 => {
+                row.wt_ref = RetainedFixture.ref;
+                row.wt_repo = fixture.repo;
+                row.wt_saved_path = fixture.tree;
+                row.wt_tip = if (case.row == 28) base else head;
+                if (case.row == 31) {
+                    row.wt_identity = "0/1";
+                    row.wt_admin_identity = "0/2";
+                    _ = try RetainedFixture.git_line(arena, fixture.repo, &.{
+                        "update-ref", RetainedFixture.ref, head,
+                    });
+                }
+            },
+            3 => row.wt_branch = "foreign",
+            25 => try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try arena.print(
+                "{s}/.git",
+                .{fixture.tree},
+            ), .data = "not Git metadata\n" }),
+            27 => row.id = "yw_source..invalid",
+            29 => _ = try RetainedFixture.git_line(arena, fixture.repo, &.{
+                "update-ref", RetainedFixture.ref, base,
+            }),
+            30 => {
+                row.wt_path = fixture.root;
+                row.wt_branch = "main";
+            },
+            else => unreachable,
+        }
+        try fixture.seed(&row);
+        try fixture.finish(try fixture.run_job());
+        try fixture.expect_refusal(arena, case.expected, &row);
+        if (case.row == 29) try testing.expectEqualStrings(base, try RetainedFixture.git_line(
+            arena,
+            fixture.repo,
+            &.{ "rev-parse", "--verify", RetainedFixture.ref },
+        ));
+    }
+}
+
+test "workers retained source K: confirm save, source and owner before any removal" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const cases = [_]struct { row: u8, expected: []const u8 }{
+        .{ .row = 32, .expected = "cleanup pending: retained source metadata could not be saved" },
+        .{ .row = 33, .expected = "cleanup pending: source changed before removal" },
+        .{ .row = 34, .expected = "cleanup pending: owner changed before removal" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("retained source K{d}\n", .{case.row});
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fixture: RetainedFixture = .{};
+        try fixture.init(arena, &tmp);
+        defer fixture.deinit();
+        if (case.row == 33) {
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.git/info/exclude", .data = "private.txt\n" });
+        }
+        const row = fixture.row();
+        try fixture.seed(&row);
+        const checked = try fixture.run_job();
+        switch (case.row) {
+            32 => try fixture.db.exec(
+                \\CREATE TRIGGER fail_retained_save BEFORE UPDATE OF data ON run
+                \\WHEN json_extract(NEW.data, '$.wt_ref') != ''
+                \\BEGIN SELECT raise(ABORT, 'cannot save retained source'); END;
+            ),
+            33 => {},
+            34 => try db_module.run_put(fixture.runner.db, testing.allocator, &.{
+                .id = "yw_other",
+                .state = .running,
+                .cwd = fixture.tree,
+            }, "s_1", null),
+            else => unreachable,
+        }
+        try fixture.finish(checked);
+        if (case.row == 33) {
+            try testing.expect(fixture.cleaner.reserves(0));
+            const saved = try db_module.run_load(fixture.runner.db, arena, false);
+            try testing.expectEqualStrings(RetainedFixture.ref, saved[0].wt_ref);
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = "linked/private.txt", .data = "keep\n" });
+            try fixture.finish(try fixture.run_job());
+            const data = try tmp.dir.readFileAlloc(testing.io, "linked/private.txt", arena, .limited(16));
+            try testing.expectEqualStrings("keep\n", data);
+        }
+        try fixture.expect_refusal(arena, case.expected, &row);
+        const rows = try db_module.run_load(fixture.runner.db, arena, false);
+        for (rows) |saved| {
+            if (!std.mem.eql(u8, saved.id, row.id)) continue;
+            try testing.expectEqualStrings(if (case.row == 32) "" else RetainedFixture.ref, saved.wt_ref);
+            break;
+        } else return error.NoRetainedRow;
+        const tip = try RetainedFixture.git_line(arena, fixture.tree, &.{ "rev-parse", "HEAD" });
+        try testing.expectEqualStrings(tip, try RetainedFixture.git_line(arena, fixture.repo, &.{
+            "rev-parse", "--verify", RetainedFixture.ref,
+        }));
+    }
+}
 
 test "runner coordination: start{} writes a request row and gets the host's reply row; no host times out" {
     const gpa = testing.allocator;
