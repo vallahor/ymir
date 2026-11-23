@@ -267,7 +267,8 @@ test "lanes with Io.Group" {
 fn take_chunks(input: []const u32, next: *std.atomic.Value(u32), out: *LaneResult) void {
     const chunk = 64;
     var sum: u64 = 0;
-    while (true) {
+    const takes_max = input.len / chunk + 1; // the limit: one lane takes every chunk
+    for (0..takes_max) |_| {
         const start = next.fetchAdd(chunk, .monotonic);
         if (start >= input.len) break;
         for (input[start..@min(input.len, start + chunk)]) |v| sum += v;
