@@ -216,7 +216,11 @@ fn perform_intent(
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
     const result = try client.call(arena, .@"vcs/diff", .{ .session = session, .against = "HEAD" });
-    const files = try ymir_client.diff.files(arena, result.diff, @import("diff_view.zig").FILES_MAX);
+    const files = try ymir_client.diff.files(
+        arena,
+        result.diff,
+        @import("diff_view.zig").FILES_MAX,
+    );
     app.take_diff(files);
 }
 
@@ -536,11 +540,13 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         const worker = app.workers.find(event.session) orelse return .ignored;
         switch (event.type) {
             .@"session.updated" => {
-                const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse return .ignored;
+                const data = decode(wire.SessionUpdatedData, scratch, event.data) orelse
+                    return .ignored;
                 app.workers.set_name(worker, data.title orelse return .ignored);
             },
             .@"settings.updated" => {
-                const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return .ignored;
+                const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse
+                    return .ignored;
                 if (!std.mem.eql(u8, data.key, "x-ymir/state")) return .ignored;
                 app.workers.set_display(worker, data.value);
             },
