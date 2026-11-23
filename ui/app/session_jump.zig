@@ -1,6 +1,7 @@
 //! Session shortcuts use the sidebar plan, including rows outside its scroll viewport.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ymui = @import("ymui");
 const app_file = @import("app.zig");
 const sidebar = @import("sidebar.zig");
@@ -44,16 +45,17 @@ pub const Jump = union(enum) {
 
 pub fn binding(key: ymui.event.Key) ?Jump {
     if (key.code != .codepoint or key.action != .press) return null;
-    if (key.mods.eql(.{ .super = true, .shift = true })) return switch (key.codepoint) {
+    const mac = builtin.os.tag == .macos;
+    if (!key.mods.eql(.{ .super = mac, .ctrl = !mac, .shift = key.mods.shift })) return null;
+    if (key.mods.shift) return switch (key.codepoint) {
         '[', '{' => .previous,
         ']', '}' => .next,
         else => null,
     };
-    if (key.mods.eql(.{ .super = true })) return switch (key.codepoint) {
+    return switch (key.codepoint) {
         '1'...'9' => .{ .numbered = key.codepoint - '1' },
         else => null,
     };
-    return null;
 }
 
 comptime {

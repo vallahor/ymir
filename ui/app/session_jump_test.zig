@@ -11,8 +11,9 @@ const testing = std.testing;
 const Testing = ymui.testing.Testing;
 const Case = enum { previous, next, numbered };
 
-const CMD: ymui.event.Modifiers = .{ .super = true };
-const CMD_SHIFT: ymui.event.Modifiers = .{ .super = true, .shift = true };
+const MAC = builtin.os.tag == .macos;
+const CMD: ymui.event.Modifiers = .{ .super = MAC, .ctrl = !MAC };
+const CMD_SHIFT: ymui.event.Modifiers = .{ .super = MAC, .ctrl = !MAC, .shift = true };
 const REPLY = "StoredReply";
 
 fn key(char: u21, mods: ymui.event.Modifiers) ymui.event.Key {
@@ -94,14 +95,18 @@ fn reopen(case: Case) !void {
     held.action = .repeat;
     try send(&t, ctx, &app, held);
     try testing.expectEqual(.none, app.intent);
-    const wrong = key(shortcut.codepoint, .{ .ctrl = true, .shift = case != .numbered });
+    const wrong = key(shortcut.codepoint, .{
+        .super = !MAC,
+        .ctrl = MAC,
+        .shift = shortcut.mods.shift,
+    });
     try send(&t, ctx, &app, wrong);
     try testing.expectEqual(.none, app.intent);
     switch (case) {
         .previous => {
-            try t.click_tag(ctx, "side_settings");
+            app.palette.open_settings();
             _ = try t.settle(ctx, &app);
-            try testing.expect(app.palette.shown);
+            try testing.expect(app.modal_shown);
             try send(&t, ctx, &app, shortcut);
             try testing.expectEqual(.none, app.intent);
             try t.press_key(.escape, .{});
@@ -171,7 +176,13 @@ test "session jump: exact chords and row order with no open row" {
     try testing.expectEqual(null, jumps.binding(key(']', CMD)));
     try testing.expectEqual(null, jumps.binding(key('1', CMD_SHIFT)));
     try testing.expectEqual(null, jumps.binding(key('0', CMD)));
-    try testing.expectEqual(null, jumps.binding(key('2', .{ .super = true, .alt = true })));
+    var alt = CMD;
+    alt.alt = true;
+    try testing.expectEqual(null, jumps.binding(key('2', alt)));
+    const both: ymui.event.Modifiers = .{ .super = true, .ctrl = true };
+    try testing.expectEqual(null, jumps.binding(key('2', both)));
+    const both_shift: ymui.event.Modifiers = .{ .super = true, .ctrl = true, .shift = true };
+    try testing.expectEqual(null, jumps.binding(key(']', both_shift)));
     for (0..9) |rank| {
         const digit: u21 = @intCast('1' + rank);
         try testing.expectEqual(rank, jumps.binding(key(digit, CMD)).?.numbered);
