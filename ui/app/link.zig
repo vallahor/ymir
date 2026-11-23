@@ -14,6 +14,7 @@ const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
+const schema_file = @import("schema.zig");
 const providers_file = @import("settings_providers.zig");
 
 const wire = ymir_client.wire;
@@ -484,6 +485,70 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
+    if (app.palette.schema.context != null) {
+        const value = read_context(client, arena, session) catch |err| switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
+        app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+    }
+}
+
+fn read_context(
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+) ymir_client.client.Error!wire.Value {
+    const read = try client.call(arena, .@"settings/read", .{
+        .session = session,
+        .scope = .global,
+        .keys = &.{"context"},
+    });
+    return if (read.settings.len == 0) .null else read.settings[0].value;
+}
+
+/// The wire replaces the whole object. Keep all other members, including unknown ones.
+pub fn edit_context(
+    arena: Allocator,
+    current: wire.Value,
+    edit: schema_file.ContextEdit,
+) Allocator.Error!wire.Value {
+    var object: std.json.ObjectMap = .{};
+    if (current == .object) object = try current.object.clone(arena);
+    errdefer object.deinit(arena);
+    const key = @tagName(edit.limit);
+    if (edit.value) |value| {
+        try object.put(arena, key, .{ .integer = value });
+    } else {
+        _ = object.orderedRemove(key);
+    }
+    if (object.count() > 0) return .{ .object = object };
+    object.deinit(arena);
+    return .null;
+}
+
+fn write_context(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    edit: schema_file.ContextEdit,
+) Error!void {
+    const current = read_context(client, arena, session) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    const value = try edit_context(arena, current, edit);
+    _ = client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .global,
+        .key = "context",
+        .value = value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    app.take_setting(.{ .key = "context", .value = value, .scope = .global });
 }
 
 /// `settings/write` of the palette's choice at the scope of its key. The value counts at once;
@@ -495,6 +560,7 @@ fn write_setting(
     chosen: palette_file.Chosen,
 ) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
+    if (chosen == .context) return write_context(app, client, arena, session, chosen.context);
     const write = app.palette.write_of(chosen) orelse return;
     // The palette's texts change with its lists: the call and the notice keep copies.
     const key = try arena.dupe(u8, write.key);

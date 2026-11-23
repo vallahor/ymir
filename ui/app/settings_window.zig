@@ -646,6 +646,10 @@ pub const Window = struct {
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
+            .context => if (palette.schema.context) |settings|
+                window.context_rows(ctx, settings)
+            else
+                window.schema_rows(ctx, palette, status, page),
             else => window.schema_rows(ctx, palette, status, page),
         };
     }
@@ -670,6 +674,69 @@ pub const Window = struct {
         defer controls.settings_row_end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
+    }
+
+    fn context_rows(
+        window: *Window,
+        ctx: *Context,
+        settings: schema_file.ContextSettings,
+    ) Error!?Action {
+        try controls.section_header(ctx, @src(), "Context summary", .{});
+        const at = try window.context_limit(ctx, .at, settings.at);
+        const keep = try window.context_limit(ctx, .keep, settings.keep);
+        return at orelse keep;
+    }
+
+    fn context_limit(
+        window: *Window,
+        ctx: *Context,
+        limit: schema_file.ContextLimit,
+        tokens: ?i64,
+    ) Error!?Action {
+        const labels: []const []const u8 = switch (limit) {
+            .at => &.{ "≤ 180K (default)", "100K", "150K", "200K", "300K", "500K", "800K" },
+            .keep => &.{ "15K (default)", "30K", "60K", "100K" },
+        };
+        const steps: []const ?i64 = switch (limit) {
+            .at => &.{ null, 100_000, 150_000, 200_000, 300_000, 500_000, 800_000 },
+            .keep => &.{ null, 30_000, 60_000, 100_000 },
+        };
+        var selected: ?u32 = null;
+        for (steps, 0..) |step, at| {
+            if (step == tokens) selected = @intCast(at);
+        }
+        var buffer: [24]u8 = undefined;
+        const shown = if (tokens) |size|
+            std.mem.print(&buffer, "{d}K", .{@divTrunc(size, 1000)}) catch unreachable
+        else switch (limit) {
+            .at => "≤ 180K",
+            .keep => "15K",
+        };
+        const key = switch (limit) {
+            .at => "ctx_at",
+            .keep => "ctx_keep",
+        };
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(limit) },
+            .tag = "settings_row",
+            .title = switch (limit) {
+                .at => "Summarize at",
+                .keep => "Keep",
+            },
+            .description = switch (limit) {
+                .at => "Context size in tokens that triggers a summary of older steps.",
+                .keep => "Tokens of the newest steps to keep after a summary.",
+            },
+            .dirty = tokens != null,
+        });
+        defer controls.settings_row_end(ctx);
+        const picked = try controls.select(ctx, @src(), &window.select, labels, selected, .{
+            .tag = key,
+            .text = shown,
+        });
+        const value = if (row.reset) null else steps[picked orelse return null];
+        if (value == tokens) return null;
+        return .{ .chosen = .{ .context = .{ .limit = limit, .value = value } } };
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
@@ -767,7 +834,8 @@ pub const Window = struct {
         const key = entry.key();
         switch (entry.edit) {
             .toggle => {
-                var on = if (entry.value()) |value| std.mem.eql(u8, value, "true") else false;
+                const value = entry.value() orelse entry.default() orelse "false";
+                var on = std.mem.eql(u8, value, "true");
                 if (try ymui.toggle(ctx, @src(), "", &on, .{ .tag = key })) {
                     return .{ .chosen = .{ .toggle = .{ .entry = row, .on = on } } };
                 }
@@ -825,6 +893,7 @@ pub const Window = struct {
         if (current == null) if (status.current[known]) |at| {
             current = at;
         };
+        if (current == null) current = value_index(values, entry.default());
         const on_at = value_index(values, "on");
         if (values.len == 2 and on_at != null and current != null) {
             var on = current.? == on_at.?;

@@ -104,6 +104,12 @@ pub const SETTINGS = [_]Setting{
         .values = &.{ "on", "reads", "off" },
     },
     .{
+        .key = "driver",
+        .about = "the backend of new sessions",
+        .values = &.{ "ymir", "claude-code" },
+        .labels = &.{ "ymir", "Claude Code" },
+    },
+    .{
         .key = "codemode_preferred",
         .about = "the tool texts prefer codemode",
         .type = .boolean,
