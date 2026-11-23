@@ -640,7 +640,8 @@ fn check_start_step(
     n: u32,
     name: *[]const u8,
 ) planner.Error!?[]const u8 {
-    const current = (try planner.load(coordinator.planner_db, arena, coordinator.caller.plan)) orelse {
+    const plan_id = coordinator.caller.plan;
+    const current = (try planner.load(coordinator.planner_db, arena, plan_id)) orelse {
         return "no open plan: the step was not given to it";
     };
     if (current.state != .open) return "the plan is not open";
