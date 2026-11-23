@@ -40,7 +40,12 @@ pub fn status(arena: Allocator, io: Io, places: fff.Places) Allocator.Error!Stat
     return out;
 }
 
-fn library_exists(arena: Allocator, io: Io, folder: []const u8, tag: []const u8) Allocator.Error!bool {
+fn library_exists(
+    arena: Allocator,
+    io: Io,
+    folder: []const u8,
+    tag: []const u8,
+) Allocator.Error!bool {
     const path = try std.fs.path.join(arena, &.{ folder, tag, fff.LIBRARY_NAME });
     Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;
@@ -72,10 +77,11 @@ pub fn check(arena: Allocator, source: transport.Source) Allocator.Error!Checked
 /// GitHub orders this list. Use the first non-draft entry for this machine, even if it
 /// is a prerelease or the tag does not compare as a semantic version.
 fn select(arena: Allocator, data: []const u8) Allocator.Error!?Release {
-    const entries = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    const entries = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
     if (entries != .array) return null;
     for (entries.array.items[0..@min(entries.array.items.len, RELEASES_MAX)]) |entry| {
         if (entry != .object) continue;
@@ -97,14 +103,20 @@ fn select(arena: Allocator, data: []const u8) Allocator.Error!?Release {
         if (checksum) |hash_url| {
             if (!valid_download(hash_url, tag, ASSET ++ ".sha256")) return null;
         }
-        return .{ .tag = tag, .url = download, .checksum_url = checksum, .nightly = flag(entry, "prerelease") };
+        return .{
+            .tag = tag,
+            .url = download,
+            .checksum_url = checksum,
+            .nightly = flag(entry, "prerelease"),
+        };
     }
     return null;
 }
 
 fn valid_download(url: []const u8, tag: []const u8, name: []const u8) bool {
     if (!std.mem.startsWith(u8, url, DOWNLOAD_PREFIX)) return false;
-    const version, const filename = std.mem.cutScalar(u8, url[DOWNLOAD_PREFIX.len..], '/') orelse return false;
+    const suffix = url[DOWNLOAD_PREFIX.len..];
+    const version, const filename = std.mem.cutScalar(u8, suffix, '/') orelse return false;
     return std.mem.eql(u8, version, tag) and std.mem.eql(u8, filename, name);
 }
 
@@ -172,7 +184,13 @@ fn matches_checksum(bytes: []const u8, sums: []const u8) bool {
 }
 
 /// Stage beside the installed versions. A failed probe never replaces a live library or marker.
-fn install_verified(arena: Allocator, io: Io, folder: []const u8, tag: []const u8, bytes: []const u8) !Notice {
+fn install_verified(
+    arena: Allocator,
+    io: Io,
+    folder: []const u8,
+    tag: []const u8,
+    bytes: []const u8,
+) !Notice {
     const cwd = Io.Dir.cwd();
     try cwd.createDirPath(io, folder);
     var nonce: [12]u8 = undefined;
@@ -189,7 +207,13 @@ fn install_verified(arena: Allocator, io: Io, folder: []const u8, tag: []const u
 }
 
 /// Called only after a successful probe; the marker changes after the library is in place.
-fn activate(arena: Allocator, io: Io, folder: []const u8, tag: []const u8, staged: []const u8) !Notice {
+fn activate(
+    arena: Allocator,
+    io: Io,
+    folder: []const u8,
+    tag: []const u8,
+    staged: []const u8,
+) !Notice {
     const cwd = Io.Dir.cwd();
     const marker = try fff.read_marker(arena, io, folder);
     if (std.mem.eql(u8, marker.current, tag)) {
@@ -243,7 +267,10 @@ fn previous(arena: Allocator, io: Io, places: fff.Places) !Notice {
         try Io.Dir.cwd().deleteFile(io, path);
     } else {
         if (!try library_exists(arena, io, folder, marker.previous)) return .no_previous;
-        try write_marker(arena, io, folder, .{ .current = marker.previous, .previous = marker.current });
+        try write_marker(arena, io, folder, .{
+            .current = marker.previous,
+            .previous = marker.current,
+        });
     }
     return .changed;
 }
@@ -334,14 +361,25 @@ const Job = struct {
         gpa.destroy(job);
     }
 
-    fn run(job: *Job, gpa: Allocator, io: Io, places: fff.Places, command: Command, latest: ?Release) Notice {
+    fn run(
+        job: *Job,
+        gpa: Allocator,
+        io: Io,
+        places: fff.Places,
+        command: Command,
+        latest: ?Release,
+    ) Notice {
         defer job.done.set(io);
         const arena = job.arena_state.allocator();
         var client: std.http.Client = .{ .io = io, .allocator = gpa };
         defer client.deinit();
         var detached: Io.Group = .init;
         defer detached.cancel(io);
-        var http: transport.HttpSource = .{ .client = &client, .detached = &detached, .user_agent = "ymir" };
+        var http: transport.HttpSource = .{
+            .client = &client,
+            .detached = &detached,
+            .user_agent = "ymir",
+        };
         return switch (command) {
             .status => unreachable,
             .check => switch (check(arena, http.source()) catch .failed) {
@@ -369,7 +407,8 @@ const STABLE_URL = DOWNLOAD_PREFIX ++ "0.12.0/" ++ ASSET;
 const API_ANSWER =
     "[{\"tag_name\":\"draft\",\"draft\":true,\"assets\":[{\"name\":\"" ++ ASSET ++
     "\",\"browser_download_url\":\"" ++ DOWNLOAD_PREFIX ++ "draft/" ++ ASSET ++ "\"}]}," ++
-    "{\"tag_name\":\"other\",\"assets\":[{\"name\":\"wrong\",\"browser_download_url\":\"bad\"}]}," ++
+    "{\"tag_name\":\"other\",\"assets\":[" ++
+    "{\"name\":\"wrong\",\"browser_download_url\":\"bad\"}]}," ++
     "{\"tag_name\":\"nightly\",\"prerelease\":true,\"assets\":[{\"name\":\"" ++ ASSET ++
     "\",\"browser_download_url\":\"" ++ NIGHTLY_URL ++ "\"},{\"name\":\"" ++ ASSET ++
     ".sha256\",\"browser_download_url\":\"" ++ NIGHTLY_URL ++ ".sha256\"}]}," ++
@@ -386,12 +425,23 @@ const FakeSource = struct {
         return .{ .context = fake, .fetch_fn = fetch };
     }
 
-    fn fetch(context: *anyopaque, _: Allocator, url: []const u8, bytes_max: u32, kind: transport.FetchKind) Allocator.Error!transport.Source.Fetched {
+    fn fetch(
+        context: *anyopaque,
+        _: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+        kind: transport.FetchKind,
+    ) Allocator.Error!transport.Source.Fetched {
         const fake: *FakeSource = @ptrCast(@alignCast(context));
         fake.calls += 1;
         const data = switch (kind) {
             .api => if (std.mem.eql(u8, url, RELEASES_URL)) fake.answer else null,
-            .asset => if (std.mem.eql(u8, url, NIGHTLY_URL)) fake.binary else if (std.mem.eql(u8, url, NIGHTLY_URL ++ ".sha256")) fake.checksum else null,
+            .asset => if (std.mem.eql(u8, url, NIGHTLY_URL))
+                fake.binary
+            else if (std.mem.eql(u8, url, NIGHTLY_URL ++ ".sha256"))
+                fake.checksum
+            else
+                null,
         } orelse return .{ .failure = "no fixture response" };
         if (data.len > bytes_max) return .{ .failure = "fixture response too large" };
         return .{ .data = data };
@@ -486,11 +536,20 @@ test "fff settings: bad downloads keep the marker and Use previous swaps it or r
     try write_marker(arena, io, root, .{ .current = "0.12.0", .previous = "0.11.1" });
     var fake: FakeSource = .{};
     const release = (try check(arena, fake.source())).release;
-    try testing.expectEqual(.download_failed, try install(arena, io, places, fake.source(), release));
+    try testing.expectEqual(
+        .download_failed,
+        try install(arena, io, places, fake.source(), release),
+    );
     fake.binary = "not a library";
-    try testing.expectEqual(.checksum_download_failed, try install(arena, io, places, fake.source(), release));
+    try testing.expectEqual(
+        .checksum_download_failed,
+        try install(arena, io, places, fake.source(), release),
+    );
     fake.checksum = "deadbeef";
-    try testing.expectEqual(.checksum_mismatch, try install(arena, io, places, fake.source(), release));
+    try testing.expectEqual(
+        .checksum_mismatch,
+        try install(arena, io, places, fake.source(), release),
+    );
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(fake.binary.?, &digest, .{});
     fake.checksum = try arena.print("{s}  {s}\n", .{ std.fmt.bytesToHex(digest, .upper), ASSET });

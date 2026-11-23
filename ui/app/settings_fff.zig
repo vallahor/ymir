@@ -103,7 +103,10 @@ pub const State = struct {
         var note: [320]u8 = undefined;
         const description = if (state.version.len > 0)
             std.mem.print(&note, NOTE, .{ state.version.text(), source }) catch unreachable
-        else if (state.unavailable) "This server does not report its fff library." else "Reading the server's fff version…";
+        else if (state.unavailable)
+            "This server does not report its fff library."
+        else
+            "Reading the server's fff version…";
         {
             _ = try controls.settings_row_begin(ctx, @src(), .{
                 .key = .{ .number = KEY },
@@ -156,7 +159,9 @@ pub const State = struct {
             .checked => if (std.mem.eql(u8, state.latest.text(), state.version.text()))
                 "Up to date"
             else
-                std.mem.print(&buffer, "fff {s} is available", .{state.latest.text()}) catch unreachable,
+                std.mem.print(&buffer, "fff {s} is available", .{
+                    state.latest.text(),
+                }) catch unreachable,
             .check_failed => "Could not reach GitHub",
             .none_found => "No release has a library for this machine",
             .bad_release => "bad release",

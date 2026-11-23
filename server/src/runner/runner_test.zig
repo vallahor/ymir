@@ -4022,19 +4022,24 @@ test "runner: a plugin command returns its value" {
 test "fff settings: client command checks access, session, and args before reading status" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    var search = @import("../search/backends.zig").init(testing.allocator, testing.io, fixture.root);
+    const Search = @import("../search/backends.zig");
+    var search = Search.init(testing.allocator, testing.io, fixture.root);
     defer search.deinit();
     var options = fixture.options(fixture.root, null);
     options.search = &search;
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    const prefix = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/plugin/command\",\"params\":" ++
+    const prefix = "{\"jsonrpc\":\"2.0\",\"id\":5," ++
+        "\"method\":\"x-ymir/plugin/command\",\"params\":" ++
         "{\"plugin\":\"x-ymir/fff\",\"command\":\"status\",";
     const Case = struct { params: []const u8, result: []const u8 };
     for ([_]Case{
         .{ .params = "\"session\":\"s_1\"}}", .result = "\"version\":\"0.11.0\"" },
         .{ .params = "\"session\":\"s_2\"}}", .result = "\"kind\":\"not_found\"" },
-        .{ .params = "\"session\":\"s_1\",\"level\":\"view\"}}", .result = "\"kind\":\"forbidden\"" },
+        .{
+            .params = "\"session\":\"s_1\",\"level\":\"view\"}}",
+            .result = "\"kind\":\"forbidden\"",
+        },
         .{ .params = "\"session\":\"s_1\",\"args\":{}}}", .result = "\"kind\":\"invalid_params\"" },
     }) |case| {
         const line = try testing.allocator.print("{s}{s}", .{ prefix, case.params });

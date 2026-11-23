@@ -297,7 +297,8 @@ fn perform_intent(
     // Settings uses the current main session's runner. No session is not a host refusal.
     if (app.current()) |session| {
         if (app.settings_window.fff.take_command()) |command| {
-            const result = try @import("settings_fff_link.zig").request(client, arena, session, command);
+            const fff = @import("settings_fff_link.zig");
+            const result = try fff.request(client, arena, session, command);
             app.settings_window.fff.accept(result);
         }
     }

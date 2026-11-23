@@ -20,7 +20,8 @@ pub fn request(
         error.Remote => return null,
         else => return err,
     };
-    return std.json.parseFromValueLeaky(fff.Reply, arena, reply.value, .{ .ignore_unknown_fields = true }) catch |err|
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    return std.json.parseFromValueLeaky(fff.Reply, arena, reply.value, options) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadMessage,

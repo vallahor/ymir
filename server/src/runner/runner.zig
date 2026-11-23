@@ -4959,8 +4959,12 @@ fn fff_command(
         command,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ConcurrencyUnavailable => return runner.reply_kind(message.id, .internal, "cannot start fff job"),
-        error.NoRelease => return runner.reply_kind(message.id, .conflict, "check for an fff release first"),
+        error.ConcurrencyUnavailable => {
+            return runner.reply_kind(message.id, .internal, "cannot start fff job");
+        },
+        error.NoRelease => {
+            return runner.reply_kind(message.id, .conflict, "check for an fff release first");
+        },
     };
     const json = try std.json.Stringify.valueAlloc(arena, result, .{});
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = json } });
