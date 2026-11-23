@@ -46,7 +46,13 @@ pub fn parse(text: []const u8) ?Ident {
     return .{ .pid = pid, .start = start };
 }
 
-extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, size: c_int) c_int;
+extern "c" fn proc_pidinfo(
+    pid: c_int,
+    flavor: c_int,
+    arg: u64,
+    buffer: ?*anyopaque,
+    size: c_int,
+) c_int;
 
 /// `struct proc_bsdinfo` of <sys/proc_info.h>, the fields up to the start time.
 const BsdInfo = extern struct {
@@ -104,7 +110,8 @@ fn stat_start(text: []const u8) ?u64 {
     var index: u32 = 0;
     while (fields.next()) |field| : (index += 1) {
         if (index == 0 and std.mem.eql(u8, field, "Z")) return null;
-        if (index == 19) return std.fmt.parseInt(u64, std.mem.trimEnd(u8, field, "\n"), 10) catch null;
+        if (index == 19)
+            return std.fmt.parseInt(u64, std.mem.trimEnd(u8, field, "\n"), 10) catch null;
     }
     return null;
 }
@@ -171,7 +178,11 @@ pub const OnGone = *const fn () void;
 pub fn watch(io: std.Io, owners: Owners, on_gone: OnGone) std.Thread.SpawnError!void {
     if (owners.gone) return on_gone();
     if (owners.count == 0) return;
-    const thread = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, poll, .{ io, owners, on_gone });
+    const thread = try std.Thread.spawn(
+        .{ .stack_size = 64 * 1024 },
+        poll,
+        .{ io, owners, on_gone },
+    );
     thread.detach();
 }
 
@@ -200,8 +211,13 @@ test "lifeline: parse takes pid:start or pid, and nothing else" {
 }
 
 test "lifeline: the start of a /proc stat line" {
-    try testing.expectEqual(@as(?u64, 777), stat_start("5 (a b) c) S 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2\n"));
-    try testing.expect(stat_start("5 (z) Z 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2") == null);
+    try testing.expectEqual(
+        @as(?u64, 777),
+        stat_start("5 (a b) c) S 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2\n"),
+    );
+    try testing.expect(stat_start(
+        "5 (z) Z 1 5 5 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 100 2",
+    ) == null);
     try testing.expect(stat_start("5 (short) S 1") == null);
 }
 

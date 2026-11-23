@@ -28,7 +28,10 @@ const INJECTION_NAMES = std.StaticStringMap(void).initComptime(.{
 /// `os_init` itself when the environment holds no injection variable, otherwise a copy whose
 /// environment and Io lack them. The new Io goes in `threaded`, which main keeps alive and
 /// deinits at the end.
-pub fn process_harden(os_init: std.process.Init, threaded: *?std.Io.Threaded) Allocator.Error!std.process.Init {
+pub fn process_harden(
+    os_init: std.process.Init,
+    threaded: *?std.Io.Threaded,
+) Allocator.Error!std.process.Init {
     assert(threaded.* == null);
     limit_core_files();
     if (deny_debugger(builtin.os.tag, builtin.mode)) deny_attach();
@@ -116,10 +119,25 @@ fn deny_attach() void {
 const testing = std.testing;
 
 test "harden: the loader injection variables are stripped, the others are kept" {
-    for ([_][]const u8{ "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH" }) |name| {
+    for ([_][]const u8{
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+    }) |name| {
         try testing.expect(injection_var(name));
     }
-    for ([_][]const u8{ "PATH", "HOME", "LD_BIND_NOW", "XDYLD_X", "MallocLargeCache", "LANG", "DYLD" }) |name| {
+    for ([_][]const u8{
+        "PATH",
+        "HOME",
+        "LD_BIND_NOW",
+        "XDYLD_X",
+        "MallocLargeCache",
+        "LANG",
+        "DYLD",
+    }) |name| {
         try testing.expect(!injection_var(name));
     }
 }
@@ -128,7 +146,14 @@ test "harden: the block strip removes the injection entries and keeps the others
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const entries = [_:null]?[*:0]const u8{ "PATH=/bin", "DYLD_INSERT_LIBRARIES=/x.dylib", "HOME=/h", "LD_PRELOAD=/y.so", "LD_PRELOAD_KEEP=1" };
+    const entries =
+        [_:null]?[*:0]const u8{
+            "PATH=/bin",
+            "DYLD_INSERT_LIBRARIES=/x.dylib",
+            "HOME=/h",
+            "LD_PRELOAD=/y.so",
+            "LD_PRELOAD_KEEP=1",
+        };
     const stripped = (try strip_block(arena, .{ .slice = &entries })).?;
     try testing.expectEqual(3, stripped.slice.len);
     try testing.expectEqualStrings("PATH=/bin", std.mem.span(stripped.slice[0].?));
@@ -173,9 +198,13 @@ test "harden: a child started on the hardened Init has no injection variable and
     try map.put("PATH", "/usr/bin:/bin");
     try map.put("LD_AUDIT", "/ymir-harden-missing.so");
     try map.put("YMIR_HARDEN_KEEP_TEST", "1");
-    const entries = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", "LD_AUDIT=/ymir-harden-missing.so", "YMIR_HARDEN_KEEP_TEST=1" };
+    const entries = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", "LD_AUDIT=/ymir-harden-missing" ++
+        ".so", "YMIR_HARDEN_KEEP_TEST=1" };
     const os_init: std.process.Init = .{
-        .minimal = .{ .environ = .{ .block = .{ .slice = &entries } }, .args = .{ .vector = &.{} } },
+        .minimal = .{
+            .environ = .{ .block = .{ .slice = &entries } },
+            .args = .{ .vector = &.{} },
+        },
         .arena = &arena_state,
         .gpa = testing.allocator,
         .io = testing.io,
