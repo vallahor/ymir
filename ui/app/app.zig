@@ -51,7 +51,11 @@ pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
 pub const Error = ymui.context.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
-pub const SessionsError = Allocator.Error || error{ TooManySessions, SessionIdTooLong };
+pub const SessionsError = Allocator.Error || error{
+    TooManySessions,
+    SessionIdTooLong,
+    DuplicateSessionId,
+};
 
 pub const SessionKind = enum { existing, created };
 
@@ -338,8 +342,12 @@ pub const App = struct {
     pub fn set_sessions(app: *App, summaries: []const wire.SessionSummary) SessionsError!void {
         if (summaries.len > SESSIONS_MAX) return error.TooManySessions;
         var bytes: usize = 0;
-        for (summaries) |summary| {
+        for (summaries, 0..) |summary, index| {
             if (summary.id.len > SESSION_ID_BYTES_MAX) return error.SessionIdTooLong;
+            // Each owner can contribute its roster to the sidebar only once.
+            for (summaries[0..index]) |before| {
+                if (std.mem.eql(u8, before.id, summary.id)) return error.DuplicateSessionId;
+            }
             bytes += summary.id.len + @min(summary.title.len, TITLE_BYTES_MAX);
         }
         app.sessions.clearRetainingCapacity();
