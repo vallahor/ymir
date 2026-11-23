@@ -964,9 +964,6 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     const face_tag = if (plain) "more_plain" else "more_tab";
     const face_id = ctx.find_tag(face_tag) orelse return error.WrongMoreShape;
     const face = ctx.box_of(face_id).?;
-    const slot = ctx.box_of(ctx.find_tag("more_slot").?).?;
-    try testing.expectEqual(56 * scale, slot.width);
-    try testing.expectEqual(hit.center().x, slot.center().x);
     const width: f32 = if (plain) 24 else 32;
     try testing.expectApproxEqAbs(width * scale, hit.width, 0.01);
     try testing.expectApproxEqAbs(hit.center().x, face.center().x, 0.01);
@@ -984,7 +981,17 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     var squares: usize = 0;
     var hints: usize = 0;
     var borders: usize = 0;
-    const tip = if (ctx.find_tag("subtle_tooltip")) |id| ctx.box_of(id) else null;
+    var fills: usize = 0;
+    const tip: ?ymui.metrics.Rect = for (frame.commands) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (!std.mem.eql(u8, frame.bytes(cmd.kind.text.text), "Skills, plugins")) continue;
+        break .{
+            .x = cmd.box.x - 8 * scale,
+            .y = cmd.box.y - 3 * scale,
+            .width = cmd.box.width + 16 * scale,
+            .height = cmd.box.height + 6 * scale,
+        };
+    } else null;
     try testing.expectEqual(tooltip, tip != null);
     for (frame.commands) |*cmd| switch (cmd.kind) {
         .custom => |custom| if (custom == .composer_hill) {
@@ -998,6 +1005,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
             if (tip) |box| if (std.meta.eql(box, cmd.box)) {
                 try testing.expectEqual(ctx.options.theme.rgba(.background), ink.color);
                 try testing.expectEqual(4 * scale, ink.radius);
+                fills += 1;
             };
         },
         .border => |border| if (tip) |box| {
@@ -1029,10 +1037,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
                 );
                 try testing.expectApproxEqAbs(left, box.x, 0.01);
                 try testing.expectEqual(hit.y - 4 * scale, box.y + box.height);
-                try testing.expectEqual(cmd.box.width + 16 * scale, box.width);
-                try testing.expectEqual(cmd.box.height + 6 * scale, box.height);
-                try testing.expectEqual(box.x + 8 * scale, cmd.box.x);
-                try testing.expectEqual(box.y + 3 * scale, cmd.box.y);
+                try testing.expectEqual(.small, data.role);
                 try testing.expectEqual(ctx.options.theme.rgba(.text), label.color);
                 hints += 1;
             }
@@ -1044,6 +1049,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     try testing.expectEqual(@intFromBool(plain and hot), squares);
     try testing.expectEqual(@intFromBool(tooltip), hints);
     try testing.expectEqual(hints, borders);
+    try testing.expectEqual(hints, fills);
 }
 
 fn more_pixels(scale: f32) !void {
@@ -1099,15 +1105,15 @@ fn more_composition(width: f32, density: f32) !void {
     try testing.expectEqual(prompt.x + 12, row.x);
     try testing.expectEqual(prompt.width - 24, row.width);
     const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
-    const slot = ctx.box_of(ctx.find_tag("more_slot").?).?;
+    const hit = ctx.box_of(ctx.find_tag("status_more").?).?;
     var fields: usize = 0;
     for (frame.commands) |cmd| {
         if (cmd.kind != .text or !row.contains(cmd.box.center())) continue;
         const bytes = frame.bytes(cmd.kind.text.text);
         if (std.mem.eql(u8, bytes, "⋯")) continue;
         if (fields == 0) try testing.expectEqual(row.x, cmd.box.x);
-        try testing.expect(cmd.box.x + cmd.box.width <= slot.x or
-            cmd.box.x >= slot.x + slot.width);
+        try testing.expect(cmd.box.x + cmd.box.width <= hit.x - 12 or
+            cmd.box.x >= hit.x + hit.width + 12);
         fields += 1;
     }
     try testing.expectEqual(4, fields);

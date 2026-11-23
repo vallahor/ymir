@@ -82,7 +82,6 @@ pub fn draw(
     });
     defer ymui.row_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = "more_slot",
         .width = .{ .fixed = slot },
         .height = .{ .fixed = ctx.metrics.line },
         .align_x = .center,
