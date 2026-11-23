@@ -1743,7 +1743,14 @@ const McpInputs = struct {
 /// Starts the trusted and enabled MCP servers of `root` from `<state>/mcp.db`, under the
 /// session's sandbox. Null: no store, no server, the store is not safe to use, or one server
 /// did not start (logged; then no server runs and the session goes on without MCP tools).
-fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: McpInputs, stop: *const std.atomic.Value(bool)) StartMcpError!?*mcp.servers.Servers {
+fn start_mcp(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    arena: std.mem.Allocator,
+    inputs: McpInputs,
+    stop: *const std.atomic.Value(bool),
+) StartMcpError!?*mcp.Servers {
     const path = try inputs.layout.file(arena, inputs.os, mcp.config.STORE_FILE);
     std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -1767,14 +1774,23 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
         };
         count += 1;
     }
-    const servers = try gpa.create(mcp.servers.Servers);
+    const servers = try gpa.create(mcp.Servers);
     errdefer gpa.destroy(servers);
     const session_tools = inputs.session_tools;
     const sandbox: mcp.stdio.Sandbox = .{
         .guard = &session_tools.guard,
         .profile = if (session_tools.start_profile() != null) &session_tools.profiles[0].? else null,
     };
-    try servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop);
+    try servers.start(
+        gpa,
+        io,
+        clock,
+        configs[0..count],
+        sandbox,
+        .{},
+        mcp.Servers.STARTUP_TIMEOUT_MS,
+        stop,
+    );
     if (servers.failure()) |failed| {
         std.log.warn("mcp: no MCP server starts: the server {s} did not start: {s}", .{ failed.id, failed.why });
         servers.deinit();
