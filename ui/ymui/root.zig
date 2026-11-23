@@ -67,6 +67,10 @@ pub const layer_begin = layer.layer_begin;
 pub const layer_end = layer.layer_end;
 pub const tooltip = @import("tooltip.zig").request;
 pub const tooltip_styled = @import("tooltip.zig").request_styled;
+pub const checkbox = @import("checkbox.zig").checkbox;
+pub const radio_group = @import("radio.zig").radio_group;
+pub const select = @import("select.zig").select;
+pub const combobox = @import("select.zig").combobox;
 
 test {
     std.testing.refAllDecls(@This());
@@ -78,4 +82,7 @@ test {
     _ = @import("gallery_test.zig");
     _ = @import("popup_drag_test.zig");
     _ = @import("themes_test.zig");
+    _ = @import("checkbox_test.zig");
+    _ = @import("radio_test.zig");
+    _ = @import("select_test.zig");
 }
