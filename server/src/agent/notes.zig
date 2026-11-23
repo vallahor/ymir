@@ -11,6 +11,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const StepState = @import("../workers/planner.zig").StepState;
 
 /// The deepest nesting of call arguments that `check_args` reads again.
 pub const ARGS_DEPTH_MAX: u32 = 64;
@@ -235,6 +236,13 @@ pub const PATTERN_TEXT = std.EnumArray(Pattern, []const u8).init(.{
 
 /// The direct tools a chain pattern names.
 const Direct = enum { edit, write, check, grep, read, bash, find, ls, lsp, msg, wait, worker, claim, plan };
+const ChainAction = enum { wait, send, claim, step, other };
+const CHAIN_ACTIONS = std.StaticStringMap(ChainAction).initComptime(.{
+    .{ "wait", .wait },
+    .{ "send", .send },
+    .{ "claim", .claim },
+    .{ "step", .step },
+});
 
 /// The previous request's one direct call: its tool and its receiver, in fixed buffers.
 pub const Chain = struct {
@@ -259,9 +267,15 @@ pub const Chain = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-        const pattern = try chain.match(arena, name.?, args);
+        const action: ChainAction = switch (name.?) {
+            .worker, .msg, .claim, .plan => CHAIN_ACTIONS.get(
+                string_of(args, "action"),
+            ) orelse .other,
+            else => .other,
+        };
+        const pattern = try chain.match(arena, name.?, args, action);
         chain.clear();
-        try chain.remember(arena, name.?, args, call.text);
+        try chain.remember(arena, name.?, args, action, call.text);
         const found = pattern orelse return "";
         if (chain.shown.contains(found)) return "";
         chain.shown.insert(found);
@@ -274,7 +288,13 @@ pub const Chain = struct {
         chain.seen_len = 0;
     }
 
-    fn match(chain: *const Chain, arena: Allocator, name: Direct, args: ?std.json.Value) Allocator.Error!?Pattern {
+    fn match(
+        chain: *const Chain,
+        arena: Allocator,
+        name: Direct,
+        args: ?std.json.Value,
+        action: ChainAction,
+    ) Allocator.Error!?Pattern {
         const prev = chain.prev orelse return null;
         const key = chain.key[0..chain.key_len];
         if ((prev == .edit or prev == .write) and name == .check) {
@@ -287,7 +307,8 @@ pub const Chain = struct {
             if (std.mem.find(u8, string_of(args, "command"), "test") != null) return .check_test;
             return null;
         }
-        if (prev == .msg and (name == .wait or (name == .worker and std.mem.eql(u8, string_of(args, "action"), "wait")))) {
+        const waits = name == .wait or (name == .worker and action == .wait);
+        if (prev == .msg and waits) {
             const to = string_of(args, if (name == .wait) "arg" else "id");
             if (to.len == 0 or std.mem.eql(u8, to, key)) return .send_wait;
             return null;
@@ -303,29 +324,45 @@ pub const Chain = struct {
             if (path.len > 0 and std.mem.find(u8, chain.seen[0..chain.seen_len], path) != null) return .grep_read;
             return null;
         }
-        if (prev == .plan and std.mem.eql(u8, key, "done")) return .step_next;
+        if (prev == .plan) return .step_next;
         if (read_only(prev) and read_only(name)) return .read_chain;
         return null;
     }
 
-    fn remember(chain: *Chain, arena: Allocator, name: Direct, args: ?std.json.Value, text: []const u8) Allocator.Error!void {
+    fn remember(
+        chain: *Chain,
+        arena: Allocator,
+        name: Direct,
+        args: ?std.json.Value,
+        action: ChainAction,
+        text: []const u8,
+    ) Allocator.Error!void {
         switch (name) {
             .edit, .write, .check, .grep, .read, .bash, .find, .ls, .lsp => {
                 chain.prev = name;
                 chain.set_key(string_of(args, "path"));
             },
-            .msg => if (std.mem.eql(u8, string_of(args, "action"), "send")) {
-                chain.prev = .msg;
-                chain.set_key(string_of(args, "to"));
+            .msg => switch (action) {
+                .send => {
+                    chain.prev = .msg;
+                    chain.set_key(string_of(args, "to"));
+                },
+                else => {},
             },
-            .claim => if (std.mem.eql(u8, string_of(args, "action"), "claim")) {
-                chain.prev = .claim;
-                const paths = try strings_of(arena, args, "paths");
-                chain.set_key(try std.mem.join(arena, "\n", paths));
+            .claim => switch (action) {
+                .claim => {
+                    chain.prev = .claim;
+                    const paths = try strings_of(arena, args, "paths");
+                    chain.set_key(try std.mem.join(arena, "\n", paths));
+                },
+                else => {},
             },
-            .plan => if (std.mem.eql(u8, string_of(args, "action"), "step") and std.mem.eql(u8, string_of(args, "state"), "done")) {
-                chain.prev = .plan;
-                chain.set_key("done");
+            .plan => switch (action) {
+                .step => {
+                    const state = std.meta.stringToEnum(StepState, string_of(args, "state"));
+                    if (state == .done) chain.prev = .plan;
+                },
+                else => {},
             },
             .wait, .worker => {},
         }

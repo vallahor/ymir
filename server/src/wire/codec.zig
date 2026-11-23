@@ -510,6 +510,7 @@ const Decoder = struct {
 
     fn object(decoder: *Decoder, comptime T: type) DecodeError!T {
         comptime check_omit_empty(T);
+        const Member = std.meta.FieldEnum(T);
         const names = @typeInfo(T).@"struct".field_names;
         const types = @typeInfo(T).@"struct".field_types;
         const first = try decoder.current();
@@ -524,24 +525,27 @@ const Decoder = struct {
         var count: usize = 0;
         while (!empty and count <= decoder.text.len) : (count += 1) {
             var key_buffer: [KEY_BYTES_MAX]u8 = undefined;
-            const name_read = try decoder.key(&key_buffer);
-            var matched = false;
-            inline for (names, types, 0..) |name, Field, field_index| {
-                if (!matched and std.mem.eql(u8, name_read, name)) {
-                    matched = true;
-                    decoder.push_path(.{ .name = name });
-                    const optional = comptime @typeInfo(Field) == .optional or omits_empty(T, name);
-                    if (optional and try decoder.current() == 'n') {
-                        try decoder.literal("null");
-                        seen[field_index] = false;
-                    } else {
-                        @field(result, name) = try decoder.read(Field);
-                        seen[field_index] = true;
-                    }
-                    decoder.pop_path();
+            const member = std.meta.stringToEnum(Member, try decoder.key(&key_buffer));
+            if (member) |known| {
+                switch (known) {
+                    inline else => |field| {
+                        const name = @tagName(field);
+                        const Field = @FieldType(T, name);
+                        const field_index = @backingInt(field);
+                        decoder.push_path(.{ .name = name });
+                        const optional = comptime @typeInfo(Field) == .optional or
+                            omits_empty(T, name);
+                        if (optional and try decoder.current() == 'n') {
+                            try decoder.literal("null");
+                            seen[field_index] = false;
+                        } else {
+                            @field(result, name) = try decoder.read(Field);
+                            seen[field_index] = true;
+                        }
+                        decoder.pop_path();
+                    },
                 }
-            }
-            if (!matched) {
+            } else {
                 _ = try decoder.read(Raw);
             }
             const next = try decoder.current();

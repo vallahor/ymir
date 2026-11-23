@@ -352,10 +352,13 @@ fn dispatch(ev: *Eval, results: []const Value) LuaFailure!void {
 
 /// The operations of a direct provider.
 const ProviderOperation = enum { register, request, stream };
+const BARE_PROVIDER_OPERATIONS = std.StaticStringMap(ProviderOperation).initComptime(.{
+    .{ "register", .register },
+});
 
 /// `register`, `provider.<id>.request` or `provider.<id>.stream`; null for any other.
 fn provider_operation(operation: []const u8, id: []const u8) ?ProviderOperation {
-    if (std.mem.eql(u8, operation, "register")) return .register;
+    if (BARE_PROVIDER_OPERATIONS.get(operation)) |known| return known;
     const prefix = "provider.";
     if (!std.mem.startsWith(u8, operation, prefix)) return null;
     const rest = operation[prefix.len..];

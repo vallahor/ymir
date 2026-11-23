@@ -216,7 +216,7 @@ fn valid_languages(document: *const Document) bool {
 }
 
 /// The fields of a language entry.
-const LanguageField = enum {
+pub const LanguageField = enum {
     id,
     lsp_id,
     grammar,

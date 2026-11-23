@@ -199,6 +199,7 @@ const EventKind = enum {
 
 /// The output item types that the stream reads.
 const ItemKind = enum { reasoning, function_call };
+const IncompleteReason = enum { max_output_tokens, content_filter };
 
 /// One SSE frame's data into events. A stream needs a terminal event.
 pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
@@ -272,12 +273,20 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             state.usage = usage_of(&doc, stream.get(&doc, response, "usage"));
             try state.emit(.{ .usage = state.usage });
             if (kind == .@"response.incomplete") {
-                const reason = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "incomplete_details"), "reason"));
-                if (std.mem.eql(u8, reason, "max_output_tokens")) {
-                    try state.tool_end_all();
-                    return state.emit(.{ .stop = .length });
-                }
-                return state.fail(.fatal, try state.print("the response is incomplete: {s}", .{reason}));
+                const details = stream.get(&doc, response, "incomplete_details");
+                const text = stream.string(&doc, stream.get(&doc, details, "reason"));
+                const reason = std.meta.stringToEnum(IncompleteReason, text);
+                const label = if (reason) |known| switch (known) {
+                    .max_output_tokens => {
+                        try state.tool_end_all();
+                        return state.emit(.{ .stop = .length });
+                    },
+                    .content_filter => @tagName(known),
+                } else text;
+                return state.fail(.fatal, try state.print(
+                    "the response is incomplete: {s}",
+                    .{label},
+                ));
             }
             try state.tool_end_all();
             try state.emit(.{ .stop = if (state.has_tools()) .tool_use else .end_turn });

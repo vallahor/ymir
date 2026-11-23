@@ -17,6 +17,19 @@ pub const LOG_BYTES_MAX: u32 = 256;
 /// The segments, pipeline parts and words of one command the hints look at.
 const PARTS_MAX: u32 = 256;
 
+const ShellCommand = enum { tail, head, cat, grep, less, wc, sed, awk, echo, other };
+const SHELL_COMMANDS = std.StaticStringMap(ShellCommand).initComptime(.{
+    .{ "tail", .tail },
+    .{ "head", .head },
+    .{ "cat", .cat },
+    .{ "grep", .grep },
+    .{ "less", .less },
+    .{ "wc", .wc },
+    .{ "sed", .sed },
+    .{ "awk", .awk },
+    .{ "echo", .echo },
+});
+
 pub const Habit = enum { none, log_file, pipe_tail, echo_exit };
 
 pub const HABIT_TEXT = std.enums.EnumArray(Habit, []const u8).init(.{
@@ -209,8 +222,7 @@ pub fn bash_nav(arena: Allocator, command: []const u8) Allocator.Error![]const u
 fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8 {
     const w = try nav_words(arena, segment);
     if (w.len < 2) return "";
-    const Command = enum { sed, cat, head, tail, grep };
-    const name = std.meta.stringToEnum(Command, w[0]) orelse return "";
+    const name = SHELL_COMMANDS.get(w[0]) orelse .other;
     switch (name) {
         .sed => {
             // sed -n A,Bp FILE
@@ -265,6 +277,7 @@ fn segment_nav(arena: Allocator, segment: []const u8) Allocator.Error![]const u8
             if (dir.len == 0) dir = ".";
             return arena.print("hint: grep{{pattern=..., path={f}, glob={f}}} finds the same; expand=\"definition\" names each hit's definition", .{ std.json.fmt(dir, .{}), std.json.fmt(extension, .{}) });
         },
+        .less, .wc, .awk, .echo, .other => return "",
     }
 }
 
@@ -347,7 +360,6 @@ pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8)
     var written: std.ArrayList([]const u8) = .empty;
     var habit: Habit = .none;
     const flat = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, command, "||", ";"), "&&", ";");
-    const READS = [_][]const u8{ "tail", "head", "cat", "grep", "less", "wc", "sed", "awk" };
     var pipelines = std.mem.tokenizeAny(u8, flat, ";\n");
     var pipeline_count: u32 = 0;
     while (pipelines.next()) |pipeline| : (pipeline_count += 1) {
@@ -367,34 +379,49 @@ pub fn habit_of(arena: Allocator, command: []const u8, logs: []const []const u8)
             }
             const w = words.items;
             if (w.len == 0) continue;
-            const name = std.mem.trim(u8, w[0], "'\"(");
-            const pipe_reader = std.mem.eql(u8, name, "tail") or std.mem.eql(u8, name, "head");
+            const name = SHELL_COMMANDS.get(std.mem.trim(u8, w[0], "'\"(")) orelse .other;
+            const pipe_reader = switch (name) {
+                .tail, .head => true,
+                else => false,
+            };
             // The files read: a read command's arguments that are not flags; grep, sed and awk
             // take the pattern first.
             if (part_index == 0 or !pipe_reader) {
-                for (READS) |reader| {
-                    if (!std.mem.eql(u8, name, reader)) continue;
-                    var skip: u32 = if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "sed") or std.mem.eql(u8, name, "awk")) 1 else 0;
-                    for (w[1..]) |x| {
-                        if (std.mem.startsWith(u8, x, "-") or std.mem.findAny(u8, x, "<>") != null) continue;
-                        if (skip > 0) {
-                            skip -= 1;
-                            continue;
+                switch (name) {
+                    .tail, .head, .cat, .grep, .less, .wc, .sed, .awk => {
+                        var skip: u32 = switch (name) {
+                            .grep, .sed, .awk => 1,
+                            else => 0,
+                        };
+                        for (w[1..]) |x| {
+                            if (std.mem.startsWith(u8, x, "-")) continue;
+                            if (std.mem.findAny(u8, x, "<>") != null) continue;
+                            if (skip > 0) {
+                                skip -= 1;
+                                continue;
+                            }
+                            const file = std.mem.trim(u8, x, "'\"");
+                            for (written.items) |log| {
+                                if (std.mem.eql(u8, log, file)) habit = .log_file;
+                            }
+                            for (logs) |log| {
+                                if (std.mem.eql(u8, log, file)) habit = .log_file;
+                            }
                         }
-                        const file = std.mem.trim(u8, x, "'\"");
-                        for (written.items) |log| {
-                            if (std.mem.eql(u8, log, file)) habit = .log_file;
-                        }
-                        for (logs) |log| {
-                            if (std.mem.eql(u8, log, file)) habit = .log_file;
-                        }
-                    }
+                    },
+                    .echo, .other => {},
                 }
             }
             if (habit == .log_file) continue;
             // cmd 2>&1 | tail -N: the exit is tail's.
             if (part_index > 0 and pipe_reader and std.mem.find(u8, parts.items[part_index - 1], "2>&1") != null and habit == .none) habit = .pipe_tail;
-            if (std.mem.eql(u8, name, "echo") and std.mem.findAny(u8, part, "<>") == null and (std.mem.find(u8, part, "$?") != null or std.mem.find(u8, part, "PIPESTATUS") != null) and habit == .none) habit = .echo_exit;
+            if (name == .echo and std.mem.findAny(u8, part, "<>") == null and habit == .none) {
+                if (std.mem.find(u8, part, "$?") != null or
+                    std.mem.find(u8, part, "PIPESTATUS") != null)
+                {
+                    habit = .echo_exit;
+                }
+            }
             // The files written: > F, >> F, &> F, >F, 1>F; not 2>&1, >&2 or /dev/null, and not
             // a '>' in quoted text (echo "a>b").
             var quote: u8 = 0;
