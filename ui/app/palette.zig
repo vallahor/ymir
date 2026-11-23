@@ -22,6 +22,7 @@ const Catalog = settings_index.Catalog;
 const Page = settings_index.Page;
 const schema_file = @import("schema.zig");
 const markdown = @import("markdown.zig");
+const providers_file = @import("settings_providers.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -203,6 +204,8 @@ pub const Palette = struct {
     /// Why the typed value was refused; empty: no note.
     note_bytes: [NOTE_BYTES_MAX]u8 = undefined,
     note_len: u8 = 0,
+    /// The Providers page of Settings.
+    providers: providers_file.Providers = .{},
 
     pub fn deinit(palette: *Palette, gpa: Allocator) void {
         palette.entries.deinit(gpa);
@@ -1349,6 +1352,7 @@ const testing = std.testing;
 
 test {
     _ = @import("settings_window_test.zig");
+    _ = providers_file;
 }
 
 /// A filter typed in place.
