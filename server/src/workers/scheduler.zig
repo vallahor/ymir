@@ -21,7 +21,7 @@ const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
 
-const Actor = actor_module.Actor;
+const Actor = actor_module;
 const Msg = actor_module.Msg;
 const Effect = actor_module.Effect;
 const Effects = actor_module.Effects;
