@@ -1,4 +1,4 @@
-//! The headless runner: `ymir --headless SCRIPT [--new | --session ID] [--fixture FILE]
+//! The headless runner: `ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE]
 //! [FOLDER]` draws the app offscreen (no window on the desktop, no focus taken) and plays a
 //! script (`gui.headless`): the user's input as ymui events, the agent's lines as wire session
 //! events, and checks on the drawn texts of the last frame. It exits 1 when a command fails.
@@ -38,8 +38,7 @@ const log = std.log.scoped(.headless);
 pub const Options = struct {
     script: []const u8,
     folder: []const u8 = ".",
-    new: bool = false,
-    session: ?[]const u8 = null,
+    startup: @import("startup.zig").Session = .normal,
     /// `--fixture FILE`: the host's sessions the script starts with (`gui.headless_fixture`).
     fixture: ?[]const u8 = null,
     display: gui.settings.Display = .{},
@@ -1722,20 +1721,23 @@ pub fn run(
         };
         runner.real = .{ .client = &client, .project = project };
         try link.load_sessions(&app, &client, arena, project);
-        if (options.session) |id| {
-            try link.open(&app, &client, arena, id);
+    }
+    if (options.startup.requested(&app)) |id| {
+        if (runner.real) |real| {
+            try link.open(&app, real.client, runner.arena_state.allocator(), id);
         } else {
+            const index = runner.scripted_find(id) orelse try runner.scripted_add(id, true);
+            try runner.open_session(index);
+        }
+    } else if (options.startup != .continue_last) {
+        if (options.real) {
             app.intent = .create;
             try runner.perform();
+        } else {
+            // The scripted session starts at the first prompt or agent line.
+            const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
+            try runner.open_session(index);
         }
-    } else if (options.session) |id| {
-        const index = runner.scripted_find(id) orelse try runner.scripted_add(id, true);
-        try runner.open_session(index);
-    } else {
-        // The launch's session is lazy: it starts at its first prompt, its first agent line or
-        // `agent-start`.
-        const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
-        try runner.open_session(index);
     }
     try runner.settle();
     const commands = script.entries.items(.command);
