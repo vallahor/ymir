@@ -53,7 +53,7 @@ const file_undo = @import("../agent/file_undo.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const Profile = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
-const proxy_module = @import("../sandbox/proxy.zig");
+const Proxy = @import("../sandbox/proxy.zig");
 const policy_layers = @import("../policy/layers.zig");
 const policy_action = @import("../policy/action.zig");
 const mcp = @import("../mcp/root.zig");
@@ -1809,7 +1809,7 @@ const SessionTools = struct {
     allowlist: net.Allowlist,
     /// The `sandbox_net` mode.
     net_mode: Profile.NetMode,
-    proxy: proxy_module.Proxy,
+    proxy: Proxy,
     proxy_on: bool,
     profiles: [1]?Profile,
     /// The user's `sandbox` switch; the shells ask it at each command.
@@ -1855,7 +1855,7 @@ const SessionTools = struct {
         session_tools.proxy_on = false;
         if (mode == .allowlist) {
             // No proxy: the allowlist becomes the closed `localhost` network (Net.effective).
-            if (proxy_module.Proxy.init(io, &session_tools.allowlist, .{})) |proxy| {
+            if (Proxy.init(io, &session_tools.allowlist, .{})) |proxy| {
                 session_tools.proxy = proxy;
                 session_tools.proxy_on = true;
                 session_tools.proxy.start(io) catch {

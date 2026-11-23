@@ -13,7 +13,7 @@ const guard = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const Profile = profile_module;
 const net = @import("../sandbox/net.zig");
-const proxy_module = @import("../sandbox/proxy.zig");
+const Proxy = @import("../sandbox/proxy.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
@@ -53,7 +53,12 @@ const Fixture = struct {
         fixture.env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin", try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home}) });
     }
 
-    fn start(fixture: *Fixture, sandbox: guard.Guard, profiles: []const ?Profile, proxy: ?*proxy_module.Proxy) !void {
+    fn start(
+        fixture: *Fixture,
+        sandbox: guard.Guard,
+        profiles: []const ?Profile,
+        proxy: ?*Proxy,
+    ) !void {
         try fixture.procs.start(.{
             .gpa = testing.allocator,
             .io = testing.io,
@@ -478,7 +483,7 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
     var list: net.Allowlist = .{};
     defer list.deinit(gpa);
     try list.add_texts(gpa, &.{try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port})});
-    var proxy = try proxy_module.Proxy.init(io, &list, .{});
+    var proxy = try Proxy.init(io, &list, .{});
     defer proxy.deinit(io);
     try proxy.start(io);
 
