@@ -129,6 +129,8 @@ pub fn body_reader(request: *std.http.Server.Request, buffer: []u8) ?*std.Io.Rea
 
 /// The most connections the server serves at once; it closes one more at once.
 pub const CONNECTIONS_MAX: u32 = 16;
+/// A finite script must get all its requests within this time.
+const SERVE_TIMEOUT_MS_MAX: u32 = 30_000;
 
 /// What one connection's task can fail with.
 const ConnectionError = std.http.Server.ReceiveHeadError ||
@@ -225,17 +227,46 @@ pub const Server = struct {
     /// Serves every reply once, then returns. Each connection runs on its own task (at most
     /// `CONNECTIONS_MAX` at once), so clients that each keep a connection open all get their
     /// replies. A connection serves requests until the client closes it or the replies end.
-    pub fn serve(server: *Server, io: std.Io, gpa: std.mem.Allocator) !void {
+    pub fn serve(server: *Server, io: std.Io, gpa: std.mem.Allocator) ServeError!void {
+        const timeout: std.Io.Timeout = if (server.forever) .none else .{
+            .duration = .{ .raw = .fromMilliseconds(SERVE_TIMEOUT_MS_MAX), .clock = .awake },
+        };
+        return server.serve_until(io, gpa, timeout);
+    }
+
+    pub const ServeError = Failure || error{ Timeout, MissingRequests };
+
+    fn serve_until(
+        server: *Server,
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        timeout: std.Io.Timeout,
+    ) ServeError!void {
         if (!server.more()) return;
-        var connections: std.Io.Group = .init;
-        defer connections.cancel(io);
-        // The accept loop stops before the connections end: it adds no task after that.
-        var accepting = try io.concurrent(accept_loop, .{ server, io, gpa, &connections });
-        defer accepting.cancel(io);
-        try server.finished.wait(io);
-        server.mutex.lockUncancelable(io);
-        defer server.mutex.unlock(io);
+        const result = wait: {
+            var connections: std.Io.Group = .init;
+            defer connections.cancel(io);
+            // Stop the accept loop before the connections so it cannot add another task.
+            var accepting = try io.concurrent(accept_loop, .{ server, io, gpa, &connections });
+            defer accepting.cancel(io);
+            break :wait server.finished.waitTimeout(io, timeout.toDeadline(io));
+        };
+        const timed_out = if (result) |_| false else |err| switch (err) {
+            error.Timeout => true,
+            error.Canceled => return error.Canceled,
+        };
         if (server.failure) |err| return err;
+        const expected = server.replies.len;
+        const missing = expected -| server.served;
+        if (timed_out or missing > 0) {
+            std.debug.print("fake provider: {s}; {d} request(s) missing ({d} of {d} received)\n", .{
+                if (timed_out) "timed out" else "connection limit reached",
+                missing,
+                server.served,
+                expected,
+            });
+            return if (timed_out) error.Timeout else error.MissingRequests;
+        }
     }
 
     fn accept_loop(
@@ -445,3 +476,14 @@ pub const Server = struct {
         }
     }
 };
+
+test "fake provider: a missing request ends the server at its deadline" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var server = try Server.init(io, 0, &.{.{ .script = .{} }});
+    defer server.deinit(io, gpa);
+    try std.testing.expectError(error.Timeout, server.serve_until(io, gpa, .{
+        .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake },
+    }));
+    try std.testing.expectEqual(0, server.bodies.items.len);
+}

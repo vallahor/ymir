@@ -1946,6 +1946,11 @@ fn request_answer(
             }
         },
     }
+    // The saved answer must carry the ratio that live folds use after this request.
+    if (collect.usage) |usage| {
+        const input = usage.input + usage.cache_read + usage.cache_write;
+        native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
+    }
     // Save while the model and usage still belong to this answer, before tools or a switch.
     if (native.history.items().len > before_answer) try native.save_rows(.{ .answer = .{
         .model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, sent.model }),
@@ -1969,7 +1974,6 @@ fn request_answer(
     if (collect.usage) |usage| {
         const input = usage.input + usage.cache_read + usage.cache_write;
         native.context_tokens = input + usage.output;
-        native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
         native.keepwarm.remember(
             native.clock.wall_ms(),
             usage.cache_read,

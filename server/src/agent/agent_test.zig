@@ -100,7 +100,7 @@ const Harness = struct {
         h.finished = true;
         h.native.deinit();
         // The server's last read ends when the client closes its connection.
-        h.serving.await(testing.io) catch {};
+        try h.serving.await(testing.io);
     }
 
     fn start_recovery(h: *Harness, replies: []const fake.Reply, tools: *TestTools) !void {
@@ -1337,7 +1337,9 @@ test "agent core: a cancel during the stream ends the call" {
     defer h.close();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
-    try h.server.hanging.wait(testing.io);
+    try h.server.hanging.waitTimeout(testing.io, .{
+        .duration = .{ .raw = .fromSeconds(5), .clock = .awake },
+    });
     try testing.expect(agent.abort());
     try testing.expect(agent.next() == null);
     try testing.expectEqual(@as(usize, 1), h.native.history.items().len);
@@ -3503,7 +3505,11 @@ test "runner restart restores saved answer usage for session stats and read" {
     options.agent = restarted.native.agent();
     var runner = try Runner.open(gpa, testing.io, &out.writer, options);
     defer runner.close();
-    try testing.expectEqualDeep(before, try read_usage_replies(&runner, &out));
+    const after = try read_usage_replies(&runner, &out);
+    try testing.expectEqual(null, after.context_tokens);
+    var expected = before;
+    expected.context_tokens = null;
+    try testing.expectEqualDeep(expected, after);
 }
 
 fn read_usage_replies(
