@@ -613,7 +613,7 @@ fn draw_list(app: *App, ctx: *Context, sizes: Sizes, frame: Frame) Error!void {
                 .key = .{ .number = @intCast(at) },
                 .width = .{ .percent = 1 },
                 .padding_x = if (ctx.metrics.unit == .pixel) .sm else .none,
-                .fill = if (ctx.metrics.unit == .pixel) .surface else .hover,
+                .fill = .hover,
                 .radius = if (ctx.metrics.unit == .pixel) .card else .round,
             });
             in_card = true;
@@ -679,7 +679,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .gap = .row_gap,
         .insets = if (ctx.metrics.unit == .pixel) .{ .left = .row_gap, .right = .md } else .{},
         .fill = if (hit.hovered) .raised else .none,
-        .radius = .round,
+        .radius = .card,
         .align_y = .center,
     });
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
