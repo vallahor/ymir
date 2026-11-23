@@ -751,6 +751,61 @@ test "scout tool: investigations return fresh named evidence and metadata withou
     try expect_line(without_store.text, "Investigation: retention unavailable; executed now; inspect per-query partial coverage");
 }
 
+test "scout tool: a recipe that expires during execution gives fresh evidence and retry advice" {
+    const Expiration = struct {
+        store: *Store,
+        handle: []const u8,
+        expired: bool = false,
+
+        fn during_read(context: *anyopaque, arena: Allocator, _: []const u8) Allocator.Error![]const u8 {
+            const expiry: *@This() = @ptrCast(@alignCast(context));
+            if (!expiry.expired) {
+                const now = std.Io.Timestamp.now(testing.io, .awake).toMilliseconds();
+                const found = try expiry.store.recipe(
+                    arena,
+                    "test",
+                    expiry.handle,
+                    now + Store.REGISTRY_TTL_MS,
+                );
+                expiry.expired = found == .expired;
+            }
+            return "";
+        }
+    };
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const saved = try fixture.scout.call(arena, INVESTIGATE, true);
+    try testing.expect(!saved.failed);
+    const details = try object(arena, saved.details_json);
+    const handle = details.get("investigation").?.object.get("id").?.string;
+    var expiry: Expiration = .{ .store = fixture.scout.store.?, .handle = handle };
+    fixture.scout.read_scope = .{ .context = &expiry, .check = Expiration.during_read };
+
+    const args = try registry_args(arena, handle,
+        \\"run":["body"],"view":"full"
+    );
+    const result = try fixture.scout.call(arena, args, true);
+    try testing.expect(expiry.expired);
+    try testing.expect(!result.failed);
+    try expect_line(
+        result.text,
+        "Investigation: investigation expired; resubmit queries; " ++
+            "executed now; inspect per-query partial coverage",
+    );
+    try expect_line(result.text, "6:     return twice(3);");
+    const packet = try object(arena, result.details_json);
+    const investigation = packet.get("investigation").?.object;
+    try expect_text("", investigation.get("id").?.string);
+    try expect_text(
+        "investigation expired; resubmit queries",
+        investigation.get("status").?.string,
+    );
+}
+
 fn check_refusals(fixture: *Fixture, arena: Allocator, cases: []const Refusal) !void {
     for (cases) |case| try expect_refusal(&fixture.scout, arena, case.request, case.text);
     try testing.expectEqual(0, fixture.memory.reads);
