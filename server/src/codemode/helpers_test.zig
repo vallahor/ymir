@@ -2183,6 +2183,62 @@ test "codemode helpers: git audit returns classified hunks" {
     }
 }
 
+test "codemode helpers: git symbols reports changed definitions and committed outlines" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && printf 'fn answer() u32 {\n    return 1;\n}\n' > a.zig && " ++
+            "printf 'hello\n' > b.unknown && git add a.zig b.unknown && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -qm init && " ++
+            "printf 'fn answer() u32 {\n    return 2;\n}\n' > a.zig && " ++
+            "printf 'hello\nworld\n' > b.unknown",
+    );
+    try testing.expect(!init.failed);
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{
+            .source = "local r=git_data{symbols=true}; local x=r.symbols.files[1].items[1]; " ++
+                "return r.symbols.total..':'..x.name..':'..x.change..':'..#r.hunks.items",
+            .text = "2:answer:modified:0",
+        },
+        .{
+            .source = "return git_data{symbols=true,paths={'b.unknown'}}.symbols.files[1].hunks[1]",
+            .text = "-1,0 +2,1",
+        },
+        .{
+            .source = "return git{symbols=true,paths={'a.zig'}}:find('~ function answer',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local d=git_data{show='HEAD:a.zig',symbols=true}.show; " ++
+                "return d.rev..':'..d.path..':'..d.items[1].name..':'..d.items[1].line",
+            .text = "HEAD:a.zig:answer:1",
+        },
+    }, 1..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop, .explore = &explore },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i, fake.results.items.len);
+    }
+}
+
 test "codemode helpers: git rejects invalid fields before bash" {
     const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
         "log, files, context, blame, audit, symbols";

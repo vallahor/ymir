@@ -640,6 +640,7 @@ const Context = struct {
     /// search{}, lessons{} and lesson{} call it; null: they raise "not available in this
     /// server yet".
     coordination: ?Coordination,
+    git_finder: ?GitFinder,
     stop: *const std.atomic.Value(bool),
 };
 
@@ -718,6 +719,7 @@ pub fn setup(
     checks: checks_config.Config,
     log_dir: []const u8,
     coordination: ?Coordination,
+    git_finder: ?GitFinder,
     stop: *const std.atomic.Value(bool),
 ) LuaFailure!void {
     const context = try ev.arena.create(Context);
@@ -733,6 +735,7 @@ pub fn setup(
         .log_dir = log_dir,
         .amend = amend,
         .coordination = coordination,
+        .git_finder = git_finder,
         .stop = stop,
     };
     for (std.enums.values(Helper)) |helper| {
@@ -4950,6 +4953,8 @@ fn git_alone(c: Call, t: TableId, allowed: []const []const u8, what: []const u8)
 const git_report = @import("git_report.zig");
 
 const git_audit = @import("git_audit.zig");
+const git_symbols = @import("git_symbols.zig");
+const GitFinder = @import("../scout/finder.zig");
 const GitHunk = git_audit.Hunk;
 
 /// Keep whole hunks. Only the header and body take part in a literal search.
@@ -5186,6 +5191,7 @@ fn git_worktree(
     context: i64,
     hunks: bool,
     files: bool,
+    symbols: bool,
 ) Allocator.Error![]const u8 {
     var cmd: std.ArrayList(u8) = .empty;
     try cmd.print(
@@ -5219,6 +5225,7 @@ fn git_worktree(
             "{s}{{ {s} diff --check {s}{s} || test $? -eq 2; }}",
         .{ sep, g, diff, scope, sep, g, diff, scope },
     );
+    if (symbols) try git_append_symbol_patch(arena, &cmd, g, "diff", diff, scope);
     if (hunks) {
         // Only a complete patch has the end record. A cut or a failed producer must not
         // look like an empty patch even when head exits successfully.
@@ -5262,9 +5269,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         "{s}: audit takes base= or nothing (the worktree), not rev=",
         .{c.name()},
     );
-    if (value.truthy(get(ev, t, "symbols")) and !value.truthy(get(ev, t, "audit"))) {
-        return c.failf("{s}: symbols= is not available in this server yet", .{c.name()});
-    }
+    const symbols = value.truthy(get(ev, t, "symbols"));
     const dir = get(ev, t, "dir");
     const g = if (dir.kind == .string) try arena.print(
         "git -C {s}",
@@ -5286,12 +5291,13 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     }
     if (value.truthy(get(ev, t, "audit"))) return git_audit_command(c, t, g, scope.items);
     const files = value.truthy(get(ev, t, "files"));
-    if (files and scope.items.len == 0) try scope.appendSlice(arena, " --");
+    if ((files or symbols) and scope.items.len == 0) try scope.appendSlice(arena, " --");
     const log = try git_log_limit(c, t, files);
     const context = try git_count(c, t, "context", 3);
     const hunks = value.truthy(get(ev, t, "hunks")) or filtered;
     const show = get(ev, t, "show");
     if (show.kind == .string) {
+        if (symbols) return git_show_symbols_command(c, g, value.as_str(&ev.o, show));
         const from = try git_count(c, t, "from", 1);
         if (c.helper == .git_data) {
             const spec = try quote(arena, value.as_str(&ev.o, show));
@@ -5375,7 +5381,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         });
     } else if (range.kind == .string) {
         const range_text = value.as_str(&ev.o, range);
-        if (files and std.mem.startsWith(u8, range_text, "-")) {
+        if ((files or symbols) and std.mem.startsWith(u8, range_text, "-")) {
             return c.failf("{s}: bad range", .{c.name()});
         }
         const r = try quote(arena, range_text);
@@ -5394,6 +5400,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         context,
         hunks,
         files,
+        symbols,
     );
     if (c.helper == .git_data or files) {
         try git_history_records(arena, &command, .{
@@ -5405,7 +5412,15 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             .files = files,
         });
     }
-    if (c.helper == .git_data or filtered or files) {
+    if (symbols) try git_append_symbol_patch(
+        arena,
+        &command,
+        g,
+        if (rev.kind == .string) "show --format= --diff-merges=first-parent" else "diff",
+        source,
+        scope.items,
+    );
+    if (c.helper == .git_data or filtered or files or symbols) {
         if (hunks) {
             try command.print(arena, "{s}{{ {s}{s}; }} | head -n {d} | head -c {d}", .{
                 git_report.NEXT,
@@ -5419,6 +5434,30 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     }
     if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
     return command.items;
+}
+
+fn git_append_symbol_patch(
+    arena: Allocator,
+    command: *std.ArrayList(u8),
+    git: []const u8,
+    diff: []const u8,
+    from: []const u8,
+    scope: []const u8,
+) Allocator.Error!void {
+    try command.print(arena, "{s}{s} {s} --no-color --no-ext-diff --no-textconv --no-renames " ++
+        "--src-prefix=a/ --dst-prefix=b/ -U2147483647 {s}{s}", .{
+        git_report.NEXT, git, diff, from, scope,
+    });
+}
+
+fn git_show_symbols_command(c: Call, git: []const u8, spec: []const u8) LuaFailure![]const u8 {
+    const rev, const path = std.mem.cutScalar(u8, spec, ':') orelse return git_incomplete(c);
+    if (path.len == 0 or std.mem.startsWith(u8, rev, "-")) return git_incomplete(c);
+    const revision = if (rev.len == 0) "HEAD" else rev;
+    const object = try c.ev.arena.print("{s}:{s}", .{ revision, path });
+    return c.ev.arena.print("{{ {s} cat-file blob {s}{s}; }} | head -c {d}", .{
+        git, try quote(c.ev.arena, object), git_report.FINISH, git_report.BYTES_MAX + 1,
+    });
 }
 
 fn git_audit_command(c: Call, t: TableId, g: []const u8, scoped: []const u8) LuaFailure![]const u8 {
@@ -5711,8 +5750,10 @@ fn git_answer(
     out: ?TableId,
 ) LuaFailure![]const u8 {
     const ev = c.ev;
+    const symbols = value.truthy(get(ev, t, "symbols"));
     const show = get(ev, t, "show");
     if (show.kind == .string) {
+        if (symbols) return git_show_symbols_answer(c, value.as_str(&ev.o, show), output, out);
         if (out) |table| return git_data_show(c, table, value.as_str(&ev.o, show), output);
         return output;
     }
@@ -5729,7 +5770,7 @@ fn git_answer(
         get(ev, t, "range").kind != .string;
     const patch = value.truthy(get(ev, t, "hunks")) or names.len > 0;
     const files = value.truthy(get(ev, t, "files"));
-    if (out == null and names.len == 0 and !files) {
+    if (out == null and names.len == 0 and !files and !symbols) {
         if (!worktree) return output;
         return git_worktree_text(c, output, base, patch, null);
     }
@@ -5803,14 +5844,118 @@ fn git_answer(
                 try std.mem.concat(ev.arena, u8, &.{ summary_text, "\n", diff_text });
         }
     }
+    const symbol_patch = if (symbols) sections.next() orelse return git_incomplete(c) else null;
     const hunks: []const GitHunk = if (patch) blk: {
         const body = sections.next() orelse return git_incomplete(c);
         break :blk try git_hunks(c, body, names);
     } else &.{};
     if (sections.next() != null) return git_incomplete(c);
     if (out) |table| try git_data_hunks(c, table, hunks);
-    if (patch) return git_hunk_text(ev.arena, report, hunks, names);
+    if (patch) report = try git_hunk_text(ev.arena, report, hunks, names);
+    if (symbol_patch) |body| return git_symbol_answer(c, report, body, out);
     return report;
+}
+
+fn git_symbol_answer(c: Call, summary: []const u8, patch: []const u8, out: ?TableId) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const report = git_symbols.collect(ev.arena, c.context.git_finder, patch) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidPatch => return git_incomplete(c),
+        };
+    if (out) |table| try git_data_symbols(ev, table, report);
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(ev.arena, std.mem.trimEnd(u8, summary, "\n"));
+    try git_symbols.append_text(ev.arena, &text, report);
+    return std.mem.trimStart(u8, text.items, "\n");
+}
+
+fn git_data_symbols(ev: *Eval, table: TableId, report: git_symbols.Report) LuaFailure!void {
+    const section = try new_table(ev);
+    const files = try new_list(ev);
+    for (report.files, 1..) |*file, i| {
+        const row = try new_table(ev);
+        try put_text(ev, row, "path", file.path);
+        try put_text(ev, row, "lang", file.lang);
+        try put(ev, row, "more", value.int_value(file.more));
+        const items = try new_list(ev);
+        for (file.items, 1..) |*item, j| {
+            const item_row = try git_symbol_row(ev, item);
+            try put_text(ev, item_row, "change", @tagName(item.change));
+            try set_at(ev, items, @intCast(j), value.table_value(item_row));
+        }
+        const hunks = try new_list(ev);
+        for (file.hunks, 1..) |hunk, j| {
+            try set_at(ev, hunks, @intCast(j), try value.str_copy(&ev.o, ev.arena, hunk));
+        }
+        try put(ev, row, "items", value.table_value(items));
+        try put(ev, row, "hunks", value.table_value(hunks));
+        try set_at(ev, files, @intCast(i), value.table_value(row));
+    }
+    try put(ev, section, "files", value.table_value(files));
+    try put(ev, section, "total", value.int_value(report.total));
+    try put(ev, table, "symbols", value.table_value(section));
+}
+
+fn git_symbol_row(ev: *Eval, item: *const git_symbols.Item) LuaFailure!TableId {
+    const row = try new_table(ev);
+    try put_text(ev, row, "name", item.def.name);
+    try put_text(ev, row, "kind", @tagName(item.def.kind));
+    try put(ev, row, "first", value.int_value(git_symbols.first(&item.def)));
+    try put(ev, row, "last", value.int_value(item.def.last));
+    try put_text(ev, row, "signature", item.signature);
+    if (item.parent.len > 0) try put_text(ev, row, "parent", item.parent);
+    return row;
+}
+
+fn git_show_symbols_answer(
+    c: Call,
+    spec: []const u8,
+    raw: []const u8,
+    out: ?TableId,
+) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const given_rev, const path = std.mem.cutScalar(u8, spec, ':') orelse return git_incomplete(c);
+    const rev = if (given_rev.len == 0) "HEAD" else given_rev;
+    const end = "\n__ymir_git_end__";
+    const output = std.mem.trimEnd(u8, raw, "\r\n");
+    if (output.len > git_report.BYTES_MAX) return git_incomplete(c);
+    if (!std.mem.endsWith(u8, output, end)) return git_incomplete(c);
+    const source = output[0 .. output.len - end.len];
+    if (std.mem.findScalar(u8, source[0..@min(source.len, 8000)], 0) != null) {
+        return c.failf("{s}:{s} is a binary file ({d} bytes)", .{ rev, path, source.len });
+    }
+    const outline = git_symbols.outline(ev.arena, c.context.git_finder, path, source) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidPatch => return git_incomplete(c),
+        };
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(ev.arena, "{s}:{s}: {d} definitions ({s})", .{
+        rev, path, outline.defs.len, outline.lang orelse "no grammar: line-based guesses",
+    });
+    const items = if (out != null) try new_list(ev) else null;
+    for (0..outline.defs.len) |i| {
+        const item = outline.item(i);
+        const depth = outline.depth(i);
+        try text.append(ev.arena, '\n');
+        for (0..depth) |_| try text.appendSlice(ev.arena, "  ");
+        try text.print(ev.arena, "{d}-{d}  {s}", .{
+            item.def.first, item.def.last, if (item.signature.len == 0) item.def.name else item.signature,
+        });
+        if (items) |list| {
+            const row = try git_symbol_row(ev, &item);
+            try put(ev, row, "line", value.int_value(item.def.first));
+            try put(ev, row, "depth", value.int_value(depth));
+            try set_at(ev, list, @intCast(i + 1), value.table_value(row));
+        }
+    }
+    if (out) |table| {
+        const show = try git_section(c, table, "show", items.?);
+        try put_text(ev, show, "rev", rev);
+        try put_text(ev, show, "path", path);
+    }
+    return text.items;
 }
 
 fn git_file_log(c: Call, commits: []const u8, limit: i64) LuaFailure!git_report.CommitLog {
