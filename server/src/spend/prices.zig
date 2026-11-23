@@ -53,11 +53,21 @@ pub const Parsed = union(enum) { rows: []Price, failure: []const u8 };
 /// The network side of a refresh: one URL to its bytes, at most `bytes_max`.
 pub const Source = struct {
     context: *anyopaque,
-    fetch_fn: *const fn (context: *anyopaque, arena: Allocator, url: []const u8, bytes_max: u32) Allocator.Error!Fetched,
+    fetch_fn: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Fetched,
 
     pub const Fetched = union(enum) { data: []const u8, failure: []const u8 };
 
-    pub fn fetch(source: Source, arena: Allocator, url: []const u8, bytes_max: u32) Allocator.Error!Fetched {
+    pub fn fetch(
+        source: Source,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Fetched {
         return source.fetch_fn(source.context, arena, url, bytes_max);
     }
 };
@@ -70,14 +80,27 @@ pub const HttpSource = struct {
         return .{ .context = http, .fetch_fn = fetch };
     }
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, bytes_max: u32) Allocator.Error!Source.Fetched {
+    fn fetch(
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Source.Fetched {
         const http: *HttpSource = @ptrCast(@alignCast(context));
         var body: std.Io.Writer = .fixed(try arena.alloc(u8, bytes_max));
-        const result = http.client.fetch(.{ .location = .{ .url = url }, .response_writer = &body }) catch |err| switch (err) {
+        const result = http.client.fetch(
+            .{ .location = .{ .url = url }, .response_writer = &body },
+        ) catch |err| switch (err) {
             error.WriteFailed => return .{ .failure = "the price list is too large" },
-            else => return .{ .failure = try arena.print("cannot fetch the price list: {t}", .{err}) },
+            else => return .{ .failure = try arena.print(
+                "cannot fetch the price list: {t}",
+                .{err},
+            ) },
         };
-        if (result.status != .ok) return .{ .failure = try arena.print("the price list answered HTTP {d}", .{@backingInt(result.status)}) };
+        if (result.status != .ok) return .{ .failure = try arena.print(
+            "the price list answered HTTP {d}",
+            .{@backingInt(result.status)},
+        ) };
         return .{ .data = body.buffered() };
     }
 };
@@ -109,22 +132,34 @@ pub fn refresh(db: Db, arena: Allocator, source: Source, now_ms: i64) Error!?[]c
 pub fn parse(arena: Allocator, text: []const u8, fetched_at: i64) Allocator.Error!Parsed {
     if (text.len > RESPONSE_BYTES_MAX) return .{ .failure = "the price list is too large" };
     if (fetched_at <= 0) return .{ .failure = "the price list time is invalid" };
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = "the price list is not valid JSON" },
     };
-    if (root != .object or root.object.count() == 0) return .{ .failure = "the price list has no providers" };
+    if (root != .object or root.object.count() == 0)
+        return .{ .failure = "the price list has no providers" };
     var rows: std.ArrayList(Price) = .empty;
     var providers = root.object.iterator();
     while (providers.next()) |provider| {
         const models = member(provider.value_ptr.*, "models");
-        if (!identity_valid(provider.key_ptr.*) or models == null or models.? != .object) return .{ .failure = "a provider of the price list is invalid" };
+        if (!identity_valid(provider.key_ptr.*) or models == null or models.? != .object)
+            return .{ .failure = "a provider of the price list is invalid" };
         var iterator = models.?.object.iterator();
         while (iterator.next()) |model| {
-            if (!identity_valid(model.key_ptr.*) or model.value_ptr.* != .object) return .{ .failure = "a model of the price list is invalid" };
+            if (!identity_valid(model.key_ptr.*) or model.value_ptr.* != .object)
+                return .{ .failure = "a model of the price list is invalid" };
             const cost = member(model.value_ptr.*, "cost") orelse continue;
-            const snapshot = try snapshot_of(arena, cost) orelse return .{ .failure = "a price of the list has invalid rates or tiers" };
-            if (rows.items.len >= ROWS_MAX) return .{ .failure = "the price list has too many priced models" };
+            const snapshot = try snapshot_of(
+                arena,
+                cost,
+            ) orelse return .{ .failure = "a price of the list has invalid rates or tiers" };
+            if (rows.items.len >= ROWS_MAX)
+                return .{ .failure = "the price list has too many priced models" };
             try rows.append(arena, .{
                 .provider = provider.key_ptr.*,
                 .model = model.key_ptr.*,
@@ -358,7 +393,8 @@ pub fn replace_fetched(
     try db.begin_immediate();
     errdefer db.rollback();
     {
-        var delete = try db.prepare("DELETE FROM model_price WHERE kind = 'fetched' AND source_url = ?");
+        var delete =
+            try db.prepare("DELETE FROM model_price WHERE kind = 'fetched' AND source_url = ?");
         defer delete.finalize();
         try delete.bind_text(1, source_url);
         _ = try delete.step();
@@ -380,7 +416,8 @@ fn cancelled(cancel: ?*const std.atomic.Value(bool)) bool {
     return flag.load(.acquire);
 }
 
-const INSERT_SQL = "INSERT INTO model_price (provider, model, kind, source_url, currency, unit, fetched_at, state, snapshot) " ++
+const INSERT_SQL = "INSERT INTO model_price (provider, model, kind, source_url, currency, unit, " ++
+    "fetched_at, state, snapshot) " ++
     "VALUES (?, ?, ?, ?, '" ++ CURRENCY ++ "', '" ++ UNIT ++ "', ?, ?, ?)";
 
 fn bind_row(statement: sqlite.Statement, row: Price) sqlite.Error!void {
@@ -398,7 +435,8 @@ fn bind_row(statement: sqlite.Statement, row: Price) sqlite.Error!void {
 pub fn put_manual(db: Db, scratch: Allocator, price: Price) Error!void {
     if (price.kind != .manual) return error.BadValue;
     if (!try price_valid(scratch, price)) return error.BadValue;
-    var statement = try db.prepare(INSERT_SQL ++ " ON CONFLICT(provider, model, kind, source_url) DO UPDATE SET " ++
+    var statement = try db.prepare(INSERT_SQL ++
+        " ON CONFLICT(provider, model, kind, source_url) DO UPDATE SET " ++
         "fetched_at = excluded.fetched_at, state = excluded.state, snapshot = excluded.snapshot");
     defer statement.finalize();
     try bind_row(statement, price);
@@ -466,7 +504,12 @@ pub const Tokens = struct {
 /// Prices the tokens of one call whose provider reports no cost. `none` prices nothing.
 pub const Pricer = struct {
     context: ?*anyopaque = null,
-    cost_fn: ?*const fn (context: ?*anyopaque, provider: []const u8, model: []const u8, tokens: Tokens) ?f64 = null,
+    cost_fn: ?*const fn (
+        context: ?*anyopaque,
+        provider: []const u8,
+        model: []const u8,
+        tokens: Tokens,
+    ) ?f64 = null,
 
     pub const none: Pricer = .{};
 
@@ -495,7 +538,12 @@ pub const DbPricer = struct {
         const own = read(db_pricer.db, arena.allocator(), provider, model) orelse return null;
         const price = own orelse found: {
             const alternative = fallback_provider(provider) orelse return null;
-            const second = read(db_pricer.db, arena.allocator(), alternative, model) orelse return null;
+            const second = read(
+                db_pricer.db,
+                arena.allocator(),
+                alternative,
+                model,
+            ) orelse return null;
             break :found second orelse return null;
         };
         // With no memory for the snapshot the cost is unknown, as for a missing price.
@@ -507,7 +555,10 @@ pub const DbPricer = struct {
     /// The row of `provider` and `model` (null inside: no row); null when the read failed.
     fn read(db: Db, arena: Allocator, provider: []const u8, model: []const u8) ??Price {
         return get(db, arena, provider, model) catch |err| {
-            std.log.warn("prices: the price of {s}/{s} did not read: {t}", .{ provider, model, err });
+            std.log.warn(
+                "prices: the price of {s}/{s} did not read: {t}",
+                .{ provider, model, err },
+            );
             return null;
         };
     }
@@ -517,7 +568,12 @@ pub const DbPricer = struct {
 /// token class has no rate. The tier is chosen by the prompt size (input and cache tokens).
 /// One-hour cache writes take `cache_write_1h`, the other cache writes `cache_write`.
 pub fn cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator.Error!?f64 {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, snapshot, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        snapshot,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -532,7 +588,13 @@ pub fn cost_of(arena: Allocator, snapshot: []const u8, tokens: Tokens) Allocator
         }
     }
     if (tokens.cache_write_1h > tokens.cache_write) return null;
-    const counts = [_]u64{ tokens.input, tokens.output, tokens.cache_read, tokens.cache_write - tokens.cache_write_1h, tokens.cache_write_1h };
+    const counts = [_]u64{
+        tokens.input,
+        tokens.output,
+        tokens.cache_read,
+        tokens.cache_write - tokens.cache_write_1h,
+        tokens.cache_write_1h,
+    };
     var total: f64 = 0;
     for (COST_RATE_NAMES, counts) |name, count| {
         if (count == 0) continue;
@@ -564,7 +626,12 @@ const FakeSource = struct {
         return .{ .context = fake, .fetch_fn = fetch };
     }
 
-    fn fetch(context: *anyopaque, arena: Allocator, url: []const u8, bytes_max: u32) Allocator.Error!Source.Fetched {
+    fn fetch(
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Source.Fetched {
         const fake: *FakeSource = @ptrCast(@alignCast(context));
         fake.fetched += 1;
         fake.url = url;
@@ -581,15 +648,24 @@ test "spend prices: a refresh fetches the list and writes its priced models" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var fake: FakeSource = .{ .text = LIST };
-    try testing.expectEqual(@as(?[]const u8, null), try refresh(db, arena.allocator(), fake.source(), 1_000));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try refresh(db, arena.allocator(), fake.source(), 1_000),
+    );
     try testing.expectEqualStrings(SOURCE_URL, fake.url);
     const claude = (try get(db, arena.allocator(), "anthropic", "claude-x")).?;
     try testing.expectEqual(Kind.fetched, claude.kind);
-    try testing.expectEqualStrings("{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3.75},\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":6,\"output\":22.5}}]}", claude.snapshot);
+    try testing.expectEqualStrings("{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3," ++
+        "\"cache_write\":3.75},\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":6," ++
+        "\"output\":22.5}}]}", claude.snapshot);
     const gpt = (try get(db, arena.allocator(), "openai", "gpt-y")).?;
-    try testing.expectEqualStrings("{\"rates\":{\"input\":1.25,\"output\":10},\"tiers\":[{\"above_tokens\":272000,\"rates\":{\"input\":2.5,\"output\":20}}]}", gpt.snapshot);
+    try testing.expectEqualStrings("{\"rates\":{\"input\":1.25,\"output\":10},\"tiers\":[{\"abov" ++
+        "e_tokens\":272000,\"rates\":{\"input\":2.5,\"output\":20}}]}", gpt.snapshot);
     // An unpriced model is left out.
-    try testing.expectEqual(@as(?Price, null), try get(db, arena.allocator(), "anthropic", "free-label"));
+    try testing.expectEqual(
+        @as(?Price, null),
+        try get(db, arena.allocator(), "anthropic", "free-label"),
+    );
 }
 
 test "spend prices: a malformed list changes nothing" {
@@ -601,10 +677,16 @@ test "spend prices: a malformed list changes nothing" {
     defer arena.deinit();
     var good: FakeSource = .{ .text = LIST };
     _ = try refresh(db, arena.allocator(), good.source(), 1_000);
-    var bad: FakeSource = .{ .text = "{\"anthropic\":{\"models\":{\"claude-x\":{\"cost\":{\"input\":-1,\"output\":2}}}}}" };
+    var bad: FakeSource = .{
+        .text = "{\"anthropic\":{\"models\":{\"claude-x\":{\"cost\":{\"input\":-1," ++
+            "\"output\":2}}}}}",
+    };
     const why = (try refresh(db, arena.allocator(), bad.source(), 2_000)).?;
     try testing.expectEqualStrings("a price of the list has invalid rates or tiers", why);
-    try testing.expectEqual(@as(i64, 1_000), (try get(db, arena.allocator(), "anthropic", "claude-x")).?.fetched_at);
+    try testing.expectEqual(
+        @as(i64, 1_000),
+        (try get(db, arena.allocator(), "anthropic", "claude-x")).?.fetched_at,
+    );
 }
 
 test "spend prices: a manual price wins over the fetched one" {
@@ -628,17 +710,37 @@ test "spend prices: a manual price wins over the fetched one" {
     try testing.expectEqual(Kind.manual, price.kind);
     // A refresh keeps the manual row.
     _ = try refresh(db, arena.allocator(), fake.source(), 3_000);
-    try testing.expectEqual(Kind.manual, (try get(db, arena.allocator(), "anthropic", "claude-x")).?.kind);
+    try testing.expectEqual(
+        Kind.manual,
+        (try get(db, arena.allocator(), "anthropic", "claude-x")).?.kind,
+    );
 }
 
 test "spend prices: the cost of a call follows the tier and never prices an unknown rate as free" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3},\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":6,\"output\":22.5,\"cache_read\":0.6}}]}";
-    try testing.expectApproxEqAbs(@as(f64, 0.018), (try cost_of(arena.allocator(), snapshot, .{ .input = 1_000, .output = 1_000 })).?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 0.615), (try cost_of(arena.allocator(), snapshot, .{ .input = 200_000, .output = 1_000 })).?, 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 1.8 + 0.0225), (try cost_of(arena.allocator(), snapshot, .{ .input = 300_000, .output = 1_000 })).?, 1e-9);
-    try testing.expectEqual(@as(?f64, null), try cost_of(arena.allocator(), snapshot, .{ .input = 10, .cache_write = 10 }));
+    const snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3}," ++
+        "\"tiers\":[{\"above_tokens\":200000,\"rates\":{\"input\":6,\"output\":22.5," ++
+        "\"cache_read\":0.6}}]}";
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.018),
+        (try cost_of(arena.allocator(), snapshot, .{ .input = 1_000, .output = 1_000 })).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.615),
+        (try cost_of(arena.allocator(), snapshot, .{ .input = 200_000, .output = 1_000 })).?,
+        1e-9,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 1.8 + 0.0225),
+        (try cost_of(arena.allocator(), snapshot, .{ .input = 300_000, .output = 1_000 })).?,
+        1e-9,
+    );
+    try testing.expectEqual(
+        @as(?f64, null),
+        try cost_of(arena.allocator(), snapshot, .{ .input = 10, .cache_write = 10 }),
+    );
 }
 
 test "spend prices: a price has at most 8 tiers" {
@@ -668,7 +770,10 @@ test "spend prices: a price has at most 8 tiers" {
     try snapshot.writer.writeAll("{\"rates\":{\"input\":1,\"output\":2},\"tiers\":[");
     for (0..TIERS_MAX + 1) |i| {
         if (i > 0) try snapshot.writer.writeByte(',');
-        try snapshot.writer.print("{{\"above_tokens\":{d},\"rates\":{{\"input\":2,\"output\":4}}}}", .{(i + 1) * 1000});
+        try snapshot.writer.print(
+            "{{\"above_tokens\":{d},\"rates\":{{\"input\":2,\"output\":4}}}}",
+            .{(i + 1) * 1000},
+        );
     }
     try snapshot.writer.writeAll("]}");
     try testing.expectEqual(@as(?f64, null), try cost_of(a, snapshot.written(), .{ .input = 10 }));
@@ -678,13 +783,22 @@ test "spend prices: one-hour cache writes take cache_write_1h; without that rate
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3.75,\"cache_write_1h\":6}}";
+    const snapshot = "{\"rates\":{\"input\":3,\"output\":15,\"cache_read\":0.3,\"cache_write\":3" ++
+        ".75,\"cache_write_1h\":6}}";
     const tokens: Tokens = .{ .cache_write = 1_000, .cache_write_1h = 400 };
-    try testing.expectApproxEqAbs(@as(f64, (600.0 * 3.75 + 400.0 * 6.0) / 1_000_000.0), (try cost_of(a, snapshot, tokens)).?, 1e-12);
+    try testing.expectApproxEqAbs(
+        @as(f64, (600.0 * 3.75 + 400.0 * 6.0) / 1_000_000.0),
+        (try cost_of(a, snapshot, tokens)).?,
+        1e-12,
+    );
     const no_1h = "{\"rates\":{\"input\":3,\"output\":15,\"cache_write\":3.75}}";
     try testing.expectEqual(@as(?f64, null), try cost_of(a, no_1h, tokens));
     // Five-minute writes alone need only `cache_write`.
-    try testing.expectApproxEqAbs(@as(f64, 0.00375), (try cost_of(a, no_1h, .{ .cache_write = 1_000 })).?, 1e-12);
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.00375),
+        (try cost_of(a, no_1h, .{ .cache_write = 1_000 })).?,
+        1e-12,
+    );
 }
 
 test "spend prices: a call is priced with its own provider first, then the fallback provider" {
@@ -712,12 +826,24 @@ test "spend prices: a call is priced with its own provider first, then the fallb
     const pricer = db_pricer.pricer();
     const tokens: Tokens = .{ .input = 1_000_000 };
     // No own row: claude-code and claude-subscription take the anthropic price.
-    try testing.expectApproxEqAbs(@as(f64, 3), pricer.cost("claude-code", "claude-x", tokens).?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 3), pricer.cost("claude-subscription", "claude-x", tokens).?, 1e-12);
+    try testing.expectApproxEqAbs(
+        @as(f64, 3),
+        pricer.cost("claude-code", "claude-x", tokens).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 3),
+        pricer.cost("claude-subscription", "claude-x", tokens).?,
+        1e-12,
+    );
     // The other mappings of the source.
     try testing.expectEqualStrings("openai", fallback_provider("openai-codex").?);
     try testing.expectEqualStrings("moonshotai", fallback_provider("kimi-coding").?);
-    try testing.expectApproxEqAbs(@as(f64, 1), pricer.cost("openai-chatgpt", "gpt-y", tokens).?, 1e-12);
+    try testing.expectApproxEqAbs(
+        @as(f64, 1),
+        pricer.cost("openai-chatgpt", "gpt-y", tokens).?,
+        1e-12,
+    );
     // The provider's own row wins over the fallback.
     try put_manual(db, testing.allocator, .{
         .provider = "claude-code",
@@ -727,7 +853,11 @@ test "spend prices: a call is priced with its own provider first, then the fallb
         .fetched_at = 0,
         .snapshot = "{\"rates\":{\"input\":1,\"output\":1}}",
     });
-    try testing.expectApproxEqAbs(@as(f64, 1), pricer.cost("claude-code", "claude-x", tokens).?, 1e-12);
+    try testing.expectApproxEqAbs(
+        @as(f64, 1),
+        pricer.cost("claude-code", "claude-x", tokens).?,
+        1e-12,
+    );
     // A provider with no fallback and no row stays unknown.
     try testing.expectEqual(@as(?[]const u8, null), fallback_provider("glm"));
     try testing.expectEqual(@as(?f64, null), pricer.cost("glm", "claude-x", tokens));
@@ -752,9 +882,22 @@ test "spend prices: the ymir.db pricer prices each token class from model_price"
     var db_pricer: DbPricer = .{ .db = db, .gpa = testing.allocator };
     const pricer = db_pricer.pricer();
     // 1000 tokens of each class: 3 + 15 + 0.3 + 3.75 US$ per million.
-    const all: Tokens = .{ .input = 1_000, .output = 1_000, .cache_read = 1_000, .cache_write = 1_000 };
-    try testing.expectApproxEqAbs(@as(f64, 0.02205), pricer.cost("anthropic", "claude-x", all).?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 0.0003), pricer.cost("anthropic", "claude-x", .{ .cache_read = 1_000 }).?, 1e-12);
+    const all: Tokens = .{
+        .input = 1_000,
+        .output = 1_000,
+        .cache_read = 1_000,
+        .cache_write = 1_000,
+    };
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.02205),
+        pricer.cost("anthropic", "claude-x", all).?,
+        1e-12,
+    );
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.0003),
+        pricer.cost("anthropic", "claude-x", .{ .cache_read = 1_000 }).?,
+        1e-12,
+    );
     // A model with no row, and the none pricer, leave the cost unknown.
     try testing.expectEqual(@as(?f64, null), pricer.cost("anthropic", "claude-z", all));
     try testing.expectEqual(@as(?f64, null), Pricer.none.cost("anthropic", "claude-x", all));
