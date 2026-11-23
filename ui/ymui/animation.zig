@@ -26,7 +26,8 @@ pub fn anim_step(ctx: *Context, src: SourceLocation) ?u64 {
 pub fn step_at(ctx: *Context, src: SourceLocation, hold_ms: u32) ?u64 {
     std.debug.assert(hold_ms > 0);
     if (ctx.reduce_motion) return null;
-    const quantum: u64 = @max(hold_ms, if (ctx.window_focused) DECOR_STEP_MS else BACKGROUND_STEP_MS);
+    const step = if (ctx.window_focused) DECOR_STEP_MS else BACKGROUND_STEP_MS;
+    const quantum: u64 = @max(hold_ms, step);
     const sample = ctx.now_ms - ctx.now_ms % quantum;
     const due = sample +| quantum;
     if (due > ctx.now_ms) ctx.wake_at(due, src);

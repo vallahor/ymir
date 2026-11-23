@@ -141,7 +141,10 @@ pub const Panels = struct {
             const current = if (side == .left) live.sidebar else live.right;
             if (current <= 0 or live.center <= 0) continue;
             const id = try ctx.make_id(@src(), .{ .number = @backingInt(side) });
-            const edge = if (side == .left) current + 1.5 * sizes.gap else window.width - current - 1.5 * sizes.gap;
+            const edge = if (side == .left)
+                current + 1.5 * sizes.gap
+            else
+                window.width - current - 1.5 * sizes.gap;
             const target: ymui.context.Target = .{ .id = id, .box = .{
                 .x = edge - 3 * scale,
                 .width = 6 * scale,
@@ -160,7 +163,8 @@ pub const Panels = struct {
                 .right => sizes.right = panels.grab_width - delta,
             }
             const actual = widths(sizes.*, panels, window.width);
-            panels.preferred.set(side, (if (side == .left) actual.sidebar else actual.right) / scale);
+            const extent = if (side == .left) actual.sidebar else actual.right;
+            panels.preferred.set(side, extent / scale);
         }
     }
 

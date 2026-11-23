@@ -831,7 +831,10 @@ fn status_frames(frame_metrics: Metrics, comptime golden: []const u8) !void {
             for (frame.commands) |item| switch (item.kind) {
                 .custom => |custom| if (custom == .shimmer) {
                     shimmer = true;
-                    try testing.expectEqualStrings("Working for 1s", frame.bytes(custom.shimmer.text));
+                    try testing.expectEqualStrings(
+                        "Working for 1s",
+                        frame.bytes(custom.shimmer.text),
+                    );
                 },
                 .rectangle => |rect| if (frame.user_data(&item)) |data| {
                     if (data.id == dot) dot_alpha = rect.color.a;

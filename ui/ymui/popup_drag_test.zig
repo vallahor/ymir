@@ -9,9 +9,27 @@ const scales = [_]ui.Metrics{ .cells(64, 32), .pixels(.{ .width = 720, .height =
 const Popup = struct {
     mode: ui.context.Occlusion = .except_scroll,
     pub fn run(screen: Popup, ctx: *ui.Context) ui.context.Error!void {
-        _ = try ui.box_begin(ctx, @src(), .{ .width = .grow, .height = .grow, .align_x = .end, .align_y = .end });
-        _ = try ui.box_begin(ctx, @src(), .{ .width = .{ .fixed = 2 }, .height = .{ .fixed = 2 }, .tag = "anchor" });
-        _ = try ui.layer_begin(ctx, @src(), .{ .occlusion = screen.mode, .card = .{ .tag = "card", .width = .{ .fixed = 12 }, .height = .{ .fixed = 5 }, .fill = .raised, .radius = .round } });
+        _ = try ui.box_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_x = .end,
+            .align_y = .end,
+        });
+        _ = try ui.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = 2 },
+            .height = .{ .fixed = 2 },
+            .tag = "anchor",
+        });
+        _ = try ui.layer_begin(ctx, @src(), .{
+            .occlusion = screen.mode,
+            .card = .{
+                .tag = "card",
+                .width = .{ .fixed = 12 },
+                .height = .{ .fixed = 5 },
+                .fill = .raised,
+                .radius = .round,
+            },
+        });
         ui.layer_end(ctx);
         ui.box_end(ctx);
         ui.box_end(ctx);
@@ -53,12 +71,19 @@ test "popup drag: only the wheel passes through an except-scroll card" {
     for ([_]ui.context.Occlusion{ .block, .except_scroll }) |mode| {
         _ = try t.settle(ctx, Popup{ .mode = mode });
         const point = try Testing.center_of(ctx, "card");
-        const target: ui.context.Target = .{ .id = @fromBackingInt(1), .box = .{ .width = 64, .height = 32 } };
+        const target: ui.context.Target = .{
+            .id = @fromBackingInt(1),
+            .box = .{ .width = 64, .height = 32 },
+        };
         const motion: ui.Event = .{ .data = .{ .motion = .{ .position = point } } };
         try equal(ui.context.Match.occluded, ctx.match(&motion, target));
-        const wheel: ui.Event = .{ .data = .{ .wheel = .{ .position = point, .delta = .{ .x = 0, .y = 1 } } } };
+        const wheel: ui.Event = .{ .data = .{ .wheel = .{
+            .position = point,
+            .delta = .{ .x = 0, .y = 1 },
+        } } };
         ctx.capture_set(@fromBackingInt(2));
-        try equal(if (mode == .block) ui.context.Match.occluded else .yes, ctx.match(&wheel, target));
+        const expected: ui.context.Match = if (mode == .block) .occluded else .yes;
+        try equal(expected, ctx.match(&wheel, target));
         try equal(ui.context.Match.captured, ctx.match(&motion, target));
         ctx.capture_release(@fromBackingInt(2));
     }

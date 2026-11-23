@@ -366,7 +366,14 @@ pub fn resolve_hover(
     endpoint.hover = true;
     const hovered = style.resolve(endpoint).fill;
     if (normal == hovered) return result;
-    const part = try @import("animation.zig").fade(ctx, src, id, HOVER_FADE_KEY, states.hover, HOVER_FADE_MS);
+    const part = try @import("animation.zig").fade(
+        ctx,
+        src,
+        id,
+        HOVER_FADE_KEY,
+        states.hover,
+        HOVER_FADE_MS,
+    );
     result.look.fill = if (part == 0) normal else hovered;
     if (part == 0 or part == 1) return result;
 
@@ -417,7 +424,8 @@ pub const ButtonOptions = struct {
 pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: ButtonOptions) Error!bool {
     const id = try ctx.make_id(src, options.key);
     const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    const resolved = try resolve_hover(ctx, src, id, options.style, hit.states(options.on, options.disabled));
+    const states = hit.states(options.on, options.disabled);
+    const resolved = try resolve_hover(ctx, src, id, options.style, states);
     try styled_open(ctx, id, resolved, .{
         .padding = .xs,
         .tag = options.tag,
