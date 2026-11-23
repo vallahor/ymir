@@ -26,6 +26,9 @@ const seam = @import("../runner/agent.zig");
 const types = @import("../providers/types.zig");
 const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
+const chat = @import("../providers/chat.zig");
+const protocol = @import("../wire/protocol.zig");
+const OwnedInput = @import("../runner/OwnedInput.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const Clock = @import("../clock.zig").Clock;
 const History = @import("history.zig");
@@ -144,7 +147,8 @@ script_calls: fold.Calls = .empty,
 // Shared with the task thread: under `mutex`.
 mutex: std.Io.Mutex = .init,
 queue: std.ArrayList(Item) = .empty,
-steers: std.ArrayList([]u8) = .empty,
+steers: std.ArrayList(OwnedInput) = .empty,
+accepting_steers: bool = false,
 totals: seam.Stats = .{},
 /// The breakdown of the last request (`x-ymir/payload`); its texts live in `payload_arena`.
 payload: payload_module.Last = .{},
@@ -542,10 +546,15 @@ fn stopped(native: *const Native) bool {
 
 // The seam
 
-fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
     const native = from(context);
     assert(!native.running);
     _ = native.end_task();
+    if (input.images.len > 0 and !native.takes_images()) {
+        native.running = true;
+        return native.push_text(.failure, "the selected model does not accept images") catch
+            error.OutOfMemory;
+    }
     var bad_row: transcript.BadRow = undefined;
     native.load_history(&bad_row) catch |err| {
         var why_buffer: [160]u8 = undefined;
@@ -563,7 +572,7 @@ fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
         native.running = true;
         return native.push_text(.failure, why) catch error.OutOfMemory;
     };
-    native.history.append_text(.user, text) catch |err| switch (err) {
+    native.append_user_input(input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => {
             native.running = true;
@@ -573,18 +582,35 @@ fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
             ) catch error.OutOfMemory;
         },
     };
-    native.tools.request(text);
+    native.tools.request(input.text);
     native.running = true;
+    native.accepting_steers = true;
     native.start_task(.turn) catch {
+        native.accepting_steers = false;
         native.push_text(.failure, "the agent thread did not start") catch return error.OutOfMemory;
     };
 }
 
-fn vt_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
     const native = from(context);
     assert(native.running);
-    try native.add_steer(text);
+    native.lock();
+    defer native.unlock();
+    if (!native.accepting_steers) return false;
+    if (input.images.len > 0 and !native.takes_images()) return false;
+    if (native.steers.items.len >= STEERS_MAX) return false;
+    try native.add_steer(input);
     native.steered.store(true, .release);
+    return true;
+}
+
+fn takes_images(native: *const Native) bool {
+    const descriptor = native.config.descriptor;
+    return switch (descriptor.wire) {
+        .anthropic, .responses => true,
+        .chat => chat.takes_images(descriptor, native.config.model),
+        .custom => false,
+    };
 }
 
 fn vt_abort(context: *anyopaque) bool {
@@ -907,23 +933,22 @@ fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
 /// A mid-session change for the model (a setting, a policy change): it goes into the next
 /// request as a text after the pin, never into the cached head.
 pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {
-    try native.add_steer(text);
-}
-
-fn add_steer(native: *Native, text: []const u8) error{OutOfMemory}!void {
-    const copy = try native.gpa.dupe(u8, text);
-    errdefer native.gpa.free(copy);
     native.lock();
     defer native.unlock();
-    if (native.steers.items.len >= STEERS_MAX) {
-        native.gpa.free(copy);
-        return;
-    }
-    try native.steers.append(native.gpa, copy);
+    if (native.steers.items.len >= STEERS_MAX) return;
+    try native.add_steer(.{ .text = text });
+}
+
+/// The caller holds the lock and checks the queue limit.
+fn add_steer(native: *Native, input: protocol.Input) error{OutOfMemory}!void {
+    assert(native.steers.items.len < STEERS_MAX);
+    var owned: OwnedInput = try .init(native.gpa, input);
+    errdefer owned.deinit(native.gpa);
+    try native.steers.append(native.gpa, owned);
 }
 
 fn clear_steers(native: *Native) void {
-    for (native.steers.items) |text| native.gpa.free(text);
+    for (native.steers.items) |*owned| owned.deinit(native.gpa);
     native.steers.clearRetainingCapacity();
     native.steered.store(false, .release);
 }
@@ -970,6 +995,9 @@ fn run_task(native: *Native) void {
         .turn => {
             native.run_stats = .start(native.clock.monotonic_ns());
             const turned = native.turn();
+            native.lock();
+            native.accepting_steers = false;
+            native.unlock();
             // The rows of the answer and of a cancel's results; on no memory they go with
             // the next save.
             native.save(false) catch |err| switch (err) {
@@ -1024,6 +1052,7 @@ fn turn(native: *Native) TurnError!void {
         if (calls == 0) {
             native.lock();
             const more = native.steers.items.len > 0;
+            if (!more) native.accepting_steers = false;
             native.unlock();
             if (more) continue;
             return;
@@ -1040,8 +1069,29 @@ fn turn(native: *Native) TurnError!void {
 fn take_steers(native: *Native) TurnError!void {
     native.lock();
     defer native.unlock();
-    for (native.steers.items) |text| try native.append_user_text(text);
+    for (native.steers.items) |owned| {
+        const input = owned.input;
+        if (input.images.len == 0) {
+            try native.append_user_text(input.text);
+        } else {
+            try native.append_user_input(input);
+        }
+    }
     native.clear_steers();
+}
+
+fn append_user_input(
+    native: *Native,
+    input: protocol.Input,
+) error{ OutOfMemory, HistoryFull }!void {
+    assert(input.images.len <= protocol.INPUT_IMAGES_MAX);
+    var blocks: [1 + protocol.INPUT_IMAGES_MAX]types.Block = undefined;
+    blocks[0] = .{ .text = input.text };
+    for (blocks[1..][0..input.images.len], input.images) |*block, image| {
+        block.* = .{ .image = .{ .media_type = image.mime_type, .data = image.base64 } };
+    }
+    const first: usize = if (input.text.len == 0 and input.images.len > 0) 1 else 0;
+    try native.history.append(.{ .role = .user, .blocks = blocks[first .. 1 + input.images.len] });
 }
 
 /// One more text in the last user message, or a new user message after an answer.

@@ -20,6 +20,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
+const protocol = @import("../wire/protocol.zig");
+const anthropic = @import("../providers/anthropic.zig");
+const codec = @import("../wire/codec.zig");
 const agent_module = @import("agent.zig");
 const Output = agent_module.Output;
 const stdio = @import("../mcp/stdio.zig");
@@ -251,12 +254,12 @@ pub const BackendAgent = struct {
         };
     }
 
-    fn forward_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).current().prompt(text);
+    fn forward_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+        return from(context).current().prompt(input);
     }
 
-    fn forward_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).current().steer(text);
+    fn forward_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return from(context).current().steer(input);
     }
 
     fn forward_abort(context: *anyopaque) bool {
@@ -564,7 +567,7 @@ pub const ClaudeAgent = struct {
         return .{ .provider = PROVIDER, .model = model, .context_window = WINDOW };
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
         const claude = from(context);
         assert(!claude.running);
         claude.running = true;
@@ -584,14 +587,15 @@ pub const ClaudeAgent = struct {
             claude.start_failure = try claude.start_child();
             if (claude.start_failure) |why| return claude.fail(why);
         }
-        try claude.send_user(text);
+        try claude.send_user(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
         const claude = from(context);
-        if (!claude.running or !claude.live) return;
-        try claude.send_user(text);
-        if (claude.live) try claude.keep_steer(text);
+        if (!claude.running or !claude.live or claude.outstanding == 0) return false;
+        try claude.send_user(input);
+        if (claude.live) try claude.keep_steer(input.text);
+        return claude.live;
     }
 
     /// Keeps the start of a steer's text for its warning if the child ends first.
@@ -1153,18 +1157,38 @@ pub const ClaudeAgent = struct {
         };
     }
 
-    fn send_user(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
+    fn send_user(claude: *ClaudeAgent, input: protocol.Input) error{OutOfMemory}!void {
         var line: std.Io.Writer.Allocating = .init(claude.gpa);
         defer line.deinit();
-        line.writer.print(
-            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{f}}}}}",
-            .{std.json.fmt(text, .{})},
-        ) catch return error.OutOfMemory;
+        write_user(&line.writer, input) catch return error.OutOfMemory;
         claude.send(line.written()) catch {
             claude.stop_child();
             return claude.fail(WRITE_FAILED_TEXT);
         };
         claude.outstanding += 1;
+    }
+
+    fn write_user(out: *std.Io.Writer, input: protocol.Input) std.Io.Writer.Error!void {
+        try out.writeAll("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":");
+        if (input.images.len == 0) {
+            try codec.write_string(out, input.text);
+        } else {
+            try out.writeByte('[');
+            if (input.text.len > 0) {
+                try out.writeAll("{\"type\":\"text\",\"text\":");
+                try codec.write_string(out, input.text);
+                try out.writeAll("},");
+            }
+            for (input.images, 0..) |image, index| {
+                if (index != 0) try out.writeByte(',');
+                try anthropic.write_image(out, .{
+                    .media_type = image.mime_type,
+                    .data = image.base64,
+                });
+            }
+            try out.writeByte(']');
+        }
+        try out.writeAll("}}");
     }
 
     /// Writes one line to Claude's stdin; waits at most `SEND_WAIT_MS` for room.
@@ -1351,6 +1375,23 @@ fn mapped_test(arena: std.mem.Allocator, name: []const u8, input_json: []const u
     const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, input_json, .{});
     const mapped = try tool_call_of(arena, name, "t1", input);
     return arena.print("{s} {s} {}", .{ mapped.call.name, mapped.call.args, mapped.checked });
+}
+
+test "image input: Claude Code receives a base64 image content block" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try ClaudeAgent.write_user(&out.writer, .{
+        .text = " look [Image #1]\n ",
+        .images = &.{.{ .mime_type = "image/png", .base64 = "iVBORw0KGgo=" }},
+    });
+    try testing.expectEqualStrings(
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[" ++
+            "{\"type\":\"text\",\"text\":\" look [Image #1]\\n \"}," ++
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\"," ++
+            "\"data\":\"iVBORw0KGgo=\"}}]}}",
+        out.written(),
+    );
 }
 
 test "runner claude: tool map: Task becomes subagent with its task and agent" {

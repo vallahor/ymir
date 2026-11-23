@@ -39,6 +39,8 @@ const secret_mask = @import("secret_mask.zig");
 const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
+const Runner = @import("../runner/runner.zig");
+const session = @import("../session/session.zig");
 
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
@@ -304,8 +306,8 @@ test "agent core: two sessions on one fake provider both finish a turn" {
     var other_open = true;
     defer if (other_open) other.deinit();
     // Both turns run at once; each client keeps its own connection open.
-    try h.native.agent().prompt("first");
-    try other.agent().prompt("second");
+    try h.native.agent().prompt(.{ .text = "first" });
+    try other.agent().prompt(.{ .text = "second" });
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pull(&h.native, &out, null);
@@ -346,7 +348,7 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files");
+    try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
         "tool bash {\"command\":\"ls\"}\nresult ran {\"command\":\"ls\"}\nstart\ndelta " ++
@@ -400,7 +402,7 @@ test "agent core: the turn's end and the next turn do not wait for the idle work
     h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("first");
+    try h.native.agent().prompt(.{ .text = "first" });
     try pull(&h.native, &out, null);
     // The idle work runs after the turn's end went out, and nothing stops it yet.
     var waited: u32 = 0;
@@ -410,7 +412,7 @@ test "agent core: the turn's end and the next turn do not wait for the idle work
     try testing.expect(!t.idle_stopped.load(.acquire));
     // The next turn's start stops it and goes on at once.
     const start = std.Io.Timestamp.now(testing.io, .awake);
-    try h.native.agent().prompt("second");
+    try h.native.agent().prompt(.{ .text = "second" });
     try testing.expect(start.untilNow(testing.io, .awake).toMilliseconds() < 5_000);
     try testing.expect(t.idle_stopped.load(.acquire));
     try pull(&h.native, &out, null);
@@ -434,7 +436,7 @@ test "agent core: the tool's result details go out with its end" {
     h.native.tools = t.tools();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files");
+    try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     try testing.expect(std.mem.find(
         u8,
@@ -457,7 +459,7 @@ test "agent core: nested script call: a script's call goes out under the call th
     h.native.tools = t.tools();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files");
+    try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     // The script's call starts and ends inside the call that runs it; its id is the parent's
     // id, "/" and its number.
@@ -583,7 +585,7 @@ test "agent core: the known secret values are built again before each batch" {
     h.native.config.secrets_refresh = .{ .context = &rebuild, .refresh_fn = Rebuild.run };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files twice");
+    try h.native.agent().prompt(.{ .text = "list the files twice" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 2), rebuild.count);
     try testing.expectEqual(
@@ -668,7 +670,7 @@ test "agent core: the notes after a batch come in their order, the last result's
     h.native.notes = TestSources.sources();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("run the tests");
+    try h.native.agent().prompt(.{ .text = "run the tests" });
     try pull(&h.native, &out, null);
     const messages = h.native.history.items();
     try testing.expectEqual(@as(usize, 6), messages.len);
@@ -708,7 +710,7 @@ test "agent core: a result with text in the form of a ymir notice puts a nonce i
     h.native.notes = TestSources.sources();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("read the notes");
+    try h.native.agent().prompt(.{ .text = "read the notes" });
     try pull(&h.native, &out, null);
     const text = h.native.history.items()[2].blocks[0].tool_result.parts[0].text;
     // The result's own text stays as it came.
@@ -765,7 +767,7 @@ test "agent core: a call with no reported cost is priced from model_price in ymi
     h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files");
+    try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     const stats = h.native.agent().stats();
     try testing.expectEqual(@as(i64, 1), stats.reported);
@@ -806,7 +808,7 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("go");
+    try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
     // Each call of the batch shows as asked, in call order, before the first one runs.
@@ -856,10 +858,10 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
     gate.asks = true;
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, true);
     try testing.expectEqualStrings(
         "tool bash {\"command\":\"ls\"}\nresult Blocked: no shell (error)\nstart\ndelta a\nend " ++
@@ -912,7 +914,7 @@ test "agent core: a direct special tool meets the gate; a refused one never runs
     h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("go");
+    try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqual(names.len, results.len);
@@ -946,7 +948,7 @@ test "agent core: an answer to another call id leaves the ask open" {
     h.native.tools = t.tools();
     h.native.gate = .{ .context = null, .check_fn = Gate.check };
     const agent = h.native.agent();
-    try agent.prompt("one");
+    try agent.prompt(.{ .text = "one" });
     var call_id: [64]u8 = undefined;
     var call_id_len: usize = 0;
     var waited: u32 = 0;
@@ -990,14 +992,14 @@ test "agent core: the fold trigger in force: a context past it folds, one under 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     // 30,000 tokens are under the default trigger (170,000 of a 200,000 window): no fold.
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 0), h.native.folds);
     // The context setting's 24,000: the next request folds first.
     h.native.set_fold_at(24_000);
-    try h.native.agent().prompt("three");
+    try h.native.agent().prompt(.{ .text = "three" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 1), h.native.folds);
     try h.finish();
@@ -1018,9 +1020,9 @@ test "agent core: a fold summarizes the span before the newest step" {
     defer h.close();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
         "start\ndelta first\nend first\ndone\nstart\ndelta second\nend second\ndone\n",
@@ -1049,7 +1051,7 @@ test "agent core: a cancel ends the turn; the running call ends interrupted, the
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
     const agent = h.native.agent();
-    try agent.prompt("go");
+    try agent.prompt(.{ .text = "go" });
     var waited: u32 = 0;
     while (!t.started.load(.acquire) and waited < 5000) : (waited += 1)
         try testing.io.sleep(.fromMilliseconds(1), .awake);
@@ -1073,7 +1075,7 @@ test "agent core: a cancel during the stream ends the call" {
     try h.start(&replies, false);
     defer h.close();
     const agent = h.native.agent();
-    try agent.prompt("go");
+    try agent.prompt(.{ .text = "go" });
     try h.server.hanging.wait(testing.io);
     try testing.expect(agent.abort());
     try testing.expect(agent.next() == null);
@@ -1092,7 +1094,7 @@ test "agent core: a failed call is sent again and the turn completes" {
     defer h.close();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("go");
+    try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("start\ndelta ok\nend ok\ndone\n", out.written());
     try h.finish();
@@ -1109,7 +1111,7 @@ test "agent core: after the retries the turn fails with the provider's error" {
     defer h.close();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("go");
+    try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expect(std.mem.startsWith(u8, out.written(), "failure "));
     try testing.expect(h.native.agent().next() == null);
@@ -1130,7 +1132,7 @@ test "agent core: the keepwarm timer pings with the same prefix and stops while 
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expect(h.native.keepwarm_due_ms() == null);
-    try h.native.agent().prompt("go");
+    try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     const due = h.native.keepwarm_due_ms().?;
     try testing.expectEqual(h.clock.clock().wall_ms() + 1000, due);
@@ -1190,7 +1192,7 @@ test "agent core: effort escalation: a failed edit sends the next request one le
     h.native.tools = t.tools();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("fix it");
+    try h.native.agent().prompt(.{ .text = "fix it" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit ", t.runs.items);
     try testing.expect(h.native.pin_why == null);
@@ -1237,16 +1239,16 @@ test "agent core: thinking: the setting goes out in the provider's form from the
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     // Adaptive (the default): no effort, the provider decides.
-    try h.native.agent().prompt("a");
+    try h.native.agent().prompt(.{ .text = "a" });
     try pull(&h.native, &out, null);
     // An effort level: the chat wire's reasoning_effort.
     h.native.set_thinking(.low);
-    try h.native.agent().prompt("b");
+    try h.native.agent().prompt(.{ .text = "b" });
     try pull(&h.native, &out, null);
     // Off on GLM: its thinking block is disabled.
     h.descriptor.quirks.glm = true;
     h.native.set_thinking(.off);
-    try h.native.agent().prompt("c");
+    try h.native.agent().prompt(.{ .text = "c" });
     try pull(&h.native, &out, null);
     try h.finish();
     const bodies = h.server.bodies.items;
@@ -1268,7 +1270,7 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
     h.native.set_tools_mode(.codemode);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files");
+    try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     // No direct call ran.
     try testing.expectEqualStrings("", t.runs.items);
@@ -1309,7 +1311,7 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     h.native.tools = t.tools();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("fix it");
+    try h.native.agent().prompt(.{ .text = "fix it" });
     try pull(&h.native, &out, null);
     // The agent runs checkpoint and rewind itself.
     try testing.expectEqualStrings("bash ", t.runs.items);
@@ -1366,7 +1368,7 @@ test "agent core: rewind with files and no file snapshots says so; a rewind with
     defer h.close();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("go");
+    try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try h.finish();
     const bodies = h.server.bodies.items;
@@ -1485,7 +1487,7 @@ test "agent core: rewind with files puts back the files the exploration changed 
     h.native.hooks = undo.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("try it");
+    try h.native.agent().prompt(.{ .text = "try it" });
     try pull(&h.native, &out, null);
     try h.finish();
     try testing.expectEqualStrings("fruit\n", read_or_none(tmp.dir, arena, "f.txt"));
@@ -1522,7 +1524,7 @@ test "agent core: file undo: a turn whose bash call writes is undone: the edit, 
     h.native.hooks = undo.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("change the files");
+    try h.native.agent().prompt(.{ .text = "change the files" });
     try pull(&h.native, &out, null);
     try h.finish();
     try testing.expectEqualStrings("two", read_or_none(tmp.dir, arena, "f.txt"));
@@ -1561,7 +1563,7 @@ test "agent core: N turns keep the cached prefix byte-equal; the policy goes aft
         if (index == 2) h.native.config.head = "another head\n";
         h.clock.advance_ns(60 * std.time.ns_per_s);
         h.clock.set_wall_ms(h.clock.clock().wall_ms() + 60_000);
-        try h.native.agent().prompt(text);
+        try h.native.agent().prompt(.{ .text = text });
         try pull(&h.native, &out, null);
     }
     try h.finish();
@@ -1601,7 +1603,7 @@ test "agent core: a policy change sends one notice and keeps the prefix; a model
             );
         if (index == 3) h.native.set_model(&h.descriptor, .{ .secret = "test-key" }, "m2");
         h.clock.set_wall_ms(h.clock.clock().wall_ms() + 60_000);
-        try h.native.agent().prompt(text);
+        try h.native.agent().prompt(.{ .text = text });
         try pull(&h.native, &out, null);
     }
     try h.finish();
@@ -1642,7 +1644,7 @@ test "agent core: a new agent after a policy change sends the block and no notic
     h.native.set_policy_block("\n<security_policy>\ndeny exec curl *\n</security_policy>\n");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
     try h.finish();
     const body = h.server.bodies.items[0];
@@ -1670,9 +1672,9 @@ test "agent core: a fold note ends with the codemode digest, not a block the sum
     h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 1), h.native.folds);
     const note = h.native.history.items()[0].blocks[0].text;
@@ -1703,9 +1705,9 @@ test "agent core: a fold note gets the backlog block from its source; a block th
     h.native.fold_block = .{ .context = &context, .block = Lines.block };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 1), h.native.folds);
     const note = h.native.history.items()[0].blocks[0].text;
@@ -1727,10 +1729,10 @@ test "agent core: a fold after a policy change sends the new block and no notice
     h.native.set_policy_block("\n<security_policy>\ndeny exec rm *\n</security_policy>\n");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
     h.native.set_policy_block("\n<security_policy>\ndeny exec curl *\n</security_policy>\n");
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try testing.expectEqual(@as(u32, 1), h.native.folds);
     try h.finish();
@@ -1753,12 +1755,12 @@ test "agent core: a cold cache, a new model or a fold adopt a fresh prefix" {
     defer h.close();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
     h.native.config.parts.date = "2026-11-23";
     // 10 minutes later: the cache is cold.
     h.clock.set_wall_ms(h.clock.clock().wall_ms() + 600_000);
-    try h.native.agent().prompt("two");
+    try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, null);
     try h.finish();
     const bodies = h.server.bodies.items;
@@ -1789,7 +1791,7 @@ test "agent core: the pin record survives in the pin store" {
     h.native.pins = .{ .context = &store, .get_fn = Store.get, .put_fn = Store.put };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
     try h.finish();
     try testing.expect(std.mem.startsWith(u8, store.value, "{\"v\":2,\"model\":\"m\""));
@@ -1822,7 +1824,7 @@ test "agent core: metrics: fake prompt to first event and to completion" {
     var totals: [RUNS]i96 = @splat(0);
     for (0..RUNS) |run| {
         const start = std.Io.Timestamp.now(testing.io, .awake);
-        try agent.prompt("reply with PONG");
+        try agent.prompt(.{ .text = "reply with PONG" });
         var waited: u32 = 0;
         while (waited < 100_000) : (waited += 1) {
             const output = agent.next() orelse break;
@@ -1851,6 +1853,100 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         RUNS,
     });
     try h.finish();
+}
+
+test "image input: the runner sends prompt, steer and queue images and stores their items" {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8A" ++
+        "AwMCAO+j4V0AAAAASUVORK5CYII=";
+    const images = "\"images\":[{\"mime_type\":\"image/png\",\"base64\":\"" ++ png ++ "\"}]";
+    const url = "data:image/png;base64," ++ png;
+    const first = "  look [Image #1]\\n ";
+    const steer = "steer [Image #2]";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "one", .deltas = 8 } },
+        .{ .script = .{ .text = "two" } },
+        .{ .script = .{ .text = "three" } },
+    };
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.server.frame_delay_ms = 25;
+    h.native.log = log.log();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = testing.allocator;
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+            .root = root,
+            .session = "s_test",
+            .launch_folder = root,
+            .settings_files = .{},
+            .agent = h.native.agent(),
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        const request = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":";
+        const params = ",\"params\":{\"session\":\"s_test\",";
+        try runner.handle_line(request ++ "1" ++ params ++
+            "\"input\":{\"text\":\"" ++ first ++ "\"," ++ images ++ "}}}");
+        try runner.handle_line(request ++ "2" ++ params ++
+            "\"mode\":\"queue\",\"input\":{\"text\":\"\"," ++ images ++ "}}}");
+        try runner.handle_line(request ++ "3" ++ params ++
+            "\"mode\":\"steer\",\"input\":{\"text\":\"" ++ steer ++ "\"," ++ images ++ "}}}");
+        var steps: u32 = 0;
+        while (runner.busy() and steps < 10_000) : (steps += 1) {
+            if (runner.waits_for_agent()) {
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                runner.agent_woke();
+            }
+            try runner.step();
+        }
+        try testing.expect(!runner.busy());
+        try testing.expectEqual(2, runner.turns);
+    }
+    // The fake can have one unused reply if the first call carries the steer.
+    h.native.deinit();
+    h.finished = true;
+    h.serving.cancel(testing.io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => |other| return other,
+    };
+    const bodies = h.server.bodies.items;
+    // The steer can reach the first request or cause another request in the same turn.
+    try testing.expect(bodies.len >= 2);
+    try testing.expect(bodies.len <= 3);
+    try testing.expect(std.mem.find(u8, bodies[0], first) != null);
+    const before_queue = bodies[bodies.len - 2];
+    try testing.expect(std.mem.find(u8, before_queue, steer) != null);
+    try testing.expectEqual(2, std.mem.count(u8, before_queue, url));
+    try testing.expectEqual(3, std.mem.count(u8, bodies[bodies.len - 1], url));
+    try testing.expectEqual(6, std.mem.count(u8, out.written(), images));
+
+    const db_path = try session.db_path(gpa, root, "s_test");
+    defer gpa.free(db_path);
+    var snapshot = try session.read_subscribe(gpa, .{
+        .db_path = db_path,
+        .session = "s_test",
+        .project_id = "",
+        .runner_ready = true,
+    });
+    defer snapshot.deinit(gpa);
+    try testing.expectEqual(session.Failure.none, snapshot.failure);
+    try testing.expectEqual(3, std.mem.count(u8, snapshot.snapshot, images));
+    try testing.expect(std.mem.find(u8, snapshot.snapshot, first) != null);
+    try testing.expect(std.mem.find(u8, snapshot.snapshot, steer) != null);
+
+    const reopened = try run_session(&log, &.{.{ .script = .{} }}, &.{.{ .prompt = "again" }});
+    defer gpa.free(reopened);
+    try testing.expectEqual(3, std.mem.count(u8, reopened, url));
 }
 
 /// A log in memory: row `n` is `rows[n - 1]`.
@@ -1902,7 +1998,7 @@ fn run_session(log: *MemoryLog, replies: []const fake.Reply, turns: []const Turn
     defer out.deinit();
     for (turns) |turn| {
         if (turn.policy) |block| h.native.set_policy_block(block);
-        try h.native.agent().prompt(turn.prompt);
+        try h.native.agent().prompt(.{ .text = turn.prompt });
         try pull(&h.native, &out, null);
     }
     try h.finish();
@@ -2004,7 +2100,7 @@ test "agent history log: a bad row is refused with a message" {
     h.native.log = log.log();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("one");
+    try h.native.agent().prompt(.{ .text = "one" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
         "failure the history row 1 in session.db is not valid: not JSON\n",
@@ -2031,7 +2127,7 @@ test "agent core: a tooling change sends one notice and keeps the prefix" {
             "\n<code_tooling>\nTree-sitter covers .lua .zig: outline.\n</code_tooling>\n",
         );
         h.clock.set_wall_ms(h.clock.clock().wall_ms() + 60_000);
-        try h.native.agent().prompt(text);
+        try h.native.agent().prompt(.{ .text = text });
         try pull(&h.native, &out, null);
     }
     try h.finish();
@@ -2082,7 +2178,7 @@ test "agent core: the code tooling is checked again at a request at most every 3
     const checks = [_]u32{ 0, 0, 1 };
     for (steps, checks) |step, expected| {
         h.clock.advance_ns(step);
-        try h.native.agent().prompt("go");
+        try h.native.agent().prompt(.{ .text = "go" });
         try pull(&h.native, &out, null);
         try testing.expectEqual(expected, counted.checks);
     }
@@ -2147,7 +2243,7 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
     h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt("list the files");
+    try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     try testing.expect(std.mem.endsWith(u8, out.written(), "done\n"));
     try h.finish();

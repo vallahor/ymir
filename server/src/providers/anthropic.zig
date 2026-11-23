@@ -287,7 +287,7 @@ fn write_image_open(w: *Writer, image: types.Image) Writer.Error!void {
     try w.writeByte('}');
 }
 
-fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
+pub fn write_image(w: *Writer, image: types.Image) Writer.Error!void {
     try write_image_open(w, image);
     try w.writeByte('}');
 }

@@ -181,6 +181,10 @@ pub fn ItemOf(comptime Data: type) type {
 /// An item with its data as JSON text.
 pub const Item = ItemOf(Raw);
 
+/// Attachment limits for one input, before base64 and JSON encoding.
+pub const INPUT_IMAGES_MAX = 8;
+pub const INPUT_IMAGE_BYTES_MAX = 2 * 1024 * 1024;
+
 pub const Image = struct {
     mime_type: []const u8,
     base64: []const u8,

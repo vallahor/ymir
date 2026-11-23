@@ -180,6 +180,38 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
     }
 }
 
+test "image input: invalid attachments fail before a turn starts or stops" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\",\"images\":[";
+    try runner.handle_line(request ++ "{\"mime_type\":\"image/png\",\"base64\":\"X===\"}]}}}");
+    try runner.handle_line(request ++ "{\"mime_type\":\"text/plain\",\"base64\":\"YWJj\"}]}}}");
+    try runner.handle_line(request ++ "{\"mime_type\":\"image/png\",\"base64\":\"\"}]}}}");
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, runner.last_seq());
+    try testing.expectEqual(1, count(fixture.out.written(), "invalid base64"));
+    try testing.expectEqual(1, count(fixture.out.written(), "expected PNG"));
+    try testing.expectEqual(1, count(fixture.out.written(), "empty image"));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"start\"}}}");
+    const seq = runner.last_seq();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\",\"then\":{\"text\":\"\",\"images\":[" ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"?!\"}]}}}");
+    try testing.expect(runner.busy());
+    try testing.expectEqual(seq, runner.last_seq());
+    try testing.expectEqual(2, count(fixture.out.written(), "invalid base64"));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\",\"then\":{\"text\":\"\",\"images\":[" ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"iVBORw0KGgo=\"}]}}}");
+    try run_turn(&runner);
+    try testing.expectEqual(2, runner.turns);
+    try testing.expectEqual(2, count(fixture.out.written(), "\"base64\":\"iVBORw0KGgo=\""));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",
@@ -1575,12 +1607,12 @@ const NoticeAgent = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().prompt(text);
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+        return of(context).fake.agent().prompt(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().steer(text);
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return of(context).fake.agent().steer(input);
     }
 
     fn abort(context: *anyopaque) bool {
@@ -1715,13 +1747,13 @@ const ScriptCallsAgent = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
         of(context).given = 0;
-        return of(context).fake.agent().prompt(text);
+        return of(context).fake.agent().prompt(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().steer(text);
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return of(context).fake.agent().steer(input);
     }
 
     fn abort(context: *anyopaque) bool {
@@ -2155,12 +2187,12 @@ const ListAgent = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().prompt(text);
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+        return of(context).fake.agent().prompt(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().steer(text);
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return of(context).fake.agent().steer(input);
     }
 
     fn abort(context: *anyopaque) bool {

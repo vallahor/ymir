@@ -1,5 +1,5 @@
 //! The prompts queued while a turn runs. Each entry keeps the id of its user item (the id that
-//! `turn/start` answered), its author, its text, its mode and its time. A `steer` entry goes into
+//! `turn/start` answered), its author, its input, its mode and its time. A `steer` entry goes into
 //! the running turn at the agent's next message boundary; a `queue` entry starts the next turn.
 
 const Queue = @This();
@@ -7,6 +7,7 @@ const Queue = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const protocol = @import("../wire/protocol.zig");
+const OwnedInput = @import("OwnedInput.zig");
 
 entries: std.ArrayList(Entry) = .empty,
 
@@ -14,15 +15,16 @@ entries: std.ArrayList(Entry) = .empty,
 pub const QUEUE_MAX: u32 = protocol.QUEUE_MAX;
 
 pub const Entry = struct {
-    /// One allocation that holds every string of the entry.
+    /// One allocation for the id, time and author strings.
     bytes: []u8,
     id: []const u8,
-    text: []const u8,
+    prompt: OwnedInput,
     at: []const u8,
     author: protocol.Author,
     mode: protocol.TurnMode,
 
     pub fn deinit(entry: *Entry, gpa: std.mem.Allocator) void {
+        entry.prompt.deinit(gpa);
         gpa.free(entry.bytes);
         entry.* = undefined;
     }
@@ -31,7 +33,7 @@ pub const Entry = struct {
         return .{
             .id = entry.id,
             .author = entry.author,
-            .text = entry.text,
+            .text = entry.prompt.input.text,
             .mode = entry.mode,
             .at = entry.at,
         };
@@ -58,13 +60,15 @@ pub fn push(
     gpa: std.mem.Allocator,
     id: []const u8,
     author: protocol.Author,
-    text: []const u8,
+    input: protocol.Input,
     mode: protocol.TurnMode,
     at: []const u8,
 ) error{OutOfMemory}!void {
     assert(!queue.full());
     try queue.entries.ensureUnusedCapacity(gpa, 1);
-    const parts = [_][]const u8{ id, text, at, author.id, author.name, author.via };
+    var prompt: OwnedInput = try .init(gpa, input);
+    errdefer prompt.deinit(gpa);
+    const parts = [_][]const u8{ id, at, author.id, author.name, author.via };
     var total: usize = 0;
     for (parts) |part| total += part.len;
     const bytes = try gpa.alloc(u8, total);
@@ -78,9 +82,9 @@ pub fn push(
     queue.entries.appendAssumeCapacity(.{
         .bytes = bytes,
         .id = slices[0],
-        .text = slices[1],
-        .at = slices[2],
-        .author = .{ .id = slices[3], .name = slices[4], .via = slices[5] },
+        .prompt = prompt,
+        .at = slices[1],
+        .author = .{ .id = slices[2], .name = slices[3], .via = slices[4] },
         .mode = mode,
     });
 }
@@ -96,6 +100,14 @@ pub fn find(queue: *const Queue, id: []const u8) ?usize {
 pub fn remove(queue: *Queue, gpa: std.mem.Allocator, index: usize) void {
     var entry = queue.entries.orderedRemove(index);
     entry.deinit(gpa);
+}
+
+/// The index of the first entry of `mode`, without removing it.
+pub fn first(queue: *const Queue, mode: protocol.TurnMode) ?usize {
+    for (queue.entries.items, 0..) |entry, index| {
+        if (entry.mode == mode) return index;
+    }
+    return null;
 }
 
 /// Takes the first entry of `mode` (null: of any mode) out of the queue. The caller frees it.
@@ -123,13 +135,13 @@ test "runner queue: push, find, take by mode, remove" {
     var queue: Queue = .{};
     defer queue.deinit(gpa);
     const author: protocol.Author = .{ .id = "u1", .name = "Ana", .via = "local" };
-    try queue.push(gpa, "q1", author, "later", .queue, "T");
-    try queue.push(gpa, "q2", author, "now", .steer, "T");
+    try queue.push(gpa, "q1", author, .{ .text = "later" }, .queue, "T");
+    try queue.push(gpa, "q2", author, .{ .text = "now" }, .steer, "T");
     try testing.expectEqual(@as(u32, 2), queue.len());
     try testing.expectEqual(@as(?usize, 1), queue.find("q2"));
     var steer = queue.take(.steer).?;
     defer steer.deinit(gpa);
-    try testing.expectEqualStrings("now", steer.text);
+    try testing.expectEqualStrings("now", steer.prompt.input.text);
     try testing.expectEqualStrings("Ana", steer.author.name);
     try testing.expect(queue.take(.steer) == null);
     queue.remove(gpa, queue.find("q1").?);
@@ -144,7 +156,7 @@ test "runner queue: full at QUEUE_MAX" {
     var index: u32 = 0;
     while (index < QUEUE_MAX) : (index += 1) {
         try testing.expect(!queue.full());
-        try queue.push(gpa, "q", author, "t", .queue, "T");
+        try queue.push(gpa, "q", author, .{ .text = "t" }, .queue, "T");
     }
     try testing.expect(queue.full());
 }

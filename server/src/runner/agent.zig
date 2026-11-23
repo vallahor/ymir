@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const protocol = @import("../wire/protocol.zig");
 const settings_layers = @import("../settings/layers.zig");
 const payload_module = @import("../agent/payload.zig");
 
@@ -221,10 +222,10 @@ pub const Agent = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        /// Starts a turn with the user's text. The agent is idle.
-        prompt: *const fn (context: *anyopaque, text: []const u8) error{OutOfMemory}!void,
-        /// Adds the user's text to the running turn, after the last message.
-        steer: *const fn (context: *anyopaque, text: []const u8) error{OutOfMemory}!void,
+        /// Starts a turn with the user's input. The agent is idle.
+        prompt: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void,
+        /// Adds input after the last message. False: keep it queued in the runner.
+        steer: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool,
         /// Stops the running turn; false: no turn runs.
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
@@ -259,12 +260,12 @@ pub const Agent = struct {
         notice: ?*const fn (context: *anyopaque, text: []const u8) error{OutOfMemory}!void = null,
     };
 
-    pub fn prompt(agent: Agent, text: []const u8) error{OutOfMemory}!void {
-        return agent.vtable.prompt(agent.context, text);
+    pub fn prompt(agent: Agent, input: protocol.Input) error{OutOfMemory}!void {
+        return agent.vtable.prompt(agent.context, input);
     }
 
-    pub fn steer(agent: Agent, text: []const u8) error{OutOfMemory}!void {
-        return agent.vtable.steer(agent.context, text);
+    pub fn steer(agent: Agent, input: protocol.Input) error{OutOfMemory}!bool {
+        return agent.vtable.steer(agent.context, input);
     }
 
     pub fn abort(agent: Agent) bool {
@@ -469,10 +470,10 @@ pub const FakeAgent = struct {
         fake.steers.clearRetainingCapacity();
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
         const fake = from(context);
         assert(fake.state == .idle);
-        try fake.set_reply(text);
+        try fake.set_reply(input.text);
         if (fake.guide.len > 0) {
             fake.state = .guide;
             return;
@@ -497,13 +498,14 @@ pub const FakeAgent = struct {
         fake.state = .finish;
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
         const fake = from(context);
         assert(fake.state != .idle);
-        assert(fake.steers.items.len < STEERS_MAX);
-        const copy = try fake.gpa.dupe(u8, text);
+        if (fake.steers.items.len >= STEERS_MAX) return false;
+        const copy = try fake.gpa.dupe(u8, input.text);
         errdefer fake.gpa.free(copy);
         try fake.steers.append(fake.gpa, copy);
+        return true;
     }
 
     fn abort(context: *anyopaque) bool {
@@ -583,11 +585,11 @@ test "fake agent: one reply in one delta, then a steer's reply, then done" {
     const agent = fake.agent();
     try testing.expect(agent.next() == null);
     try testing.expect(!agent.abort());
-    try agent.prompt("hello there, agent");
+    try agent.prompt(.{ .text = "hello there, agent" });
     try testing.expect(agent.next().? == .message_start);
     try testing.expectEqualStrings("fake reply: hello there, agent", agent.next().?.delta);
     try testing.expectEqualStrings("fake reply: hello there, agent", agent.next().?.message_end);
-    try agent.steer("more");
+    try testing.expect(try agent.steer(.{ .text = "more" }));
     try testing.expect(agent.next().? == .message_start);
     try testing.expectEqualStrings("fake reply: more", agent.next().?.delta);
     try testing.expectEqualStrings("fake reply: more", agent.next().?.message_end);
@@ -600,17 +602,17 @@ test "fake agent: with a guide each prompt ends failed with its text and no repl
     defer fake.deinit();
     const agent = fake.agent();
     fake.put_guide(try testing.allocator.dupe(u8, "No model is set."));
-    try agent.prompt("hello");
-    try agent.steer("more");
+    try agent.prompt(.{ .text = "hello" });
+    try testing.expect(try agent.steer(.{ .text = "more" }));
     try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
     try testing.expect(agent.next() == null);
     try testing.expect(!agent.abort());
     // A second prompt fails again: the agent is idle after each failure.
-    try agent.prompt("again");
+    try agent.prompt(.{ .text = "again" });
     try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
     // No guide: the echo comes back.
     fake.put_guide(&.{});
-    try agent.prompt("hi");
+    try agent.prompt(.{ .text = "hi" });
     try testing.expect(agent.next().? == .message_start);
     try testing.expectEqualStrings("fake reply: hi", agent.next().?.delta);
 }
@@ -638,7 +640,7 @@ test "fake agent: the scripted tool call meets the gate" {
     const agent = fake.agent();
     var gate: TestGate = .{ .result = .{ .deny = "deny file.write out.txt" } };
     fake.gate = gate.of();
-    try agent.prompt("go");
+    try agent.prompt(.{ .text = "go" });
     try testing.expect(agent.next().? == .message_start);
     try testing.expectEqualStrings(
         "fake tool refused: deny file.write out.txt",
@@ -648,7 +650,7 @@ test "fake agent: the scripted tool call meets the gate" {
     try testing.expect(agent.next().? == .done);
 
     gate.result = .{ .ask = .{ .call_id = "c1", .what = "out.txt", .audit_id = 3 } };
-    try agent.prompt("go");
+    try agent.prompt(.{ .text = "go" });
     const approval = agent.next().?.approval;
     try testing.expectEqualStrings("c1", approval.call_id);
     try testing.expectEqual(@as(i64, 3), approval.audit_id);
@@ -659,7 +661,7 @@ test "fake agent: the scripted tool call meets the gate" {
     _ = agent.next();
     try testing.expect(agent.next().? == .done);
 
-    try agent.prompt("go");
+    try agent.prompt(.{ .text = "go" });
     _ = agent.next().?.approval;
     agent.answer("c1", false);
     _ = agent.next();

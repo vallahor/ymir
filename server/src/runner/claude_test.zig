@@ -110,7 +110,7 @@ fn run_turn(runner: *Runner) !void {
 /// The agent's turn of `text` to its end: the texts of its ended messages, else its failure.
 fn agent_turn(claude: *ClaudeAgent, arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     const agent = claude.agent();
-    try agent.prompt(text);
+    try agent.prompt(.{ .text = text });
     return agent_rest(agent, arena);
 }
 
@@ -387,7 +387,7 @@ test "runner claude: ask stop: an abort ends a worker's open ask at once, as the
     defer fixture.deinit();
     fixture.claude.gate = gate.agent_gate();
     const agent = fixture.claude.agent();
-    try agent.prompt("git push");
+    try agent.prompt(.{ .text = "git push" });
     // The check waits on its own thread: the runner's thread gets pending, not a block.
     var steps: u32 = 0;
     while (fixture.claude.check == null) : (steps += 1) {
@@ -864,8 +864,8 @@ test "runner claude: answered steers: a steer whose result came keeps no warning
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const agent = fixture.claude.agent();
-    try agent.prompt("hi");
-    try agent.steer("more");
+    try agent.prompt(.{ .text = "hi" });
+    try testing.expect(try agent.steer(.{ .text = "more" }));
     try testing.expectEqual(@as(u32, 1), fixture.claude.steer_count);
     // The fake answers the prompt, then the steer: the turn ends after both results.
     try testing.expectEqualStrings(
