@@ -59,6 +59,8 @@ forms_name: [64]u8 = undefined,
 forms_name_len: u32 = 0,
 forms_email: [64]u8 = undefined,
 forms_email_len: u32 = 0,
+forms_notes: [256]u8 = undefined,
+forms_notes_len: u32 = 0,
 
 // values: sliders and number inputs.
 values_level: f32 = 0.4,
@@ -116,6 +118,7 @@ overlay_toasts: @import("toast_host.zig").Toasts = .{},
 chat_cache: @import("message_scroller.zig").Cache = .{},
 chat_count: u32 = 6,
 chat_attachment: bool = true,
+chat_fade_since_ms: ?u64 = null,
 // content: the example owns only the values; controls manage their own transient state.
 content_search: [80]u8 = undefined,
 content_entry: [80]u8 = undefined,
@@ -128,6 +131,7 @@ content_modes: @import("toggle.zig").Selection = .{ .single = 0 },
 
 // structure: the page owns its selections, open flags, visibility and split ratio.
 structure_tab: u32 = 0,
+structure_pinned: [4]bool = @splat(false),
 structure_pill: u32 = 0,
 structure_tabs_count: u32 = 4,
 structure_open: bool = false,
@@ -143,6 +147,7 @@ image_size: ?@import("metrics.zig").Size = null,
 
 // data: list and navigation examples.
 data_list_selection: @import("list.zig").Selection = .{},
+data_files_pinned: bool = false,
 data_tree_state: @import("tree.zig").State = .{},
 data_tree_loaded: bool = false,
 data_table_state: @import("data_table.zig").State = .{},
@@ -181,6 +186,9 @@ fields_page: @import("Wave7Fields.zig") = .{},
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
+    const prior_alignment = ctx.options.form_ink_alignment;
+    ctx.options.form_ink_alignment = true;
+    defer ctx.options.form_ink_alignment = prior_alignment;
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
     _ = try component.column_begin(ctx, @src(), .{
         .tag = "gallery_kit",
@@ -299,6 +307,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         });
     }
 
+    try kit.forms_textarea(ctx);
     try settings.section_header(ctx, @src(), "Validation", .{});
     const form_field = try field.field_begin(ctx, @src(), .{
         .tag = "forms_email_field",
@@ -320,6 +329,26 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
+}
+
+fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Notes", .{});
+    const width: f32 = if (ctx.metrics.unit == .pixel) 320 * ctx.metrics.line / 20 else 32;
+    const inset: f32 = @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
+    const caret: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    var notes: text_input.TextBuffer = .{ .bytes = &kit.forms_notes, .len = kit.forms_notes_len };
+    _ = try text_input.textarea(ctx, @src(), &notes, .{
+        .input = .{
+            .tag = "forms_notes",
+            .accessible_label = "Notes",
+            .placeholder = "Add a note",
+            .width = .{ .fixed = width },
+            .wrap_width = width - 2 * inset - caret,
+        },
+        .auto_grow = .{ .min_lines = 2, .max_lines = 4 },
+        .counter = .{ .limit = 160 },
+    });
+    kit.forms_notes_len = notes.len;
 }
 
 /// Sliders, range sliders and number inputs.
@@ -994,9 +1023,7 @@ fn overlays(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     try kit.overlay_cards(ctx);
     try kit.overlay_menus(ctx);
-    if (try buttons.button(ctx, @src(), "Send toast", .{})) {
-        kit.overlay_notice("Saved your preferences.", .success);
-    }
+    try kit.overlay_notice_buttons(ctx);
     const modal = try dialog.dialog_begin(ctx, @src(), &kit.overlay_dialog_open, .{
         .tag = "overlay_dialog",
         .title = "Edit preferences",
@@ -1074,6 +1101,16 @@ fn overlay_cards(kit: *GalleryKit, ctx: *Context) Error!void {
         defer popover.hover_card_end(ctx);
         _ = try element.label(ctx, @src(), "Move onto the card to keep it open.", .{});
     }
+    const tooltip = @import("tooltip.zig");
+    const shortcut_anchor = try element.label(ctx, @src(), "Hover for a shortcut", .{
+        .tag = "overlay_shortcut_anchor",
+        .color = .accent,
+        .wrap = .none,
+    });
+    const apple = @import("builtin").os.tag == .macos;
+    try tooltip.request_with(ctx, shortcut_anchor, "Copy selection", .{
+        .shortcut = .{ .codepoint = 'c', .mods = .{ .super = apple, .ctrl = !apple } },
+    });
 }
 
 fn overlay_menus(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -1120,13 +1157,30 @@ fn overlay_pick(kit: *GalleryKit, index: u32) void {
     }
 }
 
+fn overlay_notice_buttons(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
+    defer ctx.close();
+    if (try buttons.button(ctx, @src(), "Send toast", .{ .tag = "overlay_default_toast" })) {
+        kit.overlay_notice("Saved your preferences.", .success);
+    }
+    if (try buttons.button(ctx, @src(), "Send top toast", .{ .tag = "overlay_placed_toast" })) {
+        kit.overlay_push_notice(.{
+            .text = "This notice uses its own stack.",
+            .placement = .top_center,
+        });
+    }
+}
+
 fn overlay_notice(kit: *GalleryKit, text: []const u8, tone: @import("toast_host.zig").Tone) void {
-    std.debug.assert(text.len <= @import("toast_host.zig").TEXT_BYTES_MAX);
-    _ = kit.overlay_toasts.push(.{
+    kit.overlay_push_notice(.{
         .text = text,
         .tone = tone,
         .action = if (tone == .success) "Undo" else null,
-    }) catch |err| switch (err) {
+    });
+}
+
+fn overlay_push_notice(kit: *GalleryKit, notice: @import("toast_host.zig").Notice) void {
+    _ = kit.overlay_toasts.push(notice) catch |err| switch (err) {
         error.ToastsFull, error.ToastIdsExhausted => return,
         error.TextTooLong => unreachable,
     };
@@ -1162,7 +1216,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
     const height = @max(line * 2, @min(line * 15, ctx.metrics.size.height - line * 10));
     if (try buttons.button(ctx, @src(), "Add message", .{
         .icon = .plus,
-        .size = .compact,
+        .size = .medium,
         .disabled = kit.chat_count == CHAT_ROWS_MAX,
     })) kit.chat_count += 1;
     var rows: ChatRows = .{ .line = line };
@@ -1182,6 +1236,8 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
             try chat_row(ctx, row, view.row_height(row), width);
         }
     }
+    try chat_code_example(ctx, width);
+    try kit.chat_stream_example(ctx, width);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .width = .grow });
     defer component.row_end(ctx);
     _ = try @import("image.zig").image(ctx, @src(), .{ .tag = "chat_image", .alt = "Preview" });
@@ -1192,9 +1248,107 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
             .state = .{ .uploading = 0.6 },
             .removable = true,
             .variant = .card,
+            .width = .{ .fixed = 11 * ctx.metrics.line },
         });
         if (result.removed) kit.chat_attachment = false;
     }
+}
+
+const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
+const CHAT_BUILD_RESULT: chat_text.CustomId = @fromBackingInt(0);
+const CHAT_RENDERER: chat_text.CustomRenderer = .{ .draw = chat_build_result };
+const CHAT_BLOCK_PARSERS: []const chat_text.BlockParser = &.{chat_parse_build_result};
+const ChatFence = enum { @"build-result" };
+
+fn chat_parse_build_result(block: chat_text.Block) ?chat_text.CustomBlock {
+    if (block != .code) return null;
+    const code = block.code;
+    const fence = std.meta.stringToEnum(ChatFence, code.language) orelse return null;
+    return switch (fence) {
+        .@"build-result" => .{ .id = CHAT_BUILD_RESULT, .lines = 2, .fallback = code.text },
+    };
+}
+
+fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
+    const code = "zig build check";
+    const card_width = @min(width, 22 * ctx.metrics.line);
+    _ = try element.box_begin(ctx, @src(), .{
+        .tag = "chat_command_card",
+        .direction = .column,
+        .width = .{ .fixed = card_width },
+        .fill = .raised,
+        .border = .hairline,
+        .overlay_border = true,
+        .radius = .inner,
+    });
+    defer element.box_end(ctx);
+    const command_block = try chat_text.parse_block(
+        .{ .code = .{ .text = code } },
+        CHAT_BLOCK_PARSERS,
+    );
+    const result_block = try chat_text.parse_block(.{ .code = .{
+        .language = "build-result",
+        .text = "Build check passed",
+    } }, CHAT_BLOCK_PARSERS);
+    const result = try chat_text.text_view(ctx, @src(), &.{ command_block, result_block }, .{
+        .width = card_width,
+        .code_actions = chat_code_actions,
+        .custom_renderer = &CHAT_RENDERER,
+    });
+    if (result.code_action) |activation| {
+        if (activation.action == CHAT_COPY_COMMAND) try ctx.copy(code);
+    }
+}
+
+fn chat_stream_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer component.row_end(ctx);
+    if (try buttons.button(ctx, @src(), "Replay fade", .{ .size = .compact })) {
+        kit.chat_fade_since_ms = ctx.now_ms;
+    }
+    const prefix = "Receiving: ";
+    const fade: ?chat_text.StreamFade = if (kit.chat_fade_since_ms) |since|
+        .{ .start = prefix.len, .since_ms = since, .duration_ms = 420 }
+    else
+        null;
+    _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{
+        .text = prefix ++ "Build logs arrived.",
+        .stream_fade = fade,
+    } }}, .{ .width = @min(width * 0.6, 20 * ctx.metrics.line) });
+}
+
+fn chat_build_result(
+    _: *const chat_text.CustomRenderer,
+    ctx: *Context,
+    block: chat_text.CustomBlock,
+    slot: chat_text.CustomSlot,
+) Error!void {
+    std.debug.assert(block.id == CHAT_BUILD_RESULT);
+    _ = try component.row_begin(ctx, @src(), .{
+        .height = .{ .fixed = slot.height },
+        .padding_x = .sm,
+        .align_y = .center,
+        .gap = .sm,
+    });
+    defer component.row_end(ctx);
+    try badges.badge(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
+    _ = try element.label(ctx, @src(), block.fallback, .{ .color = .muted, .wrap = .none });
+}
+
+fn chat_code_actions(
+    ctx: *Context,
+    _: chat_text.Code,
+    options: chat_text.CodeActionOptions,
+) Error!?chat_text.CodeAction {
+    if (try buttons.button(ctx, @src(), "Copy command", .{
+        .tag = "chat_copy_command",
+        .variant = .subtle,
+        .size = .compact,
+        .icon = .copy,
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    })) return CHAT_COPY_COMMAND;
+    return null;
 }
 
 fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
@@ -1222,7 +1376,6 @@ fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
     const bubble_frame = try bubble.bubble_begin(ctx, @src(), .{
         .side = side,
         .variant = if (user) .filled else .ghost,
-        .tail = user and ctx.metrics.unit == .pixel,
     });
     const view_width = @max(1, @min(width * 0.7, 18 * ctx.metrics.line));
     _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{ .text = body } }}, .{
@@ -1362,15 +1515,65 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
     }
 }
 
+fn structure_tab_folder(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+    const icon: @import("command.zig").Icon = .folder;
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .color = slot.color,
+        .icon = icon,
+        .icon_size = .small,
+        .wrap = .none,
+    });
+}
+
+fn structure_tab_changes(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+    const pixel = ctx.metrics.unit == .pixel;
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .align_x = .center,
+        .fill = if (pixel) .selection else .none,
+        .radius = .pill,
+    });
+    defer ctx.close();
+    _ = try element.label(ctx, @src(), "3", .{
+        .role = .small,
+        .color = slot.color,
+        .wrap = .none,
+    });
+}
+
 fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const names = [_][]const u8{ "Overview", "Notes", "Activity", "Draft" };
     std.debug.assert(kit.structure_tabs_count <= names.len);
     const count = kit.structure_tabs_count;
+    const pixel = ctx.metrics.unit == .pixel;
+    const scale = ctx.metrics.line / 20;
+    const folder: structure_tabs.Slot = .{
+        .width = if (pixel) 12 * scale else 1,
+        .draw = structure_tab_folder,
+    };
+    const changes: structure_tabs.Slot = .{
+        .width = if (pixel) 18 * scale else 1,
+        .draw = structure_tab_changes,
+    };
+    const content = [_]structure_tabs.Content{
+        .{ .prefix = folder },                    .{}, .{ .suffix = changes },
+        .{ .prefix = folder, .suffix = changes },
+    };
+    const menu = @import("menu.zig");
+    const activity = [_]menu.Item{structure_pin_item(kit.structure_pinned[2])};
+    const draft = [_]menu.Item{structure_pin_item(kit.structure_pinned[3])};
+    const menus = [_][]const menu.Item{ &.{}, &.{}, &activity, &draft };
     const response = try structure_tabs.tabs(ctx, @src(), &kit.structure_tab, names[0..count], .{
         .tag = "structure_tabs",
         .disabled_items = (&[_]bool{ false, true, false, false })[0..count],
         .closable_items = (&[_]bool{ false, false, false, true })[0..count],
+        .content = content[0..count],
+        .menus = menus[0..count],
     });
+    if (response.menu_pick) |pick| {
+        kit.structure_pinned[pick.tab] = !kit.structure_pinned[pick.tab];
+        ctx.refresh(@src());
+    }
     if (response.closed != null) {
         kit.structure_tabs_count = 3;
         kit.structure_tab = @min(kit.structure_tab, 2);
@@ -1385,10 +1588,23 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
             structure_tabs.tab_panel_end(ctx);
         }
     }
+    const hint = if (kit.structure_pinned[2] and kit.structure_pinned[3] and count == 4)
+        "Activity and Draft are pinned."
+    else if (kit.structure_pinned[2])
+        "Activity is pinned."
+    else if (kit.structure_pinned[3] and count == 4)
+        "Draft is pinned."
+    else
+        "Right-click Activity for tab actions.";
+    _ = try element.label(ctx, @src(), hint, .{ .role = .small, .color = .muted });
     _ = try structure_tabs.tabs(ctx, @src(), &kit.structure_pill, &.{ "Day", "Week" }, .{
         .variant = .pill,
         .tag = "structure_pills",
     });
+}
+
+fn structure_pin_item(pinned: bool) @import("menu.zig").Item {
+    return .{ .label = if (pinned) "Unpin tab" else "Pin tab" };
 }
 
 fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -1450,14 +1666,22 @@ fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
     const panes = try structure_split.split_begin(ctx, @src(), &kit.structure_ratio, .{
         .tag = "structure_split",
         .divider_tag = "structure_divider",
+        .first_tag = "structure_first_pane",
+        .second_tag = "structure_second_pane",
         .height = .{ .fixed = 4 * line },
         .first_min = 2 * line,
         .second_min = 2 * line,
     });
-    _ = try element.label(ctx, @src(), "First pane", .{});
+    try structure_pane_title(ctx, "First pane");
     try structure_split.split_next(ctx, panes);
-    _ = try element.label(ctx, @src(), "Second pane", .{});
+    try structure_pane_title(ctx, "Second pane");
     structure_split.split_end(ctx);
+}
+
+fn structure_pane_title(ctx: *Context, title: []const u8) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .padding_left = .md });
+    defer ctx.close();
+    _ = try element.label(ctx, @src(), title, .{});
 }
 
 fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -1506,7 +1730,13 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
     const lists = @import("list.zig");
     const rows: []const lists.Row = &.{
         .{ .kind = .section, .label = "Navigation" },
-        .{ .label = "Files" },
+        .{ .label = "Files", .actions = &.{
+            .{
+                .label = if (kit.data_files_pinned) "Unpin" else "Pin",
+                .tag = "data_files_pin",
+            },
+            .{ .label = "Copy", .tag = "data_files_copy" },
+        } },
         .{ .label = "Search" },
         .{ .label = "History", .disabled = true },
         .{ .kind = .section, .label = "Actions" },
@@ -1529,9 +1759,26 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
     for (window.first..window.end) |index| {
         const slot = try lists.row_begin(ctx, &window, rows, @intCast(index), selection, options);
         defer lists.row_end(ctx);
-        if (rows[index].kind == .item) {
-            _ = try element.label(ctx, @src(), rows[index].label, .{ .color = slot.color });
+        const row = rows[index];
+        if (row.kind != .item) continue;
+        if (row.actions.len == 0) {
+            _ = try element.label(ctx, @src(), row.label, .{ .color = slot.color });
+            continue;
         }
+        {
+            _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+            defer ctx.close();
+            _ = try element.label(ctx, @src(), row.label, .{ .color = slot.color });
+        }
+        try lists.row_actions(ctx, row, slot);
+        if (slot.action) |action| switch (action) {
+            0 => {
+                kit.data_files_pinned = !kit.data_files_pinned;
+                ctx.refresh(@src());
+            },
+            1 => try ctx.copy(row.label),
+            else => unreachable,
+        };
     }
 }
 fn data_tree(kit: *GalleryKit, ctx: *Context) Error!void {

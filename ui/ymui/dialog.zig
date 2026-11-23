@@ -133,11 +133,17 @@ fn alert_body(ctx: *Context, card: Id, options: AlertDialogOptions) Error!?Close
     _ = try element.box_begin(ctx, @src(), .{ .gap = .sm });
     {
         defer element.box_end(ctx);
-        if (options.icon != .none) _ = try element.label(ctx, @src(), options.icon.glyph(), .{
-            .icon = options.icon,
-            .color = if (options.destructive) .danger else .accent,
-        });
-        if (options.message.len != 0) _ = try element.label(ctx, @src(), options.message, .{});
+        const icon = if (options.icon != .none)
+            try element.label(ctx, @src(), options.icon.glyph(), .{
+                .icon = options.icon,
+                .color = if (options.destructive) .danger else .accent,
+            })
+        else
+            null;
+        if (options.message.len != 0) {
+            const message = try element.label(ctx, @src(), options.message, .{});
+            if (icon) |mark| ctx.align_icon_to_label(mark, message);
+        }
     }
     _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .end, .gap = .sm });
     defer element.box_end(ctx);

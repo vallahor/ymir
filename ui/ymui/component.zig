@@ -100,6 +100,7 @@ pub fn section(ctx: *Context, src: SourceLocation, title: []const u8) Error!void
 pub const IconButtonOptions = struct {
     tip: []const u8 = "",
     accessible_label: ?[]const u8 = null,
+    align_x: element.Align = .center,
     key: Key = .none,
     tag: []const u8 = "",
     on: bool = false,
@@ -116,10 +117,9 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     const resolved = try element.resolve_hover(ctx, src, id, .icon, states);
     const side = element.ButtonSize.medium.height(&ctx.metrics);
     try element.styled_open(ctx, id, resolved, .{
-        .padding = if (ctx.metrics.unit == .pixel) .none else .xs,
         .width = side,
         .height = side,
-        .align_x = .center,
+        .align_x = options.align_x,
         .align_y = .center,
         .overlay_border = true,
         .tag = options.tag,
@@ -193,19 +193,23 @@ fn item(
         .semantic = .list_item,
         .accessible_label = text,
     });
-    if (options.icon != .none) {
-        _ = try element.label(ctx, src, options.icon.glyph(), .{
+    const mark = if (options.icon != .none)
+        try element.label(ctx, src, options.icon.glyph(), .{
             .key = .{ .text = "icon" },
             .color = resolved.text(),
             .icon = options.icon,
             .wrap = .none,
-        });
-    }
-    _ = try element.label(ctx, src, text, .{
+        })
+    else
+        null;
+    const title = try element.label(ctx, src, text, .{
         .color = if (options.disabled or hint == null) resolved.text() else .strong,
         .mods = resolved.focus_mark(&ctx.metrics),
         .wrap = .none,
     });
+    if (mark) |icon| {
+        if (text.len > 0) ctx.align_icon_to_label(icon, title);
+    }
     if (hint) |key| {
         if (key.len != 0) {
             try spacer(ctx, @src(), .none);
