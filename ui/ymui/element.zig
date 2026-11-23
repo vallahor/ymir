@@ -92,6 +92,8 @@ pub const BoxOptions = struct {
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
     border_color: ColorToken = .border,
+    /// Override the painted color without changing the semantic border role.
+    border_override: ?command.Rgba = null,
     border_sides: Sides = .all,
     /// False for a separator painted over an otherwise centered pixel row.
     reserve_border: bool = true,
@@ -265,6 +267,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .color = options.fill,
         .fill_override = fill,
         .border_color = options.border_color,
+        .border_override = options.border_override,
         .border = options.border,
         .radius = options.radius,
         .join = options.join,

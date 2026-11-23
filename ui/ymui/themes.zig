@@ -103,6 +103,7 @@ pub const Preset = struct {
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
     diff_selection_gutter: ?Rgba = null,
+    notice_success_border: ?Rgba = null,
     colors: Colors,
     code: Code,
 };
@@ -188,6 +189,7 @@ pub fn theme(id: ThemeId) Theme {
         .diff_add_gutter = chosen.diff_add_gutter,
         .diff_remove_gutter = chosen.diff_remove_gutter,
         .diff_selection_gutter = chosen.diff_selection_gutter,
+        .notice_success_border = chosen.notice_success_border,
     };
 }
 
@@ -377,6 +379,7 @@ const TARGINO: Preset = .{
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
     .diff_selection_gutter = hex("#3c2e3c"),
+    .notice_success_border = hex("#887589"),
     .colors = semantic_colors(.{
         .none = Rgba{},
         .background = hex("#121112"), // zed background and panel.background

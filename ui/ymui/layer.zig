@@ -259,6 +259,7 @@ fn card_data(
         .popup_shadow = shadow,
         .color = options.fill,
         .border_color = options.border_color,
+        .border_override = options.border_override,
         .border = options.border,
         .radius = options.radius,
         .tag = tag,
