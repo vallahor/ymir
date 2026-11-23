@@ -24,7 +24,7 @@ const Area = font.Area;
 
 /// The deepest nesting of clips: Clay nests one per scroll area.
 pub const CLIP_DEPTH_MAX = 32;
-/// The height of an underline caret, in logical pixels.
+/// The width of a bar caret and the height of an underline caret, in logical pixels.
 pub const CARET_PIXELS: f32 = 2;
 const UI_LEADING_POINTS: f32 = 5;
 /// A coordinate past this many physical pixels is cut: Clay gives finite boxes, so this only
