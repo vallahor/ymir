@@ -77,6 +77,20 @@ pub fn deinit(store: *ImageStore, gpa: std.mem.Allocator) void {
     store.* = undefined;
 }
 
+/// Drop the device textures after a renderer reset. Encoded data and ids stay valid.
+pub fn invalidate_native(store: *ImageStore, gpa: std.mem.Allocator) void {
+    assert(store.entries.items.len <= ENTRIES_MAX);
+    for (store.entries.items) |*entry| switch (entry.*) {
+        .ready => |*ready| if (ready.texture) |texture| {
+            if (texture != .native) continue;
+            release(gpa, texture);
+            ready.texture = null;
+            store.texture_bytes -= ready.bytes;
+        },
+        .failed => {},
+    };
+}
+
 /// Register a copy of an encoded PNG or JPEG. Bad images get an id with permanent failure.
 /// The id is local to this store and stays valid until deinit, even after texture eviction.
 pub fn register(store: *ImageStore, gpa: std.mem.Allocator, bytes: []const u8) RegisterError!ImageId {
