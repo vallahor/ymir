@@ -1213,14 +1213,53 @@ test "gui paint: an opaque inset covers one outer surface at integer and fractio
     }
 }
 
-test "gui paint: unpaired borders use disjoint square strips, including the corners" {
+test "gui paint: an unpaired border of one width follows the box radius with ring corners" {
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const even: ymui.command.Sides = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 };
+    const commands = [_]Command{.{
+        .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
+        .kind = .{ .border = .{ .color = WHITE, .width = even, .radius = 6 } },
+    }};
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(2), RED);
+    // A radius of 6 at density 2: a 24-pixel ring of a 2-pixel line, its quarters at the
+    // corners, and the four straight sides between them.
+    try std.testing.expectEqualStrings(
+        \\upload 0,0 24x24
+        \\image 0,0 12x12 <- 0,0 #ffffffff
+        \\image 68,0 12x12 <- 12,0 #ffffffff
+        \\image 0,28 12x12 <- 0,12 #ffffffff
+        \\image 68,28 12x12 <- 12,12 #ffffffff
+        \\fill 12,0 56x2 #ffffffff
+        \\fill 12,38 56x2 #ffffffff
+        \\fill 0,12 2x16 #ffffffff
+        \\fill 78,12 2x16 #ffffffff
+        \\
+    , recorder.written());
+    // The ring: clear at the far corner and inside the line, near full on the line.
+    const pixels = fixture.atlas.pixels;
+    try std.testing.expectEqual(0, pixels[0]);
+    try std.testing.expectEqual(0, pixels[11 * font.ATLAS_SIDE + 11]);
+    try std.testing.expect(pixels[11 * font.ATLAS_SIDE + 0] > 240);
+    try std.testing.expect(pixels[0 * font.ATLAS_SIDE + 11] > 240);
+}
+
+test "gui paint: unpaired borders of mixed widths or no radius use disjoint square strips" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
     const even: ymui.command.Sides = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 };
     const commands = [_]Command{
         .{
             .box = .{ .x = 0, .y = 0, .width = 40, .height = 20 },
-            .kind = .{ .border = .{ .color = WHITE, .width = even, .radius = 6 } },
+            .kind = .{ .border = .{ .color = WHITE, .width = even } },
         },
         // Sides of more than one width keep square corners.
         .{
