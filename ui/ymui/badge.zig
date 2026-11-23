@@ -105,3 +105,46 @@ fn chip_height(ctx: *const Context) element.Sizing {
         .pixel => .{ .fixed = ctx.metrics.control_height(.compact) },
     };
 }
+
+pub const TagOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    tone: Tone = .neutral,
+    disabled: bool = false,
+    tab_index: u16 = 0,
+    removable: bool = true,
+    remove_tag: []const u8 = "",
+    remove_label: []const u8 = "Remove tag",
+};
+
+/// A chip whose close button requests removal. The caller owns the tag and removes it.
+pub fn tag(ctx: *Context, src: SourceLocation, text: []const u8, options: TagOptions) Error!bool {
+    std.debug.assert(text.len > 0);
+    const id = try ctx.make_id(src, options.key);
+    var look = chip_look(ctx, options.disabled);
+    if (options.tone != .neutral and !options.disabled) {
+        look.look.text = tone_color(options.tone);
+        look.look.border = tone_color(options.tone);
+    }
+    try element.styled_open(ctx, id, look, .{
+        .tag = options.tag,
+        .semantic = .group,
+        .accessible_label = text,
+        .height = chip_height(ctx),
+        .padding_x = .sm,
+        .align_y = .center,
+        .overlay_border = true,
+        .gap = .xs,
+    });
+    defer ctx.close();
+    _ = try element.label(ctx, src, text, .{ .role = .small, .color = look.text(), .wrap = .none });
+    if (!options.removable) return false;
+    return @import("buttons.zig").icon_only(ctx, src, .close, .{
+        .key = .{ .number = 1 },
+        .tag = options.remove_tag,
+        .size = .compact,
+        .accessible_label = options.remove_label,
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
+}

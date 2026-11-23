@@ -186,3 +186,60 @@ test "ymui badge: disabled is faint in every tone" {
     try std.testing.expect(probe.recorded_has("role=mono color=faint \"Cmd+K\""));
     try std.testing.expect(!probe.recorded_has("color=accent"));
 }
+const Tag = struct {
+    fired: *u32,
+    disabled: bool = false,
+    removable: bool = true,
+
+    pub fn run(screen: Tag, ctx: *Context) Error!void {
+        if (try badges.tag(ctx, @src(), "Zig", .{
+            .tag = "chip",
+            .remove_tag = "remove",
+            .remove_label = "Remove Zig",
+            .disabled = screen.disabled,
+            .removable = screen.removable,
+        })) screen.fired.* += 1;
+    }
+};
+
+test "ymui badge: a tag lays out its close button and removes only on activation" {
+    for ([_]Metrics{ cells, pixels }, [_]f32{ 1, 18 }, [_]f32{ 6, 49 }) |frame_metrics, height, width| {
+        var probe: Probe(Tag) = try .init(frame_metrics, .{});
+        defer probe.deinit();
+        var fired: u32 = 0;
+        const screen: Tag = .{ .fired = &fired };
+        _ = try probe.settle(screen);
+        const chip = try probe.box_of("chip");
+        const remove = try probe.box_of("remove");
+        try std.testing.expectEqual(height, chip.height);
+        try std.testing.expectEqual(width, chip.width);
+        try std.testing.expectEqual(chip.center().y, remove.center().y);
+        try std.testing.expect(probe.shown("Zig").?.x < remove.x);
+        try probe.t.click_tag(probe.ctx, "remove");
+        _ = try probe.settle(screen);
+        try std.testing.expectEqual(1, fired);
+        try probe.t.press_key(.enter, .{});
+        _ = try probe.settle(screen);
+        try std.testing.expectEqual(2, fired);
+        try probe.t.type_char(' ');
+        _ = try probe.settle(screen);
+        try std.testing.expectEqual(3, fired);
+    }
+}
+
+test "ymui badge: a disabled or fixed tag does not take focus or request removal" {
+    var probe: Probe(Tag) = try .init(cells, .{});
+    defer probe.deinit();
+    var fired: u32 = 0;
+    var screen: Tag = .{ .fired = &fired, .disabled = true };
+    _ = try probe.settle(screen);
+    try probe.t.click_tag(probe.ctx, "remove");
+    try probe.t.press_key(.tab, .{});
+    try probe.t.press_key(.enter, .{});
+    _ = try probe.settle(screen);
+    try std.testing.expectEqual(0, fired);
+    try std.testing.expectEqual(Id.none, probe.ctx.focus);
+    screen.removable = false;
+    _ = try probe.settle(screen);
+    try std.testing.expect(probe.ctx.find_tag("remove") == null);
+}

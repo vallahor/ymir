@@ -142,6 +142,10 @@ pub const attachments = @import("attachment.zig");
 pub const attachment = attachments.attachment;
 pub const images = @import("image.zig");
 pub const image = images.image;
+pub const toggles = @import("toggle.zig");
+pub const toggle_button = toggles.toggle_button;
+pub const toggle_group = toggles.toggle_group;
+pub const tag = badges.tag;
 
 test {
     std.testing.refAllDecls(@This());
@@ -176,4 +180,5 @@ test {
     _ = @import("message_scroller_test.zig");
     _ = @import("attachment_test.zig");
     _ = @import("image_test.zig");
+    _ = @import("toggle_test.zig");
 }
