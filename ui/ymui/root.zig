@@ -103,6 +103,9 @@ pub const Canvas = @import("canvas.zig");
 pub const CanvasOptions = Canvas.CanvasOptions;
 pub const canvas_begin = Canvas.canvas_begin;
 pub const canvas_end = Canvas.canvas_end;
+pub const dialog = @import("dialog.zig");
+pub const dialog_begin = dialog.dialog_begin;
+pub const dialog_end = dialog.dialog_end;
 
 test {
     std.testing.refAllDecls(@This());
@@ -126,4 +129,5 @@ test {
     _ = @import("table_test.zig");
     _ = @import("plot_test.zig");
     _ = @import("chart_test.zig");
+    _ = @import("dialog_test.zig");
 }
