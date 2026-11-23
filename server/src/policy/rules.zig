@@ -95,6 +95,8 @@ pub const Subject = struct {
                 total += 1;
             }
         }
+        assert(count == @min(total, TARGET_WORDS_MAX));
+        if (!has_words(subject.kind)) assert(total == 0);
         return .{ .action = subject, .words = buffer[0..count], .words_total = total };
     }
 };
@@ -133,10 +135,13 @@ pub const Glob = struct {
             if (is_separator(byte)) head = at + 1;
         }
         if (at == text.len) head = text.len;
+        assert(head <= at);
+        if (head < text.len and head > 0) assert(is_separator(text[head - 1]));
         return .{ .text = text, .head = @intCast(head) };
     }
 
     pub fn match(glob: Glob, path: []const u8) bool {
+        assert(glob.head <= glob.text.len);
         // `dir/**` covers `dir` itself: the head's last separator may be the path's end.
         const folder = path.len + 1 == glob.head and glob.head < glob.text.len;
         const head = if (folder) glob.head - 1 else glob.head;
@@ -182,6 +187,7 @@ pub fn star_match(pattern: []const u8, text: []const u8) bool {
     const steps_max = (pattern.len + 1) * (text.len + 1) + 1;
     var steps: usize = 0;
     while (t < text.len) : (steps += 1) {
+        assert(p <= pattern.len);
         if (steps > steps_max) return false;
         if (p < pattern.len and pattern[p] == '*') {
             star = p;
@@ -191,6 +197,8 @@ pub fn star_match(pattern: []const u8, text: []const u8) bool {
             p += 1;
             t += 1;
         } else if (star) |at| {
+            assert(at < pattern.len);
+            assert(mark <= t);
             p = at + 1;
             mark += 1;
             t = mark;
@@ -206,6 +214,7 @@ pub fn alternatives_match(pattern: []const u8, text: []const u8) bool {
     var at: usize = 0;
     while (at <= pattern.len) : (at += 1) {
         if (at < pattern.len and pattern[at] != '|') continue;
+        assert(start <= at);
         if (star_match(pattern[start..at], text)) return true;
         start = at + 1;
     }
@@ -224,6 +233,7 @@ pub fn exec_match(pattern: []const u8, target: []const u8) bool {
         const target_word = target_words.next() orelse return false;
         if (!alternatives_match(word, target_word)) return false;
     }
+    assert(count <= WORDS_MAX);
     return target_words.next() == null;
 }
 
@@ -238,6 +248,7 @@ pub fn words_match(pattern: []const u8, target: []const u8) bool {
         const target_word = target_words.next() orelse return false;
         if (!alternatives_match(word, target_word)) return false;
     }
+    assert(count <= WORDS_MAX);
     return true;
 }
 
@@ -247,8 +258,10 @@ fn is_separator(byte: u8) bool {
 
 /// The end of the segment that starts at `start`: the next separator, or the text's end.
 fn segment_end(text: []const u8, start: usize) usize {
+    assert(start <= text.len);
     var end = start;
     while (end < text.len and !is_separator(text[end])) end += 1;
+    assert(end <= text.len);
     return end;
 }
 
@@ -284,6 +297,8 @@ pub fn glob_match(pattern: []const u8, path: []const u8) bool {
             }
         }
         if (star_p) |at| {
+            assert(at <= pattern.len);
+            assert(star_s <= s);
             star_s = segment_end(path, star_s) + 1;
             s = star_s;
             p = at;
@@ -319,11 +334,15 @@ pub fn env_file(path: []const u8) bool {
 pub fn rule_match(rule: *const Rule, globs: []const Glob, words: []const Word, subject: *const Subject) bool {
     const target = subject.action.target;
     if (rule.kind != subject.action.kind) return false;
+    assert(rule.word_start <= words.len);
+    assert(rule.word_count <= words.len - rule.word_start);
     const pattern_words = words[rule.word_start..][0..rule.word_count];
     return switch (rule.kind) {
         .exec => exec_match_words(pattern_words, subject),
         .file_read, .file_write => {
             if (rule.env_files and env_file(target)) return true;
+            assert(rule.glob_start <= globs.len);
+            assert(rule.glob_count <= globs.len - rule.glob_start);
             for (globs[rule.glob_start..][0..rule.glob_count]) |glob| {
                 if (glob.match(target)) return true;
             }

@@ -455,6 +455,7 @@ fn heredoc_bodies(
     var resume_at = from;
     for (pending.items) |heredoc| {
         const start = @min(line_start, text.len);
+        // Each pass consumes a line of the input, or returns at its end.
         while (true) {
             if (line_start >= text.len) {
                 try tokens.append(arena, .{

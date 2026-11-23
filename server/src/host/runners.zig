@@ -78,7 +78,7 @@ pub const Runner = struct {
     /// runner/failed's message: why it ends instead of becoming ready.
     failed: []u8 = &.{},
     backlog: std.ArrayList(Backlog) = .empty,
-    backlog_bytes: usize = 0,
+    backlog_bytes: u32 = 0,
     has_process: bool = false,
     child: process.Child = undefined,
     ready_timer: ?TimerId = null,
@@ -467,12 +467,13 @@ pub fn backlog_add(h: *Host, slot: u32, ref: Ref, line: []const u8) void {
         reply_overloaded_line(h, ref, line, "the session runner is starting; try again");
         return;
     }
+    const added_bytes: u32 = @intCast(line.len);
     const copy = h.gpa.dupe(u8, line) catch return;
     entry.backlog.append(h.gpa, .{ .client = ref, .line = copy }) catch {
         h.gpa.free(copy);
         return;
     };
-    entry.backlog_bytes += line.len;
+    entry.backlog_bytes += added_bytes;
 }
 
 fn reply_overloaded_line(h: *Host, ref: Ref, line: []const u8, message: []const u8) void {

@@ -186,7 +186,14 @@ pub const SessionCatalog = struct {
         errdefer session.lsp_catalog.deinit();
         session.mcp_catalog = try .init(gpa, session.lsp_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
-        session.plugin_catalog = .init(gpa, session.mcp_catalog.catalog(), inputs.mcp_set.entries.len, inputs.plugins);
+        assert(inputs.mcp_set.entries.len <= mcp.tools.TOTAL_TOOLS_MAX);
+        const mcp_count: u32 = @intCast(inputs.mcp_set.entries.len);
+        session.plugin_catalog = .init(
+            gpa,
+            session.mcp_catalog.catalog(),
+            mcp_count,
+            inputs.plugins,
+        );
         errdefer session.plugin_catalog.deinit();
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
@@ -375,7 +382,7 @@ const AgentTools = struct {
     /// The harness tools, then the MCP tools.
     inner: Tools,
     /// The count of MCP tools at the end of `inner`'s schemas.
-    mcp_count: usize,
+    mcp_count: u32,
     codemode: *AgentTool,
     /// The session's plugins; null: no plugin tools.
     host: ?*Host,
@@ -406,7 +413,17 @@ const AgentTools = struct {
         codemode: *AgentTool,
         host: ?*Host,
     ) Allocator.Error!AgentTools {
-        var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
+        assert(mcp_set.entries.len <= mcp.tools.TOTAL_TOOLS_MAX);
+        const mcp_count: u32 = @intCast(mcp_set.entries.len);
+        var out: AgentTools = .{
+            .gpa = gpa,
+            .inner = mcp_set.tools(),
+            .mcp_count = mcp_count,
+            .codemode = codemode,
+            .host = host,
+            .memory = .init(gpa),
+            .texts = .init(gpa),
+        };
         errdefer out.memory.deinit();
         try out.make_schemas(&.{});
         return out;
@@ -680,7 +697,7 @@ const PluginCatalog = struct {
     gpa: Allocator,
     inner: Catalog,
     /// The count of MCP tools at the end of `inner`'s list.
-    mcp_count: usize,
+    mcp_count: u32,
     host: ?*Host,
     /// The inner harness tools, the plugin tools of `generation`, then the inner MCP tools.
     tools: []const Tool = &.{},
@@ -698,7 +715,7 @@ const PluginCatalog = struct {
 
     const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-    fn init(gpa: Allocator, inner: Catalog, mcp_count: usize, host: ?*Host) PluginCatalog {
+    fn init(gpa: Allocator, inner: Catalog, mcp_count: u32, host: ?*Host) PluginCatalog {
         var out: PluginCatalog = .{ .gpa = gpa, .inner = inner, .mcp_count = mcp_count, .host = host, .memory = .init(gpa), .slots = undefined };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;

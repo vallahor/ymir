@@ -228,7 +228,14 @@ fn write_cycles(path: [:0]const u8, id: []const u8, cycles: u32) !void {
     try db.exec("COMMIT");
 }
 
-fn put_event(statement: anytype, seq: *i64, event_type: []const u8, turn: []const u8, item: []const u8, data: []const u8) !void {
+fn put_event(
+    statement: *@import("../store/sqlite.zig").Statement,
+    seq: *i64,
+    event_type: []const u8,
+    turn: []const u8,
+    item: []const u8,
+    data: []const u8,
+) !void {
     seq.* += 1;
     statement.reset();
     try statement.bind_int(1, seq.*);

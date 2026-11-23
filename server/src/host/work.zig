@@ -28,8 +28,8 @@ const paths = host.paths;
 pub const SNAPSHOT_JOBS = 8;
 pub const FORK_JOBS = 4;
 /// The live bridges of all jobs together.
-pub const LIVE_BYTES: usize = frame.OUTPUT_BYTES_MAX;
-pub const LIVE_LINES: usize = 4096;
+pub const LIVE_BYTES: u32 = frame.OUTPUT_BYTES_MAX;
+pub const LIVE_LINES: u32 = 4096;
 pub const RETRY_MS = 200;
 const DONE_BATCH = 16;
 
@@ -58,7 +58,7 @@ pub const SnapshotJob = struct {
     result: session_module.SubscribeResult = .{},
     has_result: bool = false,
     live: std.ArrayList(LiveEvent) = .empty,
-    live_bytes: usize = 0,
+    live_bytes: u32 = 0,
 };
 
 /// The kind of session a fork makes. The id's prefix says it, so a session list hides /btw and
@@ -136,7 +136,8 @@ fn same_client(job_client: Ref, ref: Ref) bool {
 
 fn live_clear(h: *Host, job: *SnapshotJob) void {
     h.live_bytes -= job.live_bytes;
-    h.live_lines -= job.live.items.len;
+    std.debug.assert(job.live.items.len <= h.live_lines);
+    h.live_lines -= @intCast(job.live.items.len);
     for (job.live.items) |event| h.gpa.free(event.line);
     job.live.clearAndFree(h.gpa);
     job.live_bytes = 0;
@@ -321,6 +322,7 @@ pub fn snapshot_buffer(h: *Host, slot: u32, session: []const u8, line: []const u
             job_cancel(h, job);
             return true;
         }
+        const added_bytes: u32 = @intCast(line.len + 1);
         const copy = h.gpa.dupe(u8, line) catch {
             overloaded(h, ref, job.id, "snapshot live bridge is full; subscribe again");
             job_cancel(h, job);
@@ -332,8 +334,8 @@ pub fn snapshot_buffer(h: *Host, slot: u32, session: []const u8, line: []const u
             job_cancel(h, job);
             return true;
         };
-        job.live_bytes += line.len + 1;
-        h.live_bytes += line.len + 1;
+        job.live_bytes += added_bytes;
+        h.live_bytes += added_bytes;
         h.live_lines += 1;
         return true;
     }

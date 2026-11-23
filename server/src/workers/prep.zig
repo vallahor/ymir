@@ -96,7 +96,7 @@ const Job = struct {
     /// The private copy list; empty: none.
     private_list: []const u8 = "",
     id_buffer: [ID_MAX]u8 = undefined,
-    id_len: usize = 0,
+    id_len: u8 = 0,
     path_buffer: [PATH_MAX]u8 = undefined,
     path: []const u8 = "",
     branch_buffer: [ID_MAX + BRANCH_PREFIX.len]u8 = undefined,
@@ -175,8 +175,9 @@ fn begin(prep: *Prep, index: u32, id: []const u8) void {
         job.outcome = .{ .failed = "the run id is too long" };
         job.used = true;
     } else {
-        @memcpy(job.id_buffer[0..id.len], id);
-        job.id_len = id.len;
+        comptime std.debug.assert(ID_MAX <= std.math.maxInt(u8));
+        job.id_len = @intCast(id.len);
+        @memcpy(job.id_buffer[0..job.id_len], id);
     }
     prep.executor.submit(.{
         .run = run_job,

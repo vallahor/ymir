@@ -1,5 +1,6 @@
 //! The server uses the shared database opener and schema.
 const std = @import("std");
+const assert = std.debug.assert;
 const shared = @import("state_db");
 pub const schema = shared.schema;
 pub const Db = shared.Db;
@@ -392,7 +393,9 @@ const Barrier = struct {
 
     /// False when the others did not arrive within the spin limit.
     fn wait(barrier: *Barrier) bool {
-        _ = barrier.arrived.fetchAdd(1, .acq_rel);
+        assert(barrier.parties > 0);
+        const previous = barrier.arrived.fetchAdd(1, .acq_rel);
+        assert(previous < barrier.parties);
         for (0..SPINS_MAX) |_| {
             if (barrier.arrived.load(.acquire) >= barrier.parties) return true;
             std.atomic.spinLoopHint();

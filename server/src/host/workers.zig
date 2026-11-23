@@ -868,7 +868,11 @@ fn take_usage(h: *Host, proc: *Proc) void {
         }
     };
     const data = &child.stdout.data;
-    data.shrinkRetainingCapacity(wire.take_usage(data.items, &proc.skip_line, Sink{ .project = project, .run = index }));
+    const kept = wire.take_usage(Sink, data.items, &proc.skip_line, .{
+        .project = project,
+        .run = index,
+    });
+    data.shrinkRetainingCapacity(kept);
     // One line fills the capture and stdout waits: that line is not kept.
     if (child.stdout_paused and std.mem.findScalar(u8, data.items, '\n') == null) {
         data.clearRetainingCapacity();

@@ -164,7 +164,14 @@ pub const Writer = struct {
     /// `params` is a `protocol.EventOf(Data)`; its seq is set here. `item` is null or a
     /// `protocol.ItemOf(Data)`. `at_ms` is the event's time for the `at` column. After the
     /// call, `params_json` is the stored params object.
-    pub fn append(writer: *Writer, at_ms: i64, params: anytype, item: anytype) AppendError!i64 {
+    pub fn append(
+        writer: *Writer,
+        at_ms: i64,
+        // TODO: Events have different payloads; use an explicit EventOf payload type.
+        params: anytype,
+        // TODO: Callers pass typed items or null; take a typed optional ItemOf envelope.
+        item: anytype,
+    ) AppendError!i64 {
         assert(params.type.durable());
         var event = params;
         writer.db.begin_immediate() catch return error.Store;
@@ -176,16 +183,30 @@ pub const Writer = struct {
         event.seq = seq;
         writer.params.clearRetainingCapacity();
         try codec.encode(&writer.params.writer, event);
-        writer.insert_event(seq, at_ms, event) catch return error.Store;
+        writer.insert_event(seq, at_ms, .{
+            .type = event.type,
+            .turn = event.turn,
+            .item = event.item,
+            .author = event.author,
+        }) catch return error.Store;
         if (@TypeOf(item) != @TypeOf(null)) {
-            writer.insert_item(seq, item) catch return error.Store;
+            writer.scratch.clearRetainingCapacity();
+            codec.encode(&writer.scratch.writer, item) catch return error.Store;
+            writer.insert_item(seq, item.id, item.kind) catch return error.Store;
         }
         writer.db.commit() catch return error.Store;
         writer.last_seq = seq;
         return seq;
     }
 
-    fn insert_event(writer: *Writer, seq: i64, at_ms: i64, event: anytype) !void {
+    const EventFields = struct {
+        type: protocol.EventType,
+        turn: ?[]const u8,
+        item: ?[]const u8,
+        author: ?protocol.Author,
+    };
+
+    fn insert_event(writer: *Writer, seq: i64, at_ms: i64, event: EventFields) !void {
         writer.scratch.clearRetainingCapacity();
         if (event.author) |author| try codec.encode(&writer.scratch.writer, author);
         var statement = try writer.db.prepare("INSERT INTO event (seq, type, turn, item, author, at, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
@@ -200,14 +221,12 @@ pub const Writer = struct {
         _ = try statement.step();
     }
 
-    fn insert_item(writer: *Writer, seq: i64, item: anytype) !void {
-        writer.scratch.clearRetainingCapacity();
-        try codec.encode(&writer.scratch.writer, item);
+    fn insert_item(writer: *Writer, seq: i64, id: []const u8, kind: protocol.ItemKind) !void {
         var statement = try writer.db.prepare("INSERT OR REPLACE INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?)");
         defer statement.finalize();
-        try statement.bind_text(1, item.id);
+        try statement.bind_text(1, id);
         try statement.bind_int(2, seq);
-        try statement.bind_text(3, @tagName(item.kind));
+        try statement.bind_text(3, @tagName(kind));
         try statement.bind_text(4, writer.scratch.written());
         _ = try statement.step();
     }

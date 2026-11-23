@@ -359,7 +359,7 @@ const Part = union(enum) {
     /// DISCOVERY_BYTES_MAX: it may hold more.
     cut,
     /// The whole file: its length in the buffer.
-    whole: usize,
+    whole: u32,
 };
 
 /// A depth-first walk of the scope. Each folder opens from its parent's held handle, and each
@@ -649,12 +649,15 @@ const Walk = struct {
             else => return .cut,
         };
         defer file.close(walk.io);
-        const cap: usize = @intCast(@min(walk.buffer.len, left));
+        const capped = @min(walk.buffer.len, left);
+        assert(capped <= DISCOVERY_BYTES_MAX);
+        const cap: u32 = @intCast(capped);
         const buffer = walk.buffer[0..cap];
         const length = try read_counted(walk.io, file, buffer, &walk.bytes, walk.stop) orelse
             return .cut;
         if (length == cap) return .cut;
-        return .{ .whole = length };
+        assert(length < cap);
+        return .{ .whole = @intCast(length) };
     }
 };
 

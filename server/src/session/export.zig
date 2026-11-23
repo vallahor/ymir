@@ -4,6 +4,7 @@
 //! each project.db it gets. Thinking and ymir's hidden messages (an injected skill) are left out.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const store = @import("../store/store.zig");
@@ -63,6 +64,7 @@ pub fn read(
     defer rows.finalize();
     var messages: std.ArrayList([]const u8) = .empty;
     while (try rows.step()) try messages.append(arena, try arena.dupe(u8, rows.column_text(0)));
+    assert(messages.items.len <= MESSAGES_MAX);
     return .{
         .id = id,
         .title = title,
@@ -109,6 +111,7 @@ fn workers_of(
         var stack: std.ArrayList(Worker) = .empty;
         try push_children(arena, children, id, db_path, 0, &seen, &stack);
         while (stack.pop()) |worker| {
+            assert(worker.depth < WORKER_DEPTH_MAX);
             if (out.items.len >= WORKERS_MAX) break;
             try out.append(arena, worker);
             if (worker.depth + 1 < WORKER_DEPTH_MAX) {
@@ -124,6 +127,7 @@ fn workers_of(
             }
         }
     }
+    assert(out.items.len <= WORKERS_MAX);
     return out.items;
 }
 
@@ -137,6 +141,7 @@ fn push_children(
     seen: *std.StringHashMapUnmanaged(void),
     stack: *std.ArrayList(Worker),
 ) ReadError!void {
+    assert(depth < WORKER_DEPTH_MAX);
     children.reset();
     try children.bind_text(1, parent);
     try children.bind_text(2, parent_path);
@@ -154,6 +159,7 @@ fn push_children(
         try seen.put(arena, worker.id, {});
         try stack.append(arena, worker);
     }
+    assert(stack.items.len - start <= count);
     std.mem.reverse(Worker, stack.items[start..]);
 }
 
@@ -235,6 +241,7 @@ fn decode(arena: Allocator, text: []const u8) Allocator.Error!?Message {
         },
         else => {},
     };
+    assert(blocks.items.len <= blocks.capacity);
     return .{
         .role = role,
         .blocks = blocks.items,
@@ -301,6 +308,7 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
         if (message.role == .tool_result and message.call_id.len > 0) {
             try results.put(arena, message.call_id, @intCast(messages.items.len));
         }
+        assert(messages.items.len < messages.capacity);
         messages.appendAssumeCapacity(message);
     }
     const used = try arena.alloc(bool, messages.items.len);
@@ -321,7 +329,11 @@ fn write_markdown(w: *Writer, arena: Allocator, e: Export) (Writer.Error || Allo
             for (message.blocks) |block| switch (block) {
                 .tool_call => |call| {
                     const index = results.get(call.id);
-                    if (index) |i| used[i] = true;
+                    if (index) |i| {
+                        assert(i < messages.items.len);
+                        assert(messages.items[i].role == .tool_result);
+                        used[i] = true;
+                    }
                     const result: ?Message = if (index) |i| messages.items[i] else null;
                     try write_tool_call(w, arena, call.name, call.args, result);
                 },
@@ -375,6 +387,8 @@ fn write_tool_call(
     var line = try std.mem.replaceOwned(u8, arena, args, "\n", " ");
     if (std.mem.eql(u8, line, "{}")) line = "";
     const shown = codepoint_offset(line, ARGS_SHOWN);
+    assert(shown <= line.len);
+    if (result) |message| assert(message.role == .tool_result);
     try w.writeAll("<details><summary>Tool: ");
     try write_html(w, name);
     if (line.len > 0) {
@@ -407,6 +421,7 @@ fn result_text(arena: Allocator, message: Message) Allocator.Error![]const u8 {
         .text => |text| try texts.append(arena, text),
         .image, .tool_call => {},
     };
+    assert(texts.items.len <= message.blocks.len);
     return std.mem.join(arena, "\n", texts.items);
 }
 
@@ -418,6 +433,7 @@ fn codepoint_offset(text: []const u8, n: u32) usize {
         if (count == n) return index;
         count += 1;
     }
+    assert(count <= n);
     return text.len;
 }
 
@@ -430,6 +446,8 @@ fn write_fenced(w: *Writer, text: []const u8, language: []const u8) Writer.Error
         longest = @max(longest, run);
     }
     const fence = @max(3, longest + 1);
+    assert(fence >= 3);
+    assert(fence > longest);
     try w.splatByteAll('`', fence);
     try w.print("{s}\n{s}\n", .{ language, std.mem.trimEnd(u8, text, "\n") });
     try w.splatByteAll('`', fence);
