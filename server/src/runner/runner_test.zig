@@ -180,6 +180,38 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
     }
 }
 
+test "image input: invalid attachments fail before a turn starts or stops" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\",\"images\":[";
+    try runner.handle_line(request ++ "{\"mime_type\":\"image/png\",\"base64\":\"X===\"}]}}}");
+    try runner.handle_line(request ++ "{\"mime_type\":\"text/plain\",\"base64\":\"YWJj\"}]}}}");
+    try runner.handle_line(request ++ "{\"mime_type\":\"image/png\",\"base64\":\"\"}]}}}");
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, runner.last_seq());
+    try testing.expectEqual(1, count(fixture.out.written(), "invalid base64"));
+    try testing.expectEqual(1, count(fixture.out.written(), "expected PNG"));
+    try testing.expectEqual(1, count(fixture.out.written(), "empty image"));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"start\"}}}");
+    const seq = runner.last_seq();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\",\"then\":{\"text\":\"\",\"images\":[" ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"?!\"}]}}}");
+    try testing.expect(runner.busy());
+    try testing.expectEqual(seq, runner.last_seq());
+    try testing.expectEqual(2, count(fixture.out.written(), "invalid base64"));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\"," ++
+        "\"params\":{\"session\":\"s_1\",\"then\":{\"text\":\"\",\"images\":[" ++
+        "{\"mime_type\":\"image/png\",\"base64\":\"iVBORw0KGgo=\"}]}}}");
+    try run_turn(&runner);
+    try testing.expectEqual(2, runner.turns);
+    try testing.expectEqual(2, count(fixture.out.written(), "\"base64\":\"iVBORw0KGgo=\""));
+}
+
 /// A limit that answers every usage event with `decision`.
 const FakeLimit = struct {
     decision: limit_module.Decision = .@"continue",
@@ -1575,12 +1607,12 @@ const NoticeAgent = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().prompt(text);
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+        return of(context).fake.agent().prompt(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().steer(text);
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return of(context).fake.agent().steer(input);
     }
 
     fn abort(context: *anyopaque) bool {
@@ -1721,13 +1753,13 @@ const ScriptCallsAgent = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
         of(context).given = 0;
-        return of(context).fake.agent().prompt(text);
+        return of(context).fake.agent().prompt(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().steer(text);
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return of(context).fake.agent().steer(input);
     }
 
     fn abort(context: *anyopaque) bool {
@@ -2325,12 +2357,12 @@ const ListAgent = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().prompt(text);
+    fn prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+        return of(context).fake.agent().prompt(input);
     }
 
-    fn steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return of(context).fake.agent().steer(text);
+    fn steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return of(context).fake.agent().steer(input);
     }
 
     fn abort(context: *anyopaque) bool {
@@ -2634,25 +2666,34 @@ test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trus
     try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
 }
 
-test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a stop text; no turn; an unreadable skill is refused" {
+test "runner: skill commands and skills/set share durable context without a turn" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, "skills/probe-skill");
+    try fixture.tmp.dir.createDirPath(testing.io, ".agents/skills/probe-skill");
     try fixture.tmp.dir.writeFile(testing.io, .{
-        .sub_path = "skills/probe-skill/SKILL.md",
+        .sub_path = ".agents/skills/probe-skill/SKILL.md",
         .data = "---\nname: probe-skill\n---\nPROBE SKILL BODY\n",
     });
-    var notices: std.ArrayList(u8) = .empty;
-    defer notices.deinit(testing.allocator);
-    var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST, .notices = &notices };
-    var options = fixture.options(fixture.root, null);
-    options.agent = list_agent.agent();
-    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const skill_catalog = @import("skills.zig");
+    const entries = try skill_catalog.discover(arena, testing.io, fixture.root, "");
+    const SkillSession = @import("skill_session.zig");
+    var skills: SkillSession = .init(testing.allocator, testing.io, entries);
+    defer skills.deinit();
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
     defer runner.close();
+    runner.skills = &skills;
 
     const load = try testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/" ++
         "start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill " ++
-        "{{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/skills/probe-skill/" ++
+        "{{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/.agents/skills/probe-skill/" ++
         "SKILL.md\\\"}}\"}}}}}}", .{fixture.root});
     defer testing.allocator.free(load);
     const loaded = try send(fixture, &runner, load);
@@ -2663,48 +2704,40 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     ));
     try testing.expectEqual(@as(usize, 0), count(loaded, "\"type\":"));
     try testing.expect(!runner.busy());
-    try testing.expectEqual(@as(usize, 1), count(notices.items, "<skill name=\"probe-skill\""));
-    try testing.expectEqual(@as(usize, 1), count(notices.items, "\n\nPROBE SKILL BODY\n</skill>"));
-
-    const off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/" ++
-        "start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off " ++
-        "{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
+    const off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"skills/set\"," ++
+        "\"params\":{\"session\":\"s_1\",\"name\":\"probe-skill\",\"on\":false}}");
     defer testing.allocator.free(off);
-    try testing.expectEqual(@as(usize, 1), count(off, "\"id\":2,\"result\":{\"item\":\"\""));
-    try testing.expectEqual(@as(usize, 1), count(
-        notices.items,
-        "Stop using the probe-skill skill",
-    ));
+    try testing.expectEqual(1, count(off, "\"id\":2,\"result\":{\"seq\":"));
 
-    // An off of a skill taken out adds nothing; a load of a skill taken
-    // out adds a short text, as its text is still in the context; a load of an active skill
-    // adds nothing.
-    const notices_before = notices.items.len;
-    const again_off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tur" ++
-        "n/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off " ++
-        "{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
-    defer testing.allocator.free(again_off);
-    try testing.expectEqual(@as(usize, 1), count(again_off, "\"id\":4,\"result\":{\"item\":\"\""));
-    try testing.expectEqual(notices_before, notices.items.len);
-    const reload = try send(fixture, &runner, load);
-    defer testing.allocator.free(reload);
-    try testing.expectEqual(@as(usize, 1), count(
-        notices.items,
-        "Use the probe-skill skill again: its instructions above apply again.",
-    ));
-    try testing.expectEqual(@as(usize, 1), count(notices.items, "PROBE SKILL BODY"));
-    const notices_active = notices.items.len;
-    const active = try send(fixture, &runner, load);
-    defer testing.allocator.free(active);
-    try testing.expectEqual(@as(usize, 1), count(active, "\"id\":1,\"result\":{\"item\":\"\""));
-    try testing.expectEqual(notices_active, notices.items.len);
+    const on = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"skills/set\"," ++
+        "\"params\":{\"session\":\"s_1\",\"name\":\"probe-skill\",\"on\":true}}");
+    defer testing.allocator.free(on);
+    try testing.expectEqual(1, count(on, "\"id\":3,\"result\":{\"seq\":"));
 
-    const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/" ++
-        "start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill " ++
-        "{\\\"name\\\":\\\"gone\\\",\\\"path\\\":\\\"/no/such/SKILL.md\\\"}\"}}}");
+    const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"skills/set\"," ++
+        "\"params\":{\"session\":\"s_1\",\"name\":\"gone\",\"on\":true}}");
     defer testing.allocator.free(missing);
-    try testing.expectEqual(@as(usize, 1), count(missing, "cannot read the skill gone"));
+    try testing.expectEqual(1, count(missing, "cannot read the skill gone"));
     try testing.expect(!runner.busy());
+
+    var log: @import("message_log.zig") = .{ .db = runner.writer.db };
+    var restored: SkillSession = .init(testing.allocator, testing.io, entries);
+    defer restored.deinit();
+    try restored.restore(log.log());
+    const projected = try restored.project(arena, &.{}, &.{}, null);
+    try testing.expectEqual(3, projected.len);
+    const loaded_text = projected[0].blocks[0].text;
+    try testing.expectEqual(1, count(loaded_text, "<skill name=\"probe-skill\""));
+    try testing.expectEqual(1, count(loaded_text, "\n\nPROBE SKILL BODY\n</skill>"));
+    try testing.expectEqualStrings(
+        "Stop using the probe-skill skill: disregard its instructions from now on, " ++
+            "unless it is loaded again.",
+        projected[1].blocks[0].text,
+    );
+    try testing.expectEqualStrings(
+        "Use the probe-skill skill again: its instructions above apply again.",
+        projected[2].blocks[0].text,
+    );
 }
 
 test "runner: x-ymir/start runs the fallback with a warning when the model cannot run; the session keeps it; the value is in no file and no event" {

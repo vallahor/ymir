@@ -396,8 +396,14 @@ pub const SessionStats = struct {
     turns: i64 = 0,
 };
 
+pub const Image = struct {
+    mime_type: []const u8,
+    base64: []const u8,
+};
+
 pub const Input = struct {
     text: []const u8,
+    images: ?[]const Image = null,
 };
 
 pub const TurnStartParams = struct {

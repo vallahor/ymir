@@ -329,7 +329,7 @@ pub fn client(
     session: *SkillSession,
     arena: Allocator,
     name: []const u8,
-    path: []const u8,
+    path: ?[]const u8,
     off: bool,
 ) Allocator.Error!catalog.Result {
     session.mutex.lockUncancelable(session.io);
@@ -338,10 +338,14 @@ pub fn client(
         "cannot read the skill {s}",
         .{name},
     ));
-    if (!off and !std.mem.eql(u8, path, entry.info.path)) return failure(try arena.print(
-        "cannot read the skill {s}",
-        .{name},
-    ));
+    if (!off) {
+        if (path) |given| {
+            if (!std.mem.eql(u8, given, entry.info.path)) return failure(try arena.print(
+                "cannot read the skill {s}",
+                .{name},
+            ));
+        }
+    }
     const index = session.intern(name) catch |err| return change_failure(err);
     return session.apply(arena, index, entry.info.path, if (off) .deselect else .load, .user) catch |err| change_failure(err);
 }

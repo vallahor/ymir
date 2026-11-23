@@ -48,8 +48,8 @@ scissor_start 30,17 68x1
 scissor_start 30,17 1x1
 text 30,17 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 32,17 10x1
-text 33,17 8x1 role=small color=muted "fake/m ▾"
+scissor_start 32,17 5x1
+text 33,17 3x1 role=small color=muted "m ▾"
 scissor_end 0,0 0x0
 scissor_start 87,17 7x1
 text 88,17 5x1 role=small color=muted "Ask ▾"

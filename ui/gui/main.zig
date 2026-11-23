@@ -667,6 +667,7 @@ fn app_screen(
         .{ .root = project_folder };
     var app: App = .init(gpa);
     defer app.deinit();
+    app.composer.image_io = io;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
         persistence.state.settings.chat_rich_blocks;
     app.view.rich_export_enabled = true;
@@ -732,6 +733,11 @@ fn app_loop(
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
             const frame = try renderer.draw(ctx, app, loop.report, reason);
+            const image_opened = @import("composer_image.zig").open(app, renderer);
+            if (app.composer.pick_files) {
+                app.composer.pick_files = false;
+                renderer.pick_files();
+            }
             if (app.view.take_web_url()) |url| {
                 const sdl = @import("sdl");
                 if (!sdl.SDL_OpenURL(url.ptr)) {
@@ -749,7 +755,7 @@ fn app_loop(
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
-            pending = if (app.intent != .none or export_request != null)
+            pending = if (app.intent != .none or export_request != null or image_opened)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;

@@ -10,6 +10,8 @@ const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
 const mention_file = @import("mention.zig");
+const Images = @import("Images.zig");
+const wire = ymir_client.wire;
 
 const Allocator = std.mem.Allocator;
 const Context = ymui.Context;
@@ -60,6 +62,7 @@ pub const DrawOptions = struct {
     can_find_files: bool,
     status: *const @import("status.zig").Status,
     running: bool,
+    allow_drop: bool,
     width: f32,
     /// The composer takes the keys.
     focused: bool,
@@ -99,7 +102,58 @@ const PasteChip = struct {
     }
 };
 
+const Drop = struct {
+    composer: *Composer,
+    gpa: Allocator,
+    scratch: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined,
+
+    fn format(
+        context: *anyopaque,
+        source: ymui.event.Drop.Source,
+        data: []const u8,
+        text: []const u8,
+        caret: u32,
+    ) ?[]const u8 {
+        const drop: *Drop = @ptrCast(@alignCast(context));
+        const composer = drop.composer;
+        const room = TEXT_BYTES_MAX - text.len;
+        const out = drop.scratch[0..@min(drop.scratch.len, room)];
+        const value = switch (source) {
+            .clipboard_image => composer.images.insert(drop.gpa, out, .{
+                .source = null,
+                .data = data,
+                .text = text,
+                .caret = caret,
+            }),
+            .pointer, .file_picker => selected: {
+                if (!Images.path_is_image(data)) {
+                    return mention_file.format_drop(out, data, text, caret);
+                }
+                const io = composer.image_io orelse return null;
+                const bytes = Images.read_file(io, drop.gpa, data) catch |err|
+                    break :selected err;
+                defer drop.gpa.free(bytes);
+                break :selected composer.images.insert(drop.gpa, out, .{
+                    .source = std.fs.path.basenameWindows(data),
+                    .data = bytes,
+                    .text = text,
+                    .caret = caret,
+                });
+            },
+        };
+        return value catch |err| {
+            composer.set_notice(.failure, "{s}", .{Images.describe(err)});
+            return null;
+        };
+    }
+};
+
 pub const Composer = struct {
+    images: Images = .empty,
+    image_preview: @import("ImagePreview.zig") = .{},
+    image_io: ?std.Io = null,
+    attach_open: bool = false,
+    pick_files: bool = false,
     /// Exclusion is not part of a saved draft.
     exclude: bool = false,
     exclude_id: ymui.Id = .none,
@@ -149,6 +203,7 @@ pub const Composer = struct {
         composer.draft_bytes.deinit(gpa);
         composer.undo.deinit(gpa);
         composer.tokens.deinit(gpa);
+        composer.images.deinit(gpa);
         composer.* = undefined;
     }
 
@@ -260,6 +315,22 @@ pub const Composer = struct {
     /// follows the prose.
     pub fn send_text(composer: *const Composer, arena: Allocator) Allocator.Error![]const u8 {
         return composer.tokens.expand(arena, composer.text());
+    }
+
+    fn chip_draw(context: *anyopaque, chip: []const u8, id: ymui.Id) void {
+        const composer: *Composer = @ptrCast(@alignCast(context));
+        const image = composer.images.image_id(chip) orelse return;
+        composer.image_preview.add(id, image);
+    }
+
+    pub fn input_for(
+        composer: *const Composer,
+        arena: Allocator,
+        body: []const u8,
+    ) Images.PayloadError!wire.Input {
+        var input = try composer.images.payload(arena, body);
+        input.text = try composer.tokens.expand(arena, input.text);
+        return input;
     }
 
     /// An edit of a history entry makes it the user's own text.
@@ -764,7 +835,7 @@ pub const Composer = struct {
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
-        var drop_bytes: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined;
+        var drop: Drop = .{ .composer = composer, .gpa = gpa };
         const input = try composer.field_menu.draw(ctx, @src(), &buffer, options.can_find_files, .{
             .tag = "prompt",
             .embedded = true,
@@ -774,18 +845,23 @@ pub const Composer = struct {
             .wrap_width = if (pixels) wrap_width(frame_metrics, options.width) else null,
             .enter = .submit,
             .history_keys = true,
-            .focus = editing,
+            .focus = if (composer.image_preview.menu != null or composer.attach_open)
+                null
+            else
+                editing,
             .lines = options.visible_lines,
             .undo = &composer.undo,
             .word_scope = mention_file.word_scope,
             .chips = mention_file.chip_next,
-            .drop_hook = .{
+            .chip_hook = .{ .context = composer, .draw = chip_draw },
+            .drop_hook = if (options.allow_drop) .{
                 .target_id = card_id,
-                .scratch = &drop_bytes,
-                .format = mention_file.format_drop,
-            },
+                .context = &drop,
+                .format = Drop.format,
+            } else null,
             .paste_hook = .{ .context = &paste_chip, .function = PasteChip.hook },
         });
+        try composer.image_preview.draw_menu(ctx);
         if (pixels) ymui.column_end(ctx) else try ymui.spacer(ctx, @src(), .none);
         if (paste_chip.failed) |err| return err;
         composer.len = buffer.len;
@@ -795,6 +871,7 @@ pub const Composer = struct {
             options.width,
             composer.footer_state(options.running),
             input.focused and composer.history_cursor != null and !input.changed,
+            if (composer.image_io != null) &composer.attach_open else null,
         );
         ymui.column_end(ctx);
         composer.typed_prefix = buffer.typed_prefix;

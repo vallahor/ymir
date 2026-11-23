@@ -329,6 +329,7 @@ pub const InputOptions = struct {
     /// The atomic tokens: each shows as a chip, a delete takes one whole, and the caret does not
     /// stop inside one.
     chips: ?text_edit.Chips = null,
+    chip_hook: ?ChipHook = null,
     paste_hook: ?PasteHook = null,
     drop_hook: ?DropHook = null,
 };
@@ -342,10 +343,15 @@ pub const PasteHook = struct {
 
 /// During this call the owner formats a matched path for insertion at the current caret.
 /// Null refuses the drop. The supplied scratch never aliases the text being edited.
+pub const ChipHook = struct {
+    context: *anyopaque,
+    draw: *const fn (*anyopaque, []const u8, Id) void,
+};
+
 pub const DropHook = struct {
     target_id: Id,
-    scratch: []u8,
-    format: *const fn (scratch: []u8, path: []const u8, text: []const u8, caret: u32) ?[]const u8,
+    context: *anyopaque,
+    format: *const fn (*anyopaque, event_file.Drop.Source, []const u8, []const u8, u32) ?[]const u8,
 };
 
 pub const InputResult = struct {
@@ -681,6 +687,7 @@ fn draw_lines(
                     color,
                     options.role,
                     chips,
+                    options.chip_hook,
                 );
                 if (chosen) element.box_end(ctx);
             }
@@ -701,6 +708,7 @@ fn draw_part(
     color: command.ColorToken,
     role: metrics.TextRole,
     chips_or_null: ?text_edit.Chips,
+    hook: ?ChipHook,
 ) Error!void {
     const end: u32 = start + @as(u32, @intCast(part.len));
     const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, role);
@@ -719,11 +727,16 @@ fn draw_part(
                 .wrap = .none,
             });
         }
-        _ = try element.box_begin(ctx, src, .{
+        const id = try element.box_begin(ctx, src, .{
             .key = .{ .number = chip_start },
             .tag = "chip",
             .fill = .raised,
         });
+        if (hook) |take| {
+            if (chip_start == chip.start and chip_end == chip.end) {
+                take.draw(take.context, text[chip_start..chip_end], id);
+            }
+        }
         _ = try element.label(ctx, src, text[chip_start..chip_end], .{
             .role = role,
             .color = .accent,
@@ -890,18 +903,31 @@ fn keys(
             },
             .drop => |drop| {
                 const hook = options.drop_hook orelse continue;
-                const target = ctx.target_of(hook.target_id) orelse continue;
-                if (ctx.capture != .none or ctx.match(event, target, src) != .yes) continue;
+                var start = edit.caret;
+                var end = edit.caret;
+                switch (drop.source) {
+                    .pointer => {
+                        const target = ctx.target_of(hook.target_id) orelse continue;
+                        if (ctx.capture != .none) continue;
+                        if (ctx.match(event, target, src) != .yes) continue;
+                    },
+                    .file_picker => {},
+                    .clipboard_image => {
+                        if (!focused) continue;
+                        start, end = edit.selection();
+                    },
+                }
                 const value = hook.format(
-                    hook.scratch,
+                    hook.context,
+                    drop.source,
                     ctx.event_text(drop.path),
                     buffer.text(),
-                    edit.caret,
+                    start,
                 ) orelse continue;
-                if (value.len > buffer.bytes.len - buffer.len) continue;
+                if (value.len > buffer.bytes.len - buffer.len + end - start) continue;
                 record(ctx, buffer, edit, options, .step, true);
-                const added = buffer.replace(edit.caret, edit.caret, value);
-                edit.move(edit.caret + added, false);
+                const added = buffer.replace(start, end, value);
+                edit.move(start + added, false);
                 result.changed = true;
                 ctx.handle(event, src);
             },

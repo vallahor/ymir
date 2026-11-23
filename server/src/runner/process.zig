@@ -37,6 +37,7 @@ const paths = @import("../platform/paths.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
+const protocol = @import("../wire/protocol.zig");
 const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
 const Loop = @import("../loop/loop.zig");
@@ -2225,12 +2226,12 @@ const Models = struct {
         return @ptrCast(@alignCast(context));
     }
 
-    fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).current().prompt(text);
+    fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+        return from(context).current().prompt(input);
     }
 
-    fn vt_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).current().steer(text);
+    fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
+        return from(context).current().steer(input);
     }
 
     fn vt_abort(context: *anyopaque) bool {
@@ -3346,7 +3347,7 @@ test "runner process: the model in force picks the agent and its provider model"
 /// The text of the failure that ends the next turn of `models`; each line fits 80 columns.
 fn guide_of(models: *Models) ![]const u8 {
     const agent = models.agent();
-    try agent.prompt("hello");
+    try agent.prompt(.{ .text = "hello" });
     const text = agent.next().?.failure;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(line.len <= 80);
@@ -3837,7 +3838,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     models.tools = session_tools.tools();
     const agent = models.agent();
     try agent.select_model("fake/m");
-    try agent.prompt("run it");
+    try agent.prompt(.{ .text = "run it" });
     // The texts of an output live until the next `next`: keep copies.
     var result_text: ?[]const u8 = null;
     var result_error = false;
@@ -3974,7 +3975,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     models.tools = session_catalog.tools();
     const agent = models.agent();
     try agent.select_model("fake/m");
-    try agent.prompt("look");
+    try agent.prompt(.{ .text = "look" });
     var result_text: ?[]const u8 = null;
     var result_error = false;
     var waited: u32 = 0;
@@ -4161,7 +4162,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     models.tools = session_catalog.tools();
     const agent = models.agent();
     try agent.select_model("fake/m");
-    try agent.prompt(notice);
+    try agent.prompt(.{ .text = notice });
     var result_text: ?[]const u8 = null;
     var waited: u32 = 0;
     while (waited < 30_000) {
@@ -4320,7 +4321,7 @@ const CoordinationRig = struct {
         models.tools = session_catalog.tools();
         const agent = models.agent();
         try agent.select_model("fake/m");
-        try agent.prompt("go");
+        try agent.prompt(.{ .text = "go" });
         var output: ?Output = null;
         var waited: u32 = 0;
         while (waited < 30_000) {
@@ -5210,7 +5211,7 @@ fn run_policy_call(
     models.set_gate(gate.agent_gate());
     const agent = models.agent();
     try agent.select_model("fake/m");
-    try agent.prompt("write");
+    try agent.prompt(.{ .text = "write" });
     var result_text: ?[]const u8 = null;
     var result_error = false;
     var result_details: []const u8 = "";

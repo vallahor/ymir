@@ -79,7 +79,7 @@ pub const table = [_]Method{
     entry("commands/list", .view, .client, .{}, .runner),
     entry("files/history", .view, .client, .{}, .runner),
     entry("files/undo", .drive, .client, mutating, .runner),
-    entry("skills/set", .admin, .client, mutating, .none),
+    entry("skills/set", .admin, .client, mutating, .runner),
     entry("context/compact", .drive, .client, mutating, .runner),
     entry("context/fold", .drive, .client, mutating, .none),
     entry("session/fork", .admin, .client, .{}, .host),
@@ -215,7 +215,10 @@ test "methods: table lookups and the advertised list" {
     try testing.expectEqual(Served.host, get(find("workers/start").?).served);
     try testing.expectEqual(Served.host, get(find("workers/cancel").?).served);
     try testing.expectEqual(Served.host, get(find("plan/read").?).served);
-    try testing.expectEqual(@as(usize, 55), advertised.len);
+    try testing.expectEqual(@as(usize, 56), advertised.len);
+    try testing.expectEqual(Served.runner, get(find("skills/set").?).served);
+    try testing.expectEqual(Served.runner, get(find("context/compact").?).served);
+    try testing.expectEqual(Served.runner, get(find("x-ymir/providers/signin").?).served);
     try testing.expectEqual(Served.runner, get(find("settings/schema").?).served);
     const finder = get(find("x-ymir/files/find").?);
     try testing.expectEqual(Level.view, finder.level);

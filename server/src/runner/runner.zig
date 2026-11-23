@@ -1215,7 +1215,7 @@ fn oracle_answer(runner: *Runner) !void {
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
-    try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+    try runner.begin_turn(user_id, .{ .text = text.written() }, .steer, LOCAL_AUTHOR);
 }
 
 /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
@@ -1258,7 +1258,7 @@ pub fn mail_watch(runner: *Runner) !void {
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
-    try runner.begin_turn(user_id, text.written(), .steer, LOCAL_AUTHOR);
+    try runner.begin_turn(user_id, .{ .text = text.written() }, .steer, LOCAL_AUTHOR);
 }
 
 /// The running turn has output to pull: call `step`. An open approval waits for its answer.
@@ -1459,7 +1459,7 @@ fn publish_compaction(runner: *Runner, compaction: agent_module.Compaction) !voi
 fn publish_user_item(
     runner: *Runner,
     id: []const u8,
-    text: []const u8,
+    input: protocol.Input,
     mode: protocol.TurnMode,
     author: protocol.Author,
 ) !void {
@@ -1472,7 +1472,12 @@ fn publish_user_item(
         .author = author,
         .status = .completed,
         .at = runner.now_text(&time_buffer),
-        .data = .{ .text = text, .mode = mode, .client = USER_CLIENT },
+        .data = .{
+            .text = input.text,
+            .images = input.images,
+            .mode = mode,
+            .client = USER_CLIENT,
+        },
     };
     _ = try runner.publish(.@"item.started", runner.turn.items, id, author, item, item);
     _ = try runner.publish(.@"item.completed", runner.turn.items, id, author, item, item);
@@ -1682,7 +1687,7 @@ fn fail_open_tools(runner: *Runner) !void {
 fn begin_turn(
     runner: *Runner,
     user_id: []const u8,
-    text: []const u8,
+    input: protocol.Input,
     mode: protocol.TurnMode,
     author: protocol.Author,
 ) !void {
@@ -1710,16 +1715,16 @@ fn begin_turn(
     runner.turn_from = runner.agent.stats();
     try runner.publish_busy();
     _ = try runner.publish_queue(arena_state.allocator());
-    try runner.publish_user_item(user_id, text, mode, author);
-    if (runner.command_context.items.len == 0) return runner.agent.prompt(text);
-    // The model sees the user's shell lines first, in the user message; the user item
-    // keeps the user's own text.
+    try runner.publish_user_item(user_id, input, mode, author);
+    if (runner.command_context.items.len == 0) return runner.agent.prompt(input);
+    // The model sees the user's shell lines first; the user item keeps the user's text.
     defer runner.command_context.clearRetainingCapacity();
-    try runner.agent.prompt(try std.mem.concat(
+    const text = try std.mem.concat(
         arena_state.allocator(),
         u8,
-        &.{ runner.command_context.items, text },
-    ));
+        &.{ runner.command_context.items, input.text },
+    );
+    try runner.agent.prompt(.{ .text = text, .images = input.images });
 }
 
 /// Ends the running turn. `drain`: the first queued prompt starts the next turn.
@@ -1753,7 +1758,7 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
     var entry = runner.queue.take(null) orelse return;
     defer entry.deinit(runner.gpa);
     // begin_turn publishes the queue without the entry.
-    try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
+    try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
 }
 
 /// Moves the running turn one agent output forward. A queued steer goes in at a message
@@ -1768,15 +1773,19 @@ pub fn step(runner: *Runner) !void {
     if (!runner.busy()) return;
     if (runner.approval_request.items.len > 0) return;
     if (runner.message_id.items.len == 0) {
-        if (runner.queue.take(.steer)) |taken| {
-            var entry = taken;
-            defer entry.deinit(runner.gpa);
-            try runner.publish_user_item(entry.id, entry.text, entry.mode, entry.author);
-            try runner.agent.steer(entry.text);
-            var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
-            defer arena_state.deinit();
-            _ = try runner.publish_queue(arena_state.allocator());
-            return;
+        if (runner.queue.first(.steer)) |index| {
+            const entry = &runner.queue.entries.items[index];
+            const input = entry.prompt.input;
+            // A turn can finish before its final output reaches the runner.
+            if (try runner.agent.steer(input)) {
+                var accepted = runner.queue.entries.orderedRemove(index);
+                defer accepted.deinit(runner.gpa);
+                try runner.publish_user_item(accepted.id, input, accepted.mode, accepted.author);
+                var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+                defer arena_state.deinit();
+                _ = try runner.publish_queue(arena_state.allocator());
+                return;
+            }
         }
     }
     const output = runner.agent.next() orelse return runner.end_turn(.completed, true);
@@ -2697,6 +2706,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"command/exec" => runner.command_exec(arena, message, caller),
         .@"command/interrupt" => runner.command_interrupt(arena, message),
         .@"context/compact" => runner.context_compact(arena, message),
+        .@"skills/set" => runner.skills_set(arena, message),
         .@"queue/list" => runner.queue_list(arena, message),
         .@"queue/cancel" => runner.queue_cancel(arena, message, caller),
         .@"queue/clear" => runner.queue_clear(arena, message),
@@ -3047,6 +3057,60 @@ fn session_update(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     );
 }
 
+fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
+    if (input.images.len == 0) return if (input.text.len == 0) "input.text: empty" else null;
+    if (input.images.len > protocol.INPUT_IMAGES_MAX) return "input.images: at most 8 images";
+    const decoder = &std.base64.standard.Decoder;
+    var left: usize = protocol.INPUT_IMAGE_BYTES_MAX;
+    for (input.images) |image| {
+        const Mime = enum { @"image/png", @"image/jpeg", @"image/gif", @"image/webp" };
+        if (std.meta.stringToEnum(Mime, image.mime_type) == null)
+            return "input.images: expected PNG, JPEG, GIF or WebP";
+        const size = decoder.calcSizeForSlice(image.base64) catch
+            return "input.images: invalid base64";
+        if (size == 0) return "input.images: empty image";
+        if (size > left) return "input.images: more than 2 MiB of image data";
+        left -= size;
+        const bytes = try arena.alloc(u8, size);
+        decoder.decode(bytes, image.base64) catch return "input.images: invalid base64";
+    }
+    // Leave room for item, event and snapshot fields added to the supplied input.
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    codec.encode(&counter.writer, input) catch unreachable;
+    if (counter.fullCount() > session.SNAPSHOT_FULL_BYTES)
+        return "input: too large to publish as a user item";
+    return null;
+}
+
+test "image input: enforce the count and decoded byte limits" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const count_max = protocol.INPUT_IMAGES_MAX;
+    const byte_max = protocol.INPUT_IMAGE_BYTES_MAX;
+    const small: protocol.Image = .{ .mime_type = "image/png", .base64 = "YWJj" };
+    const images: [count_max + 1]protocol.Image = @splat(small);
+    try testing.expectEqual(null, try input_problem(arena, .{
+        .text = "",
+        .images = images[0..count_max],
+    }));
+    try testing.expectEqualStrings("input.images: at most 8 images", (try input_problem(arena, .{
+        .text = "",
+        .images = &images,
+    })).?);
+    const encoder = &std.base64.standard.Encoder;
+    const encoded = try arena.alloc(u8, encoder.calcSize(byte_max));
+    @memset(encoded, 'A');
+    encoded[encoded.len - 1] = '='; // 2 MiB leaves two bytes in the last base64 group.
+    const large: protocol.Image = .{ .mime_type = "image/png", .base64 = encoded };
+    try testing.expectEqual(null, try input_problem(arena, .{ .text = "", .images = &.{large} }));
+    try testing.expectEqualStrings(
+        "input.images: more than 2 MiB of image data",
+        (try input_problem(arena, .{ .text = "", .images = &.{ large, small } })).?,
+    );
+}
+
 fn turn_start(
     runner: *Runner,
     arena: std.mem.Allocator,
@@ -3054,42 +3118,43 @@ fn turn_start(
     caller: Caller,
 ) !void {
     const params = try runner.params_of(protocol.TurnStartParams, arena, message) orelse return;
-    if (params.input.text.len == 0)
-        return runner.reply_kind(message.id, .invalid_params, "input.text: empty");
-    if (undo_words(params.input.text)) |words|
-        return runner.undo_command(arena, message, caller, words);
-    if (command_rest(params.input.text, SANDBOX_COMMAND)) |rest| {
-        return runner.sandbox_command(arena, message, caller, std.mem.trim(u8, rest, " \t\r\n"));
-    }
-    if (std.mem.startsWith(u8, params.input.text, MODE_COMMAND)) {
-        const word = std.mem.trim(u8, params.input.text[MODE_COMMAND.len..], " \t\r\n");
-        return runner.mode_command(arena, message, caller, word);
-    }
-    if (std.mem.startsWith(u8, params.input.text, SKILL_COMMAND)) {
-        return runner.skill_command(arena, message, false, params.input.text[SKILL_COMMAND.len..]);
-    }
-    if (std.mem.startsWith(u8, params.input.text, SKILL_OFF_COMMAND)) {
-        return runner.skill_command(
-            arena,
-            message,
-            true,
-            params.input.text[SKILL_OFF_COMMAND.len..],
-        );
-    }
-    if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), TRUST_COMMAND)) {
-        return runner.trust_command(arena, message);
-    }
-    if (std.mem.eql(u8, std.mem.trim(u8, params.input.text, " \t\r\n"), RELOAD_COMMAND)) {
-        return runner.reload_command(arena, message);
-    }
-    if (command_rest(params.input.text, "/ymir-workers")) |routes| {
-        if (runner.coordinator) |coordinator| try coordinator.workers_routes(arena, routes);
-    }
-    if (std.mem.startsWith(u8, params.input.text, CLIENT_COMMAND)) {
-        return runner.reply(
-            message.id,
-            protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
-        );
+    const input = params.input;
+    if (try input_problem(arena, input)) |why|
+        return runner.reply_kind(message.id, .invalid_params, why);
+    // Local commands do not consume attachments. An attached input is a model prompt.
+    if (input.images.len == 0) {
+        if (undo_words(input.text)) |words|
+            return runner.undo_command(arena, message, caller, words);
+        if (command_rest(input.text, SANDBOX_COMMAND)) |rest| {
+            const word = std.mem.trim(u8, rest, " \t\r\n");
+            return runner.sandbox_command(arena, message, caller, word);
+        }
+        if (std.mem.startsWith(u8, input.text, MODE_COMMAND)) {
+            const word = std.mem.trim(u8, input.text[MODE_COMMAND.len..], " \t\r\n");
+            return runner.mode_command(arena, message, caller, word);
+        }
+        if (std.mem.startsWith(u8, input.text, SKILL_COMMAND)) {
+            return runner.skill_command(arena, message, false, input.text[SKILL_COMMAND.len..]);
+        }
+        if (std.mem.startsWith(u8, input.text, SKILL_OFF_COMMAND)) {
+            return runner.skill_command(arena, message, true, input.text[SKILL_OFF_COMMAND.len..]);
+        }
+        if (std.mem.eql(u8, std.mem.trim(u8, input.text, " \t\r\n"), TRUST_COMMAND)) {
+            return runner.trust_command(arena, message);
+        }
+        if (std.mem.eql(u8, std.mem.trim(u8, input.text, " \t\r\n"), RELOAD_COMMAND)) {
+            return runner.reload_command(arena, message);
+        }
+        if (command_rest(input.text, "/ymir-workers")) |routes| {
+            if (runner.coordinator) |coordinator| try coordinator.workers_routes(arena, routes);
+        }
+        if (std.mem.startsWith(u8, input.text, CLIENT_COMMAND)) {
+            return runner.reply(message.id, protocol.TurnStartResult{
+                .item = "",
+                .queued = false,
+                .seq = runner.writer.last_seq,
+            });
+        }
     }
     // A prompt waits for a user's shell line as for a turn.
     const was_busy = runner.busy() or runner.user_command != null;
@@ -3107,13 +3172,13 @@ fn turn_start(
             runner.gpa,
             user_id,
             caller.author,
-            params.input.text,
+            input,
             mode,
             runner.now_text(&time_buffer),
         );
         _ = try runner.publish_queue(arena);
     } else {
-        try runner.begin_turn(user_id, params.input.text, mode, caller.author);
+        try runner.begin_turn(user_id, input, mode, caller.author);
     }
     try runner.reply(message.id, protocol.TurnStartResult{
         .item = user_id,
@@ -3897,22 +3962,45 @@ fn skill_command(
             "the skill command takes {\"name\",\"path\"}",
         ),
     };
-    if (skill.name.len == 0) return runner.reply_kind(message.id, .invalid_params, "no skill name");
-    const skills = runner.skills orelse return runner.reply_kind(
-        message.id,
-        .unsupported,
-        "skills are not available in this session",
-    );
-    const result = try skills.client(arena, skill.name, skill.path, off);
-    if (result.failed) return runner.reply_kind(message.id, .invalid_params, result.text);
-    if (!runner.busy()) {
-        var message_log: @import("message_log.zig") = .{ .db = runner.writer.db };
-        _ = try skills.flush(arena, message_log.log(), runner.clock.wall_ms());
-    }
+    if (!try runner.change_skill(arena, message.id, skill.name, skill.path, off)) return;
     try runner.reply(
         message.id,
         protocol.TurnStartResult{ .item = "", .queued = false, .seq = runner.writer.last_seq },
     );
+}
+
+fn skills_set(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const params = try runner.params_of(protocol.SkillsSetParams, arena, message) orelse return;
+    if (!try runner.change_skill(arena, message.id, params.name, null, !params.on)) return;
+    try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
+}
+
+fn change_skill(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    id: codec.Raw,
+    name: []const u8,
+    path: ?[]const u8,
+    off: bool,
+) !bool {
+    if (name.len == 0) {
+        try runner.reply_kind(id, .invalid_params, "no skill name");
+        return false;
+    }
+    const skills = runner.skills orelse {
+        try runner.reply_kind(id, .unsupported, "skills are not available in this session");
+        return false;
+    };
+    const result = try skills.client(arena, name, path, off);
+    if (result.failed) {
+        try runner.reply_kind(id, .invalid_params, result.text);
+        return false;
+    }
+    if (!runner.busy()) {
+        var message_log: @import("message_log.zig") = .{ .db = runner.writer.db };
+        _ = try skills.flush(arena, message_log.log(), runner.clock.wall_ms());
+    }
+    return true;
 }
 
 fn turn_interrupt(
@@ -3922,17 +4010,21 @@ fn turn_interrupt(
     caller: Caller,
 ) !void {
     const params = try runner.params_of(protocol.TurnInterruptParams, arena, message) orelse return;
+    const then = params.then;
+    const has_then = if (then) |input| input.text.len > 0 or input.images.len > 0 else false;
+    if (has_then) {
+        if (try input_problem(arena, then.?)) |why|
+            return runner.reply_kind(message.id, .invalid_params, why);
+    }
     if (!runner.busy() or !runner.agent.abort()) {
         return runner.reply_kind(message.id, .conflict, "nothing to abort: no turn runs");
     }
     try runner.cancel_approval();
-    const then = params.then;
-    const has_then = then != null and then.?.text.len > 0;
     try runner.end_turn(.interrupted, !has_then);
     if (has_then) {
         var id_buffer: [ID_BYTES]u8 = undefined;
         const user_id = runner.new_id(&id_buffer, "u");
-        try runner.begin_turn(user_id, then.?.text, .steer, caller.author);
+        try runner.begin_turn(user_id, then.?, .steer, caller.author);
     }
     try runner.reply(message.id, protocol.SeqResult{ .seq = runner.writer.last_seq });
 }
@@ -4128,7 +4220,7 @@ fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8,
     if (runner.busy()) return;
     var entry = runner.queue.take(null) orelse return;
     defer entry.deinit(runner.gpa);
-    try runner.begin_turn(entry.id, entry.text, entry.mode, entry.author);
+    try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
 }
 
 /// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
@@ -4266,7 +4358,7 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
                 .name = try arena.dupe(u8, entry.author.name),
                 .via = try arena.dupe(u8, entry.author.via),
             },
-            .text = try arena.dupe(u8, entry.text),
+            .text = try arena.dupe(u8, entry.prompt.input.text),
             .mode = entry.mode,
             .at = try arena.dupe(u8, entry.at),
         };

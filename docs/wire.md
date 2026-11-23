@@ -149,7 +149,7 @@ later `initialize` replies.
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
 | `project/sessions` | view | host | `project` or `root`, `limit`, `before` | `{sessions, next}` |
-| `skills/set` | admin | unsupported | `session`, `name`, `on` | `{seq}` |
+| `skills/set` | admin | runner | `session`, `name`, `on` | `{seq}` |
 | `context/fold` | drive | unsupported | `session` | `{item, seq}` |
 | `session/revert` | admin | unsupported | `session`, `to_item` | `{seq}` |
 | `session/unrevert` | admin | unsupported | `session` | `{seq}` |
@@ -160,7 +160,7 @@ later `initialize` replies.
 | `workers/pause` | admin | host | `session` | `{}` |
 | `workers/cancel` | admin | host | `session` | `{}` |
 | `workers/discard` | admin | host | `session` | `{}` |
-| `plan/read` | view | unsupported | `project`, `plan` | `{plans}` |
+| `plan/read` | view | host | `project`, `plan` | `{plans}` |
 | `inbox/list` | view | unsupported | `session` | `{items}` |
 | `inbox/release` | drive | unsupported | `session`, `ids` | `{seq}` |
 | `mail/send` | mail | unsupported | `session`, `to`, `text`, `refs` | `{id}` |

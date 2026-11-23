@@ -174,7 +174,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
     defer native.deinit();
     native.tools = session_catalog.tools();
     const agent = native.agent();
-    try agent.prompt("go");
+    try agent.prompt(.{ .text = "go" });
     var waited: u32 = 0;
     while (waited < 60_000) {
         const output = agent.next() orelse break;
