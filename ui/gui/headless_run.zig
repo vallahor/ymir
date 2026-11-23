@@ -90,6 +90,33 @@ const SCRIPTED_HOST: wire.ServerInfo = .{
     .version = "scripted",
     .build = ymir_client.client.BUILD_ID,
 };
+/// Settings served by the scripted link. The setting choices stay in the app.
+const SCRIPTED_SETTINGS = settings: {
+    const settings = ymir_app.status.SETTINGS;
+    var entries: [settings.len + 3]wire.SettingSchema = undefined;
+    entries[0] = .{ .key = "model", .type = .string, .scopes = &.{.session} };
+    entries[1] = .{ .key = "fallback", .type = .string, .scopes = &.{.session} };
+    entries[2] = .{ .key = "context", .type = .object, .scopes = &.{.global} };
+    const Key = enum { codemode_preferred, driver, search };
+    for (settings, entries[3..]) |setting, *entry| {
+        const key = std.meta.stringToEnum(Key, setting.key);
+        entry.* = .{
+            .key = setting.key,
+            .type = switch (setting.type) {
+                .string => .string,
+                .boolean => .boolean,
+            },
+            .scopes = if (key == .driver) &.{.global} else &.{.session},
+            .default = if (key) |known| switch (known) {
+                .codemode_preferred => .{ .bool = true },
+                .driver => .{ .string = "ymir" },
+                .search => .{ .string = "fff" },
+            } else .null,
+        };
+    }
+    break :settings entries;
+};
+
 /// The build id `host-build` gives the app.
 const BUILD_ID_BYTES_MAX = 64;
 /// The session the scripted link opens; a new session takes the next number.
@@ -999,6 +1026,19 @@ const Runner = struct {
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
             .write_setting => |chosen| {
+                if (chosen == .context) {
+                    const settings = app.palette.schema.context orelse return;
+                    var object: std.json.ObjectMap = .{};
+                    if (settings.at) |at| try object.put(arena, "at", .{ .integer = at });
+                    if (settings.keep) |keep| try object.put(arena, "keep", .{ .integer = keep });
+                    const value = try link.edit_context(
+                        arena,
+                        .{ .object = object },
+                        chosen.context,
+                    );
+                    app.take_setting(.{ .key = "context", .value = value, .scope = .global });
+                    return;
+                }
                 const write = app.palette.write_of(chosen) orelse return;
                 const key = try arena.dupe(u8, write.key);
                 const value: wire.Value = switch (write.value) {
@@ -1260,7 +1300,9 @@ const Runner = struct {
         if (runner.commands_event) |event| {
             commands = try commands_of(arena, list.text(list.get(event).response.data));
         }
-        try runner.app.palette.fill(runner.gpa, commands, models, &.{});
+        const context = runner.app.palette.schema.context;
+        try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
+        if (context) |settings| runner.app.palette.schema.context = settings;
     }
 
     // Targets.

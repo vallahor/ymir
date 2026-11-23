@@ -692,9 +692,10 @@ pub const GrammarsInstalledData = struct {
     failed: []const GrammarFailure = &.{},
 };
 
-/// The values in force of `keys`; no keys: all of them.
+/// The values of `keys` (all when empty); `scope` reads only that layer.
 pub const SettingsReadParams = struct {
     session: []const u8,
+    scope: ?SettingLayer = null,
     keys: []const []const u8 = &.{},
 };
 
