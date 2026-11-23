@@ -177,6 +177,64 @@ test "ymui tabs: wheel scrolls the clipped strip and keyboard selection reveals 
     try expectEqual(0, (try probe.box("tabs.0")).x);
 }
 
+fn slot_label(ctx: *context.Context, slot: tabs.SlotContext) context.Error!void {
+    const tag: []const u8, const text: []const u8 = switch (slot.position) {
+        .prefix => .{ "rich_prefix", "P" },
+        .suffix => .{ "rich_suffix", "S" },
+    };
+    _ = try element.label(ctx, @src(), text, .{
+        .tag = tag,
+        .color = slot.color,
+        .mods = .{ .underline = slot.selected },
+        .wrap = .none,
+    });
+}
+
+fn expect_slot_layout(probe: *Probe, plain: metrics.Rect, prefix: f32, suffix: f32) !void {
+    const rich = try probe.box("tabs.2");
+    const start = try probe.box("rich_prefix");
+    const end = try probe.box("rich_suffix");
+    const close = try probe.box("tabs.2.close");
+    const gap = probe.ctx.metrics.gap(.xs);
+    try expectEqual(plain.width + prefix + suffix + 2 * gap, rich.width);
+    try expectEqual(rich.x + probe.ctx.metrics.gap(.md), start.x);
+    try expectEqual(start.x + prefix + 2 * gap + 40, end.x);
+    try expectEqual(close.x, end.x + suffix);
+    try expectEqual(close.center().y, start.center().y);
+    try expectEqual(start.center().y, end.center().y);
+}
+
+test "ymui tabs: rich content fits around the label and shares its tab action" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe: Probe = try .init(PIXELS.with_density(density));
+        defer probe.deinit();
+        try probe.settle();
+        const plain = try probe.box("tabs.2");
+        const prefix: tabs.Slot = .{ .width = 12, .draw = slot_label };
+        const suffix: tabs.Slot = .{ .width = 16, .draw = slot_label };
+        probe.screen.options.content = &.{ .{}, .{}, .{ .prefix = prefix, .suffix = suffix } };
+        try probe.settle();
+        try expect_slot_layout(&probe, plain, prefix.width, suffix.width);
+        try expect(!probe.recorded("\"P\" underline"));
+        try probe.key(.tab);
+        try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+        try probe.key(.tab);
+        try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+        try probe.click("tabs.2.close");
+        try expectEqual(@as(?u32, 2), probe.screen.closed);
+        try expectEqual(0, probe.screen.selected);
+        probe.screen.closed = null;
+        try probe.click("rich_prefix");
+        try expectEqual(2, probe.screen.selected);
+        try expect(probe.recorded("\"P\" underline"));
+        try probe.click("tabs.0");
+        try probe.click("rich_suffix");
+        try expectEqual(2, probe.screen.selected);
+        try expectEqual(3, probe.screen.changes);
+        try expectEqual(null, probe.screen.closed);
+    }
+}
+
 test "ymui tabs: an entirely disabled strip does not take focus" {
     var probe: Probe = try .init(.cells(24, 6));
     defer probe.deinit();

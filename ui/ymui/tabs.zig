@@ -22,6 +22,41 @@ const TAG_BYTES_MAX = 64;
 
 pub const Variant = enum(u8) { underline, pill };
 
+pub const SlotPosition = enum { prefix, suffix };
+
+pub const SlotContext = struct {
+    index: u32,
+    position: SlotPosition,
+    color: command.ColorToken,
+    selected: bool,
+    disabled: bool,
+};
+
+/// A caller-drawn part of the tab. Keep it non-interactive so the whole tab handles input.
+pub const Slot = struct {
+    /// Width in the frame's unit, not including the gap to the label.
+    width: f32,
+    draw: *const fn (*Context, SlotContext) Error!void,
+};
+
+pub const Content = struct {
+    prefix: ?Slot = null,
+    suffix: ?Slot = null,
+
+    fn width(content: Content, gap: f32) f32 {
+        const prefix = extent(content.prefix, gap);
+        const suffix = extent(content.suffix, gap);
+        return prefix + suffix;
+    }
+
+    fn extent(slot: ?Slot, gap: f32) f32 {
+        const value = slot orelse return 0;
+        assert(std.math.isFinite(value.width));
+        assert(value.width >= 0);
+        return value.width + gap;
+    }
+};
+
 pub const TabsOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -34,6 +69,13 @@ pub const TabsOptions = struct {
     /// If present, each flag slice has one entry per item.
     disabled_items: ?[]const bool = null,
     closable_items: ?[]const bool = null,
+    /// When supplied, one entry per item. The label is still the accessible tab name.
+    content: ?[]const Content = null,
+
+    fn content_at(options: TabsOptions, index: u32) Content {
+        const content = options.content orelse return .{};
+        return content[index];
+    }
 };
 
 pub const Result = struct {
@@ -69,6 +111,7 @@ pub fn tabs(
     assert(items.len <= ITEMS_MAX);
     if (options.disabled_items) |flags| assert(flags.len == items.len);
     if (options.closable_items) |flags| assert(flags.len == items.len);
+    if (options.content) |content| assert(content.len == items.len);
     const count: u32 = @intCast(items.len);
     const id = try ctx.make_id(src, options.key);
     const enabled = if (count > 0)
@@ -114,7 +157,8 @@ pub fn tabs(
             .{ .id = item_id };
         if (close_hit.clicked) result.closed = number;
         if (item_hit.clicked) selected.* = number;
-        const width = item_width(ctx, text, close_id != .none, options.size);
+        const extra = options.content_at(number).width(ctx.metrics.gap(.xs));
+        const width = item_width(ctx, text, close_id != .none, options.size) + extra;
         faces[index] = .{ .item = item_hit, .close = close_hit, .x = strip_width, .width = width };
         strip_width += width;
     }
@@ -304,19 +348,32 @@ fn draw_tab(
     });
     defer ctx.close();
     const underline = options.variant == .underline and states.on and !states.disabled;
-    _ = try element.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_y = .center,
-        .padding_x = .md,
-    });
-    _ = try element.label(ctx, @src(), text, .{
-        .color = look.text(),
-        .mods = .{ .underline = !pixel and (underline or states.focus) },
-        .wrap = .none,
-    });
-    if (face.close.id != .none) try draw_close(ctx, face.close, tag, options, states.disabled);
-    ctx.close();
+    {
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_y = .center,
+            .padding_x = .md,
+        });
+        const content = options.content_at(index);
+        defer ctx.close();
+        var slot_context: SlotContext = .{
+            .index = index,
+            .position = .prefix,
+            .color = look.text(),
+            .selected = states.on,
+            .disabled = states.disabled,
+        };
+        if (content.prefix) |slot| try draw_slot(ctx, slot, slot_context);
+        _ = try element.label(ctx, @src(), text, .{
+            .color = look.text(),
+            .mods = .{ .underline = !pixel and (underline or states.focus) },
+            .wrap = .none,
+        });
+        slot_context.position = .suffix;
+        if (content.suffix) |slot| try draw_slot(ctx, slot, slot_context);
+        if (face.close.id != .none) try draw_close(ctx, face.close, tag, options, states.disabled);
+    }
     if (pixel and underline) {
         _ = try element.box_begin(ctx, @src(), .{
             .width = .grow,
@@ -325,6 +382,21 @@ fn draw_tab(
         });
         ctx.close();
     }
+}
+
+fn draw_slot(ctx: *Context, slot: Slot, slot_context: SlotContext) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{
+        .key = .{ .number = @backingInt(slot_context.position) },
+        .width = .{ .fixed = Content.extent(slot, ctx.metrics.gap(.xs)) },
+        .height = .grow,
+        .padding_left = if (slot_context.position == .suffix) .xs else .none,
+        .padding_right = if (slot_context.position == .prefix) .xs else .none,
+        .align_y = .center,
+        .clip_x = true,
+        .clip_y = true,
+    });
+    defer element.box_end(ctx);
+    try slot.draw(ctx, slot_context);
 }
 
 fn draw_close(
