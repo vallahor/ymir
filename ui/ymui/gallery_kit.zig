@@ -1195,6 +1195,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
             .state = .{ .uploading = 0.6 },
             .removable = true,
             .variant = .card,
+            .width = .{ .fixed = 11 * ctx.metrics.line },
         });
         if (result.removed) kit.chat_attachment = false;
     }

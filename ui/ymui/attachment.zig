@@ -121,6 +121,7 @@ fn header(
         result.removed = try component.icon_button(ctx, @src(), .close, .{
             .tag = "attachment_remove",
             .accessible_label = "Remove attachment",
+            .align_x = if (upload_rows(options)) .end else .center,
             .disabled = options.disabled,
             .tab_index = options.tab_index,
         });

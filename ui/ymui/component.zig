@@ -100,6 +100,7 @@ pub fn section(ctx: *Context, src: SourceLocation, title: []const u8) Error!void
 pub const IconButtonOptions = struct {
     tip: []const u8 = "",
     accessible_label: ?[]const u8 = null,
+    align_x: element.Align = .center,
     key: Key = .none,
     tag: []const u8 = "",
     on: bool = false,
@@ -116,10 +117,9 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     const resolved = try element.resolve_hover(ctx, src, id, .icon, states);
     const side = element.ButtonSize.medium.height(&ctx.metrics);
     try element.styled_open(ctx, id, resolved, .{
-        .padding = if (ctx.metrics.unit == .pixel) .none else .xs,
         .width = side,
         .height = side,
-        .align_x = .center,
+        .align_x = options.align_x,
         .align_y = .center,
         .overlay_border = true,
         .tag = options.tag,
