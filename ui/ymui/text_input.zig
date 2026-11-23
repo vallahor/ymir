@@ -550,7 +550,7 @@ pub fn text_input(
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
-    const gutter = gutter_width(ctx, options);
+    var gutter = gutter_width(ctx, options, buffer);
     if (hit.target) |target| {
         const origin: Point = .{
             .x = target.box.x + padding + gutter,
@@ -563,6 +563,7 @@ pub fn text_input(
     edit.previous_wrap_width = options.wrap_width;
     if (hit.focused or (!options.disabled and options.drop_hook != null)) {
         result = keys(ctx, src, buffer, edit, options, hit.focused);
+        if (result.changed) gutter = gutter_width(ctx, options, buffer);
     }
     result.id = id;
     result.anchor = edit.anchor;
@@ -727,10 +728,18 @@ const LinesLook = struct {
     gutter: f32,
 };
 
-fn gutter_width(ctx: *const Context, options: InputOptions) f32 {
+const NUMBER_BYTES_MAX = 12; // A decimal u32 and two spaces.
+
+fn gutter_width(ctx: *const Context, options: InputOptions, buffer: *const TextBuffer) f32 {
     const code = options.code orelse return 0;
     if (!code.line_numbers) return 0;
-    return ctx.text_size(options.role, "00000").width + ctx.metrics.gap(.sm);
+    var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
+    const last = line_index(buffer.text(), buffer.len);
+    return ctx.text_size(options.role, line_number(&bytes, last)).width;
+}
+
+fn line_number(bytes: *[NUMBER_BYTES_MAX]u8, line: u32) []const u8 {
+    return std.mem.print(bytes, " {d} ", .{line + 1}) catch unreachable;
 }
 
 /// The lines in view; the selection on each line is a box with the text selection fill. A
@@ -843,11 +852,14 @@ fn draw_lines(
 }
 
 fn draw_line_number(ctx: *Context, line: u32, width: f32, role: metrics.TextRole) Error!void {
-    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width }, .align_x = .end });
     defer element.box_end(ctx);
-    var bytes: [10]u8 = undefined; // Decimal u32.
-    const label = std.mem.print(&bytes, "{d}", .{line + 1}) catch unreachable;
-    _ = try element.label(ctx, @src(), label, .{ .role = role, .color = .muted, .wrap = .none });
+    var bytes: [NUMBER_BYTES_MAX]u8 = undefined;
+    _ = try element.label(ctx, @src(), line_number(&bytes, line), .{
+        .role = role,
+        .color = .muted,
+        .wrap = .none,
+    });
 }
 
 fn draw_code_part(

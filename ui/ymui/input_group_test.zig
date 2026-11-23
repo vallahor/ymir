@@ -75,6 +75,41 @@ test "ymui input_group: lays out addons and keeps the input and button key paths
     }
 }
 
+test "ymui input_group: the search frame insets its icon, caret, text and clear button" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const measure: metrics.Metrics = .pixels(.{ .width = 640, .height = 320 }, density);
+        const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, measure);
+        defer view.deinit();
+        var bytes: [32]u8 = undefined;
+        var screen: Screen = .{ .query = .init(&bytes) };
+        try screen.query.set("needle");
+        _ = try view.settle(ctx, &screen);
+        try view.click_tag(ctx, "entry");
+        try view.press_key(.home, .{});
+        _ = try view.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &view, &screen);
+        const group = ctx.box_of(ctx.find_tag("group").?).?;
+        const entry = ctx.box_of(ctx.find_tag("entry").?).?;
+        const clear = ctx.box_of(ctx.find_tag("clear").?).?;
+        const icon = for (frame.commands) |item| {
+            if (item.kind == .text) {
+                const data = frame.user_data(&item) orelse continue;
+                if (data.icon == .search) break item.box;
+            }
+        } else return error.NoSearchIcon;
+        const gap = measure.gap(.text_pad);
+        try std.testing.expectEqual(group.x + measure.gap(.md), icon.x);
+        try std.testing.expectEqual(icon.x + icon.width + gap, frame.extras.caret.?.box.x);
+        try std.testing.expectEqual(entry.x + entry.width + gap, clear.x);
+        const right = group.x + group.width - measure.gap(.md);
+        try std.testing.expectEqual(right, clear.x + clear.width);
+        try std.testing.expect(icon.y >= group.y + measure.gap(.sm));
+        try std.testing.expect(icon.y + icon.height <= group.y + group.height - measure.gap(.sm));
+    }
+}
+
 test "ymui input_group: search clears on Escape and button activation only when enabled" {
     for (modes) |frame_metrics| {
         const ctx = try context.Context.create(gpa, .{});

@@ -18,18 +18,24 @@ const Point = @import("metrics.zig").Point;
 const Screen = struct {
     tiles: [2]grid.Tile = .{ .{}, .{ .column = 2 } },
     disabled: bool = false,
+    padded: bool = false,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        const board = try grid.grid_begin(ctx, @src(), .{ .disabled = screen.disabled });
+        const board = try grid.grid_begin(ctx, @src(), .{
+            .disabled = screen.disabled,
+            .column_units = if (screen.padded) 10 else 6,
+            .row_units = if (screen.padded) 5 else 3,
+        });
         defer grid.grid_end(ctx);
         {
             _ = try grid.tile_begin(board, ctx, @src(), &screen.tiles, 0, .{
                 .tag = "tile",
                 .move_tag = "move",
                 .resize_tag = "resize",
+                .padding = if (screen.padded) .sm else .none,
             });
             defer grid.tile_end(ctx);
-            _ = try element.label(ctx, @src(), "A", .{});
+            _ = try element.label(ctx, @src(), "A", .{ .tag = "body" });
         }
         _ = try grid.tile_begin(board, ctx, @src(), &screen.tiles, 1, .{ .tag = "other" });
         defer grid.tile_end(ctx);
@@ -98,5 +104,25 @@ test "ymui wave7 grid: track geometry, capture, collision and keyboard limits" {
         _ = try driver.settle(ctx, &screen);
         try equal(Id.none, ctx.focus);
         try equal(1, screen.tiles[0].column);
+    }
+}
+
+test "ymui grid padding: body and handles leave room inside all tile edges" {
+    for (FRAMES) |frame| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var driver: Testing = .init(gpa, frame);
+        defer driver.deinit();
+        var screen: Screen = .{ .padded = true };
+        _ = try driver.settle(ctx, &screen);
+        const tile = ctx.box_of(ctx.find_tag("tile").?).?;
+        const body = ctx.box_of(ctx.find_tag("body").?).?;
+        const move = ctx.box_of(ctx.find_tag("move").?).?;
+        const resize = ctx.box_of(ctx.find_tag("resize").?).?;
+        const inset = frame.gap(.sm);
+        try equal(tile.x + inset, body.x);
+        try equal(tile.y + inset, move.y);
+        try equal(tile.x + tile.width - inset, resize.x + resize.width);
+        try expect(body.y + body.height <= tile.y + tile.height - inset);
     }
 }

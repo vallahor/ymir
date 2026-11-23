@@ -114,7 +114,7 @@ fn search_bar(
     options: Options,
 ) context.Error!void {
     const query_set = query.caret_to != null;
-    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .gap = .md, .align_y = .center });
     defer element.box_end(ctx);
     const field = try input_group.search_input(ctx, @src(), query, .{
         .tag = options.search_tag,
@@ -123,6 +123,7 @@ fn search_bar(
         .input = .{ .placeholder = "Find in code" },
     });
     const next = try buttons.button(ctx, @src(), "Next", .{
+        .size = .medium,
         .disabled = options.disabled or query.len == 0,
         .tag = options.next_tag,
         .tab_index = options.tab_index,

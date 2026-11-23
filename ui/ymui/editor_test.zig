@@ -49,6 +49,10 @@ test "ymui wave7 editor: find, wrap, edit, and disable in cells and pixels" {
         try testing.expectEqual(7, screen.result.input.caret);
         const frame = try renderer.run_frame(ctx, &recording, &screen);
         try expect_code_layout(frame);
+        const query = ctx.box_of(ctx.find_tag("query").?).?;
+        const next = ctx.box_of(ctx.find_tag("next").?).?;
+        try testing.expectEqual(query.x + query.width + metrics.gap(.md), next.x);
+        try testing.expectApproxEqAbs(query.center().y, next.center().y, 0.5);
         const plain = try find_text(frame, "let");
 
         try recording.click_tag(ctx, "next");
@@ -86,7 +90,7 @@ fn find_text(frame: command.Frame, text: []const u8) !command.Command {
 }
 
 fn expect_code_layout(frame: command.Frame) !void {
-    const number = try find_text(frame, "1");
+    const number = try find_text(frame, " 1 ");
     const keyword = try find_text(frame, "let");
     const selected = for (frame.commands) |item| {
         if (item.kind != .text) continue;
@@ -99,6 +103,28 @@ fn expect_code_layout(frame: command.Frame) !void {
     try testing.expect(keyword.box.x > number.box.x);
     try testing.expectEqual(keyword.box.y, number.box.y);
     try testing.expect(selected.box.x > keyword.box.x);
+}
+
+test "ymui editor gutter: padded numbers share a right edge across digit widths" {
+    for ([_]Metrics{ .cells(64, 16), .pixels(.{ .width = 640, .height = 320 }, 2) }) |metrics| {
+        const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        var recording: Testing = .init(gpa, metrics);
+        defer recording.deinit();
+        var source_bytes: [64]u8 = undefined;
+        var query_bytes: [32]u8 = undefined;
+        var screen: Screen = .{ .source = .init(&source_bytes), .query = .init(&query_bytes) };
+        try screen.source.set("a\nb\nc\nd\ne\nf\ng\nh\ni\nj");
+        _ = try recording.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &recording, &screen);
+        const nine = (try find_text(frame, " 9 ")).box;
+        const ten = (try find_text(frame, " 10 ")).box;
+        const code = (try find_text(frame, "j")).box;
+        try testing.expect(nine.x > ten.x);
+        try testing.expectEqual(nine.x + nine.width, ten.x + ten.width);
+        try testing.expectEqual(ten.x + ten.width, code.x);
+        try testing.expectError(error.TextNotFound, find_text(frame, "10"));
+    }
 }
 
 const FOLDED_SAMPLE = "head\nsecret é\ntail";
@@ -137,11 +163,11 @@ test "ymui wave8 editor: fold rows but keep source offsets for pointer, keys and
         const frame = try renderer.run_frame(ctx, &recording, &screen);
         const head = try find_text(frame, "head");
         const tail = try find_text(frame, "tail");
-        const number = try find_text(frame, "3");
+        const number = try find_text(frame, " 3 ");
         const folded = try find_text(frame, "  [folded]");
         try testing.expectEqual(head.box.y, folded.box.y);
         try testing.expectEqual(tail.box.y, number.box.y);
-        try testing.expectError(error.TextNotFound, find_text(frame, "2"));
+        try testing.expectError(error.TextNotFound, find_text(frame, " 2 "));
         try testing.expectError(error.TextNotFound, find_text(frame, "secret é"));
         const decoration = frame.user_data(&tail) orelse return error.NoDecorationStyle;
         try testing.expect(decoration.mods.underline);
@@ -177,7 +203,7 @@ test "ymui wave8 editor: Find reveals a match inside a collapsed range" {
     try testing.expectEqual(expected, screen.result.match.?);
     try testing.expectEqual(TAIL_START - 1, screen.result.input.caret);
     const frame = try renderer.run_frame(ctx, &recording, &screen);
-    const number = try find_text(frame, "2");
+    const number = try find_text(frame, " 2 ");
     const match = for (frame.commands) |item| {
         if (item.kind != .text or item.box.y != number.box.y) continue;
         if (std.mem.eql(u8, frame.bytes(item.kind.text.text), "é")) break item;
