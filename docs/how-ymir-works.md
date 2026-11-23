@@ -182,8 +182,9 @@ the items of the turn that are still open end `failed`, and an open tool call en
 (`server/src/agent/fold.zig:trigger`): 85 % of the model's window, at most 180,000 tokens
 (`server/src/agent/fold.zig:AT_DEFAULT_MAX`). The `at` field of the `context` setting replaces it, up to 85 % of the
 window (in a main session the environment variable `CTX_AT` replaces both). Past it, one side request summarizes the
-history before the newest step. Each tool result in the summary input is cut to its first and last 2,000 characters
-(`server/src/agent/fold.zig:RESULT_CUT_CHARS`). The fold id is the 64-bit FNV-1a hash of the rendered span. The
+history before the newest step. For each text part of a tool result, the summary input keeps at most 2,000 bytes
+(`server/src/agent/fold.zig:SUMMARY_RESULT_MAX`). If the text is longer, it keeps up to 1,000 bytes from each end
+without splitting a UTF-8 character. The fold id is the 64-bit FNV-1a hash of the rendered span. The
 history then starts with one note, which begins with `[ymir summary] The conversation before this point was
 compacted;`, and keeps the newest step.
 
@@ -536,26 +537,21 @@ model, not a grant: the policy check never reads it. Tests:
 
 ### The backlog
 
-The backlog keeps the user's questions and answers alive across folds and sessions
-(`server/src/workers/backlog.zig`). It is one `backlog` table in planner.db, keyed by the project id, so every
-session of a project sees the same items. An item is a `question` or a `task`; its state is `open`, `approved`,
-`rejected`, `done` or `blocked`. An id is never given again.
+The backlog stores the user's questions and answers in the `backlog` table in planner.db
+(`server/src/workers/backlog.zig`). Each session of a project sees the same items. A fold does not change the
+stored items or add a backlog block to the fold note. An item is a `question` or a `task`; its state is `open`,
+`approved`, `rejected`, `done` or `blocked`. An id is never given again.
 
 - Only the user answers, approves, rejects, opens or removes an item: the `x-ymir/backlog/*` wire methods
   ([wire.md](wire.md#methods)). Each change sends `x-ymir/backlog.changed` and one `[ymir backlog]` notice line to
   the running agent.
 - The agent has `backlog{add=TEXT, kind?}`, `backlog{id=N, done=REF}` and `backlog{id=N, blocked=NEED}`. A call
   with `state` or `answer` is refused (`server/src/runner/coordination.zig:backlog_call`).
-- A fold note ends with a `[ymir backlog]` block when the project has open or approved items: each approved item
-  with its answer, then each open question, at most 20 lines or 2 KiB, then "N more: query{from="backlog"}". With
-  no items the block is absent. The block comes from the rows at each fold, never from a summary: a block that the
-  summary wrote is cut (`server/src/agent/fold.zig:backlog_cut`).
 - ask_user{} on a question that names an approved or rejected item (`#N`) returns the user's answer with
   "already answered (#N)" and opens no card.
 
 The backlog grants nothing: the policy check never reads it. Tests:
-`server/src/workers/backlog.zig` "backlog: the fold block is absent with no items, lists approved items and open questions, and caps at 20",
-`server/src/agent/agent_test.zig` "agent core: a fold note gets the backlog block from its source; a block the summary wrote goes",
+`server/src/runner/runner_test.zig` "runner: a new session can read the project backlog answer",
 `server/src/runner/ask_card.zig` "ask card: a question that names an answered backlog item gets its answer and no card" and
 `server/src/runner/coordination.zig` "runner coordination: backlog{} adds, marks done or blocked; an answer or a state is the user's and is refused".
 
