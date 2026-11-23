@@ -1,71 +1,71 @@
 //! The native agent's history rows in session.db `agent_message`: the runner gives the agent
 //! this log, so the agent holds no store. A missing table has no rows.
 
+const MessageLog = @This();
+
 const std = @import("std");
 const metric = @import("../metric.zig");
 const sqlite = @import("../store/sqlite.zig");
 const transcript = @import("../agent/transcript.zig");
 const schema = @import("../store/schema.zig");
 
-pub const MessageLog = struct {
-    db: sqlite.Db,
-    /// The table exists. A session file gets `agent_message` at its first append, so a
-    /// session that never had a message has no table.
-    has_rows_table: bool = false,
+db: sqlite.Db,
+/// The table exists. A session file gets `agent_message` at its first append, so a
+/// session that never had a message has no table.
+has_rows_table: bool = false,
 
-    pub fn log(message_log: *MessageLog) transcript.Log {
-        return .{ .context = message_log, .append_fn = append, .newest_fn = newest };
-    }
+pub fn log(message_log: *MessageLog) transcript.Log {
+    return .{ .context = message_log, .append_fn = append, .newest_fn = newest };
+}
 
-    fn from(context: ?*anyopaque) *MessageLog {
-        return @ptrCast(@alignCast(context.?));
-    }
+fn from(context: ?*anyopaque) *MessageLog {
+    return @ptrCast(@alignCast(context.?));
+}
 
-    /// Null: the row was not stored (a failure is logged).
-    fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 {
-        return from(context).insert(at_ms, data, ctx_window) catch |err| {
-            std.log.warn("message log: a row was not stored: {t}", .{err});
-            return null;
-        };
-    }
+/// Null: the row was not stored (a failure is logged).
+fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?i64 {
+    return from(context).insert(at_ms, data, ctx_window) catch |err| {
+        std.log.warn("message log: a row was not stored: {t}", .{err});
+        return null;
+    };
+}
 
-    fn insert(message_log: *MessageLog, at_ms: i64, data: []const u8, ctx_window: u64) sqlite.Error!?i64 {
-        const db = message_log.db;
-        if (!message_log.has_rows_table) {
-            // An existing table stays as it is, so a file with another definition text keeps
-            // its rows.
-            if (!try has_table(db)) try db.exec(schema.in_place.agent_message.sql);
-            message_log.has_rows_table = true;
-        }
-        var statement = try db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n");
-        defer statement.finalize();
-        try statement.bind_int(1, at_ms);
-        try statement.bind_text(2, data);
-        try statement.bind_int(3, @intCast(@min(ctx_window, std.math.maxInt(i64))));
-        if (!try statement.step()) return null;
-        return statement.column_int(0);
+fn insert(message_log: *MessageLog, at_ms: i64, data: []const u8, ctx_window: u64) sqlite.Error!?i64 {
+    const db = message_log.db;
+    if (!message_log.has_rows_table) {
+        // An existing table stays as it is, so a file with another definition text keeps
+        // its rows.
+        if (!try has_table(db)) try db.exec(schema.in_place.agent_message.sql);
+        message_log.has_rows_table = true;
     }
+    var statement = try db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n");
+    defer statement.finalize();
+    try statement.bind_int(1, at_ms);
+    try statement.bind_text(2, data);
+    try statement.bind_int(3, @intCast(@min(ctx_window, std.math.maxInt(i64))));
+    if (!try statement.step()) return null;
+    return statement.column_int(0);
+}
 
-    fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
-        const db = from(context).db;
-        if (!(has_table(db) catch return error.LogFailed)) return;
-        var statement = db.prepare("SELECT n, data FROM agent_message ORDER BY n DESC") catch return error.LogFailed;
-        defer statement.finalize();
-        // The loader stops at its own row limit; this bound only ends the loop.
-        var pass: u32 = 0;
-        while (pass <= transcript.ROWS_MAX) : (pass += 1) {
-            const row = statement.step() catch return error.LogFailed;
-            if (!row) return;
-            if (!visit.row(statement.column_int(0), statement.column_text(1))) return;
-        }
+fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
+    const db = from(context).db;
+    if (!(has_table(db) catch return error.LogFailed)) return;
+    var statement = db.prepare("SELECT n, data FROM agent_message ORDER BY n DESC") catch return error.LogFailed;
+    defer statement.finalize();
+    // The loader stops at its own row limit; this bound only ends the loop.
+    var pass: u32 = 0;
+    while (pass <= transcript.ROWS_MAX) : (pass += 1) {
+        const row = statement.step() catch return error.LogFailed;
+        if (!row) return;
+        if (!visit.row(statement.column_int(0), statement.column_text(1))) return;
     }
+}
 
-    fn has_table(db: sqlite.Db) sqlite.Error!bool {
-        var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'");
-        defer statement.finalize();
-        return statement.step();
-    }
-};
+fn has_table(db: sqlite.Db) sqlite.Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'");
+    defer statement.finalize();
+    return statement.step();
+}
 
 const testing = std.testing;
 const types = @import("../providers/types.zig");
@@ -122,11 +122,14 @@ test "message log: rows go in with their window and come back in order; a bad ro
     var db = try memory_db(true);
     defer db.close();
     var message_log: MessageLog = .{ .db = db };
-    const log = message_log.log();
+    const transcript_log = message_log.log();
     const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = "one" }} }, null, .{}, 5);
     const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} }, null, .{}, 6);
-    try testing.expectEqual(@as(?i64, 1), log.append_fn.?(&message_log, 5, user[0], 0));
-    try testing.expectEqual(@as(?i64, 2), log.append_fn.?(&message_log, 6, answer[0], 200_000));
+    try testing.expectEqual(@as(?i64, 1), transcript_log.append_fn.?(&message_log, 5, user[0], 0));
+    try testing.expectEqual(
+        @as(?i64, 2),
+        transcript_log.append_fn.?(&message_log, 6, answer[0], 200_000),
+    );
     var statement = try db.prepare("SELECT at, ctx_window FROM agent_message WHERE n = 2");
     defer statement.finalize();
     try testing.expect(try statement.step());
@@ -136,7 +139,7 @@ test "message log: rows go in with their window and come back in order; a bad ro
     try testing.expectEqual(@as(usize, 2), loaded.messages.len);
     try testing.expectEqualStrings("one", loaded.messages[0].blocks[0].text);
     try testing.expectEqual(types.Role.assistant, loaded.messages[1].role);
-    _ = log.append_fn.?(&message_log, 7, "{\"role\":\"user\",\"content\":42}", 0);
+    _ = transcript_log.append_fn.?(&message_log, 7, "{\"role\":\"user\",\"content\":42}", 0);
     try testing.expectError(error.BadRow, load(arena, &message_log));
 }
 

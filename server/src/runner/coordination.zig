@@ -1787,7 +1787,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     const gpa = testing.allocator;
     const io = testing.io;
     const transcript = @import("../agent/transcript.zig");
-    const MessageLog = @import("message_log.zig").MessageLog;
+    const MessageLog = @import("message_log.zig");
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var project_buffer: [256]u8 = undefined;

@@ -3039,7 +3039,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");
     const transcript = @import("../agent/transcript.zig");
-    const MessageLog = @import("message_log.zig").MessageLog;
+    const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
     const metric = @import("../metric.zig");
     const fixture = try Fixture.init();
@@ -3228,7 +3228,7 @@ test "runner oracle: a new ask removes the seed of the ask before it; the close 
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");
     const transcript = @import("../agent/transcript.zig");
-    const MessageLog = @import("message_log.zig").MessageLog;
+    const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
     const schema = @import("../store/schema.zig");
     const fixture = try Fixture.init();

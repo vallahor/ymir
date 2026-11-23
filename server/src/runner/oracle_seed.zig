@@ -357,7 +357,7 @@ pub fn source_of(arena: Allocator, path: [:0]const u8) ?[]const u8 {
 
 const testing = std.testing;
 const schema = @import("../store/schema.zig");
-const MessageLog = @import("message_log.zig").MessageLog;
+const MessageLog = @import("message_log.zig");
 
 fn memory_db() !sqlite.Db {
     var db = try sqlite.Db.open(":memory:", .read_write_create);
