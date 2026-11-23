@@ -872,6 +872,60 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try testing.expect(screen.app.shadows);
 }
 
+test "GUI spacing: edit the scale and individual sizes, then restore defaults" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    const slider = try screen.rect("spacing_scale");
+    try screen.renderer.click(.{ .x = slider.x + 1, .y = slider.center().y });
+    try screen.settle();
+    try testing.expectEqual(25, screen.app.spacing.scale);
+    try testing.expect(screen.shows("25%"));
+    try screen.click("settings_reset");
+    try testing.expectEqual(100, screen.app.spacing.scale);
+    try screen.click("spacing_more");
+    try testing.expectEqual(14, screen.app.code_font);
+    const rows = try screen.rect("settings_rows");
+    const value = try screen.text_rect("8 px", rows);
+    const code_button = try screen.rect("spacing_more");
+    try screen.renderer.click(.{ .x = code_button.center().x, .y = value.center().y });
+    try screen.settle();
+    try testing.expectEqual(9, screen.app.spacing.message);
+    try testing.expectEqual(8, screen.app.spacing.run);
+    try screen.click("settings_restore");
+    try testing.expectEqual(@as(@TypeOf(screen.app.spacing), .{}), screen.app.spacing);
+    try testing.expectEqual(13, screen.app.code_font);
+    try testing.expectEqual(.none, screen.app.take_intent());
+}
+
+test "GUI status format: End and typing keep the field on one line" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 800, .height = 800 }, 1);
+    screen.app.settings_window.open_page(.status_bar);
+    try screen.settle();
+    const field = try screen.rect("settings_status_format");
+    const rows = try screen.rect("settings_rows");
+    const label = try screen.text_rect("Default", rows);
+    const click_at: ymui.metrics.Point = .{ .x = 500, .y = label.center().y };
+    const prefix = @import("status_format.zig").DEFAULT;
+    try testing.expect(screen.shows(prefix));
+    try testing.expect(field.contains(click_at));
+    try screen.renderer.click(click_at);
+    try screen.settle();
+    try screen.press(.end);
+    try screen.renderer.write_text(" abc_END");
+    try screen.settle();
+    try testing.expectEqualStrings(prefix ++ " abc_END", screen.app.status_format.value());
+    try testing.expectEqual(field.height, (try screen.rect("settings_status_format")).height);
+    try testing.expect(screen.shows(prefix ++ " abc_END"));
+    try testing.expectEqual(.none, screen.app.take_intent());
+}
+
 test "fff settings: the release buttons send only the command and render the host reply" {
     var s: Screen = undefined;
     try s.workspace();

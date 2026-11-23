@@ -193,6 +193,9 @@ pub const App = struct {
     reduce_motion: ?bool = null,
     system_reduce_motion: ?bool = null,
     reduce_motion_changed: bool = false,
+    status_format: settings_file.StatusFormat = .{},
+    spacing: @import("spacing.zig") = .{},
+    code_font: i32 = @import("spacing.zig").CODE_FONT_DEFAULT,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -932,6 +935,9 @@ pub const App = struct {
                     &app.view.chat_rich_blocks,
                     &app.shadows,
                     &motion,
+                    &app.status_format,
+                    &app.spacing,
+                    &app.code_font,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -1020,7 +1026,7 @@ pub const App = struct {
                     ctx,
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
-                if (!app.skills.shown) app.status.more.card = .none;
+                if (!app.skills.shown) app.status.more.close();
                 // A press that waited for the list's keys: the More bar or the popup takes it now.
                 if (app.status.more.card != .none and !app.palette.shown) app.more_input(ctx);
                 if (app.skills.shown and app.status.more.card == .none) {
@@ -1181,7 +1187,10 @@ pub const App = struct {
             } else switch (app.diff.surface) {
                 .diff => diff: {
                     app.files.owner = null;
-                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
+                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
+                        .width = cards.right,
+                        .code_font = app.code_font,
+                    });
                 },
                 .files => files: {
                     const strip = try diff_view.draw_strip(
@@ -1273,9 +1282,17 @@ pub const App = struct {
                 app.toggle_skills(ctx);
             },
             .closed => app.skills.close(),
+            .subscription => app.open_subscription_settings(ctx),
             .none => {},
             .opened, .trust => unreachable,
         }
+    }
+
+    fn open_subscription_settings(app: *App, ctx: *Context) void {
+        app.status.more.close();
+        app.skills.close();
+        app.show_settings_window(ctx, .providers);
+        if (app.settings_window.shown) app.palette.providers.open_native_subscription();
     }
 
     /// A press outside the skills popup closes it, and nothing under it takes the press. A
@@ -1320,7 +1337,7 @@ pub const App = struct {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
         app.skills.close();
-        app.status.more.card = .none;
+        app.status.more.close();
         switch (choice) {
             .insert => |index| {
                 const label = app.palette.text(app.palette.entries.items[index].name);
@@ -1449,6 +1466,8 @@ pub const App = struct {
         const budget = available - recover_lines;
         const steer_lines: u16 = @intCast(@min(steers, if (rows == 0) budget else budget / 2));
         const queue_lines: u16 = @intCast(@min(rows, budget - steer_lines));
+        const steer_gap = app.spacing.pixels(&ctx.metrics, .queue);
+        const steer_room = app.pending.gap_room(steer_lines, steer_gap);
         const timeline_lines = room - steer_lines - queue_lines - recover_lines;
         const finding = app.view.find.shown;
         if (finding and (popup == .card or popup == .palette or popup == .skills or
@@ -1458,10 +1477,11 @@ pub const App = struct {
                 .lines = timeline_lines,
                 .height = if (pixels) @max(0, center.timeline_height -
                     @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
-                        ctx.metrics.line) else null,
+                        ctx.metrics.line - steer_room) else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
+                .spacing = app.spacing,
                 .width = center.width,
             });
         }
@@ -1476,6 +1496,7 @@ pub const App = struct {
             .remote,
             steers,
             steer_lines,
+            steer_gap,
             .none,
             images,
             preview,
@@ -1493,6 +1514,7 @@ pub const App = struct {
                 .local,
                 rows,
                 queue_lines,
+                0,
                 editing,
                 images,
                 preview,
@@ -1644,7 +1666,14 @@ pub const App = struct {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
-        const action = try app.status.draw(ctx, app.turn_running(), button, width, availability);
+        const action = try app.status.draw_format(
+            ctx,
+            app.turn_running(),
+            button,
+            width,
+            availability,
+            app.status_format.value(),
+        );
         switch (action) {
             .none => {},
             .opened => {
@@ -1653,6 +1682,7 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
+            .subscription => unreachable,
             .trust => {
                 // Hidden until the agent reports the trust again: one click, one command.
                 app.status.untrusted = false;
@@ -1668,7 +1698,10 @@ pub const App = struct {
                 if (button) |b| b.loaded else 0,
                 &app.skills,
                 &app.palette,
-            )) |choice| try app.skills_choice(ctx, choice);
+            )) |choice| switch (choice) {
+                .skill => |skill| try app.skills_choice(ctx, skill),
+                .subscription => app.open_subscription_settings(ctx),
+            };
         }
     }
 
@@ -1910,11 +1943,21 @@ pub const App = struct {
     }
 
     pub fn open_settings_window(app: *App, ctx: *Context) void {
+        app.show_settings_window(ctx, null);
+    }
+
+    fn show_settings_window(
+        app: *App,
+        ctx: *Context,
+        page: ?@import("settings_index.zig").Page,
+    ) void {
         if (app.current() == null or app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
-            app.settings_window.open();
+            if (page) |target| {
+                app.settings_window.open_page(target);
+            } else app.settings_window.open();
             if (!app.palette.loaded) app.ask(.palette_load);
             ctx.focus = .none;
         }

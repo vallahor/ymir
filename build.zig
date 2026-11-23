@@ -85,8 +85,14 @@ pub fn build(b: *std.Build) void {
     const server_test = b.createModule(server_options);
     server_options.optimize = .ReleaseSafe;
     const conformance_server = b.createModule(server_options);
+    const native_subscription = b.createModule(.{
+        .root_source_file = b.path("shared/native_subscription.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const modules = [_]*std.Build.Module{ server, server_test, conformance_server };
     for (modules) |module| {
+        module.addImport("native_subscription", native_subscription);
         module.addOptions("build_options", options);
         // The settings doc test compares docs/configuration.md with the settings table.
         module.addAnonymousImport(
@@ -337,6 +343,7 @@ pub fn build(b: *std.Build) void {
         state_db,
         state_paths,
         safe_root,
+        native_subscription,
     );
 }
 
@@ -357,6 +364,7 @@ fn add_ui(
     state_db: *std.Build.Module,
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
+    native_subscription: *std.Build.Module,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -411,6 +419,7 @@ fn add_ui(
         .imports = &.{
             .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_client", .module = client },
+            .{ .name = "native_subscription", .module = native_subscription },
         },
     });
     const app_test = b.createModule(.{
@@ -420,6 +429,7 @@ fn add_ui(
         .imports = &.{
             .{ .name = "ymui", .module = ymui },
             .{ .name = "ymir_client", .module = client_test },
+            .{ .name = "native_subscription", .module = native_subscription },
         },
     });
     ui_test.dependOn(

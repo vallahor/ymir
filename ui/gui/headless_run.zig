@@ -95,13 +95,15 @@ const SCRIPTED_HOST: wire.ServerInfo = .{
 };
 /// Settings served by the scripted link. The setting choices stay in the app.
 const SCRIPTED_SETTINGS = settings: {
+    @setEvalBranchQuota(2000);
     const settings = ymir_app.status.SETTINGS;
-    var entries: [settings.len + 3]wire.SettingSchema = undefined;
+    var entries: [settings.len + 4]wire.SettingSchema = undefined;
     entries[0] = .{ .key = "model", .type = .string, .scopes = &.{.session} };
     entries[1] = .{ .key = "fallback", .type = .string, .scopes = &.{.session} };
     entries[2] = .{ .key = "context", .type = .object, .scopes = &.{.global} };
-    const Key = enum { codemode_preferred, driver, search };
-    for (settings, entries[3..]) |setting, *entry| {
+    entries[3] = .{ .key = "tools_mode_models", .type = .object, .scopes = &.{.global} };
+    const Key = enum { codemode_preferred, driver, search, tools_mode };
+    for (settings, entries[4..]) |setting, *entry| {
         const key = std.meta.stringToEnum(Key, setting.key);
         entry.* = .{
             .key = setting.key,
@@ -109,11 +111,16 @@ const SCRIPTED_SETTINGS = settings: {
                 .string => .string,
                 .boolean => .boolean,
             },
-            .scopes = if (key == .driver) &.{.global} else &.{.session},
+            .scopes = switch (key orelse .search) {
+                .driver => &.{.global},
+                .tools_mode => &.{ .global, .session },
+                else => &.{.session},
+            },
             .default = if (key) |known| switch (known) {
                 .codemode_preferred => .{ .bool = true },
                 .driver => .{ .string = "ymir" },
                 .search => .{ .string = "fff" },
+                .tools_mode => .{ .string = "all" },
             } else .null,
         };
     }
@@ -840,6 +847,7 @@ const Runner = struct {
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
+        runner.screen.inner.fonts.set_code_size(runner.app.code_font);
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
         // As the window does after drawing: save the rich block the frame asked for, and log
         // the toast text, which names the file.
@@ -1160,6 +1168,20 @@ const Runner = struct {
                     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
                     return;
                 }
+                if (chosen == .model_tools) {
+                    const edit = chosen.model_tools;
+                    const tools = &app.palette.model_tools;
+                    const current: wire.Value = if (edit == .model)
+                        try tools.object(arena)
+                    else
+                        .null;
+                    const value = try link.edit_model_tools(arena, current, edit);
+                    switch (edit) {
+                        .default => tools.take_default(value),
+                        .model => tools.take_models(value),
+                    }
+                    return;
+                }
                 const write = app.palette.write_of(chosen) orelse return;
                 const key = try arena.dupe(u8, write.key);
                 const value: wire.Value = switch (write.value) {
@@ -1436,6 +1458,7 @@ const Runner = struct {
         const context = runner.app.palette.schema.context;
         try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
         if (context) |settings| runner.app.palette.schema.context = settings;
+        runner.app.palette.model_tools.ready = true;
     }
 
     // Targets.

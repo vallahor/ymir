@@ -15,6 +15,7 @@ const status_file = @import("status.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const schema_file = @import("schema.zig");
+const model_tools = @import("model_tools.zig");
 const providers_file = @import("settings_providers.zig");
 
 const wire = ymir_client.wire;
@@ -501,6 +502,7 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
+    if (app.palette.model_tools.supported) try load_model_tools(app, client, arena, session);
     if (app.palette.schema.context != null) {
         const value = read_context(client, arena, session) catch |err| switch (err) {
             error.Remote => return app.composer.refused(&client.last_error),
@@ -567,6 +569,73 @@ fn write_context(
     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
 }
 
+fn load_model_tools(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
+    const result = client.call(arena, .@"settings/read", .{
+        .session = session,
+        .scope = .global,
+        .keys = &.{ model_tools.DEFAULT_KEY, model_tools.KEY },
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    const settings = &app.palette.model_tools;
+    settings.take_default(.null);
+    settings.take_models(.null);
+    for (result.settings) |setting| settings.take(setting.key, setting.value);
+    settings.ready = true;
+}
+
+/// The same edit is used by the scripted link, backed by its own settings state.
+pub const edit_model_tools = model_tools.apply;
+
+fn write_model_tools(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    edit: model_tools.Edit,
+) Error!void {
+    const settings = &app.palette.model_tools;
+    if (!settings.supported or !settings.ready) return;
+    const key = switch (edit) {
+        .default => model_tools.DEFAULT_KEY,
+        .model => model_tools.KEY,
+    };
+    var current: wire.Value = .null;
+    if (edit == .model) {
+        const read = client.call(arena, .@"settings/read", .{
+            .session = session,
+            .scope = .global,
+            .keys = &.{key},
+        }) catch |err| switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
+        if (read.settings.len > 0) current = read.settings[0].value;
+    }
+    const value = model_tools.apply(arena, current, edit) catch |err| switch (err) {
+        error.InvalidToolsModes, error.TooManyToolsModes => return app.composer.set_notice(
+            .info,
+            "Cannot change the saved model tools modes: {t}",
+            .{err},
+        ),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    _ = client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .global,
+        .key = key,
+        .value = value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    switch (edit) {
+        .default => settings.take_default(value),
+        .model => settings.take_models(value),
+    }
+}
+
 /// `settings/write` of the palette's choice at the scope of its key. The value counts at once;
 /// the notice says what was set and where.
 fn write_setting(
@@ -576,7 +645,11 @@ fn write_setting(
     chosen: palette_file.Chosen,
 ) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
-    if (chosen == .context) return write_context(app, client, arena, session, chosen.context);
+    switch (chosen) {
+        .context => |edit| return write_context(app, client, arena, session, edit),
+        .model_tools => |edit| return write_model_tools(app, client, arena, session, edit),
+        else => {},
+    }
     const write = app.palette.write_of(chosen) orelse return;
     // The palette's texts change with its lists: the call and the notice keep copies.
     const key = try arena.dupe(u8, write.key);
@@ -920,6 +993,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     switch (event.type) {
         .@"settings.updated" => {
             const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;
+            if (data.scope == .global and data.stored and app.palette.model_tools.ready) {
+                app.palette.model_tools.take(data.key, data.value);
+            }
             app.take_setting(.{
                 .key = data.key,
                 .value = data.value,

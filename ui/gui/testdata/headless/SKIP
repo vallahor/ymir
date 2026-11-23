@@ -26,7 +26,6 @@ btw_mode: composer: the mode picker: does not draw "=Full access · sandbox ▾"
 btw_tabs: needs host state: workers
 center_tabs: needs host state: workers
 claim_notices: does not draw "Working on it." (line 12)
-claude_subscription: the session … menu: does not draw "<Ellipsis>" (line 3)
 code_blocks: drawn 1 times, want none (line 18)
 code_checks: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 code_run: does not draw "<Play>" (line 11)
@@ -105,8 +104,7 @@ native_executed: the tool-group row (N tools): does not draw "1 tools" (line 12)
 nested_diff_patch: the Changes view (git): does not draw "=Changes" (line 12)
 notice_batch: does not draw "yw_one · Message → me" (line 5)
 offline_baseline: needs host state: grammars
-one_line_field: Settings: does not draw "<Oct_Gear>" (line 4)
-openai_zai_providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
+openai_zai_providers: out of scope: this build has no openai-codex provider (user decision)
 oracle: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 6)
 oracle_ends: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 3)
 out_links: timeline: the tool row of a command: does not draw "=make" (line 19)
@@ -161,7 +159,6 @@ settings_quota: the reference start screen (Main, the project header and Setting
 settings_quota_migrate: needs host state: workers
 settings_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 settings_thinking: Settings: does not draw "<Oct_Gear>" (line 6)
-settings_tools_mode: settings: no settings gear (<Oct_Gear>, line 8)
 sidebar_dots: sidebar: no project groups: does not draw "No Project" (line 17)
 sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (line 4)
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
@@ -169,7 +166,6 @@ sidebar_layout_followup: needs host state: workers
 sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7)
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: the session … menu: does not draw "<Ellipsis>" (line 6)
-spacing: Settings: does not draw "<Oct_Gear>" (line 4)
 spend_alert: needs host state: usage
 steer_edit: does not draw "Use the old parser" (line 15)
 steer_images_stop: the Working-for status: does not draw "Working for" (line 5)

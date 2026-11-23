@@ -4,6 +4,7 @@ const std = @import("std");
 const ymui = @import("ymui");
 const wire = @import("ymir_client").wire;
 const App = @import("app.zig").App;
+const Status = @import("status.zig").Status;
 const link = @import("link.zig");
 
 const testing = std.testing;
@@ -104,4 +105,72 @@ test "status cost: switching sessions clears the price and ignores late updates"
     try expect_cost(&app, null);
     try update(&app, "a", "{\"cost\":9}");
     try expect_cost(&app, null);
+}
+
+const FormatScreen = struct {
+    status: Status = .{},
+    format: []const u8,
+
+    pub fn run(screen: *FormatScreen, ctx: *ymui.Context) ymui.context.Error!void {
+        _ = try screen.status.draw_format(ctx, false, null, 600, .empty, screen.format);
+    }
+};
+
+fn label_box(frame: *const ymui.Frame, text: []const u8) !ymui.metrics.Rect {
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        if (std.mem.eql(u8, frame.bytes(command.kind.text.text), text)) return command.box;
+    }
+    return error.MissingLabel;
+}
+
+test "status format: the GUI row draws an edited prefix and its live cost" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "fee {cost}" };
+    screen.status.set_stats(.{ .cost = 1.25 });
+    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const row = ctx.box_of(screen.status.row_id) orelse return error.MissingBox;
+    const prefix = try label_box(&frame, "fee");
+    const cost = try label_box(&frame, "$1.25");
+    try testing.expect(row.contains(prefix.center()));
+    try testing.expect(row.contains(cost.center()));
+    try testing.expectEqual(prefix.y, cost.y);
+    try testing.expectEqual(prefix.x + prefix.width + 7, cost.x);
+    try testing.expectEqual(null, ctx.find_tag("status_more"));
+
+    screen.format = "";
+    const fixed = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    try testing.expectError(error.MissingLabel, label_box(&fixed, "fee"));
+    _ = try label_box(&fixed, "$1.25");
+    try testing.expect(ctx.find_tag("status_more") != null);
+}
+
+test "status format: the live fields use the configured order" {
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var renderer: ymui.testing.Testing = .init(gpa, metrics[1]);
+    defer renderer.deinit();
+    var screen: FormatScreen = .{ .format = "{usage:wk}|{cost} {tokens} {ctx} {more}" };
+    screen.status.set_stats(.{
+        .cost = 1.25,
+        .input = 32,
+        .output = 16,
+        .context_window = 100,
+        .context_tokens = 42,
+    });
+    screen.status.weekly_percent = 9;
+    const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
+    const usage = try label_box(&frame, "9%");
+    const cost = try label_box(&frame, "$1.25");
+    const totals = try label_box(&frame, "↑32 ↓16");
+    const context = try label_box(&frame, "◔ 42% · 42/100");
+    const more_id = ctx.find_tag("status_more") orelse return error.MissingRegion;
+    const more = ctx.box_of(more_id) orelse return error.MissingBox;
+    try testing.expect(usage.x + usage.width < cost.x);
+    try testing.expect(cost.x < totals.x);
+    try testing.expect(totals.x < context.x);
+    try testing.expect(context.x < more.x);
 }
