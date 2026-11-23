@@ -2261,6 +2261,72 @@ test "image input: the runner sends prompt, steer and queue images and stores th
     try testing.expectEqual(3, std.mem.count(u8, reopened, url));
 }
 
+test "runner restart delivers a saved prompt once to the fake provider" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var before = @import("../runner/agent.zig").FakeAgent.init(gpa);
+    defer before.deinit();
+    var h: Harness = undefined;
+    try h.start(&.{.{ .script = .{ .text = "received" } }}, false);
+    defer h.close();
+    var options: Runner.Options = .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = before.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    };
+    const saved_text = "saved prompt after restart [Image #1]";
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8A" ++
+        "AwMCAO+j4V0AAAAASUVORK5CYII=";
+    const image = "{\"mime_type\":\"image/png\",\"base64\":\"" ++ png ++ "\"}";
+    const start = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":";
+    {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, options);
+        defer runner.close();
+        try runner.handle_line(start ++ "1,\"params\":{\"session\":\"s_test\"," ++
+            "\"input\":{\"text\":\"first\"}}}");
+        try runner.handle_line(start ++ "2,\"params\":{\"session\":\"s_test\"," ++
+            "\"mode\":\"queue\",\"input\":{\"text\":\"" ++ saved_text ++ "\",\"images\":[" ++
+            image ++ "]}}}");
+        try testing.expect(std.mem.find(u8, out.written(), "\"queued\":true") != null);
+    }
+    options.agent = h.native.agent();
+    {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, options);
+        defer runner.close();
+        for (0..10_000) |_| {
+            if (runner.waits_for_agent()) {
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                runner.agent_woke();
+            }
+            if (!runner.wants_step()) break;
+            try runner.step();
+        }
+        try testing.expect(!runner.busy());
+        try testing.expectEqual(2, runner.turns);
+    }
+    try h.finish();
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    const request = h.server.bodies.items[0];
+    try testing.expectEqual(1, std.mem.count(u8, request, saved_text));
+    try testing.expectEqual(1, std.mem.count(u8, request, "data:image/png;base64," ++ png));
+
+    options.agent = before.agent();
+    var reopened = try Runner.open(gpa, testing.io, &out.writer, options);
+    defer reopened.close();
+    try testing.expect(!reopened.wants_step());
+    try testing.expectEqual(2, reopened.turns);
+}
+
 /// A log in memory: row `n` is `rows[n - 1]`.
 const MemoryLog = struct {
     rows: std.ArrayList([]u8) = .empty,

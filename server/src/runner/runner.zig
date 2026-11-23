@@ -730,6 +730,12 @@ pub fn open(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Session,
     };
+    errdefer runner.queue.deinit(gpa);
+    runner.queue.restore(gpa, runner.writer.db) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Session,
+    };
+    if (runner.queue.len() > 0) runner.id_count = @intCast(runner.writer.last_seq);
     try runner.open_oracle();
     return runner;
 }
@@ -1263,7 +1269,8 @@ pub fn mail_watch(runner: *Runner) !void {
 
 /// The running turn has output to pull: call `step`. An open approval waits for its answer.
 pub fn wants_step(runner: *const Runner) bool {
-    return runner.busy() and runner.approval_request.items.len == 0 and !runner.agent_waiting;
+    if (!runner.busy()) return runner.user_command == null and runner.queue.len() > 0;
+    return runner.approval_request.items.len == 0 and !runner.agent_waiting;
 }
 
 /// The running turn waits for the agent's own thread: the loop waits for its wake.
@@ -1754,17 +1761,22 @@ fn end_turn(runner: *Runner, status: protocol.TurnStatus, drain: bool) !void {
         null,
     );
     try runner.publish_busy();
-    if (!drain) return;
+    if (drain) try runner.begin_queued_turn();
+}
+
+fn begin_queued_turn(runner: *Runner) !void {
+    if (runner.user_command != null) return;
     var entry = runner.queue.take(null) orelse return;
     defer entry.deinit(runner.gpa);
-    // begin_turn publishes the queue without the entry.
+    // begin_turn publishes the queue without the entry and commits the user item.
     try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
+    try Queue.discard(runner.writer.db, entry.id);
 }
 
 /// Moves the running turn one agent output forward. A queued steer goes in at a message
 /// boundary first.
 pub fn step(runner: *Runner) !void {
-    if (!runner.busy()) return;
+    if (!runner.busy()) return runner.begin_queued_turn();
     // A held session asks its limit again before the turn's first model call.
     if (runner.limit_held) try runner.recheck_limit();
     if (!runner.busy()) return;
@@ -1781,6 +1793,7 @@ pub fn step(runner: *Runner) !void {
                 var accepted = runner.queue.entries.orderedRemove(index);
                 defer accepted.deinit(runner.gpa);
                 try runner.publish_user_item(accepted.id, input, accepted.mode, accepted.author);
+                try Queue.discard(runner.writer.db, accepted.id);
                 var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
                 defer arena_state.deinit();
                 _ = try runner.publish_queue(arena_state.allocator());
@@ -3157,7 +3170,7 @@ fn turn_start(
         }
     }
     // A prompt waits for a user's shell line as for a turn.
-    const was_busy = runner.busy() or runner.user_command != null;
+    const was_busy = runner.busy() or runner.user_command != null or runner.queue.len() > 0;
     if (was_busy and runner.queue.full()) {
         var rpc_error = errors.rpc_error(.overloaded, "the queue is full; retry later");
         rpc_error.data.?.retry_after_ms = RETRY_AFTER_MS;
@@ -3168,14 +3181,26 @@ fn turn_start(
     const mode = params.mode orelse .steer;
     if (was_busy) {
         var time_buffer: [24]u8 = undefined;
+        const at_ms = runner.clock.wall_ms();
         try runner.queue.push(
             runner.gpa,
             user_id,
             caller.author,
             input,
             mode,
-            runner.now_text(&time_buffer),
+            session.rfc3339_ms(&time_buffer, at_ms),
         );
+        const index = runner.queue.len() - 1;
+        Queue.save(
+            &runner.queue.entries.items[index],
+            arena,
+            runner.writer.db,
+            runner.writer.last_seq + 1,
+            at_ms,
+        ) catch |err| {
+            runner.queue.remove(runner.gpa, index);
+            return err;
+        };
         _ = try runner.publish_queue(arena);
     } else {
         try runner.begin_turn(user_id, input, mode, caller.author);
@@ -4217,10 +4242,7 @@ fn start_command(runner: *Runner) !void {
 /// starts its turn.
 fn end_command(runner: *Runner, status: protocol.ItemStatus, output: []const u8, exit: ?i64) !void {
     try runner.finish_command(status, output, exit);
-    if (runner.busy()) return;
-    var entry = runner.queue.take(null) orelse return;
-    defer entry.deinit(runner.gpa);
-    try runner.begin_turn(entry.id, entry.prompt.input, entry.mode, entry.author);
+    if (!runner.busy()) try runner.begin_queued_turn();
 }
 
 /// Ends the user's shell line: `item.completed`, the `user_bypass` row of a `!!` line,
@@ -4342,6 +4364,7 @@ fn queue_cancel(
             "only its author or an admin cancels a queued prompt",
         );
     }
+    try Queue.discard(runner.writer.db, entry.id);
     runner.queue.remove(runner.gpa, index);
     const seq = try runner.publish_queue(arena);
     try runner.reply(message.id, protocol.SeqResult{ .seq = seq });
@@ -4363,7 +4386,8 @@ fn queue_clear(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mess
             .at = try arena.dupe(u8, entry.at),
         };
     }
-    while (runner.queue.len() > 0) runner.queue.remove(runner.gpa, runner.queue.len() - 1);
+    try runner.writer.db.exec("DELETE FROM queue");
+    for (0..runner.queue.len()) |_| runner.queue.remove(runner.gpa, runner.queue.len() - 1);
     const seq = try runner.publish_queue(arena);
     try runner.reply(message.id, protocol.QueueClearResult{ .withdrawn = withdrawn, .seq = seq });
 }
