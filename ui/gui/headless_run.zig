@@ -874,6 +874,7 @@ const Runner = struct {
             .none,
             .worker_read,
             .create,
+            .remove_skill,
             .write_setting,
             .load_diff,
             .find_files,
@@ -929,7 +930,8 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
-            .interrupt, .load_diff, .trust => {},
+            // The scripted host, as the server, does not serve `skills/set`.
+            .interrupt, .load_diff, .trust, .remove_skill => {},
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
             .write_setting => |chosen| {

@@ -167,6 +167,64 @@ test "settings window: the nav lists every page in its group; narrow shows the i
     try testing.expectEqual(.none, s.app.take_intent());
 }
 
+test "settings window: nav pages are inset round cards; icons and headings start 8 px in them" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    const nav = try s.rect("settings_nav");
+    const general = try s.rect("general");
+    try testing.expectEqual(nav.x + 8, general.x);
+    try testing.expectEqual(nav.width - 16, general.width);
+    try testing.expectEqual(30, general.height);
+    const frame = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    var icon_x: ?f32 = null;
+    var heading_x: ?f32 = null;
+    var radius: ?f32 = null;
+    var label_x: ?f32 = null;
+    for (frame.commands) |*cmd| switch (cmd.kind) {
+        .rectangle => |fill| if (std.meta.eql(cmd.box, general)) {
+            radius = fill.radius;
+        },
+        .text => |label| {
+            const data = frame.user_data(cmd) orelse continue;
+            const bytes = frame.bytes(label.text);
+            if (general.contains(cmd.box.center())) {
+                if (data.icon != .none) icon_x = cmd.box.x else label_x = cmd.box.x;
+            }
+            if (std.mem.eql(u8, bytes, "Agent")) heading_x = cmd.box.x;
+        },
+        else => {},
+    };
+    // The selected page's fill is a 6 px round card; its icon starts 8 px in, the title a
+    // fixed gap after it, and a group heading where the icons start.
+    try testing.expectEqual(6, radius.?);
+    try testing.expectEqual(general.x + 8, icon_x.?);
+    try testing.expect(label_x.? > icon_x.? + 8);
+    try testing.expectEqual(icon_x.?, heading_x.?);
+}
+
+test "settings window: a select pads its value 8 px and ends with a chevron 6 px in" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("appearance");
+    const field = try s.rect("theme");
+    const value = try s.rect("select_value");
+    const chevron = try s.rect("select_chevron");
+    try testing.expect(field.contains(value.center()) and field.contains(chevron.center()));
+    try testing.expectEqual(field.x + 8, value.x);
+    try testing.expectEqual(14, chevron.width);
+    try testing.expectEqual(field.x + field.width - 6, chevron.x + chevron.width);
+    const frame = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    var outlined = false;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .border or !std.meta.eql(cmd.box, field)) continue;
+        try testing.expectEqual(6, cmd.kind.border.radius);
+        outlined = true;
+    }
+    try testing.expect(outlined);
+}
+
 test "settings window: search lands on security and worker fields in their actual pages" {
     var s: Screen = undefined;
     try s.init();
