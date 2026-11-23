@@ -7,6 +7,7 @@ const gpa = std.testing.allocator;
 const modes = [_]metrics.Metrics{ .cells(60, 30), .pixels(.{ .width = 480, .height = 440 }, 1) };
 const Form = @import("form.zig");
 const input = @import("text_input.zig");
+const GalleryKit = @import("gallery_kit.zig");
 
 const Screen = struct {
     first: input.TextBuffer,
@@ -100,5 +101,34 @@ test "ymui form: aligns fields and submits from a field or the submit row" {
         try view.click_tag(ctx, "submit");
         _ = try view.settle(ctx, &screen);
         try std.testing.expectEqual(4, screen.submits);
+    }
+}
+
+test "ymui form: the content gallery uses the helpers together" {
+    for (modes) |frame_metrics| {
+        const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, frame_metrics);
+        defer view.deinit();
+        var gallery: GalleryKit = .{ .page = .content };
+        _ = try view.settle(ctx, &gallery);
+        try view.click_tag(ctx, "content_copy");
+        _ = try view.settle(ctx, &gallery);
+        try std.testing.expectEqualStrings("wave 4b", view.clipboard_text());
+        try view.click_tag(ctx, "content_submit");
+        _ = try view.settle(ctx, &gallery);
+        try std.testing.expect(!gallery.content_saved);
+        try std.testing.expectEqual(ctx.find_tag("content_path").?, ctx.focus);
+        try view.type_char('a');
+        _ = try view.settle(ctx, &gallery);
+        try view.press_key(.enter, .{});
+        _ = try view.settle(ctx, &gallery);
+        try std.testing.expect(gallery.content_saved);
+        try view.click_tag(ctx, "content_toggle");
+        _ = try view.settle(ctx, &gallery);
+        try std.testing.expect(gallery.content_toggle);
+        try view.click_tag(ctx, "content_remove");
+        _ = try view.settle(ctx, &gallery);
+        try std.testing.expect(!gallery.content_tag);
     }
 }
