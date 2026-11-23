@@ -564,6 +564,21 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     component.column_end(ctx);
     try action_ring(ctx);
+    try action_clipboard(ctx);
+}
+
+fn action_clipboard(ctx: *Context) Error!void {
+    const clipboard = @import("clipboard.zig");
+    const path = "build.log";
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer component.row_end(ctx);
+    _ = try element.label(ctx, @src(), path, .{ .role = .mono, .wrap = .none });
+    _ = try clipboard.copy_button(ctx, @src(), path, .{ .tag = "copy_icon_example" });
+    _ = try clipboard.copy_button(ctx, @src(), path, .{
+        .tag = "copy_label_example",
+        .label = "Copy path",
+        .show_label = true,
+    });
 }
 
 fn action_ring(ctx: *Context) Error!void {
