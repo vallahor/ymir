@@ -2529,6 +2529,159 @@ test "agent history log: a fold keeps active skill text on the wire after reload
     }
 }
 
+test "fold parity: a separately stored skill event starts the kept span" {
+    const SkillSession = @import("../runner/skill_session.zig");
+    const MessageLog = @import("../runner/message_log.zig");
+    const Db = @import("../store/sqlite.zig").Db;
+    const gpa = testing.allocator;
+    var db = try Db.open(":memory:", .read_write_create);
+    defer db.close();
+    var store: MessageLog = .{ .db = db };
+    const log = store.log();
+    const rows = [_][]const u8{
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Old.\"}]}",
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}",
+        "{\"role\":\"custom\",\"customType\":\"ymir-skill-select\",\"details\":{\"name\":\"old\"}," ++
+            "\"content\":[{\"type\":\"text\",\"text\":\"Selected old.\"}]}",
+        "{\"role\":\"custom\",\"customType\":\"ymir-skill\",\"details\":{\"name\":\"new\"}," ++
+            "\"content\":[{\"type\":\"text\",\"text\":\"Keep these instructions.\"}]}",
+    };
+    for (rows, 1..) |row, index| {
+        try testing.expectEqual(@as(?i64, @intCast(index)), log.append_fn.?(log.context, 1, row, 0));
+    }
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    for ([_]bool{ false, true }) |reload| {
+        const first = [_]fake.Reply{
+            .{ .script = .{ .text = "brief" } },
+            .{ .script = .{ .text = "done" } },
+        };
+        const reopened = [_]fake.Reply{.{ .script = .{ .text = "done" } }};
+        var skills: SkillSession = .init(gpa, testing.io, &.{});
+        defer skills.deinit();
+        try skills.restore(log);
+        var h: Harness = undefined;
+        try h.start(if (reload) &reopened else &first, false);
+        defer h.close();
+        h.native.log = log;
+        h.native.config.skills = &skills;
+        if (!reload) {
+            h.native.set_fold_at(16);
+            // Next. costs 5. The skill event crosses 9 before the walk reaches the assistant.
+            h.native.set_fold_keep(9);
+        }
+        try h.native.agent().prompt(.{ .text = if (reload) "Later." else "Next." });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(@as(usize, if (reload) 1 else 2), bodies.len);
+        var loader: transcript.Loader = .{ .arena = arena };
+        try log.newest_fn.?(log.context, loader.visit());
+        const loaded = try loader.finish();
+        try testing.expectEqual(@as(?i64, 4), loader.note.?.row.fold_keep);
+        try testing.expectEqualSlices(i64, if (reload) &.{ 6, 5, 7, 8, 9 } else &.{ 6, 5, 7 }, loaded.firsts);
+        const kept = ",{" ++ "\"role\":\"user\",\"content\":\"Keep these instructions.\"}," ++
+            "{\"role\":\"user\",\"content\":\"Next.\"}";
+        if (reload) {
+            try expect_post_fold(bodies[0], bodies[0], "brief", kept ++
+                ",{\"role\":\"assistant\",\"content\":\"done\"}," ++
+                "{\"role\":\"user\",\"content\":\"Later.\"}");
+        } else {
+            try expect_fold_request(bodies[0], "## user\nOld.\n## assistant\nanswer\n## user\nSelected old.\n");
+            try expect_post_fold(bodies[1], bodies[1], "brief", kept);
+        }
+    }
+}
+
+const ANTHROPIC_CACHE = ",\"cache_control\":{\"type\":\"ephemeral\"}";
+
+fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: []const u8) !void {
+    // These bytes use the reference's system, message and breakpoint layout. The native
+    // agent adds its checkpoint and rewind tools; the subscription gives them wire names.
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("{\"model\":\"m\",\"max_tokens\":16384,\"stream\":true,\"system\":[");
+    if (subscription) try writer.writeAll(
+        "{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},",
+    );
+    try writer.writeAll("{\"type\":\"text\",\"text\":\"System.\"" ++ ANTHROPIC_CACHE ++ "}," ++
+        "{\"type\":\"text\",\"text\":\"Working directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
+    for (rewind.SCHEMAS, 0..) |tool, index| {
+        if (index != 0) try writer.writeByte(',');
+        try writer.print("{{\"name\":\"{s}{s}\",\"description\":\"{s}\",\"input_schema\":{s}}}", .{
+            if (subscription) "mcp__ymir__" else "", tool.name, tool.description, tool.schema,
+        });
+    }
+    try writer.writeAll("],\"messages\":[");
+    try writer.writeAll(messages);
+    try writer.writeAll("]}");
+    try testing.expectEqualStrings(out.written(), actual);
+}
+
+test "fold parity: native Anthropic keeps its cache breakpoint after a fold and reload" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const note = try std.json.Stringify.valueAlloc(arena, fold.NOTE_PREFIX ++ "DONE", .{});
+    const before = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"First.\"" ++
+        ANTHROPIC_CACHE ++ "}]}";
+    const folded = try std.mem.concat(arena, u8, &.{
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":", note,
+        "}]}," ++
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"DONE\"",
+        ANTHROPIC_CACHE,                                                "}]}",
+    });
+    const next = ",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Next.\"";
+    const later = ",{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"DONE\"}]}," ++
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Later.\"";
+    const after = try std.mem.concat(arena, u8, &.{ folded, next, ANTHROPIC_CACHE, "}]}" });
+    const reopened = try std.mem.concat(arena, u8, &.{ folded, next, "}]}", later, ANTHROPIC_CACHE, "}]}" });
+    for ([_][]const u8{ "claude-subscription", "anthropic" }) |provider| {
+        var log: MemoryLog = .{};
+        defer log.deinit();
+        for ([_]bool{ false, true }) |reload| {
+            const replies: [3]fake.Reply = @splat(.{
+                .recorded = @embedFile("../providers/testdata/anthropic_text.sse"),
+            });
+            var h: Harness = undefined;
+            try h.start(replies[0..if (reload) @as(usize, 1) else 3], false);
+            defer h.close();
+            h.descriptor = @import("../providers/descriptor.zig").find(provider).?.*;
+            h.descriptor.base_url = h.server.url(&h.url_buffer);
+            h.descriptor.flags.keepwarm = false;
+            h.native.config.head = "System.";
+            h.native.thinking_level.store(.off, .release);
+            h.native.log = log.log();
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            const agent = h.native.agent();
+            if (!reload) {
+                try agent.prompt(.{ .text = "First." });
+                try pull(&h.native, &out, null);
+                try testing.expect((try agent.compact(arena)) == .changed);
+            }
+            try agent.prompt(.{ .text = if (reload) "Later." else "Next." });
+            try pull(&h.native, &out, null);
+            try h.finish();
+            const bodies = h.server.bodies.items;
+            const subscription = h.descriptor.quirks.claude_code;
+            try testing.expectEqual(@as(usize, if (reload) 1 else 3), bodies.len);
+            if (reload) {
+                try expect_anthropic_fold_body(bodies[0], subscription, reopened);
+            } else {
+                try expect_anthropic_fold_body(bodies[0], subscription, before);
+                try expect_anthropic_fold_body(bodies[2], subscription, after);
+            }
+        }
+    }
+}
+
 test "agent core: a steer sent during the fold reaches the provider and the saved session" {
     var log: MemoryLog = .{};
     defer log.deinit();
