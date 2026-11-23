@@ -401,10 +401,11 @@ const Reader = struct {
     }
 
     fn boolean(reader: *Reader) error{BadRow}!bool {
-        const text = try reader.value();
-        if (std.mem.eql(u8, text, "true")) return true;
-        if (std.mem.eql(u8, text, "false")) return false;
-        return reader.fail(.not_flag);
+        const flags = std.StaticStringMap(bool).initComptime(.{
+            .{ "true", true },
+            .{ "false", false },
+        });
+        return flags.get(try reader.value()) orelse reader.fail(.not_flag);
     }
 
     fn integer(reader: *Reader) error{BadRow}!i64 {

@@ -708,14 +708,21 @@ fn tree_of(store: *Store, text: []const u8) Error!TreeId {
 
 /// The bytes of the store's objects (`git count-objects`: loose and packed, in KiB).
 fn objects_bytes(store: *Store, scratch: Allocator) Error!u64 {
+    const SizeField = enum { size, size_pack };
+    const fields = std.StaticStringMap(SizeField).initComptime(.{
+        .{ "size", .size },
+        .{ "size-pack", .size_pack },
+    });
     const out = try store.run_ok(scratch, &.{ "count-objects", "-v" }, null);
     var kib: u64 = 0;
     var lines = std.mem.splitScalar(u8, out, '\n');
     while (lines.next()) |line| {
         const name, const value = std.mem.cutScalar(u8, line, ':') orelse continue;
-        const counted = std.mem.eql(u8, name, "size") or std.mem.eql(u8, name, "size-pack");
-        if (!counted) continue;
-        kib += std.fmt.parseInt(u64, std.mem.trim(u8, value, " "), 10) catch 0;
+        switch (fields.get(name) orelse continue) {
+            .size, .size_pack => {
+                kib += std.fmt.parseInt(u64, std.mem.trim(u8, value, " "), 10) catch 0;
+            },
+        }
     }
     return kib * 1024;
 }
