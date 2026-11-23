@@ -31,7 +31,7 @@ const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
 const scout_tool = @import("../scout/tool.zig");
 const scout_store = @import("../scout/store.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
-const lsp_servers = @import("../lsp/servers.zig");
+const LspServers = @import("../lsp/servers.zig");
 const lsp_client = @import("../lsp/client.zig");
 const lsp_tool = @import("../lsp/tool.zig");
 const languages = @import("../settings/languages.zig");
@@ -108,7 +108,7 @@ pub const SessionCatalog = struct {
     harness_view: HarnessView,
     scout: scout_tool.Scout,
     scout_catalog: scout_tool.ScoutCatalog,
-    servers: lsp_servers.Servers,
+    servers: LspServers,
     client: lsp_client.Client,
     lsp: lsp_tool.LspTool,
     lsp_catalog: lsp_tool.LspCatalog,

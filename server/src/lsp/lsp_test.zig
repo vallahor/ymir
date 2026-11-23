@@ -10,8 +10,7 @@ const guard = @import("../sandbox/guard.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
 const LineFinder = @import("../scout/line_finder.zig").LineFinder;
-const servers_module = @import("servers.zig");
-const Servers = servers_module.Servers;
+const Servers = @import("servers.zig");
 const client_module = @import("client.zig");
 const Client = client_module.Client;
 const Request = client_module.Request;
@@ -179,7 +178,7 @@ test "lsp client: the timeouts and diagnostics waits of the doc, and no idle tim
     try testing.expectEqual(300 * std.time.ns_per_ms, options.settle_ns);
     try testing.expectEqual(5 * std.time.ns_per_s, options.pull_ns);
     // A server lives until the session's agent closes: the servers have no idle setting.
-    try testing.expect(!@hasField(servers_module.Options, "idle_ns"));
+    try testing.expect(!@hasField(Servers.Options, "idle_ns"));
 }
 
 test "lsp client: a push answer waits until no newer publish comes for the settle time" {

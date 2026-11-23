@@ -135,7 +135,7 @@ pub const agent = struct {
 pub const lsp = struct {
     pub const rpc = @import("lsp/rpc.zig");
     pub const config = @import("lsp/config.zig");
-    pub const servers = @import("lsp/servers.zig");
+    pub const Servers = @import("lsp/servers.zig");
     pub const client = @import("lsp/client.zig");
     pub const tool = @import("lsp/tool.zig");
 };
@@ -259,7 +259,7 @@ test {
     _ = @import("scout/scout_test.zig");
     _ = lsp.rpc;
     _ = lsp.config;
-    _ = lsp.servers;
+    _ = lsp.Servers;
     _ = lsp.client;
     _ = lsp.tool;
     _ = @import("lsp/lsp_test.zig");
