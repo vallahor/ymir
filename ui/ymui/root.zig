@@ -101,6 +101,8 @@ pub const Canvas = @import("canvas.zig");
 pub const CanvasOptions = Canvas.CanvasOptions;
 pub const canvas_begin = Canvas.canvas_begin;
 pub const canvas_end = Canvas.canvas_end;
+pub const plot = @import("plot.zig");
+pub const chart = @import("chart.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -122,4 +124,6 @@ test {
     _ = @import("number_input_test.zig");
     _ = @import("canvas_test.zig");
     _ = @import("table_test.zig");
+    _ = @import("plot_test.zig");
+    _ = @import("chart_test.zig");
 }

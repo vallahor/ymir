@@ -1,0 +1,96 @@
+const std = @import("std");
+const plot = @import("plot.zig");
+const expect = std.testing.expect;
+const equal = std.testing.expectEqual;
+const approx = std.testing.expectApproxEqAbs;
+
+test "ymui plot: scales map and invert a reversed range" {
+    const range: plot.Span = .{ .start = 100, .end = 0 };
+    const linear: plot.Scale = .{ .linear = .{ .start = -10, .end = 30 } };
+    try equal(75, try linear.map(0, range));
+    try equal(0, try linear.inverse(75, range));
+    const log: plot.Scale = .{ .log = .{ .start = 1, .end = 1000 } };
+    try approx(@as(f64, 100.0 / 3.0), try log.map(100, range), 1e-12);
+    try approx(@as(f64, 100), try log.inverse(100.0 / 3.0, range), 1e-12);
+    const time: plot.Scale = .{ .time = .{ .start = 1700000000, .end = 1700000060 } };
+    try equal(50, try time.map(1700000030, range));
+    try equal(1700000030, try time.inverse(50, range));
+    const category: plot.Scale = .{ .category = &.{ "one", "two" } };
+    try equal(25, try category.map(1, range));
+    try equal(1, try category.inverse(25, range));
+}
+
+test "ymui plot: zero spans and single points use a midpoint or one tick" {
+    const scale: plot.Scale = .{ .linear = .{ .start = -4, .end = -4 } };
+    try equal(10, try scale.map(-4, .{ .start = 0, .end = 20 }));
+    try equal(-4, try scale.inverse(10, .{ .start = 0, .end = 20 }));
+    const ticks = try scale.ticks(12);
+    try std.testing.expectEqualSlices(f64, &.{-4}, ticks.slice());
+    const other: plot.Scale = .{ .linear = .{ .start = -10, .end = 10 } };
+    try equal(0, try other.inverse(5, .{ .start = 5, .end = 5 }));
+    const one = try other.ticks(1);
+    try std.testing.expectEqualSlices(f64, &.{0}, one.slice());
+}
+
+test "ymui plot: nice steps and finite ticks cover negative and extreme ranges" {
+    for ([_]f64{ 1, 2, 5 }) |step| {
+        const scale: plot.Scale = .{ .linear = .{ .start = -3 * step, .end = 0 } };
+        const ticks = try scale.ticks(4);
+        try std.testing.expectEqualSlices(f64, &.{ -3 * step, -2 * step, -step, 0 }, ticks.slice());
+    }
+    const huge = std.math.floatMax(f64);
+    const tiny = std.math.floatTrueMin(f64);
+    for ([_]plot.Span{
+        .{ .start = -huge, .end = huge },
+        .{ .start = tiny, .end = tiny * 10 },
+        .{ .start = 1e-240, .end = 1e-239 },
+        .{ .start = huge * 0.99, .end = huge },
+    }) |span| {
+        const scale: plot.Scale = .{ .linear = span };
+        try equal(span.end, try scale.inverse(100, .{ .start = 0, .end = 100 }));
+        const ticks = try scale.ticks(255);
+        try expect(ticks.len > 0 and ticks.len <= plot.TICKS_MAX);
+        for (ticks.slice(), 0..) |tick, i| {
+            try expect(tick >= span.start and tick <= span.end);
+            if (i > 0) try expect(tick > ticks.values[i - 1]);
+        }
+    }
+}
+
+test "ymui plot: logarithms use decades and reject nonpositive inputs" {
+    const log: plot.Scale = .{ .log = .{ .start = 0.1, .end = 100 } };
+    const ticks = try log.ticks(12);
+    try std.testing.expectEqualSlices(f64, &.{ 0.1, 1, 10, 100 }, ticks.slice());
+    const range: plot.Span = .{ .start = 0, .end = 1 };
+    try std.testing.expectError(error.InvalidValue, log.map(0, range));
+    try std.testing.expectError(error.InvalidValue, log.map(-1, range));
+    const bad: plot.Scale = .{ .log = .{ .start = 0, .end = 1 } };
+    try std.testing.expectError(error.InvalidDomain, bad.ticks(4));
+    const negative: plot.Scale = .{ .log = .{ .start = -1, .end = 1 } };
+    try std.testing.expectError(error.InvalidDomain, negative.inverse(1, range));
+}
+
+test "ymui plot: UTC ticks choose calendar units and format into bounded storage" {
+    const day = 86400;
+    const cases = [_]struct { span: f64, unit: plot.TimeUnit, first: []const u8 }{
+        .{ .span = 6, .unit = .second, .first = "00:00:00" },
+        .{ .span = 180, .unit = .minute, .first = "00:00" },
+        .{ .span = 3 * 3600, .unit = .hour, .first = "00:00" },
+        .{ .span = 3 * day, .unit = .day, .first = "1970-01-01" },
+        .{ .span = 21 * day, .unit = .week, .first = "1970-01-05" },
+        .{ .span = 84 * day, .unit = .month, .first = "1970-01" },
+        .{ .span = 730 * day, .unit = .year, .first = "1970" },
+    };
+    var buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    for (cases) |case| {
+        const scale: plot.Scale = .{ .time = .{ .start = 0, .end = case.span } };
+        const ticks = try scale.ticks(4);
+        try equal(case.unit, ticks.unit);
+        const label = try scale.label(ticks.values[0], ticks.unit, &buffer);
+        try std.testing.expectEqualStrings(case.first, label);
+        try std.testing.expectError(error.NoSpaceLeft, scale.label(0, ticks.unit, buffer[0..2]));
+    }
+    const time: plot.Scale = .{ .time = .{ .start = -1, .end = 951782400 } };
+    try std.testing.expectEqualStrings("1969-12-31", try time.label(-1, .day, &buffer));
+    try std.testing.expectEqualStrings("2000-02-29", try time.label(951782400, .day, &buffer));
+}
