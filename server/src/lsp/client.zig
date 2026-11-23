@@ -358,7 +358,7 @@ pub const Client = struct {
     }
 
     const Synced = struct {
-        doc: usize,
+        doc: u8,
         /// The text went to the server in this call (open or change).
         sent: bool,
     };
@@ -368,15 +368,18 @@ pub const Client = struct {
         const gpa = client.options.gpa;
         const hash = std.hash.Fnv1a_64.hash(data);
         const session = &client.sessions.items[index];
+        comptime assert(DOCS_MAX - 1 <= std.math.maxInt(u8));
+        assert(session.docs.items.len <= DOCS_MAX);
         for (session.docs.items, 0..) |*doc, position| {
             if (!std.mem.eql(u8, doc.uri, uri)) continue;
-            if (doc.hash == hash) return .{ .doc = position, .sent = false };
+            const doc_index: u8 = @intCast(position);
+            if (doc.hash == hash) return .{ .doc = doc_index, .sent = false };
             doc.version += 1;
             doc.hash = hash;
             doc.fresh = false;
             const params = try arena.print("{{\"textDocument\":{{\"uri\":{f},\"version\":{d}}},\"contentChanges\":[{{\"text\":{f}}}]}}", .{ json_string(uri), doc.version, json_string(data) });
             try client.notify(arena, index, "textDocument/didChange", params, deadline);
-            return .{ .doc = position, .sent = true };
+            return .{ .doc = doc_index, .sent = true };
         }
         if (session.docs.items.len >= DOCS_MAX) {
             var oldest = session.docs.orderedRemove(0);
@@ -388,7 +391,8 @@ pub const Client = struct {
         session.docs.appendAssumeCapacity(.{ .uri = try gpa.dupe(u8, uri), .version = 1, .hash = hash });
         const params = try arena.print("{{\"textDocument\":{{\"uri\":{f},\"languageId\":{f},\"version\":1,\"text\":{f}}}}}", .{ json_string(uri), json_string(language), json_string(data) });
         try client.notify(arena, index, "textDocument/didOpen", params, deadline);
-        return .{ .doc = session.docs.items.len - 1, .sent = true };
+        assert(session.docs.items.len <= DOCS_MAX);
+        return .{ .doc = @intCast(session.docs.items.len - 1), .sent = true };
     }
 
     /// The diagnostics array of a document, or null when the server gave none. A pull server
@@ -854,7 +858,7 @@ const Rows = struct {
     items: std.ArrayList(Item) = .empty,
     cut: bool = false,
     /// The rows `add` left out after ROWS_MAX.
-    left: usize = 0,
+    left: u32 = 0,
     files: std.ArrayList(File) = .empty,
 
     const File = struct { path: []const u8, lines: []const []const u8 };
@@ -876,6 +880,8 @@ const Rows = struct {
     fn add(rows: *Rows, item: Item) Allocator.Error!void {
         if (rows.items.items.len >= ROWS_MAX) {
             rows.cut = true;
+            // Each row comes from one object in the frame. There are fewer rows than bytes.
+            assert(rows.left < rpc.BODY_BYTES_MAX);
             rows.left += 1;
             return;
         }

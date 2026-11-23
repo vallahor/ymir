@@ -1052,9 +1052,9 @@ const FakeTransport = struct {
     sends: u32 = 0,
     fail: bool = false,
     url: [128]u8 = undefined,
-    url_len: usize = 0,
+    url_len: u8 = 0,
     authorization: [64]u8 = undefined,
-    authorization_len: usize = 0,
+    authorization_len: u8 = 0,
 
     fn transport(fake: *FakeTransport) service_module.Transport {
         return .{ .context = fake, .send_fn = send };
@@ -1064,9 +1064,9 @@ const FakeTransport = struct {
         const fake: *FakeTransport = @ptrCast(@alignCast(context));
         fake.sends += 1;
         if (fake.fail) return error.Transport;
-        fake.url_len = @min(request.url.len, fake.url.len);
+        fake.url_len = @intCast(@min(request.url.len, fake.url.len));
         @memcpy(fake.url[0..fake.url_len], request.url[0..fake.url_len]);
-        fake.authorization_len = @min(request.authorization.len, fake.authorization.len);
+        fake.authorization_len = @intCast(@min(request.authorization.len, fake.authorization.len));
         @memcpy(fake.authorization[0..fake.authorization_len], request.authorization[0..fake.authorization_len]);
         return .{ .status = if (request.method == .POST) 201 else 200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
     }

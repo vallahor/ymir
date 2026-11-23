@@ -451,7 +451,7 @@ pub const FileMask = struct {
     /// Up to LOOK_BEHIND bytes already written, then the held tail.
     kept: std.ArrayList(u8) = .empty,
     /// Where the held tail starts in `kept`.
-    from: usize = 0,
+    from: u8 = 0,
 
     pub fn deinit(file_mask: *FileMask, gpa: Allocator) void {
         file_mask.kept.deinit(gpa);
@@ -471,8 +471,10 @@ pub const FileMask = struct {
         const start = part.cut -| LOOK_BEHIND;
         @memmove(kept[0 .. kept.len - start], kept[start..]);
         file_mask.kept.shrinkRetainingCapacity(kept.len - start);
-        file_mask.from = part.cut - start;
-        assert(file_mask.from <= LOOK_BEHIND);
+        const from = part.cut - start;
+        assert(from <= LOOK_BEHIND);
+        comptime assert(LOOK_BEHIND <= std.math.maxInt(u8));
+        file_mask.from = @intCast(from);
         return text;
     }
 };
