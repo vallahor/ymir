@@ -102,7 +102,7 @@ local cases = {}
 local tree = {}
 -- The cases each filter selects: a filter that selects none stops the run.
 local selected = {}
--- opts: kind ("description"), want (texts each arm's text must hold), child ({ marker, evidence }: a logged
+-- opts: kind ("description" or "cost"), rules (more fake provider rule lines), want (texts each arm's text must hold), child ({ marker, evidence }: a logged
 -- request whose first user message holds marker must hold evidence) and wire ({ [n] = method }: a wire call with
 -- the session after call n).
 local function add(set, name, code, opts)
@@ -118,7 +118,7 @@ local function add(set, name, code, opts)
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     opts = opts or {}
     cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
-      wire = opts.wire }
+      wire = opts.wire, rules = opts.rules }
   end
 end
 local function lines_of(file)
@@ -176,6 +176,18 @@ add("harness", "outcome_barrier", {
   { want = { "No such file", "cleanup.txt" } })
 add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text(tools.bash{command = "test -f \'" ..\n' ..
   '  r.log .. "\' && echo log-exists"}) end', { want = { "log-exists" } })
+-- The cost scenario: main discovers once, starts a worker with the scout evidence, the worker runs a focused test and
+-- keeps its log, main queries in one call, the context folds, main resumes. It records cost proxies, not equality.
+add("cost", "worker_flow", {
+  'local r = tools.scout{path = "src", queries = {{id = "h", op = "occurrences", pattern = "parse_args"}}}\n' ..
+    'text(r)\nstore("sid", tostring(r):match("s%d+%-%w+"))',
+  'local r = start{task = "COST-WORKER: run the focused test", name = "cost worker", scout = {{clone = load("sid")}}}\n' ..
+    'store("w", r.run)\ntext(r.text)',
+  'pcall(wait, {ids = {load("w")}, seconds = 60})\ntext(query{from = "runs", select = {"id", "state"}}.text)\n' ..
+    'text(query{from = "mail", select = {"sender", "text"}}.text)',
+  'text(tostring(load("sid")))' },
+  { kind = "cost", wire = { [3] = "context/compact" }, rules = { "user\tCOST-WORKER\tcodemode\t" .. json.encode({
+    language = "lua", code = 'local ok, r = pcall(tests, {names = {"parse_args"}})\ntext(r)' }) } })
 add("harness", "fold_load", { 'store("fold", {n = 3})\ntext("stored")',
   'local v = load("fold")\ntext(tostring(v and v.n))' }, { wire = { [1] = "context/compact" }, want = { "\n3" } })
 -- The registry set: the generated cases (tools/codemode_cases.lua writes the file from the reference's registry).
@@ -305,6 +317,59 @@ local function description_text(log)
   return nil, "no request has the codemode tool"
 end
 
+-- The cost proxies of a run from its provider log: requests; tool-result bytes the model saw (each distinct tool
+-- message once); repeated reads (read calls of a path read before, in the code of the codemode calls); prefix changes
+-- (a request of a conversation whose messages do not start with the messages of the conversation's last request).
+-- A conversation is the requests with the same first user message.
+local function cost_of(log)
+  local m = { requests = 0, tool_result_bytes = 0, repeated_reads = 0, prefix_changes = 0, conversations = 0 }
+  local seen_tool, seen_call, read_paths, last = {}, {}, {}, {}
+  for line in (fs.read(log) or ""):gmatch("[^\n]+") do
+    local ok, body = pcall(json.decode, line)
+    if ok and type(body) == "table" and type(body.messages) == "table" then
+      m.requests = m.requests + 1
+      local encoded, key = {}, nil
+      for _, msg in ipairs(body.messages) do
+        encoded[#encoded + 1] = json.encode(msg)
+        if not key and msg.role == "user" then key = content_text(msg.content) or "" end
+        if msg.role == "tool" then
+          local t = content_text(msg.content) or ""
+          local id = tostring(msg.tool_call_id) .. "\0" .. t
+          if not seen_tool[id] then
+            seen_tool[id] = true
+            m.tool_result_bytes = m.tool_result_bytes + #t
+          end
+        end
+        for _, call in ipairs(type(msg.tool_calls) == "table" and msg.tool_calls or {}) do
+          local f = type(call) == "table" and call["function"] or {}
+          local id = tostring(call.id) .. "\0" .. tostring(f.arguments)
+          if not seen_call[id] then
+            seen_call[id] = true
+            for p in tostring(f.arguments):gmatch('read%s*{%s*path%s*=%s*\\?"([^"\\]+)') do
+              if read_paths[p] then m.repeated_reads = m.repeated_reads + 1 end
+              read_paths[p] = true
+            end
+          end
+        end
+      end
+      key = key or ""
+      local before = last[key]
+      if not before then
+        m.conversations = m.conversations + 1
+      else
+        for i, e in ipairs(before) do
+          if encoded[i] ~= e then
+            m.prefix_changes = m.prefix_changes + 1
+            break
+          end
+        end
+      end
+      last[key] = encoded
+    end
+  end
+  return m
+end
+
 -- Whether a logged request whose first user message holds `marker` holds `evidence`.
 local function child_holds(log, marker, evidence)
   for line in (fs.read(log) or ""):gmatch("[^\n]+") do
@@ -347,6 +412,7 @@ local function run_arm(bin, case, dir)
   for i, code in ipairs(codes) do
     rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(mark(i), json.encode({ language = "lua", code = code }))
   end
+  for _, line in ipairs(case.rules or {}) do rule_lines[#rule_lines + 1] = line .. "\n" end
   assert(fs.write(rules, table.concat(rule_lines)))
   local handles = {}
   local conn
@@ -436,6 +502,10 @@ local function run_arm(bin, case, dir)
       end
     end
     if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
+    if case.kind == "cost" then
+      local m = cost_of(log)
+      return { text = json.encode(m), cost = m, is_error = false, failed = {} }
+    end
     if case.kind == "description" then
       local text, missing = description_text(log)
       if not text then return nil, missing end
@@ -637,6 +707,11 @@ for index, case in ipairs(cases) do
         count.differs = count.differs + 1
         bad = bad + 1
       end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif case.kind == "cost" then
+      count.expected = count.expected + 1
+      print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
     elseif #got.ref.failed + #got.zig.failed > 0 then
