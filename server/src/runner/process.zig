@@ -5448,6 +5448,30 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
         "reports" ++ comptime trace_tail(1, "  1,start,failed,-"), refused.text);
 }
 
+test "runner process: plan helper names missing plans before it changes selection" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const result = try rig.run(
+        \\assert(tostring(plan{}) == 'This project has no open plan.')
+        \\local function refuse(call, args, want)
+        \\  local ok, text = pcall(call, args)
+        \\  assert(not ok and text == want, text)
+        \\end
+        \\refuse(plan, {step=1}, 'plan: this project has no open plan (create one).')
+        \\refuse(plan, {plan=3}, 'plan: no plan P3.')
+        \\refuse(close, {step=1}, 'plan: this project has no open plan (create one).')
+        \\refuse(close, {step=1, plan=3}, 'plan: no plan P3.')
+        \\refuse(review, {verdict='approve', text=''}, 'plan: entry text is empty')
+        \\refuse(review, {verdict='approve', plan=3, text=''}, 'plan: no plan P3.')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, rig.coordination.coordinator.caller.plan);
+}
+
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

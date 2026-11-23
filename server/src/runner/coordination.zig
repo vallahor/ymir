@@ -693,7 +693,9 @@ fn plan(
             .text = result.text,
         } });
     }
+    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+    const id = coordination.coordinator.caller.plan;
     if (args.step != 0) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
             return .{
@@ -704,6 +706,7 @@ fn plan(
                 ),
                 .failed = true,
             };
+        if (id == 0) return NO_OPEN_PLAN;
         const result = try coordination.forward(arena, .{ .plan_step = .{
             .step = args.step,
             .state = args.state,
@@ -712,7 +715,10 @@ fn plan(
         if (result.failed) return result;
         return with_text(arena, result, .{ .text = .{ .text = result.text } });
     }
-    const result = try coordination.forward(arena, .{ .plan_show = .{} });
+    const result = if (id == 0)
+        catalog_module.Result{ .text = "This project has no open plan." }
+    else
+        try coordination.forward(arena, .{ .plan_show = .{} });
     if (result.failed) return result;
     return with_text(arena, result, .{ .text = .{ .text = result.text } });
 }
@@ -737,8 +743,10 @@ fn close(
     const n = args.step;
     if (n < 1) return .{ .text = "close: step= is required (close acts on one step): close{step=" ++
         "N, checks={{n=1, pass=true}}}", .failed = true };
+    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "close", err);
     const id = coordination.coordinator.caller.plan;
+    if (id == 0) return NO_OPEN_PLAN;
     if (coordination.own_step(id, n) catch |err| return failed(arena, "close", err))
         return .{ .text = try arena.print("close: step {d} is your own work; its owner closes " ++
             "it. End your work with done{{status=\"pass\", summary=\"...\", " ++
@@ -842,7 +850,16 @@ fn review(
             "review{verdict=\"approve\", text=\"...\", step=N}",
         .failed = true,
     };
+    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
+    if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
+        return .{ .text = "plan: entry text is empty", .failed = true };
+    }
+    if (coordination.coordinator.caller.plan == 0) return .{
+        .text = "plan: entry needs plan=N: you have no open plan. me() shows your plan and " ++
+            "step; plan{action=\"list\"} lists this project's plans.",
+        .failed = true,
+    };
     var result = try coordination.forward(arena, .{ .review = .{
         .verdict = verdict,
         .text = args.text,
@@ -2207,6 +2224,30 @@ fn wait_mail(
         .text = try arena.print("No mail after {d} s.", .{@divTrunc(wait_ms, 1000)}),
         .details_json = "{\"outcome\":\"timeout\"}",
     };
+}
+
+const NO_OPEN_PLAN: catalog_module.Result = .{
+    .text = "plan: this project has no open plan (create one).",
+    .failed = true,
+};
+
+/// Refuse a missing explicit plan without changing the caller's current plan.
+fn missing_plan(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: i64,
+) Allocator.Error!?catalog_module.Result {
+    if (id == 0) return null;
+    const found = coordination.plan_exists(id) catch |err| return try failed(arena, "plan", err);
+    if (found) return null;
+    return .{ .text = try arena.print("plan: no plan P{d}.", .{id}), .failed = true };
+}
+
+fn plan_exists(coordination: *Coordination, id: i64) !bool {
+    var statement = try coordination.planner_db.prepare("SELECT 1 FROM plan WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    return statement.step();
 }
 
 /// Points the coordinator at plan `given`; without one, a caller with no plan yet takes
