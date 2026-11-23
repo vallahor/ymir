@@ -23,6 +23,8 @@ pub const HOLD_MS: u64 = 1500;
 pub const FOREVER_MS: u64 = 1 << 62;
 /// A longer text shows its start.
 pub const TEXT_BYTES_MAX: u32 = 512;
+/// Keep the full path for Copy path, even if the card clips its label.
+pub const PATH_BYTES_MAX: u32 = 4096;
 
 /// The free space under which the disk toast comes, and over which it can come again.
 pub const DISK_LOW: u64 = 20 << 30;
@@ -37,12 +39,14 @@ pub const Kind = enum(u8) {
     failure,
     /// Information: only ✕.
     info,
+    /// A saved file: Copy path and ✕.
+    success,
     /// The disk is almost full: "See what takes it" and ✕.
     disk,
 };
 
 pub const Toast = struct {
-    text_bytes: [TEXT_BYTES_MAX]u8 = undefined,
+    text_bytes: [PATH_BYTES_MAX]u8 = undefined,
     text_len: u16 = 0,
     /// Distinguish failures that differ only beyond the displayed text.
     tail_hash: ?u64 = null,
@@ -79,7 +83,8 @@ pub const Toasts = struct {
 
     /// Adds a toast at the bottom; with `TOAST_MAX` shown, the oldest goes.
     pub fn push(toasts: *Toasts, kind: Kind, text: []const u8, until_ms: u64) void {
-        const shown = clip_utf8(text, TEXT_BYTES_MAX);
+        if (kind == .success) assert(text.len <= PATH_BYTES_MAX);
+        const shown = if (kind == .success) text else clip_utf8(text, TEXT_BYTES_MAX);
         const tail_hash = if (kind == .failure and shown.len < text.len)
             std.hash.Wyhash.hash(0, text[shown.len..])
         else
@@ -204,6 +209,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
         const border: ymui.command.ColorToken = switch (toast.kind) {
             .failure => .danger,
+            .success => .success,
             .info, .disk => .border_focus,
         };
         const key: ymui.id.Key = .{ .number = at };
@@ -226,13 +232,14 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         try ymui.toast_card.message(ctx, @src(), toast.text());
         const button_text: ?[]const u8 = switch (toast.kind) {
             .failure => if (toast.copied) "Copied" else "Copy",
+            .success => if (toast.copied) "Copied" else "Copy path",
             .disk => "See what takes it",
             .info => null,
         };
         if (button_text) |label| {
             if (try ymui.toast_card.button(ctx, @src(), .{ .action = label }, "toast_button")) {
                 switch (toast.kind) {
-                    .failure => {
+                    .failure, .success => {
                         try ctx.copy(toast.text());
                         toast.copied = true;
                     },
@@ -256,6 +263,31 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         ctx.refresh(@src());
     }
     return action;
+}
+
+test "toasts: a success action copies the full path" {
+    const Screen = struct {
+        toasts: Toasts = .{},
+
+        pub fn run(screen: *@This(), ctx: *Context) Error!void {
+            _ = try draw(&screen.toasts, ctx);
+        }
+    };
+    const gpa = std.testing.allocator;
+    var screen: Screen = .{};
+    const component: [TEXT_BYTES_MAX]u8 = @splat('x');
+    const path = "/p/" ++ component ++ "/s-1.png";
+    screen.toasts.push(.success, path, ERROR_MS);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: ymui.testing.Testing = .init(gpa, .cells(80, 24));
+    defer testing.deinit();
+    _ = try testing.settle(ctx, &screen);
+    try std.testing.expect(std.mem.find(u8, testing.recorded(), "Copy path") != null);
+    try testing.click_tag(ctx, "toast_button");
+    const frame = try ymui.renderer.run_frame(ctx, &testing, &screen);
+    try std.testing.expectEqualStrings(path, frame.bytes(frame.extras.clipboard.?));
+    try std.testing.expect(screen.toasts.items()[0].copied);
 }
 
 test "toasts: a fifth drops the oldest, and the newest is last" {
