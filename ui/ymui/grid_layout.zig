@@ -20,6 +20,9 @@ pub const Tile = struct {
     rows: u8 = 1,
 };
 
+/// Reflow keeps the edited tile in place and relocates only intersecting tiles.
+pub const Collision = enum { block, reflow };
+
 pub const Options = struct {
     key: ids.Key = .none,
     tag: []const u8 = "",
@@ -31,6 +34,7 @@ pub const Options = struct {
     column_units: u8 = 6,
     row_units: u8 = 3,
     gap: metrics.Space = .sm,
+    collision: Collision = .block,
 };
 
 pub const TileOptions = struct {
@@ -52,6 +56,7 @@ pub const Grid = struct {
     rows: u8,
     pitch: metrics.Size,
     gap: f32,
+    collision: Collision,
     disabled: bool,
     tab_index: u16,
 };
@@ -86,6 +91,7 @@ pub fn grid_begin(ctx: *Context, src: SourceLocation, options: Options) Error!Gr
         .rows = options.rows,
         .pitch = pitch,
         .gap = gap,
+        .collision = options.collision,
         .disabled = options.disabled,
         .tab_index = options.tab_index,
     };
@@ -99,8 +105,9 @@ const Mode = enum { move, resize };
 
 /// Open one positioned tile. Keep the layout in a stable order or pass explicit tile keys.
 /// Tab to either handle and use the arrows, or drag the handle. Cells round to the nearest
-/// track. Invalid placements are ignored: tiles cannot overlap or leave the grid.
-/// Returns true when input changed `layout[index]`. The caller can save that slice as-is.
+/// track. Reflow commits on release so traveling over a peer does not move it by accident.
+/// If any displaced tile cannot fit, the entire edit is rejected. Handle disablement prevents
+/// direct input, not relocation by another tile. Returns true when input changed the layout.
 pub fn tile_begin(
     grid: Grid,
     ctx: *Context,
@@ -240,6 +247,7 @@ fn read_drag(
             },
             .motion => |motion| {
                 if (ctx.capture != target.id) continue;
+                if (grid.collision == .reflow) continue;
                 const delta = drag_delta(grid, grab.origin, motion.position);
                 apply(grid, layout, index, mode, grab.tile, delta, options);
                 ctx.handle(event, src);
@@ -303,12 +311,81 @@ fn apply(
             candidate.rows = shifted(start.rows, delta.row, options.min_rows, rows);
         },
     }
-    for (layout, 0..) |tile, slot| {
-        if (slot == index) continue;
-        if (overlap(candidate.column, candidate.columns, tile.column, tile.columns) and
-            overlap(candidate.row, candidate.rows, tile.row, tile.rows)) return;
+    switch (grid.collision) {
+        .block => {
+            for (layout, 0..) |tile, slot| {
+                if (slot == index) continue;
+                if (intersects(candidate, tile)) return;
+            }
+            layout[index] = candidate;
+        },
+        .reflow => reflow(grid, layout, index, candidate),
     }
-    layout[index] = candidate;
+}
+
+const Occupancy = [TRACKS_MAX]u16;
+
+fn reflow(grid: Grid, layout: []Tile, index: u32, candidate: Tile) void {
+    if (std.meta.eql(layout[index], candidate)) return;
+    var occupied: Occupancy = @splat(0);
+    var placements: [TILES_MAX]Tile = undefined;
+    const proposed = placements[0..layout.len];
+    @memcpy(proposed, layout);
+    proposed[index] = candidate;
+    reserve(&occupied, candidate);
+    for (layout, 0..) |tile, slot| {
+        if (slot == index or intersects(candidate, tile)) continue;
+        reserve(&occupied, tile);
+    }
+    for (layout, 0..) |tile, slot| {
+        if (slot == index or !intersects(candidate, tile)) continue;
+        const replacement = nearest_fit(grid, &occupied, tile) orelse return;
+        proposed[slot] = replacement;
+        reserve(&occupied, replacement);
+    }
+    @memcpy(layout, proposed);
+}
+
+fn nearest_fit(grid: Grid, occupied: *const Occupancy, tile: Tile) ?Tile {
+    var distance: u32 = TRACKS_MAX * 2;
+    var best: ?Tile = null;
+    for (0..grid.rows - tile.rows + 1) |row| {
+        for (0..grid.columns - tile.columns + 1) |column| {
+            const candidate: Tile = .{
+                .row = @intCast(row),
+                .column = @intCast(column),
+                .rows = tile.rows,
+                .columns = tile.columns,
+            };
+            const travel = @as(u32, @max(candidate.row, tile.row) - @min(candidate.row, tile.row)) +
+                @max(candidate.column, tile.column) - @min(candidate.column, tile.column);
+            if (travel >= distance or !vacant(occupied, candidate)) continue;
+            best = candidate;
+            distance = travel;
+        }
+    }
+    return best;
+}
+
+fn reserve(occupied: *Occupancy, tile: Tile) void {
+    const mask = column_mask(tile);
+    for (occupied[tile.row..][0..tile.rows]) |*row| row.* |= mask;
+}
+
+fn vacant(occupied: *const Occupancy, tile: Tile) bool {
+    const mask = column_mask(tile);
+    for (occupied[tile.row..][0..tile.rows]) |row| if (row & mask != 0) return false;
+    return true;
+}
+
+fn column_mask(tile: Tile) u16 {
+    const ones = (@as(u32, 1) << @as(u5, @intCast(tile.columns))) - 1;
+    return @intCast(ones << @as(u5, @intCast(tile.column)));
+}
+
+fn intersects(a: Tile, b: Tile) bool {
+    return overlap(a.column, a.columns, b.column, b.columns) and
+        overlap(a.row, a.rows, b.row, b.rows);
 }
 
 fn overlap(a: u8, a_span: u8, b: u8, b_span: u8) bool {
