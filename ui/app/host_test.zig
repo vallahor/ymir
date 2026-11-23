@@ -304,10 +304,9 @@ test "app: a real host: two clients for two folders; the second folder is regist
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{ "--text", "ok" });
     var path_buffer: [256]u8 = undefined;
-    const other_git = try std.mem.print(&path_buffer, "{s}/q/.git", .{fixture.root()});
-    try std.Io.Dir.cwd().createDirPath(io, other_git);
+    const other_folder = try std.mem.print(&path_buffer, "{s}/q", .{fixture.root()});
+    try ymir_client.fixture.init_project(gpa, io, fixture.root(), other_folder);
     var folder_buffer: [256]u8 = undefined;
-    const other_folder = other_git[0 .. other_git.len - "/.git".len];
     const other = try ymir_client.discover.real_folder(io, other_folder, &folder_buffer);
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

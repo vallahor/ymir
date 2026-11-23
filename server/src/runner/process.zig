@@ -26,6 +26,7 @@ const provider_keys = @import("provider_keys.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
+const safe_root = @import("safe_root");
 const chatgpt_models = @import("chatgpt_models.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
@@ -995,7 +996,10 @@ pub fn run(
         claude_settings.sandbox_profile(profile, claude_own)
     else
         null;
+    const effects = safe_root.check_account_effect(init.environ_map);
+    const claude_refusal = if (effects) |_| null else |err| safe_root.describe(err);
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
+        .start_refusal = claude_refusal,
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .cwd = launch,
@@ -4766,16 +4770,31 @@ fn test_client_turn(refuse_pin: bool) !void {
     const gpa = testing.allocator;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    try tmp.dir.createDirPath(io, ".ymir/local");
-    try tmp.dir.createDir(io, "state", .default_dir);
-    try tmp.dir.createDir(io, "home", .default_dir);
-    const path = try arena.printSentinel("{s}/state/ymir.db", .{root}, 0);
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("runner test: {s}: {t}", .{ root, err });
+    const fixture_dir = try std.Io.Dir.openDirAbsolute(io, root, .{});
+    defer fixture_dir.close(io);
+    const home = try arena.print("{s}/home", .{root});
+    const state = try arena.print("{s}/state", .{root});
+    const project_state = try arena.print("{s}/.ymir/local", .{root});
+    const socket = try arena.print("{s}/state/run/host", .{root});
+    const temp = try arena.print("{s}/tmp", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{
+        .root = root,
+        .project = root,
+        .paths = &.{ home, state, socket, project_state, temp },
+    });
+    try fixture_dir.createDirPath(io, ".ymir/local");
+    for ([_][]const u8{ "state", "home", "tmp" }) |name| {
+        try fixture_dir.createDir(io, name, .default_dir);
+    }
+    const path = try arena.printSentinel("{s}/ymir.db", .{state}, 0);
     var refusal: store.Refusal = .{};
     {
         // A hosted project has project.db before the runner starts.
@@ -4812,16 +4831,19 @@ fn test_client_turn(refuse_pin: bool) !void {
     var url: [64]u8 = undefined;
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
-    const home = try std.fs.path.join(arena, &.{ root, "home" });
     try env.put("HOME", home);
     try env.put("USERPROFILE", home);
     try env.put("LOCALAPPDATA", home);
     try env.put("PATH", "/usr/bin:/bin");
-    try env.put("YMIR_STATE_DIR", try std.fs.path.join(arena, &.{ root, "state" }));
+    try env.put("YMIR_STATE_DIR", state);
+    try env.put("TMPDIR", temp);
+    var pid_buffer: [24]u8 = undefined;
+    const pid = try std.mem.print(&pid_buffer, "{d}", .{std.c.getpid()});
+    try env.put(@import("../platform/lifeline.zig").HARNESS_ENV, pid);
     try env.put("YMIR_MODEL", "fake/m");
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
     try env.put("YMIR_TRUST_ROOTS", root);
-    const diagnostics = try tmp.dir.createFile(io, "runner.stderr", .{});
+    const diagnostics = try fixture_dir.createFile(io, "runner.stderr", .{});
     defer diagnostics.close(io);
     var child = try std.process.spawn(io, .{
         .argv = &.{
@@ -4900,7 +4922,7 @@ fn test_client_turn(refuse_pin: bool) !void {
     var client = try sqlite.Db.open(path, .read_only);
     defer client.close();
     try testing.expectEqual(4, try client.user_version());
-    const log_text = try tmp.dir.readFileAlloc(io, "runner.stderr", arena, .limited(64 * 1024));
+    const log_text = try fixture_dir.readFileAlloc(io, "runner.stderr", arena, .limited(64 << 10));
     var clock: SystemClock = .init(io);
     var kv: PinKv = .{ .db = client, .clock = clock.clock() };
     const pins = kv.store();
@@ -4931,7 +4953,10 @@ fn test_client_turn(refuse_pin: bool) !void {
     defer row.finalize();
     try testing.expect(try row.step());
     try testing.expectEqualStrings("ochre", row.column_text(0));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "state/server.db", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture_dir.access(io, "state/server.db", .{}),
+    );
 }
 
 // Case 35: the live coordination checks its own arguments. A canned reply cannot prove these.

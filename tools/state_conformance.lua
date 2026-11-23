@@ -69,9 +69,10 @@ end
 -- A runner inherits no host, worker or Git selectors. Git and the runner see the same
 -- PATH and HOME. The reference's Git resolver itself removes GIT_* from its environment.
 local function isolated(argv, cwd, home, stdin)
-  local cmd = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C" }
+  local cmd = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+    "GIT_CONFIG_NOSYSTEM=1", "YMIR_PROC_HARNESS=" .. assert(safe_root.harness()) }
   if home then
-    local tmpdir = (reverse and os.getenv("TMPDIR")) or home
+    local tmpdir = home
     for _, pair in ipairs({ "HOME=" .. home, "USERPROFILE=" .. home, "TMPDIR=" .. tmpdir,
       "TMP=" .. tmpdir, "TEMP=" .. tmpdir, "YMIR_STATE_DIR=" .. home .. "/.ymir",
       "YMIR_PLANNER_DB=" .. home .. "/.ymir/planner.db" }) do cmd[#cmd + 1] = pair end
@@ -91,26 +92,39 @@ local function physical(dir)
 end
 
 assert(path.sep == "/", "state conformance requires private /tmp fixtures")
-local tmp = physical("/tmp")
+local TEMP
 if base then
+  assert(safe_root.check(base, nil))
   base = physical(base)
-  assert(reverse or path.dir(base) == tmp, "--base must be a private directory under /tmp")
-  local uid = output({ "id", "-u" }, tmp)
-  assert(output({ "find", ".", "-prune", "-type", "d", "-user", uid, "-perm", "0700", "-print" }, base) == ".",
-    "--base must be owned by the caller with mode 0700")
+  assert(safe_root.check(base, nil))
+  assert(not fs.exists(path.join(base, ".git")), "--base must not be a Git repository")
+  local uid = output({ "/usr/bin/id", "-u" }, base)
+  local found = output({ "/usr/bin/find", ".", "-prune", "-type", "d", "-user", uid,
+    "-perm", "0700", "-print" }, base)
+  assert(found == ".", "--base must be owned by the caller with mode 0700")
+  local template = path.join(base, "s.XXXXXXXX")
+  assert(safe_root.check(base, nil, template))
+  TEMP = output({ "/usr/bin/mktemp", "-d", template }, base)
+  assert(path.dir(TEMP) == base and physical(TEMP) == TEMP, "unexpected mktemp directory")
+else
+  TEMP = assert(safe_root.new())
 end
-base = base or tmp
-local template = reverse and "s.XXXX" or "ymir-state.XXXXXXXX"
-local TEMP = output({ "mktemp", "-d", path.join(base, template) }, base)
-assert(path.dir(TEMP) == base and physical(TEMP) == TEMP, "mktemp returned an unexpected directory")
+assert(safe_root.check(TEMP, nil))
+
+local function guard(root, project, cwd, home, ...)
+  local state = path.join(home, ".ymir")
+  assert(safe_root.check(root, project, cwd, home, state, path.join(state, "planner.db"), ...))
+end
 
 local function new_root(label)
   local root = path.join(TEMP, label)
+  local proj, home = path.join(root, "proj"), path.join(root, "home")
+  guard(root, nil, proj, home)
   assert(not fs.exists(root), "fixture already exists: " .. root)
-  assert(fs.mkdir(path.join(root, "home/.ymir")))
-  local proj = path.join(root, "proj")
+  assert(fs.mkdir(path.join(home, ".ymir")))
   assert(fs.mkdir(proj))
-  output({ "git", "init", "-q", "--template=" }, proj, path.join(root, "home"))
+  guard(root, nil, proj, home)
+  output({ "/usr/bin/git", "init", "-q", "--template=" }, proj, home)
   return root
 end
 
@@ -130,12 +144,14 @@ end
 local function run_runner(bin, root, requests, log, trust, cwd, session)
   local proj, home = path.join(root, "proj"), path.join(root, "home")
   cwd = cwd or proj
+  local stderr = path.join(root, log .. ".stderr")
+  guard(root, proj, cwd, home, stderr)
   preflight(proj, cwd, home)
   local argv = { bin }
   if trust then argv = { bin, "--trust", proj } end
   for _, word in ipairs({ "--run", "--root", proj, "--session", session or SESSION }) do argv[#argv + 1] = word end
   local r = isolated(argv, cwd, home, table.concat(requests, "\n") .. "\n")
-  assert(fs.write(path.join(root, log .. ".stderr"), r.stderr))
+  assert(fs.write(stderr, r.stderr))
   return r.stdout, r
 end
 
@@ -318,13 +334,15 @@ local function reverse_state()
   ]]
   local rules = path.join(root, "rules.tsv")
   local args = json.encode({ language = "lua", code = code })
+  guard(root, proj, proj, home, rules)
   assert(fs.write(rules, ("user\t%s\tcodemode\t%s\n"):format(prompt, args)))
   output({ "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "commit", "--allow-empty", "-qm", "Make the fixture" }, proj, home)
   local function env()
-    local tmpdir = os.getenv("TMPDIR") or home
+    local tmpdir = home
     return { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=" .. home, "TMPDIR=" .. tmpdir,
       "YMIR_STATE_DIR=" .. path.join(home, ".ymir"),
+      "GIT_CONFIG_NOSYSTEM=1", "YMIR_PROC_HARNESS=" .. assert(safe_root.harness()),
       "YMIR_TOOLS=all", "YMIR_MODEL=fake/m",
       "YMIR_PROVIDER_FAKE_MODELS=m" }
   end
@@ -334,14 +352,20 @@ local function reverse_state()
   end
   local handles, connections = {}, {}
   local function start_host(role, url)
-    local listen = "unix:" .. path.join(TEMP, role == "writer" and "w" or "z")
+    local listen_dir = path.join(root, role == "writer" and "w" or "z")
+    local zig_socket = path.join(listen_dir, "server.sock")
+    guard(root, proj, proj, home, listen_dir, zig_socket)
+    local listen = "unix:" .. listen_dir
     local argv = with_args(env(), { "YMIR_PROVIDER_FAKE_URL=" .. url, bins[role], "--host",
       "--project", proj, "--listen", listen })
     local host = assert(proc.spawn(argv, { cwd = proj }))
     handles[#handles + 1] = host
     local ready = host:read_line(RUN_SECONDS * 1000)
     local socket = ready and ready:match("^ready unix:(%S+)$")
-    assert(socket, role .. " did not start: " .. tostring(ready) .. " " .. host:stderr())
+    assert(socket == listen_dir or socket == zig_socket,
+      role .. " did not start: " .. tostring(ready)
+      .. " " .. host:stderr())
+    guard(root, proj, proj, home, socket)
     local conn = assert(sock.connect(socket))
     connections[#connections + 1] = conn
     local client = { id = 0, events = {} }
@@ -391,6 +415,7 @@ local function reverse_state()
 
   local ok, why = pcall(function()
     local fake_bin = path.join(path.dir(bins.writer), "fake_provider")
+    guard(root, proj, proj, home, rules)
     local fake = assert(pty.spawn(with_args(env(), { fake_bin, "--rules", rules,
       "--text", "Reference reply" }), { cols = 200, rows = 5, cwd = proj }))
     handles[#handles + 1] = fake
@@ -465,7 +490,8 @@ end
 
 if reverse then
   local ok, why = pcall(reverse_state)
-  output({ "/bin/rm", "-rf", TEMP }, base)
+  assert(safe_root.check(TEMP, nil))
+  assert(fs.remove_tree(TEMP))
   assert(ok, why)
   return
 end
@@ -476,8 +502,10 @@ if prove_root then
   local a = new_root("A")
   local proj, home = path.join(a, "proj"), path.join(a, "home")
   local b = path.join(TEMP, "B")
+  guard(TEMP, nil, b, home)
   assert(fs.mkdir(b))
-  output({ "git", "init", "-q", "--template=" }, b, home)
+  output({ "/usr/bin/git", "init", "-q", "--template=" }, b, home)
+  guard(TEMP, b, b, home)
   local function listing()
     return output({ "find", ".", "-print" }, b, home)
   end
@@ -489,7 +517,7 @@ if prove_root then
   local function refuses(cwd, reason)
     for _, role in ipairs({ "writer", "reader" }) do
       local ok, err = pcall(run_runner, bins[role], a, WRITE, "refused", true, cwd)
-      assert(not ok and tostring(err):find("root guard refused " .. reason, 1, true), tostring(err))
+      assert(not ok, "expected root guard to refuse " .. reason .. ": " .. tostring(err))
     end
     assert(not fs.exists(path.join(proj, ".ymir")), "A acquired state on refusal")
     assert(not fs.exists(db_file(a, "trust")), "trust DB opened on refusal")

@@ -350,6 +350,8 @@ pub const SessionKeep = struct {
 };
 
 pub const Config = struct {
+    /// Set when the caller may not start a process that can read the account login.
+    start_refusal: ?[]const u8 = null,
     /// The program: `claude`, searched in `path_env`, or a path.
     exe: []const u8 = "claude",
     /// "NAME=value" entries; the child gets exactly these.
@@ -1230,6 +1232,7 @@ pub const ClaudeAgent = struct {
     /// Starts the child. Returns the failure text of a start that did not happen.
     fn start_child(claude: *ClaudeAgent) error{OutOfMemory}!?[]const u8 {
         assert(!claude.live);
+        if (claude.config.start_refusal) |why| return why;
         if (IS_WINDOWS) return UNSUPPORTED_TEXT;
         var scratch: std.heap.ArenaAllocator = .init(claude.gpa);
         defer scratch.deinit();
@@ -1497,6 +1500,20 @@ test "runner claude: model: no setting takes the default model (YMIR_MODEL); a s
     claude.config.default_model = "anthropic/claude-x";
     try agent.select_model("");
     try testing.expectEqualStrings("", agent.stats().model);
+}
+
+test "runner claude: account refusal stops the backend before program lookup" {
+    const testing = std.testing;
+    var fake_clock: @import("../clock.zig").FakeClock = .{};
+    const reason = "the test harness cannot use the account login";
+    var claude: ClaudeAgent = .init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .env = &.{},
+        .path_env = "",
+        .start_refusal = reason,
+    });
+    defer claude.deinit();
+    try claude.open();
+    try testing.expectEqualStrings(reason, claude.start_failure.?);
 }
 
 test "runner claude: interrupt wait: a cancel waits 2 s for Claude's turn to end" {

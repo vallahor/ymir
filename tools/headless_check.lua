@@ -8,7 +8,7 @@
 -- script runs as `GUI --headless SCRIPT` with a clean environment (`env -i`), a private HOME and
 -- state folder under a short root in /tmp, its own working folder (shots go there), a timeout and
 -- a low priority (`nice`), at most JOBS_MAX at once. The run makes its root (it must not exist
--- yet) and deletes only its validated root. Real mode requires mktemp in /tmp and refuses
+-- yet) and deletes only its validated root. Real mode uses a fresh root in /tmp and refuses
 -- YMIR_HEADLESS_ROOT. A fixture run can name a new direct child of /tmp with that variable.
 --
 -- YMIR_VIEW_COMPARE=1 compares retained views with immediate output and reports totals.
@@ -51,7 +51,8 @@ if not fs.exists(gui) then
   os.exit(2)
 end
 
-local FOLDER = absolute("ui/gui/testdata/headless")
+local TOOLS_DIR = path.dir(absolute(arg[0]))
+local FOLDER = path.join(path.dir(TOOLS_DIR), "ui/gui/testdata/headless")
 local JOBS_MAX = 4
 local TIMEOUT_S = 180
 local TAIL_LINES = 8
@@ -63,7 +64,7 @@ local REAL = env.get("YMIR_HEADLESS_REAL") == "1"
 local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
 -- The fixture builders (`tools/headless_fixture.lua`): a script with one starts in its
 -- BASE/launch with `--fixture BASE/fixture.jsonl`.
-local FIXTURES = absolute("tools/headless_fixture.lua")
+local FIXTURES = path.join(TOOLS_DIR, "headless_fixture.lua")
 local FIXTURE_TIMEOUT_S = 120
 
 local passed, failed, skipped = 0, 0, 0
@@ -122,8 +123,7 @@ local function real_args(file)
   return args
 end
 
-local PATH = REAL and "/usr/bin:/bin" or env.get("PATH") or "/usr/bin:/bin"
-local TEMPLATE = "/tmp/yh.XXXXXXXX"
+local PATH = "/usr/bin:/bin"
 -- Set root only after exclusive creation and the first ownership check.
 local root, root_id, temp, uid, system
 
@@ -167,35 +167,37 @@ local function private_id(dir)
 end
 
 local function check_root()
+  assert(safe_root.check(root, nil))
   assert(private_id(root) == root_id, "refuse changed headless root: " .. root)
 end
 
 local function make_root()
   local wanted = env.get("YMIR_HEADLESS_ROOT")
   if REAL and wanted ~= nil then
-    error("refuse YMIR_HEADLESS_ROOT in real mode: " .. wanted .. "; unset it to use mktemp")
+    error("refuse YMIR_HEADLESS_ROOT in real mode: " .. wanted .. "; unset it to use a fresh root")
   end
-  local scratch = env.get("YMIR_SCRATCH")
-  if REAL then
-    outside_checkout(fs.cwd())
-    if scratch then outside_checkout(physical(scratch)) end
+  if wanted == nil then
+    local made = assert(safe_root.new())
+    temp = path.dir(made)
+    uid = system_line({ "/usr/bin/id", "-u" })
+    system = system_line({ "/usr/bin/uname", "-s" })
+    root_id = private_id(made)
+    root = made
+    if REAL then print("private root: " .. root) end
+    return
   end
   temp = physical("/tmp")
   assert(temp == "/tmp" or temp == "/private/tmp", "refuse redirected /tmp: " .. temp)
-  outside_checkout(temp)
-  local name
-  if wanted ~= nil then
-    -- A fixture override can name a new direct child only, not a symlink or an existing tree.
-    name = wanted:match("^/tmp/([%w_.-]+)$") or wanted:match("^/private/tmp/([%w_.-]+)$")
-    assert(name and name ~= "." and name ~= ".." and physical(path.dir(wanted)) == temp,
-      "refuse YMIR_HEADLESS_ROOT: " .. wanted)
-    local r = proc.run({ "/bin/mkdir", "-m", "700", path.join(temp, name) }, { timeout = 10 })
-    assert(r.ok, "refuse existing or unavailable root: " .. wanted)
-  else
-    local made = line_of(proc.run({ "/usr/bin/mktemp", "-d", TEMPLATE }, { timeout = 10 }))
-    name = assert(made:match("^/tmp/(yh%.%w%w%w%w%w%w%w%w)$"), "unexpected mktemp path")
-  end
+  -- A fixture override must name a new direct child, never an existing tree.
+  local name = wanted:match("^/tmp/([%w_.-]+)$")
+    or wanted:match("^/private/tmp/([%w_.-]+)$")
+  assert(name and name ~= "." and name ~= ".." and physical(path.dir(wanted)) == temp,
+    "refuse YMIR_HEADLESS_ROOT: " .. wanted)
   local made = path.join(temp, name)
+  assert(safe_root.check(made, nil))
+  local r = proc.run({ "/bin/mkdir", "-m", "700", made }, { timeout = 10 })
+  assert(r.ok, "refuse existing or unavailable root: " .. wanted)
+  assert(safe_root.check(made, nil))
   uid = system_line({ "/usr/bin/id", "-u" })
   system = system_line({ "/usr/bin/uname", "-s" })
   root_id = private_id(made)
@@ -211,9 +213,10 @@ local function checked_dir(dir)
 end
 
 local function child_dir(parent, name)
-  if parent == root then check_root() else checked_dir(parent) end
   assert(name:match("^[%w_-]+$"), "invalid directory name")
   local dir = path.join(parent, name)
+  assert(safe_root.check(root, nil, dir))
+  if parent == root then check_root() else checked_dir(parent) end
   local r = proc.run({ "/bin/mkdir", "-m", "700", dir }, { timeout = 10 })
   assert(r.ok, "refuse existing or unavailable directory: " .. dir)
   return checked_dir(dir)
@@ -235,7 +238,8 @@ end
 -- A clean environment: only these variables.
 local function clean(argv, vars)
   local out = { "/usr/bin/env", "-i", "PATH=" .. PATH }
-  if REAL then out[#out + 1] = "GIT_CONFIG_NOSYSTEM=1" end
+  out[#out + 1] = "GIT_CONFIG_NOSYSTEM=1"
+  out[#out + 1] = "YMIR_PROC_HARNESS=" .. assert(safe_root.harness())
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
     "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_VIEW_COMPARE" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
@@ -282,9 +286,30 @@ end
 -- One script's private root: HOME, state, TMPDIR and the working folder.
 local function vars_of(index)
   local base = child_dir(root, tostring(index))
-  local vars = { HOME = child_dir(base, "home"), YMIR_STATE_DIR = child_dir(base, "state"),
-    TMPDIR = child_dir(base, "tmp") .. "/" }
+  local vars = { root = base, HOME = child_dir(base, "home"),
+    YMIR_STATE_DIR = child_dir(base, "state"),
+    TMPDIR = child_dir(base, "tmp") }
   return vars, child_dir(base, "work")
+end
+
+local function guard(project, cwd, vars, ...)
+  local socket = path.join(vars.YMIR_STATE_DIR, "run", "host", "server.sock")
+  assert(safe_root.check(vars.root, project, cwd, vars.HOME, vars.YMIR_STATE_DIR,
+    vars.TMPDIR, socket, ...))
+end
+
+local function init_project(project, vars)
+  guard(nil, project, vars)
+  local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+    { cwd = project, timeout = 10 })
+  assert(init.ok, "git init: " .. tostring(init.stderr))
+  guard(project, project, vars)
+  checked_dir(path.join(project, ".git"))
+  local identity = line_of(proc.run(clean({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars),
+    { cwd = project, timeout = 10 }))
+  assert(identity == project, "refuse project identity: " .. identity .. " != " .. project)
+  print("private project: " .. identity)
+  return project
 end
 
 -- The scripts that have a fixture builder.
@@ -294,6 +319,7 @@ local function fixture_names()
     os.exit(2)
   end
   local vars, work = vars_of(0)
+  init_project(work, vars)
   local r = proc.run(clean({ SERVER, "script", FIXTURES, "--list" }, vars),
     { timeout = FIXTURE_TIMEOUT_S, cwd = work })
   if not r.ok then
@@ -308,20 +334,24 @@ end
 
 -- Builds the job's fixture in its BASE: the app starts in BASE/launch with the fixture and the
 -- builder's arguments. Nil and why when the builder failed.
-local function build_fixture(job, index, vars)
-  local base = path.join(root, tostring(index))
-  local r = proc.run(clean({ SERVER, "script", FIXTURES, job.name, checked_dir(base) }, vars),
-    { timeout = FIXTURE_TIMEOUT_S, cwd = base })
+local function build_fixture(job, index, vars, work)
+  local base = child_dir(path.join(root, tostring(index)), "fixture")
+  guard(work, work, vars, base)
+  local r = proc.run(clean({ SERVER, "script", FIXTURES, job.name, base }, vars),
+    { timeout = FIXTURE_TIMEOUT_S, cwd = work })
   if not r.ok then
     return nil, "fixture: " .. tostring(r.error) .. "\n" .. tail_of({}, r.stderr)
   end
   job.fixture = path.join(base, "fixture.jsonl")
   job.fixture_args = {}
   for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
-  job.project = checked_dir(path.join(base, "launch"))
+  local launch = path.join(base, "launch")
+  guard(nil, launch, vars, job.fixture)
+  job.project = init_project(checked_dir(launch), vars)
   return job.project
 end
 
+local handles = {}
 local function start(job, index, vars, work)
   if VIEW_COMPARE then vars.YMIR_VIEW_COMPARE = "1" end
   local argv = { "nice", "-n", "10", gui, "--headless", job.file }
@@ -332,12 +362,15 @@ local function start(job, index, vars, work)
   end
   if job.name == "real_continue" then argv[#argv + 1] = "-c" end
   if job.project then argv[#argv + 1] = job.project end
+  local paths = { job.fixture }
+  guard(job.project or work, work, vars, table.unpack(paths))
   local handle, err = proc.spawn(clean(argv, vars), { cwd = work })
   if not handle then
     failed = failed + 1
     print("FAIL " .. job.name .. ": did not start: " .. tostring(err))
     return false
   end
+  handles[#handles + 1] = handle
   job.handle, job.lines, job.started = handle, {}, time.clock()
   return true
 end
@@ -372,7 +405,6 @@ local function poll(job)
   return false
 end
 
-local handles = {}
 local function spawn_ready(argv, cwd, pattern, what)
   local h = assert(proc.spawn(argv, { cwd = cwd }))
   handles[#handles + 1] = h
@@ -384,9 +416,10 @@ end
 
 -- Give the startup check three real transcripts on one host. Each second user turn has a
 -- different marker: matching a shared first turn or a sidebar title cannot pass the check.
-local function continue_setup(vars, work, project, other)
+local function continue_setup(vars, work, project, other, socket)
   local file = path.join(work, "startup.txt")
   local function launch(folder, flags, script, code)
+    guard(folder, work, vars, socket, file)
     assert(fs.write(file, script))
     local argv = { "nice", "-n", "10", gui, "--headless", file }
     for _, flag in ipairs(flags) do argv[#argv + 1] = flag end
@@ -415,29 +448,35 @@ end
 
 -- The host takes the closest .git entry. Git must identify this exact directory as its
 -- working tree, and the marker itself must be a local directory, not a worktree pointer.
-local function real_project(base, name, vars)
-  local project = child_dir(base, name)
-  local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
-    { cwd = project, timeout = 10 })
-  assert(init.ok, "git init: " .. tostring(init.stderr))
-  checked_dir(path.join(project, ".git"))
-  local identity = line_of(proc.run(clean({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars),
-    { cwd = project, timeout = 10 }))
-  assert(identity == project, "refuse project identity: " .. identity .. " != " .. project)
-  print("private project: " .. identity)
-  return project
-end
 
 -- The real host and the fake provider for one script; they stop with the script.
 local function real_setup(job, index)
   local vars, work = vars_of(index)
   local base = path.dir(work)
-  local project = real_project(base, "proj", vars)
+  local project = init_project(child_dir(base, "proj"), vars)
   local other
-  if job.name == "real_continue" then other = real_project(base, "other", vars) end
+  if job.name == "real_continue" then
+    other = init_project(child_dir(base, "other"), vars)
+  end
   local listen = child_dir(child_dir(vars.YMIR_STATE_DIR, "run"), "host")
+  local expected_socket = path.join(listen, "server.sock")
   local argv = { SERVER, "fake-provider" }
-  for _, a in ipairs(job.real) do argv[#argv + 1] = a end
+  local rules
+  assert(#job.real % 2 == 0, "expected fake-provider flag/value pairs")
+  for i = 1, #job.real, 2 do
+    local flag, value = job.real[i], job.real[i + 1]
+    if flag == "--rules" and value == "testdata/headless/real_approval.rules" then
+      rules = path.join(work, "provider.rules")
+      guard(project, work, vars, rules)
+      assert(fs.write(rules, assert(fs.read(path.join(FOLDER, "real_approval.rules")))))
+      value = rules
+    else
+      assert(flag == "--text", "unsupported headless fake-provider flag: " .. flag)
+    end
+    argv[#argv + 1], argv[#argv + 2] = flag, value
+  end
+  local paths = { rules }
+  guard(project, work, vars, table.unpack(paths))
   local fake, url =
     spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
   local digits = url:match("^http://127%.0%.0%.1:(%d+)/v1$")
@@ -451,9 +490,11 @@ local function real_setup(job, index)
     host_argv[#host_argv + 1] = "--project"
     host_argv[#host_argv + 1] = other
   end
+  guard(project, work, vars, expected_socket)
+  if other then guard(other, work, vars, expected_socket) end
   local host, socket = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
-  assert(socket == path.join(listen, "server.sock"), "refuse unexpected host socket: " .. socket)
-  if other then continue_setup(vars, work, project, other) end
+  assert(socket == expected_socket, "refuse unexpected host socket: " .. socket)
+  if other then continue_setup(vars, work, project, other, socket) end
   job.project = project
   return vars, work, { fake, host }
 end
@@ -503,8 +544,11 @@ local function body()
       else
         vars, work = vars_of(next_index)
         if job.has_fixture then
-          local launch, why_not = build_fixture(job, next_index, vars)
+          init_project(work, vars)
+          local launch, why_not = build_fixture(job, next_index, vars, work)
           ready, why, work = launch ~= nil, why_not, launch or work
+        else
+          init_project(work, vars)
         end
       end
       job.extra = extra

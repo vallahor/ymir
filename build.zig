@@ -129,7 +129,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    for (modules) |module| module.addImport("state_paths", state_paths);
+    const safe_root = b.createModule(.{
+        .root_source_file = b.path("shared/safe_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "state_paths", .module = state_paths }},
+    });
+    for (modules) |module| {
+        module.addImport("state_paths", state_paths);
+        module.addImport("safe_root", safe_root);
+    }
     const sqlite = b.createModule(.{
         .root_source_file = b.path("shared/sqlite.zig"),
         .target = target,
@@ -203,6 +213,8 @@ pub fn build(b: *std.Build) void {
     const server_tests = b.addTest(.{ .root_module = server_test, .filters = test_filters });
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&b.addRunArtifact(server_tests).step);
+    const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
 
     // The project scripts run on the binary just built, from the repository root, on every OS.
     const conformance = script_step(b, exe, "tools/conformance.lua");
@@ -293,6 +305,7 @@ pub fn build(b: *std.Build) void {
         server,
         state_db,
         state_paths,
+        safe_root,
     );
 }
 
@@ -312,6 +325,7 @@ fn add_ui(
     server: *std.Build.Module,
     state_db: *std.Build.Module,
     state_paths: *std.Build.Module,
+    safe_root: *std.Build.Module,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -339,6 +353,8 @@ fn add_ui(
         .target = target,
         .optimize = optimize,
     });
+    client.addImport("safe_root", safe_root);
+    client_test.addImport("safe_root", safe_root);
     const client_fixture_options = b.addOptions();
     client_fixture_options.addOptionPath("ymir_server", server_exe.getEmittedBin());
     const client_no_fixture_options = b.addOptions();

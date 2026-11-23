@@ -19,9 +19,8 @@ local function absolute(p)
 end
 gui = absolute(gui)
 local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
-local CHECK = "tools/headless_check.lua"
+local CHECK = absolute("tools/headless_check.lua")
 local CHECK_TIMEOUT_S = 300
-local DIR_TRIES_MAX = 16
 local SENTINEL = "a file of another owner: the check must leave it as it is\n"
 
 local passed, failed = 0, 0
@@ -35,10 +34,20 @@ local function report(name, why)
   end
 end
 
--- The check on SCRIPT, with env added to this script's environment.
+-- The check on SCRIPT, with a fresh cwd and a small explicit environment.
 local function check(script, vars)
-  return proc.run({ SERVER, "script", CHECK, gui, script },
-    { timeout = CHECK_TIMEOUT_S, env = vars or {} })
+  vars = vars or {}
+  local root = assert(safe_root.new())
+  local state = path.join(root, "state")
+  assert(safe_root.check(root, nil, root, state))
+  vars.YMIR_SERVER = vars.YMIR_SERVER or SERVER
+  local argv = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "HOME=" .. root,
+    "TMPDIR=" .. root, "YMIR_STATE_DIR=" .. state }
+  for name, value in pairs(vars) do argv[#argv + 1] = name .. "=" .. value end
+  for _, value in ipairs({ SERVER, "script", CHECK, gui, script }) do argv[#argv + 1] = value end
+  local r = proc.run(argv, { cwd = root, timeout = CHECK_TIMEOUT_S })
+  assert(fs.remove_tree(root))
+  return r
 end
 
 -- True when a line of the text is exactly `line`.
@@ -49,20 +58,11 @@ local function has_line(text, line)
   return false
 end
 
--- A new folder of this test in /tmp: `mkdir` without -p fails on a folder that exists.
-local function make_dir()
-  math.randomseed(math.floor(time.now() * 1000000) % 1000000007, math.floor(time.clock() * 1000000))
-  for _ = 1, DIR_TRIES_MAX do
-    local candidate = ("/tmp/yht-%d"):format(math.random(1, 999999999))
-    if proc.run({ "mkdir", "-m", "700", candidate }, { timeout = 10 }).ok then return candidate end
-  end
-  error(("no new folder in /tmp after %d tries"):format(DIR_TRIES_MAX))
-end
-
 -- (1) A root that exists is not the check's: the check fails and the root's files stay.
 local function existing_root()
   local name = "an existing YMIR_HEADLESS_ROOT fails and keeps its files"
-  local dir = make_dir()
+  local dir = assert(safe_root.new())
+  assert(safe_root.check(dir, nil))
   local sentinel = path.join(dir, "sentinel")
   local ok, why = pcall(function()
     assert(fs.write(sentinel, SENTINEL))
@@ -83,7 +83,7 @@ end
 local function suite_paths()
   local forms = {
     "fixture_sessions",
-    "./ui/gui/testdata/headless/../headless/fixture_sessions.txt",
+    path.join(fs.cwd(), "./ui/gui/testdata/headless/../headless/fixture_sessions.txt"),
   }
   for _, form in ipairs(forms) do
     local r = check(form)
@@ -103,21 +103,24 @@ if not fs.exists(gui) then
 end
 -- Exercise the same entry point as `zig build headless`, not a copy of its path predicate.
 -- A missing server path also makes an accidental successful host launch impossible.
-local function refuse_checkout()
-  local candidate = path.join(fs.cwd(), "must-not-create-headless-root")
+local function refuse_real_override()
+  local root = assert(safe_root.new())
+  local candidate = path.join(root, "must-not-create-headless-root")
+  assert(safe_root.check(root, nil, candidate))
   assert(not fs.exists(candidate), "test candidate already exists")
   local r = check("real_continue", { YMIR_HEADLESS_REAL = "1", YMIR_HEADLESS_ROOT = candidate,
     YMIR_SERVER = path.join(candidate, "no-server") })
   local refusal = "refuse YMIR_HEADLESS_ROOT in real mode: " .. candidate ..
-    "; unset it to use mktemp"
+    "; unset it to use a fresh root"
   assert(r.exit == 1 and r.stdout:find(refusal, 1, true), "missing root refusal: " .. r.stdout)
   assert(has_line(r.stdout, "headless: 0 passed, 1 failed, 0 skipped"))
   assert(not fs.exists(candidate), "refused path was created")
+  assert(fs.remove_tree(root))
   print(refusal)
-  report("checkout root refused before setup", nil)
+  report("real root override refused before setup", nil)
 end
 
-refuse_checkout()
+refuse_real_override()
 if arg[2] ~= "--refusal-only" then
   existing_root()
   suite_paths()

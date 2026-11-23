@@ -46,7 +46,7 @@ end
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
 
 local function absolute(p)
-  if p:sub(1, 1) == "/" or p:find("^%a:") then return p end
+  if p:sub(1, 1) == "/" then return p end
   return path.join(fs.cwd(), p)
 end
 
@@ -152,11 +152,13 @@ if path.sep == "\\" then
   os.exit(1)
 end
 
--- The short root: the host socket path has about 100 bytes at most. Its real path, because /tmp is a link on macOS.
-local temp = proc.run({ "mktemp", "-d", "/tmp/ycp.XXXXXX" }, { timeout = 10 })
-assert(temp.ok, "cannot create a private parity root: " .. tostring(temp.stderr))
-local base = assert(temp.stdout:match("^(/tmp/ycp%.%w+)%s*$"))
-local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s+$", "")
+-- A short root leaves room for the Unix socket path.
+if out_dir then
+  assert(safe_root.check(out_dir, nil))
+  assert(not fs.exists(path.join(out_dir, ".git")), "refuse output in a Git repository")
+end
+local real_base = assert(safe_root.new())
+local base = path.join("/tmp", path.base(real_base))
 
 local function replace_plain(text, from, to)
   if from == "" then return text end
@@ -197,13 +199,14 @@ local function normal(text, roots)
   return table.concat(parts)
 end
 
-local function git(home, repo, ...)
+local function git(home, tmp, repo, ...)
   local date = "2000-01-01T00:00:00Z"
-  local argv = { "env", "-i", ENV_PATH, "HOME=" .. home, "GIT_AUTHOR_DATE=" .. date,
+  local argv = { "/usr/bin/env", "-i", ENV_PATH, "GIT_CONFIG_NOSYSTEM=1",
+    "HOME=" .. home, "TMPDIR=" .. tmp, "GIT_AUTHOR_DATE=" .. date,
     "GIT_COMMITTER_DATE=" .. date, "git", "-C", repo, "-c", "user.name=ymir", "-c",
     "user.email=ymir@example.com", "-c", "commit.gpgsign=false" }
   for _, a in ipairs({ ... }) do argv[#argv + 1] = a end
-  local r = proc.run(argv, { timeout = 60 })
+  local r = proc.run(argv, { cwd = repo, timeout = 60 })
   assert(r.ok, "git " .. table.concat({ ... }, " ") .. ": " .. tostring(r.error) .. " " .. tostring(r.stderr))
 end
 
@@ -240,18 +243,26 @@ end
 -- One case on one binary in `dir`: { text, is_error } or nil and why it did not run.
 local function run_arm(bin, case, dir)
   local home, state, repo, tmp = path.join(dir, "h"), path.join(dir, "s"), path.join(dir, "r"), path.join(dir, "t")
+  local listen = path.join(dir, "l")
+  local zig_socket = path.join(listen, "server.sock")
+  local rules, log = path.join(dir, "rules.tsv"), path.join(dir, "provider.log")
+  local function guard(project, ...)
+    assert(safe_root.check(dir, project, repo, home, state, tmp, listen, zig_socket, ...))
+  end
+  guard(nil)
   for _, d in ipairs({ home, state, repo, tmp }) do assert(fs.mkdir(d)) end
   for name, text in pairs(tree) do
     local file = path.join(repo, name)
+    guard(nil, file)
     assert(fs.mkdir(path.dir(file)))
     assert(fs.write(file, text))
   end
-  git(home, repo, "init", "-q", "-b", "main")
-  git(home, repo, "add", "-A")
-  git(home, repo, "commit", "-q", "-m", "init")
+  guard(nil)
+  git(home, tmp, repo, "init", "-q", "--template=", "-b", "main")
+  guard(repo, rules, log)
+  git(home, tmp, repo, "add", "-A")
+  git(home, tmp, repo, "commit", "-q", "-m", "init")
 
-  local rules = path.join(dir, "rules.tsv")
-  local log = path.join(dir, "provider.log")
   assert(fs.write(rules, ("user\t%s\tcodemode\t%s\n"):format(PROMPT, json.encode({ language = "lua", code = case.code }))))
   local handles = {}
   local conn
@@ -261,18 +272,31 @@ local function run_arm(bin, case, dir)
   end
   local ok, result, why = pcall(function()
     -- The fake provider ends when its stdin closes: a terminal keeps it open.
-    local fake = assert(pty.spawn({ fake_bin, "--rules", rules, "--log", log, "--text", "done" },
-      { cols = 200, rows = 5, cwd = dir }))
+    local clean = { "/usr/bin/env", "-i", ENV_PATH, "GIT_CONFIG_NOSYSTEM=1",
+      "YMIR_PROC_HARNESS=" .. assert(safe_root.harness()),
+      "HOME=" .. home, "TMPDIR=" .. tmp, "YMIR_STATE_DIR=" .. state }
+    local function cmd(...)
+      local argv = { table.unpack(clean) }
+      for _, word in ipairs({ ... }) do argv[#argv + 1] = word end
+      return argv
+    end
+    guard(repo, rules, log)
+    local fake = assert(pty.spawn(cmd(fake_bin, "--rules", rules, "--log", log, "--text", "done"),
+      { cols = 200, rows = 5, cwd = repo }))
     handles[#handles + 1] = fake
     if not fake:wait_for("/v1", READY_MS) then return nil, "the fake provider did not start: " .. fake:screen() end
-    local url = fake:screen():match("http://127%.0%.0%.1:%d+/v1")
-    local host = assert(proc.spawn({ "env", "-i", ENV_PATH, "HOME=" .. home, "TMPDIR=" .. tmp .. "/",
-      "YMIR_PROVIDER_FAKE_URL=" .. url, "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
-      bin, "--host", "--listen", "unix:" .. path.join(dir, "l"), "--state", state }, { cwd = home }))
+    local url = assert(fake:screen():match("http://127%.0%.0%.1:%d+/v1"))
+    guard(repo)
+    local host = assert(proc.spawn(cmd("YMIR_PROVIDER_FAKE_URL=" .. url,
+      "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
+      bin, "--host", "--listen", "unix:" .. listen, "--state", state), { cwd = repo }))
     handles[#handles + 1] = host
     local ready = host:read_line(READY_MS)
     local socket = ready and ready:match("^ready unix:(%S+)$")
-    if not socket then return nil, "the host did not start: " .. tostring(ready) .. " " .. host:stderr() end
+    if socket ~= listen and socket ~= zig_socket then
+      return nil, "the host did not start: " .. tostring(ready) .. " " .. host:stderr()
+    end
+    guard(repo, socket)
     conn = assert(sock.connect(socket))
     local id = 0
     local events = {}
@@ -329,6 +353,7 @@ local function run_arm(bin, case, dir)
       if e.type == "item.completed" and e.data.kind == "tool_call" and e.data.data.tool == "codemode" then item = e.data end
     end
     if not item then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
+    guard(repo, log)
     local text, missing = provider_text(log)
     if not text then return nil, missing end
     local is_error = item.status == "failed" or type(item.data.error) == "string"
@@ -354,8 +379,12 @@ end
 
 local function keep(case, arm, text)
   if not out_dir then return end
+  local file = path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, case.name, arm))
+  assert(safe_root.check(out_dir, nil, file))
+  assert(not fs.exists(path.join(out_dir, ".git")), "refuse output in a Git repository")
+  assert(not fs.exists(file), "output must be new: " .. file)
   assert(fs.mkdir(out_dir))
-  assert(fs.write(path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, case.name, arm)), text))
+  assert(fs.write(file, text))
 end
 
 -- The reference line ranges identify the assertions in docs/parity/provider-assertions.md.
@@ -485,10 +514,12 @@ for index, case in ipairs(cases) do
   local dir = path.join(real_base, tostring(index))
   local got, why = {}, {}
   for _, arm in ipairs({ { "ref", ref }, { "zig", zig } }) do
-    fs.remove_tree(dir)
+    assert(safe_root.check(real_base, nil, dir))
+    if fs.exists(dir) then assert(fs.remove_tree(dir)) end
     got[arm[1]], why[arm[1]] = run_arm(arm[2], case, dir)
   end
-  fs.remove_tree(dir)
+  assert(safe_root.check(real_base, nil, dir))
+  if fs.exists(dir) then assert(fs.remove_tree(dir)) end
   if not got.ref or not got.zig then
     count.not_run = count.not_run + 1
     bad = bad + 1
@@ -530,7 +561,8 @@ for index, case in ipairs(cases) do
     end
   end
 end
-fs.remove_tree(base)
+assert(safe_root.check(real_base, nil))
+assert(fs.remove_tree(real_base))
 for _, set in ipairs(sets) do
   local c = counts[set]
   print(("codemode_parity %s: %d same, %d expected, %d differ, %d not run"):format(set, c.same, c.expected, c.differs,

@@ -11,6 +11,7 @@
 //!   still live at the script's end is killed with its process group or job (Context.deinit).
 //! - `sqlite.read`: the rows of one statement on a database file opened read-only.
 //! - `env.get`: the environment.
+//! - `safe_root`: private fixture roots for checks that start hosts and runners.
 //! - `time`: wall and monotonic clocks, sleep.
 //! - `sock.connect`: a line connection to a local socket (a Unix socket on POSIX, a named pipe
 //!   on Windows), for example the host's (loop/line_socket.zig).
@@ -31,6 +32,8 @@ const clock = @import("../clock.zig");
 const sqlite = @import("../store/sqlite.zig");
 const line_socket = @import("../loop/line_socket.zig");
 const script_pty = @import("script_pty.zig");
+const safe_root = @import("safe_root");
+const lifeline = @import("../platform/lifeline.zig");
 const zip_pack = @import("../zip_pack.zig");
 const Loop = @import("../loop/loop.zig");
 const Event = Loop.Event;
@@ -194,6 +197,10 @@ pub fn setup(ev: *Eval) Error!void {
     _ = try add_table(ev, "proc", &.{ .{ "run", proc_run }, .{ "spawn", proc_spawn } });
     _ = try add_table(ev, "sqlite", &.{.{ "read", sqlite_read }});
     _ = try add_table(ev, "env", &.{.{ "get", env_get }});
+    _ = try add_table(ev, "safe_root", &.{
+        .{ "check", safe_root_check },     .{ "new", safe_root_new },
+        .{ "harness", safe_root_harness },
+    });
     _ = try add_table(
         ev,
         "time",
@@ -217,6 +224,54 @@ fn add_table(
 fn check_text(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error![]const u8 {
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     return ev.arena.dupe(u8, try lib.check_str(ev, args, i, name, &buf));
+}
+
+fn safe_root_fail(ev: *Eval, failure: safe_root.Failure, err: safe_root.Error) Error![]const Value {
+    const rule = safe_root.describe(err);
+    const msg = try ev.arena.print("safe-root: {s}{s}: {s}", .{
+        failure.path, failure.suffix, rule,
+    });
+    return lib.ret2(ev, NIL, try str(ev, msg));
+}
+
+fn safe_root_check(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const ctx = ctx_of(ev);
+    var options: safe_root.Options = .{ .root = try check_text(ev, args, 0, "check") };
+    var failure: safe_root.Failure = .{ .path = options.root };
+    if (args.len > 1 and args[1].kind != .nil) {
+        options.project = try check_text(ev, args, 1, "check");
+    }
+    var paths: [safe_root.PATHS_MAX][]const u8 = undefined;
+    const paths_len = args.len -| 2;
+    if (paths_len > paths.len) return safe_root_fail(ev, failure, error.TooManyPaths);
+    for (paths[0..paths_len], 2..) |*path, index| {
+        path.* = try check_text(ev, args, index, "check");
+    }
+    options.paths = paths[0..paths_len];
+    safe_root.check(ctx.gpa, ctx.io, options, &failure) catch |err| {
+        return safe_root_fail(ev, failure, err);
+    };
+    return lib.ret1(ev, value.TRUE);
+}
+
+fn safe_root_harness(ev: *Eval, _: []const Value, _: FuncId) Error![]const Value {
+    const owner = lifeline.self(ctx_of(ev).io) orelse {
+        return lib.ret2(ev, NIL, try str(ev, "safe-root: cannot identify this harness process"));
+    };
+    var buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
+    return lib.ret1(ev, try str(ev, owner.write(&buffer)));
+}
+
+fn safe_root_new(ev: *Eval, _: []const Value, _: FuncId) Error![]const Value {
+    const ctx = ctx_of(ev);
+    var failure: safe_root.Failure = .{};
+    const root = safe_root.create(ctx.gpa, ctx.io, &failure) catch |err| {
+        return safe_root_fail(ev, failure, err);
+    };
+    defer ctx.gpa.free(root);
+    errdefer Io.Dir.cwd().deleteTree(ctx.io, root) catch |err|
+        std.log.warn("safe-root: {s}: {t}", .{ root, err });
+    return lib.ret1(ev, try str(ev, root));
 }
 
 /// A number or a numeric text as a float, else null.
