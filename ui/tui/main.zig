@@ -1,24 +1,15 @@
-//! ymir-tui. `ymir-tui [FOLDER]`: the app screen, the sessions of the folder's project (the
-//! working folder by default) in the sidebar and the open session's timeline, from the host of
-//! this machine. The checks of
-//! the renderer: `-p PROMPT` runs one prompt with no screen (`oneshot.zig`);
-//! `--inspect-events` prints each input event on its own line, to check what the terminal sends
-//! and how the parser reads it; `--gallery` draws the ymui gallery on the
-//! terminal; `--bench` draws the gallery off screen at 200 × 60 cells and prints the cost of a
-//! frame.
+//! The terminal client and its standalone diagnostics.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const tui = @import("tui");
 const ymui = @import("ymui");
-const ymir_app = @import("ymir_app");
 const ymir_client = @import("ymir_client");
 
-const App = ymir_app.App;
+const App = tui.App;
 const Client = ymir_client.Client;
 const Renderer = tui.renderer.Renderer;
 const discover = ymir_client.discover;
-const link = ymir_app.link;
 
 pub const panic = std.debug.FullPanic(tui.tty.panic);
 /// stderr is the terminal the screen draws on: the debug log of a Debug build (ymui logs each
@@ -44,7 +35,7 @@ const LOG_LINE_BYTES_MAX = 1024;
 /// The log can hold what the host and its sessions log: the owner reads it, no other user.
 const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
-const USAGE = "usage: ymir-tui [--no-rich-blocks] [FOLDER]\n" ++
+const USAGE = "usage: ymir-tui [FOLDER]\n" ++
     "       ymir-tui (--inspect-events | --gallery | --bench | -p PROMPT ...)\n" ++
     "FOLDER: the project folder; the working folder by default.\n";
 const READ_BYTES_MAX = 4096;
@@ -58,7 +49,10 @@ const BENCH_ROWS = 60;
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
-    if (interactive_of(args[1..])) |options| return app_screen(init, options);
+    if (args.len == 1) return app_screen(init, ".");
+    if (args.len == 2 and !std.mem.startsWith(u8, args[1], "-")) {
+        return app_screen(init, args[1]);
+    }
     if (args.len == 2 and std.mem.eql(u8, args[1], "--inspect-events")) {
         try inspect_events(init.gpa, init.io);
         return 0;
@@ -78,30 +72,9 @@ pub fn main(init: std.process.Init) !u8 {
     return 2;
 }
 
-const Interactive = struct {
-    folder: []const u8 = ".",
-    chat_rich_blocks: bool = true,
-};
-
-fn interactive_of(args: []const []const u8) ?Interactive {
-    if (args.len > 2) return null;
-    var options: Interactive = .{};
-    var folder_given = false;
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--no-rich-blocks") and options.chat_rich_blocks) {
-            options.chat_rich_blocks = false;
-        } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
-            options.folder = arg;
-            folder_given = true;
-        } else return null;
-    }
-    return options;
-}
-
 /// The app screen until Ctrl+C or the end of the terminal. It connects to the host of the state
 /// folder, or starts one that serves `folder`.
-fn app_screen(init: std.process.Init, options: Interactive) !u8 {
-    const folder = options.folder;
+fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     var stderr_buffer: [1024]u8 = undefined;
@@ -134,33 +107,24 @@ fn app_screen(init: std.process.Init, options: Interactive) !u8 {
     const host = hello.host orelse return fail(err_out, "ymir-tui: the server at {s} is not a host\n", .{socket_path});
     // A host that another client started for another folder: the folder goes as `root`, and
     // the host registers it.
-    const project: link.Project = if (discover.project_of(io, host.projects, cwd)) |found|
-        .{ .id = try init.arena.allocator().dupe(u8, found.id) }
-    else
-        .{ .root = cwd };
-    var app: App = .init(gpa);
+    const project: ymir_client.wire.SessionCreateParams =
+        if (discover.project_of(io, host.projects, cwd)) |found|
+            .{ .project = try init.arena.allocator().dupe(u8, found.id) }
+        else
+            .{ .root = cwd };
+    var app = App.init(gpa, project, std.fs.path.basename(cwd));
     defer app.deinit();
-    app.view.chat_rich_blocks = options.chat_rich_blocks;
-    app.set_project(std.fs.path.basename(cwd));
-    app.status.host = .terminal;
-    link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
-    try link.start_sessions(&app, &client, arena_state.allocator(), project);
+    app.start(&client, arena_state.allocator()) catch |err| app.report(&client, err);
     _ = arena_state.reset(.retain_capacity);
 
-    const depth = depth_of(init.environ_map) orelse
-        return fail(err_out, "ymir-tui: " ++ DEPTH_SETTING_HELP, .{});
     var renderer: Renderer = undefined;
-    try renderer.init(gpa, io, 1, 1, .{ .depth = depth });
+    try renderer.init(gpa, io, 1, 1, .{});
     defer renderer.deinit();
-    try renderer.open_terminal(.{});
-    try renderer.probe();
-    const ctx = try ymui.Context.create(gpa, .{
-        .log_drag = init.environ_map.get("YMIR_LOG_DRAG") != null,
-    });
-    defer ctx.destroy(gpa);
+    try renderer.open_terminal(.{ .alternate_screen = false, .mouse = false, .focus = false });
     try open_log(io, socket_path);
     defer close_log();
-    try app_loop(&renderer, ctx, &app, &client, &arena_state, project);
+    try renderer.probe();
+    try app_loop(&renderer, &app, &client, &arena_state);
     return 0;
 }
 
@@ -212,48 +176,53 @@ fn fail(err_out: *std.Io.Writer, comptime format: []const u8, args: anytype) std
     return 1;
 }
 
-/// The frame loop of the app screen. It draws when an event came, a timer is due or the host
-/// changed the app; after each frame it does what the frame asked (`link.perform`); before each
-/// wait it reads what the host sent, with no wait. The wait watches the terminal and the host
-/// socket. It ends on Ctrl+C or the end of the terminal.
+/// Draw on key, resize and host events. Ctrl+C and the end of the terminal exit the loop.
 fn app_loop(
     renderer: *Renderer,
-    ctx: *ymui.Context,
     app: *App,
     client: *Client,
     arena_state: *std.heap.ArenaAllocator,
-    project: link.Project,
 ) !void {
-    var schedule: tui.renderer.Schedule = .{ .input = true };
-    // A frame is due at once: the host or the last intent changed the app.
-    var dirty = true;
-    // The program's loop: it ends on Ctrl+C, the end of the terminal or an error.
-    while (true) {
-        for (renderer.event_list.events.items) |item| {
-            if (tui.renderer.is_quit(item.data)) return;
-        }
-        if (renderer.input_ended) return;
-        if (renderer.take_stop()) renderer.stop();
+    var screen: tui.Screen = .{};
+    const terminal = &renderer.terminal.?;
+    while (!renderer.input_ended) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
-        if (dirty or schedule.due(renderer.now_ms())) {
-            const frame = try ymui.renderer.run_frame(ctx, renderer, app);
-            schedule = .after_frame(&frame, renderer.now_ms());
-            dirty = app.intent != .none;
-            link.perform(app, client, arena, project) catch |err| switch (err) {
-                error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
+        var again = false;
+        const changed = try app.read_host(client, arena, &again);
+        const events = &renderer.event_list;
+        if (renderer.take_stop()) renderer.stop();
+        const redraw = changed or events.events.items.len > 0 or renderer.clear_next;
+        for (events.events.items) |item| {
+            if (tui.renderer.is_quit(item.data)) {
+                try tui.Screen.finish(terminal, renderer.front.rows);
+                return;
+            }
+            const quit = app.input(client, arena, item.data, events) catch |err| failed: {
+                app.report(client, err);
+                break :failed false;
             };
+            if (quit) {
+                try tui.Screen.finish(terminal, renderer.front.rows);
+                return;
+            }
         }
-        if (try link.read_host(app, client, arena, project)) dirty = true;
+        events.clear();
+        // A call may have queued events while it waited for its reply.
+        const updated = try app.read_host(client, arena, &again);
+        if (redraw or updated) {
+            try screen.draw(arena, terminal, app, .{
+                .columns = renderer.front.cols,
+                .rows = renderer.front.rows,
+            }, renderer.options.paint.method);
+            renderer.clear_next = false;
+        }
         var handles: [1]u32 = undefined;
-        var handle_count: usize = 0;
-        if (client.socket_handle()) |handle| {
+        const ready: []const u32 = if (client.socket_handle()) |handle| ready: {
             handles[0] = @intCast(handle);
-            handle_count = 1;
-        }
-        const timeout_ms: ?u32 = if (dirty) 0 else schedule.timeout_ms(renderer.now_ms());
-        const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
-        if (wake == .input) schedule.input = true;
+            break :ready &handles;
+        } else &.{};
+        _ = try renderer.wait(if (again) 0 else null, ready);
     }
 }
 

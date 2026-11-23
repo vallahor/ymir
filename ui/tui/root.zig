@@ -10,6 +10,8 @@ pub const renderer = @import("renderer.zig");
 pub const input = @import("input.zig");
 pub const tty = @import("tty.zig");
 pub const oneshot = @import("oneshot.zig");
+pub const App = @import("app.zig");
+pub const Screen = @import("screen.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -17,6 +19,4 @@ test {
     _ = @import("paint_test.zig");
     _ = @import("app_screen_test.zig");
     _ = @import("oneshot_test.zig");
-    _ = @import("depth_test.zig");
-    _ = @import("timeline_test.zig");
 }

@@ -26,6 +26,7 @@ pub const HANDLES_MAX = 8;
 pub const Options = struct {
     /// The device. `/dev/tty`, not stdin and stdout, so the TUI works when stdout is a pipe.
     path: [:0]const u8 = "/dev/tty",
+    alternate_screen: bool = true,
     mouse: bool = true,
     focus: bool = true,
     /// Push the kitty keyboard mode (disambiguate) and query it.
@@ -260,7 +261,7 @@ const Direction = enum { enter, leave };
 fn modes(buffer: *[MODES_BYTES_MAX]u8, len: *u8, options: Options, direction: Direction) void {
     var w: std.Io.Writer = .fixed(buffer);
     const parts = [_]struct { on: bool, enter: []const u8, leave: []const u8 }{
-        .{ .on = true, .enter = "\x1b[?1049h", .leave = "\x1b[?1049l" },
+        .{ .on = options.alternate_screen, .enter = "\x1b[?1049h", .leave = "\x1b[?1049l" },
         // The leave also sets the cursor shape back to the terminal's default (DECSCUSR 0).
         .{ .on = true, .enter = "\x1b[?25l", .leave = "\x1b[0 q\x1b[?25h" },
         .{ .on = true, .enter = "\x1b[?2004h", .leave = "\x1b[?2004l" },

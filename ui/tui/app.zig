@@ -1,0 +1,486 @@
+//! Session and input state for the terminal client. The host owns the conversation.
+const std = @import("std");
+const client_file = @import("ymir_client");
+const status_file = @import("ymir_app").status;
+const event = @import("ymui").event;
+const wire = client_file.wire;
+const Client = client_file.Client;
+const Timeline = client_file.timeline.Timeline;
+const Allocator = std.mem.Allocator;
+const App = @This();
+pub const Error = client_file.timeline.Error || client_file.client.Error || error{NoSnapshot};
+
+pub const PROMPT_BYTES_MAX = 64 << 10;
+const MODE = status_file.MODE_SETTING;
+const EFFORT = status_file.THINKING_SETTING;
+const MODE_NAMES = status_file.SETTINGS[MODE].values;
+const EFFORT_NAMES = status_file.SETTINGS[EFFORT].values;
+const MODELS_MAX = 4096;
+const MESSAGES_MAX = 256;
+const NOTICE_BYTES_MAX = 512;
+const SESSION_BYTES_MAX = client_file.client.SESSION_ID_BYTES_MAX;
+
+const Command = enum { settings, new, quit };
+const commands: std.StaticStringMap(Command) = .initComptime(.{
+    .{ "/settings", .settings }, .{ "/new", .new }, .{ "/quit", .quit },
+});
+pub const Setting = enum { model, effort, mode };
+const setting_names: std.EnumArray(Setting, []const u8) = .init(.{
+    .model = "model",
+    .effort = "thinking",
+    .mode = "mode",
+});
+
+pub const Editor = struct {
+    bytes: [PROMPT_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+    cursor: u32 = 0,
+
+    pub fn text(editor: *const Editor) []const u8 {
+        return editor.bytes[0..editor.len];
+    }
+
+    fn insert(editor: *Editor, bytes: []const u8) bool {
+        if (bytes.len > editor.bytes.len - editor.len) return false;
+        const size: u32 = @intCast(bytes.len);
+        const tail = editor.text()[editor.cursor..];
+        @memmove(editor.bytes[editor.cursor + size ..][0..tail.len], tail);
+        @memcpy(editor.bytes[editor.cursor..][0..size], bytes);
+        editor.cursor += size;
+        editor.len += size;
+        return true;
+    }
+
+    fn erase(editor: *Editor, first: u32, end: u32) void {
+        @memmove(editor.bytes[first..][0 .. editor.len - end], editor.text()[end..]);
+        editor.len -= end - first;
+        editor.cursor = first;
+    }
+
+    fn left(editor: *const Editor) u32 {
+        var at = editor.cursor -| 1;
+        for (0..3) |_| {
+            if (at == 0 or editor.bytes[at] & 0xc0 != 0x80) break;
+            at -= 1;
+        }
+        return at;
+    }
+
+    fn right(editor: *const Editor) u32 {
+        if (editor.cursor == editor.len) return editor.len;
+        var at = editor.cursor + 1;
+        for (0..3) |_| {
+            if (at == editor.len or editor.bytes[at] & 0xc0 != 0x80) break;
+            at += 1;
+        }
+        return at;
+    }
+};
+
+timeline: Timeline,
+models_arena: std.heap.ArenaAllocator,
+models: []const wire.ModelInfo = &.{},
+project: wire.SessionCreateParams,
+folder: []const u8,
+session_bytes: [SESSION_BYTES_MAX]u8 = undefined,
+session_len: u8 = 0,
+title_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
+title_len: u16 = 0,
+notice_bytes: [NOTICE_BYTES_MAX]u8 = undefined,
+notice_len: u16 = 0,
+status: status_file.Status = .{},
+busy: bool = false,
+editor: Editor = .{},
+draft: Editor = .{},
+recall_index: ?u32 = null,
+setting: ?Setting = null,
+choice: u32 = 0,
+page_offset: u32 = 0,
+page_rows: u32 = 1,
+session_serial: u32 = 0,
+
+pub fn init(gpa: Allocator, project: wire.SessionCreateParams, folder: []const u8) App {
+    return .{
+        .timeline = .init(gpa),
+        .models_arena = .init(gpa),
+        .project = project,
+        .folder = folder,
+    };
+}
+
+pub fn deinit(app: *App) void {
+    app.models_arena.deinit();
+    app.timeline.deinit();
+    app.* = undefined;
+}
+
+fn session(app: *const App) []const u8 {
+    return app.session_bytes[0..app.session_len];
+}
+
+pub fn title(app: *const App) []const u8 {
+    return if (app.title_len > 0) app.title_bytes[0..app.title_len] else app.folder;
+}
+
+pub fn notice(app: *const App) []const u8 {
+    return app.notice_bytes[0..app.notice_len];
+}
+
+fn set_title(app: *App, value: []const u8) void {
+    app.title_len = @intCast(@min(value.len, app.title_bytes.len));
+    @memcpy(app.title_bytes[0..app.title_len], value[0..app.title_len]);
+}
+
+fn set_notice(app: *App, value: []const u8) void {
+    app.notice_len = @intCast(@min(value.len, app.notice_bytes.len));
+    @memcpy(app.notice_bytes[0..app.notice_len], value[0..app.notice_len]);
+}
+
+pub fn report(app: *App, client: *const Client, err: Error) void {
+    app.set_notice(if (err == error.Remote) client.last_error.message() else @errorName(err));
+}
+
+pub fn start(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (!client.serves(.@"project/sessions")) return;
+    const listed = try client.call(arena, .@"project/sessions", .{
+        .project = app.project.project,
+        .root = app.project.root,
+        .limit = 200,
+    });
+    for (listed.sessions[0..@min(200, listed.sessions.len)]) |entry| {
+        if (entry.parent == null) return app.open(client, arena, entry.id);
+    }
+}
+
+fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
+    if (id.len == 0 or id.len > app.session_bytes.len) return error.SessionIdTooLong;
+    const result = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
+    const snapshot = result.snapshot orelse return error.NoSnapshot;
+    if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
+    const same = std.mem.eql(u8, app.session(), id);
+    if (app.session_len > 0 and !same) try client.unsubscribe(arena, app.session());
+    try app.timeline.load(arena, snapshot);
+    @memmove(app.session_bytes[0..id.len], id);
+    app.session_len = @intCast(id.len);
+    app.set_title(snapshot.session.title);
+    app.busy = app.timeline.turn_status == .running;
+    app.recall_index = null;
+    app.page_offset = 0;
+    if (!same) {
+        app.session_serial +%= 1;
+        app.set_notice("");
+        app.status.clear();
+    }
+    if (client.serves(.@"session/read")) {
+        const read = try client.call(arena, .@"session/read", .{ .session = id });
+        app.status.set_stats(read.stats);
+        app.take_settings(read.settings);
+    }
+    if (client.serves(.@"settings/read")) try app.read_settings(client, arena);
+}
+
+fn create(app: *App, client: *Client, arena: Allocator) Error!void {
+    const created = try client.call(arena, .@"session/create", app.project);
+    try app.open(client, arena, created.session.id);
+}
+
+fn take_settings(app: *App, values: []const wire.SettingValue) void {
+    for (values[0..@min(values.len, 256)]) |value| {
+        app.status.set_setting(value);
+    }
+}
+
+/// Returns true when the screen needs a redraw. Limit each batch so keys are not starved.
+pub fn read_host(app: *App, client: *Client, arena: Allocator, again: *bool) Error!bool {
+    var changed = false;
+    again.* = false;
+    for (0..MESSAGES_MAX) |_| {
+        const message = (try client.poll_message(arena)) orelse return changed;
+        const update = switch (message) {
+            .event => |update| update,
+            .request, .unknown => continue,
+        };
+        if (!std.mem.eql(u8, update.session, app.session())) continue;
+        if (update.seq) |seq| if (seq <= app.timeline.last_seq) continue;
+        const change = try app.timeline.apply(arena, update);
+        if (change == .resync) {
+            try app.open(client, arena, app.session());
+        } else try app.update_status(arena, update);
+        changed = true;
+    }
+    again.* = true;
+    return changed;
+}
+
+fn update_status(app: *App, arena: Allocator, update: wire.Event) Error!void {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    switch (update.type) {
+        .@"turn.started" => app.busy = true,
+        .@"turn.completed" => app.busy = false,
+        .@"session.updated" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.SessionUpdatedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            if (data.title) |value| app.set_title(value);
+        },
+        .@"status.updated" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.StatusUpdatedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            app.busy = data.busy;
+            if (data.title) |value| app.set_title(value);
+            if (data.status_line) |value| app.set_notice(value);
+        },
+        .@"stats.updated" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.StatsUpdatedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            app.status.update_stats(data);
+        },
+        .@"settings.updated" => {
+            const data = std.json.parseFromValueLeaky(
+                wire.SettingsUpdatedData,
+                arena,
+                update.data,
+                options,
+            ) catch return error.BadMessage;
+            app.status.set_setting(.{
+                .key = data.key,
+                .value = data.value,
+                .scope = data.scope.layer(),
+            });
+        },
+        else => {},
+    }
+}
+
+fn submit(app: *App, client: *Client, arena: Allocator) Error!bool {
+    const prompt = app.editor.text();
+    const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (commands.get(trimmed)) |command| {
+        switch (command) {
+            .quit => return true,
+            .new => try app.create(client, arena),
+            .settings => try app.open_settings(client, arena),
+        }
+    } else {
+        if (app.session_len == 0) try app.create(client, arena);
+        _ = try client.call(arena, .@"turn/start", .{
+            .session = app.session(),
+            .input = .{ .text = prompt },
+            .mode = .queue,
+        });
+        app.busy = true;
+    }
+    app.editor = .{};
+    app.recall_index = null;
+    app.page_offset = 0;
+    return false;
+}
+
+/// The draft stays available when the user goes down past the newest recalled prompt.
+fn recall(app: *App, direction: enum { older, newer }) void {
+    const count = app.timeline.row_count();
+    const current = app.recall_index orelse count;
+    if (direction == .newer and current == count) return;
+    for (0..count) |step| {
+        const distance: u32 = @intCast(step + 1);
+        const index = switch (direction) {
+            .older => if (distance <= current) current - distance else return,
+            .newer => current + distance,
+        };
+        if (index == count) {
+            app.editor = app.draft;
+            app.recall_index = null;
+            return;
+        }
+        const row = app.timeline.row(index);
+        if (row.kind != .user_message or row.body.len > PROMPT_BYTES_MAX) continue;
+        if (app.recall_index == null) app.draft = app.editor;
+        app.editor = .{};
+        if (!app.editor.insert(row.body)) unreachable;
+        app.recall_index = index;
+        return;
+    }
+    if (direction == .newer) {
+        app.editor = app.draft;
+        app.recall_index = null;
+    }
+}
+
+fn insert(app: *App, bytes: []const u8) void {
+    if (!app.editor.insert(bytes)) app.set_notice("Prompt is too long");
+    app.recall_index = null;
+    app.page_offset = 0;
+}
+
+pub fn input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    data: event.Data,
+    events: *const event.EventList,
+) Error!bool {
+    const key = switch (data) {
+        .key => |key| key,
+        .paste => |paste| {
+            if (app.setting == null) app.insert(events.text(paste.text));
+            return false;
+        },
+        else => return false,
+    };
+    if (key.code == .escape) {
+        if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
+        app.setting = null;
+        return false;
+    }
+    if (app.setting) |setting| {
+        try app.settings_input(client, arena, setting, key);
+        return false;
+    }
+    const editor = &app.editor;
+    switch (key.code) {
+        .enter => if (key.mods.shift or key.mods.alt) {
+            app.insert("\n");
+        } else return app.submit(client, arena),
+        .codepoint => if (key.text.len > 0) app.insert(events.text(key.text)),
+        .up => app.recall(.older),
+        .down => app.recall(.newer),
+        .left => editor.cursor = editor.left(),
+        .right => editor.cursor = editor.right(),
+        .backspace => editor.erase(editor.left(), editor.cursor),
+        .delete => editor.erase(editor.cursor, editor.right()),
+        .home => {
+            const line_end = std.mem.findScalarLast(u8, editor.text()[0..editor.cursor], '\n');
+            editor.cursor = if (line_end) |at| @intCast(at + 1) else 0;
+        },
+        .end => {
+            const rest = editor.text()[editor.cursor..];
+            editor.cursor += @intCast(std.mem.findScalar(u8, rest, '\n') orelse rest.len);
+        },
+        .page_up => app.page_offset +|= app.page_rows,
+        .page_down => app.page_offset -|= app.page_rows,
+        else => {},
+    }
+    return false;
+}
+
+fn read_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    const read = try client.call(arena, .@"settings/read", .{
+        .session = app.session(),
+        .keys = &.{ "thinking", "mode" },
+    });
+    app.take_settings(read.settings);
+}
+
+fn open_settings(app: *App, client: *Client, arena: Allocator) Error!void {
+    if (app.session_len == 0) try app.create(client, arena);
+    try app.read_settings(client, arena);
+    app.models = &.{};
+    _ = app.models_arena.reset(.retain_capacity);
+    const list = try client.call(app.models_arena.allocator(), .@"model/list", .{
+        .session = app.session(),
+    });
+    app.models = list.models[0..@min(list.models.len, MODELS_MAX)];
+    app.select_setting(.model);
+}
+
+fn select_setting(app: *App, setting: Setting) void {
+    app.setting = setting;
+    app.choice = 0;
+    for (0..app.choice_count(setting)) |index| {
+        var buffer: [256]u8 = undefined;
+        const value = app.choice_value(&buffer, setting, @intCast(index));
+        if (std.mem.eql(u8, value, app.setting_value(setting))) {
+            app.choice = @intCast(index);
+            break;
+        }
+    }
+}
+
+pub fn setting_value(app: *const App, setting: Setting) []const u8 {
+    return switch (setting) {
+        .model => app.status.model(),
+        .effort => app.status.value_name(EFFORT) orelse "adaptive",
+        .mode => app.status.value_name(MODE) orelse "?",
+    };
+}
+
+pub fn choice_count(app: *const App, setting: Setting) u32 {
+    return switch (setting) {
+        .model => @intCast(app.models.len),
+        .effort => @intCast(app.status.thinking_options().count()),
+        .mode => MODE_NAMES.len,
+    };
+}
+
+pub fn choice_value(app: *const App, buffer: *[256]u8, setting: Setting, index: u32) []const u8 {
+    std.debug.assert(index < app.choice_count(setting));
+    switch (setting) {
+        .model => {
+            const model = app.models[index];
+            return std.mem.print(buffer, "{s}/{s}", .{ model.provider, model.id }) catch "";
+        },
+        .effort => {
+            var options = app.status.thinking_options().iterator();
+            for (0..EFFORT_NAMES.len) |at| {
+                const option = options.next() orelse unreachable;
+                if (at == index) return EFFORT_NAMES[@backingInt(option)];
+            }
+            unreachable;
+        },
+        .mode => return MODE_NAMES[index],
+    }
+}
+
+fn settings_input(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    setting: Setting,
+    key: event.Key,
+) Error!void {
+    switch (key.code) {
+        .tab, .left, .right => {
+            const reverse = key.code == .left or key.mods.shift;
+            const next: Setting = switch (setting) {
+                .model => if (reverse) .mode else .effort,
+                .effort => if (reverse) .model else .mode,
+                .mode => if (reverse) .effort else .model,
+            };
+            app.select_setting(next);
+        },
+        .up => app.choice -|= 1,
+        .down => app.choice = @min(app.choice + 1, app.choice_count(setting) -| 1),
+        .enter => {
+            if (app.choice >= app.choice_count(setting)) return;
+            var buffer: [256]u8 = undefined;
+            const value = app.choice_value(&buffer, setting, app.choice);
+            if (value.len == 0) return;
+            const name = setting_names.get(setting);
+            _ = try client.call(arena, .@"settings/write", .{
+                .session = app.session(),
+                .scope = .session,
+                .key = name,
+                .value = .{ .string = value },
+            });
+            app.status.set_setting(.{
+                .key = name,
+                .value = .{ .string = value },
+                .scope = .session,
+            });
+            app.setting = null;
+        },
+        else => {},
+    }
+}
