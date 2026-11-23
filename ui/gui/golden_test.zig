@@ -39,8 +39,8 @@ const app = [_]Golden{
     .{ .bytes = @embedFile("testdata/app_1280x800_s2.png"), .density = 2 },
 };
 
-/// The goldens stay small: they are in the repository.
-const GOLDEN_BYTES_MAX = 128 << 10;
+/// Keep room for the scale 2 app capture with both side panes visible.
+const GOLDEN_BYTES_MAX = 192 << 10;
 
 /// A point, in pixels at scale 1, whose color is the screen's ground: the window's background
 /// for the gallery, a card's surface for the app screen, whose cards fill the window.

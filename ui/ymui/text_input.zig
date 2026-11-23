@@ -296,6 +296,7 @@ pub const InputOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
     /// Many lines: Enter types a new line. One line: Enter submits, and a paste puts spaces for
     /// its new lines.
     multiline: bool = false,
@@ -317,6 +318,8 @@ pub const InputOptions = struct {
     /// The parent draws the border.
     embedded: bool = false,
     placeholder: []const u8 = "",
+    placeholder_focused: bool = false,
+    fill: ?command.ColorToken = null,
     disabled: bool = false,
     /// The value is not valid: the field shows the invalid look (a form field's error).
     invalid: bool = false,
@@ -341,13 +344,14 @@ pub const PasteHook = struct {
     function: *const fn (context: *anyopaque, pasted: []const u8) ?[]const u8,
 };
 
-/// During this call the owner formats a matched path for insertion at the current caret.
-/// Null refuses the drop. The supplied scratch never aliases the text being edited.
+/// Draws a complete token in place of the default chip when it returns true.
 pub const ChipHook = struct {
     context: *anyopaque,
-    draw: *const fn (*anyopaque, []const u8, Id) void,
+    draw: *const fn (*anyopaque, *Context, []const u8, Id, u32, metrics.LabelType) Error!bool,
 };
 
+/// During this call the owner formats a matched path for insertion at the current caret.
+/// Null refuses the drop. The supplied scratch never aliases the text being edited.
 pub const DropHook = struct {
     target_id: Id,
     context: *anyopaque,
@@ -450,7 +454,8 @@ pub fn text_input(
     edit.caret = @min(edit.caret, buffer.len);
     edit.anchor = @min(edit.anchor, buffer.len);
     var result: InputResult = .{};
-    const line_height = ctx.text_size(options.role, " ").height;
+    const label_type: metrics.LabelType = .{ .role = options.role, .style = options.type_style };
+    const line_height = ctx.label_size(label_type, " ").height;
     const padding: f32 = if (options.embedded)
         @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
@@ -514,12 +519,13 @@ pub fn text_input(
         if (buffer.len > 0 and !options.disabled) ctx.refresh(src);
     }
 
-    const resolved = element.resolve(ctx, .input, .xs, .{
+    var resolved = element.resolve(ctx, .input, .xs, .{
         .hover = hit.hovered,
         .focus = hit.focused,
         .disabled = options.disabled,
         .invalid = options.invalid,
     });
+    if (options.fill) |fill| resolved.look.fill = fill;
     const height = line_height * @as(f32, @floatFromInt(options.lines)) + padding * 2;
     const box: element.BoxOptions = .{
         .tag = options.tag,
@@ -538,9 +544,12 @@ pub fn text_input(
     } else {
         try element.styled_open(ctx, id, resolved, box);
     }
-    if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
+    if (buffer.len == 0 and options.placeholder.len > 0 and
+        (!hit.focused or (options.placeholder_focused and ctx.composition()[0].len == 0)))
+    {
         _ = try element.label(ctx, src, options.placeholder, .{
             .role = options.role,
+            .type_style = options.type_style,
             .color = .faint_text,
             .wrap = .none,
         });
@@ -551,7 +560,7 @@ pub fn text_input(
             .color = resolved.text(),
             .composition = composition,
             .caret_line = caret_line,
-        }, options);
+        }, options, line_height);
     }
     ctx.close();
 
@@ -628,6 +637,7 @@ fn draw_lines(
     edit: Edit,
     look: LinesLook,
     options: InputOptions,
+    line_height: f32,
 ) Error!void {
     const selection_start, const selection_end = edit.selection();
     const composing = look.focused and look.composition.len > 0;
@@ -643,7 +653,7 @@ fn draw_lines(
             _ = try element.box_begin(ctx, src, .{
                 .key = .{ .number = line },
                 .height = if (options.wrap_width != null) .{
-                    .fixed = ctx.text_size(options.role, " ").height,
+                    .fixed = line_height,
                 } else .fit,
             });
             // One line moved sideways starts at its first byte in view.
@@ -663,6 +673,7 @@ fn draw_lines(
                     _ = try element.label(ctx, src, part, .{
                         .key = .{ .number = index },
                         .role = options.role,
+                        .type_style = options.type_style,
                         .color = color,
                         .mods = .{ .underline = true },
                         .wrap = .none,
@@ -685,7 +696,7 @@ fn draw_lines(
                     part,
                     index,
                     color,
-                    options.role,
+                    .{ .role = options.role, .style = options.type_style },
                     chips,
                     options.chip_hook,
                 );
@@ -706,14 +717,14 @@ fn draw_part(
     part: []const u8,
     index: usize,
     color: command.ColorToken,
-    role: metrics.TextRole,
+    kind: metrics.LabelType,
     chips_or_null: ?text_edit.Chips,
     hook: ?ChipHook,
 ) Error!void {
     const end: u32 = start + @as(u32, @intCast(part.len));
-    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, role);
-    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, color, role);
-    if (chip.start >= end) return plain_part(ctx, src, part, index, color, role);
+    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, kind);
+    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, color, kind);
+    if (chip.start >= end) return plain_part(ctx, src, part, index, color, kind);
     var at = start;
     // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
     for (0..part.len + 1) |_| {
@@ -722,27 +733,28 @@ fn draw_part(
         if (chip_start > at) {
             _ = try element.label(ctx, src, text[at..chip_start], .{
                 .key = .{ .number = at },
-                .role = role,
+                .role = kind.role,
+                .type_style = kind.style,
                 .color = color,
                 .wrap = .none,
             });
         }
-        const id = try element.box_begin(ctx, src, .{
-            .key = .{ .number = chip_start },
-            .tag = "chip",
-            .fill = .raised,
-        });
-        if (hook) |take| {
-            if (chip_start == chip.start and chip_end == chip.end) {
-                take.draw(take.context, text[chip_start..chip_end], id);
-            }
+        const token = text[chip_start..chip_end];
+        const id = try ctx.make_id(src, .{ .number = chip_start });
+        const drawn = if (hook) |take| drawn: {
+            if (chip_start != chip.start or chip_end != chip.end) break :drawn false;
+            break :drawn try take.draw(take.context, ctx, token, id, chip_start, kind);
+        } else false;
+        if (!drawn) {
+            try element.box_open(ctx, id, .{ .tag = "chip", .fill = .raised });
+            _ = try element.label(ctx, src, token, .{
+                .role = kind.role,
+                .type_style = kind.style,
+                .color = .accent,
+                .wrap = .none,
+            });
+            element.box_end(ctx);
         }
-        _ = try element.label(ctx, src, text[chip_start..chip_end], .{
-            .role = role,
-            .color = .accent,
-            .wrap = .none,
-        });
-        element.box_end(ctx);
         at = chip_end;
         chip = chips(text, chip.end) orelse break;
         if (chip.start >= end) break;
@@ -750,7 +762,8 @@ fn draw_part(
     if (at < end) {
         _ = try element.label(ctx, src, text[at..end], .{
             .key = .{ .number = at },
-            .role = role,
+            .role = kind.role,
+            .type_style = kind.style,
             .color = color,
             .wrap = .none,
         });
@@ -763,11 +776,12 @@ fn plain_part(
     part: []const u8,
     index: usize,
     color: command.ColorToken,
-    role: metrics.TextRole,
+    kind: metrics.LabelType,
 ) Error!void {
     _ = try element.label(ctx, src, part, .{
         .key = .{ .number = index },
-        .role = role,
+        .role = kind.role,
+        .type_style = kind.style,
         .color = color,
         .wrap = .none,
     });

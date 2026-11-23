@@ -123,7 +123,7 @@ pub fn draw(
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ (attach_key << 8))) {
         defer ymui.view.end(ctx);
         if (attach_open) |open| {
-            if (try control(ctx, .attach, .plus, "", d, true, "Add attachments") != null) {
+            if (try control(ctx, .attach, .paperclip, "", d, true, "Add attachments") != null) {
                 open.* = !open.*;
             }
         } else {
@@ -217,6 +217,8 @@ fn control(
         .height = .grow,
         .radius = if (chip or (ctx.metrics.unit == .pixel and which == .mic)) .group else .pill,
         .padding_x = if (chip) .md else .none,
+        // Align the paperclip ink with the text without moving its hit target.
+        .padding_right = if (ctx.metrics.unit == .pixel and which == .attach) .md else null,
         .align_x = if (chip) .start else .center,
         .align_y = .center,
         .clip_x = true,

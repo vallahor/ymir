@@ -310,6 +310,7 @@ pub const Context = struct {
     /// From the last layout.
     occluders: std.ArrayList(Occluder),
     reduce_motion: bool,
+    shadows: bool = true,
     extras: command.Extras = .{},
     scroll_viewport: ?struct { id: Id, offset_y: f32 } = null,
     /// The element whose box the caret's box is relative to, until `end` places it in this
@@ -1140,7 +1141,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         if (try view.draw_marker(ctx, source)) continue;
         if (try Canvas.draw_marker(ctx, source)) continue;
         const item = convert(ctx, source) orelse continue;
-        if (item.kind == .rectangle and item.data != .none and
+        if (ctx.shadows and item.kind == .rectangle and item.data != .none and
             ctx.data.items[@backingInt(item.data)].popup_shadow)
         {
             const scale = ctx.metrics.line / 20;
@@ -1305,6 +1306,8 @@ fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) voi
                 if (slot.rectangle == none or slot.clip != clip) continue;
                 const fill = &commands[slot.rectangle];
                 if (fill.z != item.z or !std.meta.eql(fill.box, item.box)) continue;
+                // Do not put a translucent stroke under a translucent interior.
+                if (fill.kind.rectangle.color.a < 255 and border.color.a < 255) continue;
                 fill.surface_distance = index - slot.rectangle;
                 item.surface_distance = fill.surface_distance;
                 slot.rectangle = none;
@@ -1405,7 +1408,7 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             .flush_left = if (data.join == .flush_left) ctx.metrics.radius(.card) else 0,
         } },
         .border => .{ .border = .{
-            .color = theme.rgba(data.border_color),
+            .color = data.border_override orelse theme.rgba(data.border_color),
             .width = .{
                 .left = render.border.width.left,
                 .right = render.border.width.right,

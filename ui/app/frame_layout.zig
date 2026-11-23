@@ -323,7 +323,7 @@ pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
     _ = try ymui.column_begin(ctx, src, .{
         .width = .grow,
         .height = .grow,
-        .fill = .surface,
+        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .surface,
         .radius = .card,
         // Pane outlines are optional. Do not move the tab strip or the body contents.
         .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,

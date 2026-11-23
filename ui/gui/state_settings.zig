@@ -123,6 +123,7 @@ pub const Settings = struct {
     worker_bar_bottom: bool = false,
     reduce_motion: bool = false,
     chat_rich_blocks: bool = true,
+    shadows: bool = true,
     vsync_off: bool = false,
     spacing: Spacing = .{},
     workers_budget: Budget = .{},

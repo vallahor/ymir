@@ -521,7 +521,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
             .width = .grow,
             .height = .{ .fixed = sizes.search },
             .gap = .md,
-            .fill = if (hit.hovered) .hover else .none,
+            .fill = if (hit.hovered) .hover else if (pixels) ctx.options.theme.title_fill else .none,
             .radius = .round,
             .align_y = .center,
         });
