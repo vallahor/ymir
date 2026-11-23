@@ -185,10 +185,17 @@ test "worker breadcrumb: a new modal takes priority without taking the menu Ente
     try testing.expect(s.app.modal_shown);
     try testing.expectEqualStrings("r_1", s.app.card.request());
     try testing.expectEqual(.none, s.app.take_intent());
-    // Only a fresh Enter, after the card was visible, may answer the request.
-    try s.t.press_key(.enter, .{});
+    // Click the offered decision at its rendered location. Its row has no test tag.
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (!std.mem.eql(u8, s.ctx.event_text(cmd.kind.text.text), "n  Deny")) continue;
+        try s.t.click(cmd.box.center());
+        break;
+    } else return error.DecisionNotShown;
     try s.settle();
-    try testing.expect(s.app.take_intent() == .respond);
+    const intent = s.app.take_intent();
+    try testing.expect(intent == .respond);
+    try testing.expectEqual(.deny, intent.respond.decision);
 }
 
 test "worker breadcrumb: a reordered roster does not give a captured press to another worker" {
