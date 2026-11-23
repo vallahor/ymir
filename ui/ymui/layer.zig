@@ -73,9 +73,10 @@ pub const LayerOptions = struct {
     card: element.BoxOptions = .{
         .direction = .column,
         .padding = .sm,
-        .fill = .raised,
+        .fill = .surface,
         .border = .thin,
-        .radius = .round,
+        .border_color = .border_focus,
+        .radius = .card,
     },
 };
 

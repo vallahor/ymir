@@ -79,6 +79,8 @@ pub const BoxOptions = struct {
     padding_bottom: ?metrics.Space = null,
     /// A decorative pixel border leaves the content rect unchanged. Cell borders need room.
     overlay_border: bool = false,
+    /// Draw a shadow from this surface, not from its enclosing layout box.
+    popup_shadow: bool = false,
     insets: Insets = .{},
     gap: metrics.Space = .none,
     fill: ColorToken = .none,
@@ -235,6 +237,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .join = options.join,
         .composer_hill = options.composer_hill,
         .snap_fill_origin = options.snap_fill_origin,
+        .popup_shadow = options.popup_shadow,
         .tag = tag,
     });
 }

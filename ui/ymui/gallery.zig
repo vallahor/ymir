@@ -81,23 +81,22 @@ pub const Gallery = struct {
             ctx.options.zone_io = gallery.inspection_clock;
         }
         defer ctx.options.zone_io = clock;
+        const pixel = ctx.metrics.unit == .pixel;
         _ = try component.column_begin(ctx, @src(), .{
             .tag = "gallery",
             .width = .grow,
             .height = .grow,
-            .padding_x = .sm,
-            .padding_top = .sm,
-            .padding_bottom = .sm,
-            .gap = if (ctx.metrics.unit == .pixel) .md else .sm,
+            .padding = if (pixel) .section_pad else .sm,
+            .gap = if (pixel) .toolbar_pad else .sm,
             .fill = .background,
         });
         try gallery.title_row(ctx);
-        try component.divider(ctx, @src(), .{});
+        try component.section(ctx, @src(), "Controls");
         try gallery.buttons(ctx);
         if (gallery.drag_demo) try gallery.drag_section(ctx);
-        _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
+        _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 36));
         if (try component.toggle(ctx, @src(), "Wrap lines", &gallery.wrap, .{ .tag = "wrap" })) gallery.act(.wrap);
-        if (try component.toggle(ctx, @src(), "Compact", &gallery.compact, .{ .tag = "compact" })) gallery.act(.compact);
+        if (try component.checkbox(ctx, @src(), "Compact", &gallery.compact, .{ .tag = "compact" })) gallery.act(.compact);
         component.row_end(ctx);
         if (try component.segmented(ctx, @src(), &modes, &gallery.mode, .{ .tag = "mode" })) gallery.act(.mode);
         try gallery.inputs(ctx);
@@ -151,39 +150,55 @@ pub const Gallery = struct {
     }
 
     fn title_row(gallery: *Gallery, ctx: *Context) Error!void {
-        _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
+        _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 40));
         _ = try element.label(ctx, @src(), "Gallery", .{ .role = .h2, .wrap = .none });
         try component.spacer(ctx, @src(), .none);
         _ = try element.box_begin(ctx, @src(), .{});
-        if (try component.icon_button(ctx, @src(), .menu, .{ .tag = "menu", .on = gallery.menu_open, .tip = "Menu" })) {
+        if (try component.icon_button(ctx, @src(), .menu, .{
+            .tag = "menu",
+            .on = gallery.menu_open,
+            .tip = "Menu",
+        })) {
             gallery.menu_open = !gallery.menu_open;
             gallery.act(.open_menu);
         }
         if (gallery.menu_open) {
             _ = try layer.layer_begin(ctx, @src(), .{
                 .placement = .below,
-                .card = .{ .tag = "menu_card", .direction = .column, .padding = .xs, .fill = .raised, .border = .thin, .radius = .round, .width = .{ .fixed = width_of(ctx, 16) } },
+                .card = .{
+                    .tag = "menu_card",
+                    .direction = .column,
+                    .padding = .sm,
+                    .fill = .surface,
+                    .border_color = .border_focus,
+                    .border = .thin,
+                    .radius = .card,
+                    .width = .{ .fixed = if (ctx.metrics.unit == .pixel)
+                        240 * ctx.metrics.line / 20
+                    else
+                        width_of(ctx, 18) },
+                },
             });
-            if (try component.list_item(ctx, @src(), "Copy", .{ .tag = "copy", .icon = .check })) {
+            if (try component.menu_item(ctx, @src(), "Copy", "Enter", .{ .tag = "copy" })) {
                 gallery.menu_open = false;
                 gallery.act(.copy);
             }
-            if (try component.list_item(ctx, @src(), "Open modal", .{ .tag = "open_modal" })) {
+            if (try component.menu_item(ctx, @src(), "Open modal", "", .{ .tag = "open_modal" })) {
                 gallery.menu_open = false;
                 gallery.modal_open = true;
                 gallery.act(.open_modal);
             }
-            if (try component.list_item(ctx, @src(), "Drag and drop", .{ .tag = "show_drag" })) {
+            if (try component.menu_item(ctx, @src(), "Drag and drop", "", .{ .tag = "show_drag" })) {
                 gallery.menu_open = false;
                 gallery.drag_demo = !gallery.drag_demo;
             }
             const rows_label = if (gallery.retained_rows) "Item list" else "Retained rows";
-            if (try component.list_item(ctx, @src(), rows_label, .{ .tag = "switch_rows" })) {
+            if (try component.menu_item(ctx, @src(), rows_label, "", .{ .tag = "switch_rows" })) {
                 gallery.menu_open = false;
                 gallery.retained_rows = !gallery.retained_rows;
                 gallery.act(.switch_rows);
             }
-            if (try component.list_item(ctx, @src(), "Inspect", .{ .tag = "inspect" })) {
+            if (try component.menu_item(ctx, @src(), "Inspect", "", .{ .tag = "inspect" })) {
                 gallery.menu_open = false;
                 gallery.inspection_open = true;
                 // The menu is already in this layout. Drop it before the inspector settles.
@@ -199,7 +214,7 @@ pub const Gallery = struct {
     fn buttons(gallery: *Gallery, ctx: *Context) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
-        _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+        _ = try component.row_begin(ctx, @src(), gallery_row(ctx, 36));
         if (try element.button(ctx, @src(), "Save", .{ .tag = "save", .style = .filled })) {
             gallery.toast = true;
             gallery.act(.save);
@@ -241,20 +256,13 @@ pub const Gallery = struct {
 
     fn inputs(gallery: *Gallery, ctx: *Context) Error!void {
         var name: TextBuffer = .{ .bytes = &gallery.name_bytes, .len = gallery.name_len };
-        const padding: @import("metrics.zig").Space = if (ctx.metrics.unit == .pixel)
-            .toolbar_pad
-        else
-            .xs;
-        const typed = try text_input.text_input(ctx, @src(), &name, .{
-            .tag = "name",
-            .placeholder = "Name",
-            .frame_padding = padding,
-        });
+        const typed = try text_input.text_input(ctx, @src(), &name, .{ .tag = "name", .placeholder = "Name" });
         gallery.name_len = name.len;
         if (typed.changed) gallery.act(.name);
         if (typed.submitted) gallery.act(.submit);
         var notes: TextBuffer = .{ .bytes = &gallery.notes_bytes, .len = gallery.notes_len };
-        const inset = ctx.metrics.space(.sm) + element.box_padding(&ctx.metrics, padding, .thin);
+        const root_pad = ctx.metrics.space(if (ctx.metrics.unit == .pixel) .section_pad else .sm);
+        const inset = root_pad + element.box_padding(&ctx.metrics, .xs, .thin);
         const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
         const width = @max(1, ctx.metrics.size.width - reserved);
         const written = try text_input.text_input(ctx, @src(), &notes, .{
@@ -263,7 +271,6 @@ pub const Gallery = struct {
             .multiline = true,
             .lines = 3,
             .placeholder = "Notes",
-            .frame_padding = padding,
         });
         gallery.notes_len = notes.len;
         if (written.changed) gallery.act(.notes);
@@ -272,14 +279,10 @@ pub const Gallery = struct {
     fn items(gallery: *Gallery, ctx: *Context) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
-        const row_height: ?f32 = if (ctx.metrics.unit == .pixel)
-            28 * ctx.metrics.line / 20
-        else
-            null;
         const window = try scroll.scroll_list_begin(ctx, @src(), items_count, .{
             .tag = "items",
             .rows = 4,
-            .row_height = row_height,
+            .row_height = if (ctx.metrics.unit == .pixel) 32 * ctx.metrics.line / 20 else null,
         });
         for (window.first..window.end) |index| {
             var text_bytes: [16]u8 = undefined;
@@ -290,7 +293,6 @@ pub const Gallery = struct {
                 .key = .{ .number = index },
                 .tag = tag,
                 .selected = gallery.selected == index,
-                .row_height = row_height,
             });
             if (picked) {
                 gallery.selected = @intCast(index);
@@ -372,7 +374,7 @@ pub const Gallery = struct {
                 },
             });
             if (pixel) {
-                _ = try element.box_begin(ctx, @src(), toast_card.pixels(ctx, .none, .focus));
+                _ = try element.box_begin(ctx, @src(), toast_card.pixels(ctx, .none, .border_focus));
                 try toast_card.message(ctx, @src(), "Saved");
             } else {
                 _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
@@ -386,11 +388,25 @@ pub const Gallery = struct {
             layer.layer_end(ctx);
         }
         if (gallery.modal_open) {
+            const pixel = ctx.metrics.unit == .pixel;
+            const scale = ctx.metrics.line / 20;
             _ = try layer.layer_begin(ctx, @src(), .{
                 .layer = .modal,
                 .placement = .center,
                 .backdrop = true,
-                .card = .{ .tag = "modal", .direction = .column, .gap = .sm, .padding = .md, .fill = .surface, .border = .thin, .radius = .round },
+                .card = .{
+                    .tag = "modal",
+                    .direction = .column,
+                    .gap = .sm,
+                    .width = if (pixel) .{ .fixed = @min(
+                        520 * scale,
+                        @max(0, ctx.metrics.size.width - 48 * scale),
+                    ) } else .fit,
+                    .padding = if (pixel) .compact_height else .md,
+                    .fill = .surface,
+                    .border = .thin,
+                    .radius = .card,
+                },
             });
             _ = try element.label(ctx, @src(), "Discard the changes?", .{ .wrap = .none });
             _ = try component.row_begin(ctx, @src(), .{ .gap = .sm });
@@ -433,6 +449,16 @@ const RowModel = struct {
         return if (model.detail(row)) 2 * model.line else model.line;
     }
 };
+
+fn gallery_row(ctx: *const Context, points: f32) element.BoxOptions {
+    const pixel = ctx.metrics.unit == .pixel;
+    return .{
+        .width = .grow,
+        .height = if (pixel) .{ .fixed = points * ctx.metrics.line / 20 } else .fit,
+        .gap = if (pixel) .row_gap else .sm,
+        .align_y = .center,
+    };
+}
 
 /// A width of `columns` text columns: cells in a terminal, the advance of the ui text in pixels.
 fn width_of(ctx: *const Context, columns: u16) f32 {
