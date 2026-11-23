@@ -195,7 +195,7 @@ fn expect_slot_layout(probe: *Probe, plain: metrics.Rect, prefix: f32, suffix: f
     const start = try probe.box("rich_prefix");
     const end = try probe.box("rich_suffix");
     const close = try probe.box("tabs.2.close");
-    const gap = probe.ctx.metrics.gap(.sm);
+    const gap = probe.ctx.metrics.gap(.md);
     try expectEqual(plain.width + prefix + suffix + 3 * gap, rich.width);
     try expectEqual(rich.x + probe.ctx.metrics.gap(.md), start.x);
     try expectEqual(start.x + prefix + 2 * gap + 40, end.x);

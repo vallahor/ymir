@@ -388,7 +388,7 @@ test "ymui gallery structure: rich tab content gaps match" {
         defer setup.deinit();
         var structure: ChatGallery = .{ .page = .structure };
         _ = try setup.settle(ctx, &structure);
-        const gap = ctx.metrics.gap(.sm);
+        const gap = ctx.metrics.gap(.md);
         const overview = try tagged_box(ctx, "structure_tabs.0");
         const activity = try tagged_box(ctx, "structure_tabs.2");
         const draft = try tagged_box(ctx, "structure_tabs.3");

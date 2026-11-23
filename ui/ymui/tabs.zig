@@ -19,7 +19,7 @@ const assert = std.debug.assert;
 
 pub const ITEMS_MAX = radio.items_max;
 const TAG_BYTES_MAX = 64;
-const CONTENT_GAP: metrics.Space = .sm;
+const CONTENT_GAP: metrics.Space = .md;
 
 pub const Variant = enum(u8) { underline, pill };
 
