@@ -256,7 +256,11 @@ fn worktree_add(job: *Job) std.process.RunError!bool {
         .succeeded => return true,
         .failed => |stderr| {
             const first = first_line(stderr);
-            job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git worktree add failed: {s}", .{first[0..@min(first.len, ERROR_MAX - 40)]}) catch "git worktree add failed" };
+            job.outcome = .{ .failed = std.fmt.bufPrint(
+                &job.error_buffer,
+                "git worktree add failed: {s}",
+                .{first[0..@min(first.len, ERROR_MAX - 40)]},
+            ) catch "git worktree add failed" };
             return false;
         },
     }
@@ -271,7 +275,11 @@ fn job_ready(job: *Job) void {
 fn job_stopped(job: *Job, err: std.process.RunError) void {
     switch (err) {
         error.Canceled => job.canceled = true,
-        else => job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, "git did not run: {t}", .{err}) catch "git did not run" },
+        else => job.outcome = .{ .failed = std.fmt.bufPrint(
+            &job.error_buffer,
+            "git did not run: {t}",
+            .{err},
+        ) catch "git did not run" },
     }
 }
 
@@ -282,7 +290,13 @@ const Git = union(enum) {
 };
 
 /// Runs `git -C <cwd> <args>`; the output lives in `scratch`.
-fn git_run(io: Io, scratch: std.mem.Allocator, cwd: []const u8, args: []const []const u8, stdout_max: usize) std.process.RunError!Git {
+fn git_run(
+    io: Io,
+    scratch: std.mem.Allocator,
+    cwd: []const u8,
+    args: []const []const u8,
+    stdout_max: usize,
+) std.process.RunError!Git {
     std.debug.assert(args.len <= GIT_ARGS_MAX);
     var argv: [GIT_ARGS_MAX + 3][]const u8 = undefined;
     argv[0..3].* = .{ "git", "-C", cwd };
@@ -293,7 +307,8 @@ fn git_run(io: Io, scratch: std.mem.Allocator, cwd: []const u8, args: []const []
         .stderr_limit = .limited(OUTPUT_MAX),
         .timeout = git_deadline(io),
     });
-    return if (result.term.success()) .{ .succeeded = result.stdout } else .{ .failed = result.stderr };
+    if (result.term.success()) return .{ .succeeded = result.stdout };
+    return .{ .failed = result.stderr };
 }
 
 fn first_line(text: []const u8) []const u8 {
@@ -315,43 +330,109 @@ fn leftover_adopt(job: *Job) std.process.RunError!bool {
     var ref_buffer: ["refs/heads/".len + BRANCH_PREFIX.len + ID_MAX]u8 = undefined;
     const ref = std.fmt.bufPrint(&ref_buffer, "refs/heads/{s}", .{job.branch}) catch unreachable;
     if (!try folder_used(job.io, job.path)) {
-        switch (try git_run(job.io, scratch, job.root, &.{ "rev-parse", "--verify", "-q", ref }, OUTPUT_MAX)) {
+        switch (try git_run(
+            job.io,
+            scratch,
+            job.root,
+            &.{ "rev-parse", "--verify", "-q", ref },
+            OUTPUT_MAX,
+        )) {
             .succeeded => {},
             // No branch of the run: the add's failure stands.
             .failed => return false,
         }
         fixed.reset();
-        return switch (try git_run(job.io, scratch, job.root, &.{ "worktree", "add", job.path, job.branch }, OUTPUT_MAX)) {
+        return switch (try git_run(
+            job.io,
+            scratch,
+            job.root,
+            &.{ "worktree", "add", job.path, job.branch },
+            OUTPUT_MAX,
+        )) {
             .succeeded => true,
-            .failed => |stderr| refuse(job, "git worktree add of the branch {s} failed: {s}", .{ job.branch, first_line(stderr) }),
+            .failed => |stderr| refuse(
+                job,
+                "git worktree add of the branch {s} failed: {s}",
+                .{ job.branch, first_line(stderr) },
+            ),
         };
     }
-    const listed = switch (try git_run(job.io, scratch, job.root, &.{ "worktree", "list", "--porcelain" }, LIST_OUTPUT_MAX)) {
+    const listed = switch (try git_run(
+        job.io,
+        scratch,
+        job.root,
+        &.{ "worktree", "list", "--porcelain" },
+        LIST_OUTPUT_MAX,
+    )) {
         .succeeded => |stdout| worktree_find(stdout, job.path, ref),
-        .failed => |stderr| return refuse(job, "git worktree list failed: {s}", .{first_line(stderr)}),
+        .failed => |stderr| return refuse(
+            job,
+            "git worktree list failed: {s}",
+            .{first_line(stderr)},
+        ),
     };
-    if (!listed.found) return refuse(job, "the worktree path {s} exists and is not a worktree of this run", .{job.path});
-    if (listed.locked) return refuse(job, "the worktree {s} is from an add that did not end", .{job.path});
-    if (listed.branch != .run) return refuse(job, "the worktree {s} is not on the branch {s}", .{ job.path, job.branch });
+    if (!listed.found) return refuse(
+        job,
+        "the worktree path {s} exists and is not a worktree of this run",
+        .{job.path},
+    );
+    if (listed.locked) return refuse(
+        job,
+        "the worktree {s} is from an add that did not end",
+        .{job.path},
+    );
+    if (listed.branch != .run) return refuse(
+        job,
+        "the worktree {s} is not on the branch {s}",
+        .{ job.path, job.branch },
+    );
     fixed.reset();
     // Both outputs stay in `scratch`: no reset between the two reads.
-    const tree = switch (try git_run(job.io, scratch, job.path, &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir" }, OUTPUT_MAX)) {
+    const tree = switch (try git_run(
+        job.io,
+        scratch,
+        job.path,
+        &.{ "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir" },
+        OUTPUT_MAX,
+    )) {
         .succeeded => |stdout| stdout,
-        .failed => |stderr| return refuse(job, "git rev-parse failed in the worktree {s}: {s}", .{ job.path, first_line(stderr) }),
+        .failed => |stderr| return refuse(
+            job,
+            "git rev-parse failed in the worktree {s}: {s}",
+            .{ job.path, first_line(stderr) },
+        ),
     };
-    const own = switch (try git_run(job.io, scratch, job.root, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" }, OUTPUT_MAX)) {
+    const own = switch (try git_run(
+        job.io,
+        scratch,
+        job.root,
+        &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" },
+        OUTPUT_MAX,
+    )) {
         .succeeded => |stdout| std.mem.trim(u8, stdout, " \r\n"),
-        .failed => |stderr| return refuse(job, "git rev-parse failed in {s}: {s}", .{ job.root, first_line(stderr) }),
+        .failed => |stderr| return refuse(
+            job,
+            "git rev-parse failed in {s}: {s}",
+            .{ job.root, first_line(stderr) },
+        ),
     };
     var lines = std.mem.splitScalar(u8, std.mem.trim(u8, tree, " \r\n"), '\n');
     const top = std.mem.trimEnd(u8, lines.next() orelse "", "\r");
     const common = std.mem.trimEnd(u8, lines.next() orelse "", "\r");
-    if (!same_path(top, job.path) or !same_path(common, own)) return refuse(job, "the worktree path {s} exists and is not a worktree of this run", .{job.path});
+    if (!same_path(top, job.path) or !same_path(common, own)) return refuse(
+        job,
+        "the worktree path {s} exists and is not a worktree of this run",
+        .{job.path},
+    );
     return true;
 }
 
 fn refuse(job: *Job, comptime format: []const u8, args: anytype) bool {
-    job.outcome = .{ .failed = std.fmt.bufPrint(&job.error_buffer, format, args) catch "the worktree path or branch is not the run's own" };
+    job.outcome = .{ .failed = std.fmt.bufPrint(
+        &job.error_buffer,
+        format,
+        args,
+    ) catch "the worktree path or branch is not the run's own" };
     return false;
 }
 
@@ -841,7 +922,17 @@ test "workers prep: a stop that cancels git worktree add keeps the run queued wi
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
     try git(io, root, &.{ "init", "-q" });
-    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init" });
+    try git(io, root, &.{
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "init",
+    });
 
     var t = try db_module.TestDb.init();
     defer t.deinit();
@@ -851,7 +942,10 @@ test "workers prep: a stop that cancels git worktree add keeps the run queued wi
     defer prep.deinit();
     var context: u8 = 0;
     var scheduler: Scheduler = .init(testing.allocator, t.db, fake_clock.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = prep.preparer(),
     });
     defer scheduler.deinit();
@@ -871,7 +965,16 @@ fn test_repository(io: Io, root: []const u8, dir: Io.Dir) !void {
     try git(io, root, &.{ "init", "-q" });
     try dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = "old" });
     try git(io, root, &.{ "add", "tracked.txt" });
-    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init" });
+    try git(io, root, &.{
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+    });
 }
 
 /// A scheduler with a `Prep` on an inline executor, for the project at `root`.
@@ -889,10 +992,20 @@ const Harness = struct {
         errdefer h.t.deinit();
         h.fake_clock = .{ .wall = 1_000 };
         h.inline_executor = .{};
-        h.prep = try .init(testing.allocator, testing.io, h.inline_executor.executor(), root, "", 500);
+        h.prep = try .init(
+            testing.allocator,
+            testing.io,
+            h.inline_executor.executor(),
+            root,
+            "",
+            500,
+        );
         h.context = 0;
         h.scheduler = .init(testing.allocator, h.t.db, h.fake_clock.clock(), .{
-            .runners = .{ .context = &h.context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+            .runners = .{ .context = &h.context, .vtable = &.{
+                .spawn = NoRunners.spawn,
+                .kill = NoRunners.kill,
+            } },
             .preparer = h.prep.preparer(),
         });
     }
@@ -925,7 +1038,16 @@ test "workers prep: no folder at the path and the run's branch there: the tree c
     try git(io, root, &.{ "checkout", "-q", "-b", "ymir/yw_d" });
     try tmp.dir.writeFile(io, .{ .sub_path = "work.txt", .data = "work" });
     try git(io, root, &.{ "add", "work.txt" });
-    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "work" });
+    try git(io, root, &.{
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "-q",
+        "-m",
+        "work",
+    });
     try git(io, root, &.{ "checkout", "-q", "-" });
 
     var h: Harness = undefined;
@@ -937,12 +1059,18 @@ test "workers prep: no folder at the path and the run's branch there: the tree c
         try testing.expectEqualStrings("", run.@"error");
         try testing.expectEqual(run_module.State.running, run.state);
         var branch_buffer: [16]u8 = undefined;
-        try testing.expectEqualStrings(try std.fmt.bufPrint(&branch_buffer, "ymir/{s}", .{id}), run.wt_branch);
+        try testing.expectEqualStrings(
+            try std.fmt.bufPrint(&branch_buffer, "ymir/{s}", .{id}),
+            run.wt_branch,
+        );
         var tree = try Io.Dir.cwd().openDir(io, run.wt_path, .{});
         defer tree.close(io);
         try testing.expectEqualStrings("old", try tree.readFile(io, "tracked.txt", &buffer));
         // The branch is not reset: its own commit is in the tree.
-        if (std.mem.eql(u8, id, "yw_d")) try testing.expectEqualStrings("work", try tree.readFile(io, "work.txt", &buffer));
+        if (std.mem.eql(u8, id, "yw_d")) try testing.expectEqualStrings(
+            "work",
+            try tree.readFile(io, "work.txt", &buffer),
+        );
     }
 }
 
@@ -970,7 +1098,10 @@ test "workers prep: a folder at the path that is the run's whole worktree on its
     try testing.expectEqualStrings(tree_e, run.wt_path);
     // The tree is used as it is, not made again.
     var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("note", try tmp.dir.readFile(io, TREES_DIR ++ "/yw_e/note.txt", &buffer));
+    try testing.expectEqualStrings(
+        "note",
+        try tmp.dir.readFile(io, TREES_DIR ++ "/yw_e/note.txt", &buffer),
+    );
 }
 
 test "workers prep: a plain folder, a wrong tree, a partial add or a refused add fails the start and keeps everything" {
@@ -1032,12 +1163,20 @@ test "workers prep: a plain folder, a wrong tree, a partial add or a refused add
     }
     // Everything stays as it was.
     var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("mine", try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer));
+    try testing.expectEqualStrings(
+        "mine",
+        try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer),
+    );
     _ = try tmp.dir.statFile(io, TREES_DIR ++ "/yw_a/.git", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, TREES_DIR ++ "/yw_a/tracked.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, TREES_DIR ++ "/yw_a/tracked.txt", .{}),
+    );
     try git(io, tree_g, &.{ "status", "--porcelain" });
     try git(io, tree_h, &.{ "status", "--porcelain" });
-    for ([_][]const u8{ "ymir/yw_a", "other_g", "ymir/yw_f" }) |branch| try git(io, root, &.{ "rev-parse", "--verify", "-q", branch });
+    for ([_][]const u8{ "ymir/yw_a", "other_g", "ymir/yw_f" }) |branch| {
+        try git(io, root, &.{ "rev-parse", "--verify", "-q", branch });
+    }
     try git(io, second_root, &.{ "rev-parse", "--verify", "-q", "ymir/yw_h" });
 }
 
@@ -1055,7 +1194,12 @@ const CanceledOpen = struct {
         return .{ .userdata = testing.io.userdata, .vtable = &canceled_open.vtable };
     }
 
-    fn open_dir(_: ?*anyopaque, _: Io.Dir, _: []const u8, _: Io.Dir.OpenOptions) Io.Dir.OpenError!Io.Dir {
+    fn open_dir(
+        _: ?*anyopaque,
+        _: Io.Dir,
+        _: []const u8,
+        _: Io.Dir.OpenOptions,
+    ) Io.Dir.OpenError!Io.Dir {
         return error.Canceled;
     }
 };
@@ -1081,7 +1225,10 @@ test "workers prep: a stop while the repair reads the run's folder keeps the run
     defer prep.deinit();
     var context: u8 = 0;
     var scheduler: Scheduler = .init(gpa, t.db, fake_clock.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = prep.preparer(),
     });
     defer scheduler.deinit();
@@ -1094,7 +1241,10 @@ test "workers prep: a stop while the repair reads the run's folder keeps the run
     try testing.expectEqual(run_module.State.queued, run.state);
     try testing.expectEqual(@as(usize, 1), prep.waiting.items.len);
     var buffer: [16]u8 = undefined;
-    try testing.expectEqualStrings("mine", try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer));
+    try testing.expectEqualStrings(
+        "mine",
+        try tmp.dir.readFile(io, TREES_DIR ++ "/yw_c/mine.txt", &buffer),
+    );
 }
 
 test "workers prep: a prepare keeps git's link to another worktree whose folder is missing" {
@@ -1121,7 +1271,10 @@ test "workers prep: a prepare keeps git's link to another worktree whose folder 
     defer prep.deinit();
     var context: u8 = 0;
     var scheduler: Scheduler = .init(gpa, t.db, fake_clock.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = prep.preparer(),
     });
     defer scheduler.deinit();

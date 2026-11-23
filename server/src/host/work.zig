@@ -721,7 +721,10 @@ pub const POOL_STOP_TIMEOUT_MS = 5_000;
 /// POOL_STOP_TIMEOUT_MS, then frees every job. On error a pool task can still use its job:
 /// the caller frees nothing the pool can reach.
 pub fn wait_all(h: *Host) host.Pool.StopError!void {
-    try h.pool.stop_timeout(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(POOL_STOP_TIMEOUT_MS) } });
+    try h.pool.stop_timeout(.{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(POOL_STOP_TIMEOUT_MS),
+    } });
     on_pool(h);
     for (&h.jobs) |*job| {
         if (job.state != .free) job_free(h, job);
@@ -762,7 +765,13 @@ const TestHost = struct {
         t.* = .{ .loop = undefined, .pool = undefined, .h = undefined };
         t.loop = try host.Loop.init(gpa, testing.io, t.clock.clock(), .{});
         errdefer t.loop.deinit();
-        t.pool = try host.Pool.init(gpa, testing.io, &t.loop, host.token(.pool_signal, 0, 0, 0), .{ .threads = 1, .jobs_max = SNAPSHOT_JOBS });
+        t.pool = try host.Pool.init(
+            gpa,
+            testing.io,
+            &t.loop,
+            host.token(.pool_signal, 0, 0, 0),
+            .{ .threads = 1, .jobs_max = SNAPSHOT_JOBS },
+        );
         t.h = .{
             .gpa = gpa,
             .io = testing.io,
@@ -873,7 +882,8 @@ const TestHost = struct {
 
     /// The runner of `slot` sends `line`; the host reads it as on a readable event.
     fn runner_says(t: *TestHost, slot: u32, line: []const u8) !void {
-        if (c.write(t.runner_peers[slot], line.ptr, line.len) != @as(isize, @intCast(line.len))) return error.WriteFailed;
+        const written = c.write(t.runner_peers[slot], line.ptr, line.len);
+        if (written != @as(isize, @intCast(line.len))) return error.WriteFailed;
         runners.on_fd(&t.h, slot, t.runner_list[slot].gen, .{ .token = 0, .kind = .readable });
     }
 
@@ -884,7 +894,11 @@ const TestHost = struct {
         var chunk: [4096]u8 = undefined;
         var reads: u32 = 0;
         while (reads < 1024) : (reads += 1) {
-            var poll_fd = [1]c.pollfd{.{ .fd = t.client_peers[slot], .events = c.POLL.IN, .revents = 0 }};
+            var poll_fd = [1]c.pollfd{.{
+                .fd = t.client_peers[slot],
+                .events = c.POLL.IN,
+                .revents = 0,
+            }};
             if (c.poll(&poll_fd, 1, 0) <= 0) break;
             const n = c.read(t.client_peers[slot], &chunk, chunk.len);
             if (n <= 0) break;
@@ -904,12 +918,24 @@ const TestHost = struct {
         const job = &t.h.jobs[index];
         const session = try gpa.dupe(u8, "s1");
         errdefer gpa.free(session);
-        job.* = .{ .state = .running, .pending = true, .gpa = gpa, .client = ref, .session = session, .id = try gpa.dupe(u8, id) };
+        job.* = .{
+            .state = .running,
+            .pending = true,
+            .gpa = gpa,
+            .client = ref,
+            .session = session,
+            .id = try gpa.dupe(u8, id),
+        };
         return job;
     }
 
     fn result(job: *SnapshotJob, last: i64, snapshot: []const u8) !void {
-        job.result = .{ .failure = .none, .last_seq = last, .cursor = last, .snapshot = try testing.allocator.dupe(u8, snapshot) };
+        job.result = .{
+            .failure = .none,
+            .last_seq = last,
+            .cursor = last,
+            .snapshot = try testing.allocator.dupe(u8, snapshot),
+        };
         job.has_result = true;
     }
 };
@@ -1133,7 +1159,11 @@ test "host work: a pending read: unsubscribe, a runner change and a client close
     defer t.destroy();
     const ref = try t.open_client(0);
     var job = try t.running_job(0, ref, "\"request\\u0020A\"");
-    host.handle(&t.h, ref, "{\"id\":2,\"method\":\"session/unsubscribe\",\"params\":{\"session\":\"s1\"}}");
+    host.handle(
+        &t.h,
+        ref,
+        "{\"id\":2,\"method\":\"session/unsubscribe\",\"params\":{\"session\":\"s1\"}}",
+    );
     try testing.expect(!job.pending);
     try testing.expect(job.cancelled.load(.acquire));
     try testing.expect(has(try t.wire(0), "\"id\":\"request\\u0020A\",\"error\""));
@@ -1189,7 +1219,11 @@ test "host work: the live bridge goes out after the reply in order, without the 
     try testing.expect(snapshot_buffer(&t.h, 0, "s1", reset, null));
     try testing.expect(snapshot_buffer(&t.h, 0, "s1", "completed6", 6));
     // A pending client is not subscribed: an ask and presence do not overtake the reply.
-    try t.runner_says(0, "{\"jsonrpc\":\"2.0\",\"id\":\"approval\",\"method\":\"request/approval\",\"params\":{\"session\":\"s1\"}}\n");
+    try t.runner_says(
+        0,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"approval\",\"method\":\"request/approval\"," ++
+            "\"params\":{\"session\":\"s1\"}}\n",
+    );
     host.presence_changed(&t.h, "s1");
     try testing.expectEqual(0, (try t.wire(0)).len);
     try testing.expect(bridge_valid(job));
@@ -1204,7 +1238,11 @@ test "host work: the live bridge goes out after the reply in order, without the 
     try testing.expectEqual(0, t.h.live_lines);
 
     // A gap in the durable events fails the read before any snapshot goes out.
-    host.handle(&t.h, ref, "{\"id\":8,\"method\":\"session/unsubscribe\",\"params\":{\"session\":\"s1\"}}");
+    host.handle(
+        &t.h,
+        ref,
+        "{\"id\":8,\"method\":\"session/unsubscribe\",\"params\":{\"session\":\"s1\"}}",
+    );
     try t.clear(0);
     job = try t.running_job(0, ref, "9");
     job.runner = runners.runner_ref(&t.h, 0);
@@ -1274,7 +1312,14 @@ test "host work: a read that waits for its runner and overflows the bridge frees
     defer t.destroy();
     const ref = try t.open_client(0);
     for (&t.h.jobs) |*job| {
-        job.* = .{ .state = .waiting_ready, .pending = true, .gpa = testing.allocator, .client = ref, .session = try testing.allocator.dupe(u8, "s1"), .id = try testing.allocator.dupe(u8, "1") };
+        job.* = .{
+            .state = .waiting_ready,
+            .pending = true,
+            .gpa = testing.allocator,
+            .client = ref,
+            .session = try testing.allocator.dupe(u8, "s1"),
+            .id = try testing.allocator.dupe(u8, "1"),
+        };
         for (0..LIVE_LINES) |_| try testing.expect(snapshot_buffer(&t.h, 0, "s1", "", null));
         try testing.expect(snapshot_buffer(&t.h, 0, "s1", "", null));
         try testing.expectEqual(State.free, job.state);
@@ -1300,7 +1345,10 @@ test "host work: stopping cancels a running and a queued snapshot before their s
         fn read(context: *anyopaque) void {
             const gate: *@This() = @ptrCast(@alignCast(context));
             gate.started.set(testing.io);
-            gate.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| switch (err) {
+            gate.release.waitTimeout(testing.io, .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromSeconds(5),
+            } }) catch |err| switch (err) {
                 error.Timeout => {
                     gate.timed_out.store(true, .release);
                     return;
@@ -1323,9 +1371,16 @@ test "host work: stopping cancels a running and a queued snapshot before their s
     first.db_path_set = true;
     second.db_path = try t.h.gpa.dupeSentinel(u8, "missing", 0);
     second.db_path_set = true;
-    try t.pool.submit(.{ .run = Gate.read, .context = &gate, .token = host.token(.snapshot_job, 0, 0, 0) });
+    try t.pool.submit(.{
+        .run = Gate.read,
+        .context = &gate,
+        .token = host.token(.snapshot_job, 0, 0, 0),
+    });
     submit(&t.h, second);
-    try gate.started.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try gate.started.waitTimeout(testing.io, .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    } });
     // One reader owns its slot. The other waits in the single-thread pool.
     t.pool.mutex.lockUncancelable(testing.io);
     const running = t.pool.running;
@@ -1379,7 +1434,16 @@ test "host work: a fork whose folder already exists fails and keeps the folder a
         defer gpa.free(to);
         const job = &t.h.forks[0];
         // `fork_done` frees `buffer`; the paths belong to the test.
-        job.* = .{ .state = .running, .gpa = gpa, .io = io, .buffer = try gpa.alloc(u8, 1), .session = case.folder, .dir = dir, .from = from, .to = to };
+        job.* = .{
+            .state = .running,
+            .gpa = gpa,
+            .io = io,
+            .buffer = try gpa.alloc(u8, 1),
+            .session = case.folder,
+            .dir = dir,
+            .from = from,
+            .to = to,
+        };
         fork_run(job);
         try testing.expectEqual(ForkOutcome{ .failed = case.err }, job.outcome.?);
         fork_done(&t.h, job);
@@ -1408,7 +1472,9 @@ test "host work: the host's stop interrupts a SQL statement that already runs" {
             defer db.close();
             db.interrupt_with(&interrupt);
             // No end of its own: only an interrupt stops it.
-            var statement = db.prepare("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n") catch |err| {
+            const sql = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) " ++
+                "SELECT count(*) FROM n";
+            var statement = db.prepare(sql) catch |err| {
                 query.failure = err;
                 return;
             };
@@ -1423,8 +1489,15 @@ test "host work: the host's stop interrupts a SQL statement that already runs" {
     // Before `t.destroy`: a failed check does not leave the statement running.
     defer query.release.store(true, .release);
     // A token kind that `on_pool` does not take.
-    try t.pool.submit(.{ .run = Query.run, .context = &query, .token = host.token(.stop, 0, 0, 0) });
-    try query.started.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    try t.pool.submit(.{
+        .run = Query.run,
+        .context = &query,
+        .token = host.token(.stop, 0, 0, 0),
+    });
+    try query.started.waitTimeout(testing.io, .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    } });
     t.h.stopping = true;
     try wait_all(&t.h);
     try testing.expect(!query.release.load(.acquire));
@@ -1449,7 +1522,15 @@ test "host work: a fork that the stop interrupted mid-statement leaves no sessio
     const dir = try gpa.dupe(u8, real);
     const job = &t.h.forks[0];
     // The fork made the folder before the stop interrupted it.
-    job.* = .{ .state = .running, .gpa = gpa, .io = io, .buffer = dir, .dir = dir, .session = "f1", .dir_made = true };
+    job.* = .{
+        .state = .running,
+        .gpa = gpa,
+        .io = io,
+        .buffer = dir,
+        .dir = dir,
+        .session = "f1",
+        .dir_made = true,
+    };
     job.outcome = .{ .failed = error.Interrupted };
     t.h.stopping = true;
     fork_done(&t.h, job);
@@ -1462,7 +1543,10 @@ test "host work: a new subscribe replaces the pending one; it waits for runner/r
     const gpa = testing.allocator;
     const t = try TestHost.create();
     defer t.destroy();
-    try t.h.projects.append(gpa, .{ .id = try gpa.dupe(u8, "p_1"), .root = try gpa.dupe(u8, "unused") });
+    try t.h.projects.append(gpa, .{
+        .id = try gpa.dupe(u8, "p_1"),
+        .root = try gpa.dupe(u8, "unused"),
+    });
     const ref = try t.open_client(0);
     const old = try t.running_job(0, ref, "\"request\\u0020A\"");
     try t.open_runner(0, false);

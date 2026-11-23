@@ -322,13 +322,24 @@ fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     job.cleanup = job.from;
     if (job.force) {
-        const outcome = remove(job.io, job.memory, job.root, job.path, job.branch, true) catch |err| switch (err) {
+        const outcome = remove(
+            job.io,
+            job.memory,
+            job.root,
+            job.path,
+            job.branch,
+            true,
+        ) catch |err| switch (err) {
             error.Canceled => {
                 job.canceled = true;
                 return;
             },
             else => {
-                job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git did not run: {t}", .{err}) catch Why.PENDING ++ "git did not run";
+                job.why = std.fmt.bufPrint(
+                    &job.why_buffer,
+                    Why.PENDING ++ "git did not run: {t}",
+                    .{err},
+                ) catch Why.PENDING ++ "git did not run";
                 return;
             },
         };
@@ -341,13 +352,24 @@ fn run_job(context: *anyopaque) void {
         }
         return;
     }
-    const facts = facts_of(job.io, job.memory, job.root, job.path, job.branch, job.base) catch |err| switch (err) {
+    const facts = facts_of(
+        job.io,
+        job.memory,
+        job.root,
+        job.path,
+        job.branch,
+        job.base,
+    ) catch |err| switch (err) {
         error.Canceled => {
             job.canceled = true;
             return;
         },
         else => {
-            job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git status failed in {s}: {t}", .{ job.path, err }) catch Why.PENDING ++ "git status failed";
+            job.why = std.fmt.bufPrint(
+                &job.why_buffer,
+                Why.PENDING ++ "git status failed in {s}: {t}",
+                .{ job.path, err },
+            ) catch Why.PENDING ++ "git status failed";
             return;
         },
     };
@@ -357,13 +379,24 @@ fn run_job(context: *anyopaque) void {
     job.why = step.why;
     job.ask_parent = step.ask_parent;
     if (step.cleanup != .approved or facts.dirty) return;
-    const outcome = remove(job.io, job.memory, job.root, job.path, job.branch, false) catch |err| switch (err) {
+    const outcome = remove(
+        job.io,
+        job.memory,
+        job.root,
+        job.path,
+        job.branch,
+        false,
+    ) catch |err| switch (err) {
         error.Canceled => {
             job.canceled = true;
             return;
         },
         else => {
-            job.why = std.fmt.bufPrint(&job.why_buffer, Why.PENDING ++ "git did not run: {t}", .{err}) catch Why.PENDING ++ "git did not run";
+            job.why = std.fmt.bufPrint(
+                &job.why_buffer,
+                Why.PENDING ++ "git did not run: {t}",
+                .{err},
+            ) catch Why.PENDING ++ "git did not run";
             return;
         },
     };

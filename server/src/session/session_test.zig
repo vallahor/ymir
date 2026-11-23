@@ -308,7 +308,13 @@ test "session: a cancelled read stops a full snapshot before its statements" {
     try testing.expectEqual(session.Failure.read, result.failure);
     try testing.expectEqualStrings("", result.snapshot);
     cancelled.store(false, .release);
-    var full = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "p_1", .full = true, .cancelled = &cancelled });
+    var full = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .full = true,
+        .cancelled = &cancelled,
+    });
     defer full.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, full.failure);
 }

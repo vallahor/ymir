@@ -248,7 +248,12 @@ pub const Db = struct {
     /// Statements on this connection stop when `interrupt` asks for it. `interrupt` must
     /// stay valid until the connection closes.
     pub fn interrupt_with(db: Db, interrupt: *const Interrupt) void {
-        c.sqlite3_progress_handler(db.handle, INTERRUPT_INSTRUCTIONS, Interrupt.progress, @constCast(interrupt));
+        c.sqlite3_progress_handler(
+            db.handle,
+            INTERRUPT_INSTRUCTIONS,
+            Interrupt.progress,
+            @constCast(interrupt),
+        );
     }
 
     pub fn busy_timeout(db: Db, timeout_ms: u31) Error!void {

@@ -220,7 +220,7 @@ const Gate = struct {
     fn wait(context: *anyopaque) void {
         const self: *Gate = @ptrCast(@alignCast(context));
         self.started.set(testing.io);
-        self.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch |err| {
+        self.release.waitTimeout(testing.io, seconds(5)) catch |err| {
             self.cancelled = err == error.Canceled;
         };
     }
@@ -250,7 +250,11 @@ test "loop pool: stop cancels an executing job before it returns the token" {
     try testing.expect(gate.cancelled);
     var tokens: [1]Token = undefined;
     try testing.expectEqualSlices(Token, &.{7}, pool.take_done(&tokens));
-    try testing.expectError(error.Stopping, pool.submit(.{ .run = Gate.wait, .context = &gate, .token = 8 }));
+    try testing.expectError(error.Stopping, pool.submit(.{
+        .run = Gate.wait,
+        .context = &gate,
+        .token = 8,
+    }));
 }
 
 test "loop pool: a stop timeout keeps the context of a job that still runs" {
@@ -264,7 +268,10 @@ test "loop pool: a stop timeout keeps the context of a job that still runs" {
     defer gate.release.set(testing.io);
     try pool.submit(.{ .run = Gate.hold, .context = &gate, .token = 9 });
     try gate.started.waitTimeout(testing.io, seconds(2));
-    const short: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } };
+    const short: std.Io.Timeout = .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(20),
+    } };
     try testing.expectError(error.Timeout, pool.stop_timeout(short));
     // The job still owns its context and its token.
     var tokens: [1]Token = undefined;
