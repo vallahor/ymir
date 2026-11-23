@@ -174,8 +174,7 @@ pub fn draw_bar(
         extent.* = ctx.text_size(.small, label).width + 24 * scale;
         width += extent.*;
     }
-    const x = std.math.clamp(anchor.center().x - width / 2, row.x, @max(row.x,
-        row.x + row.width - width));
+    const x = std.math.clamp(anchor.center().x - width / 2, row.x, @max(row.x, row.x + row.width - width));
     menu.card = try ymui.layer_begin(ctx, @src(), .{
         .origin = .{ .x = x, .y = row.y - 34 * scale },
         .shadow = true,
@@ -225,7 +224,7 @@ pub fn draw_bar(
         if (!usable) try ymui.tooltip(ctx, id, switch (tab) {
             .skills => if (availability == .loading) "Loading skills…" else "No skills available",
             .plugins => "Plugin management is not available in this client",
-            .payload => "The server does not expose the last request payload",
+            .payload => "Payload inspection is not available in this client",
             .profiler => "Profiling is not available in this client",
         }, .above);
         if (selected) {
@@ -238,22 +237,4 @@ pub fn draw_bar(
         ymui.box_end(ctx);
     }
     return choice;
-} = .{ .placement = .above, .trap = true };
-    options.card.tag = "status_more_menu";
-    menu.card = try ymui.layer_begin(ctx, @src(), options);
-    defer ymui.layer_end(ctx);
-    if (try ymui.list_item(ctx, @src(), "Skills", .{
-        .tag = "status_more_skills",
-        .selected = skills == .ready,
-        .disabled = skills != .ready,
-    })) {
-        menu.card = .none;
-        ctx.refresh(@src());
-        return .skills;
-    }
-    if (skills != .ready) {
-        const reason = if (skills == .loading) "Loading skills…" else "No skills available";
-        _ = try ymui.label(ctx, @src(), reason, .{ .role = .small, .color = .muted });
-    }
-    return if (opening) .opened else .none;
 }

@@ -983,14 +983,14 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     for (frame.commands) |cmd| {
         if (cmd.kind == .rectangle and baseline.contains(cmd.box.center()) and
-            cmd.box.width == 24 and cmd.box.height == 4) {
+            cmd.box.width == 24 and cmd.box.height == 4)
+        {
             try testing.expectEqual(screen.ctx.options.theme.rgba(.border), cmd.kind.rectangle.color);
             break;
         }
     } else return error.MissingWeeklyMeter;
     const row = screen.ctx.box_of(screen.app.status.row_id).?;
-    const x = std.math.clamp(opener.center().x - menu.width / 2, row.x,
-        @max(row.x, row.x + row.width - menu.width));
+    const x = std.math.clamp(opener.center().x - menu.width / 2, row.x, @max(row.x, row.x + row.width - menu.width));
     try testing.expectApproxEqAbs(x, menu.x, 0.01);
     try testing.expectEqual(opener.y - 4, menu.y + menu.height);
     const tags = [_][]const u8{ "timeline", "status", "status_more", "status_skills", "prompt" };
