@@ -1382,7 +1382,7 @@ fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
         @src(),
         "Details",
         &kit.structure_open,
-        .{ .tag = "structure_disclosure" },
+        .{ .tag = "structure_disclosure", .motion = .reveal },
     );
     if (details.open) {
         _ = try element.label(ctx, @src(), "Extra details go here.", .{});
@@ -1392,6 +1392,7 @@ fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const group = try structure_disclosure.accordion_begin(ctx, @src(), flags, .{
         .bordered = true,
         .tag = "structure_accordion",
+        .motion = .reveal,
     });
     const titles = [_][]const u8{ "Local files", "Shared files" };
     for (titles, flags.*, 0..) |title, open, index| {
