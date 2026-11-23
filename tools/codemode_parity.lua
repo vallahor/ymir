@@ -781,7 +781,8 @@ local function compare_rows(id, ref, zig)
     ok and "pass" or "FAIL", id, tostring(ref.is_error), tostring(zig.is_error)))
   local r = 1
   for i, test in ipairs(spec) do
-    local expected = test.expected
+    -- A recorded expected text gets the same machine values as the two arms' texts.
+    local expected = test.expected and machine_values(test.expected)
     local aligned = true
     if test.last >= test.first then
       local from = reference[r]
