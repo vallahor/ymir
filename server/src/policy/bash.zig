@@ -857,7 +857,7 @@ pub fn command_head(arena: std.mem.Allocator, words: []const []const u8) Error!C
     return head;
 }
 
-const STDIN_PATHS = std.StaticStringMap(void).initComptime(.{
+pub const STDIN_PATHS = std.StaticStringMap(void).initComptime(.{
     .{"/dev/stdin"},
     .{"/dev/fd/0"},
     .{"/proc/self/fd/0"},

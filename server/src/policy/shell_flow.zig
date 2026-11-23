@@ -149,7 +149,7 @@ const Graph = struct {
 
 /// The output is not static script text if an active substitution can contain a here-input.
 fn substituted_input(token: shell_tokens.Token) bool {
-    return token.command_substitution and std.mem.find(u8, token.word, "<<") != null;
+    return token.substitution != .none and std.mem.find(u8, token.word, "<<") != null;
 }
 
 fn redirect(op: shell_tokens.Op) bool {
@@ -219,7 +219,7 @@ pub const Plan = struct {
                             std.mem.trimStart(u8, token.word, "0123456789").len == 0) continue;
                     }
                     const ports = try graph.stage(arena, frame);
-                    if (token.command_substitution) try graph.sinks.append(arena, ports.input);
+                    if (token.substitution == .reader) try graph.sinks.append(arena, ports.input);
                     if (graph.words.items.len - frame.words_start == bash.WORDS_MAX) {
                         return error.FlowLimit;
                     }
@@ -273,7 +273,7 @@ pub const Plan = struct {
                     if (target) |word| {
                         index += 1;
                         // A here-doc delimiter is not expanded.
-                        if (word.command_substitution and token.op != .heredoc and
+                        if (word.substitution == .reader and token.op != .heredoc and
                             token.op != .heredoc_tabs) try graph.sinks.append(arena, ports.input);
                     }
                     switch (token.op) {

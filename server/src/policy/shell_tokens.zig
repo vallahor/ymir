@@ -41,6 +41,8 @@ pub const Op = enum {
     open_body,
 };
 
+const Substitution = enum { none, command, reader };
+
 pub const Token = struct {
     op: Op,
     /// A word with its quotes removed; `$(...)` and backticks stay as written.
@@ -50,7 +52,7 @@ pub const Token = struct {
     bare: bool = false,
     dynamic: bool = false,
     flow: enum { ordinary, syntax, definition, literal_keyword } = .ordinary,
-    command_substitution: bool = false,
+    substitution: Substitution = .none,
     /// Only a body token: the offset of its redirect in this source.
     redirect_start: u32 = 0,
     start: u32,
@@ -154,7 +156,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
         var out: std.ArrayList(u8) = .empty;
         var bare = true;
         var dynamic = text[at] == '~';
-        var command_substitution = false;
+        var substitution: Substitution = .none;
         while (at < text.len and !ends_word(text[at])) {
             switch (text[at]) {
                 '\'' => {
@@ -188,8 +190,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                         if (byte == '$' or byte == '`') {
                             dynamic = true;
                             const end = substitution_end(text, at);
-                            command_substitution = command_substitution or
-                                has_command_substitution(text[at..end]);
+                            substitution = try expansion_kind(arena, substitution, text[at..end]);
                             try out.appendSlice(arena, text[at..end]);
                             at = end;
                             continue;
@@ -216,8 +217,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                 '$', '`' => {
                     dynamic = true;
                     const end = substitution_end(text, at);
-                    command_substitution = command_substitution or
-                        has_command_substitution(text[at..end]);
+                    substitution = try expansion_kind(arena, substitution, text[at..end]);
                     try out.appendSlice(arena, text[at..end]);
                     at = end;
                 },
@@ -232,7 +232,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
             .word = out.items,
             .bare = bare,
             .dynamic = dynamic,
-            .command_substitution = command_substitution,
+            .substitution = substitution,
             .start = offset(start),
             .end = offset(at),
         });
@@ -515,10 +515,34 @@ fn delimiter_tag(raw: []const u8) []const u8 {
     return rest[0..end];
 }
 
-/// A command in an active expansion can read stdin, including inside a parameter default.
-fn has_command_substitution(expansion: []const u8) bool {
-    return std.mem.find(u8, expansion, "$(") != null or
-        std.mem.findScalar(u8, expansion, '`') != null;
+/// Only the active expansion can borrow the stage's input. A path suffix outside it cannot.
+fn expansion_kind(
+    arena: std.mem.Allocator,
+    prior: Substitution,
+    expansion: []const u8,
+) Error!Substitution {
+    if (prior == .reader) return prior;
+    if (std.mem.find(u8, expansion, "$(") == null and
+        std.mem.findScalar(u8, expansion, '`') == null) return prior;
+    // Keep the raw header check unchanged. Inside the expansion also recognize split shell
+    // names, as in b''ash, and quoted stdin operands. The source bounds the scratch space.
+    const syntax = "'\"\\";
+    const names = if (std.mem.findAny(u8, expansion, syntax) == null) expansion else decoded: {
+        const bytes = try arena.alloc(u8, expansion.len);
+        var n: usize = 0;
+        for (expansion) |byte| {
+            if (std.mem.findScalar(u8, syntax, byte) != null) continue;
+            bytes[n] = byte;
+            n += 1;
+        }
+        break :decoded bytes[0..n];
+    };
+    if (@import("shell_header.zig").names_shell(names)) return .reader;
+    var words = std.mem.tokenizeAny(u8, names, " \t\r\n(){}<>|;&`");
+    while (words.next()) |word| {
+        if (@import("bash.zig").STDIN_PATHS.has(word)) return .reader;
+    }
+    return .command;
 }
 
 /// The end of the expansion at `text[at]` (`$(...)`, backticks, `${...}` or `$name`): the

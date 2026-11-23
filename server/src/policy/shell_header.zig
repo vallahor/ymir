@@ -8,7 +8,7 @@ fn word_byte(byte: u8) bool {
     return byte == '_' or std.ascii.isAlphanumeric(byte);
 }
 
-fn names_shell(line: []const u8) bool {
+pub fn names_shell(line: []const u8) bool {
     var at: usize = 0;
     while (at < line.len) {
         if (!word_byte(line[at])) {
@@ -45,9 +45,8 @@ fn data_only(header: []const Token) bool {
     const data = atoms[0..header.len];
     // printf prints its argument; it does not execute the input body.
     if (std.mem.eql(Atom, data, &.{ .printf, .@"%s", .bash, .doc, .delimiter })) return true;
-    // grep matches the word bash, whether it gets the body directly or through cat.
+    // grep matches its pattern against the body that it reads directly.
     if (std.mem.eql(Atom, data, &.{ .grep, .bash, .doc, .delimiter })) return true;
-    if (std.mem.eql(Atom, data, &.{ .cat, .doc, .delimiter, .pipe, .grep, .bash })) return true;
     // The version command starts after the command with the redirect ends.
     const separate: []const Atom = &.{ .cat, .doc, .delimiter, .sequence, .bash, .@"-V" };
     if (std.mem.eql(Atom, data, separate)) return true;

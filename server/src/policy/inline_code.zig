@@ -783,7 +783,7 @@ test "inline code: shell input routes agree with the hard-lock parser" {
         .{ .text = "cat <<E | bash --\nMARK\nE" },
         .{ .text = "! { b''ash; } <<E\nMARK\nE" },
         .{ .text = "cat <<E | grep x\nMARK\nE", .script = false },
-        .{ .text = "cat <<E | grep bash\nMARK\nE", .script = false },
+        .{ .text = "cat <<E | grep bash\nMARK\nE", .script = true },
         .{ .text = "cat <<E; bash -V\nMARK\nE", .script = false },
         .{ .text = "bash | cat <<E\nMARK\nE", .script = false },
         .{ .text = "{ cat; } <<E\nMARK\nE", .script = false },
