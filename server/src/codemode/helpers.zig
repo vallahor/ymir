@@ -206,6 +206,7 @@ pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured re
 const PARALLEL_HELP = "parallel is gone: call tools directly; independent calls already run in parallel.";
 
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
+const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief" };
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
 
 pub const SPECS = std.EnumArray(Helper, Spec).init(.{
@@ -1216,7 +1217,25 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    const named = try check_named(ev, helper, value.table_value(copy), ev.builtin_lua);
+    const input = value.table_value(copy);
+    if (helper == .worker and get(ev, copy, "action").kind == .nil and
+        get(ev, copy, "steer").kind == .nil) return value.table_value((try check_named_form(
+        ev,
+        helper,
+        input,
+        false,
+        .{
+            .fields = &WORKER_FIELDS,
+            .field_text = "id, cancel, model, effort, brief",
+            .custom_fields = true,
+        },
+    )).table);
+    if (helper == .wait and value.truthy(get(ev, copy, "ids"))) {
+        if (!value.truthy(get(ev, copy, "mail"))) {
+            return wait_workers_fields(ev, input, NIL);
+        }
+    }
+    const named = try check_named(ev, helper, input, ev.builtin_lua);
     return value.table_value(named);
 }
 

@@ -5646,6 +5646,28 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     try testing.expect(std.mem.startsWith(u8, output.text, expected));
 }
 
+test "runner process: coordination refuses invalid close, worker and wait fields" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local function refused(helper, args, want)
+        \\  local ok, line = pcall(helper, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\refused(close, {step={}}, [[close: step= is required (close acts on one step): close{step=N, checks={{n=1, pass=true}}}]])
+        \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, brief')
+        \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
+        \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, effort, brief')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, seconds')
+        \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
+        \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
+}
+
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -5694,8 +5716,8 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     // to the host as a request row.
     try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
-        "answer|worker: no worker yw_zz|worker: id is required: " ++
-        "worker{id=\"yw_...\", cancel=true}" ++ comptime trace_tail(
+        "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
+        "id, cancel, model, effort, brief" ++ comptime trace_tail(
         6,
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
             "\n  5,worker,failed,-\n  6,worker,failed,-",

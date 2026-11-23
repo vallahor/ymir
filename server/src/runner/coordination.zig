@@ -989,7 +989,7 @@ fn step_done(
 ) Allocator.Error!catalog_module.Result {
     const result = try coordination.close(arena, args_json);
     if (result.failed) return result;
-    const args = parse_args(CloseArgs, arena, args_json) catch |err|
+    const args = parse_args(StepDoneArgs, arena, args_json) catch |err|
         return bad_args(arena, .step_done, err);
     const id = coordination.coordinator.caller.plan;
     const found = planner.load(coordination.planner_db, arena, id) catch |err|
@@ -1018,7 +1018,12 @@ const CheckIn = struct { n: u32 = 0, pass: bool = false, note: []const u8 = "", 
     "",
     exit: ?i64 = null };
 const CheckOut = struct { n: u32, pass: bool, note: []const u8 };
-const CloseArgs = struct { step: u32 = 0, checks: ?std.json.Value = null, plan: i64 = 0 };
+const StepDoneArgs = struct { step: u32 = 0, checks: ?std.json.Value = null, plan: i64 = 0 };
+const CloseArgs = struct {
+    step: std.json.Value = .null,
+    checks: ?std.json.Value = null,
+    plan: i64 = 0,
+};
 
 /// close{step, checks}: the owner closes a step. checks: {n, pass, note?} per criterion,
 /// "claimed" (each criterion passes on the owner's word), or a passing {cmd, exit=0} when
@@ -1031,7 +1036,14 @@ fn close(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(CloseArgs, arena, args_json) catch |err|
         return bad_args(arena, .close, err);
-    const n = args.step;
+    const n: u32 = switch (args.step) {
+        .integer => |step| std.math.cast(u32, step) orelse 0,
+        .float => |step| if (step >= 1 and step <= std.math.maxInt(u32))
+            @intFromFloat(step)
+        else
+            0,
+        else => 0,
+    };
     if (n < 1) return .{ .text = "close: step= is required (close acts on one step): close{step=" ++
         "N, checks={{n=1, pass=true}}}", .failed = true };
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
@@ -1626,7 +1638,7 @@ fn worker_activity(
 }
 
 const WorkerArgs = struct {
-    id: []const u8 = "",
+    id: std.json.Value = .null,
     cancel: bool = false,
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
@@ -1670,19 +1682,23 @@ fn worker(
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
     if (args.action != null) return coordination.worker_facts(arena, .worker, args_json);
-    if (args.steer) |body| return coordination.steer_worker(arena, args.id, body);
-    if (args.id.len == 0) return .{
-        .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}",
+    const id = if (args.id == .string) args.id.string else "";
+    if (args.steer) |body| return coordination.steer_worker(arena, id, body);
+    if (id.len == 0) return .{
+        .text = if (args.id == .null)
+            "worker: id is required; fields: id, cancel, model, effort, brief"
+        else
+            "worker: id is required: worker{id=" ++ "\"yw_...\", cancel=true}",
         .failed = true,
     };
     if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
-    const found = coordination.run_state(arena, args.id) catch |err|
+    const found = coordination.run_state(arena, id) catch |err|
         return failed(arena, "worker", err);
     const state = found.state orelse return .{
-        .text = try arena.print("worker: no worker {s}", .{args.id}),
+        .text = try arena.print("worker: no worker {s}", .{id}),
         .failed = true,
     };
     if (args.cancel) {
@@ -1769,12 +1785,12 @@ fn worker(
         const text = if (level) |thinking| message: {
             if (model.len == 0)
                 break :message try arena.print("Done: {s} now thinks at {t}.", .{
-                    args.id, thinking,
+                    id, thinking,
                 });
             break :message try arena.print("Done: {s} now runs on {s}, thinking at {t}.", .{
-                args.id, model, thinking,
+                id, model, thinking,
             });
-        } else try arena.print("Done: {s} now runs on {s}.", .{ args.id, model });
+        } else try arena.print("Done: {s} now runs on {s}.", .{ id, model });
         return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
             arena,
             .{ .id = found.id, .state = state, .text = text },
