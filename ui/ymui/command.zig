@@ -366,6 +366,8 @@ pub const Command = struct {
     z: i16 = 0,
     data: DataIndex = .none,
     kind: Kind,
+    /// Distance to the paired border (forward) or fill (backward). Zero means unpaired.
+    surface_distance: u32 = 0,
 
     pub const Kind = union(enum) {
         rectangle: struct {
@@ -471,6 +473,7 @@ pub const PointerShape = enum(u8) { default, text, hand, grab, resize_horizontal
 pub const Caret = struct {
     box: Rect,
     shape: CaretShape = .bar,
+    role: metrics.TextRole = .ui,
 };
 
 /// What goes next to the commands: the caret of the focused text field, the pointer shape and

@@ -31,7 +31,7 @@ pub const Space = enum(u8) {
 };
 
 /// A border: none, a thin line, or the focus ring.
-pub const BorderKind = enum(u8) { none, thin, focus };
+pub const BorderKind = enum(u8) { none, thin, focus, hairline };
 
 /// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
 pub const Radius = enum(u8) { none, round, card, group, inner, pill, bubble, chip, checkbox };
@@ -209,7 +209,7 @@ pub const Metrics = struct {
                 .compact_height = 1,
                 .section_pad = 2,
             }),
-            .borders = .init(.{ .none = 0, .thin = 1, .focus = 1 }),
+            .borders = .init(.{ .none = 0, .thin = 1, .focus = 1, .hairline = 1 }),
             .radii = .init(.{
                 .none = 0,
                 .round = 1,
@@ -240,7 +240,7 @@ pub const Metrics = struct {
             .chat = .pixels(scale),
             .size = size,
             .spacing = spacing,
-            .borders = .init(.{ .none = 0, .thin = 1, .focus = 2 }),
+            .borders = .init(.{ .none = 0, .thin = 1, .focus = 2, .hairline = 1 }),
             .radii = .init(.{
                 .none = 0,
                 .round = 6 * scale,
