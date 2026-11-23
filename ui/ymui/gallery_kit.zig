@@ -131,6 +131,7 @@ content_modes: @import("toggle.zig").Selection = .{ .single = 0 },
 
 // structure: the page owns its selections, open flags, visibility and split ratio.
 structure_tab: u32 = 0,
+structure_pinned: [4]bool = @splat(false),
 structure_pill: u32 = 0,
 structure_tabs_count: u32 = 4,
 structure_open: bool = false,
@@ -1516,12 +1517,21 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .prefix = folder },                    .{}, .{ .suffix = changes },
         .{ .prefix = folder, .suffix = changes },
     };
+    const menu = @import("menu.zig");
+    const activity = [_]menu.Item{structure_pin_item(kit.structure_pinned[2])};
+    const draft = [_]menu.Item{structure_pin_item(kit.structure_pinned[3])};
+    const menus = [_][]const menu.Item{ &.{}, &.{}, &activity, &draft };
     const response = try structure_tabs.tabs(ctx, @src(), &kit.structure_tab, names[0..count], .{
         .tag = "structure_tabs",
         .disabled_items = (&[_]bool{ false, true, false, false })[0..count],
         .closable_items = (&[_]bool{ false, false, false, true })[0..count],
         .content = content[0..count],
+        .menus = menus[0..count],
     });
+    if (response.menu_pick) |pick| {
+        kit.structure_pinned[pick.tab] = !kit.structure_pinned[pick.tab];
+        ctx.refresh(@src());
+    }
     if (response.closed != null) {
         kit.structure_tabs_count = 3;
         kit.structure_tab = @min(kit.structure_tab, 2);
@@ -1536,10 +1546,23 @@ fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
             structure_tabs.tab_panel_end(ctx);
         }
     }
+    const hint = if (kit.structure_pinned[2] and kit.structure_pinned[3] and count == 4)
+        "Activity and Draft are pinned."
+    else if (kit.structure_pinned[2])
+        "Activity is pinned."
+    else if (kit.structure_pinned[3] and count == 4)
+        "Draft is pinned."
+    else
+        "Right-click Activity for tab actions.";
+    _ = try element.label(ctx, @src(), hint, .{ .role = .small, .color = .muted });
     _ = try structure_tabs.tabs(ctx, @src(), &kit.structure_pill, &.{ "Day", "Week" }, .{
         .variant = .pill,
         .tag = "structure_pills",
     });
+}
+
+fn structure_pin_item(pinned: bool) @import("menu.zig").Item {
+    return .{ .label = if (pinned) "Unpin tab" else "Pin tab" };
 }
 
 fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
