@@ -1927,7 +1927,11 @@ test "protocol: decode rules" {
     try testing.expectError(error.OutOfRange, codec.decode(ItemsParams, arena, "{\"session\":\"s\",\"limit\":9223372036854775808}", null));
 }
 
-fn expect_json(expected: []const u8, value: anytype) !void {
+fn expect_json(
+    expected: []const u8,
+    // TODO: Cases use many wire types. Use a shared fixture with an explicit comptime type.
+    value: anytype,
+) !void {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try codec.encode(&out.writer, value);

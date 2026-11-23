@@ -526,8 +526,7 @@ fn hint_search(
     explored: bool,
 ) error{OutOfMemory}![]const u8 {
     if (guide.mutated or explored or guide.scouted) return "";
-    const Query = struct { path: []const u8, pattern: []const u8 };
-    var queries: [FILES_MAX]Query = undefined;
+    var queries: [FILES_MAX]SearchQuery = undefined;
     var query_count: usize = 0;
     var files: i64 = 0;
     for (calls) |call| {
@@ -558,7 +557,9 @@ fn hint_search(
     return out.written();
 }
 
-fn write_search(w: *Writer, queries: anytype, files: i64) Writer.Error!void {
+const SearchQuery = struct { path: []const u8, pattern: []const u8 };
+
+fn write_search(w: *Writer, queries: []const SearchQuery, files: i64) Writer.Error!void {
     try w.print("Hits in {d} files, shown as lines. {s}\n", .{ files, TEXT.get(.search) });
     if (queries.len == 1) {
         try w.writeAll("text(tools.scout{path=");
@@ -917,7 +918,7 @@ fn action_of(args: Value) ?Action {
     return std.meta.stringToEnum(Action, text_of(args, "action"));
 }
 
-fn contains(list: anytype, text: []const u8) bool {
+fn contains(list: []const []const u8, text: []const u8) bool {
     for (list) |item| if (eql(item, text)) return true;
     return false;
 }

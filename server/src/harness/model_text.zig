@@ -323,18 +323,30 @@ fn dropped(point: u21) bool {
 
 const testing = std.testing;
 
-fn render(comptime function: anytype, args: anytype) ![]u8 {
+const RenderKind = enum { read, grep };
+
+fn RenderArgs(comptime kind: RenderKind) type {
+    return switch (kind) {
+        .read => @Tuple(&.{ []const u8, u32, u32, []const []const u8 }),
+        .grep => @Tuple(&.{ []const u8, u64, u64, []const Hit, usize }),
+    };
+}
+
+fn render(comptime kind: RenderKind, args: RenderArgs(kind)) ![]u8 {
     var out: Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
-    try @call(.auto, function, .{&out.writer} ++ args);
+    switch (kind) {
+        .read => try @call(.auto, read, .{&out.writer} ++ args),
+        .grep => try @call(.auto, grep, .{&out.writer} ++ args),
+    }
     return out.toOwnedSlice();
 }
 
 test "harness model text: read numbers every line" {
-    const text = try render(read, .{ "src/a.zig", @as(u32, 9), @as(u32, 40), &[_][]const u8{ "const a = 1;", "", "\tb" } });
+    const text = try render(.read, .{ "src/a.zig", 9, 40, &.{ "const a = 1;", "", "\tb" } });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{line\ttext:raw}:\n  9\tconst a = 1;\n  10\t\n  11\t\tb\n", text);
-    const none = try render(read, .{ "a b.txt", @as(u32, 1), @as(u32, 0), &[_][]const u8{} });
+    const none = try render(.read, .{ "a b.txt", 1, 0, &.{} });
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("path: a b.txt\nlines: none of 0\n", none);
 }
@@ -349,7 +361,7 @@ test "harness model text: grep rows have no column" {
         .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main" },
         .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment },
     };
-    const both = try render(grep, .{ "main", @as(u64, 2), @as(u64, 1), &known, known.len });
+    const both = try render(.grep, .{ "main", 2, 1, &known, known.len });
     defer testing.allocator.free(both);
     try testing.expectEqualStrings(
         \\summary: 2 occurrences of main in 1 file
@@ -364,7 +376,7 @@ test "harness model text: grep rows have no column" {
         .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main", .col = 4 },
         .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment, .col = 4 },
     };
-    const with_col = try render(grep, .{ "main", @as(u64, 2), @as(u64, 1), &columns, columns.len });
+    const with_col = try render(.grep, .{ "main", 2, 1, &columns, columns.len });
     defer testing.allocator.free(with_col);
     try testing.expectEqualStrings(
         \\summary: 2 occurrences of main in 1 file
@@ -374,7 +386,7 @@ test "harness model text: grep rows have no column" {
         \\  9,4,comment,"",// main
         \\
     , with_col);
-    const text = try render(grep, .{ "main", @as(u64, 4), @as(u64, 2), &hits, hits.len });
+    const text = try render(.grep, .{ "main", 4, 2, &hits, hits.len });
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
         \\summary: 4 occurrences of main in 2 files

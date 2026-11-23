@@ -105,7 +105,11 @@ fn items_of(arena: Allocator, entries: []const Entry) Allocator.Error![]const It
     return items;
 }
 
-fn to_json(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
+fn to_json(
+    arena: Allocator,
+    // TODO: Outline and lookup shapes differ. Give each a named response type.
+    value: anytype,
+) Allocator.Error![]const u8 {
     return std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     };
@@ -965,12 +969,25 @@ const Fixture = struct {
         fixture.tmp.cleanup();
     }
 
-    fn call(fixture: *Fixture, comptime tool: anytype, args_json: []const u8, structured: bool) !Result {
+    const Tool = fn (Allocator, *const files.Context, Args, bool) Allocator.Error!Result;
+
+    fn call(
+        fixture: *Fixture,
+        comptime tool: Tool,
+        args_json: []const u8,
+        structured: bool,
+    ) !Result {
+        const arena = fixture.arena_state.allocator();
+        return tool(arena, &fixture.context, Args.parse(arena, args_json), structured);
+    }
+
+    fn grep(fixture: *Fixture, args_json: []const u8, structured: bool) !Result {
         const arena = fixture.arena_state.allocator();
         const args = Args.parse(arena, args_json);
         // grep and find take a search: the walk alone here.
-        if (@typeInfo(@TypeOf(tool)).@"fn".param_types.len == 5) return tool(arena, &fixture.context, args, structured, .{ .stop = .{ .io = testing.io } });
-        return tool(arena, &fixture.context, args, structured);
+        const Search = @typeInfo(@TypeOf(files.grep)).@"fn".param_types[4].?;
+        const search: Search = .{ .stop = .{ .io = testing.io } };
+        return files.grep(arena, &fixture.context, args, structured, search);
     }
 
     fn put(fixture: *Fixture, path: []const u8, data: []const u8) !void {
@@ -1153,7 +1170,10 @@ test "read defs: grep expand=definition ends each row with its enclosing definit
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const result = try fixture.call(files.grep, "{\"pattern\":\"run(\",\"literal\":true,\"expand\":\"definition\"}", true);
+    const result = try fixture.grep(
+        "{\"pattern\":\"run(\",\"literal\":true,\"expand\":\"definition\"}",
+        true,
+    );
     try testing.expectEqualStrings(
         \\src/a.zig:3:pub fn run(a: u32) u32 {  [in run 3-5: pub fn run(a: u32) u32]
         \\src/a.zig:9:        return run(1);  [in S.go 8-10: fn go() u32]
@@ -1172,7 +1192,10 @@ test "read defs: grep expand=definition writes a match outside every definition 
     try text.appendSlice(testing.allocator, "fn inside() void {\n    // mark\n}\n");
     for (0..22) |_| try text.appendSlice(testing.allocator, "// mark\n");
     try fixture.put("src/m.zig", text.items);
-    const result = try fixture.call(files.grep, "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}", true);
+    const result = try fixture.grep(
+        "{\"pattern\":\"mark\",\"literal\":true,\"path\":\"src/m.zig\",\"expand\":\"definition\"}",
+        true,
+    );
     // One file: the lines carry no path; only the match inside a definition has a tag.
     try testing.expect(std.mem.startsWith(u8, result.text, "2:    // mark  [in inside 1-3: fn inside() void]\n4:// mark\n"));
     try testing.expectEqual(@as(usize, 23), std.mem.count(u8, result.text, "// mark"));
@@ -1276,6 +1299,9 @@ test "read defs: grep expand=definition names the matched files refs cannot pars
     try fixture.init();
     defer fixture.deinit();
     try fixture.put("src/notes.txt", "run here\n");
-    const result = try fixture.call(files.grep, "{\"pattern\":\"run\",\"path\":\"src\",\"expand\":\"definition\"}", true);
+    const result = try fixture.grep(
+        "{\"pattern\":\"run\",\"path\":\"src\",\"expand\":\"definition\"}",
+        true,
+    );
     try testing.expect(std.mem.find(u8, result.details_json, "\"unparsed\":[\"src/notes.txt\"]") != null);
 }

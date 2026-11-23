@@ -163,7 +163,12 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
 }
 
 /// Fills `diagnostics` with `detail` and gives `err` back.
-fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: anytype) @TypeOf(err) {
+fn refuse(
+    comptime Failure: type,
+    diagnostics: ?*Diagnostics,
+    detail: Diagnostics,
+    err: Failure,
+) Failure {
     if (diagnostics) |out| out.* = detail;
     return err;
 }
@@ -208,6 +213,7 @@ pub fn install(
     defer host.mutex.unlock(host.io);
     const io = host.io;
     var source_dir = Io.Dir.cwd().openDir(io, source, .{}) catch return refuse(
+        InstallError,
         diagnostics,
         .{ .subject = source },
         error.SourceOpen,
@@ -221,7 +227,12 @@ pub fn install(
         source,
     )) {
         .manifest => |read| read,
-        .refused => |why| return refuse(diagnostics, .{ .cause = why }, error.SourceRefused),
+        .refused => |why| return refuse(
+            InstallError,
+            diagnostics,
+            .{ .cause = why },
+            error.SourceRefused,
+        ),
     };
     const id = read.manifest.id;
     Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
@@ -231,6 +242,7 @@ pub fn install(
         .{ .follow_symlinks = false },
     ) catch return error.FolderRead;
     if (stat.kind != .directory) return refuse(
+        InstallError,
         diagnostics,
         .{ .subject = host.plugins_dir },
         error.FolderNotFolder,
@@ -239,7 +251,7 @@ pub fn install(
     defer plugins.close(io);
     // A missing id is the normal answer: only an existing entry refuses the install.
     if (plugins.statFile(io, id, .{ .follow_symlinks = false })) |_| {
-        return refuse(diagnostics, .{ .subject = id }, error.AlreadyInstalled);
+        return refuse(InstallError, diagnostics, .{ .subject = id }, error.AlreadyInstalled);
     } else |_| {}
     var tag: [8]u8 = undefined;
     io.random(&tag);
@@ -306,7 +318,7 @@ fn policy_change(
     if (!manifest_module.valid_id(id)) return error.IdInvalid;
     var refusal: store.Refusal = .{};
     var db = consent.open_store(host.store_path, &refusal) catch |err|
-        return refuse(diagnostics, .{ .cause = @errorName(err) }, error.StoreOpen);
+        return refuse(ChangeError, diagnostics, .{ .cause = @errorName(err) }, error.StoreOpen);
     defer db.close();
     db.begin_immediate() catch return error.StoreBusy;
     var committed = false;
@@ -319,6 +331,7 @@ fn policy_change(
             .trust, .enable => {
                 const found = try host.find(scratch, id);
                 if (found.@"error".len > 0) return refuse(
+                    ChangeError,
                     diagnostics,
                     .{ .cause = found.@"error" },
                     error.PluginUnusable,
@@ -477,6 +490,7 @@ pub fn reload(
         if (!item.selected()) continue;
         const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, item.id });
         var dir = Io.Dir.cwd().openDir(host.io, path, .{}) catch return refuse(
+            ReloadError,
             diagnostics,
             .{ .subject = item.id },
             error.PluginFolderOpen,
@@ -503,6 +517,7 @@ pub fn reload(
         )) {
             .descriptors => |descriptors| descriptors,
             .refused => |why| return refuse(
+                ReloadError,
                 diagnostics,
                 .{ .subject = item.id, .cause = why },
                 error.RegisterRefused,
@@ -662,16 +677,27 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+const CopyError = error{ FileRead, FileFolder, FileWrite };
+
 /// Copies `path` of the package into the stage, with its folders.
-fn copy_file(scratch: Allocator, io: Io, from: Io.Dir, to: Io.Dir, path: []const u8, diagnostics: ?*Diagnostics) (error{ FileRead, FileFolder, FileWrite } || Allocator.Error)!void {
+fn copy_file(
+    scratch: Allocator,
+    io: Io,
+    from: Io.Dir,
+    to: Io.Dir,
+    path: []const u8,
+    diagnostics: ?*Diagnostics,
+) (CopyError || Allocator.Error)!void {
     const bytes = from.readFileAlloc(io, path, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return refuse(diagnostics, .{ .subject = path }, error.FileRead),
+        else => return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileRead),
     };
     if (std.fs.path.dirname(path)) |folder| {
-        to.createDirPath(io, folder) catch return refuse(diagnostics, .{ .subject = folder }, error.FileFolder);
+        to.createDirPath(io, folder) catch
+            return refuse(CopyError, diagnostics, .{ .subject = folder }, error.FileFolder);
     }
-    to.writeFile(io, .{ .sub_path = path, .data = bytes }) catch return refuse(diagnostics, .{ .subject = path }, error.FileWrite);
+    to.writeFile(io, .{ .sub_path = path, .data = bytes }) catch
+        return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileWrite);
 }
 
 /// A part's name and length go before its bytes, so two packages hash the same only when
