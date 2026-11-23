@@ -678,18 +678,19 @@ test "lsp tool D30: blank marked code does not request a definition" {
     try testing.expectEqual(@as(u32, 1), fixture.servers.count());
 }
 
-test "lsp client: a crash is reported, and the next call starts a fresh server" {
+test "lsp tool E07: the server exits while the client waits for a reply" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
-    const first = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
-    try testing.expect(first.failed);
-    try expect_contains(first.text, "fake-crash ended during textDocument/definition (exit 3)");
-    try testing.expectEqual(@as(u32, 0), fixture.servers.count());
-    // The next call initializes a fresh server: it gets as far as the request again.
-    const second = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
-    try expect_contains(second.text, "ended during textDocument/definition");
+    const request =
+        \\{"action":"definition","path":"c.fkc","symbol":"alpha"}
+    ;
+    try fixture.expect_tool_failure(request, "lsp: the server ended");
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    // A new server reads the request on the next call and exits again.
+    try fixture.expect_tool_failure(request, "lsp: the server ended");
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
 test "lsp tool E02: a rejected initialize stops startup" {
@@ -715,11 +716,8 @@ test "lsp tool E03: a failed initialized notification stops startup" {
     try fixture.init(.{});
     defer fixture.deinit();
     try set_startup_fixture(&fixture, "close_after_init");
-    var exit_clock: ExitAfterInit = .{ .fixture = &fixture };
-    fixture.client.options.clock = .{ .context = &exit_clock, .vtable = &.{
-        .monotonic_ns = ExitAfterInit.monotonic,
-        .wall_ms = ExitAfterInit.wall,
-    } };
+    var exit_clock: ExitClock = .{ .fixture = &fixture, .phase = .initialize };
+    fixture.client.options.clock = exit_clock.clock();
     try fixture.expect_tool_failure(
         \\{"action":"symbols","path":"init.fki"}
     , "lsp: the server ended (cannot send initialized notification)");
@@ -727,34 +725,58 @@ test "lsp tool E03: a failed initialized notification stops startup" {
     try testing.expectEqual(0, fixture.client.sessions.items.len);
 }
 
-const ExitAfterInit = struct {
+test "lsp tool E04: the request write finds a closed server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/closed.fke", SOURCE);
+    var exit_clock: ExitClock = .{ .fixture = &fixture, .phase = .document_open };
+    fixture.client.options.clock = exit_clock.clock();
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"closed.fke"}
+    , "lsp: the server ended");
+    try testing.expect(exit_clock.clean_exit);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+const ExitClock = struct {
     fixture: *Fixture,
+    phase: enum { initialize, document_open },
     clean_exit: bool = false,
     waited: bool = false,
 
+    fn clock(exit_clock: *ExitClock) @import("../clock.zig").Clock {
+        return .{ .context = exit_clock, .vtable = &.{ .monotonic_ns = monotonic, .wall_ms = wall } };
+    }
+
     fn monotonic(context: *anyopaque) u64 {
-        const clock: *ExitAfterInit = @ptrCast(@alignCast(context));
-        const fixture = clock.fixture;
-        if (!clock.waited) clock.wait_for_exit();
+        const exit_clock: *ExitClock = @ptrCast(@alignCast(context));
+        const fixture = exit_clock.fixture;
+        if (!exit_clock.waited) exit_clock.wait_for_exit();
         return fixture.system.clock().monotonic_ns();
     }
 
-    fn wait_for_exit(clock: *ExitAfterInit) void {
-        const fixture = clock.fixture;
+    fn wait_for_exit(exit_clock: *ExitClock) void {
+        const fixture = exit_clock.fixture;
         if (fixture.client.sessions.items.len != 1) return;
-        fixture.tmp.dir.access(testing.io, "ws/init-response", .{}) catch return;
-        // The server queues the reply and exits before the client's next write.
-        clock.waited = true;
-        const end = fixture.servers.wait_end(fixture.client.sessions.items[0].id, .{ .duration = .{
+        const session = &fixture.client.sessions.items[0];
+        switch (exit_clock.phase) {
+            .initialize => fixture.tmp.dir.access(testing.io, "ws/init-response", .{}) catch return,
+            .document_open => if (session.docs.items.len == 0) return,
+        }
+        // Confirm the exit after the expected frame and before the next write.
+        exit_clock.waited = true;
+        const end = fixture.servers.wait_end(session.id, .{ .duration = .{
             .raw = .fromMilliseconds(WAIT_MS_MAX),
             .clock = .awake,
         } }) orelse return;
-        clock.clean_exit = end == .exited and end.exited == 0;
+        exit_clock.clean_exit = end == .exited and end.exited == 0;
     }
 
     fn wall(context: *anyopaque) i64 {
-        const clock: *ExitAfterInit = @ptrCast(@alignCast(context));
-        return clock.fixture.system.clock().wall_ms();
+        const exit_clock: *ExitClock = @ptrCast(@alignCast(context));
+        return exit_clock.fixture.system.clock().wall_ms();
     }
 };
 

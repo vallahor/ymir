@@ -78,8 +78,6 @@ const ROOT_DEPTH_MAX: u32 = 64;
 const SYMBOL_DEPTH_MAX: u32 = 32;
 const READ_CHUNK: u32 = 64 * 1024;
 /// After a read error, the wait for the server's end, to name it.
-const END_WAIT_MS: u32 = 1000;
-
 /// The request kinds of `lsp{}`.
 pub const Kind = enum { definition, references, hover, symbols, diagnostics };
 
@@ -1626,20 +1624,13 @@ pub const Client = struct {
         method: []const u8,
         wait_ns: u64,
     ) Allocator.Error![]const u8 {
-        const session = &client.sessions.items[index];
-        const server = try arena.dupe(u8, session.server);
+        const server = client.sessions.items[index].server;
         const line = switch (err) {
             error.Timeout => try arena.print("lsp: {s}: no answer in {d} s", .{
                 method, @divFloor(wait_ns, std.time.ns_per_s),
             }),
             error.WriteTimeout => "lsp: language server write deadline reached",
-            error.Closed => blk: {
-                const end = client.end_of(session.id);
-                break :blk try arena.print(
-                    "lsp: {s} ended during {s} ({f}); the next call starts a fresh server.\n",
-                    .{ server, method, EndText{ .end = end } },
-                );
-            },
+            error.Closed => "lsp: the server ended",
             error.NonJson => "lsp: a reply that is not JSON",
             error.MissingResult => "lsp: a reply without a result or error",
             error.BadMessage => try arena.print("lsp: {s} sent a message that is not valid " ++
@@ -1650,14 +1641,6 @@ pub const Client = struct {
         };
         client.drop(index);
         return line;
-    }
-
-    /// The end of a server whose output closed, after a short wait for its exit.
-    fn end_of(client: *Client, id: ServerId) ?End {
-        return client.options.servers.wait_end(id, .{ .duration = .{
-            .raw = .fromMilliseconds(END_WAIT_MS),
-            .clock = .awake,
-        } });
     }
 
     fn drop(client: *Client, index: usize) void {
