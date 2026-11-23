@@ -141,10 +141,16 @@ const Drop = struct {
                 });
             },
         };
-        return value catch |err| {
+        const inserted = value catch |err| {
             composer.set_notice(.failure, "{s}", .{Images.describe(err)});
             return null;
         };
+        if (source == .clipboard_image and text.len == 0) {
+            // A pasted image starts the draft. Put the prompt on the next line.
+            assert(inserted[inserted.len - 1] == ' ');
+            out[inserted.len - 1] = '\n';
+        }
+        return inserted;
     }
 };
 
@@ -625,7 +631,8 @@ pub const Composer = struct {
     pub const Extent = struct { height: f32, visible_lines: u16 };
 
     fn wrap_width(metrics: *const ymui.Metrics, width: f32) f32 {
-        const sides: f32 = @floatFromInt(metrics.space(.toolbar_pad) + metrics.space(.text_pad));
+        // The composer uses the same six-point inset at each density.
+        const sides = 2 * metrics.gap(.toolbar_pad);
         return @max(1, width - 2 * sides);
     }
 
@@ -640,9 +647,9 @@ pub const Composer = struct {
             .height = @floatFromInt(composer.frame_lines(ctx)),
             .visible_lines = composer.text_lines(),
         };
-        const pitch = ctx.text_size(.ui, " ").height;
+        const pitch = ctx.label_size(.{ .style = .editor }, "").height;
         const top: f32 = @floatFromInt(metrics.space(.sm));
-        const inner: f32 = @floatFromInt(metrics.space(.text_pad));
+        const inner = metrics.gap(.toolbar_pad);
         const minimum = 3 * metrics.line;
         const cap = @max(minimum, pane_height * 0.30);
         const lines_max: u16 = @intFromFloat(@min(@ceil(cap / pitch), std.math.maxInt(u16)));
@@ -839,7 +846,8 @@ pub const Composer = struct {
         const input = try composer.field_menu.draw(ctx, @src(), &buffer, options.can_find_files, .{
             .tag = "prompt",
             .embedded = true,
-            .embedded_padding = if (pixels) .text_pad else .none,
+            .embedded_padding = if (pixels) .toolbar_pad else .none,
+            .type_style = if (pixels) .editor else .normal,
             .height = if (pixels) .grow else null,
             .multiline = true,
             .wrap_width = if (pixels) wrap_width(frame_metrics, options.width) else null,
