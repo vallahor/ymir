@@ -10,7 +10,7 @@ const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
-const bell_module = @import("../workers/bell.zig");
+const Bell = @import("../workers/bell.zig");
 const bus_module = @import("../workers/bus.zig");
 const requests = @import("../workers/requests.zig");
 const Coordinator = @import("../workers/tools.zig");
@@ -57,7 +57,7 @@ pub const Coordination = struct {
     planner_db: db_module.Db,
     /// Null: ymir.db did not open; decisions{} has no records.
     ymir_db: ?db_module.Db,
-    bell: bell_module.Bell,
+    bell: Bell,
     reply_timeout_ms: i64,
     root: []const u8,
     session_db: []const u8,
@@ -84,7 +84,7 @@ pub const Coordination = struct {
         errdefer db.close();
         var planner_db = try store.open(.planner, options.planner_db, .read_write, &refusal);
         errdefer planner_db.close();
-        var bell = try bell_module.Bell.open(io);
+        var bell = try Bell.open(io);
         errdefer bell.close(io);
         try db_module.bell_put(db, bell.port(), options.caller.id, own_pid());
         // Last: nothing after it fails, so it needs no errdefer.
@@ -1390,7 +1390,7 @@ const Empty = struct {
 /// rows and rings the caller's bell, as the host's loop does.
 const TestHost = struct {
     db: db_module.Db,
-    bell: bell_module.Bell,
+    bell: Bell,
     scheduler: Scheduler = undefined,
     context: u8 = 0,
     stop: std.atomic.Value(bool) = .init(false),
@@ -1445,7 +1445,12 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     var system_clock: clock_module.SystemClock = .init(io);
 
     var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
     defer host.db.close();
     defer host.bell.close(io);
     try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
@@ -1521,7 +1526,7 @@ test "runner coordination: done{} of a worker with 2 commits and one dirty file 
     var refusal: store.Refusal = .{};
     var host: TestHost = .{
         .db = try store.open(.project, project_db, .read_write, &refusal),
-        .bell = try bell_module.Bell.open(io),
+        .bell = try Bell.open(io),
     };
     defer host.db.close();
     defer host.bell.close(io);
@@ -1738,7 +1743,12 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
     const clock = system_clock.clock();
 
     var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io) };
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
     defer host.db.close();
     defer host.bell.close(io);
     host.scheduler = .init(gpa, host.db, clock, .{
@@ -1834,7 +1844,12 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     }
 
     var refusal: store.Refusal = .{};
-    var host: TestHost = .{ .db = try store.open(.project, project_db, .read_write, &refusal), .bell = try bell_module.Bell.open(io), .answer = "Use the bell." };
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io), .answer = "Use the bell." };
     defer host.db.close();
     defer host.bell.close(io);
     try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());

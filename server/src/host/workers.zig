@@ -123,7 +123,7 @@ const RUNNERS: scheduler_module.Runners.VTable = .{ .spawn = spawn, .kill = kill
 
 /// Opens the bell and arms the slice timer. Without a bell, the slice alone reads the rows.
 pub fn start(h: *Host) void {
-    h.bell = bell_module.Bell.open(h.io) catch |err| no_bell: {
+    h.bell = bell_module.open(h.io) catch |err| no_bell: {
         std.log.warn("workers: the host bell did not open: {t}", .{err});
         break :no_bell null;
     };

@@ -10,7 +10,7 @@
 const std = @import("std");
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
-const bell_module = @import("bell.zig");
+const Bell = @import("bell.zig");
 const Scheduler = @import("scheduler.zig");
 const cleanup = @import("cleanup.zig");
 const risk_review = @import("risk_review.zig");
@@ -192,9 +192,24 @@ const ReplyWait = struct {
 };
 
 /// Waits under the bell for the reply to call `call_id`; null after `timeout_ms`.
-pub fn await_reply(db: Db, gpa: std.mem.Allocator, io: std.Io, bell: *bell_module.Bell, call_id: i64, timeout_ms: i64) db_module.Error!?db_module.Mail {
+pub fn await_reply(
+    db: Db,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bell: *Bell,
+    call_id: i64,
+    timeout_ms: i64,
+) db_module.Error!?db_module.Mail {
     const wait: ReplyWait = .{ .db = db, .gpa = gpa, .call_id = call_id };
-    return bell_module.await_row(db_module.Mail, db_module.Error, io, bell, timeout_ms, &wait, ReplyWait.found);
+    return Bell.await_row(
+        db_module.Mail,
+        db_module.Error,
+        io,
+        bell,
+        timeout_ms,
+        &wait,
+        ReplyWait.found,
+    );
 }
 
 const testing = std.testing;
