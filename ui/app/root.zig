@@ -9,6 +9,7 @@ pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
 pub const rich_block = @import("rich_block.zig");
+pub const rich_block_view = @import("rich_block_view.zig");
 pub const link = @import("link.zig");
 pub const queue_link = @import("queue_link.zig");
 pub const composer = @import("composer.zig");
@@ -32,6 +33,7 @@ test {
     _ = @import("screens_test.zig");
     _ = @import("timeline_view_test.zig");
     _ = @import("rich_block_test.zig");
+    _ = @import("rich_block_view_test.zig");
     _ = @import("composer_test.zig");
     _ = @import("pointer_test.zig");
     _ = @import("drag_test.zig");
