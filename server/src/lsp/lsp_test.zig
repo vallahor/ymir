@@ -1014,6 +1014,50 @@ test "lsp tool E08: a slow write does not shorten the reply wait" {
     try fixture.expect_tool_text(args, "alpha (function) a.fk:1: fn alpha() {");
 }
 
+test "lsp tool E30: a full descriptor table reports pipe failed" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const args =
+        \\{"action":"symbols","path":"a.fk"}
+    ;
+
+    const result = limited: {
+        // Leave one slot for path lookups. The real socket pair needs two.
+        const FD_MAX = 64;
+        var original: std.c.rlimit = undefined;
+        try testing.expectEqual(0, std.c.getrlimit(.NOFILE, &original));
+        const limit: std.c.rlimit = .{ .cur = @min(original.cur, FD_MAX), .max = original.max };
+        try testing.expectEqual(0, std.c.setrlimit(.NOFILE, &limit));
+        defer if (std.c.setrlimit(.NOFILE, &original) != 0) @panic("cannot restore descriptor limit");
+
+        var buffer: [FD_MAX]std.c.fd_t = undefined;
+        var descriptors: std.ArrayList(std.c.fd_t) = .initBuffer(&buffer);
+        defer for (descriptors.items) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (0..FD_MAX) |_| {
+            const fd = std.c.fcntl(fixture.tmp.dir.handle, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+            if (fd >= 0) {
+                descriptors.appendAssumeCapacity(fd);
+                continue;
+            }
+            try testing.expectEqual(.MFILE, std.posix.errno(fd));
+            break;
+        }
+        const last = descriptors.pop() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(0, std.c.close(last));
+        break :limited try fixture.call(args);
+    };
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("lsp: pipe failed", result.text);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    const recovered = try fixture.call(args);
+    try testing.expect(!recovered.failed);
+    try expect_contains(recovered.text, "alpha (function)");
+}
+
 test "lsp tool E33: the spawn error names the configured command and status" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
