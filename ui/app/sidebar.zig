@@ -553,8 +553,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     const button = @min(sizes.foot, sizes.search);
     if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
-        app.palette.open_settings();
-        ctx.refresh(@src());
+        app.open_settings_window(ctx);
     }
     ymui.row_end(ctx);
 }
