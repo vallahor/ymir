@@ -55,17 +55,19 @@ test "status: spinner respects reduced motion and wraps at one turn" {
 /// A value's JSON type on the wire.
 pub const ValueType = enum(u8) { string, boolean };
 
-/// A setting the palette sets at the session layer, with its closed set of values.
+/// A palette setting with its closed set of values.
 pub const Setting = struct {
     key: []const u8,
     about: []const u8,
     type: ValueType = .string,
+    /// The write scope before the host sends its schema.
+    scope: wire.WriteScope = .session,
     values: []const []const u8,
     /// The names Settings shows for `values`, in their order; null: the values themselves.
     labels: ?[]const []const u8 = null,
 };
 
-/// The settings of the session layer that take one of a closed set of values (the settings
+/// The settings that take one of a closed set of values (the settings
 /// table of docs/configuration.md). The wire gives no list of a setting's values
 /// (`settings/schema` gives the type alone), so the client keeps it. `model` is not here: its
 /// values come from `model/list`.
@@ -108,6 +110,7 @@ pub const SETTINGS = [_]Setting{
     .{
         .key = "driver",
         .about = "the backend of new sessions",
+        .scope = .global,
         .values = &.{ "ymir", "claude-code" },
         .labels = &.{ "ymir", "Claude Code" },
     },

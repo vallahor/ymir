@@ -207,9 +207,13 @@ fn add_signatures(arena: Allocator, context: Context, value: Value, pieces: *Pie
 
 fn signature_piece(arena: Allocator, tools: []const Tool, name: []const u8) ![]const u8 {
     switch (try helpers.signature(arena, tools, name)) {
-        .missing => |why| return arena.print("signature(\"{s}\"): not available: {s}", .{
-            name, try data_line(arena, why),
-        }),
+        .missing => |why| {
+            // Show the failed signature script, not only the lookup error.
+            const body = try arena.print("[script error]\n{s}", .{why});
+            return arena.print("signature(\"{s}\"): not available: {s}", .{
+                name, try data_line(arena, body),
+            });
+        },
         .text => |text| {
             const body = std.mem.trim(u8, text, " \t\r\n");
             if (body.len <= SIGNATURE_BYTES_MAX) return arena.print("signature(\"{s}\"):\n{s}", .{

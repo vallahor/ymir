@@ -222,14 +222,32 @@ pub fn receive(arena: Allocator, context: Context, data: []const u8) Allocator.E
     return receive_with_budget(arena, context, data, null);
 }
 
-/// The first notice has a shared budget. `used` is the size of its earlier sections.
+/// The first notice shares its budget with the legacy maps in the task and its own
+/// earlier sections. An unterminated legacy map consumes the whole recipe allowance.
 pub fn receive_bounded(
     arena: Allocator,
     context: Context,
     data: []const u8,
+    brief: []const u8,
     used: usize,
 ) Allocator.Error![]const u8 {
-    return receive_with_budget(arena, context, data, data.len +| FRAME_BYTES +| used);
+    // Only the encoded recipes, legacy maps and frame count toward admission.
+    const charged = data.len +| FRAME_BYTES +| legacy_bytes(brief);
+    if (charged > BYTES_MAX) return "";
+    return receive_with_budget(arena, context, data, charged +| used);
+}
+
+fn legacy_bytes(brief: []const u8) usize {
+    const head = "\n\n<scout_map>\nParent-selected source data (";
+    const tail = "</scout_map>";
+    var bytes: usize = 0;
+    var end: usize = 0;
+    while (std.mem.findPos(u8, brief, end, head)) |start| {
+        end = (std.mem.findPos(u8, brief, start, tail) orelse return BYTES_MAX) + tail.len;
+        bytes += end - start;
+        if (bytes >= BYTES_MAX) return BYTES_MAX;
+    }
+    return bytes;
 }
 
 fn receive_with_budget(
