@@ -125,7 +125,6 @@ panel_btn_style: right pane: the Changes view (git): does not draw "a_big.txt" (
 panel_keep: right pane: the Changes view (git): does not draw "a01.txt" (line 8)
 panel_keep_worker: needs host state: workers
 panel_max: right pane: the Changes view (git): does not draw "a_big.txt" (line 5)
-paste_replace: paste file src/main.odin: FileNotFound (line 7)
 perf_resize: timeline: the find bar (cmd+f): does not draw "ZE059Z" (line 19)
 plan_none: does not draw "This project has no open plan" (line 8)
 plan_running: needs host state: planner
@@ -154,7 +153,6 @@ rail_long: the reference start screen (Main, the project header and Settings): d
 run: drawn 1 times, want none (line 18)
 sandbox_switch: the mode picker: does not draw "=Auto · sandbox ▾" (line 5)
 script_error: does not draw "=text" (line 12)
-search_settings: needs the server: no method reports the fff version or checks for updates: does not draw "Version 0.11.0" (line 13)
 select_bubble: the clipboard is "" (line 23)
 select_bubble_clipped: the tool-group row (N tools): does not draw "1 tools" (line 15)
 select_cite: the clipboard is "" (line 18)
@@ -189,7 +187,6 @@ terminal_close: the reference start screen (Main, the project header and Setting
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-text_edit_basics: does not draw "alpha GAMMA" (line 10)
 themes_custom: settings: does not draw "<Oct_Gear>" (line 3)
 themes_diff: right pane: the Changes view (git): does not draw "=owner.odin" (line 4)
 themes_matrix: Settings: does not draw "<Oct_Gear>" (line 13)
