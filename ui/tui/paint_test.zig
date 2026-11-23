@@ -259,6 +259,25 @@ test "tui paint: overlays and custom commands draw nothing; an image is a placeh
     try expect_row(&buffer, 0, "[im   ");
 }
 
+test "popup drag: the cell shadow dims the row below and preserves its text" {
+    var buffer: Buffer = try .init(gpa, 1, 2);
+    defer buffer.deinit(gpa);
+    const commands = [_]Command{
+        .{ .box = .{ .width = 1, .height = 2 }, .kind = .{ .rectangle = .{ .color = RED } } },
+        .{ .box = .{ .y = 1, .width = 1, .height = 1 }, .kind = .{ .text = .{ .color = WHITE, .text = .{ .start = 0, .len = 1 } } } },
+        .{ .box = .{ .width = 1, .height = 1 }, .kind = .{ .custom = .{ .popup_shadow = .{
+            .color = .{ .a = 110 },
+            .offset_y = 1,
+            .blur = 0,
+            .radius = 0,
+        } } } },
+    };
+    paint.paint(&frame_of(&commands, &.{}, "x"), &buffer, .{});
+    try expect_row(&buffer, 1, "x");
+    try expectEqual(rgb(RED), buffer.cell(0, 0).style.bg);
+    try expectEqual(Color.rgb(145, 0, 0), buffer.cell(0, 1).style.bg);
+}
+
 // The renderer.
 
 fn draw(r: *Renderer, frame: *const Frame) ![]const u8 {

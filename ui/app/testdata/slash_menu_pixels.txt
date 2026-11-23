@@ -65,6 +65,7 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 288,258 560x138 z=10
 rectangle 288,258 560x138 z=10 color=surface radius=card tag=menu
 scissor_start 292,262 552x26 z=10
 rectangle 292,262 552x26 z=10 color=selection radius=round tag=menu_selected

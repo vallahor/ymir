@@ -65,6 +65,7 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=focus kind=focus radius=pill width=2,2,2,2 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 268,342 584x48 z=10
 rectangle 268,342 584x48 z=10 color=raised radius=round tag=mention
 scissor_start 272,346 576x20 z=10
 rectangle 272,346 576x20 z=10 color=selection radius=none tag=mention_selected

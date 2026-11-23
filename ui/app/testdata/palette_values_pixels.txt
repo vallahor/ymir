@@ -65,6 +65,7 @@ scissor_end 0,0 0x0
 border 268,390 622x96 color=border kind=thin radius=pill width=1,1,1,1 tag=prompt_card
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 158,0 584x104 z=20
 rectangle 158,0 584x104 z=20 color=raised radius=round tag=palette
 text 162,4 136x16 z=20 role=ui color=accent "Settings › search" tag=palette_path
 text 306,4 8x16 z=20 role=ui color=focus "▏"

@@ -65,6 +65,7 @@ scissor_start 28,19 72x1
 text 28,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 13,0 74x7 z=20
 rectangle 13,0 74x7 z=20 color=raised radius=round tag=palette
 text 14,1 17x1 z=20 role=ui color=accent "Settings › search" tag=palette_path
 text 33,1 1x1 z=20 role=ui color=focus "▏"

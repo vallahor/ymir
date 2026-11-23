@@ -57,6 +57,8 @@ pub const Options = struct {
     /// Log the source of each refresh (scope `.ymui_refresh`): the answer to "why did this
     /// frame draw". The app sets it from its settings or environment.
     log_refresh: bool = false,
+    /// Log drag transitions at their caller, under the ymui_drag scope.
+    log_drag: bool = false,
 };
 
 /// The renderer's text measure in the frame's unit. It is the Clay measure callback, so the
@@ -127,7 +129,10 @@ pub const Target = struct {
 };
 
 /// A box of a layer from the last layout: nothing under it in a lower layer takes the pointer.
+pub const Occlusion = enum { block, except_scroll };
+
 pub const Occluder = struct {
+    mode: Occlusion = .block,
     box: Rect,
     layer: Layer,
 };
@@ -145,6 +150,8 @@ const Tagged = struct {
 };
 
 const LayerEntry = struct {
+    anchor: ?@import("layer.zig").Anchor = null,
+    mode: Occlusion,
     id: Id,
     layer: Layer,
 };
@@ -188,6 +195,7 @@ pub const Context = struct {
 
     focus: Id = .none,
     capture: Id = .none,
+    drag: @import("drag.zig").State = .{},
     pointer: Point = .{ .x = -1, .y = -1 },
     pointer_down: bool = false,
     store: state_file.Store,
@@ -486,21 +494,24 @@ pub const Context = struct {
             .wheel => |wheel| wheel.position,
             .drop => |drop| drop.position,
         };
-        if (ctx.capture != .none) {
-            if (ctx.capture != target.id) return .captured;
-            if (event.data != .wheel) return .yes;
-        }
+        if (event.data == .wheel) return ctx.point_route(position, target, true);
+        if (ctx.capture != .none) return if (ctx.capture == target.id) .yes else .captured;
         return ctx.match_point(position, target);
     }
 
     /// Whether a point is on the visible part of `target`, with no layer above it there.
     pub fn match_point(ctx: *const Context, position: Point, target: Target) Match {
+        return ctx.point_route(position, target, false);
+    }
+
+    fn point_route(ctx: *const Context, position: Point, target: Target, wheel: bool) Match {
         if (!target.box.contains(position)) return .outside;
         if (target.clip) |clip| {
             if (!clip.contains(position)) return .clipped;
         }
         for (ctx.occluders.items) |occluder| {
             if (@backingInt(occluder.layer) <= @backingInt(target.layer)) continue;
+            if (wheel and occluder.mode == .except_scroll) continue;
             if (occluder.box.contains(position)) return .occluded;
         }
         return .yes;
@@ -613,11 +624,11 @@ pub const Context = struct {
 
     /// Opens a layer: the elements until `layer_pop` draw after the page, in the order of the
     /// layers' priority, and a trap keeps Tab in it.
-    pub fn layer_push(ctx: *Context, layer: Layer, id: Id, closes: u8, trap: bool) Error!void {
+    pub fn layer_push(ctx: *Context, layer: Layer, id: Id, closes: u8, trap: bool, mode: Occlusion) Error!void {
         assert(closes > 0);
         if (ctx.layer_stack.items.len >= layer_depth_max) return error.TooDeep;
         if (ctx.layer_ids.items.len >= ctx.layer_ids.capacity) return error.LayersFull;
-        ctx.layer_ids.appendAssumeCapacity(.{ .id = id, .layer = layer });
+        ctx.layer_ids.appendAssumeCapacity(.{ .id = id, .layer = layer, .mode = mode });
         ctx.layer_stack.appendAssumeCapacity(.{ .previous = ctx.layer, .closes = closes, .trap = trap });
         ctx.layer = layer;
         if (trap) ctx.tabs.group_begin(0, true);
@@ -841,7 +852,8 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     ctx.occluders.clearRetainingCapacity();
     for (ctx.layer_ids.items) |entry| {
         const box = ctx.box_of(entry.id) orelse continue;
-        ctx.occluders.appendAssumeCapacity(.{ .box = box, .layer = entry.layer });
+        if (entry.anchor) |anchor| anchor.settle(ctx, box);
+        ctx.occluders.appendAssumeCapacity(.{ .box = box, .layer = entry.layer, .mode = entry.mode });
     }
     place_caret(ctx);
 
@@ -849,7 +861,23 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     if (length > ctx.options.commands_max) return error.CommandsFull;
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
-        if (convert(ctx, source)) |converted| ctx.commands.appendAssumeCapacity(converted);
+        const item = convert(ctx, source) orelse continue;
+        if (item.kind == .rectangle and item.data != .none and
+            ctx.data.items[@backingInt(item.data)].popup_shadow)
+        {
+            const scale = ctx.metrics.line / 20;
+            var shadow = item;
+            shadow.kind = .{ .custom = .{ .popup_shadow = .{
+                .color = .{ .a = 110 },
+                .radius = item.kind.rectangle.radius,
+                .blur = 12 * scale,
+                .offset_y = if (ctx.metrics.unit == .cell) 1 else 6 * scale,
+            } } };
+            if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
+            ctx.commands.appendAssumeCapacity(shadow);
+        }
+        if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
+        ctx.commands.appendAssumeCapacity(item);
     }
     return .{
         .metrics = ctx.metrics,
@@ -909,6 +937,7 @@ fn end_focus(ctx: *Context) void {
     }
     ctx.tabs.finish(ctx.focus);
     if (ctx.capture != .none and !ctx.ids.contains(ctx.capture)) ctx.capture = .none;
+    if (ctx.capture != ctx.drag.owner or ctx.drag.phase == .released) ctx.drag = .{};
     // The new focus look shows in the next frame.
     if (ctx.focus != before) ctx.refresh(@src());
     // A composition belongs to the input that had the focus.

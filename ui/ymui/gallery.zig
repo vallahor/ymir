@@ -45,6 +45,8 @@ pub const Gallery = struct {
     mode: u32 = 0,
     selected: u32 = 0,
     menu_open: bool = false,
+    drag_demo: bool = false,
+    copied: bool = false,
     modal_open: bool = false,
     toast: bool = true,
     name_bytes: [64]u8 = undefined,
@@ -79,6 +81,7 @@ pub const Gallery = struct {
         try gallery.title_row(ctx);
         try component.divider(ctx, @src(), .{});
         try gallery.buttons(ctx);
+        if (gallery.drag_demo) try gallery.drag_section(ctx);
         _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
         if (try component.toggle(ctx, @src(), "Wrap lines", &gallery.wrap, .{ .tag = "wrap" })) gallery.act(.wrap);
         if (try component.toggle(ctx, @src(), "Compact", &gallery.compact, .{ .tag = "compact" })) gallery.act(.compact);
@@ -94,6 +97,7 @@ pub const Gallery = struct {
         _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm, .align_y = .center });
         _ = try element.label(ctx, @src(), "Gallery", .{ .role = .h2, .wrap = .none });
         try component.spacer(ctx, @src(), .none);
+        _ = try element.box_begin(ctx, @src(), .{});
         if (try component.icon_button(ctx, @src(), .menu, .{ .tag = "menu", .on = gallery.menu_open })) {
             gallery.menu_open = !gallery.menu_open;
             gallery.act(.open_menu);
@@ -112,8 +116,13 @@ pub const Gallery = struct {
                 gallery.modal_open = true;
                 gallery.act(.open_modal);
             }
+            if (try component.list_item(ctx, @src(), "Drag and drop", .{ .tag = "show_drag" })) {
+                gallery.menu_open = false;
+                gallery.drag_demo = !gallery.drag_demo;
+            }
             layer.layer_end(ctx);
         }
+        element.box_end(ctx);
         if (try component.icon_button(ctx, @src(), .close, .{ .tag = "close" })) gallery.act(.close);
         component.row_end(ctx);
     }
@@ -127,6 +136,27 @@ pub const Gallery = struct {
         if (try element.button(ctx, @src(), "Cancel", .{ .tag = "cancel", .style = .subtle })) gallery.act(.cancel);
         _ = try element.button(ctx, @src(), "Off", .{ .tag = "off", .disabled = true });
         if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add" })) gallery.act(.add);
+        component.row_end(ctx);
+    }
+
+    /// The gallery menu opens a payload source and a drop zone.
+    fn drag_section(gallery: *Gallery, ctx: *Context) Error!void {
+        const drag = @import("drag.zig");
+        _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
+        const source = try element.box_begin(ctx, @src(), .{ .fill = .raised, .tag = "drag_source" });
+        _ = try element.label(ctx, @src(), "Drag tab", .{});
+        element.box_end(ctx);
+        const zone = try element.box_begin(ctx, @src(), .{ .fill = .surface, .tag = "drop_zone" });
+        _ = try element.label(ctx, @src(), if (gallery.copied) "Copied" else "Drop here", .{});
+        element.box_end(ctx);
+        if (ctx.target_of(source)) |target| _ = drag.source(ctx, @src(), target, .tab, .both);
+        if (ctx.target_of(zone)) |target| {
+            if (drag.take(ctx, @src(), target, .tab) != null) gallery.copied = true;
+        }
+        if (ctx.drag.owner == source) {
+            const point = ctx.drag.position;
+            try drag.preview(ctx, @src(), .{ .x = point.x, .y = point.y, .width = ctx.metrics.line, .height = ctx.metrics.line }, .{ .fill = .accent, .tag = "drag_preview" });
+        }
         component.row_end(ctx);
     }
 
@@ -175,6 +205,7 @@ pub const Gallery = struct {
         if (gallery.toast) {
             _ = try layer.layer_begin(ctx, @src(), .{
                 .layer = .toast,
+                .occlusion = .except_scroll,
                 .placement = .bottom_right,
                 .card = .{ .tag = "toast", .direction = .row, .gap = .sm, .padding = .xs, .fill = .raised, .border = .thin, .radius = .round, .align_y = .center },
             });

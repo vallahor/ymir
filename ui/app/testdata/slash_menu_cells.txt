@@ -65,6 +65,7 @@ scissor_start 28,19 72x1
 text 28,19 1x1 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 29,8 70x7 z=10
 rectangle 29,8 70x7 z=10 color=raised radius=round tag=menu
 scissor_start 30,9 68x1 z=10
 rectangle 30,9 68x1 z=10 color=selection radius=round tag=menu_selected
