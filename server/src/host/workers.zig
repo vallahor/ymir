@@ -15,7 +15,7 @@ const db_module = @import("../workers/db.zig");
 const scheduler_module = @import("../workers/scheduler.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const requests = @import("../workers/requests.zig");
-const prep_module = @import("../workers/prep.zig");
+const Prep = @import("../workers/prep.zig");
 const bell_module = @import("../workers/bell.zig");
 const run_module = @import("../workers/run.zig");
 const actor_module = @import("../workers/actor.zig");
@@ -100,7 +100,7 @@ pub const Project = struct {
     index: u32 = 0,
     db: db_module.Db = undefined,
     scheduler: Scheduler = undefined,
-    prep: prep_module.Prep = undefined,
+    prep: Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
     heads: risk_review.HeadReads = undefined,
     backfill: host.session_index.BackfillJob = .{},
@@ -159,7 +159,14 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         std.log.warn("workers: project.db did not open: {t}", .{err});
         return false;
     }) orelse return false;
-    var prep = prep_module.Prep.init(h.gpa, h.io, .of_pool(h.pool), root, h.config.state_root, host.token(.worker_prep, index, 0, 0)) catch |err| {
+    var prep = Prep.init(
+        h.gpa,
+        h.io,
+        .of_pool(h.pool),
+        root,
+        h.config.state_root,
+        host.token(.worker_prep, index, 0, 0),
+    ) catch |err| {
         std.log.warn("workers: the preparer did not start: {t}", .{err});
         var unused = db;
         unused.close();
