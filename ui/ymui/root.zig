@@ -106,6 +106,15 @@ pub const canvas_end = Canvas.canvas_end;
 pub const dialog = @import("dialog.zig");
 pub const dialog_begin = dialog.dialog_begin;
 pub const dialog_end = dialog.dialog_end;
+pub const popover = @import("popover.zig");
+pub const popover_begin = popover.popover_begin;
+pub const popover_end = popover.popover_end;
+pub const hover_card_begin = popover.hover_card_begin;
+pub const hover_card_end = popover.hover_card_end;
+pub const menus = @import("menu.zig");
+pub const menu = menus.menu;
+pub const context_menu = menus.context_menu;
+pub const dropdown_button = menus.dropdown_button;
 
 test {
     std.testing.refAllDecls(@This());
@@ -130,4 +139,6 @@ test {
     _ = @import("plot_test.zig");
     _ = @import("chart_test.zig");
     _ = @import("dialog_test.zig");
+    _ = @import("popover_test.zig");
+    _ = @import("menu_test.zig");
 }
