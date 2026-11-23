@@ -148,9 +148,11 @@ turn(prompt):
 ```
 
 **Requests and recovery.** The request goes through the provider library's transport
-(`server/src/providers/transport.zig:call`) with the shared HTTP client. A failure that can be retried (a 429, a
-5xx, a reset connection) is sent again up to 4 times in one turn, with a backoff
-(`server/src/providers/transport.zig:PROVIDER_RETRY_MAX`). After the last retry the turn fails with the provider's error.
+(`server/src/providers/transport.zig:call`) with the shared HTTP client. The transport classifies a failure before
+it sends the request again (`server/src/providers/recover.zig:classify`). A passing failure (a 429 with a short
+wait, a 5xx, a reset connection) is sent again up to 4 times, after 2, 4, 8 and 16 s with 20 % jitter or the
+server's retry-after (`server/src/providers/recover.zig:RETRY_MAX`). A usage limit or a wrong request sends one
+request. After the last retry the turn fails with the provider's error and its class.
 
 **Tool batches.** Each call has a lane (`server/src/agent/tools.zig:Lane`): bash, write or read.
 `server/src/agent/tools.zig:plan_of` orders one batch:
