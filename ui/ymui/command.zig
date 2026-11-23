@@ -443,6 +443,7 @@ pub const Command = struct {
         scissor_end,
         overlay_start: struct { color: Rgba },
         overlay_end,
+        shape: ShapeIndex,
         custom: union(enum) {
             color: Rgba,
             shimmer: Shimmer,
@@ -451,6 +452,47 @@ pub const Command = struct {
         },
     };
 };
+
+pub const ShapeIndex = enum(u32) { _ };
+pub const ShapeKind = enum(u8) { rect, line, polyline, polygon, circle, arc };
+pub const Dash = struct { on: f32, off: f32 };
+pub const ShapePaint = struct {
+    fill: ColorToken = .none,
+    stroke: ColorToken = .none,
+    alpha: f32 = 1,
+    width: f32 = 1,
+    closed: bool = false,
+    dash: ?Dash = null,
+};
+
+pub const Shape = struct {
+    kind: ShapeKind,
+    /// Points relative to the origin of the command box, in the frame's unit.
+    points: Span,
+    paint: ShapePaint,
+    fill: Rgba,
+    stroke: Rgba,
+};
+
+pub fn record_shape(
+    writer: *std.Io.Writer,
+    frame: *const Frame,
+    item: *const Command,
+    index: ShapeIndex,
+) std.Io.Writer.Error!void {
+    const shape = frame.shape(index);
+    const box = item.box;
+    try writer.print("shape {t} {d},{d} {d}x{d} points={d}", .{
+        shape.kind, box.x, box.y, box.width, box.height, shape.points.len,
+    });
+    const paint = shape.paint;
+    try writer.print(" fill={t} alpha={d} stroke={t} width={d} closed={}", .{
+        paint.fill, paint.alpha, paint.stroke, paint.width, paint.closed,
+    });
+    if (paint.dash) |dash| try writer.print(" dash={d},{d}", .{ dash.on, dash.off });
+    if (item.z != 0) try writer.print(" z={d}", .{item.z});
+    try writer.writeByte('\n');
+}
 
 /// The highlight moves one band width before the first glyph and leaves at the last glyph.
 pub const Sweep = struct {
@@ -556,6 +598,8 @@ pub const Frame = struct {
     metrics: metrics.Metrics,
     commands: []const Command,
     data: []const UserData,
+    shapes: []const Shape = &.{},
+    shape_points: []const metrics.Point = &.{},
     /// The bytes that the spans index: the events' text, the labels, the title.
     text: []const u8,
     extras: Extras = .{},
@@ -568,6 +612,14 @@ pub const Frame = struct {
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.
     wake_at_ms: ?u64 = null,
+
+    pub fn shape(frame: *const Frame, index: ShapeIndex) Shape {
+        return frame.shapes[@backingInt(index)];
+    }
+
+    pub fn points(frame: *const Frame, span: Span) []const metrics.Point {
+        return frame.shape_points[span.start..][0..span.len];
+    }
 
     pub fn bytes(frame: *const Frame, span: Span) []const u8 {
         std.debug.assert(span.start + span.len <= frame.text.len);
@@ -584,6 +636,7 @@ pub const Frame = struct {
 pub fn missing_handler(comptime Target: type) ?[]const u8 {
     if (!@hasDecl(Target, "Error")) return "Error";
     for (@typeInfo(Command.Kind).@"union".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "shape")) continue;
         if (!@hasDecl(Target, name)) return name;
     }
     return null;
@@ -603,6 +656,9 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
             else => {},
         };
         switch (command.kind) {
+            .shape => |index| if (@hasDecl(Target, "shape")) {
+                try target.shape(frame, command, index);
+            },
             inline else => |payload, tag| try @field(Target, @tagName(tag))(target, frame, command, payload),
         }
     }

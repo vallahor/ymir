@@ -96,6 +96,10 @@ pub const SliderIntOptions = @import("slider.zig").SliderIntOptions;
 pub const RangeSliderOptions = @import("slider.zig").RangeSliderOptions;
 pub const number_input = @import("number_input.zig").number_input;
 pub const NumberInputOptions = @import("number_input.zig").NumberInputOptions;
+pub const Canvas = @import("canvas.zig");
+pub const CanvasOptions = Canvas.CanvasOptions;
+pub const canvas_begin = Canvas.canvas_begin;
+pub const canvas_end = Canvas.canvas_end;
 
 test {
     std.testing.refAllDecls(@This());
