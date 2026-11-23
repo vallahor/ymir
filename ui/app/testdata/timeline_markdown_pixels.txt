@@ -49,22 +49,22 @@ scissor_start 188,80 586x500
 text 188,80 48x24 role=h1 color=strong "Plan"
 text 188,127 50x20 role=h2 color=strong "Steps"
 text 188,170.5 45x18 role=h3 color=strong "Notes"
-text 192,204.5 8x16 role=ui color=muted "•"
+text 192,207.25 8x16 role=ui color=muted "•"
 text 212,204.5 24x16 role=ui color=text "Run"
 rectangle 244,206.5 82x17.5 color=text radius=chip
 text 249,207.25 72x16 role=mono color=text "zig build"
 text 334,204.5 24x16 role=bold color=strong "now"
-text 208,230 8x16 role=ui color=muted "•"
+text 208,232.75 8x16 role=ui color=muted "•"
 text 228,230 24x16 role=ui color=text "see"
 text 260,230 64x16 role=ui color=accent "the docs" underline link="https://ziglang.org"
-text 192,255.5 16x16 role=ui color=muted "2."
+text 192,258.25 16x16 role=ui color=muted "2."
 text 212,255.5 32x16 role=ui color=text "done"
 text 188,287 8x16 role=ui color=text "A"
 rectangle 204,289 106x17.5 color=text radius=chip
 text 209,289.75 96x16 role=mono color=text "**not bold**"
 text 310,287 144x16 role=ui color=text " and an open `tick"
 scissor_start 188,318.5 586x59.5
-rectangle 188,318.5 586x59.5 color=raised radius=card
+rectangle 188,318.5 586x59.5 color=raised radius=card tag=markdown_fence
 text 202,346.5 120x16 role=mono color=text "# not a heading"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0

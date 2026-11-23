@@ -55,12 +55,12 @@ rectangle 580,173.5 90x17.5 color=text radius=chip
 text 585,174.25 88x16 role=mono color=text "inline code"
 text 670,171.5 64x16 role=ui color=text " ends at"
 text 148,193 376x16 role=ui color=text "the edge of the pane and the last word is lost."
-text 152,224.5 8x16 role=ui color=muted "•"
+text 152,227.25 8x16 role=ui color=muted "•"
 text 172,224.5 536x16 role=ui color=text "A list item that is long enough to wrap keeps its later lines under"
 text 172,246 64x16 role=ui color=text "its text"
 text 148,277.5 560x16 role=ui color=text "supercalifragilisticexpialidocious_and_more_letters_than_a_narrow_pane"
 scissor_start 148,309 586x79
-rectangle 148,309 586x79 color=raised radius=card
+rectangle 148,309 586x79 color=raised radius=card tag=markdown_fence
 text 162,337 536x16 role=mono color=text "const a_very_long_code_line = call(with, many, arguments, that, do,"
 text 162,356.5 128x16 role=mono color=text "not, fit, here);"
 scissor_end 0,0 0x0

@@ -681,7 +681,8 @@ fn app_loop(
             if (app.view.take_web_url()) |url| {
                 const sdl = @import("sdl");
                 if (!sdl.SDL_OpenURL(url.ptr)) {
-                    std.log.warn("Could not open web link: {s}", .{std.mem.span(sdl.SDL_GetError())});
+                    const sdl_error = std.mem.span(sdl.SDL_GetError());
+                    std.log.warn("Could not open web link: {s}", .{sdl_error});
                 }
             }
             schedule = .after_frame(&frame, renderer.now_ms());

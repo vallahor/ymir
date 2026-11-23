@@ -2598,7 +2598,7 @@ const LinkSite = struct {
         for (ctx.frame_events()) |*event| {
             if (event.data != .mouse) continue;
             const mouse = event.data.mouse;
-            if (mouse.button != .left or ctx.match(event, target) != .yes) continue;
+            if (mouse.button != .left or ctx.match(event, target, @src()) != .yes) continue;
             switch (mouse.action) {
                 .press => ctx.capture_set(id),
                 .release => {
