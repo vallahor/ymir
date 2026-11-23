@@ -69,6 +69,12 @@ pub const BoxOptions = struct {
     direction: Direction = .row,
     width: Sizing = .fit,
     height: Sizing = .fit,
+    /// Bounds of a `fit` or `grow` size in the frame's unit; a max of 0 has no bound. A
+    /// centered page column is `grow` with a max.
+    width_min: f32 = 0,
+    width_max: f32 = 0,
+    height_min: f32 = 0,
+    height_max: f32 = 0,
     padding: metrics.Space = .none,
     /// Each edge overrides its axis, and each axis overrides uniform padding.
     padding_x: ?metrics.Space = null,
@@ -131,6 +137,18 @@ pub fn sizing_axis(sizing: Sizing) clay.SizingAxis {
     };
 }
 
+/// `sizing_axis` with the bounds of a `fit` or `grow` size; other sizes keep their own.
+pub fn sizing_axis_bounded(sizing: Sizing, min: f32, max: f32) clay.SizingAxis {
+    std.debug.assert(min >= 0);
+    std.debug.assert(max == 0 or max >= min);
+    var axis = sizing_axis(sizing);
+    switch (sizing) {
+        .fit, .grow => axis.size = .{ .min_max = .{ .min = min, .max = max } },
+        .percent, .fixed => {},
+    }
+    return axis;
+}
+
 /// The padding of a box. A bordered box keeps at least the border's width inside on each
 /// side: Clay draws a border over the box, and in cells it would cover the content.
 pub fn box_padding(frame_metrics: *const Metrics, padding: metrics.Space, border: metrics.BorderKind) u16 {
@@ -157,7 +175,14 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
     }
     return .{
         .layout = .{
-            .sizing = .{ .width = sizing_axis(options.width), .height = sizing_axis(options.height) },
+            .sizing = .{
+                .width = sizing_axis_bounded(options.width, options.width_min, options.width_max),
+                .height = sizing_axis_bounded(
+                    options.height,
+                    options.height_min,
+                    options.height_max,
+                ),
+            },
             .padding = .{
                 .left = box_padding(
                     frame_metrics,
