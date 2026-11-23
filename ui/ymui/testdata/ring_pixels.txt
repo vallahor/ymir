@@ -4,6 +4,6 @@ text 4,4 16x16 role=ui color=strong "✓" icon=check
 text 24,4 40x16 role=ui color=strong "inbox"
 border 2,2 316x20 color=focus kind=focus radius=round width=2,2,2,2 tag=inbox
 text 4,26 32x16 role=ui color=text "sent"
-rectangle 4,48 16x16 color=accent radius=round
-text 4,48 16x16 role=ui color=strong " ●"
-text 24,48 32x16 role=ui color=text "wrap"
+rectangle 2,46 36x20 color=accent radius=bubble
+rectangle 20,48 16x16 color=strong radius=card
+text 46,48 32x16 role=ui color=text "wrap"

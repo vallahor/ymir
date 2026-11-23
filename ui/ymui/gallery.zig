@@ -88,7 +88,7 @@ pub const Gallery = struct {
             .padding_x = .sm,
             .padding_top = .sm,
             .padding_bottom = .sm,
-            .gap = .sm,
+            .gap = if (ctx.metrics.unit == .pixel) .md else .sm,
             .fill = .background,
         });
         try gallery.title_row(ctx);
@@ -199,14 +199,21 @@ pub const Gallery = struct {
     fn buttons(gallery: *Gallery, ctx: *Context) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
-        _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-        if (try element.button(ctx, @src(), "Save", .{ .tag = "save" })) {
+        _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
+        if (try element.button(ctx, @src(), "Save", .{ .tag = "save", .medium = true })) {
             gallery.toast = true;
             gallery.act(.save);
         }
-        if (try element.button(ctx, @src(), "Cancel", .{ .tag = "cancel", .style = .subtle })) gallery.act(.cancel);
-        _ = try element.button(ctx, @src(), "Off", .{ .tag = "off", .disabled = true });
-        if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add" })) gallery.act(.add);
+        if (try element.button(ctx, @src(), "Cancel", .{
+            .tag = "cancel",
+            .style = .subtle,
+            .medium = true,
+        })) gallery.act(.cancel);
+        var off = false;
+        _ = try component.toggle(ctx, @src(), "Off", &off, .{ .tag = "off", .disabled = true });
+        if (try component.icon_button(ctx, @src(), .plus, .{ .tag = "add", .side = 28 })) {
+            gallery.act(.add);
+        }
         component.row_end(ctx);
     }
 
@@ -241,12 +248,20 @@ pub const Gallery = struct {
 
     fn inputs(gallery: *Gallery, ctx: *Context) Error!void {
         var name: TextBuffer = .{ .bytes = &gallery.name_bytes, .len = gallery.name_len };
-        const typed = try text_input.text_input(ctx, @src(), &name, .{ .tag = "name", .placeholder = "Name" });
+        const padding: @import("metrics.zig").Space = if (ctx.metrics.unit == .pixel)
+            .toolbar_pad
+        else
+            .xs;
+        const typed = try text_input.text_input(ctx, @src(), &name, .{
+            .tag = "name",
+            .placeholder = "Name",
+            .frame_padding = padding,
+        });
         gallery.name_len = name.len;
         if (typed.changed) gallery.act(.name);
         if (typed.submitted) gallery.act(.submit);
         var notes: TextBuffer = .{ .bytes = &gallery.notes_bytes, .len = gallery.notes_len };
-        const inset = ctx.metrics.space(.sm) + element.box_padding(&ctx.metrics, .xs, .thin);
+        const inset = ctx.metrics.space(.sm) + element.box_padding(&ctx.metrics, padding, .thin);
         const reserved: f32 = @floatFromInt(2 * inset + ctx.metrics.border(.thin));
         const width = @max(1, ctx.metrics.size.width - reserved);
         const written = try text_input.text_input(ctx, @src(), &notes, .{
@@ -255,6 +270,7 @@ pub const Gallery = struct {
             .multiline = true,
             .lines = 3,
             .placeholder = "Notes",
+            .frame_padding = padding,
         });
         gallery.notes_len = notes.len;
         if (written.changed) gallery.act(.notes);
@@ -263,7 +279,15 @@ pub const Gallery = struct {
     fn items(gallery: *Gallery, ctx: *Context) Error!void {
         const zone = ctx.zone_begin(@src());
         defer ctx.zone_end(zone);
-        const window = try scroll.scroll_list_begin(ctx, @src(), items_count, .{ .tag = "items", .rows = 4 });
+        const row_height: ?f32 = if (ctx.metrics.unit == .pixel)
+            28 * ctx.metrics.line / 20
+        else
+            null;
+        const window = try scroll.scroll_list_begin(ctx, @src(), items_count, .{
+            .tag = "items",
+            .rows = 4,
+            .row_height = row_height,
+        });
         for (window.first..window.end) |index| {
             var text_bytes: [16]u8 = undefined;
             var tag_bytes: [16]u8 = undefined;
@@ -273,6 +297,7 @@ pub const Gallery = struct {
                 .key = .{ .number = index },
                 .tag = tag,
                 .selected = gallery.selected == index,
+                .row_height = row_height,
             });
             if (picked) {
                 gallery.selected = @intCast(index);

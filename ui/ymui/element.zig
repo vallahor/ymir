@@ -450,6 +450,8 @@ pub const ButtonOptions = struct {
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
     style: StyleId = .filled,
+    /// Use a 28 px control with room on both sides of the measured label.
+    medium: bool = false,
     /// The chosen look (a pressed toolbar button).
     on: bool = false,
     disabled: bool = false,
@@ -463,8 +465,13 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const states = hit.states(options.on, options.disabled);
     const resolved = try resolve_hover(ctx, src, id, options.style, states);
+    const medium = options.medium and ctx.metrics.unit == .pixel;
     try styled_open(ctx, id, resolved, .{
-        .padding = .xs,
+        .padding = if (medium) .none else .xs,
+        .padding_x = if (medium) .lg else null,
+        .height = if (medium) .{ .fixed = 28 * ctx.metrics.line / 20 } else .fit,
+        .overlay_border = medium,
+        .align_y = .center,
         .tag = options.tag,
         .semantic = .button,
         .accessible_label = text,
