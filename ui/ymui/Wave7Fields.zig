@@ -40,5 +40,7 @@ pub fn draw(page: *Wave7Fields, ctx: *Context) Error!void {
     _ = try picker.color_picker(ctx, @src(), &page.color, .{
         .tag = "wave7_color_picker",
         .palette = &PALETTE,
+        .featured = PALETTE[0..2],
+        .channel_controls = true,
     });
 }
