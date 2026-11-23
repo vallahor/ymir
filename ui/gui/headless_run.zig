@@ -1876,6 +1876,7 @@ pub fn run(
     const ctx = try ymui.Context.create(gpa, context_options);
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
+    app.view.chat_rich_blocks = options.display.chat_rich_blocks;
     defer app.deinit();
     var persistence = try @import("state_store").Persistence.open(
         gpa,
