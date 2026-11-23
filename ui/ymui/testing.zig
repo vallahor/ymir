@@ -435,6 +435,15 @@ const Recorder = struct {
         try recorder.head("overlay_end", item);
         try recorder.writer.writeByte('\n');
     }
+    pub fn shape(
+        recorder: *Recorder,
+        frame: *const Frame,
+        item: *const Command,
+        index: command.ShapeIndex,
+    ) Error!void {
+        try command.record_shape(recorder.writer, frame, item, index);
+    }
+
     pub fn custom(
         recorder: *Recorder,
         _: *const Frame,
