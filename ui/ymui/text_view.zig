@@ -552,7 +552,12 @@ fn paint_run(
 }
 
 fn code_header(ctx: *Context, view: *View, block: BlockIndex, code: Code) Error!void {
-    _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .align_x = .end,
+        .align_y = .center,
+        .gap = .sm,
+    });
     defer element.box_end(ctx);
     if (view.options.code_actions) |actions| {
         const action = try actions(ctx, code, .{

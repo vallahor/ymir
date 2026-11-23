@@ -1206,11 +1206,22 @@ const CHAT_RENDERER: chat_text.CustomRenderer = .{ .draw = chat_build_result };
 
 fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
     const code = "zig build check";
+    const card_width = @min(width, 22 * ctx.metrics.line);
+    _ = try element.box_begin(ctx, @src(), .{
+        .tag = "chat_command_card",
+        .direction = .column,
+        .width = .{ .fixed = card_width },
+        .fill = .raised,
+        .border = .hairline,
+        .overlay_border = true,
+        .radius = .inner,
+    });
+    defer element.box_end(ctx);
     const result = try chat_text.text_view(ctx, @src(), &.{
-        .{ .code = .{ .text = code, .highlights = &.{.{ .start = 4, .end = 9 }} } },
+        .{ .code = .{ .text = code } },
         .{ .custom = .{ .id = CHAT_BUILD_RESULT, .lines = 2, .fallback = "Build passed" } },
     }, .{
-        .width = @min(width, 22 * ctx.metrics.line),
+        .width = card_width,
         .code_actions = chat_code_actions,
         .custom_renderer = &CHAT_RENDERER,
     });
@@ -1243,7 +1254,12 @@ fn chat_build_result(
     slot: chat_text.CustomSlot,
 ) Error!void {
     std.debug.assert(block.id == CHAT_BUILD_RESULT);
-    _ = try component.row_begin(ctx, @src(), .{ .height = .{ .fixed = slot.height }, .gap = .sm });
+    _ = try component.row_begin(ctx, @src(), .{
+        .height = .{ .fixed = slot.height },
+        .padding_x = .sm,
+        .align_y = .center,
+        .gap = .sm,
+    });
     defer component.row_end(ctx);
     try badges.badge(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
     _ = try element.label(ctx, @src(), "Build passed", .{ .color = .muted, .wrap = .none });
@@ -1255,6 +1271,7 @@ fn chat_code_actions(
     options: chat_text.CodeActionOptions,
 ) Error!?chat_text.CodeAction {
     if (try buttons.button(ctx, @src(), "Copy command", .{
+        .tag = "chat_copy_command",
         .variant = .subtle,
         .size = .compact,
         .icon = .copy,
