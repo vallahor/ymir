@@ -243,13 +243,14 @@ fn escaped(buffer: []u8, text: []const u8) []const u8 {
 }
 
 test "codemode check: the fake provider gets the report from a configured checker" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{".ymir/checks.json":"{checks:[{id:'fixture', include:['*.ts'], run:['cat','report'], per:'root', markers:['tsconfig.json']}]}",
-        \\ "pkg/tsconfig.json":"{}","pkg/src/a.ts":"const value: string = 1;\n",
-        \\ "pkg/report":"src/a.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.\n"}
+        \\ "pkg/tsconfig.json":"{}","pkg/src/a.ts":"let value: string;\nvalue = 1;\n",
+        \\ "pkg/report":"src/a.ts(2,1): error TS2322: Type 'number' is not assignable to type 'string'.\n"}
     , .{});
     const got = try run_case(arena, fixture.object,
         \\local ok, report, items = check{paths={"pkg/src/a.ts"}}
@@ -259,12 +260,25 @@ test "codemode check: the fake provider gets the report from a configured checke
     try expect_check_report(got.text,
         \\false
         \\fixture pkg: 1 errors, 0 warnings, 0 other (exit 0, <seconds> s)
-        \\pkg/src/a.ts:1:7: error: TS2322: Type 'number' is not assignable to type 'string'.
+        \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
         \\1
+    );
+    var clean_tree = fixture.object;
+    try clean_tree.put(arena, "pkg/report", .{ .string = "" });
+    const clean = try run_case(arena, clean_tree,
+        \\local ok, report, items = check{"pkg/src/a.ts"}
+        \\text(tostring(ok)); text(report); text(#items)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!clean.is_error);
+    try expect_check_report(clean.text,
+        \\true
+        \\fixture pkg: no problems (<seconds> s)
+        \\0
     );
 }
 
 test "codemode check: the fake provider gets a TypeScript error and a clean report" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -278,7 +292,7 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
     }
     const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"pkg/tsconfig.json":"{\"compilerOptions\":{\"strict\":true},\"files\":[\"src/a.ts\"]}",
-        \\ "pkg/src/a.ts":"const value: string = 1;\n"}
+        \\ "pkg/src/a.ts":"let value: string;\nvalue = 1;\n"}
     , .{});
     var tree = fixture.object;
     const code =
@@ -290,7 +304,7 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
     try expect_check_report(bad.text,
         \\false
         \\typescript pkg: 1 errors, 0 warnings, 0 other (exit 2, <seconds> s)
-        \\pkg/src/a.ts:1:7: error: TS2322: Type 'number' is not assignable to type 'string'.
+        \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
         \\1
     );
     try tree.put(arena, "pkg/src/a.ts", .{ .string = "const value: string = 'ok';\n" });

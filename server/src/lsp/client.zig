@@ -144,7 +144,16 @@ pub const Source = enum { server, finder, none };
 /// initialize, it did not answer in time, or the call failed otherwise.
 pub const Outcome = enum { answered, unavailable, startup, timeout, failed };
 
+pub const DiagnosticBatch = struct {
+    mode: enum { pull, push },
+    received: bool = false,
+    total: usize = 0,
+    errors: usize = 0,
+    warnings: usize = 0,
+};
+
 pub const Answer = struct {
+    diagnostics: ?DiagnosticBatch = null,
     /// The text a model reads.
     text: []const u8,
     items: []const Item = &.{},
@@ -464,10 +473,23 @@ pub const Client = struct {
             arena,
             .{ .path = absolute, .lines = try line_finder.split_lines(arena, data) },
         );
+        var batch: ?DiagnosticBatch = null;
         switch (request.kind) {
             .diagnostics => {
-                if (try client.diagnostics_of(arena, index, config, synced, uri, deadline)) |list|
-                    try rows.diagnostics(shown, list);
+                var diagnostics: DiagnosticBatch = .{ .mode = .push };
+                if (try client.diagnostics_of(
+                    arena,
+                    index,
+                    config,
+                    synced,
+                    uri,
+                    deadline,
+                    &diagnostics,
+                )) |list| {
+                    diagnostics.received = true;
+                    try rows.diagnostics(shown, list, &diagnostics);
+                }
+                batch = diagnostics;
             },
             .symbols => {
                 const params = try arena.print(
@@ -532,15 +554,21 @@ pub const Client = struct {
         }
         // References come sorted by path, then line.
         if (request.kind == .references) std.mem.sort(Item, rows.items.items, {}, path_line_less);
-        return .{ .text = try render(
-            arena,
-            request.kind,
-            shown,
-            config.server,
-            rows.items.items,
-            rows.cut,
-            rows.left,
-        ), .items = rows.items.items, .truncated = rows.cut, .source = .server };
+        return .{
+            .text = try render(
+                arena,
+                request.kind,
+                shown,
+                config.server,
+                rows.items.items,
+                rows.cut,
+                rows.left,
+            ),
+            .items = rows.items.items,
+            .truncated = rows.cut,
+            .source = .server,
+            .diagnostics = batch,
+        };
     }
 
     const Synced = struct {
@@ -613,6 +641,7 @@ pub const Client = struct {
         synced: Synced,
         uri: []const u8,
         deadline: u64,
+        diagnostics: *DiagnosticBatch,
     ) (Allocator.Error || Broken)!?JsonValue {
         const clock = client.options.clock;
         if (client.sessions.items[index].pull) {
@@ -632,7 +661,10 @@ pub const Client = struct {
                 @min(deadline, clock.monotonic_ns() +| pull_ns),
             )) |result| {
                 if (field(result, "items")) |items| {
-                    if (items == .array) return items;
+                    if (items == .array) {
+                        diagnostics.mode = .pull;
+                        return items;
+                    }
                 }
             } else |err| switch (err) {
                 // A late answer is skipped when it comes (its id is not asked for).
@@ -1338,7 +1370,12 @@ const Rows = struct {
     }
 
     /// The diagnostics of one file, errors first then by line, DIAGNOSTICS_MAX at most.
-    fn diagnostics(rows: *Rows, path: []const u8, list: JsonValue) Allocator.Error!void {
+    fn diagnostics(
+        rows: *Rows,
+        path: []const u8,
+        list: JsonValue,
+        batch: *DiagnosticBatch,
+    ) Allocator.Error!void {
         if (list != .array) return;
         const Row = struct { severity: u32, item: Item };
         var found: std.ArrayList(Row) = .empty;
@@ -1348,6 +1385,9 @@ const Rows = struct {
             const start = start_of(field(diagnostic, "range")) orelse continue;
             const given = integer_of(field(diagnostic, "severity")) orelse 1;
             const severity: u32 = if (given >= 1 and given <= SEVERITIES.len) given else 1;
+            batch.total += 1;
+            batch.errors += @intFromBool(severity == 1);
+            batch.warnings += @intFromBool(severity == 2);
             try found.append(rows.arena, .{ .severity = severity, .item = .{
                 .path = path,
                 .line = start.line + 1,
