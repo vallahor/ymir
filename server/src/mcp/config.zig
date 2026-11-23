@@ -36,11 +36,17 @@ pub const HeaderName = enum {
     authorization,
     x_api_key,
 
-    const MAP = std.StaticStringMapWithEql(HeaderName, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    const MAP = std.StaticStringMapWithEql(
+        HeaderName,
+        std.static_string_map.eqlAsciiIgnoreCase,
+    ).initComptime(.{
         .{ "authorization", .authorization },
         .{ "x-api-key", .x_api_key },
     });
-    const TEXT = std.EnumArray(HeaderName, []const u8).init(.{ .authorization = "Authorization", .x_api_key = "X-API-Key" });
+    const TEXT = std.EnumArray(
+        HeaderName,
+        []const u8,
+    ).init(.{ .authorization = "Authorization", .x_api_key = "X-API-Key" });
 
     pub fn parse(name_text: []const u8) ?HeaderName {
         return MAP.get(name_text);
@@ -82,11 +88,21 @@ pub const Server = struct {
 };
 
 /// Parses and resolves one stored config. `environ` holds "NAME=value" entries.
-pub fn parse(arena: std.mem.Allocator, id: []const u8, text: []const u8, environ: []const []const u8) Error!Server {
+pub fn parse(
+    arena: std.mem.Allocator,
+    id: []const u8,
+    text: []const u8,
+    environ: []const []const u8,
+) Error!Server {
     if (id.len == 0 or id.len > ID_BYTES_MAX) return error.Config;
     if (text.len > CONFIG_BYTES_MAX) return error.Limit;
     // A config stored by a newer or older build still reads: an unknown member is ignored.
-    const stored = std.json.parseFromSliceLeaky(Stored, arena, text, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const stored = std.json.parseFromSliceLeaky(
+        Stored,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Config,
     };
@@ -94,21 +110,24 @@ pub fn parse(arena: std.mem.Allocator, id: []const u8, text: []const u8, environ
     if (items > CONFIG_ITEMS_MAX) return error.Limit;
     switch (stored.transport) {
         .stdio => {
-            if (stored.command.len == 0 or stored.url.len > 0 or stored.headers.map.count() > 0) return error.Config;
+            if (stored.command.len == 0 or stored.url.len > 0 or stored.headers.map.count() > 0)
+                return error.Config;
             const argv = try arena.alloc([]const u8, 1 + stored.args.len);
             argv[0] = stored.command;
             @memcpy(argv[1..], stored.args);
             var env: std.ArrayList([]const u8) = .empty;
             var it = stored.env.map.iterator();
             while (it.next()) |entry| {
-                if (!variable_name(entry.key_ptr.*) or !variable_name(entry.value_ptr.*)) return error.Config;
+                if (!variable_name(entry.key_ptr.*) or !variable_name(entry.value_ptr.*))
+                    return error.Config;
                 const value = try lookup(environ, entry.value_ptr.*);
                 try env.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, value }));
             }
             return .{ .id = id, .transport = .stdio, .argv = argv, .env = env.items };
         },
         .http => {
-            if (stored.command.len > 0 or stored.args.len > 0 or stored.env.map.count() > 0) return error.Config;
+            if (stored.command.len > 0 or stored.args.len > 0 or stored.env.map.count() > 0)
+                return error.Config;
             const uri = std.Uri.parse(stored.url) catch return error.Config;
             _ = std.meta.stringToEnum(Scheme, uri.scheme) orelse return error.Config;
             if (uri.host == null) return error.Config;
@@ -130,7 +149,8 @@ pub fn parse(arena: std.mem.Allocator, id: []const u8, text: []const u8, environ
 /// byte or another control byte: `Variable`, and the value goes nowhere.
 fn lookup(environ: []const []const u8, name: []const u8) Error![]const u8 {
     const value = for (environ) |entry| {
-        if (entry.len > name.len and entry[name.len] == '=' and std.mem.startsWith(u8, entry, name)) break entry[name.len + 1 ..];
+        if (entry.len > name.len and entry[name.len] == '=' and std.mem.startsWith(u8, entry, name))
+            break entry[name.len + 1 ..];
     } else return error.Variable;
     if (value.len == 0) return error.Variable;
     for (value) |byte| if (byte < 0x20 or byte == 0x7f) return error.Variable;
@@ -146,8 +166,13 @@ fn variable_name(name: []const u8) bool {
 pub const Row = struct { id: []const u8, config: []const u8 };
 
 /// The trusted and enabled servers of `root`, by id, at most `CONFIGS_MAX`.
-pub fn load_enabled(arena: std.mem.Allocator, db: sqlite.Db, root: []const u8) (sqlite.Error || error{OutOfMemory})![]Row {
-    var statement = try db.prepare("SELECT id, config FROM mcp_config WHERE root = ?1 AND trusted = 1 AND enabled = 1 ORDER BY id LIMIT 16");
+pub fn load_enabled(
+    arena: std.mem.Allocator,
+    db: sqlite.Db,
+    root: []const u8,
+) (sqlite.Error || error{OutOfMemory})![]Row {
+    var statement = try db.prepare("SELECT id, config FROM mcp_config WHERE root = ?1 AND " ++
+        "trusted = 1 AND enabled = 1 ORDER BY id LIMIT 16");
     defer statement.finalize();
     try statement.bind_text(1, root);
     var rows: std.ArrayList(Row) = .empty;
@@ -173,24 +198,38 @@ pub fn open_store(path: [:0]const u8, refusal: *store.Refusal) OpenError!sqlite.
 
 const testing = std.testing;
 
-const ENVIRON = [_][]const u8{ "PATH=/usr/bin:/bin", "TOKEN_VAR=s3cret", "HOME=/home/u", "EMPTY_VAR=", "BAD_VAR=a\nb", "ANTHROPIC_API_KEY=k" };
+const ENVIRON = [_][]const u8{
+    "PATH=/usr/bin:/bin",
+    "TOKEN_VAR=s3cret",
+    "HOME=/home/u",
+    "EMPTY_VAR=",
+    "BAD_VAR=a\nb",
+    "ANTHROPIC_API_KEY=k",
+};
 
 test "mcp config: stored configs resolve at the boundary" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const stdio = try parse(arena, "files", "{\"transport\":\"stdio\",\"command\":\"srv\",\"args\":[\"-v\"],\"env\":{\"API_KEY\":\"TOKEN_VAR\"}}", &ENVIRON);
+    const stdio = try parse(arena, "files", "{\"transport\":\"stdio\",\"command\":\"srv\"," ++
+        "\"args\":[\"-v\"],\"env\":{\"API_KEY\":\"TOKEN_VAR\"}}", &ENVIRON);
     try testing.expectEqual(Transport.stdio, stdio.transport);
     try testing.expectEqualStrings("srv", stdio.argv[0]);
     try testing.expectEqualStrings("-v", stdio.argv[1]);
     try testing.expectEqual(@as(usize, 1), stdio.env.len);
     try testing.expectEqualStrings("API_KEY=s3cret", stdio.env[0]);
-    const http = try parse(arena, "web", "{\"transport\":\"http\",\"url\":\"https://mcp.example/x\",\"headers\":{\"authorization\":\"TOKEN_VAR\",\"X-Api-Key\":\"TOKEN_VAR\"}}", &ENVIRON);
+    const http = try parse(arena, "web", "{\"transport\":\"http\",\"url\":\"https://mcp.example/" ++
+        "x\",\"headers\":{\"authorization\":\"TOKEN_VAR\",\"X-Api-Key\":\"TOKEN_VAR\"}}", &ENVIRON);
     try testing.expectEqualStrings("Authorization", http.headers[0].name);
     try testing.expectEqualStrings("s3cret", http.headers[0].value);
     try testing.expectEqualStrings("X-API-Key", http.headers[1].name);
     // A config with a member this build does not know still reads.
-    const newer = try parse(arena, "files", "{\"transport\":\"stdio\",\"command\":\"srv\",\"timeout_ms\":5000}", &ENVIRON);
+    const newer = try parse(
+        arena,
+        "files",
+        "{\"transport\":\"stdio\",\"command\":\"srv\",\"timeout_ms\":5000}",
+        &ENVIRON,
+    );
     try testing.expectEqualStrings("srv", newer.argv[0]);
     // Each bad config is refused.
     for ([_][]const u8{
@@ -205,11 +244,15 @@ test "mcp config: stored configs resolve at the boundary" {
         "{\"transport\":\"stdio\",\"command\":\"x\",\"env\":{\"K\":\"not a name\"}}",
         "not json",
     }) |text| try testing.expectError(error.Config, parse(arena, "s", text, &ENVIRON));
-    try testing.expectError(error.Config, parse(arena, "", "{\"transport\":\"stdio\",\"command\":\"x\"}", &ENVIRON));
+    try testing.expectError(
+        error.Config,
+        parse(arena, "", "{\"transport\":\"stdio\",\"command\":\"x\"}", &ENVIRON),
+    );
     // Past the item and byte bounds.
     var many: std.ArrayList(u8) = .empty;
     try many.appendSlice(arena, "{\"transport\":\"stdio\",\"command\":\"x\",\"args\":[");
-    for (0..CONFIG_ITEMS_MAX + 1) |index| try many.appendSlice(arena, if (index == 0) "\"a\"" else ",\"a\"");
+    for (0..CONFIG_ITEMS_MAX + 1) |index|
+        try many.appendSlice(arena, if (index == 0) "\"a\"" else ",\"a\"");
     try many.appendSlice(arena, "]}");
     try testing.expectError(error.Limit, parse(arena, "s", many.items, &ENVIRON));
     const big = try arena.alloc(u8, CONFIG_BYTES_MAX + 1);
@@ -228,14 +271,26 @@ test "mcp config: values come from the host environment by name; a stdio server 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // No PATH, HOME or provider key reaches the child: only the named variable.
-    const server = try parse(arena, "s", "{\"transport\":\"stdio\",\"command\":\"/bin/srv\",\"env\":{\"KEY\":\"TOKEN_VAR\"}}", &ENVIRON);
+    const server = try parse(
+        arena,
+        "s",
+        "{\"transport\":\"stdio\",\"command\":\"/bin/srv\",\"env\":{\"KEY\":\"TOKEN_VAR\"}}",
+        &ENVIRON,
+    );
     try testing.expectEqual(@as(usize, 1), server.env.len);
     try testing.expectEqualStrings("KEY=s3cret", server.env[0]);
     // A missing, empty or invalid value fails the start, for env and for headers.
     for ([_][]const u8{ "MISSING_VAR", "EMPTY_VAR", "BAD_VAR" }) |name| {
-        const stdio = try arena.print("{{\"transport\":\"stdio\",\"command\":\"x\",\"env\":{{\"K\":\"{s}\"}}}}", .{name});
+        const stdio = try arena.print(
+            "{{\"transport\":\"stdio\",\"command\":\"x\",\"env\":{{\"K\":\"{s}\"}}}}",
+            .{name},
+        );
         try testing.expectError(error.Variable, parse(arena, "s", stdio, &ENVIRON));
-        const http = try arena.print("{{\"transport\":\"http\",\"url\":\"https://a\",\"headers\":{{\"X-API-Key\":\"{s}\"}}}}", .{name});
+        const http = try arena.print(
+            "{{\"transport\":\"http\",\"url\":\"https://a\",\"headers\":{{\"X-API-Key\":\"{s}\"" ++
+                "}}}}",
+            .{name},
+        );
         try testing.expectError(error.Variable, parse(arena, "s", http, &ENVIRON));
     }
     // The failure text holds no value.
