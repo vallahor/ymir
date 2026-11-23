@@ -724,6 +724,13 @@ const Runner = struct {
                     .request = request,
                 };
             },
+            .trust => {
+                if (app.current() == null) return .{};
+                const line = "{\"type\":\"prompt\",\"message\":\"/ymir-trust\"," ++
+                    "\"streamingBehavior\":\"steer\"}";
+                try runner.log_sent(.prompt, line);
+                return .{ .command = .prompt };
+            },
             .palette_load => {
                 try runner.log_sent(.get_commands, "{\"type\":\"get_commands\"}");
                 return .{ .command = .get_commands };
@@ -769,7 +776,7 @@ const Runner = struct {
         _ = app.grammars.take_census_wanted();
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
-            .write_setting, .interrupt, .load_diff, .queue_action => {},
+            .write_setting, .interrupt, .load_diff, .queue_action, .trust => {},
             .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
             .list_paths => app.files.result = .{ .failed = .unavailable },
             .find_files => {

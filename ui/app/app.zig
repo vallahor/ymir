@@ -96,6 +96,8 @@ pub const Intent = union(enum) {
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
+    /// `/ymir-trust` as a `turn/start` text: the agent trusts the session's working tree.
+    trust,
     list_paths: @import("session_views.zig").Id,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
@@ -680,7 +682,10 @@ pub const App = struct {
     pub fn take_intent(app: *App) Intent {
         const intent = app.intent;
         app.intent = .none;
-        if (intent == .none and app.diff_pending and app.panels.shown(.right)) {
+        // The server reads no Git diff of an untrusted tree: the diff waits for the trust.
+        if (intent == .none and app.diff_pending and app.panels.shown(.right) and
+            !app.status.untrusted)
+        {
             app.diff_pending = false;
             return .load_diff;
         }
@@ -1055,7 +1060,7 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .none => {},
-            .opened => unreachable,
+            .opened, .trust => unreachable,
         }
     }
 
@@ -1377,6 +1382,12 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
+            .trust => {
+                // Hidden until the agent reports the trust again: one click, one command.
+                app.status.untrusted = false;
+                app.ask(.trust);
+                ctx.refresh(@src());
+            },
         }
         if (action == .opened or app.status.more.card != .none) {
             if (try app.status.more.draw_bar(

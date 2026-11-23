@@ -12,7 +12,7 @@ card: ymui.Id = .none,
 list: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
-pub const Action = enum { none, opened, closed, skills };
+pub const Action = enum { none, opened, closed, skills, trust };
 pub const Skills = enum { loading, empty, ready };
 
 pub fn focused(menu: StatusMore, ctx: *const Context) bool {
@@ -77,12 +77,14 @@ pub fn flank(row_width: f32, scale: f32) f32 {
     return (row_width - (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale) / 2;
 }
 
-/// Widths before rounding, in the same coordinate system as the centered prompt.
+/// Widths before rounding, in the same coordinate system as the centered prompt. `trust`:
+/// the root of the untrusted working tree; its Trust button sits in the gap left of "…".
 pub fn draw(
     menu: *StatusMore,
     ctx: *Context,
     row_width: f32,
     leading: f32,
+    trust: ?[]const u8,
 ) Error!Action {
     const scale = ctx.metrics.line / 20;
     const slot = (MORE_TAB_TOP + 2 * MORE_TAB_FEET) * scale;
@@ -96,6 +98,7 @@ pub fn draw(
         .align_x = .end,
     });
     defer ymui.row_end(ctx);
+    const trusted = if (trust) |root| try draw_trust(ctx, root, free, scale) else false;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "more_slot",
         .width = .{ .fixed = slot },
@@ -151,11 +154,58 @@ pub fn draw(
     });
     ymui.row_end(ctx);
     ymui.box_end(ctx);
+    if (trusted) return .trust;
     if (!open) {
         if (hit.hovered) try ymui.tooltip(ctx, id, "Skills, plugins", .above);
         return if (hit.fired()) .closed else .none;
     }
     return if (opening) .opened else .none;
+}
+
+const TRUST_LABEL = "Not trusted · Trust";
+const TRUST_TIP = "{s} is not trusted yet: its AGENTS.md, skills, .ymir/checks.json, " ++
+    ".ymir/roots.json and shared settings do not reach the agent.\nTrust it only if you know " ++
+    "where it comes from (also /ymir-trust or ymir-server --trust DIR)";
+const TRUST_TIP_BYTES_MAX = 1024;
+
+/// The Trust button: one click asks the agent to trust its working tree. It shows only when
+/// it fits in `free`, the gap before the handle.
+fn draw_trust(ctx: *Context, root: []const u8, free: f32, scale: f32) Error!bool {
+    const width = ctx.text_size(.small, TRUST_LABEL).width + 12 * scale;
+    const gap = 8 * scale;
+    if (width > free - 2 * gap) return false;
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "status_trust",
+        .semantic = .button,
+        .accessible_label = TRUST_LABEL,
+        .states = hit.states(false, false),
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = ctx.metrics.line },
+        .align_x = .center,
+        .align_y = .center,
+        .fill = if (hit.hovered) .hover else .input,
+        .border = .thin,
+        .border_color = if (hit.hovered) .border_focus else .border,
+        .overlay_border = true,
+        .radius = .inner,
+    });
+    _ = try ymui.label(ctx, @src(), TRUST_LABEL, .{
+        .role = .small,
+        .color = if (hit.hovered) .strong else .text,
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    if (hit.hovered) {
+        var buffer: [TRUST_TIP_BYTES_MAX]u8 = undefined;
+        const folder = if (root.len > 0) root else "The working tree";
+        const tip = std.mem.print(&buffer, TRUST_TIP, .{folder}) catch folder;
+        try ymui.tooltip(ctx, id, tip, .above);
+    }
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = gap } });
+    ymui.box_end(ctx);
+    return hit.fired();
 }
 
 const Tab = enum { skills, plugins, payload, profiler };
