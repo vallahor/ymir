@@ -14,7 +14,13 @@ const candidate = @import("policy_portability_observe.zig");
 const Case = struct {
     input: []const u8,
     required: enum { reader, data, retain_lock, loosen } = .reader,
+    // Some graph readers did not lock at eaf1910. They must pass both current policy checks.
+    graph_reader: bool = false,
 };
+
+fn retained(comptime header: []const u8) Case {
+    return .{ .input = header ++ "\nMARK\nE", .required = .retain_lock, .graph_reader = true };
+}
 
 // The four allowances are specific to these rows. grep takes a pattern, the separate
 // version query has no input edge, the upstream shell feeds cat (not vice versa), and
@@ -43,6 +49,23 @@ const cases = [_]Case{
     .{ .input = "cat > \"$(pwd)/notes.md\" <<'EOF'\nMARK\nEOF", .required = .data },
     .{ .input = "cat > \"$(bash -c x)\" <<E\nMARK\nE" },
     .{ .input = "eval \"$(cat)\" <<E\nMARK\nE" },
+    retained("cat <<E >\"$($X)\""),
+    retained("cat <<E >\"$($SHELL)\""),
+    retained("cat <<E >\"$(\"$X\")\""),
+    retained("cat <<E >\"$(command \"$X\")\""),
+    retained("cat <<E >\"$(b$()ash)\""),
+    retained("cat <<E >\"$(b${X}ash)\""),
+    retained("cat <<E >\"$(. /dev/./stdin)\""),
+    retained("cat <<E >\"$(bash /dev/fd/../stdin)\""),
+    retained("cat <<E >\"$(. ./link)\""),
+    retained("f() { bash; }\ncat <<E >\"$(f)\""),
+    retained("{ echo \"$($X)\"; } <<E"),
+    retained("pwd() { :; }\ncat <<E >\"$(command pwd)\""),
+    retained("cat <<E >\"$(</dev/./stdin)\""),
+    .{ .input = "cat <<E >\"$(date +%F)\"\nMARK\nE", .required = .data },
+    .{ .input = "cat <<E >\"$(git rev-parse --show-toplevel)\"\nMARK\nE", .required = .data },
+    .{ .input = "cat <<E >\"$(command env pwd)\"\nMARK\nE", .required = .data },
+    .{ .input = "cat <<E >\"$(<notes.md)\"\nMARK\nE", .required = .data },
     .{ .input = "if bash; then :; fi <<E\nMARK\nE", .required = .retain_lock },
     .{ .input = "while bash; do :; done <<E\nMARK\nE", .required = .retain_lock },
     .{ .input = "for x in a; do bash; done <<E\nMARK\nE", .required = .retain_lock },
@@ -87,7 +110,10 @@ test "policy portability: retain parser decisions" {
             .reader => new_inline and new_lock != .none,
             .data => !old_inline and old_lock == .none and !new_inline and new_lock == .none,
             .loosen => old_lock == .sudo and !new_inline and new_lock == .none,
-            .retain_lock => (!old_inline or new_inline) and old_lock != .none and new_lock != .none,
+            .retain_lock => new_lock != .none and if (case.graph_reader)
+                new_inline
+            else
+                old_lock != .none and (!old_inline or new_inline),
         };
         std.debug.print("row {d}: inline {} -> {}, lock {t} -> {t}, pass={}\n", .{
             row, old_inline, new_inline, old_lock, new_lock, ok,

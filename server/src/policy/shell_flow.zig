@@ -128,6 +128,61 @@ const Graph = struct {
         try graph.sinks.append(arena, frame.stage.input);
     }
 
+    /// Prove a literal, data-only command. Leave compound or incomplete syntax to the
+    /// normal shell walk, but never use it as proof that a here-doc is data.
+    fn substitution_reads(
+        graph: *const Graph,
+        arena: std.mem.Allocator,
+        text: []const u8,
+        token: shell_tokens.Token,
+    ) Error!bool {
+        const body = switch (token.substitution) {
+            .none => return false,
+            .unknown => return true,
+            .body => |span| std.mem.trim(u8, text[span.start..span.end], " \t"),
+        };
+        const file = body.len > 0 and body[0] == '<';
+        const command = if (file) body[1..] else body;
+        // This subset needs neither quoting nor expansion. In particular a glob, variable,
+        // nested substitution, or malformed quote cannot masquerade as a literal head.
+        for (command) |byte| switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '/', '.', ':', '+', '%', ' ', '\t' => {},
+            else => return true,
+        };
+        var it = std.mem.tokenizeAny(u8, command, " \t");
+        if (file) {
+            const path = it.next() orelse return true;
+            return it.next() != null or try bash.is_stdin_path(arena, graph.context, path);
+        }
+        var argv: std.ArrayList([]const u8) = .empty;
+        while (it.next()) |word| {
+            if (argv.items.len == bash.WORDS_MAX) return error.FlowLimit;
+            // A local function can shadow the head or any of the wrappers before it.
+            if (graph.functions.contains(word)) return true;
+            try argv.append(arena, word);
+        }
+        const head = try bash.command_head(arena, argv.items);
+        if (head.at == argv.items.len or head.split != null) return true;
+        // command_head also skips shell keywords. Only literal wrappers prove a simple
+        // invocation; never infer a harmless head from a partial compound or option list.
+        for (argv.items[0..head.at]) |prefix| {
+            const wrapper = bash.Program.of(bash.basename(prefix)) orelse return true;
+            if (!wrapper.is_wrapper()) return true;
+        }
+        const Data = enum { pwd, date, git, echo, printf };
+        const data = std.meta.stringToEnum(Data, argv.items[head.at]) orelse return true;
+        const args = argv.items[head.at + 1 ..];
+        // A git alias or subcommand can start another program. Only rev-parse is data here.
+        if (data == .git) {
+            const Query = enum { @"rev-parse" };
+            if (args.len == 0 or std.meta.stringToEnum(Query, args[0]) == null) return true;
+        }
+        for (args) |arg| {
+            if (try bash.is_stdin_path(arena, graph.context, arg)) return true;
+        }
+        return false;
+    }
+
     fn reachable(graph: *Graph, arena: std.mem.Allocator) Error![]const bool {
         const seen = try arena.alloc(bool, graph.heads.items.len);
         @memset(seen, false);
@@ -219,7 +274,9 @@ pub const Plan = struct {
                             std.mem.trimStart(u8, token.word, "0123456789").len == 0) continue;
                     }
                     const ports = try graph.stage(arena, frame);
-                    if (token.substitution == .reader) try graph.sinks.append(arena, ports.input);
+                    if (try graph.substitution_reads(arena, text, token)) {
+                        try graph.sinks.append(arena, ports.input);
+                    }
                     if (graph.words.items.len - frame.words_start == bash.WORDS_MAX) {
                         return error.FlowLimit;
                     }
@@ -273,8 +330,11 @@ pub const Plan = struct {
                     if (target) |word| {
                         index += 1;
                         // A here-doc delimiter is not expanded.
-                        if (word.substitution == .reader and token.op != .heredoc and
-                            token.op != .heredoc_tabs) try graph.sinks.append(arena, ports.input);
+                        if (token.op != .heredoc and token.op != .heredoc_tabs and
+                            try graph.substitution_reads(arena, text, word))
+                        {
+                            try graph.sinks.append(arena, ports.input);
+                        }
                     }
                     switch (token.op) {
                         .heredoc, .heredoc_tabs, .herestring => {

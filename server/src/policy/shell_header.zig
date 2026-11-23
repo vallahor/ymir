@@ -8,7 +8,7 @@ fn word_byte(byte: u8) bool {
     return byte == '_' or std.ascii.isAlphanumeric(byte);
 }
 
-pub fn names_shell(line: []const u8) bool {
+fn names_shell(line: []const u8) bool {
     var at: usize = 0;
     while (at < line.len) {
         if (!word_byte(line[at])) {

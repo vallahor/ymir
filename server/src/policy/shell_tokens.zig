@@ -41,7 +41,8 @@ pub const Op = enum {
     open_body,
 };
 
-const Substitution = enum { none, command, reader };
+/// The graph checks the source span after collecting all local function names.
+const Substitution = union(enum) { none, unknown, body: struct { start: u32, end: u32 } };
 
 pub const Token = struct {
     op: Op,
@@ -190,7 +191,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                         if (byte == '$' or byte == '`') {
                             dynamic = true;
                             const end = substitution_end(text, at);
-                            substitution = try expansion_kind(arena, substitution, text[at..end]);
+                            substitution = expansion_body(substitution, text, at, end);
                             try out.appendSlice(arena, text[at..end]);
                             at = end;
                             continue;
@@ -217,7 +218,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                 '$', '`' => {
                     dynamic = true;
                     const end = substitution_end(text, at);
-                    substitution = try expansion_kind(arena, substitution, text[at..end]);
+                    substitution = expansion_body(substitution, text, at, end);
                     try out.appendSlice(arena, text[at..end]);
                     at = end;
                 },
@@ -515,34 +516,19 @@ fn delimiter_tag(raw: []const u8) []const u8 {
     return rest[0..end];
 }
 
-/// Only the active expansion can borrow the stage's input. A path suffix outside it cannot.
-fn expansion_kind(
-    arena: std.mem.Allocator,
-    prior: Substitution,
-    expansion: []const u8,
-) Error!Substitution {
-    if (prior == .reader) return prior;
+fn expansion_body(prior: Substitution, text: []const u8, at: usize, end: usize) Substitution {
+    const expansion = text[at..end];
     if (std.mem.find(u8, expansion, "$(") == null and
         std.mem.findScalar(u8, expansion, '`') == null) return prior;
-    // Keep the raw header check unchanged. Inside the expansion also recognize split shell
-    // names, as in b''ash, and quoted stdin operands. The source bounds the scratch space.
-    const syntax = "'\"\\";
-    const names = if (std.mem.findAny(u8, expansion, syntax) == null) expansion else decoded: {
-        const bytes = try arena.alloc(u8, expansion.len);
-        var n: usize = 0;
-        for (expansion) |byte| {
-            if (std.mem.findScalar(u8, syntax, byte) != null) continue;
-            bytes[n] = byte;
-            n += 1;
-        }
-        break :decoded bytes[0..n];
-    };
-    if (@import("shell_header.zig").names_shell(names)) return .reader;
-    var words = std.mem.tokenizeAny(u8, names, " \t\r\n(){}<>|;&`");
-    while (words.next()) |word| {
-        if (@import("bash.zig").STDIN_PATHS.has(word)) return .reader;
-    }
-    return .command;
+    // Do not exempt a word with several substitutions or an incomplete/nested expansion.
+    if (prior != .none or expansion.len < 2) return .unknown;
+    const skip: usize = if (expansion[0] == '`' and expansion[expansion.len - 1] == '`')
+        1
+    else if (std.mem.startsWith(u8, expansion, "$(") and expansion[expansion.len - 1] == ')')
+        2
+    else
+        return .unknown;
+    return .{ .body = .{ .start = offset(at + skip), .end = offset(end - 1) } };
 }
 
 /// The end of the expansion at `text[at]` (`$(...)`, backticks, `${...}` or `$name`): the
