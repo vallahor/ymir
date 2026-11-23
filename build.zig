@@ -588,6 +588,16 @@ fn add_gui(
             .{ .name = "sdl", .module = sdl },
         },
     };
+    // Exercise SDL event translation and the app together without a window or a host.
+    var drop_options = main_options;
+    drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");
+    const drop_tests = b.addTest(.{
+        .root_module = b.createModule(drop_options),
+        .filters = test_filters,
+    });
+    const drop_run = b.addRunArtifact(drop_tests);
+    ui_test.dependOn(&drop_run.step);
+    b.step("composer_drop_test", "Check a file drop on the composer").dependOn(&drop_run.step);
     // The check emits no binary, so it links nothing (it does not wait for the SDL build) and
     // works for every target.
     check.dependOn(

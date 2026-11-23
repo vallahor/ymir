@@ -328,6 +328,7 @@ pub const InputOptions = struct {
     /// stop inside one.
     chips: ?text_edit.Chips = null,
     paste_hook: ?PasteHook = null,
+    drop_hook: ?DropHook = null,
 };
 
 /// The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
@@ -335,6 +336,14 @@ pub const InputOptions = struct {
 pub const PasteHook = struct {
     context: *anyopaque,
     function: *const fn (context: *anyopaque, pasted: []const u8) ?[]const u8,
+};
+
+/// During this call the owner formats a matched path for insertion at the current caret.
+/// Null refuses the drop. The supplied scratch never aliases the text being edited.
+pub const DropHook = struct {
+    target_id: Id,
+    scratch: []u8,
+    format: *const fn (scratch: []u8, path: []const u8, text: []const u8, caret: u32) ?[]const u8,
 };
 
 pub const InputResult = struct {
@@ -446,8 +455,8 @@ pub fn text_input(
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, previous);
     }
     edit.previous_wrap_width = options.wrap_width;
-    if (hit.focused) {
-        result = keys(ctx, src, buffer, edit, options);
+    if (hit.focused or (!options.disabled and options.drop_hook != null)) {
+        result = keys(ctx, src, buffer, edit, options, hit.focused);
     }
     result.id = id;
     result.anchor = edit.anchor;
@@ -843,6 +852,7 @@ fn keys(
     buffer: *TextBuffer,
     edit: *Edit,
     options: InputOptions,
+    focused: bool,
 ) InputResult {
     var result: InputResult = .{};
     var composing = ctx.composing_at_begin;
@@ -850,6 +860,7 @@ fn keys(
     const len_before = buffer.len;
     for (ctx.frame_events(), 0..) |*event, index| {
         if (event.handled) continue;
+        if (!focused and event.data != .drop) continue;
         const first: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
         const from, const to = edit.selection();
         const replaces_selection = buffer.len > 0 and from == 0 and to == buffer.len;
@@ -868,6 +879,23 @@ fn keys(
         switch (event.data) {
             .compose => |compose| {
                 composing = compose.text.len > 0;
+                ctx.handle(event, src);
+            },
+            .drop => |drop| {
+                const hook = options.drop_hook orelse continue;
+                const target = ctx.target_of(hook.target_id) orelse continue;
+                if (ctx.capture != .none or ctx.match(event, target, src) != .yes) continue;
+                const value = hook.format(
+                    hook.scratch,
+                    ctx.event_text(drop.path),
+                    buffer.text(),
+                    edit.caret,
+                ) orelse continue;
+                if (value.len > buffer.bytes.len - buffer.len) continue;
+                record(ctx, buffer, edit, options, .step, true);
+                const added = buffer.replace(edit.caret, edit.caret, value);
+                edit.move(edit.caret + added, false);
+                result.changed = true;
                 ctx.handle(event, src);
             },
             .paste => |paste| {
