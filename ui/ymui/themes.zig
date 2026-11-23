@@ -104,6 +104,7 @@ pub const Preset = struct {
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
     diff_selection_gutter: ?Rgba = null,
+    session_current_ink: ?Rgba = null,
     colors: Colors,
     code: Code,
 };
@@ -191,6 +192,7 @@ pub fn theme(id: ThemeId) Theme {
         .diff_remove_gutter = chosen.diff_remove_gutter,
         .diff_line_number = chosen.diff_line_number,
         .diff_selection_gutter = chosen.diff_selection_gutter,
+        .session_current_ink = chosen.session_current_ink,
     };
 }
 
@@ -377,6 +379,7 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
+    .session_current_ink = hex("#d16d8a"),
     .diff_add_gutter = hex("#213f1c"),
     .diff_remove_gutter = hex("#502533"),
     .diff_selection_gutter = hex("#3c2e3c"),

@@ -14,6 +14,7 @@ pub const Title = struct {
 };
 
 pub const Toolbar = struct {
+    recorded: bool,
     width: f32,
     narrow: bool,
     head: []const u8,

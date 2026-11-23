@@ -89,6 +89,7 @@ pub fn draw(
     ctx: *Context,
     status: *const status_file.Status,
     width: f32,
+    project_draft: bool,
     submission: Submission,
     recalled: bool,
     attach_open: ?*bool,
@@ -109,9 +110,10 @@ pub fn draw(
     var action: Action = .none;
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
+    const name = status.model_chip_name();
     const key = view_key.hash(.{ .composer = .{
         .width = width,
-        .model = status.model(),
+        .model = name,
         .mode = status.current[status_file.MODE_SETTING],
         .sandbox = status.current[status_file.SANDBOX_SETTING],
         .thinking = @as([]const u8, level orelse ""),
@@ -119,8 +121,9 @@ pub fn draw(
         .has_text = submission != .empty and submission != .stop,
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    const attach_key: u64 = @intFromBool(attach_open != null);
-    if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ (attach_key << 8))) {
+    const controls_key = (@as(u64, @intFromBool(project_draft)) << 9) |
+        (@as(u64, @intFromBool(attach_open != null)) << 8);
+    if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
         defer ymui.view.end(ctx);
         if (attach_open) |open| {
             if (try control(ctx, .attach, .paperclip, "", d, true, "Add attachments") != null) {
@@ -129,13 +132,15 @@ pub fn draw(
         } else {
             _ = try control(ctx, .attach, .paperclip, "", d, false, "Attachments are unavailable");
         }
-        const mode = status.access_label();
+        const mode = if (project_draft and status.current[status_file.MODE_SETTING] == null)
+            "Auto · sandbox"
+        else
+            status.access_label();
         var access_buffer: [64]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-        const name = status.model_chip_name();
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         const model = if (name.len == 0)
-            ""
+            "Select model ▾"
         else if (level) |value|
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
@@ -144,11 +149,8 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
-        if (model.len > 0) {
-            if (pixels) try gap(ctx, .attach_model, scale);
-            const chosen = try control(ctx, .model, .none, model, widths.model, true, "");
-            if (chosen != null) action = .model;
-        }
+        if (pixels) try gap(ctx, .attach_model, scale);
+        if (try control(ctx, .model, .none, model, widths.model, true, "") != null) action = .model;
         if (pixels and (recalled or submission == .queue)) {
             // The hint can shrink to nothing. It must not push either chip or the send target.
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
@@ -217,8 +219,6 @@ fn control(
         .height = .grow,
         .radius = if (chip or (ctx.metrics.unit == .pixel and which == .mic)) .group else .pill,
         .padding_x = if (chip) .md else .none,
-        // Align the paperclip ink with the text without moving its hit target.
-        .padding_right = if (ctx.metrics.unit == .pixel and which == .attach) .md else null,
         .align_x = if (chip) .start else .center,
         .align_y = .center,
         .clip_x = true,
