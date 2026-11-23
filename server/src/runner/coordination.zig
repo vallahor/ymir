@@ -557,6 +557,10 @@ fn start(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
+    const start_fields = @import("../codemode/start_fields.zig");
+    if (try start_fields.unknown(arena, .coordination, args_json)) |refusal| {
+        return .{ .text = refusal, .failed = true };
+    }
     const args = parse_args(StartArgs, arena, args_json) catch |err|
         return bad_args(arena, .start, err);
     if (coordination.coordinator.caller.role == .reviewer)

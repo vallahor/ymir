@@ -354,22 +354,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "wait{ids?, mail?, seconds?}",
         .returns = "the runs or mail that ended the wait",
     },
-    // A start without a step needs a name (04 §2): the tool refuses it, so the helper takes it.
+    // The scheduler also takes the caller's policy override.
     .start = .{
-        .fields = &.{
-            "task",
-            "step",
-            "of",
-            "scout",
-            "scout_skip",
-            "plan",
-            "name",
-            "model",
-            "effort",
-            "worktree",
-            "policy",
-            "lessons",
-        },
+        .fields = &(@import("start_fields.zig").FIELDS ++ [_][]const u8{"policy"}),
         .usage = "start" ++
             "{task, step?, of?, scout or scout_skip, name (required without step), model?, " ++
             "effort?, worktree?, policy?, lessons?}",
@@ -550,7 +537,7 @@ const FIELD_TEXT = blk: {
         const fields = SPECS.get(helper).fields orelse continue;
         var text: []const u8 = "";
         for (fields, 0..) |field, i| text = text ++ (if (i > 0) ", " else "") ++ field;
-        texts.set(helper, text);
+        texts.set(helper, if (helper == .start) @import("start_fields.zig").TEXT else text);
     }
     const final = texts;
     break :blk final;

@@ -179,22 +179,36 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(run_module.State.running, run.state);
-    // An unknown field is dropped with a note that names the fields; the call runs.
-    const unknown = try rig.go(
-        "return tools.start{task='x', name='y', scout_skip='no files', budget=3}",
+}
+
+test "workers tools: start refuses unknown fields without starting a child" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const fields = "task, step, plan, of, scout, scout_skip, name, model, effort, worktree, lessons";
+    const budget = try rig.go(
+        "local ok, why = pcall(tools.start, {task='x', name='builder', " ++
+            "scout_skip='no files', budget=3}); assert(not ok); return why",
     );
-    try testing.expect(!unknown.failed);
-    try testing.expect(std.mem.find(
-        u8,
-        unknown.text,
-        "(ignored unknown field budget; fields:",
-    ) != null);
-    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
-    // start has no copy field: the worktree-include files name the copies.
+    try testing.expectEqualStrings("start: unknown field budget; fields: " ++ fields, budget.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+
     const copier = try rig.go(
-        "return tools.start{task='x', name='copier', scout_skip='no files', copy={'local.env'}}",
+        "local ok, why = pcall(tools.start, {task='x', name='copier', " ++
+            "scout_skip='no files', copy={'local.env'}}); assert(not ok); return why",
     );
-    try testing.expect(std.mem.find(u8, copier.text, "(ignored unknown field copy;") != null);
+    try testing.expectEqualStrings("start: unknown field copy; fields: " ++ fields, copier.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+
+    const direct = try rig.coordinator.call(
+        arena,
+        .start,
+        "{\"task\":\"x\",\"name\":\"builder\",\"scout_skip\":\"no files\",\"budget\":3}",
+    );
+    try testing.expect(direct.failed);
+    try testing.expectEqualStrings("start: unknown field budget; fields: " ++ fields, direct.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 
 test "workers tools: the coordination tools are strict: a misspelt field is taken, a missing required one fails" {

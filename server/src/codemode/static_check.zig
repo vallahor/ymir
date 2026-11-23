@@ -180,7 +180,7 @@ fn helper_problem(
         .{
             @tagName(helper),
             try std.mem.join(arena, "; ", meant.items),
-            try std.mem.join(arena, ", ", valid),
+            if (helper == .start) @import("start_fields.zig").TEXT else try std.mem.join(arena, ", ", valid),
         },
     );
 }

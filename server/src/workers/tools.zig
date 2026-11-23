@@ -278,6 +278,17 @@ pub fn call(
     name: Name,
     args_json: []const u8,
 ) Allocator.Error!Result {
+    const start_fields = @import("../codemode/start_fields.zig");
+    const form: ?start_fields.Form = switch (name) {
+        .start => .start,
+        .worker_start => .worker_start,
+        .plan, .close, .review, .msg, .wait, .query, .consult, .approval => null,
+    };
+    if (form) |start_form| {
+        if (try start_fields.unknown(arena, start_form, args_json)) |refusal| {
+            return .{ .text = refusal, .failed = true };
+        }
+    }
     return coordinator.dispatch(arena, name, args_json) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
