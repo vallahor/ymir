@@ -1387,45 +1387,52 @@ test "worker delete receiver: live delete and cleanup reservations, both caller 
     const tree = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
     const root = std.fs.path.dirname(tree).?;
     const head = try DeleteReceiver.git_line(arena, tree, &.{ "rev-parse", "HEAD" });
-    var fixture: DeleteReceiver = .{};
-    try fixture.init(arena, root, tree);
-    defer fixture.deinit();
-    try fixture.seed("yw_delete", tree, "ymir/w", .waiting);
-    _ = try fixture.project[0].scheduler.recover();
-    var held: HeldCleanup = .{};
-    fixture.project[0].cleaner.executor = .{ .context = &held, .submit_fn = HeldCleanup.submit };
+    {
+        var fixture: DeleteReceiver = .{};
+        try fixture.init(arena, root, tree);
+        defer fixture.deinit();
+        try fixture.seed("yw_delete", tree, "ymir/w", .waiting);
+        _ = try fixture.project[0].scheduler.recover();
+        var held: HeldCleanup = .{};
+        fixture.project[0].cleaner.executor = .{ .context = &held, .submit_fn = HeldCleanup.submit };
 
-    // Start one delete and leave its completion in the pool. A second call may not
-    // displace it, and a due cleanup sweep must not submit while it is held.
-    const first = try requests.send(fixture.project[0].db, arena, "sup:s_1", .{
-        .kind = .housekeep,
-        .housekeep = .{ .cwd = tree, .args = .{ .id = "yw_delete", .discard = true } },
-    }, 0);
-    fixture.project[0].cleaner.kick();
-    serve(&fixture.project[0]);
-    try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
-    try testing.expect(held.job == null);
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, false), "another delete is at work; retry in a moment", true);
-    try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
-    try testing.expect(held.job == null);
-    try fixture.finish_job();
-    const reply = (try db_module.reply_take(fixture.project[0].db, arena, first)) orelse
-        return error.NoFirstReply;
-    try testing.expect((try requests.parse_reply(arena, reply.text)).ok);
+        // Start one delete and leave its completion in the pool. A second call may not
+        // displace it, and a due cleanup sweep must not submit while it is held.
+        const first = try requests.send(fixture.project[0].db, arena, "sup:s_1", .{
+            .kind = .housekeep,
+            .housekeep = .{ .cwd = tree, .args = .{ .id = "yw_delete", .discard = true } },
+        }, 0);
+        fixture.project[0].cleaner.kick();
+        serve(&fixture.project[0]);
+        try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
+        try testing.expect(held.job == null);
+        try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, false), "another delete is at work; retry in a moment", true);
+        try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
+        try testing.expect(held.job == null);
+        try fixture.finish_job();
+        const reply = (try db_module.reply_take(fixture.project[0].db, arena, first)) orelse
+            return error.NoFirstReply;
+        try testing.expect((try requests.parse_reply(arena, reply.text)).ok);
 
-    const caller_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: your own folder is in its worktree");
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{caller_refusal}), false);
-    try testing.expect(held.job == null);
+        const caller_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: your own folder is in its worktree");
+        try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{caller_refusal}), false);
+        try testing.expect(held.job == null);
 
-    // A real cleaner submission owns a slot and the tree, even before its executor runs it.
-    serve(&fixture.project[0]);
-    try testing.expect(held.job != null);
-    fixture.runner.coordinator.caller.cwd = root;
-    const cleanup_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: a cleanup check is at work on it; retry in a moment");
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{cleanup_refusal}), false);
-    try fixture.expect_run("yw_delete", "waiting", tree, "ymir/w");
-    try std.Io.Dir.cwd().access(io, tree, .{});
-    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+        // A real cleaner submission owns a slot and the tree, even before its executor runs it.
+        serve(&fixture.project[0]);
+        try testing.expect(held.job != null);
+        fixture.runner.coordinator.caller.cwd = root;
+        const cleanup_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: a cleanup check is at work on it; retry in a moment");
+        try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{cleanup_refusal}), false);
+        try fixture.expect_run("yw_delete", "waiting", tree, "ymir/w");
+        try std.Io.Dir.cwd().access(io, tree, .{});
+        try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+
+        // Finish the retained cleaner job before freeing its slot; the dirty tree still stays.
+        const job = held.job.?;
+        job.run(job.context);
+        cleaned(&fixture.h, 0, job.token);
+    }
 
     // A project can have its scheduler folder inside a linked checkout. The runner is
     // outside that tree; only the independent host guard protects the project folder.
@@ -1437,10 +1444,6 @@ test "worker delete receiver: live delete and cleanup reservations, both caller 
     try DeleteReceiver.outcome(try inside_fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{host_refusal}), false);
     try inside_fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
-    // Finish the retained cleaner job before freeing its slot; the dirty tree still stays.
-    const job = held.job.?;
-    job.run(job.context);
-    cleaned(&fixture.h, 0, job.token);
 }
 
 test "worker delete receiver: database failure, reply failure and a committed delete" {
