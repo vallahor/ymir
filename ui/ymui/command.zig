@@ -105,8 +105,8 @@ pub const Theme = struct {
     source: ColorSource = .rgb,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
-    /// The theme of a window: Catppuccin Mocha.
-    pub const default: Theme = themes.theme(.catppuccin_mocha);
+    /// The theme of a window: Targino.
+    pub const default: Theme = themes.theme(.targino);
 
     pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
         return theme.colors.get(token);
