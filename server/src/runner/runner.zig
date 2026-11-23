@@ -57,7 +57,7 @@ const harness_files = @import("../harness/files.zig");
 const backends = @import("../search/backends.zig");
 const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
-const finds_module = @import("finds.zig");
+const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const grammar_jobs = @import("grammar_jobs.zig");
 const grammars = @import("../syntax/grammars.zig");
@@ -497,7 +497,7 @@ pub const Runner = struct {
     /// planner.db for the backlog methods, opened at the first call; null: not yet.
     backlog_db: ?store.Db = null,
     /// The running `x-ymir/files/find` searches, made at the first one; null: none yet.
-    finds: ?*finds_module.Finds = null,
+    finds: ?*Finds = null,
     /// How an ended find wakes the loop (set by the process); none: the loop polls.
     find_wake: agent_module.Wake = .none,
     grammar_store: ?*installer.Store = null,
@@ -2662,9 +2662,9 @@ pub const Runner = struct {
         };
     }
 
-    fn finds_of(runner: *Runner) error{OutOfMemory}!*finds_module.Finds {
+    fn finds_of(runner: *Runner) error{OutOfMemory}!*Finds {
         if (runner.finds) |finds| return finds;
-        const made = try finds_module.Finds.create(
+        const made = try Finds.create(
             runner.gpa,
             runner.io,
             runner.search,
@@ -2723,7 +2723,7 @@ pub const Runner = struct {
     /// Replies to each ended `x-ymir/files/find`. The loop calls it at each pass.
     pub fn find_poll(runner: *Runner) !void {
         const finds = runner.finds orelse return;
-        for (0..finds_module.SLOTS_MAX) |_| {
+        for (0..Finds.SLOTS_MAX) |_| {
             const index = finds.ended() orelse return;
             defer finds.release(index);
             const id: codec.Raw = .{ .json = finds.request_of(index).id };
