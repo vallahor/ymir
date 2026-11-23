@@ -2819,14 +2819,21 @@ test "runner: skill commands and skills/set share durable context without a turn
     const loaded_text = loaded_skill.text;
     try testing.expectEqual(1, count(loaded_text, "<skill name=\"probe-skill\""));
     try testing.expectEqual(1, count(loaded_text, "\n\nPROBE SKILL BODY\n</skill>"));
+    const stopped_block = projected[1].blocks[0];
+    try testing.expectEqual(.text, std.meta.activeTag(stopped_block));
     try testing.expectEqualStrings(
         "Stop using the probe-skill skill: disregard its instructions from now on, " ++
             "unless it is loaded again.",
-        projected[1].blocks[0].text,
+        stopped_block.text,
     );
+    const reloaded_block = projected[2].blocks[0];
+    try testing.expectEqual(.skill_text, std.meta.activeTag(reloaded_block));
+    const reloaded_skill = reloaded_block.skill_text;
+    try testing.expectEqualStrings("probe-skill", reloaded_skill.provenance.name);
+    try testing.expectEqual(.again, reloaded_skill.provenance.action);
     try testing.expectEqualStrings(
         "Use the probe-skill skill again: its instructions above apply again.",
-        projected[2].blocks[0].text,
+        reloaded_skill.text,
     );
 }
 
