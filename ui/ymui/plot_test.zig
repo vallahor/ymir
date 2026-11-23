@@ -94,3 +94,61 @@ test "ymui plot: UTC ticks choose calendar units and format into bounded storage
     try std.testing.expectEqualStrings("1969-12-31", try time.label(-1, .day, &buffer));
     try std.testing.expectEqualStrings("2000-02-29", try time.label(951782400, .day, &buffer));
 }
+const Canvas = @import("canvas.zig");
+const Context = @import("context.zig").Context;
+const Metrics = @import("metrics.zig").Metrics;
+const Testing = @import("testing.zig").Testing;
+
+const LayoutScreen = struct {
+    area: Canvas.Rect = .{},
+    outer: Canvas.Rect = .{},
+    legend_rows: u8 = 0,
+
+    pub fn run(screen: *LayoutScreen, ctx: *Context) plot.DrawError!void {
+        const canvas = try Canvas.canvas_begin(ctx, @src(), .{
+            .height = .{ .fixed = 12 * ctx.metrics.line },
+        });
+        defer Canvas.canvas_end(ctx);
+        const box = canvas.rect() orelse return;
+        const options: plot.LayoutOptions = .{
+            .title = "A plot",
+            .y = .{ .scale = .{ .log = .{ .start = 1, .end = 1000 } }, .name = "Count" },
+            .x = .{ .scale = .{ .category = &.{ "Alpha", "Beta", "Gamma" } }, .name = "Group" },
+            .legend = &.{
+                .{ .name = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", .color = .accent },
+                .{ .name = "abcdefghijklmnopqrstuvwx", .color = .danger },
+                .{ .name = "Does not fit", .color = .warning },
+                .{ .name = "Also omitted", .color = .success },
+            },
+        };
+        const local: Canvas.Rect = .{ .width = box.width, .height = box.height };
+        const layout = try plot.axis_layout(ctx, local, options);
+        screen.area = layout.area;
+        screen.outer = local;
+        screen.legend_rows = layout.legend_rows;
+        try layout.grid(canvas);
+        try layout.labels(canvas, options);
+    }
+};
+
+test "ymui plot: measured axes, dashed grid, title and bounded legend record in both units" {
+    for ([_]Metrics{ .cells(40, 20), .pixels(.{ .width = 280, .height = 300 }, 1) }) |m| {
+        const gpa = std.testing.allocator;
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, m);
+        defer testing.deinit();
+        var screen: LayoutScreen = .{};
+        _ = try testing.settle(ctx, &screen);
+        const measured = testing.measure_text(.small, "1000").width;
+        try equal(measured + m.gap(.sm), screen.area.x);
+        try equal(2 * m.line, screen.area.y);
+        try equal(2, screen.legend_rows);
+        try equal(screen.outer.height - 6 * m.line - m.gap(.sm), screen.area.height);
+        const record = testing.recorded();
+        for ([_][]const u8{ "dash=", "stroke=border", "A plot", "Alpha", "1000", "■" }) |needle| {
+            try expect(std.mem.find(u8, record, needle) != null);
+        }
+        try expect(std.mem.find(u8, record, "Does not fit") == null);
+    }
+}

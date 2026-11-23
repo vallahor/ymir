@@ -43,6 +43,8 @@ pub const buttons = @import("buttons.zig");
 pub const badges = @import("badge.zig");
 pub const progress = @import("progress.zig");
 pub const table = @import("table.zig");
+pub const plot = @import("plot.zig");
+pub const chart = @import("chart.zig");
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
@@ -101,8 +103,6 @@ pub const Canvas = @import("canvas.zig");
 pub const CanvasOptions = Canvas.CanvasOptions;
 pub const canvas_begin = Canvas.canvas_begin;
 pub const canvas_end = Canvas.canvas_end;
-pub const plot = @import("plot.zig");
-pub const chart = @import("chart.zig");
 
 test {
     std.testing.refAllDecls(@This());

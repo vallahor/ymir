@@ -1,5 +1,9 @@
-//! Scales and tick labels for plots in cells or logical pixels.
+//! Scales and axes for plots in cells or logical pixels.
 const std = @import("std");
+const Canvas = @import("canvas.zig");
+const Context = @import("context.zig").Context;
+const ColorToken = @import("command.zig").ColorToken;
+const TextRole = @import("metrics.zig").TextRole;
 
 pub const TICKS_MAX = 12;
 pub const LABEL_BYTES_MAX = 64;
@@ -38,8 +42,22 @@ pub const Scale = union(enum) {
         if (!range.finite()) return error.InvalidRange;
         if (!std.math.isFinite(value)) return error.InvalidValue;
         if (scale == .log and value <= 0) return error.InvalidValue;
-        const part = if (scale == .log) fraction(log_span(span), @log10(value)) else fraction(span, value);
+        const part = if (scale == .log)
+            fraction(log_span(span), @log10(value))
+        else
+            fraction(span, value);
         return interpolate(range, part);
+    }
+
+    /// A clamped fraction of the domain, useful for drawing in a finite box.
+    pub fn unit_part(scale: Scale, value: f64) Error!f64 {
+        const span = try scale.domain();
+        if (!std.math.isFinite(value)) return error.InvalidValue;
+        if (scale == .log and value <= 0) return error.InvalidValue;
+        const low = @min(span.start, span.end);
+        const high = @max(span.start, span.end);
+        const inside = std.math.clamp(value, low, high);
+        return std.math.clamp(try scale.map(inside, .{ .start = 0, .end = 1 }), 0, 1);
     }
 
     /// A single-value range maps to the domain midpoint (geometric for log).
@@ -163,7 +181,7 @@ fn nice_ticks(low: f64, high: f64, wanted: u8) Ticks {
         @as(f128, std.math.floatMax(f64)),
     ));
     var step = decade(@intFromFloat(@floor(@log10(clipped))));
-    step *= if (raw <= step) @as(f128, 1) else if (raw <= 2 * step) 2 else if (raw <= 5 * step) 5 else 10;
+    if (raw > step) step *= if (raw <= 2 * step) @as(f128, 2) else if (raw <= 5 * step) 5 else 10;
     const first = @floor(@as(f128, low) / step);
     for (0..wanted + 1) |i| {
         const value: f64 = @floatCast((first + number(i)) * step);
@@ -253,7 +271,9 @@ fn time_ticks(low: f64, high: f64, wanted: u8) Error!Ticks {
 }
 
 fn calendar_ticks(low: f64, high: f64, raw: f64, wanted: u8) Ticks {
-    const sizes = [_]i64{ 1, 2, 3, 6, 12, 24, 60, 120, 240, 600, 1200, 2400, 6000, 12000, 24000, 60000, 120000 };
+    const sizes = [_]i64{
+        1, 2, 3, 6, 12, 24, 60, 120, 240, 600, 1200, 2400, 6000, 12000, 24000, 60000, 120000,
+    };
     var step: i64 = sizes[sizes.len - 1];
     for (sizes) |months| {
         if (raw > @as(f64, @floatFromInt(months * 28 * DAY))) continue;
@@ -333,4 +353,269 @@ pub fn number_label(value: f64, buffer: []u8) error{NoSpaceLeft}![]const u8 {
         return std.mem.print(buffer, "{e}", .{value});
     }
     return std.mem.print(buffer, "{d}", .{if (value == 0) @as(f64, 0) else value});
+}
+
+pub const LEGEND_MAX = 8;
+pub const LEGEND_ROWS_MAX = 2;
+pub const DrawError = Error || Canvas.Error || error{LegendTooLong};
+
+pub const Axis = struct { scale: Scale, name: []const u8 = "", ticks: u8 = 6 };
+pub const Legend = struct { name: []const u8, color: ColorToken };
+pub const LayoutOptions = struct {
+    x: ?Axis = null,
+    y: ?Axis = null,
+    title: []const u8 = "",
+    legend: []const Legend = &.{},
+};
+
+const TickLabel = struct {
+    part: f32,
+    bytes: [LABEL_BYTES_MAX]u8 = undefined,
+    len: u8 = 0,
+    width: f32 = 0,
+
+    fn text(label: *const TickLabel) []const u8 {
+        return label.bytes[0..label.len];
+    }
+};
+
+const TickLabels = struct {
+    items: [TICKS_MAX]TickLabel = undefined,
+    len: u8 = 0,
+    width: f32 = 0,
+};
+
+const LegendSlot = struct { x: f32, row: u8, width: f32 };
+
+/// Layout for a canvas content box in local coordinates. Draw the grid before marks and
+/// the text after marks. Scales share the same area whether the renderer uses cells or pixels.
+pub const Layout = struct {
+    box: Canvas.Rect,
+    area: Canvas.Rect,
+    x_labels: TickLabels,
+    y_labels: TickLabels,
+    legend: [LEGEND_MAX]LegendSlot = undefined,
+    legend_len: u8 = 0,
+    legend_rows: u8 = 0,
+    gap: f32,
+    line: f32,
+    swatch: f32,
+
+    pub fn grid(layout: *const Layout, canvas: Canvas) Canvas.Error!void {
+        const area = layout.area;
+        if (area.width <= 0 or area.height <= 0) return;
+        const dash = @max(layout.gap, layout.line / 5);
+        const ink: Canvas.LineOptions = .{
+            .color = .border,
+            .width = stroke_width(canvas.ctx),
+            .dash = .{ .on = dash, .off = dash },
+        };
+        for (layout.y_labels.items[0..layout.y_labels.len]) |label| {
+            const y = area.y + (1 - label.part) * area.height;
+            try canvas.line(.{ .x = area.x, .y = y }, .{ .x = area.x + area.width, .y = y }, ink);
+        }
+        for (layout.x_labels.items[0..layout.x_labels.len]) |label| {
+            const x = area.x + label.part * area.width;
+            try canvas.line(.{ .x = x, .y = area.y }, .{ .x = x, .y = area.y + area.height }, ink);
+        }
+    }
+
+    /// Use the same options that went into `layout`.
+    pub fn labels(layout: *const Layout, canvas: Canvas, options: LayoutOptions) Canvas.Error!void {
+        const box = layout.box;
+        const area = layout.area;
+        const center = box.center().x;
+        const ctx = canvas.ctx;
+        const bottom = box.y + box.height;
+        const ink: Canvas.TextOptions = .{ .role = .small, .color = .muted };
+        const centered: Canvas.TextOptions = .{ .role = .small, .anchor = .middle };
+        if (options.title.len != 0 and box.height >= layout.line) {
+            const title = fit_text(ctx, .bold, options.title, box.width);
+            try canvas.text(.{ .x = center, .y = box.y }, title, .{
+                .role = .bold,
+                .color = .strong,
+                .anchor = .middle,
+            });
+        }
+        if (area.width <= 0 or area.height <= 0) return;
+        if (options.y) |axis| {
+            const y = box.y + if (options.title.len != 0) layout.line else @as(f32, 0);
+            const name = fit_text(ctx, .small, axis.name, box.width);
+            if (name.len != 0) try canvas.text(.{ .x = box.x, .y = y }, name, ink);
+        }
+        try layout.axis_labels(canvas);
+        const legend_top = bottom - @as(f32, @floatFromInt(layout.legend_rows)) * layout.line;
+        if (options.x) |axis| {
+            const name = fit_text(ctx, .small, axis.name, box.width);
+            if (name.len != 0) {
+                try canvas.text(.{ .x = center, .y = legend_top - layout.line }, name, centered);
+            }
+        }
+        std.debug.assert(layout.legend_len <= options.legend.len);
+        const entries = options.legend[0..layout.legend_len];
+        for (layout.legend[0..layout.legend_len], entries) |slot, item| {
+            const y = legend_top + @as(f32, @floatFromInt(slot.row)) * layout.line;
+            const name = fit_text(ctx, .small, item.name, slot.width);
+            if (name.len == 0) continue;
+            const swatch: Canvas.TextOptions = .{ .role = .small, .color = item.color };
+            try canvas.text(.{ .x = slot.x, .y = y }, "■", swatch);
+            try canvas.text(.{ .x = slot.x + layout.swatch, .y = y }, name, ink);
+        }
+    }
+
+    fn axis_labels(layout: *const Layout, canvas: Canvas) Canvas.Error!void {
+        const box = layout.box;
+        const area = layout.area;
+        const bottom = area.y + area.height;
+        var previous_y = bottom + layout.line;
+        // Labels are sorted by screen position so greedy overlap tests work on reversed scales.
+        var y_labels = layout.y_labels;
+        std.mem.sort(TickLabel, y_labels.items[0..y_labels.len], {}, tick_less);
+        for (y_labels.items[0..y_labels.len]) |label| {
+            if (label.len == 0) continue;
+            const centered = bottom - label.part * area.height - layout.line / 2;
+            const y = std.math.clamp(centered, area.y, @max(area.y, bottom - layout.line));
+            if (y + layout.line > previous_y) continue;
+            previous_y = y;
+            try canvas.text(.{ .x = area.x - layout.gap, .y = y }, label.text(), .{
+                .role = .small,
+                .color = .muted,
+                .anchor = .end,
+            });
+        }
+        var previous_x = box.x - layout.gap;
+        var x_labels = layout.x_labels;
+        std.mem.sort(TickLabel, x_labels.items[0..x_labels.len], {}, tick_less);
+        for (x_labels.items[0..x_labels.len]) |label| {
+            if (label.len == 0) continue;
+            const centered = area.x + label.part * area.width - label.width / 2;
+            const x = std.math.clamp(centered, box.x, @max(box.x, box.x + box.width - label.width));
+            if (x < previous_x + layout.gap) continue;
+            previous_x = x + label.width;
+            try canvas.text(.{ .x = x, .y = bottom + layout.gap }, label.text(), .{
+                .role = .small,
+                .color = .muted,
+            });
+        }
+    }
+};
+
+fn tick_less(_: void, a: TickLabel, b: TickLabel) bool {
+    return a.part < b.part;
+}
+
+pub fn stroke_width(ctx: *const Context) f32 {
+    return switch (ctx.metrics.unit) {
+        .cell => 0.35,
+        .pixel => @max(1, ctx.metrics.line / 20),
+    };
+}
+
+/// Bound the work for user text and stop at a UTF-8 boundary. The returned text borrows `bytes`.
+pub fn fit_text(ctx: *const Context, role: TextRole, bytes: []const u8, width: f32) []const u8 {
+    var len = @min(bytes.len, LABEL_BYTES_MAX);
+    for (0..LABEL_BYTES_MAX + 1) |_| {
+        if (len == 0) return "";
+        if (len == bytes.len or bytes[len] & 0xc0 != 0x80) {
+            if (ctx.text_size(role, bytes[0..len]).width <= width) return bytes[0..len];
+        }
+        len -= 1;
+    }
+    unreachable;
+}
+
+pub fn axis_layout(ctx: *const Context, box: Canvas.Rect, options: LayoutOptions) DrawError!Layout {
+    if (options.legend.len > LEGEND_MAX) return error.LegendTooLong;
+    const gap = ctx.metrics.gap(.sm);
+    const line = ctx.metrics.line;
+    const x = try measure_axis(ctx, options.x, box.width / 2);
+    const y = try measure_axis(ctx, options.y, @max(0, box.width / 3 - gap));
+    const right = if (options.x != null or options.y != null) gap else 0;
+    const left = if (y.len != 0) y.width + gap else right;
+    const title_rows: f32 = @floatFromInt(@intFromBool(options.title.len != 0));
+    const y_name_rows: f32 = if (options.y) |axis| name_rows(axis) else 0;
+    const x_name_rows: f32 = if (options.x) |axis| name_rows(axis) else 0;
+    const top = (title_rows + y_name_rows) * line;
+    const foot = x_name_rows * line + if (x.len != 0) line + gap else @as(f32, 0);
+    var result: Layout = .{
+        .box = box,
+        .area = .{
+            .x = box.x + left,
+            .y = box.y + top,
+            .width = @max(0, box.width - left - right),
+            .height = 0,
+        },
+        .x_labels = x,
+        .y_labels = y,
+        .gap = gap,
+        .line = line,
+        .swatch = ctx.text_size(.small, "■").width + gap,
+    };
+    const room = @max(0, box.height - top - foot - 2 * line);
+    const rows: u8 = @intFromFloat(@min(LEGEND_ROWS_MAX, @floor(room / line)));
+    place_legend(&result, ctx, options.legend, rows);
+    result.area.height = @max(0, box.height - top - foot - line *
+        @as(f32, @floatFromInt(result.legend_rows)));
+    return result;
+}
+
+fn name_rows(axis: Axis) f32 {
+    return @floatFromInt(@intFromBool(axis.name.len != 0));
+}
+
+fn place_legend(result: *Layout, ctx: *const Context, entries: []const Legend, max_rows: u8) void {
+    std.debug.assert(entries.len <= LEGEND_MAX);
+    if (max_rows == 0 or result.swatch >= result.box.width) return;
+    var left: f32 = 0;
+    var row: u8 = 0;
+    for (entries) |entry| {
+        const name = fit_text(ctx, .small, entry.name, result.box.width - result.swatch);
+        if (name.len == 0) break;
+        const width = ctx.text_size(.small, name).width;
+        const take = result.swatch + width;
+        if (left + take > result.box.width) {
+            left = 0;
+            row += 1;
+            if (row >= max_rows) break;
+        }
+        result.legend[result.legend_len] = .{
+            .x = result.box.x + left,
+            .row = row,
+            .width = width,
+        };
+        result.legend_len += 1;
+        result.legend_rows = row + 1;
+        left += take + 2 * result.gap;
+    }
+}
+
+fn measure_axis(ctx: *const Context, axis: ?Axis, max_width: f32) Error!TickLabels {
+    var result: TickLabels = .{};
+    const active = axis orelse return result;
+    const ticks = try active.scale.ticks(active.ticks);
+    for (ticks.slice()) |tick| {
+        var label: TickLabel = .{ .part = @floatCast(try active.scale.unit_part(tick)) };
+        const bytes = switch (active.scale) {
+            .category => |names| names[@intFromFloat(tick)],
+            else => try active.scale.label(tick, ticks.unit, &label.bytes),
+        };
+        const fit = fit_text(ctx, .small, bytes, max_width);
+        if (active.scale == .category) @memcpy(label.bytes[0..fit.len], fit);
+        label.len = @intCast(fit.len);
+        label.width = ctx.text_size(.small, fit).width;
+        result.width = @max(result.width, label.width);
+        result.items[result.len] = label;
+        result.len += 1;
+    }
+    return result;
+}
+
+pub fn empty(canvas: Canvas, box: Canvas.Rect) Canvas.Error!void {
+    const bytes = fit_text(canvas.ctx, .small, "No data", box.width);
+    return canvas.text(box.center(), bytes, .{
+        .role = .small,
+        .color = .muted,
+        .anchor = .middle,
+        .baseline = .middle,
+    });
 }
