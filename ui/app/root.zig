@@ -46,6 +46,7 @@ test {
     _ = @import("grammar_card_test.zig");
     _ = @import("frame_layout.zig");
     _ = @import("title_strip.zig");
+    _ = @import("crumb_menu_test.zig");
     _ = @import("diff_view.zig");
     _ = @import("toasts.zig");
     _ = @import("state_test.zig");

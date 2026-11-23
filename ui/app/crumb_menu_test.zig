@@ -1,0 +1,178 @@
+//! Session and worker selection through the real title strip, tab strip and center card.
+const std = @import("std");
+const ymui = @import("ymui");
+const client = @import("ymir_client");
+const App = @import("app.zig").App;
+const link = @import("link.zig");
+const testing = std.testing;
+const gpa = testing.allocator;
+const Testing = ymui.testing.Testing;
+
+const first: client.wire.WorkerInfo = .{ .session = "w_first", .state = "queued" };
+const second: client.wire.WorkerInfo = .{ .session = "w_second", .state = "running" };
+
+const Screen = struct {
+    app: App,
+    ctx: *ymui.Context,
+    t: Testing,
+
+    fn init(s: *Screen, workers: []const client.wire.WorkerInfo) !void {
+        s.app = .init(gpa);
+        errdefer s.app.deinit();
+        s.app.set_project("project");
+        try s.app.set_sessions(&.{.{ .id = "root", .title = "Root title", .status = .idle }});
+        try s.app.set_current("root");
+        try testing.expect(!s.app.workers.load(workers));
+        s.ctx = try ymui.Context.create(gpa, .{});
+        errdefer s.ctx.destroy(gpa);
+        s.t = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+        errdefer s.t.deinit();
+        try s.settle();
+    }
+
+    fn deinit(s: *Screen) void {
+        s.t.deinit();
+        s.ctx.destroy(gpa);
+        s.app.deinit();
+    }
+
+    fn settle(s: *Screen) !void {
+        _ = try s.t.settle(s.ctx, &s.app);
+    }
+
+    fn click(s: *Screen, tag: []const u8) !void {
+        try s.t.click_tag(s.ctx, tag);
+        try s.settle();
+    }
+
+    fn expect_text(s: *Screen, needle: []const u8) !void {
+        try testing.expect(std.mem.find(u8, s.t.recorded(), needle) != null);
+    }
+
+    fn box(s: *Screen, tag: []const u8) !ymui.metrics.Rect {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        return s.ctx.box_of(id) orelse error.BoxNotFound;
+    }
+};
+
+test "worker breadcrumb: pick the second worker and return to Main without moving the cards" {
+    var s: Screen = undefined;
+    try s.init(&.{first});
+    defer s.deinit();
+    // The second choice arrives after the first frame on the subscribed session's event path.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const update = try std.json.parseFromSliceLeaky(client.wire.Event, arena.allocator(),
+        \\{"session":"root","seq":2,"type":"worker.updated",
+        \\ "data":{"session":"w_second","state":"running"}}
+    , .{});
+    const change = try link.apply(&s.app, arena.allocator(), .{ .event = update });
+    try testing.expectEqual(.applied, change);
+    try s.settle();
+    const regions = [_][]const u8{
+        "title", "sidebar_card", "center_card", "right_card", "panel_pair",
+    };
+    var boxes: [regions.len]ymui.metrics.Rect = undefined;
+    for (&regions, &boxes) |tag, *rect| rect.* = try s.box(tag);
+    try s.expect_text("\"Main\" tag=crumb_owner");
+    try s.click("crumb_worker");
+    try s.expect_text("z=10 role=ui color=text \"Root title\"");
+    try s.expect_text("z=10 role=ui color=muted \"idle\"");
+    try s.expect_text("z=10 role=ui color=muted \"running\"");
+    try s.expect_text("z=10 role=ui color=muted \"queued\"");
+    for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));
+    try s.click("crumb_pick_w_second");
+    const active = s.app.active_worker_tab() orelse return error.NoWorkerTab;
+    try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
+    try s.expect_text("\"w_second\" tag=crumb_owner");
+    try s.expect_text("color=surface radius=round tag=worker_tab_0");
+    try s.expect_text("\"Runs on its own\"");
+    try testing.expect(s.ctx.find_tag("prompt") == null);
+    try s.click("crumb_session");
+    try s.click("crumb_main");
+    try testing.expectEqual(null, s.app.active_worker_tab());
+    try testing.expectEqual(1, s.app.worker_tab_count());
+    try s.expect_text("\"Main\" tag=crumb_owner");
+    try s.expect_text("color=surface radius=round tag=main_tab");
+    try testing.expect(s.ctx.find_tag("prompt") != null);
+    try testing.expectEqualStrings("root", s.app.current().?);
+    for (&regions, boxes) |tag, rect| try testing.expectEqual(rect, try s.box(tag));
+}
+
+test "worker breadcrumb: a session with no workers explains the empty roster and cannot select" {
+    var s: Screen = undefined;
+    try s.init(&.{});
+    defer s.deinit();
+    try testing.expect(s.ctx.find_tag("crumb_worker") == null);
+    try s.click("crumb_session");
+    try s.expect_text("\"No workers\" tag=crumb_empty");
+    try s.click("crumb_main");
+    try s.t.press_key(.down, .{});
+    try s.t.press_key(.enter, .{});
+    try s.settle();
+    try testing.expect(s.ctx.find_tag("crumb_choices") != null);
+    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expectEqual(.none, s.app.take_intent());
+}
+
+test "worker breadcrumb: keyboard traversal opens the menu and selects the highlighted worker" {
+    var s: Screen = undefined;
+    try s.init(&.{ first, second });
+    defer s.deinit();
+    const worker = s.ctx.find_tag("crumb_worker").?;
+    // Shift+Tab is widget traversal; plain Tab outside the menu changes panes.
+    for (0..64) |_| {
+        if (s.ctx.focus == worker) break;
+        try s.t.press_key(.tab, .{ .shift = true });
+        try s.settle();
+    } else return error.CrumbNotReachable;
+    try s.t.press_key(.enter, .{});
+    try s.settle();
+    try testing.expect(s.ctx.find_tag("crumb_choices") != null);
+    try s.t.press_key(.down, .{});
+    try s.t.press_key(.down, .{});
+    try s.t.press_key(.enter, .{});
+    try s.settle();
+    const active = s.app.active_worker_tab() orelse return error.NoWorkerTab;
+    try testing.expectEqualStrings(second.session, s.app.worker_tab_id(active));
+    try s.expect_text("\"w_second\" tag=crumb_owner");
+    try testing.expectEqual(.none, s.app.take_intent());
+}
+
+test "worker breadcrumb: Escape cancels and an outside click does not activate the panel toggle" {
+    var s: Screen = undefined;
+    try s.init(&.{ first, second });
+    defer s.deinit();
+    try s.click("crumb_session");
+    try s.t.press_key(.down, .{});
+    try s.t.paste("not for the prompt");
+    try s.t.press_key(.escape, .{});
+    try s.settle();
+    try testing.expect(s.ctx.find_tag("crumb_choices") == null);
+    try testing.expectEqualStrings("", s.app.composer.text());
+    try testing.expectEqual(.none, s.app.take_intent());
+    try s.click("crumb_worker");
+    try s.click("toggle_diff");
+    try testing.expect(s.ctx.find_tag("crumb_choices") == null);
+    try testing.expect(s.app.panels.shown(.right));
+    try testing.expectEqual(0, s.app.worker_tab_count());
+}
+
+test "worker breadcrumb: a reordered roster does not give a captured press to another worker" {
+    var s: Screen = undefined;
+    try s.init(&.{ first, second });
+    defer s.deinit();
+    try s.click("crumb_worker");
+    const point = try Testing.center_of(s.ctx, "crumb_pick_w_first");
+    try s.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+    try s.settle();
+    try testing.expect(!s.app.workers.load(&.{ second, first }));
+    try s.settle();
+    try testing.expect((try s.box("crumb_pick_w_second")).contains(point));
+    try s.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = point } });
+    try s.settle();
+    try testing.expectEqual(0, s.app.worker_tab_count());
+    try s.click("crumb_pick_w_first");
+    try testing.expectEqualStrings(first.session, s.app.worker_tab_id(s.app.active_worker_tab().?));
+    try s.expect_text("\"w_first\" tag=crumb_owner");
+}

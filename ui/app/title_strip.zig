@@ -1,4 +1,4 @@
-//! The title strip over the cards: the breadcrumb in its middle (`project › session`, and the
+//! The title strip over the cards: the breadcrumb in its middle (project, session, owner, and the
 //! session's menu button `⋯` while a session is open) and, at its right edge, the pill of the
 //! two side toggles. The growing places on the two sides of the breadcrumb take the same
 //! width, so the breadcrumb stays in the middle of the strip.
@@ -8,6 +8,8 @@ const ymui = @import("ymui");
 const view_key = @import("view_key.zig");
 const frame_layout = @import("frame_layout.zig");
 
+const crumb_menu = @import("crumb_menu.zig");
+const Tabs = @import("worker_tabs.zig").Tabs;
 const Context = ymui.Context;
 const Sizes = frame_layout.Sizes;
 const Panels = frame_layout.Panels;
@@ -27,35 +29,69 @@ pub const Crumbs = struct {
     session: []const u8,
     /// A session is open: its menu button shows.
     session_open: bool,
+    main_note: []const u8,
 };
 
-/// Draws the strip; the side whose toggle was clicked, else null. The toggle shows from the
-/// next frame on: the cards of this frame are already sized.
-pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) Error!?Side {
+pub const Action = union(enum) { none, toggle: Side, select: crumb_menu.Choice };
+
+pub fn draw(
+    ctx: *Context,
+    sizes: Sizes,
+    crumbs: Crumbs,
+    panels: *const Panels,
+    workers: *const Tabs,
+    menu: *crumb_menu.Menu,
+) Error!Action {
     assert(sizes.title > 0);
-    var toggled: ?Side = null;
+    var action: Action = .none;
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "title",
         .width = .grow,
         .height = .{ .fixed = sizes.title },
         .align_y = .center,
     });
+    const active = workers.active;
+    const worker_label = if (active) |tab| workers.label(workers.index_at(tab)) else "Main";
     const key = view_key.hash(.{ .title = .{
         .project = crumbs.project,
         .session = crumbs.session,
         .open = crumbs.session_open,
         .left = panels.shown(.left),
         .right = panels.shown(.right),
+        .workers = workers.count != 0,
+        .worker = worker_label,
+        .worker_active = active != null,
     } });
+    // A replayed row keeps the crumb IDs of its last build in `menu`.
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         try space(ctx, @src(), sizes.title_pad_left);
         try ymui.spacer(ctx, @src(), .none);
         if (crumbs.project.len > 0) {
-            try crumb_part(ctx, @src(), sizes, "crumb_project", crumbs.project, .muted);
-            try separator(ctx, sizes);
+            _ = try crumb_part(ctx, @src(), sizes, crumbs.project, .project, .muted, false);
+            try separator(ctx, @src(), sizes);
         }
-        try crumb_part(ctx, @src(), sizes, "crumb_session", crumbs.session, .strong);
+        const root_color: ColorToken = if (active != null) .muted else .strong;
+        const session = try crumb_part(
+            ctx,
+            @src(),
+            sizes,
+            crumbs.session,
+            .session,
+            root_color,
+            crumbs.session_open,
+        );
+        if (session.fired() and crumbs.session_open) menu.toggle(ctx, session.id, workers);
+        var worker_id: ymui.Id = .none;
+        if (workers.count != 0) {
+            try separator(ctx, @src(), sizes);
+            const color: ColorToken = if (active != null) .strong else .muted;
+            const worker = try crumb_part(ctx, @src(), sizes, worker_label, .worker, color, true);
+            worker_id = worker.id;
+            if (worker.fired()) menu.toggle(ctx, worker_id, workers);
+        }
+        menu.session = if (crumbs.session_open) session.id else .none;
+        menu.worker = worker_id;
         if (crumbs.session_open) {
             try space(ctx, @src(), sizes.gap);
             // The session's menu comes with the breadcrumb menus.
@@ -78,18 +114,25 @@ pub fn draw(ctx: *Context, sizes: Sizes, crumbs: Crumbs, panels: *const Panels) 
         });
         const left_shown = panels.shown(.left);
         if (try icon_box(ctx, @src(), .panel_left, sizes.toggle, left_shown, "toggle_side")) {
-            toggled = .left;
+            action = .{ .toggle = .left };
         }
         const right_shown = panels.shown(.right);
         if (try icon_box(ctx, @src(), .panel_right, sizes.toggle, right_shown, "toggle_diff")) {
-            toggled = .right;
+            action = .{ .toggle = .right };
         }
         ymui.row_end(ctx);
         ymui.row_end(ctx);
         try space(ctx, @src(), sizes.title_pad_right);
     }
     ymui.row_end(ctx);
-    return toggled;
+    if (menu.anchor != .none) {
+        if (menu.anchor != menu.session and menu.anchor != menu.worker) {
+            menu.* = .{};
+        } else if (try menu.draw(ctx, sizes, workers, crumbs.session, crumbs.main_note)) |choice| {
+            action = .{ .select = choice };
+        }
+    }
+    return action;
 }
 
 /// An empty place `width` wide; none for a width of 0.
@@ -104,32 +147,44 @@ fn crumb_part(
     ctx: *Context,
     src: SourceLocation,
     sizes: Sizes,
-    tag: []const u8,
     text: []const u8,
+    part: enum { project, session, worker },
     color: ColorToken,
-) Error!void {
+    selectable: bool,
+) Error!ymui.element.Interaction {
     const id = try ctx.make_id(src, .none);
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab = null });
+    const hit = try ymui.element.interact(ctx, src, id, .{
+        .tab = if (selectable) .stop else null,
+    });
     const width = @min(ctx.text_size(.ui, text).width + sizes.crumb_extra, sizes.crumb_max);
     try ymui.element.box_open(ctx, id, .{
-        .tag = tag,
+        .tag = switch (part) {
+            .project => "crumb_project",
+            .session => "crumb_session",
+            .worker => "crumb_worker",
+        },
         .semantic = .button,
         .width = .{ .fixed = width },
         .height = .{ .fixed = sizes.chip },
         .padding_x = .sm,
-        .fill = if (hit.hovered) .hover else .none,
+        .fill = if (hit.hovered or hit.ring) .hover else .none,
         .radius = .round,
         .align_y = .center,
         .clip_x = true,
     });
     const text_color: ColorToken = if (hit.hovered) .strong else color;
-    _ = try ymui.label(ctx, src, text, .{ .color = text_color, .wrap = .none });
+    _ = try ymui.label(ctx, src, text, .{
+        .tag = if (part == .worker) "crumb_owner" else "",
+        .color = text_color,
+        .wrap = .none,
+    });
     ymui.box_end(ctx);
+    return hit;
 }
 
 /// The › between two parts, with clear space on its two sides.
-fn separator(ctx: *Context, sizes: Sizes) Error!void {
-    _ = try ymui.box_begin(ctx, @src(), .{
+fn separator(ctx: *Context, src: SourceLocation, sizes: Sizes) Error!void {
+    _ = try ymui.box_begin(ctx, src, .{
         .width = .{ .fixed = sizes.crumb_separator },
         .height = .{ .fixed = sizes.chip },
         .align_x = .center,
