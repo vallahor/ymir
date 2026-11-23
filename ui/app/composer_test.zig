@@ -203,6 +203,127 @@ test "file preview: Add to prompt appends the exact path mention and keeps the d
     try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", expanded);
 }
 
+fn file_key(screen: *Screen, codepoint: u21, shift: bool) !void {
+    var mods: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+        .{ .super = true }
+    else
+        .{ .ctrl = true };
+    mods.shift = shift;
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = mods } });
+    try screen.settle();
+}
+
+fn click_file_label(screen: *Screen, name: []const u8, button: ymui.event.MouseButton) !void {
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const label = frame.bytes(command.kind.text.text);
+        if (!std.mem.eql(u8, label, name)) continue;
+        const center = command.box.center();
+        if (button == .left) {
+            try screen.t.click(center);
+        } else {
+            try screen.t.push(.{ .mouse = .{
+                .button = button,
+                .action = .press,
+                .position = center,
+            } });
+        }
+        return screen.settle();
+    }
+    return error.FileLabelMissing;
+}
+
+fn expect_file_label(screen: *Screen, label: []const u8, shown: bool) !void {
+    var buffer: [80]u8 = undefined;
+    const needle = try std.mem.print(&buffer, "\"{s}\"", .{label});
+    const found = std.mem.find(u8, screen.t.recorded(), needle) != null;
+    if (shown != found) {
+        std.debug.print("File label {s}: expected visible={any}\n", .{ label, shown });
+    }
+    try testing.expectEqual(shown, found);
+}
+
+test "file tree receiver: shortcut, folders, filter, and project finder open real paths" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.files.backend = .local;
+    try file_key(&screen, 'e', true);
+    try testing.expectEqual(.files, app.diff.surface);
+    try expect_file_label(&screen, "Files", true);
+    app.files.receive(&.{ "README.md", "src/main.txt", "src/nested/deep.txt" });
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", false);
+    try click_file_label(&screen, "src", .left);
+    try click_file_label(&screen, "nested", .left);
+    try expect_file_label(&screen, "deep.txt", true);
+    try screen.t.press_key(.left, .{});
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", false);
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", true);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("src/nested/deep.txt", app.files.wanted_path().?);
+    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", true);
+
+    try screen.t.click_tag(screen.ctx, "files_filter");
+    try screen.t.write_text("rdme");
+    try screen.settle();
+    try expect_file_label(&screen, "README.md", true);
+    try expect_file_label(&screen, "main.txt", false);
+    try screen.t.write_text("zzz");
+    try screen.settle();
+    try expect_file_label(&screen, "No matching files", true);
+    try file_key(&screen, 'a', false);
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqual(0, app.files.filter.len);
+    try expect_file_label(&screen, "main.txt", true);
+
+    try file_key(&screen, 'k', false);
+    try testing.expect(screen.ctx.find_tag("files_finder") != null);
+    try screen.t.write_text("mntxt");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("src/main.txt", app.files.wanted_path().?);
+    try testing.expect(screen.ctx.find_tag("files_finder") == null);
+    try testing.expectEqualStrings("", app.composer.text());
+}
+
+test "file tree receiver: menu copies relative path and row drag adds it to the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.files.backend = .local;
+    app.composer.set_text("Keep this");
+    try file_key(&screen, 'e', true);
+    app.files.receive(&.{"README.md"});
+    try screen.settle();
+    try click_file_label(&screen, "README.md", .right);
+    try screen.t.click_tag(screen.ctx, "file_copy");
+    try screen.settle();
+    try testing.expectEqualStrings("README.md", screen.t.clipboard_text());
+    const start = try Testing.center_of(screen.ctx, "files_path");
+    const end = try Testing.center_of(screen.ctx, "prompt_card");
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try screen.settle();
+    try screen.t.push(.{ .motion = .{ .button = .left, .position = end } });
+    try screen.settle();
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    try screen.settle();
+    try testing.expectEqualStrings("Keep this @README.md ", app.composer.text());
+    try testing.expect(app.files.wanted_path() == null);
+    try testing.expectEqual(.none, app.take_intent());
+}
+
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;
