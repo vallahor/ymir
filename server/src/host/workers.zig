@@ -1232,7 +1232,7 @@ const DeleteReceiver = struct {
         errdefer fixture.close_host();
         try fixture.h.projects.append(gpa, .{ .root = root, .id = "fixture" });
         start(&fixture.h);
-        try testing.expect(open(&fixture.h, 0, true));
+        try testing.expect(open(&fixture.h, 0, .create));
         const path = try paths.project_file(arena, .native, root, .project_db);
         try fixture.runner.open(gpa, io, fixture.clock.clock(), .{
             .project_db = try arena.dupeSentinel(u8, path, 0),
