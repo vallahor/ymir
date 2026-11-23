@@ -13,6 +13,7 @@ const catalog = @import("../codemode/catalog.zig");
 const report = @import("report.zig");
 const config = @import("config.zig");
 const formatting = @import("format.zig");
+const context = @import("context.zig");
 
 pub const TOOL: catalog.Tool = .{
     .name = "check",
@@ -108,6 +109,9 @@ pub fn call(
     for (paths.items) |path| {
         const absolute = try std.fs.path.resolveAlloc(arena, &.{ cwd, path });
         const file = try check.real(arena, absolute);
+        if (try report.read_refusal(arena, check.gate, file)) |why| {
+            return result(arena, why, .failed, true, structured);
+        }
         if (try check.select(arena, cwd, file, checkers, &units, &skipped)) |index| {
             const checker = &checkers[index];
             if (!checker.format_on or checker.format.len == 0) continue;
@@ -219,6 +223,7 @@ fn run_units(
     const user_file = if (check.checks.files.len > 0) check.checks.files[0] else "~/.ymir/checks.json";
     try report.skipped_files(arena, &writer, skipped, cwd, user_file);
     if (completed) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
+    if (state.bad) try context.append(arena, check.io, cwd, check.gate, &writer);
     return result(arena, std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace), outcome, state.bad, structured);
 }
 
@@ -303,6 +308,7 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             .single = batch.single,
             .io = check.io,
             .finder = check.lsp_tool.client.options.fallback,
+            .gate = check.gate,
         });
     }
 }

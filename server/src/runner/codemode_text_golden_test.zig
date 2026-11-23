@@ -267,8 +267,10 @@ test "codemode check: the fake provider gets the report from a configured checke
         \\false
         \\fixture pkg: 1 errors, 0 warnings, 0 other (exit 0, <seconds> s)
         \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
-        \\1
-    );
+        \\
+        \\Source at the failures:
+        \\pkg/src/a.ts:1-2
+    ++ "\n     1\tlet value: string;\n     2\tvalue = 1;\n1");
     var clean_tree = fixture.object;
     try clean_tree.put(arena, "pkg/report", .{ .string = "" });
     const clean = try run_case(arena, clean_tree,
@@ -381,6 +383,24 @@ test "codemode check: eight units overlap and the report follows input order" {
     try testing.expectEqualStrings("false\nunit 1\nunit 2\nunit 3\nunit 4\nunit 5\nunit 6\nunit 7\nunit 8\nunit 9", answer);
 }
 
+test "codemode check: TypeScript does not search a package's executable folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"pkg/tsconfig.json":"{}", "pkg/src/a.ts":"const v = 1;\n",
+        \\ "pkg/node_modules/.bin/tsc":"#!/bin/sh\nexit 1\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\local ok, report, items = check{paths={"pkg/src/a.ts"},expect="any"}
+        \\text(tostring(ok)); text(report); text(#items)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try testing.expect(std.mem.startsWith(u8, got.text, "true\nno check for: pkg/src/a.ts (Settings → Code checks, "));
+    try testing.expect(std.mem.find(u8, got.text, "/home/.ymir/checks.json)\n0") != null);
+}
+
 test "codemode check: the fake provider gets a TypeScript error and a clean report" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -409,8 +429,10 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
         \\false
         \\typescript pkg: 1 errors, 0 warnings, 0 other (exit 2, <seconds> s)
         \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
-        \\1
-    );
+        \\
+        \\Source at the failures:
+        \\pkg/src/a.ts:1-2
+    ++ "\n     1\tlet value: string;\n     2\tvalue = 1;\n1");
     try tree.put(arena, "pkg/src/a.ts", .{ .string = "const value: string = 'ok';\n" });
     const clean = try run_case(arena, tree, code, path_env);
     try testing.expect(!clean.is_error);
@@ -433,8 +455,9 @@ fn expect_check_report(actual: []const u8, expected: []const u8) !void {
         return error.MissingDuration;
     _ = try std.fmt.parseInt(u32, whole, 10);
     try testing.expect(fraction.len == 1 and std.ascii.isDigit(fraction[0]));
-    const end = rest[0..(std.mem.find(u8, rest, "\n\n") orelse rest.len)];
-    try testing.expectEqualStrings(suffix[" s)".len..], end);
+    const annotations = std.mem.find(u8, rest, "\n\n[outcome]") orelse
+        std.mem.find(u8, rest, "\n\ntrace[") orelse rest.len;
+    try testing.expectEqualStrings(suffix[" s)".len..], rest[0..annotations]);
 }
 
 fn window(text: []const u8, at: usize) []const u8 {

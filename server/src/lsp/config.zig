@@ -158,7 +158,8 @@ pub fn of_path(
 }
 
 /// Where `program` is: itself when it has a path separator, else the first PATH folder that
-/// holds it as a file; null: not installed.
+/// holds it as a file; null: not installed. Package-local tools such as `node_modules/.bin/tsc`
+/// are found only when their directory is on PATH.
 pub fn find_program(
     arena: Allocator,
     io: Io,
