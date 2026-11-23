@@ -12,12 +12,19 @@ move "=Unnamed worker"
 settle
 shot worker-hover.png
 click "=Unnamed worker"
-wait "Runs on its own" 3000
-settle
+wait "=Back to main" 3000
+# The second title is in the worker bar. The first is still in the tab strip.
+expect-y "Unnamed worker" 2 "Back to main" 1 1
+expect-not "Runs on its own"
 shot worker-active-main-idle.png
+move "=Unnamed worker" #2
+expect-not "Runs on its own"
+advance 500
+wait "Runs on its own · Running" 3000
 move "=Main"
-settle
+wait-gone "Runs on its own" 3000
 shot main-hover.png
 click "=Main"
-wait-gone "Runs on its own" 3000
+wait-gone "=Back to main" 3000
+expect "Let me read it."
 quit

@@ -303,6 +303,7 @@ pub const UserData = struct {
     label: Span = .empty,
     states: style.States = .{},
     role: metrics.TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
     mods: metrics.Modifiers = .{},
     /// The text color of a text; the fill of a box.
     color: ColorToken = .none,
@@ -315,6 +316,8 @@ pub const UserData = struct {
     popup_shadow: bool = false,
     /// A run keeps its full hit box and line height while its surface sits inside the line.
     paint_inset_y: f32 = 0,
+    /// Align the surface to logical points without moving its text or hit target.
+    snap_fill_origin: bool = false,
     fill_alpha_max: u8 = 255,
     /// Between hover endpoints, the fill lies between two theme colors.
     fill_override: ?Rgba = null,

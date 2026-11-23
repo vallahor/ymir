@@ -225,6 +225,7 @@ pub fn run(r: *a.Report, d: *a.Driver, app: *a.App, ctx: *a.Context) !void {
             0,
         );
     }
+    @import("diff_sizes.zig").inspect(r, d, ctx, frame);
     const bar = text_box(ctx, "Changes");
     compare(r, ctx, "diff-tab", "Diff", a.box(887, 39, 20, 18), "small", null, null);
     compare(r, ctx, "diff-source", "Changes", a.box(871, 70, 57, 22), "ui", null, null);

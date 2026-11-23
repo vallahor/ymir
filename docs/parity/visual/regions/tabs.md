@@ -25,6 +25,33 @@ At `a0301b53d`, `src/gui/app_layout.odin:174–181` puts `center_tabs` above the
 
 **Replay the pair without changing the canonical snapshot.** After the original frozen frame and launcher checks, dismiss menus. Add one running worker (`yw_tab_review`) to session `scene`; Main stays selected. On Zig the event must not open a tab (`docs/gui-parity.md:29–35`). Click the center Plus, click the worker choice to open its preview, and click Main to leave `worker_tab_0` idle. Then move to worker, click worker, move to Main, and click Main. The reference already shows the running worker; measure the same six paint states there. `tab_states.run` sends the `worker.updated` transport event through the real decoder/app, moves/clicks the tabs and checks the view change separately from the pixels. A missing target or failed switch fails the dependent paint check. On Odin, replace only the final `quit` in a scratch copy of `reference/scene.txt` with [`worker-tabs-tail.txt`](worker-tabs-tail.txt); follow the private [reference replay](../reference/README.md). The tail uses the reference delegate events from `center_tabs.txt` for the same worker and pointer states. Worker reference shots are not part of the canonical capture. No drag, preview, split or merged-app acceptance is claimed here.
 
+### Worker bar and tooltip
+
+At `a0301b53d:src/gui/app_center.odin:114–126`, viewing a worker selects the read-only bar
+instead of the composer. `src/gui/app_dialogs.odin:211–226,258–263` places **Back to main**
+beside the worker objective. `worker_bar_bottom` changes the position, not the content.
+For this unnamed delegate the objective is **Unnamed worker**, not the task or the run ID
+(`src/gui/app_worker_activity.odin:11–21`). The tab text alone cannot prove the bar opened.
+
+The reference tail checks that the second **Unnamed worker** and **Back to main** share a row.
+It checks that **Runs on its own** is absent while the pointer is on the tab. Then it moves to
+that second title, checks absence on entry, advances 500 ms, and waits for **Runs on its own ·
+Running**. The phrase disappears on leaving the title, before the click on Main. Its source is
+`a0301b53d:src/gui/app_dialogs.odin:238–248,258–263`; the cold-hover delay is in
+`a0301b53d:src/ymui/tooltip.odin:15–16,53–66`. The waits in `testdata/headless/center_tabs.txt`
+do not establish that this text is part of the bar. Replay the checked-in tail verbatim.
+
+In Zig, `tab_states` looks for the title and return action inside the card but outside the tab
+strip. The tooltip check uses the resolved title and the driver's clock. It cannot pass on a
+permanent label. The paint checks still follow the selected worker independently: a missing
+bar action is not a failed measurement of a tab corner.
+
+On `10cd629`, the 2× tab oracle reports **73 pass / 8 fail**. Six failures concern the worker:
+preview proof, bar title, return action, and the three tooltip checks. The candidate draws the run
+ID and a permanent **Runs on its own** label. It has no matching bar title to hover. The other
+two failures are the existing Main and Plus center offsets. The six tab paint states pass.
+The pinned reference passes the complete tail, including the cold title hover and return to Main.
+
 ## Step 2 results
 
 | Production pin / receipt | Pass | Fail | Blocked interaction | Outside this scene |
