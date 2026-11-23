@@ -228,10 +228,20 @@ test "gui custom dispatch: the shimmer paints its glyph through nine clips" {
 test "popup drag: the GUI shadow paints outside the card before the fill" {
     const box: ymui.metrics.Rect = .{ .x = 30, .y = 30, .width = 30, .height = 20 };
     const commands = [_]Command{
-        .{ .box = box, .kind = .{ .custom = .{ .popup_shadow = .{ .color = .{ .a = 110 }, .offset_y = 6, .blur = 12, .radius = 4 } } } },
+        .{ .box = box, .kind = .{ .custom = .{ .popup_shadow = .{
+            .color = .{ .a = 110 },
+            .offset_y = 6,
+            .blur = 12,
+            .radius = 4,
+        } } } },
         .{ .box = box, .kind = .{ .rectangle = .{ .color = RED } } },
     };
-    const frame: Frame = .{ .metrics = .pixels(.{ .width = 100, .height = 100 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 100, .height = 100 }, 1),
+        .commands = &commands,
+        .data = &.{},
+        .text = "",
+    };
     var fixture: Fixture = try .init();
     defer fixture.deinit();
     var recorder: Recorder = .init();

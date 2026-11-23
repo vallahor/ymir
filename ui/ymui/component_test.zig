@@ -318,7 +318,12 @@ const HoverControl = enum {
     pub fn run(control: HoverControl, ctx: *Context) Error!void {
         switch (control) {
             .list_row => _ = try component.list_item(ctx, @src(), "row", .{ .tag = "control" }),
-            .icon_button => _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "control" }),
+            .icon_button => _ = try component.icon_button(
+                ctx,
+                @src(),
+                .close,
+                .{ .tag = "control" },
+            ),
             .button => _ = try element.button(ctx, @src(), "button", .{ .tag = "control" }),
         }
     }

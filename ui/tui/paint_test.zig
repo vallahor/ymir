@@ -264,7 +264,10 @@ test "popup drag: the cell shadow dims the row below and preserves its text" {
     defer buffer.deinit(gpa);
     const commands = [_]Command{
         .{ .box = .{ .width = 1, .height = 2 }, .kind = .{ .rectangle = .{ .color = RED } } },
-        .{ .box = .{ .y = 1, .width = 1, .height = 1 }, .kind = .{ .text = .{ .color = WHITE, .text = .{ .start = 0, .len = 1 } } } },
+        .{
+            .box = .{ .y = 1, .width = 1, .height = 1 },
+            .kind = .{ .text = .{ .color = WHITE, .text = .{ .start = 0, .len = 1 } } },
+        },
         .{ .box = .{ .width = 1, .height = 1 }, .kind = .{ .custom = .{ .popup_shadow = .{
             .color = .{ .a = 110 },
             .offset_y = 1,

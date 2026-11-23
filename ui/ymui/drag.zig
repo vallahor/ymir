@@ -12,7 +12,11 @@ const Source = std.lang.SourceLocation;
 const Step = enum { started, matched, dropped };
 
 fn trace(ctx: *const Context, src: Source, step: Step, target: Id) void {
-    if (ctx.options.log_drag) std.log.scoped(.ymui_drag).info("{t} {t} source={x} target={x} at {s}:{d}:{d}", .{ ctx.drag.name, step, @backingInt(ctx.drag.owner), @backingInt(target), src.file, src.line, src.column });
+    if (!ctx.options.log_drag) return;
+    std.log.scoped(.ymui_drag).info("{t} {t} source={x} target={x} at {s}:{d}:{d}", .{
+        ctx.drag.name, step,     @backingInt(ctx.drag.owner), @backingInt(target),
+        src.file,      src.line, src.column,
+    });
 }
 
 pub const Name = enum { tab, splitter };
@@ -59,7 +63,13 @@ pub fn source(ctx: *Context, src: Source, target: context.Target, name: Name, ax
                 switch (mouse.action) {
                     .press => {
                         ctx.capture_set(target.id);
-                        state.* = .{ .owner = target.id, .name = name, .phase = .armed, .origin = mouse.position, .position = mouse.position };
+                        state.* = .{
+                            .owner = target.id,
+                            .name = name,
+                            .phase = .armed,
+                            .origin = mouse.position,
+                            .position = mouse.position,
+                        };
                     },
                     .release => {
                         if (ctx.capture != target.id or state.owner != target.id) continue;
@@ -80,7 +90,9 @@ pub fn source(ctx: *Context, src: Source, target: context.Target, name: Name, ax
             },
             else => continue,
         }
-        if (armed and (state.phase == .moving or state.phase == .released)) trace(ctx, src, .started, target.id);
+        if (armed and (state.phase == .moving or state.phase == .released)) {
+            trace(ctx, src, .started, target.id);
+        }
         ctx.handle(event, src);
         ctx.refresh(src);
     }
@@ -105,12 +117,25 @@ pub fn take(ctx: *Context, src: Source, target: context.Target, name: Name) ?Id 
 }
 
 /// Paint the drag feedback above every popup, without registering an input occluder.
-pub fn preview(ctx: *Context, src: std.lang.SourceLocation, box: Rect, options: element.BoxOptions) context.Error!void {
+pub fn preview(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    box: Rect,
+    options: element.BoxOptions,
+) context.Error!void {
     if (ctx.drag.phase != .moving) return;
     const id = try ctx.make_id(src, options.key);
     var decl = element.box_declaration(ctx, options);
-    decl.layout.sizing = .{ .width = element.sizing_axis(.{ .fixed = box.width }), .height = element.sizing_axis(.{ .fixed = box.height }) };
-    decl.floating = .{ .attach_to = .root, .offset = .{ .x = box.x, .y = box.y }, .pointer_capture_mode = .passthrough, .z_index = @import("layer.zig").Layer.drag_preview.z() };
+    decl.layout.sizing = .{
+        .width = element.sizing_axis(.{ .fixed = box.width }),
+        .height = element.sizing_axis(.{ .fixed = box.height }),
+    };
+    decl.floating = .{
+        .attach_to = .root,
+        .offset = .{ .x = box.x, .y = box.y },
+        .pointer_capture_mode = .passthrough,
+        .z_index = @import("layer.zig").Layer.drag_preview.z(),
+    };
     const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, decl, .{ .color = options.fill, .radius = options.radius, .tag = tag });
     ctx.close();

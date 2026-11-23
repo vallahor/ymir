@@ -625,7 +625,14 @@ pub const Context = struct {
 
     /// Opens a layer: the elements until `layer_pop` draw after the page, in the order of the
     /// layers' priority, and a trap keeps Tab in it.
-    pub fn layer_push(ctx: *Context, layer: Layer, id: Id, closes: u8, trap: bool, mode: Occlusion) Error!void {
+    pub fn layer_push(
+        ctx: *Context,
+        layer: Layer,
+        id: Id,
+        closes: u8,
+        trap: bool,
+        mode: Occlusion,
+    ) Error!void {
         assert(closes > 0);
         if (ctx.layer_stack.items.len >= layer_depth_max) return error.TooDeep;
         if (ctx.layer_ids.items.len >= ctx.layer_ids.capacity) return error.LayersFull;
@@ -856,7 +863,11 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     for (ctx.layer_ids.items) |entry| {
         const box = ctx.box_of(entry.id) orelse continue;
         if (entry.anchor) |anchor| anchor.settle(ctx, box);
-        ctx.occluders.appendAssumeCapacity(.{ .box = box, .layer = entry.layer, .mode = entry.mode });
+        ctx.occluders.appendAssumeCapacity(.{
+            .box = box,
+            .layer = entry.layer,
+            .mode = entry.mode,
+        });
     }
     place_caret(ctx);
 

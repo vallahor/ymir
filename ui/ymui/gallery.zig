@@ -143,7 +143,10 @@ pub const Gallery = struct {
     fn drag_section(gallery: *Gallery, ctx: *Context) Error!void {
         const drag = @import("drag.zig");
         _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
-        const source = try element.box_begin(ctx, @src(), .{ .fill = .raised, .tag = "drag_source" });
+        const source = try element.box_begin(ctx, @src(), .{
+            .fill = .raised,
+            .tag = "drag_source",
+        });
         _ = try element.label(ctx, @src(), "Drag tab", .{});
         element.box_end(ctx);
         const zone = try element.box_begin(ctx, @src(), .{ .fill = .surface, .tag = "drop_zone" });
@@ -155,7 +158,12 @@ pub const Gallery = struct {
         }
         if (ctx.drag.owner == source) {
             const point = ctx.drag.position;
-            try drag.preview(ctx, @src(), .{ .x = point.x, .y = point.y, .width = ctx.metrics.line, .height = ctx.metrics.line }, .{ .fill = .accent, .tag = "drag_preview" });
+            try drag.preview(ctx, @src(), .{
+                .x = point.x,
+                .y = point.y,
+                .width = ctx.metrics.line,
+                .height = ctx.metrics.line,
+            }, .{ .fill = .accent, .tag = "drag_preview" });
         }
         component.row_end(ctx);
     }

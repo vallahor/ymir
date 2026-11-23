@@ -49,7 +49,7 @@ timeline of the open session. When no host runs, `ymir` starts the `ymir-server`
 | `--reduce-motion` | ends every animation at once |
 | `--hover-fades` | fade button and list hover fills over 120 ms; off by default |
 
-`--font-scale`, `--reduce-motion` and `--hover-fades` are the display flags: they go with the app screen, `--gallery` and
+Use `--font-scale`, `--reduce-motion` and `--hover-fades` with the app screen, `--gallery` or
 `--fixture`, in a window or in a capture.
 
 ## Checks with no display

@@ -2100,7 +2100,11 @@ fn draw_line(
                     .codemode => "Script",
                     .other => clip(row.title),
                 };
-                try shimmer_label(ctx, caption, if (active and ctx.metrics.unit == .pixel) ymui.anim_step(ctx, @src()) else null);
+                const step = if (active and ctx.metrics.unit == .pixel)
+                    ymui.anim_step(ctx, @src())
+                else
+                    null;
+                try shimmer_label(ctx, caption, step);
                 const file = verb == .read or verb == .edit or verb == .write;
                 const subject = first_line(row.subject);
                 if (subject.len > 0) {
@@ -2219,7 +2223,10 @@ fn shimmer_label(ctx: *Context, caption: []const u8, step: ?u64) Error!void {
     _ = try ymui.label(ctx, @src(), caption, .{
         .color = .muted,
         .wrap = .none,
-        .shine = if (step) |sample| .{ .width = 72 * rich_scale(ctx), .phase = phase(sample) } else null,
+        .shine = if (step) |sample| .{
+            .width = 72 * rich_scale(ctx),
+            .phase = phase(sample),
+        } else null,
     });
 }
 
@@ -2241,7 +2248,11 @@ fn working_dot(ctx: *Context, step: ?u64) Error!void {
         .radius = .round,
         .border = .none,
         .fill_override = accent,
-    }, .{ .tag = "working_dot", .width = .{ .fixed = 6 * scale }, .height = .{ .fixed = 6 * scale } });
+    }, .{
+        .tag = "working_dot",
+        .width = .{ .fixed = 6 * scale },
+        .height = .{ .fixed = 6 * scale },
+    });
     ymui.box_end(ctx);
     ymui.row_end(ctx);
 }

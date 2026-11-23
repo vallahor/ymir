@@ -338,7 +338,12 @@ const Painter = struct {
     pub fn overlay_end(_: *Painter, _: *const Frame, _: *const Command, _: anytype) Error!void {}
 
     /// No custom drawing in cells yet: nothing.
-    pub fn custom(painter: *Painter, frame: *const Frame, item: *const Command, effect: @FieldType(Command.Kind, "custom")) Error!void {
+    pub fn custom(
+        painter: *Painter,
+        frame: *const Frame,
+        item: *const Command,
+        effect: @FieldType(Command.Kind, "custom"),
+    ) Error!void {
         switch (effect) {
             .color, .shimmer => {},
             .popup_shadow => |shadow| {

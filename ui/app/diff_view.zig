@@ -223,7 +223,12 @@ pub const DiffView = struct {
     }
 
     /// A timeline path chip opens its matching section even if it was already visible.
-    pub fn reveal_file(view: *DiffView, ctx: *Context, chip: ymui.Id, path_bytes: []const u8) Error!void {
+    pub fn reveal_file(
+        view: *DiffView,
+        ctx: *Context,
+        chip: ymui.Id,
+        path_bytes: []const u8,
+    ) Error!void {
         for (0..view.count) |i| {
             const index: u32 = @intCast(i);
             if (!std.mem.eql(u8, view.path(index), path_bytes)) continue;
@@ -410,7 +415,10 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     // Dispatch the close first so its events do not also select the tab.
     if (closed) return .close;
     if (hit.target) |target| {
-        const selected = if (tab.worker) ymui.drag.source(ctx, @src(), target, .tab, .horizontal) else ymui.element.clicked(ctx, @src(), target);
+        const selected = if (tab.worker)
+            ymui.drag.source(ctx, @src(), target, .tab, .horizontal)
+        else
+            ymui.element.clicked(ctx, @src(), target);
         if (selected) return .select;
     }
     return .none;
@@ -473,7 +481,9 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
         const worker: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
         // Use the session identity: a fresh roster may assign the worker another index.
-        ids[i] = try ctx.make_id(@src(), .{ .number = std.hash.Wyhash.hash(0, app.worker_tab_id(worker)) });
+        ids[i] = try ctx.make_id(@src(), .{
+            .number = std.hash.Wyhash.hash(0, app.worker_tab_id(worker)),
+        });
         const result = try center_tab(view, ctx, sizes, .{
             .id = ids[i],
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
@@ -525,7 +535,12 @@ fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     const edge = ctx.box_of(ids[dest]) orelse return;
     const line: f32 = @floatFromInt(ctx.metrics.border(.thin));
     const x = if (from < dest) edge.x + edge.width else edge.x;
-    try ymui.drag.preview(ctx, @src(), .{ .x = x - line, .y = edge.y, .width = line * 2, .height = edge.height }, .{ .fill = .accent, .tag = "tab_insertion" });
+    try ymui.drag.preview(ctx, @src(), .{
+        .x = x - line,
+        .y = edge.y,
+        .width = line * 2,
+        .height = edge.height,
+    }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
 fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {

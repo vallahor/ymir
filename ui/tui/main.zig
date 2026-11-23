@@ -24,7 +24,11 @@ pub const panic = std.debug.FullPanic(tui.tty.panic);
 /// stderr is the terminal the screen draws on: the debug log of a Debug build (ymui logs each
 /// handled key) would write over the frame, and while the app screen is up the log goes to a
 /// file (`log`).
-pub const std_options: std.Options = .{ .log_level = .warn, .log_scope_levels = &.{.{ .scope = .ymui_drag, .level = .info }}, .logFn = log };
+pub const std_options: std.Options = .{
+    .log_level = .warn,
+    .log_scope_levels = &.{.{ .scope = .ymui_drag, .level = .info }},
+    .logFn = log,
+};
 
 /// The log file of the app screen, in the host's run folder of the state folder; null: the log
 /// goes to stderr.
@@ -129,7 +133,9 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
     defer renderer.deinit();
     try renderer.open_terminal(.{});
     try renderer.probe();
-    const ctx = try ymui.Context.create(gpa, .{ .log_drag = init.environ_map.get("YMIR_LOG_DRAG") != null });
+    const ctx = try ymui.Context.create(gpa, .{
+        .log_drag = init.environ_map.get("YMIR_LOG_DRAG") != null,
+    });
     defer ctx.destroy(gpa);
     try open_log(io, socket_path);
     defer close_log();

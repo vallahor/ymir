@@ -11,7 +11,11 @@ fn gesture(t: *Testing, from: ui.event.Point, to: ui.event.Point) !void {
 }
 
 test "popup drag: the worker strip reorders on release within the pinned group" {
-    for ([_]ui.Metrics{ .cells(180, 40), .pixels(.{ .width = 1480, .height = 720 }, 1) }) |metrics| {
+    const metrics_cases = [_]ui.Metrics{
+        .cells(180, 40),
+        .pixels(.{ .width = 1480, .height = 720 }, 1),
+    };
+    for (metrics_cases) |metrics| {
         var app: App = .init(gpa);
         defer app.deinit();
         const ctx = try ui.Context.create(gpa, .{});
@@ -60,7 +64,8 @@ test "popup drag: pixel splitters grow the sidebar and shrink the right pane" {
     const left: ui.event.Point = .{ .x = sidebar.x + sidebar.width + 1, .y = 100 };
     try gesture(&t, left, .{ .x = left.x + 20, .y = left.y });
     _ = try t.settle(ctx, &app);
-    try std.testing.expectEqual(sidebar.width + 20, ctx.box_of(ctx.find_tag("sidebar_card").?).?.width);
+    const resized = ctx.box_of(ctx.find_tag("sidebar_card").?).?;
+    try std.testing.expectEqual(sidebar.width + 20, resized.width);
     const panel = ctx.box_of(ctx.find_tag("right_card").?).?;
     const right: ui.event.Point = .{ .x = panel.x - 1, .y = 100 };
     try gesture(&t, right, .{ .x = right.x + 40, .y = right.y });
