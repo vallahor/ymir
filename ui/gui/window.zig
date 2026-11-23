@@ -24,6 +24,7 @@ const scroll = @import("scroll.zig");
 const scroll_hint = @import("scroll_hint.zig");
 const replay = @import("replay.zig");
 const settings = @import("settings.zig");
+const pacing = @import("pacing.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.gui);
@@ -137,6 +138,8 @@ pub const Renderer = struct {
     observing: bool = false,
     sample: frame_stats.Sample = .{},
     presents: u64 = 0,
+    last_present_ms: ?u64 = null,
+    expose_pending: bool = false,
     wait_events: u32 = 0,
 
     pub const support_mouse = true;
@@ -439,6 +442,8 @@ pub const Renderer = struct {
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             r.zone_end(.present, start);
             r.presents += 1;
+            r.last_present_ms = r.now_ms();
+            r.expose_pending = false;
         } else {
             // A surface has no present: the draws only have to reach its pixels.
             if (!c.SDL_FlushRenderer(r.sdl_renderer)) return sdl_error("SDL_FlushRenderer");
@@ -751,12 +756,26 @@ pub const Renderer = struct {
         return &r.event_list;
     }
 
+    fn visibility(r: *const Renderer) pacing.Visibility {
+        if (r.surface != null) return .focused;
+        const flags = c.SDL_GetWindowFlags(r.window);
+        if (flags & (c.SDL_WINDOW_HIDDEN | c.SDL_WINDOW_MINIMIZED) != 0) return .hidden;
+        return if (flags & c.SDL_WINDOW_INPUT_FOCUS == 0) .background else .focused;
+    }
+
+    pub fn frame_delay(r: *Renderer, schedule: ymui.renderer.Schedule, pending: bool) ?u32 {
+        return pacing.delay(r.visibility(), r.last_present_ms, r.now_ms(), schedule, pending);
+    }
+
     /// Waits for SDL events, one of `handles` (at most one: the host socket) or the timeout
     /// (null: none). With events in the list it returns `.input`, also when the handle woke,
     /// so a caller reads its handle after each wait.
     pub fn wait(r: *Renderer, timeout_ms: ?u32, handles: []const u32) WaitError!Wake {
         assert(handles.len <= 1);
         var timeout = timeout_ms;
+        if (r.expose_pending) {
+            if (r.frame_delay(.{}, true)) |delay| timeout = @min(timeout orelse delay, delay);
+        }
         // Without the watch, the loop looks at the handle after each watch interval.
         var timeout_is_wake = false;
         if (handles.len == 1) {
@@ -784,8 +803,10 @@ pub const Renderer = struct {
             }
         } else if (timeout_is_wake) woke = true;
         if (r.event_list.events.items.len > 0 or r.quit_requested) return .input;
-        // Coalesce exposes. Input (including resize or focus) already schedules a frame.
-        if (exposed and r.surface == null) {
+        // Preserve an expose across the background floor. A regular frame satisfies it too.
+        r.expose_pending = r.expose_pending or (exposed and r.surface == null);
+        if (r.expose_pending and r.frame_delay(.{}, true) == 0) {
+            r.expose_pending = false;
             const texture = r.target_texture orelse return .input;
             if (r.paint_mode != .cached or r.grid.phase != .finished or
                 r.cached_coverage_generation != r.atlas.coverage_generation or
@@ -799,6 +820,7 @@ pub const Renderer = struct {
             try r.composite(texture);
             if (!c.SDL_RenderPresent(r.sdl_renderer)) return sdl_error("SDL_RenderPresent");
             r.presents += 1;
+            r.last_present_ms = r.now_ms();
         }
         if (woke) return .{ .handle = 0 };
         return .timeout;
@@ -807,6 +829,11 @@ pub const Renderer = struct {
     /// One SDL event into the list; true when it is the host watch's wake.
     fn take(r: *Renderer, sdl_event: *const c.SDL_Event, exposed: *bool) WaitError!bool {
         switch (sdl_event.type) {
+            c.SDL_EVENT_WINDOW_SHOWN, c.SDL_EVENT_WINDOW_RESTORED => {
+                // A hidden window can accumulate model changes without producing a frame.
+                try r.append_size();
+                return false;
+            },
             c.SDL_EVENT_RENDER_DEVICE_LOST => return error.RenderDeviceLost,
             c.SDL_EVENT_RENDER_TARGETS_RESET => {
                 r.invalidate_target();
@@ -1161,7 +1188,7 @@ pub fn run(
     var frames: u32 = 0;
     // The program's loop: it ends when the window closes, after `frames_max` or on an error.
     while (!r.quit_requested) {
-        if (schedule.due(r.now_ms())) {
+        if (r.frame_delay(schedule, frames_max != null) == 0) {
             const reason: frame_stats.Reason = if (frames == 0)
                 .initial
             else if (frames_max != null)
@@ -1175,10 +1202,10 @@ pub fn run(
             }
         }
         // A smoke run draws its frames one after the other.
-        const timeout_ms: ?u32 = if (frames_max != null) 0 else schedule.timeout_ms(r.now_ms());
+        const timeout_ms = r.frame_delay(schedule, frames_max != null);
         if (report) |item| try item.wait(timeout_ms);
         const wake = try r.wait(timeout_ms, &.{});
         if (report) |item| try item.wake(wake, r.wait_events, r.presents);
-        schedule.input = wake == .input or frames_max != null;
+        if (wake == .input) schedule.input = true;
     }
 }
