@@ -155,6 +155,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     },
     .{ "gate", .free },          .{ "steps", .free },       .{ "headless", .free },
     .{ "test_run", .free },      .{ "query", .free },
+    // The checker asks the gate for each path, command and formatter write.
+          .{ "check", .free },
     .{
         "transcript",
         .free,
@@ -909,6 +911,8 @@ test "one check: tools become actions, unknown tools are denied" {
     try testing.expect(std.mem.find(u8, unknown.text, "no policy actions") != null);
     const free = try check(a, &policy, .{ .tool = "ask_user", .args = "{}" }, .main, .{}, .{});
     try testing.expectEqual(Decision.allow, free.decision);
+    const checker = try check(a, &policy, .{ .tool = "check", .args = "{\"paths\":[\"main.zig\"]}" }, .worker, .{}, .{});
+    try testing.expectEqual(Decision.allow, checker.decision);
     // A worker's codemode call passes: each of its nested calls meets this check.
     const script = try check(a, &policy, .{
         .tool = "codemode",

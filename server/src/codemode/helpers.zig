@@ -3003,11 +3003,11 @@ fn run_runner(
     const arena = ev.arena;
     c.context.checks = try c.context.checks.reread(arena);
     const r = c.context.checks.runner(@tagName(kind)) orelse return c.failf(
-        "{s}: the project has no {s} runner in .ymir/checks.json: run the project's own test " ++
-            "command with bash. A runner can be added there (formats: {s}).",
+        "test_run: the project has no {s} runner in .ymir/checks.json: run the project's own test " ++
+            "command with bash. A runner can be added there{s} (formats: {s}).",
         .{
-            c.name(),
             @tagName(kind),
+            if (kind == .tests) try c.context.checks.example(arena) else "",
             try lua_parsers.format_names(ev.arena, c.context.checks.parsers),
         },
     );
@@ -3016,6 +3016,15 @@ fn run_runner(
         r.dirs,
         x,
     ) else x;
+    const format = runner_format(kind, r);
+    if (std.meta.stringToEnum(test_report.Format, format) == null and
+        c.context.checks.parser(format) == null)
+    {
+        const formats = try lua_parsers.format_names(arena, c.context.checks.parsers);
+        return c.failf("test_run: runner {t}: unknown format {s} ({s})", .{
+            kind, try std.json.Stringify.valueAlloc(arena, format, .{}), formats,
+        });
+    }
     const command = try checks_config.words(arena, r, items, names);
     const default_s: i64 = if (r.timeout_s > 0) r.timeout_s else switch (kind) {
         .tests => TESTS_TIMEOUT_S,
@@ -3027,7 +3036,11 @@ fn run_runner(
         ev,
         bash_args,
         "timeout",
-        if (seconds.kind == .int or seconds.kind == .float) seconds else value.int_value(default_s),
+        switch (seconds.kind) {
+            .int => if (seconds.u.i > 0) seconds else value.int_value(default_s),
+            .float => if (seconds.u.f > 0) seconds else value.int_value(default_s),
+            else => value.int_value(default_s),
+        },
     );
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
     const ran = try runner_report(c, kind, r, command, b);
@@ -3106,6 +3119,13 @@ fn save_test_log(c: Call, output: []const u8) Allocator.Error![]const u8 {
     return (try spill.write(c.ev.arena, "tests", output)) orelse "";
 }
 
+fn runner_format(kind: checks_config.Kind, runner: *const checks_config.Runner) []const u8 {
+    return if (runner.format.len > 0) runner.format else switch (kind) {
+        .tests => "lines",
+        .headless => "headless",
+    };
+}
+
 /// The result of a runner's `command` from its bash result `b` (ok, exit, state, ms, output
 /// or text, spill): the counts, the failures and the report text of the runner's parser.
 fn runner_report(
@@ -3157,10 +3177,11 @@ fn runner_report(
     }
     const timed_out = exit_value.kind != .int;
     const exit_code: i64 = if (exit_value.kind == .int) exit_value.u.i else -1;
-    const format_name = if (r.format.len > 0) r.format else switch (kind) {
-        .tests => "lines",
-        .headless => "headless",
-    };
+    const format_name = runner_format(kind, r);
+    if (std.mem.eql(u8, format_name, "junit") and r.report.len > 0) {
+        const file = try c.context.read_file(ev, r.report);
+        if (file.err.len == 0 and !file.binary) output = file.content;
+    }
     var report = try lua_parsers.parse(
         arena,
         c.context.checks.parsers,

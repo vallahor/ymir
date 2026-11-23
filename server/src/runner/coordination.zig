@@ -1109,6 +1109,24 @@ fn worker_facts(
     const args = parse_args(housekeeping.Args, arena, args_json) catch |err|
         return bad_args(arena, helper, err);
     const action = if (helper == .worker) args.action orelse unreachable else .find;
+    if (action == .delete) {
+        const reply = request(coordination, arena, .{
+            .kind = .housekeep,
+            .housekeep = .{ .cwd = coordination.coordinator.caller.cwd, .args = args },
+        }) catch |err| switch (err) {
+            error.NoReply => return .{
+                .text = "worker: the session host's worker scheduler did not answer",
+                .failed = true,
+            },
+            else => return failed(arena, "worker", err),
+        };
+        if (reply.housekeep) |result| return .{
+            .text = result.text,
+            .details_json = result.details_json,
+            .failed = !reply.ok,
+        };
+        return .{ .text = reply.@"error", .failed = true };
+    }
     return housekeeping.inspect(arena, .{
         .db = coordination.db,
         .io = coordination.io,
@@ -1255,9 +1273,16 @@ fn worker(
             .{},
         ) };
     }
+    const cleanup = if (found.deleted_why) |why|
+        deleted_status(arena, coordination.db, found.id, why) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |store_error| return failed(arena, "worker", store_error),
+        }
+    else
+        "";
     const text = try arena.print(
-        "{s} · {t}{s}{s}",
-        .{ found.id, state, if (found.text.len > 0) "\n\n" else "", found.text },
+        "{s} · {t}{s}{s}{s}",
+        .{ found.id, state, cleanup, if (found.text.len > 0) "\n\n" else "", found.text },
     );
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
         arena,
@@ -2226,6 +2251,7 @@ const RunState = struct {
     id: []const u8,
     state: ?run_module.State,
     text: []const u8,
+    deleted_why: ?[]const u8 = null,
     held: bool = false,
     steered: bool = false,
 };
@@ -2273,8 +2299,9 @@ fn wait_run(
 fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
     var statement = try coordination.db.prepare("SELECT id, state, answer, json_extract(data, " ++
         "'$.risk_review_state'), json_extract(data, '$.told'), json_extract(data, '$.risk_review" ++
-        "') FROM run WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, " ++
-        "created DESC LIMIT 1");
+        "'), CASE json_extract(data, '$.cleanup') WHEN 'deleted' THEN " ++
+        "coalesce(json_extract(data, '$.cleanup_why'), '') END FROM run " ++
+        "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
     try statement.bind_text(1, name);
     try statement.bind_text(2, coordination.coordinator.caller.id);
@@ -2318,7 +2345,43 @@ fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !R
         .state = state,
         .text = text,
         .held = held,
+        .deleted_why = if (statement.column_type(6) == .null) null else try arena.dupe(u8, statement.column_text(6)),
     };
+}
+
+fn deleted_status(
+    arena: Allocator,
+    db: db_module.Db,
+    id: []const u8,
+    why: []const u8,
+) (db_module.Error || std.Io.Writer.Error)![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try text.writer.writeAll("\ncleanup deleted");
+    if (why.len != 0) {
+        try text.writer.writeAll(": ");
+        try write_status_line(&text.writer, why);
+    }
+    // The most recent five events, displayed in the order they occurred.
+    var events = try db.prepare("SELECT kind, text FROM (SELECT seq, kind, text FROM event " ++
+        "WHERE run=?1 ORDER BY seq DESC LIMIT 5) ORDER BY seq");
+    defer events.finalize();
+    try events.bind_text(1, id);
+    while (try events.step()) {
+        try text.writer.print("\nevent {s}: ", .{events.column_text(0)});
+        try write_status_line(&text.writer, events.column_text(1));
+    }
+    return text.written();
+}
+
+fn write_status_line(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    const max_bytes = 160;
+    const line = std.mem.trim(u8, text, &std.ascii.whitespace);
+    var end = @min(line.len, max_bytes);
+    if (end < line.len) {
+        while (end > 0 and line[end] & 0xc0 == 0x80) end -= 1;
+    }
+    for (line[0..end]) |byte| try writer.writeByte(if (byte == '\n') ' ' else byte);
+    if (end < line.len) try writer.writeAll("…");
 }
 
 /// The first mail of the caller (or the reply to call `call`) within `wait_ms`, taken. A
@@ -2647,18 +2710,6 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\assert(old.name == nil and old.subject == nil and old.head == nil)
         \\assert(#workers{leftovers=true, id='yw_live_session'} == 0)
         \\assert(#workers{tree='all', state='ended'} == 3)
-        \\local ok, mismatch = pcall(tools.worker, {
-        \\  action='delete', plan=4, dry=true, expect=2,
-        \\})
-        \\assert(not ok)
-        \\assert(string.find(mismatch, 'expect=2, but 1 would go: nothing deleted.', 1, true))
-        \\local notice = tools.worker{action='delete', plan=4, dry=true, expect=1}
-        \\assert(string.find(notice, 'dry run: 1 would go.', 1, true))
-        \\assert(string.find(notice, '→ delete', 1, true))
-        \\assert(string.find(notice, '→ refused: its worktree has uncommitted', 1, true))
-        \\local actions = {}
-        \\for _, row in ipairs(outcome().runs) do actions[row.id] = row.action end
-        \\assert(actions.yw_merge == 'delete' and actions.yw_source == 'refused')
         \\return 'worker rows verified'
     ;
     var stop: std.atomic.Value(bool) = .init(false);
@@ -2680,11 +2731,20 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\local rows = workers{}
         \\assert(#rows == 1 and rows[1].id == 'yw_merge')
         \\assert(#workers{tree='all'} == 4)
-        \\local text = tools.worker{action='delete', tree='all', id='yw_gone', dry=true, expect=0}
-        \\assert(string.find(text, '→ refused: outside your tree:', 1, true))
         \\return 'worker scope verified'
     , options);
     try testing.expectEqualStrings("worker scope verified", scoped.text);
+
+    // This fixture has no host. Selection alone must keep out-of-tree runs refused.
+    const preview = try housekeeping.inspect(arena, .{
+        .db = db,
+        .io = io,
+        .caller = coordination.coordinator.caller,
+        .root = root,
+        .now = clock.clock().wall_ms(),
+    }, .delete, .{ .tree = .all, .id = "yw_gone", .dry = true, .expect = 0 });
+    try testing.expect(!preview.failed);
+    try testing.expect(std.mem.find(u8, preview.text, "→ refused: outside your tree:") != null);
 
     const dirty = try tmp.dir.readFileAlloc(io, "repo/wt/readme.md", arena, .limited(32));
     try testing.expectEqualStrings("b\n", dirty);

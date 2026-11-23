@@ -88,6 +88,21 @@ fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
 /// Runs one case's code as the one codemode call of a batch and returns the text of the tool
 /// result message, normalized.
 fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_env: []const u8) !Got {
+    return run_configured_case(arena, tree, code, .{ .path_env = path_env, .double_slash = true });
+}
+
+const FixtureConfig = struct {
+    path_env: []const u8,
+    language_files: []const []const u8 = &.{},
+    double_slash: bool = false,
+};
+
+fn run_configured_case(
+    arena: Allocator,
+    tree: std.json.ObjectMap,
+    code: []const u8,
+    options: FixtureConfig,
+) !Got {
     const io = testing.io;
     const gpa = testing.allocator;
     var system_clock: SystemClock = .init(io);
@@ -97,11 +112,17 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
     try tmp.dir.createDirPath(io, "home");
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const clean_root = try std.fs.path.join(arena, &.{ base, "repo" });
-    const root = try std.mem.concat(arena, u8, &.{ base, "//repo" });
+    const root = if (options.double_slash)
+        try std.mem.concat(arena, u8, &.{ base, "//repo" })
+    else
+        clean_root;
     const home = try std.fs.path.join(arena, &.{ base, "home" });
     var entries = tree.iterator();
     while (entries.next()) |entry| {
-        const sub_path = try std.fs.path.join(arena, &.{ "repo", entry.key_ptr.* });
+        const sub_path = if (std.mem.eql(u8, entry.key_ptr.*, "user-checks.json"))
+            "home/.ymir/checks.json"
+        else
+            try std.fs.path.join(arena, &.{ "repo", entry.key_ptr.* });
         if (std.fs.path.dirname(sub_path)) |folder| try tmp.dir.createDirPath(io, folder);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = entry.value_ptr.string });
     }
@@ -111,7 +132,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
 
     const env = try arena.dupe(
         []const u8,
-        &.{ try arena.print("PATH={s}", .{path_env}), try arena.print("HOME={s}", .{home}) },
+        &.{ try arena.print("PATH={s}", .{options.path_env}), try arena.print("HOME={s}", .{home}) },
     );
     var harness: Harness = undefined;
     try harness.init(.{
@@ -138,14 +159,17 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", "grammars" }),
         .env = env,
-        .path_env = path_env,
+        .path_env = options.path_env,
         .guard = .{ .kind = .passthrough, .available = false },
         .profile = null,
         .session = "s_golden",
-        .checks = .{ .files = &.{try std.fs.path.join(arena, &.{ clean_root, ".ymir/checks.json" })} },
+        .checks = .{ .io = io, .files = &.{
+            try std.fs.path.join(arena, &.{ home, ".ymir/checks.json" }),
+            try std.fs.path.join(arena, &.{ clean_root, ".ymir/checks.json" }),
+        } },
     });
     defer session_catalog.deinit();
-    const table = try @import("../settings/languages.zig").merge(arena, &.{});
+    const table = try @import("../settings/languages.zig").merge(arena, options.language_files);
     session_catalog.set_table(&table);
 
     var args: std.Io.Writer.Allocating = .init(arena);
@@ -261,8 +285,10 @@ test "codemode check: the fake provider gets the report from a configured checke
         \\false
         \\fixture pkg: 1 errors, 0 warnings, 0 other (exit 0, <seconds> s)
         \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
-        \\1
-    );
+        \\
+        \\Source at the failures:
+        \\pkg/src/a.ts:1-2
+    ++ "\n     1\tlet value: string;\n     2\tvalue = 1;\n1");
     var clean_tree = fixture.object;
     try clean_tree.put(arena, "pkg/report", .{ .string = "" });
     const clean = try run_case(arena, clean_tree,
@@ -275,6 +301,122 @@ test "codemode check: the fake provider gets the report from a configured checke
         \\fixture pkg: no problems (<seconds> s)
         \\0
     );
+}
+
+test "codemode check: both helpers apply user and project overrides by id" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"user-checks.json":"{checks:[{id:'fixture', include:['*.fixture'], run:['false'], markers:['marker'], per:'root'}], runners:[{id:'tests',run:['sh','run-tests','{args}'],env:{ONLY:'{names}'},dirs:['src/{arg}'],timeout:20,format:'tap'}]}",
+        \\ ".ymir/checks.json":"{checks:[{id:'fixture',run:['cat','check-result']}], runners:[{id:'tests',format:'junit',report:'test-results.xml'}]}",
+        \\ "pkg/marker":"", "pkg/src/a.fixture":"", "pkg/check-result":"",
+        \\ "run-tests":"test \"$1\" = example && test \"$ONLY\" = case",
+        \\ "test-results.xml":"<testsuite tests=\"2\"><testcase name=\"one\"/><testcase name=\"two\"/></testsuite>"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\local ok, report = check{"pkg/src/a.fixture"}
+        \\text(tostring(ok)); text(report)
+        \\local r = tests{packages={"src/example"},names={"case"},seconds=0}
+        \\text(tostring(r.ok)); text(r.passed); text(r.failed)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try expect_check_report(got.text,
+        \\true
+        \\fixture pkg: no problems (<seconds> s)
+        \\true
+        \\2
+        \\0
+    );
+}
+
+test "codemode check: format on check keeps the lines from the last commit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{".ymir/checks.json":"{checks:[{id:'fixture',include:['*.fixture'],run:['true'],format:['sed','s/^ *//'],format_on:true,format_stdin:true}]}",
+        \\ "a.fixture":"  first\n  original\n  last\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\tools.write{path="a.fixture",content="  first\n    edited\n  last\n"}
+        \\local ok, report = check{"a.fixture"}
+        \\text(tostring(ok)); text(report)
+        \\text(tostring(read_all("a.fixture") == "  first\nedited\n  last\n"))
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try expect_check_report(got.text,
+        \\true
+        \\formatted a.fixture (1 lines)
+        \\fixture .: no problems (<seconds> s)
+        \\true
+    );
+}
+
+test "codemode check: eight units overlap and the report follows input order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const command =
+        \\set -eu
+        \\set -- "${1##*/}" "$2"
+        \\if [ "$1" = 9 ]; then
+        \\  set -- "$@" done.*; test "$#" = 10
+        \\else
+        \\  touch "ready.$1"
+        \\  for i in $(seq 200); do
+        \\    set -- "$1" "$2" ready.*
+        \\    if [ "$#" = 10 ]; then break; fi
+        \\    sleep 0.02
+        \\  done
+        \\  test "$#" = 10
+        \\  if [ "$1" = 1 ]; then sleep 0.1; fi
+        \\  touch "done.$1"
+        \\fi
+        \\printf '%s:1:1: error: unit %s\n' "$2" "$1"
+    ;
+    // The first eight jobs must all start before any can finish. The ninth must wait.
+    const checks = try std.json.Stringify.valueAlloc(arena, .{ .checks = .{.{
+        .id = "fixture",
+        .include = .{"*.fixture"},
+        .run = .{ "sh", "-c", command, "job", "{dir}", "{file}" },
+        .per = "file",
+    }} }, .{});
+    var tree: std.json.ObjectMap = .{};
+    try tree.put(arena, ".ymir/checks.json", .{ .string = checks });
+    var code: std.ArrayList(u8) = .empty;
+    try code.appendSlice(arena, "local ok, report, items = check{paths={");
+    for (1..10) |n| {
+        const file = try arena.print("{d}/a.fixture", .{n});
+        try tree.put(arena, file, .{ .string = "" });
+        try code.print(arena, "\"{s}\",", .{file});
+    }
+    try code.appendSlice(arena, "}}; text(tostring(ok)); for _, item in ipairs(items) do text(item.message) end");
+    const got = try run_case(arena, tree, code.items, "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    const answer = got.text[0..(std.mem.find(u8, got.text, "\n\n") orelse got.text.len)];
+    try testing.expectEqualStrings("false\nunit 1\nunit 2\nunit 3\nunit 4\nunit 5\nunit 6\nunit 7\nunit 8\nunit 9", answer);
+}
+
+test "codemode check: TypeScript does not search a package's executable folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"pkg/tsconfig.json":"{}", "pkg/src/a.ts":"const v = 1;\n",
+        \\ "pkg/node_modules/.bin/tsc":"#!/bin/sh\nexit 1\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\local ok, report, items = check{paths={"pkg/src/a.ts"},expect="any"}
+        \\text(tostring(ok)); text(report); text(#items)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try testing.expect(std.mem.startsWith(u8, got.text, "true\nno check for: pkg/src/a.ts (Settings → Code checks, "));
+    try testing.expect(std.mem.find(u8, got.text, "/home/.ymir/checks.json)\n0") != null);
 }
 
 test "codemode check: the fake provider gets a TypeScript error and a clean report" {
@@ -305,8 +447,10 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
         \\false
         \\typescript pkg: 1 errors, 0 warnings, 0 other (exit 2, <seconds> s)
         \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
-        \\1
-    );
+        \\
+        \\Source at the failures:
+        \\pkg/src/a.ts:1-2
+    ++ "\n     1\tlet value: string;\n     2\tvalue = 1;\n1");
     try tree.put(arena, "pkg/src/a.ts", .{ .string = "const value: string = 'ok';\n" });
     const clean = try run_case(arena, tree, code, path_env);
     try testing.expect(!clean.is_error);
@@ -315,6 +459,81 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
         \\typescript pkg: no problems (<seconds> s)
         \\0
     );
+}
+
+test "codemode check E27-E29: unanswered LSP files do not pass the check" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fake_lsp = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        @import("test_options").fake_lsp,
+        arena,
+    );
+    const fake_arg = std.json.fmt(fake_lsp, .{});
+    const language_file = try arena.print(
+        \\[{{"id":"early","extensions":[".early"],"lsp":{{"command":[{f},"invalid-mode"]}}}},
+        \\ {{"id":"late","extensions":[".late"],"lsp":{{"command":[{f},"end_on_open"]}}}},
+        \\ {{"id":"clean","extensions":[".fk"],"lsp":{{"command":[{f},"serve"]}}}}]
+    , .{ fake_arg, fake_arg, fake_arg });
+    const options: FixtureConfig = .{
+        .path_env = "/usr/bin:/bin:/usr/sbin:/sbin",
+        .language_files = &.{language_file},
+    };
+    var tree: std.json.ObjectMap = .empty;
+    try tree.put(arena, "first.early", .{ .string = "first\n" });
+    try tree.put(arena, "second.late", .{ .string = "second\n" });
+    for (1..11) |number| {
+        const path = try arena.print("{d}/clean.fk", .{number});
+        try tree.put(arena, path, .{ .string = "clean\n" });
+    }
+    const cases = [_]struct { path: []const u8, diagnostic: []const u8 }{
+        .{ .path = "first.early", .diagnostic = "lsp early: no diagnostics of first.early " ++
+            "(early did not start: the server ended; not a clean result)" },
+        .{ .path = "second.late", .diagnostic = "lsp late: no diagnostics of second.late " ++
+            "(the server ended; not a clean result)" },
+    };
+    for (cases) |case| {
+        const code = try arena.print(
+            "local ok, report = check{{paths={{'{s}'}}}}\ntext(tostring(ok)); text(report)",
+            .{case.path},
+        );
+        const got = try run_configured_case(arena, tree, code, options);
+        try testing.expectEqualStrings(case.diagnostic, try check_rows(got, false));
+    }
+    for ([_]u32{ 8, 9, 10 }) |count| {
+        var code: std.ArrayList(u8) = .empty;
+        try code.appendSlice(arena, "local ok, report = check{paths={'1/clean.fk'");
+        for (2..count + 1) |number| try code.print(arena, ",'{d}/clean.fk'", .{number});
+        try code.appendSlice(arena, "}}\ntext(tostring(ok)); text(report)");
+        const got = try run_configured_case(arena, tree, code.items, options);
+        var rows = std.mem.splitScalar(u8, try check_rows(got, count == 8), '\n');
+        for (1..9) |number| {
+            const expected = try arena.print("lsp clean: no problems in {d}/clean.fk (push, <seconds> s)", .{number});
+            try expect_check_report(rows.next() orelse return error.MissingDiagnostic, expected);
+        }
+        if (count > 8) {
+            const expected = try arena.print(
+                "lsp: {d} more {s} not asked (8 at most, or the call stopped; not a clean result)",
+                .{ count - 8, if (count == 9) "file" else "files" },
+            );
+            try testing.expectEqualStrings(expected, rows.next() orelse return error.MissingDiagnostic);
+        }
+        try testing.expectEqual(null, rows.next());
+    }
+}
+
+fn check_rows(got: Got, passed: bool) ![]const u8 {
+    try testing.expect(!got.is_error);
+    const flag, const report = std.mem.cutScalar(u8, got.text, '\n') orelse
+        return error.NoToolResult;
+    try testing.expectEqualStrings(if (passed) "true" else "false", flag);
+    const start = std.mem.find(u8, report, "\nlsp ") orelse return error.MissingDiagnostic;
+    const rows = report[start + 1 ..];
+    const end = std.mem.find(u8, rows, "\n\n[outcome]") orelse
+        std.mem.find(u8, rows, "\n\ntrace[") orelse rows.len;
+    return rows[0..end];
 }
 
 // Wall-clock time is the only variable in the reference report.
@@ -329,8 +548,9 @@ fn expect_check_report(actual: []const u8, expected: []const u8) !void {
         return error.MissingDuration;
     _ = try std.fmt.parseInt(u32, whole, 10);
     try testing.expect(fraction.len == 1 and std.ascii.isDigit(fraction[0]));
-    const end = rest[0..(std.mem.find(u8, rest, "\n\n") orelse rest.len)];
-    try testing.expectEqualStrings(suffix[" s)".len..], end);
+    const annotations = std.mem.find(u8, rest, "\n\n[outcome]") orelse
+        std.mem.find(u8, rest, "\n\ntrace[") orelse rest.len;
+    try testing.expectEqualStrings(suffix[" s)".len..], rest[0..annotations]);
 }
 
 fn window(text: []const u8, at: usize) []const u8 {

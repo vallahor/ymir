@@ -2,6 +2,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Finder = @import("../scout/finder.zig");
+const Gate = @import("../runner/agent.zig").Gate;
 const line_finder = @import("../scout/line_finder.zig");
 const DIAGNOSTICS_MAX = 60;
 const RAW_LINES_MAX = 30;
@@ -50,6 +51,7 @@ pub const Unit = struct {
     single: bool,
     io: std.Io,
     finder: ?Finder,
+    gate: Gate,
 };
 
 pub fn unit(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: Unit) Allocator.Error!void {
@@ -116,7 +118,10 @@ fn write_line(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: 
                 try writer.print(arena, " [in {t} {s}]", .{ definition.kind, definition.name });
             }
         }
-        if (state.missing.len == 0) state.missing = undeclared_name(diagnostic.message);
+        if (state.missing.len == 0) {
+            const missing = undeclared_name(diagnostic.message);
+            if (missing.len > 0) state.missing = try arena.dupe(u8, missing);
+        }
     }
     try writer.print(arena, " {t}: {s}\n", .{ diagnostic.severity, diagnostic.message });
 }
@@ -125,7 +130,13 @@ fn enclosing(arena: Allocator, state: *State, job: Unit, file: []const u8, line:
     if (state.definitions.get(file)) |definitions| return Finder.enclosing(definitions, line);
     // Do not read files outside the workspace on the checker's say-so.
     if (std.fs.path.isAbsolute(rel(file, job.cwd))) return null;
-    const data = std.Io.Dir.cwd().readFileAlloc(job.io, file, arena, .limited(SOURCE_BYTES_MAX)) catch |err| switch (err) {
+    const real = @import("../platform/paths.zig").real_path(arena, job.io, file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (std.fs.path.isAbsolute(rel(real, job.cwd))) return null;
+    if (try read_refusal(arena, job.gate, real) != null) return null;
+    const data = std.Io.Dir.cwd().readFileAlloc(job.io, real, arena, .limited(SOURCE_BYTES_MAX)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -136,6 +147,16 @@ fn enclosing(arena: Allocator, state: *State, job: Unit, file: []const u8, line:
         &.{};
     try state.definitions.put(arena, file, definitions);
     return Finder.enclosing(definitions, line);
+}
+
+pub fn read_refusal(arena: Allocator, gate: Gate, path: []const u8) Allocator.Error!?[]const u8 {
+    if (gate.check_fn == null) return null;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
+    return switch (gate.check(.{ .id = "check", .name = "read", .args = args })) {
+        .allow => null,
+        .deny => |why| try arena.dupe(u8, why),
+        .ask => "the check needs approval to read this path",
+    };
 }
 
 fn parse_line(line: []const u8) ?Diagnostic {

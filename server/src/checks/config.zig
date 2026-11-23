@@ -15,6 +15,9 @@ pub const Checker = struct {
     include: std.ArrayList([]const u8) = .empty,
     markers: []const []const u8 = &.{},
     run: []const []const u8 = &.{},
+    format: []const []const u8 = &.{},
+    format_stdin: bool = false,
+    format_on: bool = false,
     per: Per = .dir,
     available: ?bool = null,
 
@@ -89,7 +92,10 @@ fn apply(arena: Allocator, checker: *Checker, value: Value) Allocator.Error!void
         try checker.include.appendSlice(arena, try strings(arena, include));
     }
     if (value.object.get("markers")) |markers| checker.markers = try strings(arena, markers);
-    if (value.object.get("run")) |run| checker.run = try strings(arena, run);
+    if (member(value, "run") == .array) checker.run = try strings(arena, member(value, "run"));
+    if (member(value, "format") == .array) checker.format = try strings(arena, member(value, "format"));
+    if (member(value, "format_stdin") == .bool) checker.format_stdin = member(value, "format_stdin").bool;
+    if (member(value, "format_on") == .bool) checker.format_on = member(value, "format_on").bool;
     checker.per = std.meta.stringToEnum(Per, field(value, "per")) orelse checker.per;
 }
 

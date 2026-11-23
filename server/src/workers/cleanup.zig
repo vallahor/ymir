@@ -305,6 +305,21 @@ pub const Cleaner = struct {
         return false;
     }
 
+    pub fn reserves(cleaner: *const Cleaner, index: u32) bool {
+        for (cleaner.jobs) |job| if (job.used and job.index == index) return true;
+        return false;
+    }
+
+    /// Check artifacts too: an orphan or a second run can name the same tree or branch.
+    pub fn reserves_artifacts(cleaner: *const Cleaner, path: []const u8, branch: []const u8) bool {
+        for (cleaner.jobs) |job| {
+            if (!job.used) continue;
+            if (path.len != 0 and std.mem.eql(u8, job.path, path)) return true;
+            if (branch.len != 0 and std.mem.eql(u8, job.branch, branch)) return true;
+        }
+        return false;
+    }
+
     pub fn owns(cleaner: *const Cleaner, token: Token) bool {
         return token >= cleaner.token_base and token < cleaner.token_base + CLEAN_MAX;
     }
@@ -322,10 +337,7 @@ pub const Cleaner = struct {
                 .none, .done, .deleted => continue,
             }
             const index: u32 = @intCast(i);
-            const checking = for (cleaner.jobs) |job| {
-                if (job.used and job.index == index) break true;
-            } else false;
-            if (checking) continue;
+            if (cleaner.reserves(index)) continue;
             const slot = for (cleaner.jobs, 0..) |job, s| {
                 if (!job.used) break s;
             } else return;

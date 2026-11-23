@@ -572,7 +572,10 @@ pub fn run(
         init.environ_map,
         trust_folder(worker_run != null, root, launch),
     );
-    const user_checks = try layout.file(arena, os, "checks.json");
+    const user_checks = if (init.environ_map.get("YMIR_CHECKS_FILE")) |file|
+        if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
+    else
+        try layout.file(arena, os, "checks.json");
     const loads = try tree_loads(arena, io, user_checks, root, launch, workspace_trust);
 
     var system_clock: SystemClock = .init(io);
@@ -783,6 +786,7 @@ pub fn run(
     checks_with_parsers.parsers = try test_parsers_of(arena, io, &loaded.stack, folders.home);
     checks_with_parsers.io = io;
     checks_with_parsers.files = loads.checks_files;
+    checks_with_parsers.launch = launch;
     session_tools.harness.checks = checks_with_parsers;
     session_tools.harness.context.grep_column = std.meta.stringToEnum(
         EnvSwitch,
@@ -7297,7 +7301,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "repo/.git", "repo/sub", "state" }) |folder|
+    for ([_][]const u8{ "repo/.git", "repo/sub", "repo/.ymir", "state" }) |folder|
         try tmp.dir.createDirPath(testing.io, folder);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/AGENTS.md", .data = "REPO-RULES-926" });
     try tmp.dir.writeFile(
@@ -7313,6 +7317,10 @@ test "runner process: an untrusted tree loads no instructions, project checks or
     const launch = try std.fs.path.join(arena, &.{ root, "sub" });
     const store_path = try std.fs.path.join(arena, &.{ base, "state", trust.STORE_FILE });
     const user_checks = try std.fs.path.join(arena, &.{ base, "state", "checks.json" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.ymir/checks.json",
+        .data = "{runners:[{id:'tests',run:['./test.sh','{args}'],format:'odin'}]}",
+    });
 
     const untrusted = try tree_loads(
         arena,
@@ -7337,6 +7345,8 @@ test "runner process: an untrusted tree loads no instructions, project checks or
     try testing.expectEqual(@as(usize, 1), untrusted.checks_files.len);
     try testing.expectEqualStrings(user_checks, untrusted.checks_files[0]);
     try testing.expect(!untrusted.notes);
+    const hidden = try checks_config.load(arena, testing.io, untrusted.checks_files);
+    try testing.expect(hidden.config.runner("tests") == null);
 
     _ = try trust.trust(arena, testing.io, store_path, launch, 1);
     const trusted = try tree_loads(
@@ -7363,6 +7373,10 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         trusted.checks_files[1],
     );
     try testing.expect(trusted.notes);
+    const visible = try checks_config.load(arena, testing.io, trusted.checks_files);
+    const runner = visible.config.runner("tests") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("./test.sh", runner.run[0]);
+    try testing.expectEqualStrings("odin", runner.format);
 
     // A worker's linked worktree is its own root, which the store never saw: the worker takes
     // its project's trust; another session in that worktree does not.

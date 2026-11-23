@@ -24,6 +24,7 @@ const Child = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
 const pin_module = @import("../workers/pin.zig");
 const cleanup_module = @import("../workers/cleanup.zig");
+const housekeeping = @import("../workers/housekeeping.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const limit_module = @import("../workers/limit.zig");
@@ -100,6 +101,7 @@ pub const Project = struct {
     scheduler: Scheduler = undefined,
     prep: Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
+    delete_job: ?housekeeping.Job = null,
     heads: risk_review.HeadReads = undefined,
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
@@ -309,6 +311,7 @@ fn close(h: *Host, project: *Project) void {
     if (h.bell) |*bell| db_module.bell_drop(project.db, bell.port()) catch |err| {
         std.log.warn("workers: the host bell row was not removed: {t}", .{err});
     };
+    if (project.delete_job) |*job| job.memory.deinit();
     project.scheduler.deinit();
     if (project.plugins_open) project.plugins.deinit();
     project.prep.deinit();
@@ -325,7 +328,10 @@ fn own_pid() i64 {
 /// Answers the open requests and wakes the runs whose mail came. A request may decide a
 /// cleanup: the trees are checked again at once.
 fn serve(project: *Project) void {
-    const served = requests.serve(&project.scheduler) catch |err| none: {
+    const served = requests.serve_with(&project.scheduler, .{
+        .context = project,
+        .begin = begin_delete,
+    }) catch |err| none: {
         std.log.warn("workers: the requests were not served: {t}", .{err});
         break :none 0;
     };
@@ -335,7 +341,79 @@ fn serve(project: *Project) void {
     );
     risk_review.step(&project.scheduler, &project.heads);
     if (served > 0) project.cleaner.kick();
-    project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
+    // The delete will check any existing reservation at completion. Do not start more.
+    if (project.delete_job == null and !project.h.stopping) {
+        project.cleaner.sweep(&project.scheduler, project.scheduler.clock.wall_ms());
+    }
+}
+
+fn begin_delete(
+    context: *anyopaque,
+    _: std.mem.Allocator,
+    mail: db_module.Mail,
+    args: housekeeping.Delete,
+) Scheduler.Error!?requests.Reply {
+    const project: *Project = @ptrCast(@alignCast(context));
+    const h = project.h;
+    if (project.delete_job != null or h.stopping) {
+        return .{ .ok = false, .@"error" = housekeeping.BUSY };
+    }
+    var memory: std.heap.ArenaAllocator = .init(h.gpa);
+    errdefer memory.deinit();
+    const arena = memory.allocator();
+    const sender = try arena.dupe(u8, mail.sender);
+    const request = try args.clone(arena);
+    project.delete_job = .{
+        .memory = memory,
+        .io = h.io,
+        .root = h.projects.items[project.index].root,
+        .sender = sender,
+        .call = mail.id,
+        .request = request,
+        .now = project.scheduler.clock.wall_ms(),
+    };
+    h.pool.submit(.{
+        .run = housekeeping.Job.collect,
+        .context = &project.delete_job.?,
+        .token = host.token(.worker_delete, project.index, 0, 0),
+    }) catch |err| switch (err) {
+        error.QueueFull, error.Stopping => {
+            project.delete_job.?.memory.deinit();
+            project.delete_job = null;
+            return .{ .ok = false, .@"error" = housekeeping.BUSY };
+        },
+    };
+    return null;
+}
+
+/// A completed selection still owns the delete slot while the loop checks and applies it.
+pub fn delete_ready(h: *Host, index: u32) void {
+    if (index >= h.workers.len) return;
+    const project = &h.workers[index];
+    if (!project.open) return;
+    const job = if (project.delete_job) |*job| job else return;
+    defer {
+        job.memory.deinit();
+        project.delete_job = null;
+        project.cleaner.kick();
+    }
+    const arena = job.memory.allocator();
+    const reply: requests.Reply = if (h.stopping)
+        .{ .ok = false, .@"error" = housekeeping.BUSY }
+    else reply: {
+        const result = job.finish(&project.scheduler, &project.cleaner);
+        break :reply .{ .ok = !result.failed, .housekeep = .{
+            .text = result.text,
+            .details_json = result.details_json,
+        } };
+    };
+    requests.answer(&project.scheduler, arena, job.sender, job.call, reply) catch |err| {
+        std.log.warn("workers: the delete reply was not written: {t}", .{err});
+        requests.answer(&project.scheduler, arena, job.sender, job.call, .{
+            .ok = false,
+            .@"error" = housekeeping.ENCODE_FAILED,
+        }) catch |fallback| std.log.warn("workers: the delete refusal was not written: {t}", .{fallback});
+    };
 }
 
 /// The bell rang: drain the rings, then read the rows of every open project.
@@ -1083,4 +1161,384 @@ fn last_exit_line(stderr: []const u8) []const u8 {
 
 fn clip(text: []const u8) []const u8 {
     return text[0..@min(text.len, ERROR_MAX)];
+}
+
+const testing = std.testing;
+const DeleteReceiver = struct {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Coordination = @import("../runner/coordination.zig");
+    const catalog = @import("../codemode/catalog.zig");
+    const codemode = @import("../codemode/codemode.zig");
+    const work = @import("work.zig");
+    const BELL_TOKEN = host.token(.bell, 0, 0, 0);
+    const POOL_TOKEN = host.token(.pool_signal, 0, 0, 0);
+    const ARGS = "{action='delete', id='yw_delete', discard=true}";
+    const Answer = struct { text: []const u8, failed: bool };
+
+    clock: @import("../clock.zig").FakeClock = .{},
+    project: [1]Project = .{.{}},
+    h: Host = undefined,
+    loop: host.Loop = undefined,
+    pool: host.Pool = undefined,
+    runner: Coordination = undefined,
+    bell_ready: bool = false,
+    pool_ready: bool = false,
+
+    fn no_start(_: *anyopaque, _: host.StartRequest) ?host.Started {
+        return null;
+    }
+
+    fn init(fixture: *DeleteReceiver, arena: std.mem.Allocator, root: []const u8, cwd: []const u8) !void {
+        fixture.loop = try host.Loop.init(gpa, io, fixture.clock.clock(), .{});
+        errdefer fixture.loop.deinit();
+        fixture.pool = try host.Pool.init(gpa, io, &fixture.loop, POOL_TOKEN, .{
+            .threads = 1,
+            .jobs_max = 4,
+        });
+        fixture.h = .{
+            .gpa = gpa,
+            .io = io,
+            .loop = &fixture.loop,
+            .pool = &fixture.pool,
+            .config = .{
+                .listen_dir = "",
+                .starter = .{ .context = fixture, .vtable = &.{ .start = no_start } },
+                .build = "",
+                .clock = fixture.clock.clock(),
+            },
+            .workers = &fixture.project,
+            .out = .init(gpa),
+            .arena = .init(gpa),
+        };
+        errdefer fixture.close_host();
+        try fixture.h.projects.append(gpa, .{ .root = root, .id = "fixture" });
+        start(&fixture.h);
+        try testing.expect(open(&fixture.h, 0, true));
+        const path = try paths.project_file(arena, .native, root, .project_db);
+        try fixture.runner.open(gpa, io, fixture.clock.clock(), .{
+            .project_db = try arena.dupeSentinel(u8, path, 0),
+            .planner_db = ":memory:",
+            .root = root,
+            .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = cwd },
+            .reply_timeout_ms = 15_000,
+        });
+    }
+
+    fn close_host(fixture: *DeleteReceiver) void {
+        fixture.pool.deinit();
+        stop(&fixture.h);
+        fixture.h.projects.deinit(gpa);
+        fixture.h.out.deinit();
+        fixture.h.arena.deinit();
+    }
+
+    fn deinit(fixture: *DeleteReceiver) void {
+        fixture.runner.deinit();
+        fixture.close_host();
+        fixture.loop.deinit();
+    }
+
+    fn no_tools(_: *anyopaque) []const catalog.Tool {
+        return &.{};
+    }
+
+    fn no_call(_: *anyopaque, _: []const u8, _: []const u8, _: bool, _: *const std.atomic.Value(bool)) catalog.StartError!catalog.CallId {
+        return error.UnknownTool;
+    }
+
+    fn no_wait(_: *anyopaque, _: catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!catalog.Result {
+        unreachable;
+    }
+
+    // Capture the Lua return or the caught error, without a codemode report heading.
+    fn tool_call(runner: *Coordination, arena: std.mem.Allocator, input: []const u8) !Answer {
+        const stop_flag: std.atomic.Value(bool) = .init(false);
+        const script = try arena.print("local args = {s}; local ok, result = pcall(tools.worker, args); " ++
+            "if ok and not args.action then " ++
+            "assert(type(result) == 'table' and result.id == args.id and result.state == 'done'); " ++
+            "result = result.text end; return (ok and 'ok:' or 'error:') .. result", .{input});
+        const result = try codemode.run(gpa, arena, .{
+            .context = runner,
+            .vtable = &.{ .list = no_tools, .start = no_call, .wait = no_wait },
+        }, script, .{ .stop = &stop_flag, .coordination = runner.helpers() });
+        if (result.failed) return error.ScriptFailed;
+        if (std.mem.cutPrefix(u8, result.text, "ok:")) |value| return .{ .text = value, .failed = false };
+        if (std.mem.cutPrefix(u8, result.text, "error:")) |value| return .{ .text = value, .failed = true };
+        return error.NoToolResult;
+    }
+
+    fn receive(
+        fixture: *DeleteReceiver,
+        arena: std.mem.Allocator,
+        input: []const u8,
+        finish_delete: bool,
+    ) !Answer {
+        var call = try io.concurrent(tool_call, .{ &fixture.runner, arena, input });
+        errdefer if (call.cancel(io)) |_| {} else |err| {
+            std.log.warn("worker delete fixture: call did not finish: {t}", .{err});
+        };
+        try fixture.event(BELL_TOKEN);
+        on_bell(&fixture.h);
+        if (finish_delete) try fixture.finish_job();
+        return call.await(io);
+    }
+
+    fn finish_job(fixture: *DeleteReceiver) !void {
+        try fixture.event(POOL_TOKEN);
+        work.on_pool(&fixture.h);
+        try testing.expect(fixture.project[0].delete_job == null);
+    }
+
+    fn event(fixture: *DeleteReceiver, wanted: host.Token) !void {
+        const ready = if (wanted == POOL_TOKEN) &fixture.pool_ready else &fixture.bell_ready;
+        var events: [8]host.Loop.Event = undefined;
+        for (0..8) |_| {
+            if (ready.*) {
+                ready.* = false;
+                return;
+            }
+            const batch = try fixture.loop.wait(&events, 5 * std.time.ns_per_s);
+            if (batch.len == 0) return error.FixtureTimeout;
+            for (batch) |entry| switch (entry.token) {
+                POOL_TOKEN => fixture.pool_ready = true,
+                BELL_TOKEN => fixture.bell_ready = true,
+                else => {},
+            };
+        }
+        return error.FixtureTimeout;
+    }
+
+    fn seed(fixture: *DeleteReceiver, id: []const u8, tree: []const u8, branch: []const u8, cleanup: run_module.Cleanup) !void {
+        try db_module.run_put(fixture.project[0].db, gpa, &.{
+            .id = id,
+            .parent = "sup:s_1",
+            .state = .done,
+            .wt_path = tree,
+            .wt_branch = branch,
+            .wt_base = "main",
+            .cleanup = cleanup,
+        }, "s_1", null);
+    }
+
+    fn outcome(answer: Answer, expected: []const u8, failed: bool) !void {
+        try testing.expectEqualStrings(expected, answer.text);
+        try testing.expectEqual(failed, answer.failed);
+    }
+
+    fn git_line(arena: std.mem.Allocator, root: []const u8, argv: []const []const u8) ![]const u8 {
+        return std.mem.trimEnd(u8, (try risk_review.git(arena, io, root, argv)) orelse
+            return error.GitFailed, "\r\n");
+    }
+
+    fn row(arena: std.mem.Allocator, tree: []const u8, head: []const u8, tail: []const u8) ![]const u8 {
+        return arena.print("yw_delete · done · branch ymir/w unmerged (ahead 2 of main)" ++
+            " · worktree {s} [source] · head {s}{s}", .{ tree, head[0..12], tail });
+    }
+
+    fn expect_run(fixture: *DeleteReceiver, id: []const u8, cleanup: []const u8, tree: []const u8, branch: []const u8) !void {
+        var query = try fixture.project[0].db.prepare("SELECT json_extract(data,'$.cleanup'), " ++
+            "json_extract(data,'$.wt_path'),json_extract(data,'$.wt_branch') FROM run WHERE id=?1");
+        defer query.finalize();
+        try query.bind_text(1, id);
+        try testing.expect(try query.step());
+        try testing.expectEqualStrings(cleanup, query.column_text(0));
+        try testing.expectEqualStrings(tree, query.column_text(1));
+        try testing.expectEqualStrings(branch, query.column_text(2));
+    }
+};
+
+const HeldCleanup = struct {
+    job: ?host.Pool.Job = null,
+
+    fn submit(context: *anyopaque, job: host.Pool.Job) error{ QueueFull, Stopping }!void {
+        const held: *HeldCleanup = @ptrCast(@alignCast(context));
+        if (held.job != null) return error.QueueFull;
+        held.job = job;
+    }
+};
+
+test "worker delete receiver: live delete and cleanup reservations, both caller and project folders" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    const head = try DeleteReceiver.git_line(arena, tree, &.{ "rev-parse", "HEAD" });
+    var fixture: DeleteReceiver = .{};
+    try fixture.init(arena, root, tree);
+    defer fixture.deinit();
+    try fixture.seed("yw_delete", tree, "ymir/w", .waiting);
+    _ = try fixture.project[0].scheduler.recover();
+    var held: HeldCleanup = .{};
+    fixture.project[0].cleaner.executor = .{ .context = &held, .submit_fn = HeldCleanup.submit };
+
+    // Start one delete and leave its completion in the pool. A second call may not
+    // displace it, and a due cleanup sweep must not submit while it is held.
+    const first = try requests.send(fixture.project[0].db, arena, "sup:s_1", .{
+        .kind = .housekeep,
+        .housekeep = .{ .cwd = tree, .args = .{ .id = "yw_delete", .discard = true } },
+    }, 0);
+    fixture.project[0].cleaner.kick();
+    serve(&fixture.project[0]);
+    try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
+    try testing.expect(held.job == null);
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, false), "another delete is at work; retry in a moment", true);
+    try testing.expectEqual(first, fixture.project[0].delete_job.?.call);
+    try testing.expect(held.job == null);
+    try fixture.finish_job();
+    const reply = (try db_module.reply_take(fixture.project[0].db, arena, first)) orelse
+        return error.NoFirstReply;
+    try testing.expect((try requests.parse_reply(arena, reply.text)).ok);
+
+    const caller_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: your own folder is in its worktree");
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{caller_refusal}), false);
+    try testing.expect(held.job == null);
+
+    // A real cleaner submission owns a slot and the tree, even before its executor runs it.
+    serve(&fixture.project[0]);
+    try testing.expect(held.job != null);
+    fixture.runner.coordinator.caller.cwd = root;
+    const cleanup_refusal = try DeleteReceiver.row(arena, tree, head, " · cleanup waiting · 0 min · \"two\" → refused: a cleanup check is at work on it; retry in a moment");
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{cleanup_refusal}), false);
+    try fixture.expect_run("yw_delete", "waiting", tree, "ymir/w");
+    try std.Io.Dir.cwd().access(io, tree, .{});
+    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+
+    // A project can have its scheduler folder inside a linked checkout. The runner is
+    // outside that tree; only the independent host guard protects the project folder.
+    var inside_fixture: DeleteReceiver = .{};
+    try inside_fixture.init(arena, tree, root);
+    defer inside_fixture.deinit();
+    try inside_fixture.seed("yw_delete", tree, "ymir/w", .none);
+    const host_refusal = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → refused: the running Ymir's folder is in its worktree");
+    try DeleteReceiver.outcome(try inside_fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{host_refusal}), false);
+    try inside_fixture.expect_run("yw_delete", "", tree, "ymir/w");
+    try std.Io.Dir.cwd().access(io, tree, .{});
+    // Finish the retained cleaner job before freeing its slot; the dirty tree still stays.
+    const job = held.job.?;
+    job.run(job.context);
+    cleaned(&fixture.h, 0, job.token);
+}
+
+test "worker delete receiver: database failure, reply failure and a committed delete" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    const head = try DeleteReceiver.git_line(arena, tree, &.{ "rev-parse", "HEAD" });
+    var fixture: DeleteReceiver = .{};
+    try fixture.init(arena, root, root);
+    defer fixture.deinit();
+    try fixture.seed("yw_delete", tree, "ymir/w", .none);
+
+    // Keep the request connection open but give the pool read a root without a DB.
+    fixture.h.projects.items[0].root = tree;
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), "the delete could not look at the runs (the workers' database does not open)", true);
+    fixture.h.projects.items[0].root = root;
+    try fixture.expect_run("yw_delete", "", tree, "ymir/w");
+    try std.Io.Dir.cwd().access(io, tree, .{});
+
+    // Reject only the result payload. The plain failure must still reach the caller.
+    const db = fixture.project[0].db;
+    try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON mail " ++
+        "WHEN NEW.sender='host' AND json_type(NEW.text,'$.housekeep')='object' " ++
+        "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true}", true), "the delete's answer could not be written", true);
+    try db.exec("DROP TRIGGER reject_delete_answer");
+    const dry_row = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → delete");
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true, expect=1}", true), try arena.print("dry run: 1 would go.\n{s}", .{dry_row}), false);
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', discard=true, expect=2}", true), try arena.print("expect=2, but 1 would go: nothing deleted.\n{s}", .{dry_row}), true);
+    try fixture.expect_run("yw_delete", "", tree, "ymir/w");
+    try std.Io.Dir.cwd().access(io, tree, .{});
+
+    const tail = try arena.print(" · 0 min · \"two\" → deleted: worktree {s} removed; branch ymir/w deleted at {s}", .{ tree, head });
+    const row = try DeleteReceiver.row(arena, tree, head, tail);
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("1 deleted.\n{s}", .{row}), false);
+    try fixture.expect_run("yw_delete", "deleted", "", "");
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
+    try testing.expectEqual(null, try risk_review.git(arena, io, root, &.{ "show-ref", "--verify", "refs/heads/ymir/w" }));
+}
+
+test "worker delete receiver: git refuses the worktree or branch; status keeps the deletion reason" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    const head = try DeleteReceiver.git_line(arena, tree, &.{ "rev-parse", "HEAD" });
+    var fixture: DeleteReceiver = .{};
+    try fixture.init(arena, root, root);
+    defer fixture.deinit();
+    try fixture.seed("yw_delete", tree, "ymir/w", .none);
+    try fixture.seed("yw_missing", "", "ymir/missing", .none);
+
+    // With no worktree, a failed ref deletion still records the reason and keeps the ref.
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "branch", "ymir/branch-only", "main" });
+    const branch_head = try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" });
+    try fixture.seed("yw_branch", "", "ymir/branch-only", .none);
+    const branch_prefix = try arena.print(
+        "0 deleted.\nyw_branch · done · branch ymir/branch-only merged (ahead 0 of main)" ++
+            " · head {s} · 0 min · \"init\" → refused: ",
+        .{branch_head[0..12]},
+    );
+    const delete_branch = "{action='delete', id='yw_branch', discard=true}";
+    const other_tree = try std.fs.path.join(arena, &.{ root, "branch-tree" });
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "add", other_tree, "ymir/branch-only" });
+    try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), try arena.print("{s}its branch is checked out in {s}", .{ branch_prefix, other_tree }), false);
+    try fixture.expect_run("yw_branch", "", "", "ymir/branch-only");
+    try std.Io.Dir.cwd().access(io, other_tree, .{});
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "remove", other_tree });
+
+    const lock = "repo/.git/refs/heads/ymir/branch-only.lock";
+    try tmp.dir.writeFile(io, .{ .sub_path = lock, .data = "" });
+    const branch_refusal = try arena.print(
+        "{s}the branch ymir/branch-only could not be deleted (it moved from {s}?)",
+        .{ branch_prefix, branch_head },
+    );
+    try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
+    try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
+    try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · done\n" ++
+        "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
+    try tmp.dir.deleteFile(io, lock);
+
+    // A locked checkout requires two --force flags. A discard never supplies the second.
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "lock", tree });
+    const refusal = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: git could not remove the worktree {s}", .{tree}));
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{refusal}), false);
+    try fixture.expect_run("yw_delete", "", tree, "ymir/w");
+    try std.Io.Dir.cwd().access(io, tree, .{});
+    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "unlock", tree });
+
+    // The ref is readable at selection and recheck, but Git cannot lock it to delete it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/refs/heads/ymir/w.lock", .data = "" });
+    const partial = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: worktree {s} removed; " ++
+        "the branch ymir/w could not be deleted (it moved from {s}?)", .{ tree, head }));
+    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), try arena.print("0 deleted.\n{s}", .{partial}), false);
+    try fixture.expect_run("yw_delete", "deleted", "", "ymir/w");
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, tree, .{}));
+    try testing.expectEqualStrings(head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/w" }));
+    try tmp.dir.deleteFile(io, "repo/.git/refs/heads/ymir/w.lock");
+
+    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
+    try fixture.expect_run("yw_missing", "deleted", "", "");
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · done\n" ++
+        "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
 }

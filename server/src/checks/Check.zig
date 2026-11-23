@@ -12,6 +12,8 @@ const seam = @import("../runner/agent.zig");
 const catalog = @import("../codemode/catalog.zig");
 const report = @import("report.zig");
 const config = @import("config.zig");
+const formatting = @import("format.zig");
+const context = @import("context.zig");
 
 pub const TOOL: catalog.Tool = .{
     .name = "check",
@@ -27,8 +29,11 @@ pub const TOOL: catalog.Tool = .{
 const TIMEOUT_NS = 300 * std.time.ns_per_s;
 const OUTPUT_BYTES_MAX = 1024 * 1024;
 const PATHS_MAX = 2048;
+const UNITS_AT_ONCE = 8;
 const DIR_ENTRIES_MAX = 8192;
 const LSP_FILES_MAX = 8;
+const LSP_WAIT_NS = 60 * std.time.ns_per_s;
+const LSP_NOT_CLEAN = "; not a clean result)";
 const SKIP_DIRS = std.StaticStringMap(void).initComptime(.{
     .{"vendor"}, .{"build"}, .{"node_modules"}, .{"dist"},  .{"target"},
     .{".git"},   .{".ymir"}, .{"__pycache__"},  .{".venv"},
@@ -42,7 +47,7 @@ path_env: []const u8,
 guard: guard_module.Guard,
 profile: ?*const @import("../sandbox/profile.zig"),
 gate: seam.Gate,
-files: []const []const u8,
+checks: *const @import("../codemode/checks_config.zig").Config,
 lsp_tool: *lsp.LspTool,
 
 const Unit = struct {
@@ -98,15 +103,36 @@ pub fn call(
         false,
         structured,
     );
-    const checkers = try config.load(arena, check.io, check.lsp_tool.table, check.files);
+    const checkers = try config.load(arena, check.io, check.lsp_tool.table, check.checks.files);
     var units: std.ArrayList(Unit) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
+    var writer: std.ArrayList(u8) = .empty;
+    var formatted: std.StringHashMapUnmanaged(void) = .empty;
     for (paths.items) |path| {
         const absolute = try std.fs.path.resolveAlloc(arena, &.{ cwd, path });
         const file = try check.real(arena, absolute);
-        try check.select(arena, cwd, file, checkers, &units, &skipped);
+        if (try report.read_refusal(arena, check.gate, file)) |why| {
+            return result(arena, why, .failed, true, structured);
+        }
+        if (try check.select(arena, cwd, file, checkers, &units, &skipped)) |index| {
+            const checker = &checkers[index];
+            if (!checker.format_on or checker.format.len == 0) continue;
+            const seen = try formatted.getOrPut(arena, file);
+            if (seen.found_existing) continue;
+            switch (try check.format_file(arena, cwd, file, checker, began, stop)) {
+                .changed => |count| {
+                    if (count > 0) try writer.print(arena, "formatted {s} ({d} lines)\n", .{
+                        report.rel(file, cwd), count,
+                    });
+                },
+                .failed => |failure| {
+                    try writer.print(arena, "format {s}: {s}", .{ report.rel(file, cwd), failure.text });
+                    return result(arena, writer.items, failure.outcome, true, structured);
+                },
+            }
+        }
     }
-    return check.run_units(arena, cwd, checkers, units.items, if (explicit) skipped.items else &.{}, began, structured, stop);
+    return check.run_units(arena, cwd, checkers, units.items, if (explicit) skipped.items else &.{}, began, structured, stop, writer);
 }
 
 fn select(
@@ -117,7 +143,7 @@ fn select(
     checkers: []config.Checker,
     units: *std.ArrayList(Unit),
     skipped: *std.ArrayList([]const u8),
-) Failure!void {
+) Failure!?usize {
     const kind = check.file_kind(file);
     for (checkers, 0..) |*checker, i| {
         if (!checker.enabled or checker.run.len == 0 or checker.run[0].len == 0) continue;
@@ -144,9 +170,10 @@ fn select(
                 try add_unit(arena, units, @intCast(i), dir, root, if (kind == .directory) null else file);
             }
         } else try add_unit(arena, units, @intCast(i), dir, root, file);
-        if (kind != .directory) return;
+        if (kind != .directory) return if (kind == .file) i else null;
     }
     if (kind != .directory) try skipped.append(arena, file);
+    return null;
 }
 
 fn add_unit(
@@ -172,72 +199,130 @@ fn run_units(
     began: Io.Timestamp,
     structured: bool,
     stop: Stop,
+    prefix: std.ArrayList(u8),
 ) Failure!catalog.Result {
-    var writer: std.ArrayList(u8) = .empty;
+    var writer = prefix;
     var state: report.State = .{};
     var outcome: Outcome = .unknown;
-    var stop_launching = false;
-    for (units) |unit| {
-        const checker = checkers[unit.checker];
-        const argv = try config.fill(arena, checker.run, unit.files.items, unit.dir, unit.root);
-        if (argv.len == 0) continue;
-        const label = try arena.print("{s} {s}", .{ checker.id, report.rel(unit.dir, cwd) });
-        const left = remaining(check.io, began);
-        if (stop.load(.acquire)) outcome = .cancelled else if (left == 0) outcome = .timeout;
-        if (outcome == .cancelled or outcome == .timeout) stop_launching = true;
-        if (stop_launching) {
-            const why = switch (outcome) {
-                .cancelled => "was interrupted",
-                .timeout => "timed out",
-                else => "failed",
-            };
-            try report.not_ran(arena, &writer, label, argv, try arena.print(
-                "not started: an earlier check {s}",
-                .{why},
-            ), "");
-            state.bad = true;
-            continue;
-        }
-        if (try check.refusal(arena, argv, unit.root)) |why| {
-            try report.not_ran(arena, &writer, label, argv, why, "");
-            state.bad = true;
-            outcome = .failed;
-            stop_launching = true;
-            continue;
-        }
-        const start = Io.Timestamp.now(check.io, .awake);
-        const output = try check.exec(arena, argv, unit.root, left, stop);
-        const secs = @as(f64, @floatFromInt(start.untilNow(check.io, .awake).nanoseconds)) /
-            std.time.ns_per_s;
-        if (output.failure) |why| {
-            try report.not_ran(arena, &writer, label, argv, why, output.text);
-            state.bad = true;
-            outcome = output.outcome;
-            stop_launching = true;
-            continue;
-        }
-        try report.unit(arena, &writer, &state, .{
-            .label = label,
-            .id = checker.id,
+    var launched: usize = 0;
+    while (launched < units.len) {
+        const end = @min(launched + UNITS_AT_ONCE, units.len);
+        try check.run_batch(arena, .{
             .cwd = cwd,
-            .root = unit.root,
-            .argv = argv,
-            .text = output.text,
-            .code = output.code,
-            .seconds = secs,
+            .checkers = checkers,
+            .units = units[launched..end],
+            .began = began,
+            .stop = stop,
             .single = units.len == 1,
-            .io = check.io,
-            .finder = check.lsp_tool.client.options.fallback,
-        });
+        }, &writer, &state, &outcome);
+        launched = end;
     }
     try state.finish(arena, &writer);
-    if (outcome == .unknown) {
+    const completed = outcome == .unknown;
+    if (completed) {
         outcome = if (state.diagnostics > 0) .diagnostics else if (state.bad) .failed else if (units.len > 0) .clean else .unknown;
     }
-    const user_file = if (check.files.len > 0) check.files[0] else "~/.ymir/checks.json";
+    const user_file = if (check.checks.files.len > 0) check.checks.files[0] else "~/.ymir/checks.json";
     try report.skipped_files(arena, &writer, skipped, cwd, user_file);
-    if (!stop_launching) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
+    if (completed) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
+    if (state.bad) try context.append(arena, check.io, cwd, check.gate, &writer);
     return result(arena, std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace), outcome, state.bad, structured);
+}
+
+const Batch = struct {
+    cwd: []const u8,
+    checkers: []const config.Checker,
+    units: []const Unit,
+    began: Io.Timestamp,
+    stop: Stop,
+    single: bool,
+};
+
+const Job = struct {
+    argv: []const []const u8 = &.{},
+    label: []const u8 = "",
+    memory: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    future: ?Io.Future(Failure!TimedExecution) = null,
+    refusal: ?[]const u8 = null,
+};
+
+fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.ArrayList(u8), state: *report.State, outcome: *Outcome) Failure!void {
+    var storage: [UNITS_AT_ONCE]Job = @splat(.{});
+    const jobs = storage[0..batch.units.len];
+    defer for (jobs) |*job| {
+        if (job.future) |*future| if (future.any_future != null) {
+            // A started process must settle before its arena goes away, even on an error.
+            _ = future.await(check.io) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
+        };
+        job.memory.deinit();
+    };
+    for (batch.units, jobs) |unit, *job| {
+        const checker = &batch.checkers[unit.checker];
+        job.argv = try config.fill(arena, checker.run, unit.files.items, unit.dir, unit.root);
+        if (job.argv.len == 0) continue;
+        job.label = try arena.print("{s} {s}", .{ checker.id, report.rel(unit.dir, batch.cwd) });
+        if (batch.stop.load(.acquire)) outcome.* = .cancelled else if (remaining(check.io, batch.began) == 0) outcome.* = .timeout;
+        if (outcome.* != .unknown) {
+            job.refusal = switch (outcome.*) {
+                .cancelled => "not started: an earlier check was interrupted",
+                .timeout => "not started: an earlier check timed out",
+                else => "not started: an earlier check failed",
+            };
+            continue;
+        }
+        // The policy gate belongs to the caller. Workers only start approved commands.
+        if (try check.refusal(arena, job.argv, unit.root)) |why| {
+            job.refusal = why;
+            outcome.* = .failed;
+            continue;
+        }
+        const args = .{ check, job.memory.allocator(), job.argv, unit.root, batch.began, batch.stop };
+        job.future = check.io.concurrent(timed_exec, args) catch check.io.async(timed_exec, args);
+    }
+    for (batch.units, jobs) |unit, *job| {
+        if (job.refusal) |why| {
+            try report.not_ran(arena, writer, job.label, job.argv, why, "");
+            state.bad = true;
+            continue;
+        }
+        const future = if (job.future) |*item| item else continue;
+        const completed = try future.await(check.io);
+        const execution = completed.execution;
+        if (execution.failure) |why| {
+            try report.not_ran(arena, writer, job.label, job.argv, why, execution.text);
+            state.bad = true;
+            if (outcome.* == .unknown or execution.outcome == .cancelled or execution.outcome == .timeout and outcome.* != .cancelled) {
+                outcome.* = execution.outcome;
+            }
+            continue;
+        }
+        try report.unit(arena, writer, state, .{
+            .label = job.label,
+            .id = batch.checkers[unit.checker].id,
+            .cwd = batch.cwd,
+            .root = unit.root,
+            .argv = job.argv,
+            .text = execution.text,
+            .code = execution.code,
+            .seconds = completed.seconds,
+            .single = batch.single,
+            .io = check.io,
+            .finder = check.lsp_tool.client.options.fallback,
+            .gate = check.gate,
+        });
+    }
+}
+
+const TimedExecution = struct { execution: Execution, seconds: f64 };
+
+fn timed_exec(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, began: Io.Timestamp, stop: Stop) Failure!TimedExecution {
+    const start = Io.Timestamp.now(check.io, .awake);
+    const execution = try check.exec(arena, argv, dir, remaining(check.io, began), stop);
+    const seconds = @as(f64, @floatFromInt(start.untilNow(check.io, .awake).nanoseconds)) /
+        std.time.ns_per_s;
+    return .{ .execution = execution, .seconds = seconds };
 }
 
 fn result(arena: Allocator, message: []const u8, outcome: Outcome, bad: bool, structured: bool) Failure!catalog.Result {
@@ -323,6 +408,57 @@ fn changed(check: *const Check, arena: Allocator, cwd: []const u8, paths: *std.A
     return true;
 }
 
+const Formatted = union(enum) {
+    changed: usize,
+    failed: struct { text: []const u8, outcome: Outcome = .failed },
+};
+
+fn format_file(check: *const Check, arena: Allocator, cwd: []const u8, file: []const u8, checker: *const config.Checker, began: Io.Timestamp, stop: Stop) Failure!Formatted {
+    if (std.fs.path.isAbsolute(report.rel(file, cwd))) {
+        return .{ .failed = .{ .text = "the file is outside the workspace" } };
+    }
+    const dir = std.fs.path.dirname(file) orelse cwd;
+    const root = check.root_of(cwd, dir, checker.markers);
+    const argv = try config.fill(arena, checker.format, &.{file}, dir, root);
+    if (try check.refusal(arena, argv, dir)) |why| return .{ .failed = .{ .text = why } };
+    const current = Io.Dir.cwd().readFileAlloc(check.io, file, arena, .limited(OUTPUT_BYTES_MAX)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .{ .text = @errorName(err) } },
+    };
+    const stdin = if (checker.format_stdin) current else "";
+    if (stdin.len > Child.STDIN_MAX) return .{ .failed = .{ .text = "formatter input is too large" } };
+    if (std.mem.findScalar(u8, stdin, 0) != null) return .{ .failed = .{ .text = "formatter input contains a NUL byte" } };
+    const output = try check.exec_input(arena, argv, dir, remaining(check.io, began), stop, stdin);
+    if (output.failure) |why| return .{ .failed = .{ .text = why, .outcome = output.outcome } };
+    if (output.code != 0) {
+        const trimmed = std.mem.trim(u8, output.text, &std.ascii.whitespace);
+        const line = trimmed[0..@min(200, std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len)];
+        return .{ .failed = .{ .text = if (line.len > 0) line else "formatter failed" } };
+    }
+    if (std.mem.eql(u8, current, output.text)) return .{ .changed = 0 };
+    const ref = try arena.print("HEAD:./{s}", .{std.fs.path.basename(file)});
+    const history = &.{ "git", "show", ref };
+    if (try check.refusal(arena, history, dir)) |why| return .{ .failed = .{ .text = why } };
+    const base = try check.exec(arena, history, dir, remaining(check.io, began), stop);
+    if (base.failure) |why| return .{ .failed = .{ .text = why, .outcome = base.outcome } };
+    const merged = try formatting.keep_blame(arena, current, if (base.code == 0) base.text else null, output.text) orelse
+        return .{ .failed = .{ .text = "formatter diff limit passed" } };
+    if (merged.lines == 0) return .{ .changed = 0 };
+    if (check.gate.check_fn != null) {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = file }, .{});
+        switch (check.gate.check(.{ .id = "check", .name = "edit", .args = args })) {
+            .allow => {},
+            .deny => |why| return .{ .failed = .{ .text = try arena.dupe(u8, why) } },
+            .ask => return .{ .failed = .{ .text = "the format change requires approval" } },
+        }
+    }
+    if (stop.load(.acquire)) return .{ .failed = .{ .text = INTERRUPTED, .outcome = .cancelled } };
+    if (remaining(check.io, began) == 0) return .{ .failed = .{ .text = TIMED_OUT, .outcome = .timeout } };
+    Io.Dir.cwd().writeFile(check.io, .{ .sub_path = file, .data = merged.text }) catch |err|
+        return .{ .failed = .{ .text = @errorName(err) } };
+    return .{ .changed = merged.lines };
+}
+
 fn refusal(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8) Failure!?[]const u8 {
     if (check.gate.check_fn == null) return null;
     var quoted: std.ArrayList([]const u8) = .empty;
@@ -346,12 +482,16 @@ const Execution = struct {
 };
 
 fn exec(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, timeout_ns: u64, stop: Stop) Failure!Execution {
+    return check.exec_input(arena, argv, dir, timeout_ns, stop, "");
+}
+
+fn exec_input(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, timeout_ns: u64, stop: Stop, stdin: []const u8) Failure!Execution {
     if (stop.load(.acquire)) return .{ .failure = INTERRUPTED, .outcome = .cancelled };
     if (timeout_ns == 0) return .{ .failure = TIMED_OUT, .outcome = .timeout };
     var missing: guard_module.Capabilities = .empty;
     const options = guard_module.prepare(arena, &check.guard, .{
         .profile = check.profile,
-        .options = .{ .argv = argv, .cwd = dir, .env = check.env, .capture_max = OUTPUT_BYTES_MAX },
+        .options = .{ .argv = argv, .cwd = dir, .env = check.env, .stdin = stdin, .capture_max = OUTPUT_BYTES_MAX },
     }, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.CapabilityMissing => return .{ .failure = "the sandbox cannot start the checker" },
@@ -397,7 +537,8 @@ fn diagnose(
     var left: u32 = 0;
     var unanswered = false;
     var answered = false;
-    const NOT_CLEAN = "; not a clean result)";
+    const started = Io.Timestamp.now(check.io, .awake);
+    const budget_ns = @min(remaining(check.io, began), LSP_WAIT_NS);
     for (skipped) |file| {
         if (check.file_kind(file) != .file) continue;
         const config_for_file = switch (try lsp_config.of_path(arena, check.lsp_tool.table, file)) {
@@ -405,55 +546,32 @@ fn diagnose(
             .config => |found| found,
         };
         if (try lsp_config.find_program(arena, check.io, check.path_env, config_for_file.command[0]) == null) continue;
-        const wait_ns = @min(remaining(check.io, began), 60 * std.time.ns_per_s);
+        const elapsed = started.untilNow(check.io, .awake).nanoseconds;
+        const wait_ns = budget_ns -| @as(u64, @intCast(@max(0, elapsed)));
         if (asked == LSP_FILES_MAX or wait_ns == 0 or stop.load(.acquire)) {
             left += 1;
             continue;
         }
         asked += 1;
         const shown = report.rel(file, cwd);
-        const started = Io.Timestamp.now(check.io, .awake);
         const answer = try check.lsp_tool.client.ask(arena, check.lsp_tool.table, .{
             .kind = .diagnostics,
             .path = shown,
             .within_ns = wait_ns,
         });
-        const seconds = seconds_since(check.io, started);
         if (answer.diagnostics) |batch| {
+            try writer.print(arena, "{s}\n", .{answer.text});
             if (batch.received) {
                 answered = true;
-                if (batch.total == 0) {
-                    try writer.print(arena, "lsp {s}: no problems in {s} ({t}, {d:.1} s)\n", .{
-                        config_for_file.server, shown, batch.mode, seconds,
-                    });
-                    continue;
-                }
-                if (outcome.* == .clean or outcome.* == .unknown) outcome.* = .diagnostics;
+                if (batch.total > 0 and (outcome.* == .clean or outcome.* == .unknown))
+                    outcome.* = .diagnostics;
                 bad.* = bad.* or batch.errors > 0;
-                try writer.print(arena, "lsp {s}: {d} errors, {d} warnings, {d} other ({t}, {d:.1} s)\n", .{
-                    config_for_file.server,                      batch.errors, batch.warnings,
-                    batch.total - batch.errors - batch.warnings, batch.mode,   seconds,
-                });
-                for (answer.items) |item| {
-                    const severity, const message = std.mem.cut(u8, item.text, ": ") orelse continue;
-                    const trimmed = std.mem.trim(u8, message, &std.ascii.whitespace);
-                    const first_line = std.mem.trimEnd(u8, trimmed[0..(std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len)], &std.ascii.whitespace);
-                    try writer.print(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
-                        shown, item.line, item.column, severity, first_line[0..@min(300, first_line.len)],
-                    });
-                }
-                if (batch.total > answer.items.len) try writer.print(arena, "… {d} more\n", .{
-                    batch.total - answer.items.len,
-                });
                 continue;
             }
-            try writer.print(arena, "lsp {s}: no diagnostics of {s} ({t}, {d:.1} s{s}\n", .{
-                config_for_file.server, shown, batch.mode, seconds, NOT_CLEAN,
-            });
         } else {
             const why = if (answer.reason.len > 0) answer.reason else std.mem.trim(u8, answer.text, &std.ascii.whitespace);
             try writer.print(arena, "lsp {s}: no diagnostics of {s} ({s}{s}\n", .{
-                config_for_file.server, shown, why, NOT_CLEAN,
+                config_for_file.server, shown, why, LSP_NOT_CLEAN,
             });
         }
         unanswered = true;
@@ -461,13 +579,9 @@ fn diagnose(
     if (left > 0) {
         unanswered = true;
         try writer.print(arena, "lsp: {d} more {s} not asked ({d} at most, or the call stopped{s}\n", .{
-            left, if (left == 1) "file" else "files", LSP_FILES_MAX, NOT_CLEAN,
+            left, if (left == 1) "file" else "files", LSP_FILES_MAX, LSP_NOT_CLEAN,
         });
     }
     if (unanswered and outcome.* == .clean) outcome.* = .unknown;
     if (answered and !unanswered and outcome.* == .unknown) outcome.* = .clean;
-}
-
-fn seconds_since(io: Io, began: Io.Timestamp) f64 {
-    return @as(f64, @floatFromInt(began.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
 }

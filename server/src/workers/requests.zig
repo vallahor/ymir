@@ -8,6 +8,7 @@
 //! reply key. Its answer is a `reply` row under that key: "ok", else why not.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const Bell = @import("bell.zig");
@@ -28,7 +29,8 @@ pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume", cleanup, report, model };
+pub const Kind = enum { start, cancel, @"resume", cleanup, report, model, housekeep };
+const housekeeping = @import("housekeeping.zig");
 const ThinkingLevel = @import("../agent/thinking.zig").Level;
 
 pub const MODEL_BYTES_MAX = 512;
@@ -71,12 +73,22 @@ pub const Request = struct {
     /// model: the new provider/id and effort; absent fields leave the run's picks alone.
     model: []const u8 = "",
     thinking: ?ThinkingLevel = null,
+    housekeep: ?housekeeping.Delete = null,
 };
 
 pub const Reply = struct {
     ok: bool,
     id: []const u8 = "",
     @"error": []const u8 = "",
+    housekeep: ?HousekeepReply = null,
+};
+
+pub const HousekeepReply = struct { text: []const u8, details_json: []const u8 = "" };
+
+/// Null means the host holds the call until the delete job ends.
+pub const Housekeeper = struct {
+    context: *anyopaque,
+    begin: *const fn (*anyopaque, Allocator, db_module.Mail, housekeeping.Delete) Scheduler.Error!?Reply,
 };
 
 /// The reply of a reply row's text. A stored row follows the rule of a stored file: an unknown
@@ -107,22 +119,60 @@ pub fn send(
 
 /// Takes the open requests and answers each with a reply row. Returns how many it served.
 pub fn serve(scheduler: *Scheduler) Scheduler.Error!u32 {
+    return serve_with(scheduler, null);
+}
+
+pub fn serve_with(scheduler: *Scheduler, housekeeper: ?Housekeeper) Scheduler.Error!u32 {
     const gpa = scheduler.gpa;
     const mails = try db_module.mail_take(scheduler.db, gpa, HOST, SERVE_MAX);
     defer db_module.Mail.free_all(gpa, mails);
     for (mails) |mail| {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const reply = try handle(scheduler, arena.allocator(), mail.sender, mail.text);
-        const text = try std.json.Stringify.valueAlloc(arena.allocator(), reply, .{});
-        _ = try db_module.mail_send(
-            scheduler.db,
-            .{ .sender = HOST, .recipient = mail.sender, .text = text, .reply_to = mail.id },
-            scheduler.clock.wall_ms(),
-        );
-        if (scheduler.options.ring) |r| r.ring_fn(r.context, mail.sender);
+        var storage: std.heap.ArenaAllocator = .init(gpa);
+        defer storage.deinit();
+        const arena = storage.allocator();
+        const reply = try dispatch(scheduler, arena, mail, housekeeper) orelse continue;
+        try answer(scheduler, arena, mail.sender, mail.id, reply);
     }
     return @as(u32, @intCast(mails.len)) + try serve_rows(scheduler);
+}
+
+fn dispatch(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    mail: db_module.Mail,
+    housekeeper: ?Housekeeper,
+) Scheduler.Error!?Reply {
+    const parsed = std.json.parseFromSliceLeaky(Request, arena, mail.text, .{
+        .ignore_unknown_fields = true,
+    }) catch return .{ .ok = false, .@"error" = "bad request" };
+    if (parsed.kind != .housekeep) return try handle(scheduler, arena, mail.sender, parsed);
+    const current = housekeeper orelse return .{ .ok = false, .@"error" = "the delete could not look at the runs (the workers' database does not open)" };
+    const args = parsed.housekeep orelse return .{ .ok = false, .@"error" = "bad request" };
+    return current.begin(current.context, arena, mail, args);
+}
+
+pub fn answer(
+    scheduler: *Scheduler,
+    arena: Allocator,
+    sender: []const u8,
+    call: i64,
+    reply: Reply,
+) Scheduler.Error!void {
+    const text = if (reply.housekeep != null)
+        try std.json.Stringify.valueAlloc(arena, reply, .{})
+    else
+        try std.json.Stringify.valueAlloc(arena, .{
+            .ok = reply.ok,
+            .id = reply.id,
+            .@"error" = reply.@"error",
+        }, .{});
+    _ = try db_module.mail_send(scheduler.db, .{
+        .sender = HOST,
+        .recipient = sender,
+        .text = text,
+        .reply_to = call,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring_fn(r.context, sender);
 }
 
 /// Takes the `request` table rows and answers each that has a reply key.
@@ -178,16 +228,10 @@ fn handle(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
     sender: []const u8,
-    text: []const u8,
+    request: Request,
 ) Scheduler.Error!Reply {
-    const request = std.json.parseFromSliceLeaky(
-        Request,
-        arena,
-        text,
-        .{ .ignore_unknown_fields = true },
-    ) catch
-        return .{ .ok = false, .@"error" = "bad request" };
     switch (request.kind) {
+        .housekeep => unreachable,
         .start => {
             const run = request.run orelse return .{ .ok = false, .@"error" = "start needs a run" };
             if (run.id.len == 0) return .{ .ok = false, .@"error" = "start needs a run id" };
@@ -403,10 +447,12 @@ test "worker model change: scheduler rejects another session and keeps the run" 
     try db_module.run_put(t.db, gpa, &worker, "s_1", "keep this answer");
     const pick =
         "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"fake/new\",\"thinking\":\"high\"}";
-    const refused = try handle(&scheduler, arena, "sup:s_2", pick);
+    const refused = (try dispatch(&scheduler, arena, .{ .sender = "sup:s_2", .text = pick }, null)) orelse
+        return error.NoReply;
     try testing.expect(!refused.ok);
     try testing.expectEqualStrings("fake/old", scheduler.actor.get(0).model);
-    const accepted = try handle(&scheduler, arena, "sup:s_1", pick);
+    const accepted = (try dispatch(&scheduler, arena, .{ .sender = "sup:s_1", .text = pick }, null)) orelse
+        return error.NoReply;
     try testing.expect(accepted.ok);
     const rows = try db_module.run_load(t.db, arena, false);
     try testing.expectEqual(@as(usize, 1), rows.len);

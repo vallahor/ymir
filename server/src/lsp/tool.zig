@@ -25,7 +25,7 @@ pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, b
     "line=); without a symbol, line and column (1-based) give the place.";
 
 pub const SCHEMA =
-    \\{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"query":{"type":"string","description":"Search project symbols by name"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"}}}
+    \\{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"query":{"type":"string","description":"Search project symbols by name"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"},"server":{"type":"string","description":"when a result asks"}}}
 ;
 
 pub const TOOL: Tool = .{
@@ -33,7 +33,7 @@ pub const TOOL: Tool = .{
     .description = DESCRIPTION,
     .schema_json = SCHEMA,
     .effect = .read,
-    .fields = &.{ "action", "path", "line", "symbol", "column", "query" },
+    .fields = &.{ "action", "path", "line", "symbol", "column", "query", "server" },
 };
 
 const Args = struct {
@@ -43,6 +43,7 @@ const Args = struct {
     line: u32 = 0,
     symbol: []const u8 = "",
     column: u32 = 0,
+    server: []const u8 = "",
 };
 
 const USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", " ++
@@ -79,7 +80,9 @@ pub const LspTool = struct {
                 ),
             );
         };
-        if (args.path.len == 0 and (kind == .diagnostics or (kind == .symbols and args.query.len == 0)))
+        if (args.path.len == 0 and kind == .diagnostics)
+            return failure("lsp: diagnostics takes path (a file)");
+        if (args.path.len == 0 and kind == .symbols and args.query.len == 0)
             return failure("lsp: a path is required; " ++ USAGE);
         const answer = try tool.client.ask(arena, tool.table, .{
             .kind = kind,
@@ -88,6 +91,7 @@ pub const LspTool = struct {
             .line = args.line,
             .symbol = args.symbol,
             .column = args.column,
+            .server = args.server,
         });
         if (answer.failed) return failure(answer.text);
         const details = if (structured) try std.json.Stringify.valueAlloc(arena, .{
