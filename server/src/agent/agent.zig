@@ -41,6 +41,7 @@ const PolicyGate = @import("../policy/gate.zig");
 const PluginHost = @import("../plugin/host.zig");
 const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
+const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
@@ -312,6 +313,7 @@ pub const Config = struct {
 };
 
 const Kind = enum {
+    user_item,
     message_start,
     delta,
     message_end,
@@ -338,8 +340,12 @@ const Item = struct {
     audit: i64 = 0,
     tokens_after: i64 = 0,
     retry: union { start: types.Retry, end: types.RetryEnd } = undefined,
+    user_input: ?OwnedInput = null,
+    user_mode: protocol.TurnMode = .steer,
+    mention_original_bytes: i64 = 0,
 
     fn free(item: *Item, gpa: Allocator) void {
+        if (item.user_input) |*input| input.deinit(gpa);
         gpa.free(item.a);
         gpa.free(item.b);
         gpa.free(item.c);
@@ -359,8 +365,22 @@ const Item = struct {
         return item;
     }
 
+    fn user_header(gpa: Allocator, user: seam.UserItem) Allocator.Error!Item {
+        const names = [_][]const u8{ user.id, user.author.id, user.author.name, user.author.via };
+        var item = try copy(gpa, .user_item, &names);
+        item.user_mode = user.mode;
+        return item;
+    }
+
     fn output(item: *const Item) seam.Output {
         return switch (item.kind) {
+            .user_item => .{ .user_item = .{
+                .id = item.a,
+                .author = .{ .id = item.b, .name = item.c, .via = item.d },
+                .mode = item.user_mode,
+                .input = item.user_input.?.input,
+                .mention_original_bytes = item.mention_original_bytes,
+            } },
             .message_start => .message_start,
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
@@ -556,6 +576,7 @@ const vtable: seam.Agent.VTable = .{
     .prompt = vt_prompt,
     .steer = vt_steer,
     .steer_pending = vt_steer_pending,
+    .submit = vt_submit,
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
@@ -595,7 +616,7 @@ fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
     native.lock();
     defer native.unlock();
     if (native.steers.items.len >= STEERS_MAX) return;
-    try native.add_steer(.{ .text = value.text }, value.skill);
+    try native.add_steer(.{ .text = value.text }, value.skill, null);
 }
 
 fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -629,11 +650,39 @@ fn stopped(native: *const Native) bool {
 
 // The seam
 
-fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+fn vt_submit(
+    context: *anyopaque,
+    user: seam.UserItem,
+    delivery: seam.Delivery,
+    model_prefix: []const u8,
+) Allocator.Error!?bool {
     const native = from(context);
+    switch (delivery) {
+        .prompt => {
+            try native.start_prompt(user.input, user, model_prefix);
+            return true;
+        },
+        .steer => {
+            assert(model_prefix.len == 0);
+            return try native.queue_steer(user.input, user);
+        },
+    }
+}
+
+fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
+    return from(context).start_prompt(input, null, "");
+}
+
+fn start_prompt(
+    native: *Native,
+    input: protocol.Input,
+    user: ?seam.UserItem,
+    model_prefix: []const u8,
+) Allocator.Error!void {
     assert(!native.running);
     _ = native.end_task();
     if (input.images.len > 0 and !native.takes_images()) {
+        try native.push_prompt_item(user, input, 0);
         native.running = true;
         return native.push_text(.failure, "the selected model does not accept images") catch
             error.OutOfMemory;
@@ -652,12 +701,24 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
             ) catch
                 "the history in session.db has a row that is not valid",
         };
+        try native.push_prompt_item(user, input, 0);
         native.running = true;
         return native.push_text(.failure, why) catch error.OutOfMemory;
     };
-    native.append_user_input(input) catch |err| switch (err) {
+    // The previous turn's stop must not end this prompt's mention reads.
+    native.stop.store(false, .release);
+    var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+    defer mention_arena.deinit();
+    const arena = mention_arena.allocator();
+    const expanded = try native.expand_mentions(arena, input);
+    var model_input = expanded.input;
+    if (model_prefix.len > 0) {
+        model_input.text = try std.mem.concat(arena, u8, &.{ model_prefix, model_input.text });
+    }
+    native.append_user_input(model_input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => {
+            try native.push_prompt_item(user, input, 0);
             native.running = true;
             return native.push_text(
                 .failure,
@@ -665,7 +726,9 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
             ) catch error.OutOfMemory;
         },
     };
-    native.tools.request(input.text);
+    try native.push_prompt_item(user, expanded.input, expanded.original_bytes);
+    const request_bytes = model_prefix.len + input.text.len;
+    native.tools.request(model_input.text[0..request_bytes]);
     native.running = true;
     native.accepting_steers = true;
     native.start_task(.turn) catch {
@@ -674,15 +737,36 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
     };
 }
 
-fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
-    const native = from(context);
+fn push_prompt_item(
+    native: *Native,
+    user: ?seam.UserItem,
+    input: protocol.Input,
+    original_bytes: i64,
+) Allocator.Error!void {
+    var item = try Item.user_header(native.gpa, user orelse return);
+    item.user_input = OwnedInput.init(native.gpa, input) catch |err| {
+        item.free(native.gpa);
+        return err;
+    };
+    item.mention_original_bytes = original_bytes;
+    native.push(item) catch |err| switch (err) {
+        error.QueueFull, error.OutOfMemory => return error.OutOfMemory,
+    };
+    native.wake.call();
+}
+
+fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
+    return from(context).queue_steer(input, null);
+}
+
+fn queue_steer(native: *Native, input: protocol.Input, user: ?seam.UserItem) Allocator.Error!bool {
     assert(native.running);
     native.lock();
     defer native.unlock();
     if (!native.accepting_steers) return false;
     if (input.images.len > 0 and !native.takes_images()) return false;
     if (native.steers.items.len >= STEERS_MAX) return false;
-    try native.add_steer(input, null);
+    try native.add_steer(input, null, user);
     native.steered.store(true, .release);
     return true;
 }
@@ -728,7 +812,19 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
     // model change or ping stops it after its current step and joins it, so the turn's end
     // does not wait for it.
-    if (kind == .done or kind == .failure) native.running = false;
+    if (kind == .done or kind == .failure) {
+        native.running = false;
+        native.lock();
+        defer native.unlock();
+        // A user item not taken into history belongs to this turn, not the next.
+        var index = native.steers.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (native.steers.items[index].user == null) continue;
+            var steer = native.steers.orderedRemove(index);
+            steer.deinit(native.gpa);
+        }
+    }
     return native.current.?.output();
 }
 
@@ -1092,6 +1188,13 @@ fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
 const Steer = struct {
     owned: OwnedInput,
     skill: ?types.SkillProvenance,
+    user: ?Item,
+
+    fn deinit(steer: *Steer, gpa: Allocator) void {
+        steer.owned.deinit(gpa);
+        if (steer.user) |*item| item.free(gpa);
+        if (steer.skill) |origin| gpa.free(origin.name);
+    }
 };
 
 /// The caller holds the lock and checks the queue limit.
@@ -1099,6 +1202,7 @@ fn add_steer(
     native: *Native,
     input: protocol.Input,
     provenance: ?types.SkillProvenance,
+    user: ?seam.UserItem,
 ) error{OutOfMemory}!void {
     assert(native.steers.items.len < STEERS_MAX);
     assert(provenance == null or input.images.len == 0);
@@ -1107,14 +1211,13 @@ fn add_steer(
     var skill = provenance;
     if (skill) |*origin| origin.name = try native.gpa.dupe(u8, origin.name);
     errdefer if (skill) |origin| native.gpa.free(origin.name);
-    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill });
+    var item: ?Item = if (user) |value| try Item.user_header(native.gpa, value) else null;
+    errdefer if (item) |*value| value.free(native.gpa);
+    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill, .user = item });
 }
 
 fn clear_steers(native: *Native) void {
-    for (native.steers.items) |*steer| {
-        steer.owned.deinit(native.gpa);
-        if (steer.skill) |origin| native.gpa.free(origin.name);
-    }
+    for (native.steers.items) |*steer| steer.deinit(native.gpa);
     native.steers.clearRetainingCapacity();
     native.steered.store(false, .release);
 }
@@ -1324,20 +1427,93 @@ fn take_supervisor_steers(native: *Native) TurnError!bool {
 fn take_steers(native: *Native) TurnError!void {
     native.lock();
     defer native.unlock();
-    for (native.steers.items) |steer| {
+    for (native.steers.items) |*steer| {
         const input = steer.owned.input;
         if (steer.skill) |origin| {
             try native.append_user_block(.{ .skill_text = .{
                 .text = input.text,
                 .provenance = origin,
             } });
-        } else if (input.images.len == 0) {
-            try native.append_user_text(input.text);
         } else {
-            try native.append_user_input(input);
+            var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+            defer mention_arena.deinit();
+            const expanded = try native.expand_mentions(mention_arena.allocator(), input);
+            if (input.images.len == 0) {
+                try native.append_user_text(expanded.input.text);
+            } else {
+                try native.append_user_input(expanded.input);
+            }
+            if (steer.user) |*item| {
+                item.user_input = try .init(native.gpa, expanded.input);
+                item.mention_original_bytes = expanded.original_bytes;
+                const owned = item.*;
+                steer.user = null;
+                try native.enqueue_locked(owned);
+                native.wake.call();
+            }
         }
     }
     native.clear_steers();
+}
+
+const ExpandedInput = struct {
+    input: protocol.Input,
+    original_bytes: i64 = 0,
+};
+
+/// Give only an appended, valid envelope a trusted byte boundary.
+fn expand_mentions(
+    native: *Native,
+    arena: Allocator,
+    input: protocol.Input,
+) Allocator.Error!ExpandedInput {
+    const reader: mention.Reader = .{ .context = native, .read_fn = mention_read };
+    const text = (try mention.expand(arena, input.text, reader)) orelse return .{ .input = input };
+    const boundary: i64 = @intCast(input.text.len);
+    _ = mention.mention_envelope(arena, text, boundary) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UntrustedBoundary,
+        error.MissingHeader,
+        error.EmptyEnvelope,
+        error.InvalidRecord,
+        error.InvalidSourceFrame,
+        error.UnmatchedMention,
+        error.StatusMismatch,
+        => return .{ .input = input },
+    };
+    return .{
+        .input = .{ .text = text, .images = input.images },
+        .original_bytes = boundary,
+    };
+}
+
+const MENTION_CALL_ID = "mention";
+const MENTION_ASK = "the read needs approval: an eager mention does not ask; source not supplied";
+
+/// A mention's read: the gate first, as for the model's calls, then the read tool.
+fn mention_read(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!mention.Read {
+    const native = from(context);
+    if (native.stopped()) return .{ .text = "stopped before mention read", .failed = true };
+    switch (native.gate.check(.{
+        .id = MENTION_CALL_ID,
+        .name = "read",
+        .args = args_json,
+        .stop = &native.stop,
+    })) {
+        .allow => {},
+        .deny => |why| return .{ .text = try arena.dupe(u8, why), .failed = true },
+        .ask => return .{ .text = MENTION_ASK, .failed = true },
+    }
+    const result = native.tools.run(arena, .{
+        .id = MENTION_CALL_ID,
+        .name = "read",
+        .args_json = args_json,
+    }, &native.stop);
+    return .{ .text = result.text, .failed = result.is_error };
 }
 
 fn append_user_input(
@@ -2613,11 +2789,17 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
         owned.free(native.gpa);
         return;
     }
-    if (queue.items.len >= QUEUE_MAX) {
+    return native.enqueue_locked(owned);
+}
+
+/// Takes the item, even on failure. The caller holds the queue lock.
+fn enqueue_locked(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
+    var owned = item;
+    if (native.queue.items.len >= QUEUE_MAX) {
         owned.free(native.gpa);
         return error.QueueFull;
     }
-    queue.append(native.gpa, owned) catch |err| {
+    native.queue.append(native.gpa, owned) catch |err| {
         owned.free(native.gpa);
         return err;
     };

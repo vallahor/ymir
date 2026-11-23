@@ -114,6 +114,7 @@ pub const agent = struct {
     pub const history = @import("agent/history.zig");
     pub const fold = @import("agent/fold.zig");
     pub const prompt = @import("agent/prompt.zig");
+    pub const mention = @import("agent/mention.zig");
     pub const tools = @import("agent/tools.zig");
     pub const keepwarm = @import("agent/keepwarm.zig");
     pub const guide = @import("agent/guide.zig");
@@ -310,6 +311,7 @@ test {
     _ = agent.history;
     _ = agent.fold;
     _ = agent.prompt;
+    _ = agent.mention;
     _ = agent.tools;
     _ = agent.keepwarm;
     _ = agent.guide;
