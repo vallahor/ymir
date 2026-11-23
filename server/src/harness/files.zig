@@ -19,7 +19,7 @@ const edit_match = @import("edit_match.zig");
 const outcome_pieces = @import("outcome_pieces.zig");
 const line_diff = @import("line_diff.zig");
 const Searcher = @import("../search/backends.zig");
-const ignore_module = @import("../search/ignore.zig");
+const Ignore = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
 const rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
@@ -646,7 +646,7 @@ pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemo
 }
 
 /// A folder the walk will open: its path from the start and the ignore rules of its entries.
-const Pending = struct { relative: []const u8, level: ignore_module.Level };
+const Pending = struct { relative: []const u8, level: Ignore.Level };
 
 /// `a/b`, or one of them when the other is empty.
 fn join_relative(arena: std.mem.Allocator, a: []const u8, b: []const u8) error{OutOfMemory}![]const u8 {
@@ -669,7 +669,7 @@ fn walk_until(
     const ignore_top = if (under != null) top else start;
     // The rules read paths with `/` separators.
     const scope = if (std.fs.path.sep == '/' or under == null) under orelse "" else try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
-    var ignore: ignore_module.Ignore = .{};
+    var ignore: Ignore = .{};
     const level = try ignore.above(arena, io, ignore_top, scope);
     var result: Walk = .{};
     var stack: std.ArrayList(Pending) = .empty;
@@ -702,13 +702,19 @@ fn walk_until(
             if (entry.kind == .directory) {
                 if (!skipped_folder(name)) try folders.append(arena, name);
             } else {
-                if (std.mem.eql(u8, name, ignore_module.FILE_NAME)) has_ignore_file = true;
+                if (std.mem.eql(u8, name, Ignore.FILE_NAME)) has_ignore_file = true;
                 try names.append(arena, name);
             }
         }
         // The folder's path from the ignore top: the base of its own ignore file.
         const from_top = try join_relative(arena, scope, relative);
-        const here = if (has_ignore_file) try ignore.enter(arena, io, try std.fs.path.join(arena, &.{ full, ignore_module.FILE_NAME }), from_top, pending.level) else pending.level;
+        const here = if (has_ignore_file) try ignore.enter(
+            arena,
+            io,
+            try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAME }),
+            from_top,
+            pending.level,
+        ) else pending.level;
         std.mem.sort([]const u8, names.items, {}, less_than);
         std.mem.sort([]const u8, folders.items, {}, less_than);
         for (names.items) |name| {

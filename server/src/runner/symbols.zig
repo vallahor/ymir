@@ -11,7 +11,7 @@ const Io = std.Io;
 const search_rank = @import("../search/rank.zig");
 const Stop = @import("../search/stop.zig");
 const confine = @import("../search/confine.zig");
-const ignore_module = @import("../search/ignore.zig");
+const Ignore = @import("../search/ignore.zig");
 const skipped_folder = @import("../harness/files.zig").skipped_folder;
 const grammars = @import("../syntax/grammars.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig").TreeFinder;
@@ -336,7 +336,7 @@ const Scope = struct {
     path: []const u8,
     /// The ignore level above the last part, from the handles of the same descent; null: the
     /// rules are not known (a rule file did not read whole, or the deadline passed).
-    above: ?ignore_module.Level,
+    above: ?Ignore.Level,
 };
 
 /// One open folder of the walk: its handle, its entries left and the ignore rules for them.
@@ -346,7 +346,7 @@ const Frame = struct {
     path: []const u8,
     /// The parts of `path`, against confine.PARTS_MAX.
     parts: u32,
-    level: ignore_module.Level,
+    level: Ignore.Level,
 };
 
 /// How a file read in discovery came out.
@@ -370,7 +370,7 @@ const Walk = struct {
     /// The last dotted part of the query: a candidate holds it (any file when empty).
     needle: []const u8,
     budget: *Budget,
-    rules: ignore_module.Ignore = .{},
+    rules: Ignore = .{},
     /// The bytes that discovery read, against DISCOVERY_BYTES_MAX.
     bytes: u64 = 0,
     /// FILE_BYTES_MAX + 1 bytes: one byte past the limit tells a file that is over it.
@@ -414,7 +414,7 @@ const Walk = struct {
         assert(parts.len <= confine.PARTS_MAX);
         // The whole path before any open: nothing fails after the last part opens.
         const path = try std.mem.join(walk.arena, "/", parts);
-        var above: ?ignore_module.Level = .none;
+        var above: ?Ignore.Level = .none;
         try stop.check();
         // Repository metadata opens only while the rules can still be known.
         if (walk.stop.check()) |_| {
@@ -443,7 +443,7 @@ const Walk = struct {
         var end: usize = 0;
         for (parts[0 .. parts.len - 1], 0..) |part, index| {
             assert(part.len > 0);
-            above = try walk.collect(dir, ignore_module.FILE_NAME, path[0..end], above);
+            above = try walk.collect(dir, Ignore.FILE_NAME, path[0..end], above);
             try stop.check();
             const child = try confine.open_folder(walk.io, dir, part);
             if (owned) dir.close(walk.io);
@@ -452,7 +452,7 @@ const Walk = struct {
             if (index > 0) end += 1;
             end += part.len;
         }
-        above = try walk.collect(dir, ignore_module.FILE_NAME, path[0..end], above);
+        above = try walk.collect(dir, Ignore.FILE_NAME, path[0..end], above);
         try stop.check();
         const opened = try confine.open_child(walk.io, dir, parts[parts.len - 1]);
         return .{ .opened = opened, .path = path, .above = above };
@@ -465,8 +465,8 @@ const Walk = struct {
         dir: Io.Dir,
         name: []const u8,
         base: []const u8,
-        level: ?ignore_module.Level,
-    ) Error!?ignore_module.Level {
+        level: ?Ignore.Level,
+    ) Error!?Ignore.Level {
         const known = level orelse return null;
         return walk.enter_ignore(dir, name, base, known) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -481,7 +481,7 @@ const Walk = struct {
         walk: *Walk,
         scope: Io.Dir,
         path: []const u8,
-        above: ignore_module.Level,
+        above: Ignore.Level,
         parts: u32,
     ) Error![]const Candidate {
         walk.descend(scope, path, above, parts) catch |err| switch (err) {
@@ -499,13 +499,13 @@ const Walk = struct {
         walk: *Walk,
         scope: Io.Dir,
         path: []const u8,
-        above: ignore_module.Level,
+        above: Ignore.Level,
         parts: u32,
     ) WalkError!void {
         assert(parts <= confine.PARTS_MAX);
         const frames = try walk.arena.alloc(Frame, DISCOVERY_DEPTH_MAX);
         const io = walk.io;
-        const level = try walk.enter_ignore(scope, ignore_module.FILE_NAME, path, above) orelse
+        const level = try walk.enter_ignore(scope, Ignore.FILE_NAME, path, above) orelse
             return;
         frames[0] = .{
             .dir = scope,
@@ -559,7 +559,7 @@ const Walk = struct {
                     walk.folders += 1;
                     const child_level = walk.enter_ignore(
                         child,
-                        ignore_module.FILE_NAME,
+                        Ignore.FILE_NAME,
                         child_path,
                         frame.level,
                     ) catch |err| {
@@ -604,8 +604,8 @@ const Walk = struct {
         dir: Io.Dir,
         name: []const u8,
         base: []const u8,
-        parent: ignore_module.Level,
-    ) WalkError!?ignore_module.Level {
+        parent: Ignore.Level,
+    ) WalkError!?Ignore.Level {
         try walk.stop.check();
         if (!walk.rules.reserve()) return null;
         const length = switch (try walk.read(dir, name)) {
