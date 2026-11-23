@@ -40,6 +40,7 @@ pub const Event = event.Event;
 pub const EventList = event.EventList;
 pub const Metrics = metrics.Metrics;
 pub const Frame = command.Frame;
+pub const ScrollHint = command.ScrollHint;
 pub const Command = command.Command;
 pub const Id = id.Id;
 pub const Context = context.Context;

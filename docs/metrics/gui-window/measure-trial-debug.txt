@@ -1,0 +1,53 @@
+Work-only trial: base 52a4427, cache from f674292. Zig 0.17.1, native macOS, SDL software.
+Run from the repo root with YMIR_SCRATCH set to a private directory:
+ZIG_GLOBAL_CACHE_DIR="$YMIR_SCRATCH/global" zig build --cache-dir "$YMIR_SCRATCH/local" \
+  gui_cache_test -Dgui -Doptimize=Debug -j1 -Dfilter="gui measure cache" --summary all
+Exit: 0
+
+gui_cache_test
++- run test stderr
+paint[0] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=214 tint=100 upload_bytes=4257512 atlas_resets=0 generation=0
+paint[1] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=214 tint=100 upload_bytes=0 atlas_resets=0 generation=0
+paint[2] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=214 tint=100 upload_bytes=0 atlas_resets=0 generation=0
+paint[3] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=214 tint=100 upload_bytes=0 atlas_resets=0 generation=0
+paint[4] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=217 tint=100 upload_bytes=0 atlas_resets=0 generation=0
+paint[5] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=223 tint=100 upload_bytes=792 atlas_resets=0 generation=0
+paint[6] rgba_equal_bytes=3456000 text_commands=40 icons=26 texture=228 tint=100 upload_bytes=1196 atlas_resets=0 generation=0
+paint[7] rgba_equal_bytes=3456000 text_commands=27 icons=15 texture=179 tint=64 upload_bytes=84044 atlas_resets=0 generation=1
+paint[8] rgba_equal_bytes=3456000 text_commands=27 icons=15 texture=177 tint=64 upload_bytes=53208 atlas_resets=0 generation=2
+paint[9] rgba_equal_bytes=3456000 text_commands=27 icons=15 texture=177 tint=64 upload_bytes=4300872 atlas_resets=1 generation=2
+measure cold[0] uncached=72 hit=29 miss=43 evictions=14 bypass=0 measured_calls=43 baseline_bytes=373 measured_bytes=236
+measure steady[1] uncached=13 hit=13 miss=0 evictions=0 bypass=0 measured_calls=0 baseline_bytes=87 measured_bytes=0
+measure steady[2] uncached=13 hit=13 miss=0 evictions=0 bypass=0 measured_calls=0 baseline_bytes=87 measured_bytes=0
+measure steady[3] uncached=13 hit=13 miss=0 evictions=0 bypass=0 measured_calls=0 baseline_bytes=87 measured_bytes=0
+measure stream[4] uncached=22 hit=20 miss=2 evictions=1 bypass=0 measured_calls=2 baseline_bytes=134 measured_bytes=18
+measure stream[5] uncached=27 hit=25 miss=2 evictions=2 bypass=0 measured_calls=2 baseline_bytes=160 measured_bytes=20
+measure stream[6] uncached=32 hit=28 miss=4 evictions=4 bypass=0 measured_calls=4 baseline_bytes=189 measured_bytes=37
+measure scale[7] uncached=82 hit=38 miss=44 evictions=18 bypass=0 measured_calls=44 baseline_bytes=439 measured_bytes=279
+measure font_role_change[8] uncached=91 hit=42 miss=49 evictions=19 bypass=0 measured_calls=49 baseline_bytes=521 measured_bytes=340
+measure atlas_reset[9] uncached=16 hit=15 miss=1 evictions=1 bypass=0 measured_calls=1 baseline_bytes=141 measured_bytes=15
+measure: avoided 39 steady and 73 streaming run measurements
+failed command: /Users/vallahor/projects/ymir/.ymir/local/tmp/yw_a9ae8b5a963aa895/local/o/13fd2a8764314f9fdaecc4528c1e8daf/test --cache-dir=/Users/vallahor/projects/ymir/.ymir/local/tmp/yw_a9ae8b5a963aa895/local --seed=0xcbd6b39a --listen=-
+
+Build Summary: 16/16 steps succeeded; 6/6 tests passed
+gui_cache_test success
++- run test 6 pass (6 total) 20s MaxRSS:91M
+   +- compile test debug native success 14s MaxRSS:545M
+      +- WriteFile SDL3 success
+      |  +- configure cmake header include/build_config/SDL_revision.h.cmake to SDL3/SDL_revision.h success
+      +- compile lib SDL3 debug native success 48s MaxRSS:193M
+      |  +- configure cmake header include/build_config/SDL_revision.h.cmake to SDL3/SDL_revision.h (reused)
+      |  +- configure cmake header include/build_config/SDL_build_config.h.cmake to SDL_build_config.h success
+      |  +- configure cmake header include/build_config/SDL_revision.h.cmake to SDL3/SDL_revision.h (reused)
+      +- compile lib SDL3 debug native (+3 more reused dependencies)
+      +- WriteFile cached
+      +- compile lib stb_truetype fast native success 1s MaxRSS:165M
+      +- compile lib stb_truetype fast native (reused)
+      +- WriteFile success
+      +- compile lib clay fast native success 6s MaxRSS:136M
+      +- compile lib clay fast native (reused)
+      +- translate-c success 1m MaxRSS:30M
+      +- translate-c success 1m MaxRSS:639M
+      +- WriteFile sans.ttf success
+      +- options success
+      +- options success

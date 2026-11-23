@@ -462,6 +462,12 @@ pub const Extras = struct {
     clipboard: ?Span = null,
 };
 
+/// A logical viewport and its scroll displacement: content y = screen y + offset_y.
+pub const ScrollHint = struct {
+    box: metrics.Rect,
+    offset_y: f32,
+};
+
 /// One frame: valid until the next `begin` of its context.
 pub const Frame = struct {
     metrics: metrics.Metrics,
@@ -470,6 +476,7 @@ pub const Frame = struct {
     /// The bytes that the spans index: the events' text, the labels, the title.
     text: []const u8,
     extras: Extras = .{},
+    scroll_hint: ?ScrollHint = null,
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
     /// The call that asked for the next frame, if one did.
@@ -505,6 +512,11 @@ pub fn dispatch(frame: *const Frame, target: anytype) @TypeOf(target.*).Error!vo
         @compileError("dispatch target " ++ @typeName(Target) ++ " has no `" ++ name ++ "`");
     };
     for (frame.commands) |*command| {
+        // Custom paint can add its own clips. Only this loop sees frame command boundaries.
+        if (@hasDecl(Target, "frame_scissor")) switch (command.kind) {
+            .scissor_start, .scissor_end => target.frame_scissor(),
+            else => {},
+        };
         switch (command.kind) {
             inline else => |payload, tag| try @field(Target, @tagName(tag))(target, frame, command, payload),
         }
