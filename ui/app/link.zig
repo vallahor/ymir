@@ -355,7 +355,20 @@ fn perform_intent(
 /// no other session can become current until this reply has been copied into the view.
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
-    const result = try client.call(arena, .@"vcs/diff", .{ .session = session, .against = "HEAD" });
+    const result = client.call(arena, .@"vcs/diff", .{
+        .session = session,
+        .against = "HEAD",
+    }) catch |err| switch (err) {
+        error.Remote => {
+            if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
+                app.take_diff(&.{});
+                app.diff.no_git = true;
+                return;
+            }
+            return error.Remote;
+        },
+        else => |other| return other,
+    };
     const files = try ymir_client.diff.files(
         arena,
         result.diff,

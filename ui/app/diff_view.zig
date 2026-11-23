@@ -170,6 +170,7 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     wants_refresh: bool = false,
+    no_git: bool = false,
     surface: enum { diff, files } = .diff,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
@@ -227,6 +228,7 @@ pub const DiffView = struct {
         for (files) |file| bytes += file.path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
+        view.no_git = false;
         view.body = .{};
         view.paths_len = 0;
         for (files, 0..) |file, index| {
@@ -338,8 +340,22 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Actio
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    if (try draw_files(view, ctx, sizes)) ctx.refresh(@src());
-    if (view.tree) try draw_tree(view, ctx, sizes);
+    if (view.no_git) {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_x = .center,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), "Not a git repository", .{
+            .role = .small,
+            .color = .faint,
+        });
+        ymui.column_end(ctx);
+    } else {
+        if (try draw_files(view, ctx, sizes)) ctx.refresh(@src());
+        if (view.tree) try draw_tree(view, ctx, sizes);
+    }
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     ymui.column_end(ctx);
