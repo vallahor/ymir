@@ -120,6 +120,21 @@ pub const DateRange = struct {
 
 pub const DISABLED_INTERVALS_MAX = 32;
 
+pub const Weekday = enum(u8) {
+    monday,
+    tuesday,
+    wednesday,
+    thursday,
+    friday,
+    saturday,
+    sunday,
+
+    fn column(first: Weekday, date: Date) u8 {
+        const count: u8 = WEEKDAYS.len;
+        return (date.weekday() + count - @backingInt(first)) % count;
+    }
+};
+
 pub const CalendarOptions = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
@@ -131,6 +146,7 @@ pub const CalendarOptions = struct {
     minimum: Date = .first,
     maximum: Date = .last,
     weekdays_only: bool = false,
+    first_weekday: Weekday = .monday,
     /// The view shows at most this many months within the date bounds.
     /// Multi-month views use tag.YYYY-MM-DD for day tags, rather than tag.D.
     months: Months = .one,
@@ -360,6 +376,7 @@ fn navigate(
     anchor: ?Date,
 ) ?Date {
     var picked: ?Date = null;
+    const first = options.first_weekday;
     const events = ctx.frame_events();
     assert(events.len <= ctx.options.events_max);
     for (events) |*event| {
@@ -375,8 +392,8 @@ fn navigate(
             .right => cursor.shift_days(1),
             .up => cursor.shift_days(-7),
             .down => cursor.shift_days(7),
-            .home => cursor.shift_days(-@as(i8, @intCast(cursor.weekday()))),
-            .end => cursor.shift_days(6 - @as(i8, @intCast(cursor.weekday()))),
+            .home => cursor.shift_days(-@as(i8, @intCast(first.column(cursor.*)))),
+            .end => cursor.shift_days(6 - @as(i8, @intCast(first.column(cursor.*)))),
             .page_up => cursor.shift_month(if (key.mods.shift) -12 else -1),
             .page_down => cursor.shift_month(if (key.mods.shift) 12 else 1),
             .enter, .codepoint => saved: {
@@ -413,10 +430,10 @@ fn day_id(parent: Id, slot: usize, date: Date) Id {
     return id_file.make(week, part_source(), .{ .number = date.order_key() });
 }
 
-fn day_at(month: Date, slot: usize) ?Date {
+fn day_at(month: Date, slot: usize, first: Weekday) ?Date {
     assert(slot < DAY_SLOTS);
     var date: Date = .{ .year = month.year, .month = month.month, .day = 1 };
-    const offset = date.weekday();
+    const offset = first.column(date);
     if (slot < offset) return null;
     const day = slot - offset + 1;
     if (day > days_in_month(date.year, date.month)) return null;
@@ -470,7 +487,7 @@ fn pointer(
             view.cursor = view.cursor.shift_month(step);
         }
         for (&panel.days, 0..) |*hit, slot| {
-            const date = day_at(month, slot) orelse continue;
+            const date = day_at(month, slot, options.first_weekday) orelse continue;
             hit.* = try element.interact(ctx, src, day_id(panel_id, slot, date), .{
                 .tab = null,
                 .disabled = !can_pick(options, date, anchor),
@@ -538,7 +555,8 @@ fn draw_grid(
     defer ctx.close();
     try draw_header(ctx, panel, hits, options);
     _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = height } });
-    for (WEEKDAYS, 0..) |day, index| {
+    for (0..WEEKDAYS.len) |index| {
+        const day = WEEKDAYS[(index + @backingInt(options.first_weekday)) % WEEKDAYS.len];
         _ = try element.box_begin(ctx, @src(), .{
             .key = .{ .number = index },
             .width = .{ .fixed = width },
@@ -558,7 +576,7 @@ fn draw_grid(
         defer ctx.close();
         for (0..WEEKDAYS.len) |column| {
             const slot = week * WEEKDAYS.len + column;
-            if (day_at(panel.month, slot)) |date| {
+            if (day_at(panel.month, slot, options.first_weekday)) |date| {
                 var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
                 var bytes: [2]u8 = undefined;
                 const number = std.mem.print(&bytes, "{d}", .{date.day}) catch unreachable;
