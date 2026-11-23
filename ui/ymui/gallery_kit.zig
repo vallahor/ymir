@@ -14,13 +14,15 @@ const metrics = @import("metrics.zig");
 const buttons = @import("buttons.zig");
 const badges = @import("badge.zig");
 const progress = @import("progress.zig");
+const chart = @import("chart.zig");
+const plot = @import("plot.zig");
 
 const GalleryKit = @This();
 const Context = context.Context;
 const Error = context.Error;
 
 /// The pages; `none` shows the main gallery screen.
-pub const Page = enum(u8) { none, forms, values, choices, actions, canvas, tables };
+pub const Page = enum(u8) { none, forms, values, choices, actions, canvas, tables, charts, plots };
 
 page: Page = .none,
 
@@ -67,6 +69,8 @@ actions_fired: u32 = 0,
 // tables: the selected body row of the virtual table.
 tables_selected: ?u32 = null,
 
+// charts and plots: the kit keeps the hover cursor and scroll state.
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     _ = try component.column_begin(ctx, @src(), .{
@@ -91,6 +95,8 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
             else => |context_error| return context_error,
         },
         .tables => try kit.tables(ctx),
+        .charts => try chart_gallery(ctx, &CHART_EXAMPLES),
+        .plots => try chart_gallery(ctx, &PLOT_EXAMPLES),
     }
     component.column_end(ctx);
 }
@@ -501,4 +507,137 @@ fn tables(kit: *GalleryKit, ctx: *Context) Error!void {
         table.row_end(ctx);
         try table.table_end(ctx);
     }
+}
+
+const ChartExample = struct { data: chart.Data, options: chart.Options };
+const SERIES: []const chart.Series = &.{
+    .{ .name = "Requests", .y = &.{ 2, 4, 3, 8, 5, 7 } },
+    .{ .name = "Retries", .y = &.{ 1, 2, 2, 3, 2, 4 } },
+};
+const SLICE_NAMES: plot.Scale = .{ .category = &.{ "Active", "Idle", "Queued" } };
+const SLICES: chart.Series = .{ .y = &.{ 7, 4, 3 } };
+
+const CHART_EXAMPLES = [_]ChartExample{
+    .{ .data = .{ .line = SERIES }, .options = .{ .title = "Smooth line", .smooth = true } },
+    .{ .data = .{ .area = SERIES }, .options = .{ .title = "Stacked area", .stacked = true } },
+    .{ .data = .{ .bar = SERIES }, .options = .{ .title = "Grouped bars" } },
+    .{ .data = .{ .bar = SERIES }, .options = .{
+        .title = "Horizontal stack",
+        .stacked = true,
+        .orientation = .horizontal,
+    } },
+    .{ .data = .{ .scatter = SERIES }, .options = .{
+        .title = "Scatter",
+        .point_mark = .triangle,
+    } },
+    .{ .data = .{ .pie = SLICES }, .options = .{ .title = "Pie", .x_scale = SLICE_NAMES } },
+    .{ .data = .{ .donut = SLICES }, .options = .{ .title = "Donut", .x_scale = SLICE_NAMES } },
+    .{ .data = .{ .sparkline = SERIES }, .options = .{ .tag = "gallery_sparkline" } },
+    .{
+        .data = .{ .histogram = .{ .values = &.{ 0, 1, 1, 2, 2, 2, 2, 3, 3, 4 } } },
+        .options = .{ .title = "Histogram" },
+    },
+    .{ .data = .{ .heatmap = .{
+        .columns = 4,
+        .rows = 3,
+        .values = &.{ 0, 3, 7, 6, 2, 6, 5, 3, 4, 5, 9, 8 },
+    } }, .options = .{ .title = "Heatmap" } },
+};
+
+const PLOT_EXAMPLES = [_]ChartExample{
+    .{ .data = .{ .line = &.{.{ .y = &.{ 1, 9, 10, 300, 100, 1000 } }} }, .options = .{
+        .title = "Logarithmic scale",
+        .y_scale = .{ .log = .{ .start = 1, .end = 1000 } },
+    } },
+    .{ .data = .{ .line = &.{.{
+        .x = &.{ 1700000000, 1700000060, 1700000120, 1700000180 },
+        .y = &.{ 3, 4, 2, 7 },
+    }} }, .options = .{
+        .title = "UTC time",
+        .x_scale = .{ .time = .{ .start = 1700000000, .end = 1700000180 } },
+    } },
+    .{ .data = .{ .bar = SERIES }, .options = .{
+        .title = "Category bands",
+        .x_scale = .{ .category = &.{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" } },
+    } },
+    .{ .data = .{ .line = &.{
+        .{ .name = "North region", .y = &.{ 1, 2, 4 } },
+        .{ .name = "South region", .y = &.{ 2, 1, 6 } },
+        .{ .name = "East region", .y = &.{ 5, 4, 3 } },
+        .{ .name = "West region", .y = &.{ 8, 2, 6 } },
+        .{ .name = "Central region", .y = &.{ 6, 5, 4 } },
+        .{ .name = "Coastal region", .y = &.{ 2, 7, 6 } },
+        .{ .name = "Alpine region", .y = &.{ 4, 1, 2 } },
+        .{ .name = "Remote region", .y = &.{ 7, 4, 0 } },
+    } }, .options = .{ .title = "Dense legend" } },
+};
+
+fn chart_gallery(ctx: *Context, examples: []const ChartExample) Error!void {
+    std.debug.assert(examples.len <= CHART_EXAMPLES.len);
+    const scroll = @import("scroll.zig");
+    const line = ctx.metrics.line;
+    const column_width = ctx.text_size(.small, "0000000000000000000000000000000000000000").width;
+    const columns: u32 = @intFromFloat(std.math.clamp(
+        @floor(ctx.metrics.size.width / (column_width + 2 * ctx.metrics.gap(.md))),
+        1,
+        3,
+    ));
+    const total_rows: u32 = @divCeil(@as(u32, @intCast(examples.len)), columns);
+    const height = @min(10 * line, @max(2 * line, ctx.metrics.size.height - 5 * line));
+    const rows: u16 = @intFromFloat(std.math.clamp(
+        @floor((ctx.metrics.size.height - 5 * line) / (height + ctx.metrics.gap(.md))),
+        1,
+        @as(f32, @floatFromInt(total_rows)),
+    ));
+    const window = try scroll.scroll_list_begin(ctx, @src(), total_rows, .{
+        .rows = rows,
+        .row_height = height,
+        .gap = .md,
+    });
+    defer scroll.scroll_list_end(ctx);
+    for (window.first..window.end) |row| {
+        _ = try component.row_begin(ctx, @src(), .{
+            .key = .{ .number = row },
+            .width = .grow,
+            .height = .{ .fixed = height },
+            .gap = .md,
+        });
+        defer component.row_end(ctx);
+        const first = row * columns;
+        for (first..@min(examples.len, first + columns)) |index| {
+            const example = examples[index];
+            var options = example.options;
+            options.key = .{ .number = index };
+            if (example.data == .sparkline) {
+                _ = try component.column_begin(ctx, @src(), .{
+                    .key = options.key,
+                    .width = .grow,
+                    .height = .grow,
+                });
+                defer component.column_end(ctx);
+                _ = try element.label(ctx, @src(), "Sparkline", .{ .role = .bold });
+                try gallery_chart(ctx, example.data, options);
+            } else {
+                options.height = .{ .fixed = height };
+                try gallery_chart(ctx, example.data, options);
+            }
+        }
+    }
+}
+
+fn gallery_chart(ctx: *Context, data: chart.Data, options: chart.Options) Error!void {
+    _ = chart.chart(ctx, @src(), data, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.CommandsFull,
+        error.InvalidGeometry,
+        error.InvalidDomain,
+        error.InvalidValue,
+        error.InvalidRange,
+        error.NoSpaceLeft,
+        error.TooManyPoints,
+        error.TooManySeries,
+        error.InvalidData,
+        error.LegendTooLong,
+        => unreachable,
+        else => |context_error| return context_error,
+    };
 }
