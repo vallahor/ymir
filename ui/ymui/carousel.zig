@@ -67,7 +67,10 @@ pub fn carousel_begin(
     errdefer ctx.close();
     const viewport = try ctx.make_id(@src(), .none);
     const swipe = try read_swipe(ctx, src, viewport, pages, options);
-    var active = if (swipe) |direction| advance(current, last, direction, options.loop) else current;
+    var active = if (swipe) |direction|
+        advance(current, last, direction, options.loop)
+    else
+        current;
     if (pages > 1) active = try controls(ctx, src, active, last, options);
     const offset = try page_offset(ctx, src, id, active, last, swipe, options);
     try open_viewport(ctx, viewport, offset, options);
@@ -98,7 +101,11 @@ fn open_viewport(ctx: *Context, id: ids.Id, offset: f32, options: Options) Error
         .clip_x = true,
         .clip_y = true,
     });
-    if (horizontal) declaration.clip.child_offset.x = offset else declaration.clip.child_offset.y = offset;
+    if (horizontal) {
+        declaration.clip.child_offset.x = offset;
+    } else {
+        declaration.clip.child_offset.y = offset;
+    }
     try ctx.open(id, declaration, .{ .tag = try ctx.add_tag(id, options.viewport_tag) });
 }
 
@@ -190,9 +197,15 @@ fn page_offset(
     if (options.transition_ms == 0 or ctx.metrics.unit == .cell) return 0;
     const shown = try ctx.state(u32, id, 0, active);
     if (shown.* != active) {
-        const direction = swipe orelse if (options.loop and last > 1 and shown.* == last and
-            active == 0) Direction.next else if (options.loop and last > 1 and shown.* == 0 and
-            active == last) Direction.previous else if (active > shown.*) Direction.next else Direction.previous;
+        const wraps = options.loop and last > 1;
+        const direction = swipe orelse if (wraps and shown.* == last and active == 0)
+            Direction.next
+        else if (wraps and shown.* == 0 and active == last)
+            Direction.previous
+        else if (active > shown.*)
+            Direction.next
+        else
+            Direction.previous;
         shown.* = active;
         const sign: f32 = if (direction == .next) 1 else -1;
         try animation.animate(ctx, src, id, 0, .{

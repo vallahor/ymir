@@ -20,6 +20,38 @@ test "ymui plot: scales map and invert a reversed range" {
     try equal(1, try category.inverse(25, range));
 }
 
+test "ymui plot: point scales put endpoints on the range edges" {
+    const range: plot.Span = .{ .start = 80, .end = 0 };
+    const scale: plot.Scale = .{ .point = &.{ "one", "two", "three" } };
+    try equal(80, try scale.map(0, range));
+    try equal(40, try scale.map(1, range));
+    try equal(0, try scale.map(2, range));
+    try equal(1.5, try scale.inverse(20, range));
+    const ticks = try scale.ticks(2);
+    try std.testing.expectEqualSlices(f64, &.{ 0, 2 }, ticks.slice());
+    var buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    try std.testing.expectEqualStrings("three", try scale.label(2, .second, &buffer));
+    try std.testing.expectError(error.InvalidValue, scale.label(1.5, .second, &buffer));
+    const singleton: plot.Scale = .{ .point = &.{"only"} };
+    try equal(40, try singleton.map(0, range));
+    const empty: plot.Scale = .{ .point = &.{} };
+    try equal(0, (try empty.ticks(3)).len);
+}
+
+test "ymui plot: ordinal outputs repeat and unknown keys use the fallback" {
+    const scale: plot.Ordinal(u8) = .{ .category_count = 5, .outputs = &.{ 4, 9 } };
+    try equal(4, scale.map(@as(plot.CategoryIndex, @fromBackingInt(0))).?);
+    try equal(9, scale.map(@as(plot.CategoryIndex, @fromBackingInt(3))).?);
+    try equal(4, scale.map(@as(plot.CategoryIndex, @fromBackingInt(4))).?);
+    try equal(null, scale.map(@as(plot.CategoryIndex, @fromBackingInt(5))));
+    var custom = scale;
+    custom.unknown = 2;
+    try equal(2, custom.map(@as(plot.CategoryIndex, @fromBackingInt(5))).?);
+    try equal(2, custom.map(null).?);
+    custom.outputs = &.{};
+    try equal(null, custom.map(@as(plot.CategoryIndex, @fromBackingInt(0))));
+}
+
 test "ymui plot: zero spans and single points use a midpoint or one tick" {
     const scale: plot.Scale = .{ .linear = .{ .start = -4, .end = -4 } };
     try equal(10, try scale.map(-4, .{ .start = 0, .end = 20 }));
@@ -98,6 +130,72 @@ const Canvas = @import("canvas.zig");
 const Context = @import("context.zig").Context;
 const Metrics = @import("metrics.zig").Metrics;
 const Testing = @import("testing.zig").Testing;
+
+test "ymui plot: stack columns keep baseline order and bound their input" {
+    var stack: plot.Stack = .{};
+    try equal(plot.Span{ .start = 0, .end = 2 }, try stack.push(2));
+    try equal(plot.Span{ .start = 2, .end = -1 }, try stack.push(-3));
+    try equal(plot.Span{ .start = -1, .end = -1 }, try stack.push(null));
+    stack = .{ .mode = .diverging };
+    try equal(plot.Span{ .start = 0, .end = -3 }, try stack.push(-3));
+    try equal(plot.Span{ .start = 0, .end = 5 }, try stack.push(5));
+    try equal(plot.Span{ .start = -3, .end = -5 }, try stack.push(-2));
+    try equal(plot.Span{ .start = 5, .end = 5 }, try stack.push(null));
+    try std.testing.expectError(error.InvalidValue, stack.push(std.math.nan(f64)));
+    for (4..plot.Stack.SERIES_MAX) |_| _ = try stack.push(0);
+    try std.testing.expectError(error.TooManySeries, stack.push(0));
+    stack = .{};
+    const largest = std.math.floatMax(f64);
+    _ = try stack.push(largest);
+    try equal(plot.Span{ .start = largest, .end = largest }, try stack.push(largest));
+}
+
+const ArcScreen = struct {
+    arc: plot.Arc,
+
+    pub fn run(screen: *ArcScreen, ctx: *Context) Canvas.Error!void {
+        const canvas = try Canvas.canvas_begin(ctx, @src(), .{ .height = .{ .fixed = 20 } });
+        defer Canvas.canvas_end(ctx);
+        if (canvas.rect() == null) return;
+        try screen.arc.draw(canvas, .{ .fill = .success });
+    }
+};
+
+test "ymui plot: filled ring sectors have centroids, angular bounds, and padding" {
+    var screen: ArcScreen = .{ .arc = .{
+        .center = .{ .x = 10, .y = 10 },
+        .outer_radius = 8,
+        .inner_radius = 4,
+        .sweep = std.math.pi,
+        .pad = 0.5,
+    } };
+    const center = try screen.arc.centroid();
+    try approx(@as(f32, 16), center.x, 1e-5);
+    try approx(@as(f32, 10), center.y, 1e-5);
+    try expect(screen.arc.contains(center));
+    try expect(!screen.arc.contains(screen.arc.center));
+    try expect(!screen.arc.contains(.{ .x = 4, .y = 10 }));
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var testing: Testing = .init(gpa, .cells(40, 24));
+    defer testing.deinit();
+    _ = try testing.settle(ctx, &screen);
+    const renderer = @import("renderer.zig");
+    const frame = try renderer.run_frame(ctx, &testing, &screen);
+    const points = frame.points(frame.shapes[0].points);
+    try equal(30, points.len);
+    try expect(points[0].x > 0);
+    try equal(.success, frame.shapes[0].paint.fill);
+    screen.arc.inner_radius = 0;
+    const full_sector = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(16, full_sector.shapes[0].points.len);
+    screen.arc.sweep = screen.arc.pad;
+    const empty = try renderer.run_frame(ctx, &testing, &screen);
+    try equal(0, empty.shapes.len);
+    screen.arc.inner_radius = 9;
+    try std.testing.expectError(error.InvalidGeometry, screen.arc.centroid());
+}
 
 const LayoutScreen = struct {
     area: Canvas.Rect = .{},

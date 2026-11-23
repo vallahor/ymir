@@ -26,6 +26,7 @@ const MARK_OPS_MAX = Canvas.OPS_MAX - 96;
 const MARK_POINTS_MAX = Canvas.POINTS_MAX - 2 * (2 * plot.TICKS_MAX + 2);
 comptime {
     std.debug.assert(plot.LEGEND_MAX == SERIES_MAX);
+    std.debug.assert(plot.Stack.SERIES_MAX == SERIES_MAX);
     std.debug.assert(2 * CANDLES_MAX < MARK_OPS_MAX);
     std.debug.assert(SANKEY_LINKS_MAX + 2 * SANKEY_NODES_MAX < MARK_OPS_MAX);
     std.debug.assert(2 * (RIBBON_STEPS + 1) * SANKEY_LINKS_MAX < MARK_POINTS_MAX);
@@ -43,6 +44,8 @@ pub const Series = struct {
     /// An empty x slice uses zero-based indices.
     x: []const f64 = &.{},
     y: []const f64,
+    /// Null is an unknown key when the chart has an ordinal color scale.
+    category: ?plot.CategoryIndex = null,
 };
 
 pub const Histogram = struct {
@@ -124,6 +127,8 @@ pub const Options = struct {
     y_label: []const u8 = "",
     axes: bool = true,
     legend: LegendMode = .auto,
+    /// Styles line, area, bar, scatter, sparkline, and radar series and their legend.
+    series_colors: ?plot.Ordinal(ColorToken) = null,
     disabled: bool = false,
     tab_index: u16 = 0,
     smooth: bool = false,
@@ -256,16 +261,15 @@ fn series_bounds(view: View, options: Options) Error!Bounds {
 fn stack_span(series: []const Series, s: usize, i: usize, stacked: bool) Error!plot.Span {
     const value = series[s].y[i];
     if (!stacked) return .{ .start = 0, .end = value };
-    var base: f128 = 0;
+    var stack: plot.Stack = .{ .mode = .diverging };
     const x = x_at(series[s], i);
     std.debug.assert(s < SERIES_MAX);
     for (series[0..s]) |previous| {
         if (i >= previous.y.len) continue;
         if (x_at(previous, i) != x) return error.InvalidData;
-        const add = previous.y[i];
-        if ((value < 0) == (add < 0)) base += add;
+        _ = try stack.push(previous.y[i]);
     }
-    return .{ .start = saturate(base), .end = saturate(base + value) };
+    return try stack.push(value);
 }
 
 fn saturate(value: f128) f64 {
@@ -501,10 +505,14 @@ fn prepare_drawing(
     var y: plot.Scale = options.y_scale orelse .{ .linear = bounds.y };
     if (horizontal) std.mem.swap(plot.Scale, &x, &y);
     var count: u8 = 0;
+    const colors = switch (view.kind) {
+        .line, .area, .bar, .scatter, .sparkline, .radar => options.series_colors,
+        .pie, .donut, .histogram, .heatmap, .candlestick, .sankey => null,
+    };
     if (legend and !inline_plot) {
         for (view.series, 0..) |series, s| {
             if (series.name.len == 0 or series.y.len == 0) continue;
-            entries[count] = .{ .name = series.name, .color = palette[s] };
+            entries[count] = .{ .name = series.name, .color = series_color(series, s, colors) };
             count += 1;
         }
     }
@@ -601,6 +609,14 @@ fn draw_marks(
     if (cursor) |point| try crosshair(canvas, area, point);
 }
 
+fn series_color(series: Series, index: usize, scale: ?plot.Ordinal(ColorToken)) ColorToken {
+    std.debug.assert(index < SERIES_MAX);
+    if (scale) |colors| {
+        if (colors.map(series.category)) |color| return color;
+    }
+    return palette[index];
+}
+
 const Mark = struct { point: Point, base: Point, index: u16 };
 
 fn draw_series(
@@ -647,7 +663,7 @@ fn draw_series(
             };
         }
         const selected = decimate(marks, mapping, budget);
-        const color = palette[s];
+        const color = series_color(series, s, options.series_colors);
         switch (view.kind) {
             .line, .sparkline => try draw_line(canvas, selected, color, smooth, radius),
             .area => try draw_area(canvas, selected, color, options.area_alpha, radius),
@@ -985,18 +1001,15 @@ fn draw_radial(
         if (angle <= 0) continue;
         const start: f32 = @floatCast(span.start);
         const middle = start + angle / 2;
-        const steps: usize = @intFromFloat(@max(2, @ceil(angle / std.math.tau * 32)));
-        var points: [2 * (32 + 1)]Point = undefined;
-        const count = steps + 1;
-        for (0..count) |j| {
-            const a = start + angle * scalar(j) / scalar(steps);
-            points[j] = radial_point(area, 1, a);
-            points[2 * count - j - 1] = radial_point(area, inner, a);
-        }
-        if (inner == 0) points[count] = area.center();
-        try canvas.polygon(points[0..if (inner == 0) count + 1 else 2 * count], .{
-            .fill = palette[i % SERIES_MAX],
-        });
+        const radius = @min(area.width, area.height) / 2;
+        const arc: plot.Arc = .{
+            .center = area.center(),
+            .outer_radius = radius,
+            .inner_radius = radius * inner,
+            .start = start,
+            .sweep = angle,
+        };
+        try arc.draw(canvas, .{ .fill = palette[i % SERIES_MAX] });
         if (angle < options.slice_label_angle) continue;
         const anchor = radial_point(area, (1 + inner) / 2, middle);
         const width = 2 * @min(anchor.x - area.x, area.x + area.width - anchor.x);
@@ -1119,9 +1132,10 @@ fn draw_radar(canvas: Canvas, area: Rect, radar: Radar, options: Options) DrawEr
                 .point = @intCast(i),
             }, options.axes);
         }
+        const color = series_color(series, index, options.series_colors);
         try canvas.polygon(vertices[0..series.y.len], .{
-            .fill = palette[index],
-            .stroke = palette[index],
+            .fill = color,
+            .stroke = color,
             .stroke_width = plot.stroke_width(canvas.ctx),
             .alpha = options.area_alpha,
         });
