@@ -71,6 +71,25 @@ test "sidebar children: fold and expand without selecting a row" {
     try T.expect(s.ctx.find_tag("child_0_0") != null);
 }
 
+test "sidebar children: a repeated owner cannot replace the session page or repeat a roster" {
+    var s = try Screen.init();
+    defer s.deinit();
+    try s.owner();
+    const before = s.app.side.item_count;
+    try T.expectError(error.DuplicateSessionId, s.app.set_sessions(&.{
+        .{ .id = "root", .title = "First copy", .status = .running },
+        .{ .id = "other", .status = .idle },
+        .{ .id = "root", .title = "Second copy", .status = .interrupted },
+    }));
+    try s.frame();
+    try T.expectEqual(1, s.app.session_count());
+    try T.expectEqualStrings("", s.app.session_title(0));
+    try T.expectEqual(.idle, s.app.session_status(0));
+    try T.expectEqual(before, s.app.side.item_count);
+    try T.expect(s.ctx.find_tag("child_0_0") != null);
+    try T.expect(try s.selected("session_0"));
+}
+
 test "sidebar children: a worker gets the selection and the owner takes it back" {
     var s = try Screen.init();
     defer s.deinit();
@@ -130,12 +149,14 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     const session = "{\"id\":\"b\",\"status\":\"idle\",\"last_seq\":0}";
     const roster = "{\"session\":\"wanted\",\"state\":\"failed\"}";
     const sessions = "{\"sessions\":[{\"id\":\"a\",\"status\":\"idle\"}," ++
-        "{\"id\":\"b\",\"status\":\"idle\"}]}";
+        "{\"id\":\"b\",\"status\":\"idle\"},{\"id\":\"c\",\"status\":\"idle\"}]}";
+    const vanished = "{\"session\":\"gone\",\"state\":\"done\"}";
     try w.interface.writeAll(comptime reply(1, sessions) ++ reply(2, "{}") ++
         reply(3, "{\"workers\":[" ++ roster ++ "]}") ++
-        reply(4, "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++ session ++
+        reply(4, "{\"workers\":[" ++ vanished ++ "]}") ++
+        reply(5, "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++ session ++
             ",\"workers\":[{\"session\":\"other\",\"state\":\"done\"}," ++ roster ++ "]}}") ++
-        reply(5, "{\"session\":" ++ session ++ "}") ++ reply(6, "{}"));
+        reply(6, "{\"session\":" ++ session ++ "}") ++ reply(7, "{}"));
     // The test peer serves only these calls; do not send a settings or grammar request.
     c.served = .empty;
     inline for (.{
@@ -168,4 +189,19 @@ test "sidebar children: switch owners by run id and show resumed state from the 
         try T.expect(std.mem.find(u8, s.t.recorded(), label) != null);
         try T.expectEqual(2, s.app.worker_count());
     }
+
+    // The background row for "gone" still exists. Its owner's fresh roster replaces it.
+    const owner = "{\"id\":\"c\",\"status\":\"idle\",\"last_seq\":0}";
+    const present = "{\"session\":\"replacement\",\"state\":\"running\"}";
+    const snapshot = "{\"last_seq\":0,\"snapshot\":{\"snapshot_seq\":0,\"session\":" ++
+        owner ++ ",\"workers\":[" ++ present ++ "]}}";
+    try w.interface.writeAll(comptime reply(8, snapshot) ++
+        reply(9, "{\"session\":" ++ owner ++ "}") ++ reply(10, "{}"));
+    try s.click("child_2_1");
+    try link.perform(&s.app, &c, arena, project);
+    try s.frame();
+    try T.expectEqualStrings("c", s.app.current().?);
+    try T.expectEqual(null, s.app.active_worker_tab());
+    try T.expect(try s.selected("session_2"));
+    try T.expect(!try s.selected("child_2_0"));
 }
