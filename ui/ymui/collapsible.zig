@@ -18,6 +18,7 @@ const MOTION_MS = 120;
 pub const ITEMS_MAX = 32;
 
 pub const Icons = struct { closed: command.Icon, open: command.Icon };
+pub const Motion = enum { instant, reveal };
 
 pub const Options = struct {
     key: Key = .none,
@@ -27,6 +28,8 @@ pub const Options = struct {
     width: element.Sizing = .grow,
     size: metrics.ControlSize = .medium,
     icons: ?Icons = null,
+    /// Reveal the body in pixels. Closing, cell layout and reduced motion are instant.
+    motion: Motion = .instant,
 };
 
 pub const Result = struct { open: bool, changed: bool };
@@ -54,6 +57,7 @@ pub fn collapsible_begin(
 pub fn collapsible_end(ctx: *Context) void {
     ctx.close();
     ctx.close();
+    ctx.close();
 }
 
 pub const Mode = enum(u8) { single, multiple };
@@ -69,6 +73,7 @@ pub const AccordionOptions = struct {
     bordered: bool = false,
     disabled_items: ?[]const bool = null,
     icons: ?Icons = null,
+    motion: Motion = .instant,
 };
 
 const Header = struct { id: id_file.Id, states: style.States };
@@ -80,6 +85,7 @@ pub const Accordion = struct {
     headers: [ITEMS_MAX]Header = undefined,
     size: metrics.ControlSize,
     icons: ?Icons,
+    motion: Motion,
 };
 
 /// Reads every header before any body draws. In single mode, give at most one open flag.
@@ -106,6 +112,7 @@ pub fn accordion_begin(
         .count = @intCast(open.len),
         .size = options.size,
         .icons = options.icons,
+        .motion = options.motion,
     };
     for (open, 0..) |*flag, index| {
         const id = try ctx.make_id(@src(), .{ .number = index });
@@ -142,6 +149,7 @@ pub fn accordion_item_begin(
         .tag = tag,
         .size = accordion.size,
         .icons = accordion.icons,
+        .motion = accordion.motion,
     });
     return open;
 }
@@ -185,7 +193,8 @@ fn draw_section(
         .overlay_border = true,
         .gap = .sm,
     });
-    const part = if (options.icons == null)
+    const reveal = pixel and options.motion == .reveal;
+    const part = if (options.icons == null or reveal)
         try animation.fade(ctx, @src(), header.id, 0, open, MOTION_MS)
     else
         0;
@@ -195,7 +204,7 @@ fn draw_section(
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = .small,
-        .rotation = part * (std.math.pi / 2.0),
+        .rotation = if (options.icons == null) part * (std.math.pi / 2.0) else 0,
         .color = look.text(),
         .wrap = .none,
     });
@@ -205,12 +214,32 @@ fn draw_section(
         .wrap = .none,
     });
     ctx.close();
-    if (open) {
-        _ = try element.box_begin(ctx, @src(), .{
-            .direction = .column,
-            .width = .grow,
-            .padding = .md,
-            .gap = .sm,
-        });
-    } else ctx.close();
+    if (!open) {
+        ctx.close();
+        return;
+    }
+    try body_begin(ctx, if (reveal) part else 1);
+}
+
+fn body_begin(ctx: *Context, part: f32) Error!void {
+    assert(part >= 0);
+    assert(part <= 1);
+    const viewport = try ctx.make_id(@src(), .none);
+    const content = try ctx.make_id(@src(), .none);
+    const natural = if (ctx.box_of(content)) |box| box.height else 0;
+    // Clay treats a zero maximum as unbounded. A subpixel minimum keeps the body clipped.
+    const height = @max(1.0 / 1024.0, natural * part);
+    try element.box_open(ctx, viewport, .{
+        .direction = .column,
+        .width = .grow,
+        .height = if (part < 1) .{ .fixed = height } else .fit,
+        .clip_y = part < 1,
+    });
+    errdefer ctx.close();
+    try element.box_open(ctx, content, .{
+        .direction = .column,
+        .width = .grow,
+        .padding = .md,
+        .gap = .sm,
+    });
 }
