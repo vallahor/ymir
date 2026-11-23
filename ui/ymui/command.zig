@@ -503,6 +503,8 @@ pub const Frame = struct {
     scroll_hint: ?ScrollHint = null,
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
+    /// The color of the caret: the text color of the frame's theme, as the reference draws it.
+    caret_color: Rgba = Theme.default.colors.get(.text),
     /// The call that asked for the next frame, if one did.
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.
