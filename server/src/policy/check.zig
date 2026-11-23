@@ -709,6 +709,11 @@ test "one check: a floor hard lock denies with the hard-lock text; the audit row
     const a = arena.allocator();
     const cases = [_]struct { command: []const u8, text: []const u8, rule: []const u8 }{
         .{ .command = "sudo true", .text = "sudo", .rule = "deny exec sudo|doas *" },
+        .{
+            .command = "b''ash <<E\nsudo --version\nE",
+            .text = "sudo",
+            .rule = "deny exec sudo|doas *",
+        },
         .{ .command = "doas true", .text = "sudo", .rule = "deny exec sudo|doas *" },
         .{ .command = "dd if=/dev/zero of=x", .text = "dd", .rule = "deny exec dd *" },
         .{ .command = "mkfs.ext4 /dev/x", .text = "mkfs", .rule = "deny exec mkfs* *" },

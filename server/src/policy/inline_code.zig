@@ -876,93 +876,8 @@ const Command = struct {
     loose: bool,
 };
 
-const Keyword = enum {
-    @"{",
-    @"}",
-    @"!",
-    then,
-    do,
-    @"else",
-    elif,
-    @"if",
-    @"while",
-    until,
-    done,
-    fi,
-    esac,
-    function,
-};
-
-/// The wrapper options that take the next word.
-const VALUE_FLAGS = std.StaticStringMap(void).initComptime(.{
-    .{"-I"}, .{"-n"}, .{"-P"}, .{"-L"}, .{"-s"},      .{"-d"},      .{"-E"},             .{"-u"},
-    .{"-k"}, .{"-C"}, .{"-S"}, .{"-a"}, .{"--unset"}, .{"--chdir"}, .{"--split-string"},
-});
-
 /// The words of a header line that make its here-doc bodies loose commands.
 const ShellWord = enum { sh, bash, zsh, dash, ksh, eval, source };
-
-const Head = struct {
-    at: usize,
-    /// `env -S`'s string and the words after it: env runs them as one command line.
-    split: ?[]const u8 = null,
-    /// `command -v name` looks the name up; it does not run it.
-    lookup: bool = false,
-};
-
-/// The command word of a simple command: after assignments, keywords and wrappers with their
-/// options (matched by base name: `/usr/bin/env`).
-fn command_head(arena: std.mem.Allocator, words: []const []const u8) Error!Head {
-    var head: Head = .{ .at = 0 };
-    var at: usize = 0;
-    while (at < words.len) {
-        const word = words[at];
-        if (std.meta.stringToEnum(Keyword, word)) |keyword| {
-            at += if (keyword == .function) 2 else 1;
-            continue;
-        }
-        if (bash.is_assignment(word)) {
-            at += 1;
-            continue;
-        }
-        const wrapper = bash.Program.of(bash.basename(word)) orelse break;
-        if (!wrapper.is_wrapper()) break;
-        at += 1;
-        while (at < words.len) {
-            const flag = words[at];
-            const digit = flag.len > 0 and std.ascii.isDigit(flag[0]);
-            const is_option = std.mem.startsWith(u8, flag, "-") or digit;
-            if (!is_option) break;
-            if (wrapper == .env and head.split == null) {
-                head.split = try env_split(arena, flag, words[at + 1 ..]);
-            }
-            const lookup_flag = std.meta.stringToEnum(enum { @"-v", @"-V" }, flag) != null;
-            if (wrapper == .command and lookup_flag) head.lookup = true;
-            at += if (VALUE_FLAGS.has(flag)) 2 else 1;
-        }
-    }
-    head.at = @min(at, words.len);
-    return head;
-}
-
-fn env_split(
-    arena: std.mem.Allocator,
-    flag: []const u8,
-    after: []const []const u8,
-) Error!?[]const u8 {
-    const rest = try std.mem.join(arena, " ", after);
-    if (std.meta.stringToEnum(enum { @"-S", @"--split-string" }, flag) != null) {
-        return if (after.len > 0) rest else null;
-    }
-    const prefix = "--split-string=";
-    if (std.mem.startsWith(u8, flag, prefix)) {
-        return try std.mem.concat(arena, u8, &.{ flag[prefix.len..], " ", rest });
-    }
-    if (std.mem.startsWith(u8, flag, "-S") and flag.len > 2) {
-        return try std.mem.concat(arena, u8, &.{ flag[2..], " ", rest });
-    }
-    return null;
-}
 
 /// Every simple command of a text, with the commands inside `sh -c '...'`, `eval ...`,
 /// `env -S '...'`, `$(...)`, backticks and here-doc bodies fed to a shell. Here-doc bodies:
@@ -1105,7 +1020,7 @@ const Walk = struct {
             walker.overflow = true;
             return false;
         }
-        const head = try command_head(walker.arena, words);
+        const head = try bash.command_head(walker.arena, words);
         if (head.split) |split| {
             try walker.walk(split, depth + 1, loose);
             // The nested walk can consume the last command slot.
@@ -1130,28 +1045,14 @@ const Walk = struct {
             .sh, .bash, .zsh, .dash, .ksh => {},
             else => return false,
         }
-        var operand = false;
-        var at: usize = 0;
-        while (at < args.len) : (at += 1) {
-            const arg = args[at];
-            const set_option = arg.len == 2 and (arg[0] == '-' or arg[0] == '+') and
-                (arg[1] == 'o' or arg[1] == 'O');
-            if (set_option and at + 1 < args.len and !std.mem.startsWith(u8, args[at + 1], "-")) {
-                // -o pipefail
-                at += 1;
-            } else if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and
-                std.mem.findScalar(u8, arg, 'c') != null)
-            {
-                // After an operand, -c is the script's own option.
-                if (at + 1 < args.len) try walker.walk(args[at + 1], depth + 1, loose or operand);
+        switch (bash.shell_input(args)) {
+            .stdin => return true,
+            .operand => return false,
+            .command => |c| {
+                if (c.script) |script| try walker.walk(script, depth + 1, loose or c.after_operand);
                 return false;
-            } else if (std.mem.eql(u8, arg, "--") or arg.len == 0 or
-                (arg[0] != '-' and arg[0] != '+'))
-            {
-                operand = true;
-            }
+            },
         }
-        return !operand;
     }
 
     /// Walks the `$(...)` and backticks of a word, a comment or a here-doc body: outside single

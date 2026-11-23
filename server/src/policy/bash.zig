@@ -86,14 +86,18 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
     try parser.push_source(command, 0);
     var done: u32 = 0;
     while (parser.sources.items.len > 0) : (done += 1) {
-        assert(done < SOURCES_MAX + 1);
+        // Nested bodies can refill the queue after earlier sources have been popped.
+        if (done > SOURCES_MAX) {
+            parser.lock("command nested too deep to check");
+            break;
+        }
         const source = parser.sources.pop().?;
         try parse_source(&parser, source);
     }
     return .{ .actions = parser.actions.items, .hard_lock = parser.hard_lock };
 }
 
-const Separator = enum { sequence, pipe };
+const Separator = enum { sequence, pipe, newline };
 
 const Redirect = enum { write, read, heredoc, herestring, dup };
 
@@ -142,11 +146,8 @@ const Lexer = struct {
         const rest = text[lexer.at..];
         switch (byte) {
             '\n' => {
-                const header = text[lexer.line_start..lexer.at];
                 lexer.at += 1;
-                try lexer.heredoc_bodies(header);
-                lexer.line_start = lexer.at;
-                return .{ .separator = .sequence };
+                return .{ .separator = .newline };
             },
             ';', '(', ')', '{', '}' => {
                 // `{` and `}` only group when alone; a word like `{a,b}` stays a word.
@@ -280,8 +281,8 @@ const Lexer = struct {
 
     /// After a newline: the bodies of the pending here-docs. A body is text, and its `$(...)`
     /// and backtick bodies are read when the delimiter is not quoted (the shell expands
-    /// them). It is read as commands when its header line names a shell, its delimiter is odd
-    /// (`<<1`, `<<$(x)`) or no terminator line follows.
+    /// them). Read commands if the owner takes its script from stdin, the header names a shell,
+    /// the delimiter is odd (`<<1`, `<<$(x)`), or no terminator line follows.
     fn heredoc_bodies(lexer: *Lexer, header: []const u8) Error!void {
         const text = lexer.text;
         const commands_line = shell_line(header);
@@ -301,7 +302,7 @@ const Lexer = struct {
                 }
             }
             const body = text[start..end];
-            if (!terminated or heredoc.odd or commands_line) {
+            if (heredoc.shell_stdin or !terminated or heredoc.odd or commands_line) {
                 try lexer.parser.push_source(body, lexer.depth + 1);
             } else if (!heredoc.quoted) {
                 try lexer.scan(body);
@@ -343,7 +344,12 @@ const Lexer = struct {
 
 /// A here-doc of a command line: its delimiter without quotes, whether it was quoted (no
 /// expansion in the body) and whether it is odd (not a name or a quoted word).
-const Heredoc = struct { delimiter: []const u8, quoted: bool, odd: bool };
+const Heredoc = struct {
+    delimiter: []const u8,
+    quoted: bool,
+    odd: bool,
+    shell_stdin: bool = false,
+};
 
 /// The end of the `$(...)` at `text[start]`: the index after its closing parenthesis, or
 /// the text's end.
@@ -461,6 +467,7 @@ const Command = struct {
 fn parse_source(parser: *Parser, source: Source) Error!void {
     var lexer: Lexer = .{ .parser = parser, .text = source.text, .depth = source.depth };
     var command: Command = .{};
+    var first_heredoc: usize = 0;
     var pending: ?Redirect = null;
     var tokens: usize = 0;
     const tokens_max = source.text.len + 2;
@@ -482,6 +489,13 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
             },
             .redirect => |kind| pending = kind,
             .separator => |separator| {
+                const docs = lexer.heredocs.items[first_heredoc..];
+                try mark_shell_input(parser.arena, command.words.items, docs);
+                if (separator == .newline) {
+                    try lexer.heredoc_bodies(lexer.text[lexer.line_start .. lexer.at - 1]);
+                    lexer.line_start = lexer.at;
+                }
+                first_heredoc = lexer.heredocs.items.len;
                 const program = try finish(parser, &command, source.depth);
                 command = .{ .piped_from = if (separator == .pipe) program else null };
             },
@@ -742,10 +756,13 @@ fn finish(parser: *Parser, command: *Command, depth: u32) Error!?Program {
     };
     switch (program) {
         .sh, .bash, .zsh, .dash, .ksh => {
-            if (!try shell_script(parser, args, depth)) {
-                // A shell that reads its script from a pipe.
-                const fetched = command.piped_from == .curl or command.piped_from == .wget;
-                if (fetched) parser.lock(FETCH_LOCK);
+            switch (shell_input(args)) {
+                .stdin => {
+                    const fetched = command.piped_from == .curl or command.piped_from == .wget;
+                    if (fetched) parser.lock(FETCH_LOCK);
+                },
+                .command => |c| if (c.script) |script| try parser.push_source(script, depth + 1),
+                .operand => {},
             }
         },
         .eval => if (args.len > 0) {
@@ -804,10 +821,63 @@ fn split_line(
     return try std.mem.concat(arena, u8, &.{ value, " ", tail });
 }
 
-/// Queues a shell's `-c` script (`bash -lc '...'`, `bash -o pipefail -c '...'`, also after an
-/// operand: `sh x.sh -c '...'`). False: the shell reads its script from stdin (no `-c`, no
-/// operand).
-fn shell_script(parser: *Parser, args: []const []const u8, depth: u32) Error!bool {
+/// The wrapper options that take the next word.
+const VALUE_FLAGS = std.StaticStringMap(void).initComptime(.{
+    .{"-I"}, .{"-n"}, .{"-P"}, .{"-L"}, .{"-s"},      .{"-d"},      .{"-E"},             .{"-u"},
+    .{"-k"}, .{"-C"}, .{"-S"}, .{"-a"}, .{"--unset"}, .{"--chdir"}, .{"--split-string"},
+});
+
+const CommandHead = struct {
+    at: usize,
+    /// `env -S`'s string and the words after it: env runs them as one command line.
+    split: ?[]const u8 = null,
+    /// `command -v name` looks the name up; it does not run it.
+    lookup: bool = false,
+};
+
+/// The command word of a simple command: after assignments, keywords and wrappers with their
+/// options (matched by base name: `/usr/bin/env`).
+pub fn command_head(arena: std.mem.Allocator, words: []const []const u8) Error!CommandHead {
+    var head: CommandHead = .{ .at = 0 };
+    var at: usize = 0;
+    while (at < words.len) {
+        const word = words[at];
+        if (std.meta.stringToEnum(Keyword, word)) |keyword| {
+            at += if (keyword == .function) 2 else 1;
+            continue;
+        }
+        if (is_assignment(word)) {
+            at += 1;
+            continue;
+        }
+        const wrapper = Program.of(basename(word)) orelse break;
+        if (!wrapper.is_wrapper()) break;
+        at += 1;
+        while (at < words.len) {
+            const flag = words[at];
+            const digit = flag.len > 0 and std.ascii.isDigit(flag[0]);
+            const is_option = std.mem.startsWith(u8, flag, "-") or digit;
+            if (!is_option) break;
+            if (wrapper == .env and head.split == null) {
+                head.split = try split_line(arena, flag, words[at + 1 ..]);
+            }
+            const lookup_flag = std.meta.stringToEnum(enum { @"-v", @"-V" }, flag) != null;
+            if (wrapper == .command and lookup_flag) head.lookup = true;
+            at += if (VALUE_FLAGS.has(flag)) 2 else 1;
+        }
+    }
+    head.at = @min(at, words.len);
+    return head;
+}
+
+const ShellInput = union(enum) {
+    stdin,
+    operand,
+    command: struct { script: ?[]const u8, after_operand: bool },
+};
+
+/// Both policy passes use the same test for a shell that takes its script from stdin.
+pub fn shell_input(args: []const []const u8) ShellInput {
     var operand = false;
     var at: usize = 0;
     while (at < args.len) : (at += 1) {
@@ -820,13 +890,33 @@ fn shell_script(parser: *Parser, args: []const []const u8, depth: u32) Error!boo
         }
         const short = arg.len > 1 and arg[0] == '-' and arg[1] != '-';
         if (short and std.mem.findScalar(u8, arg, 'c') != null) {
-            if (at + 1 < args.len) try parser.push_source(args[at + 1], depth + 1);
-            return true;
+            return .{ .command = .{
+                .script = if (at + 1 < args.len) args[at + 1] else null,
+                .after_operand = operand,
+            } };
         }
         const word = arg.len == 0 or (arg[0] != '-' and arg[0] != '+');
         if (word or option_of(arg) == .@"--") operand = true;
     }
-    return operand;
+    return if (operand) .operand else .stdin;
+}
+
+/// Mark only the redirects of this simple command, not the whole header line.
+fn mark_shell_input(
+    arena: std.mem.Allocator,
+    words: []const []const u8,
+    heredocs: []Heredoc,
+) Error!void {
+    if (heredocs.len == 0) return;
+    const head = try command_head(arena, words);
+    if (head.at == words.len) return;
+    switch (Program.of(basename(words[head.at])) orelse return) {
+        .sh, .bash, .zsh, .dash, .ksh => {},
+        else => return,
+    }
+    if (shell_input(words[head.at + 1 ..]) == .stdin) {
+        for (heredocs) |*doc| doc.shell_stdin = true;
+    }
 }
 
 /// Does `find` act on what it finds (`-exec`, `-delete`, ...), not only list it?
@@ -1394,6 +1484,49 @@ test "bash parse: the git, chmod, sqlite and find hard locks" {
         "ls -t $(find /w/proj/.ymir/local/sessions -maxdepth 3 -name session.db) | head -3",
     };
     for (listing) |command| try testing.expect((try parse(a, command, worktree)).hard_lock == null);
+}
+
+test "bash parse: here-doc owner follows the decoded shell word" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .cwd = "/p" };
+    const a = arena.allocator();
+    for ([_][]const u8{ "b\\ash", "b''ash", "\"b\"ash", "env --unset NAME b''ash" }) |owner| {
+        // Two bodies on one line belong to different commands. Only the second is source.
+        const input = try a.print("cat <<X; <<Y {s}\necho first\nX\necho second\nY", .{owner});
+        const parsed = try parse(a, input, context);
+        try testing.expect(parsed.hard_lock == null);
+        try expect_action(parsed, .exec, "echo second");
+        for (parsed.actions) |item| try testing.expect(!std.mem.eql(u8, item.target, "echo first"));
+    }
+    for ([_][]const u8{ "cat", "b''ash script", "b''ash -c :" }) |owner| {
+        const input = try a.print("{s} <<E\necho data\nE", .{owner});
+        const parsed = try parse(a, input, context);
+        for (parsed.actions) |item| try testing.expect(!std.mem.eql(u8, item.target, "echo data"));
+    }
+}
+
+test "bash parse: here-doc owner respects the source depth" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const context: Context = .{ .cwd = "/p" };
+    var input: []const u8 = "echo marker";
+    for (0..DEPTH_MAX) |level| {
+        input = try a.print("b''ash <<'END{d}'\n{s}\nEND{d}", .{ level, input, level });
+    }
+    const parsed = try parse(a, input, context);
+    try testing.expectEqualStrings("command nested too deep to check", parsed.hard_lock orelse "");
+}
+
+test "bash parse: here-doc owners cannot refill the source queue without a limit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var input: std.ArrayList(u8) = .empty;
+    for (0..SOURCES_MAX) |_| try input.appendSlice(a, "b''ash <<E\neval :\nE\n");
+    const parsed = try parse(a, input.items, .{ .cwd = "/p" });
+    try testing.expectEqualStrings("command nested too deep to check", parsed.hard_lock orelse "");
 }
 
 test "bash parse: here-doc bodies are text, sqlite opens for writing" {
