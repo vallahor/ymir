@@ -598,6 +598,9 @@ test "gui paint: each role draws one marked glyph on its measured cap baseline" 
             const glyph = f.fonts.glyph(sized.face, 'H');
             const image = f.atlas.glyph_at(&f.fonts, glyph, sized.pixels, font.GlyphPen.at(box.x * d));
             const baseline = @floor(box.y * d + (box.height * d + sized.cap) / 2 + 0.01);
+            const band = paint.cap_ink(&f.fonts, role, box, scale_of(d)).?;
+            try std.testing.expectApproxEqAbs(baseline, (box.y + band.bottom) * d, 0.0001);
+            try std.testing.expectApproxEqAbs(sized.cap, (band.bottom - band.top) * d, 0.0001);
             try std.testing.expectEqual(@as(i32, @intFromFloat(baseline)), r.targets.items[0].y - image.entry.offset_y);
         }
     }

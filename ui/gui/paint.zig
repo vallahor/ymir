@@ -85,6 +85,18 @@ fn label_baseline(box: Rect, density: f32, sized: font.Sized) i32 {
     return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
 }
 
+/// Text uses its capital band, not the full line height or atlas padding. Return offsets
+/// from the supplied slot so layout can use the same snapped baseline as the paint pass.
+pub fn cap_ink(fonts: *const font.Fonts, role: TextRole, slot: Rect, scale: Scale) ?ymui.context.InkBand {
+    const sized = fonts.sized_scaled(role, scale.ui, scale.density);
+    if (sized.cap <= 0 or slot.height <= 0) return null;
+    const base: f32 = @floatFromInt(label_baseline(slot, scale.density, sized));
+    return .{
+        .top = (base - sized.cap) / scale.density - slot.y,
+        .bottom = base / scale.density - slot.y,
+    };
+}
+
 /// The physical pixels of a logical box: each edge rounds on its own, so boxes that touch in
 /// logical pixels touch in physical pixels.
 pub fn pixel_rect(box: Rect, density: f32) PixelRect {
