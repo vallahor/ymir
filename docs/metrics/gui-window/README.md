@@ -65,6 +65,23 @@ The cache submits the SDL queue while its target is still active, before publish
 history. The atlas keeps its dirty area until a checked flush and upload succeed. See
 `cache_target_test.zig`, `damage.zig`, and the `retry atlas transfer` tests in `paint_test.zig`.
 
+### Window pacing
+
+The [native window receipt](pacing-window.txt) ran on `fa84bbb` with probe `63808ee`.
+The private, nonfocusable window changed its label and requested another frame immediately.
+The production gallery loop started 19 background frames with a minimum gap of 35 ms. It
+stayed hidden for 248 ms, drained an expose, and built and presented **zero** hidden frames.
+The first rebuild started 2 ms after the show request. The loop did not force a frame count.
+`frame_delay` gates both the gallery and host app loops; the probe exercised the gallery loop,
+not a host stream. Reproduce with `gui_pacing_probe -Dgui -j1` and `tools/gui_pacing_probe.lua`.
+
+The frame gate does not create work: an idle background window still blocks. It delays an
+already-due frame until at least 33 ms after the last present. A hidden or minimized window
+waits for events instead of consuming its animation deadline. A host event can still wake it.
+The separate decoration clock in `1bdafb9` samples a visible foreground decoration every 33 ms
+and steps it more slowly in the background. The animation tests cover early input, focus
+changes and reduced motion.
+
 ### Scroll reuse at `3999b4e`
 
 Run `zig build gui_cache_test -Dgui -j1 --summary all` (Debug). The [raw counters](scroll-cases.txt)
