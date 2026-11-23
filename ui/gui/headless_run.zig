@@ -8,7 +8,8 @@
 //! (`agent-expect` reads the log), and turns each `agent {...}` line into the wire lines a host
 //! would send (`headless_agent.Translator`), which the app reads with the client's decoder and
 //! `link.apply`, as it reads a host's. `--fixture FILE` gives it the host's sessions to start
-//! with (`gui.headless_fixture`). An optional sibling `state.json` sets the initial GUI state.
+//! with (`gui.headless_fixture`). Sibling files `state.json` and `changes.patch` can set the
+//! initial GUI state and the scripted host's answer to `vcs/diff`.
 //! `--backends FILE` gives the agent backends of the launch session
 //! (`Backends`).
 
@@ -506,10 +507,12 @@ const Runner = struct {
     launch: ?u32 = null,
     /// `--backends`: the launch session's agent backends; null: none.
     backends: ?std.json.Parsed(Backends) = null,
+    project_patch: ?[]const u8 = null,
     backend: Backend = .claude_code_cold,
 
     fn deinit(runner: *Runner) void {
         if (runner.backends) |*parsed| parsed.deinit();
+        if (runner.project_patch) |bytes| runner.gpa.free(bytes);
         const slice = runner.scripted.slice();
         for (slice.items(.translator), slice.items(.lines)) |*translator, *lines| {
             translator.deinit(runner.gpa);
@@ -661,6 +664,7 @@ const Runner = struct {
         };
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
+        runner.app.diff_pending = runner.project_patch != null;
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
         runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
         // Restore the draft after the retained prompts, as a full host snapshot does.
@@ -777,7 +781,36 @@ const Runner = struct {
     /// The host's state: the sessions of `--fixture` and the backends of `--backends`.
     fn load_host(runner: *Runner, fixture: []const u8, backends: ?[]const u8) !void {
         try runner.load_fixture(fixture);
+        runner.project_patch = try runner.load_project_patch(fixture);
         if (backends) |path| try runner.load_backends(path);
+    }
+
+    const ProjectPatchError = std.Io.Dir.OpenError || std.Io.Dir.StatFileError ||
+        std.Io.File.ReadPositionalError || Allocator.Error || error{BadPatch};
+
+    fn load_project_patch(
+        runner: *Runner,
+        fixture_path: []const u8,
+    ) ProjectPatchError!?[]const u8 {
+        const io = runner.io;
+        const parent = std.fs.path.dirname(fixture_path) orelse ".";
+        const dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+        defer dir.close(io);
+        const name = "changes.patch";
+        const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => return null,
+                else => |rest| return rest,
+            };
+        if (stat.kind != .file) return error.BadPatch;
+        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+        defer file.close(io);
+        const opened = try file.stat(io);
+        if (opened.kind != .file or opened.size > wire.MESSAGE_BYTES_MAX) return error.BadPatch;
+        const bytes = try runner.gpa.alloc(u8, @intCast(opened.size));
+        errdefer runner.gpa.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.BadPatch;
+        return bytes;
     }
 
     /// `--backends FILE`: the launch session's agent backends (`Backends`).
@@ -1152,7 +1185,12 @@ const Runner = struct {
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt, .load_diff, .trust, .remove_skill => {},
+            .interrupt, .trust, .remove_skill => {},
+            .load_diff => if (runner.project_patch) |bytes| {
+                const limit = ymir_app.diff_view.FILES_MAX;
+                const files = try ymir_client.diff.files(arena, bytes, limit);
+                app.take_diff(files);
+            },
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
             .write_setting => |chosen| {

@@ -197,6 +197,8 @@ local function git(fx, dir, args)
   if not r.ok then
     die("git " .. table.concat(args, " ") .. ": " .. tostring(r.error) .. " " .. tostring(r.stderr))
   end
+  assert(not r.truncated)
+  return r.stdout
 end
 
 -- A git repository in dir on branch main, with one commit of the files (name -> text).
@@ -435,6 +437,34 @@ function builders.themes_matrix(fx)
     settings = { theme_ui = "amp", theme_code = "amp" } }) .. "\n")
 end
 
+function builders.themes_diff(fx)
+  local file = "owner.odin"
+  repo(fx, "launch", { [file] = [[package demo
+// old comment remains readable
+Owner :: struct { count: int }
+main :: proc() {
+    value := false
+    if value { old_call("old") }
+}
+]] })
+  git(fx, "launch", { "checkout", "-qb", "feat" })
+  write(fx, path.join("launch", file), [[package demo
+// new comment remains readable
+Owner :: struct { count: int }
+main :: proc() {
+    value := true
+    if value { warm_call("rose", 42) }
+}
+]])
+  git(fx, "launch", { "add", "--", file })
+  git(fx, "launch", { "commit", "-qm", "change" })
+  local diff = git(fx, "launch", { "diff", "--no-color", "--no-ext-diff", "--no-renames",
+    "main", "feat", "--", file })
+  assert(diff and #diff > 0)
+  write(fx, "changes.patch", diff)
+  builders.themes_matrix(fx)
+end
+
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
@@ -455,6 +485,7 @@ local USES = {
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models" },
   themes_custom = { "themes_custom" },
+  themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
 }
 
