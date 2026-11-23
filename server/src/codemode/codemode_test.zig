@@ -602,7 +602,7 @@ test "codemode: a failed structured call raises its tool error; a structured bas
         \\local b = tools.bash({command="t", fail=true}, {structured=true})
         \\print(b.exit)
         \\local g = tools.read({path="x", fail=true}, {structured=true})
-        \\print("not reached")
+        \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
     try testing.expect(r.result.failed);
@@ -1916,6 +1916,68 @@ test "codemode streamed run: an unread failure stops before a later statement wi
     try testing.expect(result.failed);
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
         "line 1: bash failed (expected ok); tools.write{path='b.txt', content='x'} not run"));
+}
+
+test "codemode streamed run: keep the first read error and run only independent reads" {
+    var r: Run = .init();
+    defer r.deinit();
+    const first = "local unused, bad = 1, tools.read{path='first', fail=true}\n";
+    const source = first ++
+        \\local dependent = tools.read{path=bad}
+        \\text("dependent", dependent)
+        \\text(tools.read{path='independent'})
+        \\tools.read{path='second', fail=true}
+        \\text("still running")
+        \\tools.write{path='blocked'}
+        \\tools.read{path='later'}
+    ;
+    // The parser needs the token after the failed statement to run it in the first piece.
+    var pieces: Pieces = .{
+        .text = source,
+        .ends = &.{ first.len + "local ".len, source.len },
+        .fake = &r.fake,
+    };
+    var stream: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    try codemode.stream_run(
+        testing.allocator,
+        arena,
+        r.fake.catalog(),
+        pieces.source(),
+        r.opts(),
+        null,
+        &stream,
+    );
+    const result = try codemode.stream_report(&stream, arena, source);
+    try testing.expect(result.failed);
+    try testing.expectEqual(@as(usize, 1), pieces.calls_seen[1]);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[2], "\"path\":\"second\"") != null);
+    try testing.expectEqualStrings(try arena.print(
+        \\read {{"path":"independent"}}
+        \\still running
+        \\
+        \\[tool error: read]
+        \\{s}
+        \\summary: call 1 failed (line 1): read first; 1 ok (1 read-only); 3 not run (2 read-only)
+        \\calls[1]{{n,status,tool,arg:raw}}:
+        \\  3,failed,read,second
+        \\not_run[1]{{line,code:raw}}:
+        \\  7,tools.write{{path='blocked'}}
+    , .{r.fake.calls.items[0]}), result.text);
+}
+
+test "codemode: a read error also blocks an effect in a metamethod" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local t = setmetatable({}, {__index = function() tools.write{path='hidden'} end})
+        \\tools.read{path='first', fail=true}
+        \\text(t.x)
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[tool error: read]\n"));
 }
 
 test "codemode: same_args leaves out expect, always and nulls, and compares numbers by value" {

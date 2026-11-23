@@ -340,6 +340,7 @@ const Runner = struct {
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
+    kept_read_error: ?KeptReadError = null,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
@@ -405,6 +406,19 @@ const Runner = struct {
     always_line: u32 = 0,
     /// The first cleanup error can also be the engine's final error; show it once.
     cleanup_error: []const u8 = "",
+};
+
+/// After a read fails, later reads can run without replacing the original failure.
+const KeptReadError = struct {
+    call: u32,
+    name: []const u8,
+    message: []const u8,
+    tainted: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    ran: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    fn taint(kept: *KeptReadError, arena: Allocator, statement: *const failure_module.Stmt) Allocator.Error!void {
+        for (statement.writes) |binding| try kept.tainted.put(arena, binding, {});
+    }
 };
 
 /// The navigation lines one run shows.
@@ -1172,7 +1186,7 @@ fn runner_of(ev: *Eval) *Runner {
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
-    if (runner.options.outcome.contains(.expect)) ev.on_stmt_error = recover_cleanup;
+    ev.on_stmt_error = recover_statement;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -1294,6 +1308,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     var index: ?u32 = null;
     const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
     if (traced) {
+        try refuse_after_read_error(ev, runner);
         if (runner.trace) |*t| {
             index = try t.entry_start(runner.arena, at_of(ev), helper.?);
             t.inner += 1;
@@ -1436,6 +1451,20 @@ fn entry_failed(ev: *Eval, helper: ?helpers.Helper, out: []const Value) bool {
 fn record_stmt(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     const k = ev.stmt_index;
+    if (runner.kept_read_error) |*kept| {
+        if (k >= runner.statements.len) return refuse_after_read_error(ev, runner);
+        const statement = &runner.statements[k];
+        if (statement.effect == .write or !statement.bindings_complete)
+            return refuse_after_read_error(ev, runner);
+        for (statement.reads) |binding| {
+            if (kept.tainted.contains(binding)) {
+                try kept.taint(runner.arena, statement);
+                ev.skip_stmt = true;
+                return;
+            }
+        }
+        try kept.ran.put(runner.arena, k, {});
+    }
     if (runner.gate_err.len == 0) try statement_gate(runner, k);
     if (runner.gate_err.len > 0) {
         // After an outcome stop only the statements that hold always=true run.
@@ -1459,11 +1488,51 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
     );
 }
 
-/// Keep the first error and admit only later cleanup statements. A stream may not have
-/// the next cleanup in its current batch.
-fn recover_cleanup(ev: *Eval) LuaFailure!bool {
+/// Retain a read failure, or use the separate outcome cleanup path for other failures.
+fn recover_statement(ev: *Eval) LuaFailure!bool {
     const runner = runner_of(ev);
     if (host_stop(runner)) return false;
+    if (runner.gate_err.len == 0 and ev.stmt_index < runner.statements.len) {
+        const statement = &runner.statements[ev.stmt_index];
+        if (statement.bindings_complete and statement.effect != .write) {
+            if (runner.kept_read_error == null) runner.kept_read_error = failed_read(ev, runner);
+            if (runner.kept_read_error) |*kept| {
+                try kept.taint(runner.arena, statement);
+                runner.miss = .{};
+                return true;
+            }
+        }
+    }
+    if (runner.kept_read_error != null) return false;
+    if (!runner.options.outcome.contains(.expect)) return false;
+    return recover_cleanup(ev, runner);
+}
+
+fn failed_read(ev: *const Eval, runner: *const Runner) ?KeptReadError {
+    if (runner.failed_tool.len == 0 or ev.err.kind != .string) return null;
+    if (!std.mem.eql(u8, value.as_str(&ev.o, ev.err), runner.failed_err)) return null;
+    var index = runner.calls.items.len;
+    while (index > 0) {
+        index -= 1;
+        const call = runner.calls.items[index];
+        if (call.stmt != ev.stmt_index) break;
+        if (!call.read or !call.failed) continue;
+        if (!std.mem.eql(u8, call.name, runner.failed_tool)) continue;
+        return .{ .call = @intCast(index + 1), .name = runner.failed_tool, .message = runner.failed_err };
+    }
+    return null;
+}
+
+/// Check again at dispatch: a name or a metamethod can resolve to a call with effects.
+fn refuse_after_read_error(ev: *Eval, runner: *const Runner) LuaFailure!void {
+    const kept = runner.kept_read_error orelse return;
+    ev.unsupported = true;
+    return eval.throw(ev, kept.message);
+}
+
+/// Keep the first error and admit only later cleanup statements. A stream may not have
+/// the next cleanup in its current batch.
+fn recover_cleanup(ev: *Eval, runner: *Runner) LuaFailure!bool {
     if (runner.gate_err.len == 0 and !runner.streamed) {
         if (!always_after(runner.statements, ev.stmt_index)) return false;
     }
@@ -1697,7 +1766,10 @@ fn begin_nested(
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!NestedCall {
-    if (effect != .read) runner.effect_ran = true;
+    if (effect != .read) {
+        try refuse_after_read_error(ev, runner);
+        runner.effect_ran = true;
+    }
     try eval.check_stop(ev, 0);
     // A steer reaches a running script at its next call: the run stops with its output so far.
     if (runner.options.steered) |steered| {
@@ -2366,6 +2438,7 @@ fn run_revert(
     targets: []const Revert.Target,
     undone: *Revert.Report,
 ) LuaFailure!void {
+    try refuse_after_read_error(ev, runner);
     var traced: ?u32 = null;
     if (runner.trace) |*t| {
         traced = try t.label_start(runner.arena, at_of(ev), label);
@@ -3270,6 +3343,14 @@ fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
 /// The end of a run the outcome gate stopped while always=true statements ran: failed with
 /// the gate's text; an error of an always=true statement is a line of the output.
 fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
+    if (runner.kept_read_error) |kept| {
+        if (end == .stopped) return end;
+        runner.failed_tool = kept.name;
+        runner.failed_err = kept.message;
+        runner.err = kept.message;
+        runner.returned = "";
+        return .failed;
+    }
     if (runner.gate_err.len == 0) return end;
     switch (end) {
         .done => {},
@@ -3489,6 +3570,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     }
     // The statement of the failed call; else the one the error names, or the last one with a call.
     if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
+    if (runner.kept_read_error) |kept| failed = kept.call;
     var at: usize = calls[calls.len - 1].stmt;
     if (failed > 0) {
         at = calls[failed - 1].stmt;
@@ -3507,6 +3589,9 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     var not_run: std.ArrayList(failure_module.Stmt) = .empty;
     for (stmts[at + 1 ..], at + 1..) |st, index| {
         if (st.effect == .none) continue;
+        if (runner.kept_read_error) |*kept| {
+            if (kept.ran.contains(@intCast(index))) continue;
+        }
         if (st.always and std.mem.findScalar(u32, runner.top_ran.items, @intCast(index)) != null)
             continue;
         try not_run.append(runner.arena, st);

@@ -907,18 +907,18 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
                 "1): read missing; 0 ok; 0 not run",
         },
+        // Independent reads run after the error and are counted, not listed.
         .{
             .source = "text(read_lines{path='missing', lines=1}) text(read_lines{path='a.txt', " ++
                 "lines=1})",
-            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
-                "1): read missing; 0 ok; 1 not run (1 read-only)",
+            .text = "     1\tl1\n\n[tool error: read]\nmissing: no such file\n" ++
+                "summary: call 1 failed (line 1): read missing; 1 ok (1 read-only); 0 not run",
         },
-        // load and lines only read: their statements are counted, not listed
         .{
             .source = "text(read_lines{path='missing', lines=1}) text(load('k')) " ++
                 "text(lines('a.txt'))",
-            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
-                "1): read missing; 0 ok; 2 not run (2 read-only)",
+            .text = "nil\n\n[tool error: read]\nmissing: no such file\n" ++
+                "summary: call 1 failed (line 1): read missing; 1 ok (1 read-only); 0 not run",
         },
         .{
             .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, " ++
