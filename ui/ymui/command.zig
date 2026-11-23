@@ -393,6 +393,7 @@ pub const UserData = struct {
     /// Between hover endpoints, the fill lies between two theme colors.
     fill_override: ?Rgba = null,
     shine: ?Sweep = null,
+    image: ?Image = null,
     contents: Span = .empty,
     text_width: TextWidth = .label,
     link: Span = .empty,
@@ -403,6 +404,18 @@ pub const UserData = struct {
     file_icon: ?FileIcon = null,
     /// The test tag of the element (G9), in the frame's text.
     tag: Span = .empty,
+};
+
+/// An opaque key into the image store of the renderer. The kit never reads its bytes.
+pub const ImageId = enum(u32) { _ };
+
+pub const FULL_UV: Rect = .{ .width = 1, .height = 1 };
+
+pub const Image = struct {
+    color: Rgba = .{},
+    source: ?ImageId = null,
+    /// The source crop in normalized coordinates, from the top left.
+    uv: Rect = FULL_UV,
 };
 
 pub const DataIndex = enum(u32) { none = std.math.maxInt(u32), _ };
@@ -439,7 +452,7 @@ pub const Command = struct {
         },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
         text: struct { text: Span, color: Rgba },
-        image: struct { color: Rgba },
+        image: Image,
         scissor_start: struct { horizontal: bool, vertical: bool },
         scissor_end,
         overlay_start: struct { color: Rgba },
