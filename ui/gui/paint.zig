@@ -601,7 +601,7 @@ pub fn Painter(comptime Backend: type) type {
                     } else 0;
                     var alignment: IconAlignment = .{ .bias = bias };
                     if (payload.ink_slot) |ink| {
-                        const kind: ymui.metrics.LabelType = .{ .role = role };
+                        const kind = ink.kind orelse ymui.metrics.LabelType{ .role = role };
                         const sized = fonts.label_font(kind, p.scale.ui, p.scale.density);
                         const slot: Rect = .{
                             .y = command.box.y + ink.offset_y,

@@ -360,13 +360,18 @@ pub const TextWidth = enum { label, advance };
 pub const InkAnchor = union(enum) {
     none,
     input: Id,
-    adjacent_text: struct { id: Id, line_height: f32 },
+    adjacent_text: struct {
+        id: Id,
+        line_height: f32,
+        kind: ?metrics.LabelType = null,
+    },
 };
 
 pub const InkSlot = struct {
     /// Offset from the emitted line box so a retained view can move both together.
     offset_y: f32,
     height: f32,
+    kind: ?metrics.LabelType = null,
 };
 
 /// How a rounded box opens onto a surface below it.
