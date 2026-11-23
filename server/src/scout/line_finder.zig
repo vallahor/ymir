@@ -20,7 +20,25 @@ pub const Syntax = enum { zig, lua, odin, go, python, js, rust, c, shell, ruby, 
 
 const Ending = enum { braces, indent, indent_end, heading };
 
-pub const Language = enum { zig, lua, odin, go, python, javascript, typescript, rust, c, cpp, shell, ruby, markdown, json, yaml, toml };
+pub const Language =
+    enum {
+        zig,
+        lua,
+        odin,
+        go,
+        python,
+        javascript,
+        typescript,
+        rust,
+        c,
+        cpp,
+        shell,
+        ruby,
+        markdown,
+        json,
+        yaml,
+        toml,
+    };
 
 const Extension = struct { extension: []const u8, language: Language, syntax: ?Syntax };
 
@@ -56,7 +74,11 @@ const EXTENSIONS = [_]Extension{
 };
 
 fn language_entry(path: []const u8) ?Extension {
-    const base = path[(std.mem.findScalarLast(u8, path, '/') orelse return language_at(path)) + 1 ..];
+    const base = path[(std.mem.findScalarLast(
+        u8,
+        path,
+        '/',
+    ) orelse return language_at(path)) + 1 ..];
     return language_at(base);
 }
 
@@ -94,13 +116,24 @@ pub const LineFinder = struct {
         return .{ .context = line_finder, .vtable = &VTABLE };
     }
 
-    fn defs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!?[]const Def {
+    fn defs_entry(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        data: []const u8,
+    ) Allocator.Error!?[]const Def {
         _ = context;
         const syntax = syntax_of(path) orelse return null;
         return try defs(arena, syntax, data);
     }
 
-    fn refs_entry(context: *anyopaque, arena: Allocator, path: []const u8, data: []const u8, name: []const u8) Allocator.Error!?[]const Ref {
+    fn refs_entry(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        data: []const u8,
+        name: []const u8,
+    ) Allocator.Error!?[]const Ref {
         _ = context;
         const syntax = syntax_of(path) orelse return null;
         return try refs(arena, syntax, data, name);
@@ -140,14 +173,22 @@ pub fn defs(arena: Allocator, syntax: Syntax, data: []const u8) Allocator.Error!
         const first: u32 = @intCast(index + 1);
         const last = end_line(syntax, lines, index, line);
         assert(last >= first);
-        try out.append(arena, .{ .name = match.name, .kind = match.kind, .first = first, .last = last });
+        try out.append(
+            arena,
+            .{ .name = match.name, .kind = match.kind, .first = first, .last = last },
+        );
     }
     return out.items;
 }
 
 /// The uses of `name` (its last part after `.` or `:`) as a whole word, one per line; the lines
 /// that define it are left out.
-pub fn refs(arena: Allocator, syntax: Syntax, data: []const u8, name: []const u8) Allocator.Error![]const Ref {
+pub fn refs(
+    arena: Allocator,
+    syntax: Syntax,
+    data: []const u8,
+    name: []const u8,
+) Allocator.Error![]const Ref {
     var word = name;
     if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
     var out: std.ArrayList(Ref) = .empty;
@@ -201,7 +242,11 @@ fn is_comment(syntax: Syntax, line: []const u8) bool {
         .python, .shell, .ruby => std.mem.startsWith(u8, t, "#"),
         .lua => std.mem.startsWith(u8, t, "--"),
         .markdown => false,
-        else => std.mem.startsWith(u8, t, "//") or std.mem.startsWith(u8, t, "/*") or std.mem.startsWith(u8, t, "*"),
+        else => std.mem.startsWith(u8, t, "//") or std.mem.startsWith(
+            u8,
+            t,
+            "/*",
+        ) or std.mem.startsWith(u8, t, "*"),
     };
 }
 
@@ -299,7 +344,19 @@ fn match_zig(line: []const u8, indent: usize) ?Found {
     if (name.len == 0) return null;
     const eq = std.mem.findScalar(u8, rest, '=') orelse return null;
     const value = std.mem.trimStart(u8, rest[eq + 1 ..], " ");
-    if (starts_any(value, &.{ "struct", "enum", "union", "opaque", "packed struct", "extern struct", "error{", "error {" })) {
+    if (starts_any(
+        value,
+        &.{
+            "struct",
+            "enum",
+            "union",
+            "opaque",
+            "packed struct",
+            "extern struct",
+            "error{",
+            "error {",
+        },
+    )) {
         return named(name, .type);
     }
     if (indent == 0 and !std.mem.startsWith(u8, value, "@import")) return named(name, .constant);
@@ -324,8 +381,15 @@ fn match_odin(line: []const u8, indent: usize) ?Found {
     const rest = std.mem.trimStart(u8, line[name.len..], " ");
     if (!std.mem.startsWith(u8, rest, "::")) return null;
     const value = std.mem.trimStart(u8, rest[2..], " ");
-    if (std.mem.startsWith(u8, value, "proc") or std.mem.startsWith(u8, value, "#force_inline proc")) return named(name, .procedure);
-    if (starts_any(value, &.{ "struct", "enum", "union", "distinct", "bit_set", "bit_field" })) return named(name, .type);
+    if (std.mem.startsWith(u8, value, "proc") or std.mem.startsWith(
+        u8,
+        value,
+        "#force_inline proc",
+    )) return named(name, .procedure);
+    if (starts_any(
+        value,
+        &.{ "struct", "enum", "union", "distinct", "bit_set", "bit_field" },
+    )) return named(name, .type);
     if (indent == 0) return named(name, .constant);
     return null;
 }
@@ -368,12 +432,19 @@ fn match_js(line: []const u8) ?Found {
         if (tail.len > 0 and (tail[0] == '=' or tail[0] == '<')) return named(name, .type);
         return null;
     }
-    const rest = after_word(t, "const") orelse after_word(t, "let") orelse after_word(t, "var") orelse return null;
+    const rest = after_word(t, "const") orelse after_word(t, "let") orelse after_word(
+        t,
+        "var",
+    ) orelse return null;
     const name = ident(rest, "$");
     if (name.len == 0) return null;
     const eq = std.mem.findScalar(u8, rest, '=') orelse return null;
     const value = std.mem.trimStart(u8, rest[eq + 1 ..], " ");
-    if (std.mem.startsWith(u8, value, "function") or std.mem.find(u8, value, "=>") != null) return named(name, .function);
+    if (std.mem.startsWith(u8, value, "function") or std.mem.find(
+        u8,
+        value,
+        "=>",
+    ) != null) return named(name, .function);
     return null;
 }
 
@@ -488,7 +559,11 @@ fn end_line(syntax: Syntax, lines: []const []const u8, index: usize, line: []con
             const level = heading_level(line[indent_of(line)..]);
             var fenced = false;
             for (lines[index + 1 ..], index + 1..) |next, number| {
-                if (std.mem.startsWith(u8, std.mem.trimStart(u8, next, " "), "```")) fenced = !fenced;
+                if (std.mem.startsWith(
+                    u8,
+                    std.mem.trimStart(u8, next, " "),
+                    "```",
+                )) fenced = !fenced;
                 if (fenced) continue;
                 const other = heading_level(next);
                 if (other > 0 and other <= level) return @intCast(@max(number, first));
@@ -544,7 +619,11 @@ fn braces_end(syntax: Syntax, lines: []const []const u8, index: usize) u32 {
         if (opened and depth <= 0) return @intCast(number + 1);
         if (!opened and depth <= 0 and parens <= 0) {
             const end = std.mem.trimEnd(u8, line, " \t");
-            const goes_on = end.len > 0 and std.mem.findScalar(u8, ",(=|&+", end[end.len - 1]) != null;
+            const goes_on = end.len > 0 and std.mem.findScalar(
+                u8,
+                ",(=|&+",
+                end[end.len - 1],
+            ) != null;
             if (!goes_on) {
                 // A signature whose brace opens on the next line (C, Go, Rust).
                 if (number + 1 < lines.len) {
@@ -589,7 +668,11 @@ test "line finder: zig, lua, python and markdown definitions with their last lin
     try std.testing.expectEqual(@as(u32, 8), z[2].last);
     try std.testing.expectEqual(DefKind.@"test", z[3].kind);
     try std.testing.expectEqual(@as(u32, 11), z[3].last);
-    const l = try defs(arena, .lua, "local function f(a)\n  if a then\n    return 1\n  end\nend\nM.g = function() end\n");
+    const l = try defs(
+        arena,
+        .lua,
+        "local function f(a)\n  if a then\n    return 1\n  end\nend\nM.g = function() end\n",
+    );
     try std.testing.expectEqual(@as(usize, 2), l.len);
     try std.testing.expectEqual(@as(u32, 5), l[0].last);
     try std.testing.expectEqualStrings("M.g", l[1].name);
@@ -608,14 +691,27 @@ test "line finder: go types without braces end on their line; C signatures; refe
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const g = try defs(arena, .go, "type ID int\nfunc (s *S) Run(a int,\n\tb int) error {\n\treturn nil\n}\n");
+    const g = try defs(
+        arena,
+        .go,
+        "type ID int\nfunc (s *S) Run(a int,\n\tb int) error {\n\treturn nil\n}\n",
+    );
     try std.testing.expectEqual(@as(u32, 1), g[0].last);
     try std.testing.expectEqual(DefKind.method, g[1].kind);
     try std.testing.expectEqual(@as(u32, 5), g[1].last);
-    const c = try defs(arena, .c, "int add(int a, int b)\n{\n  return a + b;\n}\nint add(int a, int b);\n");
+    const c = try defs(
+        arena,
+        .c,
+        "int add(int a, int b)\n{\n  return a + b;\n}\nint add(int a, int b);\n",
+    );
     try std.testing.expectEqual(@as(usize, 1), c.len);
     try std.testing.expectEqual(@as(u32, 4), c[0].last);
-    const r = try refs(arena, .zig, "fn run() void {}\n// run it\nconst x = run();\nconst running = 1;\nx.run = 2;\n", "run");
+    const r = try refs(
+        arena,
+        .zig,
+        "fn run() void {}\n// run it\nconst x = run();\nconst running = 1;\nx.run = 2;\n",
+        "run",
+    );
     try std.testing.expectEqual(@as(usize, 3), r.len);
     try std.testing.expectEqual(Finder.RefKind.comment, r[0].kind);
     try std.testing.expectEqual(Finder.RefKind.call, r[1].kind);

@@ -24,7 +24,13 @@ const TOOLS = [_]Tool{
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
-    .{ .name = "probe", .description = "", .schema_json = PROBE_SCHEMA, .effect = .read, .strict = true },
+    .{
+        .name = "probe",
+        .description = "",
+        .schema_json = PROBE_SCHEMA,
+        .effect = .read,
+        .strict = true,
+    },
 };
 
 /// A strict tool: mode is required and has choices; path and limit are behavior fields; offset
@@ -35,19 +41,55 @@ const PROBE_SCHEMA =
 
 /// One answer of the fake: the first rule whose tool is `name` and whose argument text holds
 /// `has` gives the result.
-const Rule = struct { name: []const u8, has: []const u8, text: []const u8 = "", details: []const u8 = "", failed: bool = false };
+const Rule = struct {
+    name: []const u8,
+    has: []const u8,
+    text: []const u8 = "",
+    details: []const u8 = "",
+    failed: bool = false,
+};
 
 const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
-    .{ .name = "read", .has = "\"bin.dat\"", .text = "bin.dat is a binary file (3 bytes)", .failed = true },
-    .{ .name = "read", .has = "\"a.txt\"", .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}" },
+    .{
+        .name = "read",
+        .has = "\"bin.dat\"",
+        .text = "bin.dat is a binary file (3 bytes)",
+        .failed = true,
+    },
+    .{
+        .name = "read",
+        .has = "\"a.txt\"",
+        .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}",
+    },
     // p.jsonl and q.txt come in two pages; the second page of q.txt fails.
-    .{ .name = "read", .has = "\"p.jsonl\",\"raw\":true,\"offset\":1}", .details = "{\"path\":\"p.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n\",\"next\":3,\"next_byte\":9}" },
-    .{ .name = "read", .has = "\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}", .details = "{\"path\":\"p.jsonl\",\"content\":\"[2]\\n\"}" },
-    .{ .name = "read", .has = "\"q.txt\",\"raw\":true,\"offset\":1}", .details = "{\"path\":\"q.txt\",\"content\":\"q1\\nq2\\n\",\"next\":3,\"next_byte\":6}" },
+    .{
+        .name = "read",
+        .has = "\"p.jsonl\",\"raw\":true,\"offset\":1}",
+        .details = "{\"path\":\"p.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n\",\"next\":3,\"next_" ++
+            "byte\":9}",
+    },
+    .{
+        .name = "read",
+        .has = "\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}",
+        .details = "{\"path\":\"p.jsonl\",\"content\":\"[2]\\n\"}",
+    },
+    .{
+        .name = "read",
+        .has = "\"q.txt\",\"raw\":true,\"offset\":1}",
+        .details = "{\"path\":\"q.txt\",\"content\":\"q1\\nq2\\n\",\"next\":3,\"next_byte\":6}",
+    },
     .{ .name = "read", .has = "\"q.txt\"", .text = "q.txt: read failed", .failed = true },
-    .{ .name = "read", .has = "\"b.json\"", .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}" },
-    .{ .name = "read", .has = "\"c.jsonl\"", .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}" },
+    .{
+        .name = "read",
+        .has = "\"b.json\"",
+        .details = "{\"path\":\"b.json\",\"content\":\"{\\\"k\\\":[1,2]}\"}",
+    },
+    .{
+        .name = "read",
+        .has = "\"c.jsonl\"",
+        .details = "{\"path\":\"c.jsonl\",\"content\":\"{\\\"a\\\":1}\\n\\n[2]\\nnot json\\n\"}",
+    },
     .{
         .name = "grep",
         .has = "\"path\":\"gone\"",
@@ -56,39 +98,179 @@ const RULES = [_]Rule{
     },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
-    .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
-    .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
-    .{ .name = "read", .has = "\"path\":\"src\"", .text = "summary: 2 definitions in 2 files under src", .details = "{\"path\":\"src\",\"items\":[{\"path\":\"src/a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0},{\"path\":\"src/b.zig\",\"name\":\"beta\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}]}" },
-    .{ .name = "read", .has = "\"outline\":true", .text = "summary: 3 definitions in a.zig (7 lines, zig)", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\",\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
+    .{
+        .name = "read",
+        .has = "\"region\":6",
+        .text = "function alpha · a.zig:5-7 · 3 lines",
+        .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind" ++
+            "\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}",
+    },
+    .{
+        .name = "read",
+        .has = "\"region\":90",
+        .text = "a.zig:90 is outside every definition",
+        .failed = true,
+    },
+    .{
+        .name = "read",
+        .has = "\"path\":\"src\"",
+        .text = "summary: 2 definitions in 2 files under src",
+        .details = "{\"path\":\"src\",\"items\":[{\"path\":\"src/a.zig\",\"name\":\"alpha\",\"ki" ++
+            "nd\":\"function\",\"first\":5,\"last\":7,\"depth\":0},{\"path\":\"src/b.zig\",\"nam" ++
+            "e\":\"beta\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}]}",
+    },
+    .{
+        .name = "read",
+        .has = "\"outline\":true",
+        .text = "summary: 3 definitions in a.zig (7 lines, zig)",
+        .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"S\",\"kind\":" ++
+            "\"struct\",\"first\":1,\"last\":3,\"depth\":0},{\"path\":\"a.zig\",\"name\":\"go\"," ++
+            "\"kind\":\"method\",\"first\":2,\"last\":2,\"depth\":1},{\"path\":\"a.zig\",\"name" ++
+            "\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}",
+    },
     // refs{name='go', path='skip'}: one parsed file and six files refs cannot parse.
-    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"skip\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 {\",\"def\":{\"name\":\"go\",\"kind\":\"function\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}}],\"outside\":[],\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt\",\"s4.txt\",\"s5.txt\",\"s6.txt\"],\"truncated\":false}" },
-    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"skip\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 {\"},{\"path\":\"s1.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s2.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s3.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s4.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s5.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s6.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s1.txt\",\"line\":2,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"skip\"",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 " ++
+            "{\",\"def\":{\"name\":\"go\",\"kind\":\"function\",\"first\":2,\"last\":4,\"signatu" ++
+            "re\":\"fn go() u32\"}}],\"outside\":[],\"unparsed\":[\"s1.txt\",\"s2.txt\",\"s3.txt" ++
+            "\",\"s4.txt\",\"s5.txt\",\"s6.txt\"],\"truncated\":false}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"limit\":5000,\"path\":\"skip\"",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"fn go() u32 " ++
+            "{\"},{\"path\":\"s1.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s2.txt" ++
+            "\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s3.txt\",\"line\":1,\"col\":1," ++
+            "\"text\":\"go\"},{\"path\":\"s4.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path" ++
+            "\":\"s5.txt\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"s6.txt\",\"line\":1" ++
+            ",\"col\":1,\"text\":\"go\"},{\"path\":\"s1.txt\",\"line\":2,\"col\":1,\"text\":\"go" ++
+            "\"}],\"truncated\":false}",
+    },
     // refs{name='go', path='one'}: one file refs cannot parse.
-    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"one\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"outside\":[],\"unparsed\":[\"bin.zig\"],\"truncated\":false}" },
-    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"one\"", .details = "{\"items\":[{\"path\":\"bin.zig\",\"line\":1,\"col\":1,\"text\":\"go\"},{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"truncated\":false}" },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"one\"",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"out" ++
+            "side\":[],\"unparsed\":[\"bin.zig\"],\"truncated\":false}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"limit\":5000,\"path\":\"one\"",
+        .details = "{\"items\":[{\"path\":\"bin.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}," ++
+            "{\"path\":\"a.zig\",\"line\":3,\"col\":5,\"text\":\"go\"}],\"truncated\":false}",
+    },
     // refs{name='go', path='nest'}: a definition row, and a call on the first line of another
     // definition.
-    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"signature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}" },
-    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"nest\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { go(); }\"}],\"truncated\":false}" },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"nest\"",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
+            "u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"sig" ++
+            "nature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn " ++
+            "alpha() void { go(); " ++
+            "}\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":5,\"sign" ++
+            "ature\":\"fn alpha() void\"}}],\"outside\":[],\"unparsed\":[],\"truncated\":false}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"limit\":5000,\"path\":\"nest\"",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
+            "u32 {\"},{\"path\":\"a.zig\",\"line\":5,\"col\":19,\"text\":\"fn alpha() void { " ++
+            "go(); }\"}],\"truncated\":false}",
+    },
     // refs{name='go', path='words'}: no hit file parses.
-    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"", .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"},{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"outside\":[],\"unparsed\":[\"a.txt\",\"b.md\"],\"truncated\":false}" },
-    .{ .name = "grep", .has = "\"limit\":5000,\"path\":\"words\"", .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"},{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"truncated\":false}" },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"definition\",\"limit\":5000,\"path\":\"words\"",
+        .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"}," ++
+            "{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"outside\":[],\"unpars" ++
+            "ed\":[\"a.txt\",\"b.md\"],\"truncated\":false}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"limit\":5000,\"path\":\"words\"",
+        .details = "{\"items\":[{\"path\":\"a.txt\",\"line\":1,\"col\":1,\"text\":\"go(1)\"}," ++
+            "{\"path\":\"b.md\",\"line\":2,\"col\":3,\"text\":\"a go\"}],\"truncated\":false}",
+    },
     // refs{name='go'}: the word grep, then the same grep with expand=definition.
-    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"signature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = go;\"],\"truncated\":false}" },
-    .{ .name = "grep", .has = "\"limit\":5000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = go;\"}],\"truncated\":false}" },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"definition\",\"limit\":5000",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
+            "u32 {\",\"def\":{\"name\":\"S.go\",\"kind\":\"method\",\"first\":2,\"last\":4,\"sig" ++
+            "nature\":\"fn go() u32\"}},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    " ++
+            "S.go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7," ++
+            "\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:const x = " ++
+            "go;\"],\"truncated\":false}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"limit\":5000",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":8,\"text\":\"    fn go() " ++
+            "u32 {\"},{\"path\":\"a.zig\",\"line\":6,\"col\":7,\"text\":\"    " ++
+            "S.go();\"},{\"path\":\"b.zig\",\"line\":1,\"col\":11,\"text\":\"const x = " ++
+            "go;\"}],\"truncated\":false}",
+    },
     // where{text='four', max=2}: four definitions, one hit each.
-    .{ .name = "grep", .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"four\"", .details = "{\"items\":[" ++
-        "{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f1\",\"kind\":\"function\",\"first\":1,\"last\":2,\"signature\":\"fn f1() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f2\",\"kind\":\"function\",\"first\":3,\"last\":4,\"signature\":\"fn f2() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f3\",\"kind\":\"function\",\"first\":5,\"last\":6,\"signature\":\"fn f3() void\"}}," ++
-        "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f4\",\"kind\":\"function\",\"first\":7,\"last\":8,\"signature\":\"fn f4() void\"}}],\"outside\":[]}" },
-    .{ .name = "grep", .has = "\"pattern\":\"four\"", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"    four\"},{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"    four\"},{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    four\"},{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"    four\"}]}" },
+    .{ .name = "grep", .has = "definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
+        "tern\":\"four\"", .details = "{\"items\":[" ++
+        "{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f1\",\"k" ++
+        "ind\":\"function\",\"first\":1,\"last\":2,\"signature\":\"fn f1() void\"}}," ++
+        "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f2\",\"k" ++
+        "ind\":\"function\",\"first\":3,\"last\":4,\"signature\":\"fn f2() void\"}}," ++
+        "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f3\",\"k" ++
+        "ind\":\"function\",\"first\":5,\"last\":6,\"signature\":\"fn f3() void\"}}," ++
+        "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"four\",\"def\":{\"name\":\"f4\",\"k" ++
+        "ind\":\"function\",\"first\":7,\"last\":8,\"signature\":\"fn f4() " ++
+        "void\"}}],\"outside\":[]}" },
+    .{
+        .name = "grep",
+        .has = "\"pattern\":\"four\"",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":2,\"col\":5,\"text\":\"    four\"}," ++
+            "{\"path\":\"a.zig\",\"line\":4,\"col\":5,\"text\":\"    four\"}," ++
+            "{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    four\"}," ++
+            "{\"path\":\"a.zig\",\"line\":8,\"col\":5,\"text\":\"    four\"}]}",
+    },
     // where{text='go'}: two hits in alpha, one outside.
-    .{ .name = "grep", .has = "\"expand\":\"definition\",\"limit\":2000", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() void\"}}],\"outside\":[\"b.zig:1:go\"],\"truncated\":false}" },
-    .{ .name = "grep", .has = "\"limit\":2000", .text = "3 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\"},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\"},{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}" },
-    .{ .name = "read", .has = "\"limit\":3,\"offset\":5", .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn alpha() void {\",\"    go();\",\"go\"]}" },
-    .{ .name = "check", .has = "a.zig", .text = "1 error", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}", .failed = true },
-    .{ .name = "bash", .has = "-ge 1 ]", .text = "__TIMEOUT__ 1\nlog a", .details = "{\"exit\":0}" },
+    .{
+        .name = "grep",
+        .has = "\"expand\":\"definition\",\"limit\":2000",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    " ++
+            "go();\",\"def\":{\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"" ++
+            "signature\":\"fn alpha() " ++
+            "void\"}},{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\",\"def\":{\"name\"" ++
+            ":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"signature\":\"fn alpha() " ++
+            "void\"}}],\"outside\":[\"b.zig:1:go\"],\"truncated\":false}",
+    },
+    .{
+        .name = "grep",
+        .has = "\"limit\":2000",
+        .text = "3 hits",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":6,\"col\":5,\"text\":\"    go();\"}" ++
+            ",{\"path\":\"a.zig\",\"line\":7,\"col\":1,\"text\":\"go\"}," ++
+            "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"truncated\":false}",
+    },
+    .{
+        .name = "read",
+        .has = "\"limit\":3,\"offset\":5",
+        .details = "{\"path\":\"a.zig\",\"first\":5,\"last\":7,\"total\":7,\"lines\":[\"fn " ++
+            "alpha() void {\",\"    go();\",\"go\"]}",
+    },
+    .{
+        .name = "check",
+        .has = "a.zig",
+        .text = "1 error",
+        .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":1}]}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "-ge 1 ]",
+        .text = "__TIMEOUT__ 1\nlog a",
+        .details = "{\"exit\":0}",
+    },
     // wait_for{pid=7, seconds=4}: ps of an ended pid exits 1; seconds=6: the loop ends with no
     // marker.
     .{
@@ -112,7 +294,12 @@ const RULES = [_]Rule{
             "session",
         .failed = true,
     },
-    .{ .name = "bash", .has = "__FOUND__", .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b", .details = "{\"exit\":0}" },
+    .{
+        .name = "bash",
+        .has = "__FOUND__",
+        .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b",
+        .details = "{\"exit\":0}",
+    },
     .{
         .name = "bash",
         .has = "'gone.log'",
@@ -158,14 +345,56 @@ const RULES = [_]Rule{
         .details = "{\"exit\":0}",
     },
     .{ .name = "bash", .has = "awk", .text = "12\nalpha\nbeta", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "grep -n", .text = "4:foo one\n9:foo two", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "make fail", .text = "err1\nerr2", .details = "{\"exit\":2}", .failed = true },
-    .{ .name = "bash", .has = "py-spy dump", .text = "Thread_0: main\n  frame 1", .details = "{\"exit\":0}" },
-    .{ .name = "bash", .has = "\"status_only\":true", .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n", .details = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tmp/j1.log\"}" },
+    .{
+        .name = "bash",
+        .has = "grep -n",
+        .text = "4:foo one\n9:foo two",
+        .details = "{\"exit\":0}",
+    },
+    .{
+        .name = "bash",
+        .has = "ps -eo",
+        .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 " ++
+            "sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=",
+        .details = "{\"exit\":0}",
+    },
+    .{
+        .name = "bash",
+        .has = "make fail",
+        .text = "err1\nerr2",
+        .details = "{\"exit\":2}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "py-spy dump",
+        .text = "Thread_0: main\n  frame 1",
+        .details = "{\"exit\":0}",
+    },
+    .{
+        .name = "bash",
+        .has = "\"status_only\":true",
+        .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n",
+        .details = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tmp/j1." ++
+            "log\"}",
+    },
     // wait_for reads the job's output file that its status names.
-    .{ .name = "bash", .has = "tail -c 65537 -- '/tmp/j1.log'", .text = "start\nready at 3\n", .details = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}" },
-    .{ .name = "bash", .has = "zig-runner", .text = "1 failed", .details = "{\"exit\":1,\"state\":\"failed\",\"ms\":5,\"output\":\"error: 'a_test.test.check errors' failed:\\n       /w/src/a.zig:2:16: 0x1 in check (test)\\n           return error.TooBig;\\n       /w/src/a_test.zig:7:9: 0x2 in test.check errors (test)\\n\"}", .failed = true },
+    .{
+        .name = "bash",
+        .has = "tail -c 65537 -- '/tmp/j1.log'",
+        .text = "start\nready at 3\n",
+        .details = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}",
+    },
+    .{
+        .name = "bash",
+        .has = "zig-runner",
+        .text = "1 failed",
+        .details = "{\"exit\":1,\"state\":\"failed\",\"ms\":5,\"output\":\"error: " ++
+            "'a_test.test.check errors' failed:\\n       /w/src/a.zig:2:16: 0x1 in check " ++
+            "(test)\\n           return error.TooBig;\\n       /w/src/a_test.zig:7:9: 0x2 in " ++
+            "test.check errors (test)\\n\"}",
+        .failed = true,
+    },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -173,17 +402,35 @@ const RULES = [_]Rule{
 fn many_uses(arena: Allocator) Allocator.Error!Result {
     var details: std.ArrayList(u8) = .empty;
     try details.appendSlice(arena, "{\"items\":[");
-    for (1..2002) |line| try details.print(arena, "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"text\":\"go\"}},", .{line});
-    try details.appendSlice(arena, "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"outside\":[],\"unparsed\":[],\"truncated\":false}");
+    for (1..2002) |line| try details.print(
+        arena,
+        "{{\"path\":\"a.zig\",\"line\":{d},\"col\":1,\"text\":\"go\"}},",
+        .{line},
+    );
+    try details.appendSlice(
+        arena,
+        "{\"path\":\"b.zig\",\"line\":1,\"col\":1,\"text\":\"go\"}],\"outside\":[],\"unparsed\":" ++
+            "[],\"truncated\":false}",
+    );
     return .{ .text = "", .details_json = details.items };
 }
 
 fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!Result {
-    if (std.mem.eql(u8, name, "grep") and std.mem.find(u8, args, "\"path\":\"many\"") != null) return many_uses(arena);
+    if (std.mem.eql(u8, name, "grep") and std.mem.find(
+        u8,
+        args,
+        "\"path\":\"many\"",
+    ) != null) return many_uses(arena);
     if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"big.json\"") != null) {
         const content = try arena.alloc(u8, file_helpers.READ_WHOLE_MAX + 1);
         @memset(content, '1');
-        return .{ .text = "", .details_json = try arena.print("{{\"path\":\"big.json\",\"content\":\"{s}\"}}", .{content}) };
+        return .{
+            .text = "",
+            .details_json = try arena.print(
+                "{{\"path\":\"big.json\",\"content\":\"{s}\"}}",
+                .{content},
+            ),
+        };
     }
     for (RULES) |rule| {
         if (std.mem.eql(u8, rule.name, name) and std.mem.find(u8, args, rule.has) != null) {
@@ -207,7 +454,13 @@ const Fake = struct {
         return &TOOLS;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
@@ -232,7 +485,11 @@ const Fake = struct {
     fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
         const fake: *Fake = @ptrCast(@alignCast(context));
         const r = fake.results.items[@backingInt(id)];
-        return .{ .text = try arena.dupe(u8, r.text), .details_json = try arena.dupe(u8, r.details_json), .failed = r.failed };
+        return .{
+            .text = try arena.dupe(u8, r.text),
+            .details_json = try arena.dupe(u8, r.details_json),
+            .failed = r.failed,
+        };
     }
 };
 
@@ -245,19 +502,40 @@ const Desk = struct {
         return .{ .context = desk, .call = call };
     }
 
-    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
+    fn call(
+        context: *anyopaque,
+        arena: Allocator,
+        helper: helpers.Helper,
+        args_json: []const u8,
+        _: *const std.atomic.Value(bool),
+    ) Allocator.Error!Result {
         const desk: *Desk = @ptrCast(@alignCast(context));
         desk.seen = try desk.arena.print("{s} {s}", .{ @tagName(helper), args_json });
         if (helper == .claim) {
-            if (std.mem.find(u8, args_json, "busy") != null) return .{ .text = try arena.dupe(u8, "2 paths busy\nbusy: a held by w1\r\nbusy: b held by w2"), .details_json = try arena.dupe(u8, "{\"outcome\":\"busy\",\"count\":2}") };
-            if (std.mem.find(u8, args_json, "closed") != null) return .{ .text = try arena.dupe(u8, "the claim store is closed"), .details_json = "" };
-            return .{ .text = try arena.dupe(u8, "granted"), .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}") };
+            if (std.mem.find(u8, args_json, "busy") != null) return .{
+                .text = try arena.dupe(
+                    u8,
+                    "2 paths busy\nbusy: a held by w1\r\nbusy: b held by w2",
+                ),
+                .details_json = try arena.dupe(u8, "{\"outcome\":\"busy\",\"count\":2}"),
+            };
+            if (std.mem.find(u8, args_json, "closed") != null) return .{
+                .text = try arena.dupe(u8, "the claim store is closed"),
+                .details_json = "",
+            };
+            return .{
+                .text = try arena.dupe(u8, "granted"),
+                .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
+            };
         }
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
         };
-        return .{ .text = try arena.dupe(u8, "sent"), .details_json = try arena.dupe(u8, "{\"id\":3,\"state\":\"queued\"}") };
+        return .{
+            .text = try arena.dupe(u8, "sent"),
+            .details_json = try arena.dupe(u8, "{\"id\":3,\"state\":\"queued\"}"),
+        };
     }
 };
 
@@ -273,12 +551,19 @@ fn expect_cases(cases: []const Case) !void {
         const arena = arena_state.allocator();
         var fake: Fake = .{ .arena = arena };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop },
+        );
         const same_text = std.mem.eql(u8, c.text, result.text);
         const same_calls = if (c.calls) |calls| std.mem.eql(u8, calls, fake.calls.items) else true;
         if (same_text and same_calls) continue;
         differ += 1;
-        std.debug.print("helpers case differs: {s}\n  want: {f}\n  got:  {f}\n  calls want: {f}\n  calls got:  {f}\n", .{
+        std.debug.print("helpers case differs: {s}\n  want: {f}\n  got:  {f}\n  calls want: " ++
+            "{f}\n  calls got:  {f}\n", .{
             c.source,
             std.zig.fmtString(c.text),
             std.zig.fmtString(result.text),
@@ -296,18 +581,42 @@ test "codemode helpers: each tests{} call reads checks.json again" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['first-runner'], format: 'lines'}]}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{
+            .sub_path = ".ymir/checks.json",
+            .data = "{runners: [{id: 'tests', run: ['first-runner'], format: 'lines'}]}",
+        },
+    );
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
     // The session's config: what the runner start read, and the file to read again.
     const checks: checks_config.Config = .{ .io = testing.io, .files = &.{path} };
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena };
-    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
+    _ = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "pcall(tests, {})",
+        .{ .stop = &stop, .checks = checks },
+    );
     try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") != null);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['second-runner'], format: 'lines'}]}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{
+            .sub_path = ".ymir/checks.json",
+            .data = "{runners: [{id: 'tests', run: ['second-runner'], format: 'lines'}]}",
+        },
+    );
     fake.calls.clearRetainingCapacity();
-    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "pcall(tests, {})", .{ .stop = &stop, .checks = checks });
+    _ = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "pcall(tests, {})",
+        .{ .stop = &stop, .checks = checks },
+    );
     try testing.expect(std.mem.find(u8, fake.calls.items, "second-runner") != null);
     try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") == null);
 }
@@ -319,81 +628,227 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{runners: [{id: 'tests', run: ['zig-runner'], format: 'zig'}]}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{
+            .sub_path = ".ymir/checks.json",
+            .data = "{runners: [{id: 'tests', run: ['zig-runner'], format: 'zig'}]}",
+        },
+    );
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const checks: checks_config.Config = .{ .io = testing.io, .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })} };
+    const checks: checks_config.Config = .{
+        .io = testing.io,
+        .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+    };
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena };
-    const source = "local f = tests{}.failures[1] local s = f.frames[1] return s.path..':'..s.line..' '..s.symbol..' | '..f.frames[2].symbol..' | '..f.path..':'..f.line";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop, .checks = checks });
+    const source = "local f = tests{}.failures[1] local s = f.frames[1] return " ++
+        "s.path..':'..s.line..' '..s.symbol..' | '..f.frames[2].symbol..' | '..f.path..':'..f.line";
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .checks = checks },
+    );
     // The innermost frame first: the code under test; the test's frame is the failure's place.
-    try testing.expectEqualStrings("/w/src/a.zig:2 check | test.check errors | /w/src/a_test.zig:7", result.text);
+    try testing.expectEqualStrings(
+        "/w/src/a.zig:2 check | test.check errors | /w/src/a_test.zig:7",
+        result.text,
+    );
     // The guide's record gets the frames in the report.
-    try testing.expect(std.mem.find(u8, result.nested[0].text, "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            result.nested[0].text,
+            "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}",
+        ) != null,
+    );
 }
 
 test "codemode helpers: pick keeps the fields of each item" {
     try expect_cases(&.{
-        .{ .source = "local r = pick({items={{path='a',line=1,text='x',col=3}}, total=9}, {'text'}) return tostring(r)..' | '..json.encode(r)", .text = "a:1 text=x | {\"items\":[{\"line\":1,\"path\":\"a\",\"text\":\"x\"}],\"shown\":1,\"text\":\"a:1 text=x\",\"total\":9,\"truncated\":false}" },
-        .{ .source = "return tostring(pick({{a=1},{a=2},{a=3}}, 'a', 2))", .text = "a=1\na=2\n[1 more: max=2]" },
+        .{
+            .source = "local r = pick({items={{path='a',line=1,text='x',col=3}}, total=9}, " ++
+                "{'text'}) return tostring(r)..' | '..json.encode(r)",
+            .text = "a:1 text=x | " ++
+                "{\"items\":[{\"line\":1,\"path\":\"a\",\"text\":\"x\"}],\"shown\":1,\"text\":\"" ++
+                "a:1 text=x\",\"total\":9,\"truncated\":false}",
+        },
+        .{
+            .source = "return tostring(pick({{a=1},{a=2},{a=3}}, 'a', 2))",
+            .text = "a=1\na=2\n[1 more: max=2]",
+        },
         .{ .source = "return tostring(pick({ok=true, passed=3}, {'ok'}))", .text = "ok=true" },
-        .{ .source = "return tostring(pick({items={}, truncated=true}, {'a'}).truncated)", .text = "true" },
+        .{
+            .source = "return tostring(pick({items={}, truncated=true}, {'a'}).truncated)",
+            .text = "true",
+        },
         .{ .source = "return select(2, pcall(pick, 'x', {'a'}))", .text = helpers.PICK_USAGE },
-        .{ .source = "return select(2, pcall(pick, {}, {}))", .text = helpers.PICK_USAGE ++ "; give the fields to keep" },
-        .{ .source = "return select(2, pcall(pick, {}, {'a'}, 0))", .text = "pick: max is an integer from 1" },
-        .{ .source = "return select(2, pcall(pick, {5}, {'a'}))", .text = helpers.PICK_USAGE ++ "; item 1 is a number" },
-        .{ .source = "return select(2, pcall(pick, {items={{a=1}}}, {'zz'}))", .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, label, last, line, parent, path, signature, source, symbol, symbol_kind, text" },
+        .{
+            .source = "return select(2, pcall(pick, {}, {}))",
+            .text = helpers.PICK_USAGE ++ "; give the fields to keep",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {}, {'a'}, 0))",
+            .text = "pick: max is an integer from 1",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {5}, {'a'}))",
+            .text = helpers.PICK_USAGE ++ "; item 1 is a number",
+        },
+        .{
+            .source = "return select(2, pcall(pick, {items={{a=1}}}, {'zz'}))",
+            .text = "pick: unknown field zz; fields: a, after, before, col, def, depth, kind, " ++
+                "label, last, line, parent, path, signature, source, symbol, symbol_kind, text",
+        },
         .{ .source = "return tostring(pick(json.null, {'path'}).total)", .text = "0" },
-        .{ .source = "return tostring(pick({items={}, more=json.null}, {'a'}).truncated)", .text = "true" },
+        .{
+            .source = "return tostring(pick({items={}, more=json.null}, {'a'}).truncated)",
+            .text = "true",
+        },
     });
 }
 
 test "codemode helpers: lines, read_json and jsonl read exact bytes" {
     try expect_cases(&.{
-        .{ .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1=l1,2=l2,3=l3", .calls = "read {\"path\":\"a.txt\",\"raw\":true,\"offset\":1}\n" },
-        .{ .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return table.concat(t, ',')", .text = "x,y", .calls = "" },
+        .{
+            .source = "local t = {} for l, n in lines('a.txt') do t[#t+1] = n..'='..l end " ++
+                "return table.concat(t, ',')",
+            .text = "1=l1,2=l2,3=l3",
+            .calls = "read {\"path\":\"a.txt\",\"raw\":true,\"offset\":1}\n",
+        },
+        .{
+            .source = "local t = {} for l in lines('x\\ny') do t[#t+1] = l end return " ++
+                "table.concat(t, ',')",
+            .text = "x,y",
+            .calls = "",
+        },
         // A file of more pages: the next page starts at the line and byte the page before names.
-        .{ .source = "local t = {} for l, n in lines('p.jsonl') do t[#t+1] = n..'='..l end return table.concat(t, ',')", .text = "1={\"a\":1},2=,3=[2]", .calls = "read {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":1}\nread {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}\n" },
-        .{ .source = "local j = jsonl('p.jsonl') return json.encode(j[1])..' '..json.encode(j[2])..' '..tostring(j[3])", .text = "{\"a\":1} [2] nil" },
+        .{
+            .source = "local t = {} for l, n in lines('p.jsonl') do t[#t+1] = n..'='..l end " ++
+                "return table.concat(t, ',')",
+            .text = "1={\"a\":1},2=,3=[2]",
+            .calls = "read {\"path\":\"p.jsonl\",\"raw\":true,\"offset\":1}\nread " ++
+                "{\"path\":\"p.jsonl\",\"raw\":true,\"offset\":3,\"byte\":9}\n",
+        },
+        .{
+            .source = "local j = jsonl('p.jsonl') return json.encode(j[1])..' " ++
+                "'..json.encode(j[2])..' '..tostring(j[3])",
+            .text = "{\"a\":1} [2] nil",
+        },
         // A page that fails raises at the loop and names the line it would give.
-        .{ .source = "local t = {} local ok, e = pcall(function() for l in lines('q.txt') do t[#t+1] = l end end) return table.concat(t, ',')..' '..e", .text = "q1,q2 [string \"codemode\"]:1: lines(q.txt) line 3: q.txt: read failed" },
-        .{ .source = "return select(2, pcall(lines, 'bin.dat'))", .text = "lines(bin.dat): is a binary file" },
-        .{ .source = "return select(2, pcall(lines, 'missing'))", .text = "lines(missing): missing: no such file" },
-        .{ .source = "return select(2, pcall(lines, 5))", .text = "lines: a path string is required" },
-        .{ .source = "return select(2, pcall(read_json, nil))", .text = "read_json(nil): a path string is required" },
-        .{ .source = "local ok, e = pcall(function() return read_all('') end) return e", .text = "[string \"codemode\"]:1: read_all(): a path string is required" },
+        .{
+            .source = "local t = {} local ok, e = pcall(function() for l in lines('q.txt') do " ++
+                "t[#t+1] = l end end) return table.concat(t, ',')..' '..e",
+            .text = "q1,q2 [string \"codemode\"]:1: lines(q.txt) line 3: q.txt: read failed",
+        },
+        .{
+            .source = "return select(2, pcall(lines, 'bin.dat'))",
+            .text = "lines(bin.dat): is a binary file",
+        },
+        .{
+            .source = "return select(2, pcall(lines, 'missing'))",
+            .text = "lines(missing): missing: no such file",
+        },
+        .{
+            .source = "return select(2, pcall(lines, 5))",
+            .text = "lines: a path string is required",
+        },
+        .{
+            .source = "return select(2, pcall(read_json, nil))",
+            .text = "read_json(nil): a path string is required",
+        },
+        .{
+            .source = "local ok, e = pcall(function() return read_all('') end) return e",
+            .text = "[string \"codemode\"]:1: read_all(): a path string is required",
+        },
         .{ .source = "return json.encode(read_json('b.json'))", .text = "{\"k\":[1,2]}" },
-        .{ .source = "return (select(2, pcall(read_json, 'c.jsonl')):match('^read_json%(c.jsonl%): '))", .text = "read_json(c.jsonl): " },
-        .{ .source = "local j = jsonl('c.jsonl') return json.encode(j[1])..' '..json.encode(j[2])", .text = "{\"a\":1} [2]" },
-        .{ .source = "local n = 0 local ok, e = pcall(function() for v in jsonl('c.jsonl') do n = n + 1 end end) return n..' '..e:match('jsonl.*')", .text = "2 jsonl(c.jsonl) line 4: JSON decode failed" },
+        .{
+            .source = "return (select(2, pcall(read_json, " ++
+                "'c.jsonl')):match('^read_json%(c.jsonl%): '))",
+            .text = "read_json(c.jsonl): ",
+        },
+        .{
+            .source = "local j = jsonl('c.jsonl') return json.encode(j[1])..' '..json.encode(j[2])",
+            .text = "{\"a\":1} [2]",
+        },
+        .{
+            .source = "local n = 0 local ok, e = pcall(function() for v in jsonl('c.jsonl') do " ++
+                "n = n + 1 end end) return n..' '..e:match('jsonl.*')",
+            .text = "2 jsonl(c.jsonl) line 4: JSON decode failed",
+        },
     });
 }
 
 test "codemode helpers: a file helper takes the exact bytes of one raw read, within its limits" {
     try expect_cases(&.{
-        .{ .source = "return read_all('a.txt')", .text = "l1\nl2\r\nl3\n", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
-        .{ .source = "return select(2, pcall(read_json, 'big.json'))", .text = "read_json(big.json): big.json is 1048577 bytes: over the 1048576 limit of a whole read; page it with tools.read{path=..., offset=N}" },
-        .{ .source = "return select(2, pcall(read_all, 'bin.dat'))", .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file" },
+        .{
+            .source = "return read_all('a.txt')",
+            .text = "l1\nl2\r\nl3\n",
+            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n",
+        },
+        .{
+            .source = "return select(2, pcall(read_json, 'big.json'))",
+            .text = "read_json(big.json): big.json is 1048577 bytes: over the 1048576 limit of " ++
+                "a whole read; page it with tools.read{path=..., offset=N}",
+        },
+        .{
+            .source = "return select(2, pcall(read_all, 'bin.dat'))",
+            .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file",
+        },
     });
 }
 
 test "codemode helpers: a helper error names the line of the script call and the helper" {
     try expect_cases(&.{
-        .{ .source = "local ok, e = pcall(function()\n  return lines(5)\nend) return e", .text = "[string \"codemode\"]:2: lines: a path string is required" },
-        .{ .source = "local x = 1\nlocal ok, e = pcall(function() local y = 2\n\n  return read_lines{path='a.txt'} end) return e", .text = "[string \"codemode\"]:4: read_lines: lines is required; fields: path, lines" },
+        .{
+            .source = "local ok, e = pcall(function()\n  return lines(5)\nend) return e",
+            .text = "[string \"codemode\"]:2: lines: a path string is required",
+        },
+        .{
+            .source = "local x = 1\nlocal ok, e = pcall(function() local y = 2\n\n  return " ++
+                "read_lines{path='a.txt'} end) return e",
+            .text = "[string \"codemode\"]:4: read_lines: lines is required; fields: path, lines",
+        },
     });
 }
 
 test "codemode helpers: read_lines gives the numbered lines and the lines past the end" {
     try expect_cases(&.{
-        .{ .source = "return read_lines{path='a.txt', lines={3, '1-2', 5}}", .text = "     1\tl1\n     2\tl2\n     3\tl3\n[past the end (3 lines): 5]", .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" },
-        .{ .source = "return read_lines{path='a.txt', lines=' 2 - 3 '}", .text = "     2\tl2\n     3\tl3" },
-        .{ .source = "return select(2, pcall(read_lines, {path='a.txt', lines={0}}))", .text = "read_lines: 0 is no line or range; lines={12, \"40-45\"}" },
-        .{ .source = "return select(2, pcall(read_lines, {path='a.txt', lines='3-1'}))", .text = "read_lines: 3-1 is no line or range; lines={12, \"40-45\"}" },
-        .{ .source = "return select(2, pcall(read_lines, {path='a.txt', lines='1-401'}))", .text = "read_lines: more than 400 lines; ask for fewer" },
-        .{ .source = "return select(2, pcall(read_lines, {path='', lines=1}))", .text = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}: path is a file" },
-        .{ .source = "return select(2, pcall(read_lines, {path='a.txt'}))", .text = "read_lines: lines is required; fields: path, lines" },
-        .{ .source = "return select(2, pcall(read_lines, 'a.txt'))", .text = "read_lines{...}: give a table with fields path, lines" },
+        .{
+            .source = "return read_lines{path='a.txt', lines={3, '1-2', 5}}",
+            .text = "     1\tl1\n     2\tl2\n     3\tl3\n[past the end (3 lines): 5]",
+            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n",
+        },
+        .{
+            .source = "return read_lines{path='a.txt', lines=' 2 - 3 '}",
+            .text = "     2\tl2\n     3\tl3",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, {path='a.txt', lines={0}}))",
+            .text = "read_lines: 0 is no line or range; lines={12, \"40-45\"}",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, {path='a.txt', lines='3-1'}))",
+            .text = "read_lines: 3-1 is no line or range; lines={12, \"40-45\"}",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, {path='a.txt', lines='1-401'}))",
+            .text = "read_lines: more than 400 lines; ask for fewer",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, {path='', lines=1}))",
+            .text = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}: path is a file",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, {path='a.txt'}))",
+            .text = "read_lines: lines is required; fields: path, lines",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, 'a.txt'))",
+            .text = "read_lines{...}: give a table with fields path, lines",
+        },
         // a failed read is the read's own error: pcall gives its text, uncaught it ends the run
         // as the read's tool error
         .{
@@ -417,8 +872,16 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
                 "1): read missing; 0 ok; 1 not run (1 read-only)",
         },
-        .{ .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, pcall(read_lines, t))", .text = "read_lines: unknown field zz; fields: path, lines" },
-        .{ .source = "local t = {path='a.txt', 1} return select(2, pcall(read_lines, t))", .text = "read_lines: every argument needs a name, as in {path=...}; fields: path, lines" },
+        .{
+            .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, " ++
+                "pcall(read_lines, t))",
+            .text = "read_lines: unknown field zz; fields: path, lines",
+        },
+        .{
+            .source = "local t = {path='a.txt', 1} return select(2, pcall(read_lines, t))",
+            .text = "read_lines: every argument needs a name, as in {path=...}; fields: path, " ++
+                "lines",
+        },
     });
 }
 
@@ -426,7 +889,8 @@ test "codemode helpers: around reads a window around each match" {
     try expect_cases(&.{
         .{
             .source = "return around{path='a.zig', pattern='near', before=1, after=2}",
-            .text = "read {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n…\nread {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}",
+            .text = "read {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n…\nread " ++
+                "{\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}",
             .calls = "grep {\"expand\":\"none\",\"limit\":20,\"list\":true,\"path\":\"a.zig\"," ++
                 "\"pattern\":\"near\"}\nread {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n" ++
                 "read {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}\n",
@@ -442,7 +906,10 @@ test "codemode helpers: around reads a window around each match" {
             .text = "[tool error: grep]\ngone: no such file or folder\nsummary: call 1 failed " ++
                 "(line 1): grep gone; 0 ok; 0 not run",
         },
-        .{ .source = "return select(2, pcall(around, 5))", .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}" },
+        .{
+            .source = "return select(2, pcall(around, 5))",
+            .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}",
+        },
         .{
             .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))",
             .text = "[string \"codemode\"]:1: attempt to perform arithmetic on a table value " ++
@@ -499,17 +966,42 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
             .source = "local r = refs{name='go', path='src'} return tostring(r)",
             // The head; rows path:line:col kind[ in Def]: text; a use on its definition's line is
             // the definition, a ( after the name a call.
-            .text = "refs of go (tree-sitter, by name): 3 in 2 of 2 files\na.zig:2:8 definition: fn go() u32 {\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
-            .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep {\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\n",
+            .text = "refs of go (tree-sitter, by name): 3 in 2 of 2 files\na.zig:2:8 " ++
+                "definition: fn go() u32 " ++
+                "{\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
+            .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
+                "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
+                "o\\\\b\"}\n",
         },
         // The summary: per file, most first; the source is tree-sitter with no language server.
-        .{ .source = "return refs{name='go', path='src'}.summary", .text = "3 references of go in 2 files (tree-sitter): a.zig 2 (1 def, 1 call, 0 use); b.zig 1 (0 def, 0 call, 1 use)" },
-        .{ .source = "local r = refs{name='go', path='src'} return r.source..' '..r.items[2].symbol..' '..r.by_file[1].path", .text = "tree-sitter alpha a.zig" },
-        .{ .source = "return select(2, pcall(refs, {name='S.go'}))", .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier" },
-        .{ .source = "return select(2, pcall(refs, {name=''}))", .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier" },
+        .{
+            .source = "return refs{name='go', path='src'}.summary",
+            .text = "3 references of go in 2 files (tree-sitter): a.zig 2 (1 def, 1 call, 0 " ++
+                "use); b.zig 1 (0 def, 0 call, 1 use)",
+        },
+        .{
+            .source = "local r = refs{name='go', path='src'} return r.source..' " ++
+                "'..r.items[2].symbol..' '..r.by_file[1].path",
+            .text = "tree-sitter alpha a.zig",
+        },
+        .{
+            .source = "return select(2, pcall(refs, {name='S.go'}))",
+            .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier",
+        },
+        .{
+            .source = "return select(2, pcall(refs, {name=''}))",
+            .text = "refs{name=\"parse_args\", path=\"src\"}: name is one identifier",
+        },
         // The structured fields: the files searched, none skipped, a complete search.
-        .{ .source = "local r = refs{name='go', path='src'} return r.files..' '..#r.skipped..' '..tostring(r.partial)", .text = "2 0 false" },
-        .{ .source = "return select(2, pcall(refs, {path='src'}))", .text = "refs: name is required; fields: name, path" },
+        .{
+            .source = "local r = refs{name='go', path='src'} return r.files..' '..#r.skipped..' " ++
+                "'..tostring(r.partial)",
+            .text = "2 0 false",
+        },
+        .{
+            .source = "return select(2, pcall(refs, {path='src'}))",
+            .text = "refs: name is required; fields: name, path",
+        },
     });
 }
 
@@ -518,12 +1010,21 @@ test "codemode helpers: refs names the files it cannot parse and leaves out thei
         // At most 5 paths, then " …"; a skipped file makes the search partial.
         .{
             .source = "local r = refs{name='go', path='skip'} return tostring(r)",
-            .text = "refs of go (tree-sitter, by name): 1 in 1 of 7 files; reference scan unavailable, not searched: s1.txt, s2.txt, s3.txt, s4.txt, s5.txt …; partial search, not proof of absent references; use a configured LSP for semantic navigation\na.zig:2:8 definition: fn go() u32 {",
+            .text = "refs of go (tree-sitter, by name): 1 in 1 of 7 files; reference scan " ++
+                "unavailable, not searched: s1.txt, s2.txt, s3.txt, s4.txt, s5.txt …; partial " ++
+                "search, not proof of absent references; use a configured LSP for semantic " ++
+                "navigation\na.zig:2:8 definition: fn go() u32 {",
         },
-        .{ .source = "local r = refs{name='go', path='skip'} return r.files..' '..#r.skipped..' '..r.skipped[6]..' '..tostring(r.partial)..' '..#r.items", .text = "1 6 s6.txt true 1" },
+        .{
+            .source = "local r = refs{name='go', path='skip'} return r.files..' " ++
+                "'..#r.skipped..' '..r.skipped[6]..' '..tostring(r.partial)..' '..#r.items",
+            .text = "1 6 s6.txt true 1",
+        },
         .{
             .source = "return tostring(refs{name='go', path='one'})",
-            .text = "refs of go (tree-sitter, by name): 1 in 1 of 2 files; reference scan unavailable, not searched: bin.zig; partial search, not proof of absent references; use a configured LSP for semantic navigation\na.zig:3:5 use: go",
+            .text = "refs of go (tree-sitter, by name): 1 in 1 of 2 files; reference scan " ++
+                "unavailable, not searched: bin.zig; partial search, not proof of absent " ++
+                "references; use a configured LSP for semantic navigation\na.zig:3:5 use: go",
         },
     });
 }
@@ -531,17 +1032,40 @@ test "codemode helpers: refs names the files it cannot parse and leaves out thei
 test "codemode helpers: refs answers from the word grep when no hit file parses" {
     try expect_cases(&.{
         // The head names grep, and a name before ( is a use too.
-        .{ .source = "return tostring(refs{name='go', path='words'})", .text = "refs of go (grep, by name): 2 in 2 of 2 files\na.txt:1:1 use: go(1)\nb.md:2:3 use: a go" },
-        .{ .source = "local r = refs{name='go', path='words'} return r.source..' '..r.items[1].kind..' '..#r.skipped..' '..tostring(r.partial)", .text = "grep use 0 false" },
-        .{ .source = "return refs{name='go', path='words'}.summary", .text = "2 references of go in 2 files (grep): a.txt 1 (0 def, 0 call, 1 use); b.md 1 (0 def, 0 call, 1 use)" },
+        .{
+            .source = "return tostring(refs{name='go', path='words'})",
+            .text = "refs of go (grep, by name): 2 in 2 of 2 files\na.txt:1:1 use: " ++
+                "go(1)\nb.md:2:3 use: a go",
+        },
+        .{
+            .source = "local r = refs{name='go', path='words'} return r.source..' " ++
+                "'..r.items[1].kind..' '..#r.skipped..' '..tostring(r.partial)",
+            .text = "grep use 0 false",
+        },
+        .{
+            .source = "return refs{name='go', path='words'}.summary",
+            .text = "2 references of go in 2 files (grep): a.txt 1 (0 def, 0 call, 1 use); b.md " ++
+                "1 (0 def, 0 call, 1 use)",
+        },
     });
 }
 
 test "codemode helpers: refs keeps at most 2000 rows per file" {
     try expect_cases(&.{
-        .{ .source = "local r = refs{name='go', path='many'} return #r.items..' '..r.by_file[1].total..' '..r.by_file[2].total..' '..tostring(r.partial)", .text = "2001 2000 1 true" },
-        .{ .source = "return (tostring(refs{name='go', path='many'}):match('^[^\\n]*'))", .text = "refs of go (tree-sitter, by name): 2001 in 2 of 2 files; partial search, not proof of absent references; use a configured LSP for semantic navigation" },
-        .{ .source = "return (tostring(refs{name='go', path='many'}):match('\\n[^\\n]*$'))", .text = "\n… 1901 more (structured=true or path= narrows)" },
+        .{
+            .source = "local r = refs{name='go', path='many'} return #r.items..' " ++
+                "'..r.by_file[1].total..' '..r.by_file[2].total..' '..tostring(r.partial)",
+            .text = "2001 2000 1 true",
+        },
+        .{
+            .source = "return (tostring(refs{name='go', path='many'}):match('^[^\\n]*'))",
+            .text = "refs of go (tree-sitter, by name): 2001 in 2 of 2 files; partial search, " ++
+                "not proof of absent references; use a configured LSP for semantic navigation",
+        },
+        .{
+            .source = "return (tostring(refs{name='go', path='many'}):match('\\n[^\\n]*$'))",
+            .text = "\n… 1901 more (structured=true or path= narrows)",
+        },
     });
 }
 
@@ -550,9 +1074,14 @@ test "codemode helpers: a refs definition row has no symbol" {
         // The definition starts at its row; a call on another definition's first line names it.
         .{
             .source = "return tostring(refs{name='go', path='nest'})",
-            .text = "refs of go (tree-sitter, by name): 2 in 1 of 1 files\na.zig:2:8 definition: fn go() u32 {\na.zig:5:19 call in alpha: fn alpha() void { go(); }",
+            .text = "refs of go (tree-sitter, by name): 2 in 1 of 1 files\na.zig:2:8 " ++
+                "definition: fn go() u32 {\na.zig:5:19 call in alpha: fn alpha() void { go(); }",
         },
-        .{ .source = "local r = refs{name='go', path='nest'} return tostring(r.items[1].symbol)..' '..r.items[2].symbol", .text = "nil alpha" },
+        .{
+            .source = "local r = refs{name='go', path='nest'} return " ++
+                "tostring(r.items[1].symbol)..' '..r.items[2].symbol",
+            .text = "nil alpha",
+        },
     });
 }
 
@@ -561,45 +1090,117 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
         .{
             // The head, one row per definition with its hit lines, its body (3 definitions or
             // fewer), then the hits outside every definition.
-            .source = "local r = where{text='go', path='.'} return tostring(r)..'|'..#r.items..' '..r.items[1].kind..' '..#r.outside",
-            .text = "where \"go\": 3 hits in 1 definition (tree-sitter), 1 outside any\nalpha (function) a.zig:5-7\n  hits at line 6, 7\n     5\tfn alpha() void {\n     6\t    go();\n     7\tgo\noutside any definition:\nb.zig:1: go|1 function 1",
-            .calls = "grep {\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep {\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",
+            .source = "local r = where{text='go', path='.'} return " ++
+                "tostring(r)..'|'..#r.items..' '..r.items[1].kind..' '..#r.outside",
+            .text = "where \"go\": 3 hits in 1 definition (tree-sitter), 1 outside any\nalpha " ++
+                "(function) a.zig:5-7\n  hits at line 6, 7\n     5\tfn alpha() void " ++
+                "{\n     6\t    go();\n     7\tgo\noutside any definition:\nb.zig:1: go|1 " ++
+                "function 1",
+            .calls = "grep " ++
+                "{\"limit\":2000,\"literal\":true,\"path\":\".\",\"pattern\":\"go\"}\ngrep " ++
+                "{\"expand\":\"definition\",\"limit\":2000,\"literal\":true,\"path\":\".\",\"pat" ++
+                "tern\":\"go\"}\nread {\"limit\":3,\"offset\":5,\"path\":\"a.zig\"}\n",
         },
         // More than 3 definitions: the signature and the hit lines, no body; max= cuts the list.
         .{
             .source = "return tostring(where{text='four', max=2})",
-            .text = "where \"four\": 4 hits in 4 definitions (tree-sitter)\nf1 (function) a.zig:1-2\n  fn f1() void\n  2: four\nf2 (function) a.zig:3-4\n  fn f2() void\n  4: four\n… 2 more definitions (max= or path= narrows; structured=true gives all)",
+            .text = "where \"four\": 4 hits in 4 definitions (tree-sitter)\nf1 (function) " ++
+                "a.zig:1-2\n  fn f1() void\n  2: four\nf2 (function) a.zig:3-4\n  fn f2() " ++
+                "void\n  4: four\n… 2 more definitions (max= or path= narrows; " ++
+                "structured=true gives all)",
         },
         .{ .source = "return tostring(where{text='none'})", .text = "No matches" },
-        .{ .source = "return select(2, pcall(where, {text=''}))", .text = "where{text=\"no such file\", path=\"src\"}: text is the literal text to find" },
+        .{
+            .source = "return select(2, pcall(where, {text=''}))",
+            .text = "where{text=\"no such file\", path=\"src\"}: text is the literal text to find",
+        },
     });
 }
 
 test "codemode helpers: fmt, signature and contract" {
     try expect_cases(&.{
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
-        .{ .source = "return signature('pick')", .text = helpers.PICK_USAGE ++ " -> {items, shown, total?, truncated, path?, text}" },
-        .{ .source = "return signature('replace_all')", .text = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?} -> {total, files, written, text}" },
-        .{ .source = "return signature('edit_files')", .text = "edit_files{paths or glob, steps, expect?, dry?} -> {total, files, missing, written, text}" },
-        .{ .source = "return signature('check')", .text = "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items" },
-        .{ .source = "return signature('tests')", .text = "tests{packages?, names?, seconds?} -> {ok, passed, failed, failures, leaks, log, text, ...}" },
-        .{ .source = "return signature('headless')", .text = "headless{scripts?, seconds?} -> {ok, results, failures, log, text, ...}" },
-        .{ .source = "return signature('read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
-        .{ .source = "return signature('tools.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
-        .{ .source = "return select(2, pcall(signature, 5))", .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
-        .{ .source = "return select(2, pcall(signature, 'nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
-        .{ .source = "local c = contract('tail') return c.kind..' '..table.concat(c.fields, ',')..' '..tostring(c.positional)", .text = "helper path,n,match,regex false" },
-        .{ .source = "local c = contract('lines') return c.kind..' '..#c.fields..' '..tostring(c.positional)", .text = "helper 0 true" },
-        .{ .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.fields, ',')..' '..table.concat(c.required, ',')", .text = "tool tools.read offset,path path" },
-        .{ .source = "return select(2, pcall(contract))", .text = "contract(\"read\"): give a tool or helper name" },
+        .{
+            .source = "return signature('pick')",
+            .text = helpers.PICK_USAGE ++ " -> {items, shown, total?, truncated, path?, text}",
+        },
+        .{
+            .source = "return signature('replace_all')",
+            .text = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?} -> " ++
+                "{total, files, written, text}",
+        },
+        .{
+            .source = "return signature('edit_files')",
+            .text = "edit_files{paths or glob, steps, expect?, dry?} -> " ++
+                "{total, files, missing, written, text}",
+        },
+        .{
+            .source = "return signature('check')",
+            .text = "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items",
+        },
+        .{
+            .source = "return signature('tests')",
+            .text = "tests{packages?, names?, seconds?} -> " ++
+                "{ok, passed, failed, failures, leaks, log, text, ...}",
+        },
+        .{
+            .source = "return signature('headless')",
+            .text = "headless{scripts?, seconds?} -> {ok, results, failures, log, text, ...}",
+        },
+        .{
+            .source = "return signature('read')",
+            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+        },
+        .{
+            .source = "return signature('tools.read')",
+            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+        },
+        .{
+            .source = "return select(2, pcall(signature, 5))",
+            .text = "unknown tool: 5; ALL_TOOLS lists available tool names and TOOL_CATALOG has " ++
+                "their schemas. This is a runtime discovery miss; do not replay earlier effects.",
+        },
+        .{
+            .source = "return select(2, pcall(signature, 'nope'))",
+            .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG " ++
+                "has their schemas. This is a runtime discovery miss; do not replay earlier " ++
+                "effects.",
+        },
+        .{
+            .source = "local c = contract('tail') return c.kind..' '..table.concat(c.fields, " ++
+                "',')..' '..tostring(c.positional)",
+            .text = "helper path,n,match,regex false",
+        },
+        .{
+            .source = "local c = contract('lines') return c.kind..' '..#c.fields..' " ++
+                "'..tostring(c.positional)",
+            .text = "helper 0 true",
+        },
+        .{
+            .source = "local c = contract('read') return c.kind..' '..c.name..' " ++
+                "'..table.concat(c.fields, ',')..' '..table.concat(c.required, ',')",
+            .text = "tool tools.read offset,path path",
+        },
+        .{
+            .source = "return select(2, pcall(contract))",
+            .text = "contract(\"read\"): give a tool or helper name",
+        },
     });
 }
 
 test "codemode helpers: signature and contract name an unknown tool with the exact discovery text" {
     try expect_cases(&.{
         // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
-        .{ .source = "return signature('async.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
-        .{ .source = "return select(2, pcall(signature, 'tools.nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{
+            .source = "return signature('async.read')",
+            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+        },
+        .{
+            .source = "return select(2, pcall(signature, 'tools.nope'))",
+            .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG " ++
+                "has their schemas. This is a runtime discovery miss; do not replay earlier " ++
+                "effects.",
+        },
         .{ .source = "return signature('tools.pick') == signature('pick')", .text = "true" },
         .{ .source = "return contract('tools.pick').name", .text = "pick" },
         .{ .source = "return contract('tools.check').kind", .text = "tool" },
@@ -625,14 +1226,36 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
                 "not replay earlier effects.",
         },
         // A value that is no string shows as tostring gives it.
-        .{ .source = "return select(2, pcall(signature))", .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{
+            .source = "return select(2, pcall(signature))",
+            .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG " ++
+                "has their schemas. This is a runtime discovery miss; do not replay earlier " ++
+                "effects.",
+        },
         // A name with "model" in it, in any case, adds the models sentence.
-        .{ .source = "return select(2, pcall(signature, 'list_Models'))", .text = "unknown tool: list_Models; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. No tool lists models: worker_start{model=\"provider/id\"} refuses an unknown id and names the connected ones. This is a runtime discovery miss; do not replay earlier effects." },
+        .{
+            .source = "return select(2, pcall(signature, 'list_Models'))",
+            .text = "unknown tool: list_Models; ALL_TOOLS lists available tool names and " ++
+                "TOOL_CATALOG has their schemas. No tool lists models: " ++
+                "worker_start{model=\"provider/id\"} refuses an unknown id and names the " ++
+                "connected ones. This is a runtime discovery miss; do not replay earlier effects.",
+        },
         // contract has its own miss texts.
-        .{ .source = "return select(2, pcall(contract, 'nope'))", .text = "contract: unknown tool or helper nope; ALL_TOOLS lists the tools, signature(NAME) the helpers" },
-        .{ .source = "return select(2, pcall(contract, 'async.nope'))", .text = "contract: unknown tool tools.nope; ALL_TOOLS lists the tools" },
+        .{
+            .source = "return select(2, pcall(contract, 'nope'))",
+            .text = "contract: unknown tool or helper nope; ALL_TOOLS lists the tools, " ++
+                "signature(NAME) the helpers",
+        },
+        .{
+            .source = "return select(2, pcall(contract, 'async.nope'))",
+            .text = "contract: unknown tool tools.nope; ALL_TOOLS lists the tools",
+        },
         // A contract's text is the signature.
-        .{ .source = "return tostring(contract('read')) == signature('read') and tostring(contract('tail')) == signature('tail')", .text = "true" },
+        .{
+            .source = "return tostring(contract('read')) == signature('read') and " ++
+                "tostring(contract('tail')) == signature('tail')",
+            .text = "true",
+        },
     });
 }
 
@@ -657,32 +1280,68 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .text = "false" ++ CHECK_MISS,
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
-        .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
-        .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
-        .{ .source = "return select(2, pcall(gate, {}))", .text = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. {\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command each); steps{{name, command}, ...} runs any chain" },
-        .{ .source = "return select(2, pcall(headless, {}))", .text = "headless: the project has no headless runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
+        .{
+            .source = "return select(2, pcall(check, 5))",
+            .text = "check{...}: give a table with fields paths",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(check, true))",
+            .text = "check{...}: give a table with fields paths",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(tests, {}))",
+            .text = "tests: the project has no tests runner in .ymir/checks.json: run the " ++
+                "project's own test command with bash. A runner can be added there (formats: " ++
+                "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
+        },
+        .{
+            .source = "return select(2, pcall(gate, {}))",
+            .text = "gate: the project has no \"gate\" in .ymir/checks.json, e.g. " ++
+                "{\"gate\": [\"make\", \"tests\", \"headless\"]} (a runner id or a command " ++
+                "each); steps{{name, command}, ...} runs any chain",
+        },
+        .{
+            .source = "return select(2, pcall(headless, {}))",
+            .text = "headless: the project has no headless runner in .ymir/checks.json: run the " ++
+                "project's own test command with bash. A runner can be added there (formats: " ++
+                "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
+        },
     });
 }
 
-const STEPS_USAGE = "steps{{\"build\", \"make\"}, {\"test\", \"make test\", seconds=600}, \"make lint\", seconds=N}: name and command per step";
+const STEPS_USAGE = "steps{{\"build\", \"make\"}, {\"test\", \"make test\", seconds=600}, " ++
+    "\"make lint\", seconds=N}: name and command per step";
 
 test "codemode helpers: steps runs each command until one fails" {
     try expect_cases(&.{
         .{
             .source = "return tostring(steps{{'build', 'make', seconds=60}, 'make lint'})",
             .text = "steps: ok (2 steps)\nbuild ok · exit 0 · ?\nmake ok · exit 0 · ?",
-            .calls = "bash {\"command\":\"make\",\"timeout\":60}\nbash {\"command\":\"make lint\"}\n",
+            .calls = "bash {\"command\":\"make\",\"timeout\":60}\nbash " ++
+                "{\"command\":\"make lint\"}\n",
         },
         .{
-            .source = "local r = steps{{'t', 'make fail'}, 'make'} return tostring(r)..' | '..tostring(r.ok)..' '..r.failed..' '..r.not_run[1]",
-            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2 · ?\n  err1\n  err2\nmake not run | false t make",
+            .source = "local r = steps{{'t', 'make fail'}, 'make'} return tostring(r)..' | " ++
+                "'..tostring(r.ok)..' '..r.failed..' '..r.not_run[1]",
+            .text = "steps: FAIL at t (1 of 2 steps ran)\nt FAIL · exit 2 · ?\n  err1\n  " ++
+                "err2\nmake not run | false t make",
             .calls = "bash {\"command\":\"make fail\"}\n",
         },
-        .{ .source = "return tostring(steps{{name='n', run='make'}})", .text = "steps: ok (1 steps)\nn ok · exit 0 · ?" },
+        .{
+            .source = "return tostring(steps{{name='n', run='make'}})",
+            .text = "steps: ok (1 steps)\nn ok · exit 0 · ?",
+        },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
-        .{ .source = "local s = {'make', zzz=1} return select(2, pcall(steps, s))", .text = "steps: unknown field zzz; " ++ STEPS_USAGE },
-        .{ .source = "return select(2, pcall(steps, {{name='x'}}))", .text = "steps: step 1 has no command; " ++ STEPS_USAGE },
+        .{
+            .source = "local s = {'make', zzz=1} return select(2, pcall(steps, s))",
+            .text = "steps: unknown field zzz; " ++ STEPS_USAGE,
+        },
+        .{
+            .source = "return select(2, pcall(steps, {{name='x'}}))",
+            .text = "steps: step 1 has no command; " ++ STEPS_USAGE,
+        },
         .{ .source = "return select(2, pcall(steps, {5}))", .text = STEPS_USAGE },
     });
 }
@@ -771,14 +1430,21 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
         .{
             .source = "local r = tail('run.log') return tostring(r)..' | '..r.total",
             .text = "    11\talpha\n    12\tbeta | 12",
-            .calls = "bash {\"command\":\"[ -f 'run.log' ] || { echo \\\"no such file: \\\"'run.log'; exit 2; }; awk 'END{print NR}' 'run.log' && tail -n 30 'run.log'\"}\n",
+            .calls = "bash " ++
+                "{\"command\":\"[ -f 'run.log' ] || { echo \\\"no such file: \\\"'run.log'; " ++
+                "exit 2; }; awk 'END{print NR}' 'run.log' && tail -n 30 'run.log'\"}\n",
         },
         .{
             .source = "return tostring(tail{path='run.log', n=5, match='foo'})",
             .text = "     4\tfoo one\n     9\tfoo two",
-            .calls = "bash {\"command\":\"[ -f 'run.log' ] || { echo \\\"no such file: \\\"'run.log'; exit 2; }; grep -nF -e 'foo' -- 'run.log' | tail -n 5\"}\n",
+            .calls = "bash " ++
+                "{\"command\":\"[ -f 'run.log' ] || { echo \\\"no such file: \\\"'run.log'; " ++
+                "exit 2; }; grep -nF -e 'foo' -- 'run.log' | tail -n 5\"}\n",
         },
-        .{ .source = "return select(2, pcall(tail, {path='run.log', n=0}))", .text = "tail: n is a count of lines (30)" },
+        .{
+            .source = "return select(2, pcall(tail, {path='run.log', n=0}))",
+            .text = "tail: n is a count of lines (30)",
+        },
         // A failed command gives the whole bash text, its exit line included.
         .{
             .source = "return select(2, pcall(tail, 'gone.log'))",
@@ -787,26 +1453,58 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
                 "\\\"'gone.log'; exit 2; }; awk 'END{print NR}' 'gone.log' && tail -n 30 " ++
                 "'gone.log'\"}\n",
         },
-        .{ .source = "return select(2, pcall(tail, {}))", .text = "tail: path is required; fields: path, n, match, regex" },
-        .{ .source = "return select(2, pcall(tail, {path=5}))", .text = "tail: path is a file path" },
-        // a key one edit from a field that is not given is taken as that field
-        .{ .source = "local t = {pth='run.log'} return tostring(tail(t))", .text = "    11\talpha\n    12\tbeta" },
         .{
-            .source = "local r = wait_for{path='/tmp/run.log', match='ready'} return tostring(r)..' | '..r.line..' '..r.reason..' '..r.seconds",
-            .text = "found after 2 s: 7:ready now\nlog a\nlog b | 7:ready now matched 2",
-            .calls = "bash {\"command\":\"s=$(date +%s); while :; do if grep -F -e 'ready' -q -- '/tmp/run.log' 2>/dev/null; then echo \\\"__FOUND__ $(( $(date +%s) - s ))\\\"; break; fi; if [ $(( $(date +%s) - s )) -ge 120 ]; then echo \\\"__TIMEOUT__ $(( $(date +%s) - s ))\\\"; break; fi; sleep 2; done; grep -F -e 'ready' -n -m 1 -- '/tmp/run.log' 2>/dev/null | sed \\\"s/^/__LINE__ /\\\"; tail -n 20 '/tmp/run.log' 2>/dev/null\",\"timeout\":150}\n",
+            .source = "return select(2, pcall(tail, {}))",
+            .text = "tail: path is required; fields: path, n, match, regex",
         },
         .{
-            .source = "return tostring(wait_for{command='make', match='done', seconds=5, every=0.5})",
+            .source = "return select(2, pcall(tail, {path=5}))",
+            .text = "tail: path is a file path",
+        },
+        // a key one edit from a field that is not given is taken as that field
+        .{
+            .source = "local t = {pth='run.log'} return tostring(tail(t))",
+            .text = "    11\talpha\n    12\tbeta",
+        },
+        .{
+            .source = "local r = wait_for{path='/tmp/run.log', match='ready'} return " ++
+                "tostring(r)..' | '..r.line..' '..r.reason..' '..r.seconds",
+            .text = "found after 2 s: 7:ready now\nlog a\nlog b | 7:ready now matched 2",
+            .calls = "bash " ++
+                "{\"command\":\"s=$(date +%s); while :; do if grep -F -e 'ready' -q -- " ++
+                "'/tmp/run.log' 2>/dev/null; then echo \\\"__FOUND__ $(( $(date +%s) - s " ++
+                "))\\\"; break; fi; if [ $(( $(date +%s) - s )) -ge 120 ]; then echo " ++
+                "\\\"__TIMEOUT__ $(( $(date +%s) - s ))\\\"; break; fi; sleep 2; done; grep -F " ++
+                "-e 'ready' -n -m 1 -- '/tmp/run.log' 2>/dev/null | sed \\\"s/^/__LINE__ /\\\"; " ++
+                "tail -n 20 '/tmp/run.log' 2>/dev/null\",\"timeout\":150}\n",
+        },
+        .{
+            .source = "return " ++
+                "tostring(wait_for{command='make', match='done', seconds=5, every=0.5})",
             .text = "found after 2 s: 7:ready now\nlog a\nlog b",
-            .calls = "bash {\"command\":\"s=$(date +%s); while :; do if out=$( (make) 2>&1 ); printf \\\"%s\\\\n\\\" \\\"$out\\\" | grep -F -e 'done' -q; then echo \\\"__FOUND__ $(( $(date +%s) - s ))\\\"; break; fi; if [ $(( $(date +%s) - s )) -ge 5 ]; then echo \\\"__TIMEOUT__ $(( $(date +%s) - s ))\\\"; break; fi; sleep 0.5; done; printf \\\"%s\\\\n\\\" \\\"$out\\\" | grep -F -e 'done' -n -m 1 | sed \\\"s/^/__LINE__ /\\\"; printf \\\"%s\\\\n\\\" \\\"$out\\\" | tail -n 20\",\"timeout\":35}\n",
+            .calls = "bash " ++
+                "{\"command\":\"s=$(date +%s); while :; do if out=$( (make) 2>&1 ); printf " ++
+                "\\\"%s\\\\n\\\" \\\"$out\\\" | grep -F -e 'done' -q; then echo \\\"__FOUND__ " ++
+                "$(( $(date +%s) - s ))\\\"; break; fi; if [ $(( $(date +%s) - s )) -ge 5 ]; " ++
+                "then echo \\\"__TIMEOUT__ $(( $(date +%s) - s ))\\\"; break; fi; sleep 0.5; " ++
+                "done; printf \\\"%s\\\\n\\\" \\\"$out\\\" | grep -F -e 'done' -n -m 1 | sed " ++
+                "\\\"s/^/__LINE__ /\\\"; printf \\\"%s\\\\n\\\" \\\"$out\\\" | tail -n " ++
+                "20\",\"timeout\":35}\n",
         },
         .{
             .source = "return tostring(wait_for{pid=42, seconds=3})",
             .text = "pid 42 ended after 2 s\nlog a\nlog b",
-            .calls = "bash {\"command\":\"s=$(date +%s); while :; do if ! ps -p 42 >/dev/null 2>&1; then echo \\\"__FOUND__ $(( $(date +%s) - s ))\\\"; break; fi; if [ $(( $(date +%s) - s )) -ge 3 ]; then echo \\\"__TIMEOUT__ $(( $(date +%s) - s ))\\\"; break; fi; sleep 2; done; ps -o pid=,etime=,args= -p 42\",\"timeout\":33}\n",
+            .calls = "bash " ++
+                "{\"command\":\"s=$(date +%s); while :; do if ! ps -p 42 >/dev/null 2>&1; then " ++
+                "echo \\\"__FOUND__ $(( $(date +%s) - s ))\\\"; break; fi; if [ $(( $(date +%s) " ++
+                "- s )) -ge 3 ]; then echo \\\"__TIMEOUT__ $(( $(date +%s) - s ))\\\"; break; " ++
+                "fi; sleep 2; done; ps -o pid=,etime=,args= -p 42\",\"timeout\":33}\n",
         },
-        .{ .source = "local r = wait_for{path='a', match='x', seconds=1} return tostring(r)..' | '..tostring(r.found)..' '..r.reason", .text = "not found in 1 s (x)\nlog a | false timeout" },
+        .{
+            .source = "local r = wait_for{path='a', match='x', seconds=1} return tostring(r)..' " ++
+                "| '..tostring(r.found)..' '..r.reason",
+            .text = "not found in 1 s (x)\nlog a | false timeout",
+        },
         // A nonzero exit of the loop's last command is evidence, not a failure.
         .{
             .source = "local r = wait_for{pid=7, seconds=4} return r.text..' | " ++
@@ -824,27 +1522,75 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
             .text = "no background job \"j9\" in this session (jobs: none); a job ends with the " ++
                 "session",
         },
-        .{ .source = "return select(2, pcall(wait_for, {path='a', command='b', match='x'}))", .text = "wait_for: give one of path, command or pid: wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}" },
-        .{ .source = "return select(2, pcall(wait_for, {path='a'}))", .text = "wait_for: match is required with path or command (the text to wait for)" },
-        .{ .source = "return select(2, pcall(wait_for, {pid='x'}))", .text = "wait_for: pid is a process id (a whole number from 1)" },
-        .{ .source = "return select(2, pcall(wait_for, {seconds=-1}))", .text = "wait_for: seconds is a whole count (120), every a positive finite number (2)" },
-        .{ .source = "return select(2, pcall(wait_for, {path='a', match='x', every=0}))", .text = "wait_for: seconds is a whole count (120), every a positive finite number (2)" },
-        .{ .source = "return select(2, pcall(wait_for, {path='a', match='x', fail='y'}))", .text = "wait_for: fail/progress/idle_seconds/max_seconds require an owned job" },
-        .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', max_seconds=5, seconds=10}))", .text = "wait_for: max_seconds is a whole count >= seconds; extensions and positive idle_seconds require progress (regex with an integer capture)" },
-        .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', progress=''}))", .text = "wait_for: progress is a regex with an integer capture" },
-        .{ .source = "return select(2, pcall(wait_for, {job='j1', match='x', command='c'}))", .text = "wait_for: job is an owned background job id; command and pid cannot bind it" },
-        .{ .source = "return select(2, pcall(wait_for, {job='j1'}))", .text = "wait_for: nonempty match is required with job" },
-        .{ .source = "local r = wait_for{job='j1', match='ready'} return r.text..' | '..r.reason..' '..r.line", .text = "wait_for: matched after 0 s (job j1, ended, exit 0; 0 extensions)\nstart\nready at 3 | matched ready at 3" },
         .{
-            .source = "local r = procs() return tostring(r)..' | '..#r.items..' '..r.items[2].rss_kb",
-            .text = "    pid    ppid      elapsed       rss  command\n    101       1     01:02:03     2048 KB  /usr/bin/ymir --serve\n    202     101        00:05      512 KB  sleep 30 | 2 512",
+            .source = "return select(2, pcall(wait_for, {path='a', command='b', match='x'}))",
+            .text = "wait_for: give one of path, command or pid: " ++
+                "wait_for{path=\"/tmp/run.log\", match=\"EXIT\"}",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {path='a'}))",
+            .text = "wait_for: match is required with path or command (the text to wait for)",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {pid='x'}))",
+            .text = "wait_for: pid is a process id (a whole number from 1)",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {seconds=-1}))",
+            .text = "wait_for: seconds is a whole count (120), every a positive finite number (2)",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {path='a', match='x', every=0}))",
+            .text = "wait_for: seconds is a whole count (120), every a positive finite number (2)",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {path='a', match='x', fail='y'}))",
+            .text = "wait_for: fail/progress/idle_seconds/max_seconds require an owned job",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, " ++
+                "{job='j1', match='x', max_seconds=5, seconds=10}))",
+            .text = "wait_for: max_seconds is a whole count >= seconds; extensions and positive " ++
+                "idle_seconds require progress (regex with an integer capture)",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {job='j1', match='x', progress=''}))",
+            .text = "wait_for: progress is a regex with an integer capture",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {job='j1', match='x', command='c'}))",
+            .text = "wait_for: job is an owned background job id; command and pid cannot bind it",
+        },
+        .{
+            .source = "return select(2, pcall(wait_for, {job='j1'}))",
+            .text = "wait_for: nonempty match is required with job",
+        },
+        .{
+            .source = "local r = wait_for{job='j1', match='ready'} return r.text..' | " ++
+                "'..r.reason..' '..r.line",
+            .text = "wait_for: matched after 0 s (job j1, ended, exit 0; 0 " ++
+                "extensions)\nstart\nready at 3 | matched ready at 3",
+        },
+        .{
+            .source = "local r = procs() return tostring(r)..' | '..#r.items..' " ++
+                "'..r.items[2].rss_kb",
+            .text = "    pid    ppid      elapsed       rss  command\n    101       1     " ++
+                "01:02:03     2048 KB  /usr/bin/ymir --serve\n    202     101        00:05      " ++
+                "512 KB  sleep 30 | 2 512",
             .calls = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n",
         },
         .{ .source = "return #procs('sleep').items", .text = "1" },
         .{ .source = "return procs{match='^/usr', regex=true}.items[1].pid", .text = "101" },
         .{ .source = "return tostring(procs('nothing'))", .text = "no process holds nothing" },
-        .{ .source = "local t = {mtch='nothing'} return tostring(procs(t))..' '..tostring(t.match)", .text = "no process holds nothing nil" },
-        .{ .source = "local t = {zzz='x'} return select(2, pcall(procs, t))", .text = "procs: unknown field zzz; fields: match, regex" },
+        .{
+            .source = "local t = {mtch='nothing'} return tostring(procs(t))..' " ++
+                "'..tostring(t.match)",
+            .text = "no process holds nothing nil",
+        },
+        .{
+            .source = "local t = {zzz='x'} return select(2, pcall(procs, t))",
+            .text = "procs: unknown field zzz; fields: match, regex",
+        },
         // a text result takes the string methods
         .{ .source = "return pick({{a='q'}}, {'a'}):replace('q', 'z')", .text = "a=z" },
     });
@@ -853,25 +1599,64 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
 test "codemode helpers: parallel and await are unknown names; outcome" {
     try expect_cases(&.{
         .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
-        .{ .source = "return select(2, pcall(signature, 'parallel'))", .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
-        .{ .source = "return select(2, pcall(function() return parallel{} end))", .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')" },
+        .{
+            .source = "return select(2, pcall(signature, 'parallel'))",
+            .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and " ++
+                "TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not " ++
+                "replay earlier effects.",
+        },
+        .{
+            .source = "return select(2, pcall(function() return parallel{} end))",
+            .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')",
+        },
         .{ .source = "return type(await)..' '..type(_G.await)", .text = "nil nil" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },
-        .{ .source = "tools.read{path='x'} return tostring(outcome() == json.null)", .text = "true" },
+        .{
+            .source = "tools.read{path='x'} return tostring(outcome() == json.null)",
+            .text = "true",
+        },
         .{ .source = "return outcome({outcome='Found'})", .text = "Found" },
     });
 }
 
 test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its name" {
     try expect_cases(&.{
-        .{ .source = "return tostring(tools.pick == pick)..' '..tostring(tools.tail == tail)", .text = "true true" },
-        .{ .source = "return tostring(tools.msg == msg)..' '..tostring(tools.check == check)", .text = "false false" },
+        .{
+            .source = "return tostring(tools.pick == pick)..' '..tostring(tools.tail == tail)",
+            .text = "true true",
+        },
+        .{
+            .source = "return tostring(tools.msg == msg)..' '..tostring(tools.check == check)",
+            .text = "false false",
+        },
     });
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
-    const names = [_][]const u8{ "wait", "start", "plan", "close", "review", "msg", "query", "me", "parent", "children", "siblings", "db", "transcript", "claim", "worker", "done", "decide", "decisions", "ask_user", "consult", "backlog" };
+    const names = [_][]const u8{
+        "wait",
+        "start",
+        "plan",
+        "close",
+        "review",
+        "msg",
+        "query",
+        "me",
+        "parent",
+        "children",
+        "siblings",
+        "db",
+        "transcript",
+        "claim",
+        "worker",
+        "done",
+        "decide",
+        "decisions",
+        "ask_user",
+        "consult",
+        "backlog",
+    };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -884,29 +1669,69 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // A valid db request reaches the binding, not the missing-SQL check.
         const args = if (std.mem.eql(u8, name, "db")) "{schema=true}" else "{}";
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            source,
+            .{ .stop = &stop },
+        );
         // a coordination helper's error has no position; the arguments are checked before the
         // call (the fields, then the tool)
-        const expected = if (std.mem.eql(u8, name, "claim")) helpers.CLAIM_USAGE else try arena.print("{s}: not available in this server yet", .{name});
+        const expected = if (std.mem.eql(
+            u8,
+            name,
+            "claim",
+        )) helpers.CLAIM_USAGE else try arena.print(
+            "{s}: not available in this server yet",
+            .{name},
+        );
         try testing.expectEqualStrings(expected, result.text);
     }
     var desk: Desk = .{ .arena = arena };
     var fake: Fake = .{ .arena = arena };
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), "local r = msg{to='w1', text='hi'} return r.id..' '..r.state..' '..json.encode(outcome())", .{ .stop = &stop, .coordination = desk.coordination() });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r = msg{to='w1', text='hi'} return r.id..' '..r.state..' '..json.encode(outcome())",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
     try testing.expectEqualStrings("3 queued {\"id\":3,\"state\":\"queued\"}", result.text);
     try testing.expectEqualStrings("msg {\"text\":\"hi\",\"to\":\"w1\"}", desk.seen);
     try testing.expectEqualStrings("", fake.calls.items);
     // Without the interface, the catalog's tool of the same name serves the helper.
     {
         var tools_fake: Fake = .{ .arena = arena };
-        const served = try codemode.run(testing.allocator, arena, tools_fake.catalog(), "return msg{to='w1', text='hi'}", .{ .stop = &stop });
+        const served = try codemode.run(
+            testing.allocator,
+            arena,
+            tools_fake.catalog(),
+            "return msg{to='w1', text='hi'}",
+            .{ .stop = &stop },
+        );
         try testing.expect(std.mem.find(u8, served.text, "not available") == null);
-        try testing.expect(std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null);
+        try testing.expect(
+            std.mem.find(u8, tools_fake.calls.items, "msg {\"text\":\"hi\",\"to\":\"w1\"}") != null,
+        );
     }
     // start{} takes the name a start without a step needs.
-    const named = try codemode.run(testing.allocator, arena, fake.catalog(), "return start{task='build it', name='builder', model='m/x', worktree=false, lessons='off'}.run", .{ .stop = &stop, .coordination = desk.coordination() });
+    const named = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return " ++
+            "start{task='build it', name='builder', model='m/x', worktree=false, " ++
+            "lessons='off'}.run",
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
     try testing.expect(std.mem.find(u8, named.text, "unknown field") == null);
-    try testing.expectEqualStrings("start {\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build it\",\"worktree\":false}", desk.seen);
+    try testing.expectEqualStrings(
+        "start " ++
+            "{\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build " ++
+            "it\",\"worktree\":false}",
+        desk.seen,
+    );
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
@@ -970,9 +1795,16 @@ test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent
 
 test "codemode helpers: an empty list of a helper is [], a plain empty table is {}" {
     try expect_cases(&.{
-        .{ .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode({})", .text = "[] {}" },
+        .{
+            .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode({})",
+            .text = "[] {}",
+        },
         // in tool arguments an empty table is an empty list; the script's table does not change
-        .{ .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)", .text = "{}", .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n" },
+        .{
+            .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)",
+            .text = "{}",
+            .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n",
+        },
     });
 }
 
@@ -1009,10 +1841,26 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
         try expect_cases(&.{.{ .source = source, .text = refused, .calls = PS_CALL }});
     }
     try expect_cases(&.{
-        .{ .source = "return select(2, pcall(stacks, {}))", .text = "stacks: pid is required; fields: pid", .calls = "" },
-        .{ .source = "return select(2, pcall(stacks))", .text = "stacks: pid is required; fields: pid", .calls = "" },
-        .{ .source = "return select(2, pcall(stacks, 'x'))", .text = "stacks{...}: give a table with fields pid", .calls = "" },
-        .{ .source = "return select(2, pcall(stacks, 0))", .text = "stacks: pid is a process id", .calls = "" },
+        .{
+            .source = "return select(2, pcall(stacks, {}))",
+            .text = "stacks: pid is required; fields: pid",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(stacks))",
+            .text = "stacks: pid is required; fields: pid",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(stacks, 'x'))",
+            .text = "stacks{...}: give a table with fields pid",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(stacks, 0))",
+            .text = "stacks: pid is a process id",
+            .calls = "",
+        },
     });
 }
 
@@ -1022,9 +1870,16 @@ test "codemode helpers: stacks of this server's own process reads the stack thro
     const pid = std.c.getpid();
     const source = try testing.allocator.print("return stacks({d})", .{pid});
     defer testing.allocator.free(source);
-    const calls = try testing.allocator.print("{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head -n 400\"}}\n", .{ PS_CALL, pid, pid, pid, pid });
+    const calls = try testing.allocator.print(
+        "{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || " ++
+            "gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} " ++
+            "2>/dev/null; }} | head -n 400\"}}\n",
+        .{ PS_CALL, pid, pid, pid, pid },
+    );
     defer testing.allocator.free(calls);
-    try expect_cases(&.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }});
+    try expect_cases(
+        &.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }},
+    );
 }
 
 /// No inherited Git directory, config, hooks, author, or user home.
@@ -1206,11 +2061,28 @@ test "codemode helpers: git and git_data run git through bash" {
                 "122; exit \\\"$code\\\"; }; git -C 'd' show --stat --format=medium " ++
                 "\\\"$commit\\\"\"}\n",
         },
-        .{ .source = "return select(2, pcall(git, {cwd='y', dir='x'}))", .text = "git: unknown field cwd; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        .{
+            .source = "return select(2, pcall(git, {cwd='y', dir='x'}))",
+            .text = "git: unknown field cwd; fields: base, rev, range, show, from, dir, paths, " ++
+                "names, hunks, log, files, context, blame, audit, symbols",
+            .calls = "",
+        },
         // show="REV:PATH": 400 numbered lines from from=
-        .{ .source = "return git{show='HEAD:a', from=3}", .text = "12\nalpha\nbeta", .calls = "bash {\"command\":\"git show 'HEAD:a' | awk -v f=3 'NR>=f && NR<f+400 {printf \\\"%6d\\\\t%s\\\\n\\\", NR, $0}'\"}\n" },
+        .{
+            .source = "return git{show='HEAD:a', from=3}",
+            .text = "12\nalpha\nbeta",
+            .calls = "bash " ++
+                "{\"command\":\"git show 'HEAD:a' | awk -v f=3 'NR>=f && NR<f+400 {printf " ++
+                "\\\"%6d\\\\t%s\\\\n\\\", NR, $0}'\"}\n",
+        },
         // range, paths, log, context and hunks
-        .{ .source = "return git{range='a..b', paths={'s'}, log=2, context=1, hunks=true}", .text = "built", .calls = "bash {\"command\":\"git log --oneline -n 2 'a..b' -- 's' && git diff --stat 'a..b' -- 's' && git diff -U1 'a..b' -- 's' | head -n 2000\"}\n" },
+        .{
+            .source = "return git{range='a..b', paths={'s'}, log=2, context=1, hunks=true}",
+            .text = "built",
+            .calls = "bash " ++
+                "{\"command\":\"git log --oneline -n 2 'a..b' -- 's' && git diff --stat 'a..b' " ++
+                "-- 's' && git diff -U1 'a..b' -- 's' | head -n 2000\"}\n",
+        },
         // base: the work since the fork point
         .{
             .source = "return git{base='main'}",
@@ -1227,14 +2099,47 @@ test "codemode helpers: git and git_data run git through bash" {
                 "\\\"$fork\\\" || test $? -eq 2; } && printf " ++
                 "'\\\\n__ymir_git_end__'\"}\n",
         },
-        .{ .source = "return git{blame={path='a', from=2, to=4}}", .text = "built", .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n" },
-        .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "git: blame={path, from?, to?} needs a path", .calls = "" },
-        .{ .source = "return select(2, pcall(git, {log=-1}))", .text = "git: log is a whole number", .calls = "" },
-        .{ .source = "return select(2, pcall(git, {show='HEAD:a', log=2}))", .text = "git: show takes only from=, symbols= and dir= (got log)", .calls = "" },
-        .{ .source = "return select(2, pcall(git, {blame={path='a'}, rev='x'}))", .text = "git: blame takes no other field (got rev)", .calls = "" },
-        .{ .source = "return select(2, pcall(git, {audit=true, rev='x'}))", .text = "git: audit takes base= or nothing (the worktree), not rev=", .calls = "" },
-        .{ .source = "return select(2, pcall(git, {names={'f'}}))", .text = "git: names= is not available in this server yet", .calls = "" },
-        .{ .source = "return select(2, pcall(git, 'x'))", .text = "git{...}: give a table with fields base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        .{
+            .source = "return git{blame={path='a', from=2, to=4}}",
+            .text = "built",
+            .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={}}))",
+            .text = "git: blame={path, from?, to?} needs a path",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {log=-1}))",
+            .text = "git: log is a whole number",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {show='HEAD:a', log=2}))",
+            .text = "git: show takes only from=, symbols= and dir= (got log)",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='a'}, rev='x'}))",
+            .text = "git: blame takes no other field (got rev)",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {audit=true, rev='x'}))",
+            .text = "git: audit takes base= or nothing (the worktree), not rev=",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {names={'f'}}))",
+            .text = "git: names= is not available in this server yet",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, 'x'))",
+            .text = "git{...}: give a table with fields base, rev, range, show, from, dir, " ++
+                "paths, names, hunks, log, files, context, blame, audit, symbols",
+            .calls = "",
+        },
         .{
             .source = "return select(2,pcall(git,{dir='cut-preview'}))",
             .text = "git: incomplete git report",
@@ -1269,24 +2174,72 @@ test "codemode helpers: git and git_data run git through bash" {
                 "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
                 "git show --stat --format=medium \\\"$commit\\\"\"}\n",
         },
-        .{ .source = "return select(2, pcall(git_data, {zzz=1}))", .text = "git_data: unknown field zzz; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        .{
+            .source = "return select(2, pcall(git_data, {zzz=1}))",
+            .text = "git_data: unknown field zzz; fields: base, rev, range, show, from, dir, " ++
+                "paths, names, hunks, log, files, context, blame, audit, symbols",
+            .calls = "",
+        },
     });
 }
 
 test "codemode helpers: search, lessons and lesson check their fields; with no coordination they are not available" {
     try expect_cases(&.{
-        .{ .source = "return select(2, pcall(search, 'q'))", .text = "search: not available in this server yet", .calls = "" },
-        .{ .source = "return select(2, pcall(search, {qeury='x'}))", .text = "search: not available in this server yet" },
-        .{ .source = "return select(2, pcall(search, {}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
-        .{ .source = "return select(2, pcall(search, {text='', limit=2}))", .text = "search: query is required (q= and text= work too); fields: query, q, text, in, limit, k, n" },
-        .{ .source = "return select(2, pcall(search, {query='x', zz=1}))", .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n" },
-        .{ .source = "return select(2, pcall(lessons, 'about'))", .text = "lessons: not available in this server yet", .calls = "" },
-        .{ .source = "return select(2, pcall(lessons, 7))", .text = "lessons: not available in this server yet" },
-        .{ .source = "return select(2, pcall(lessons, {about='x', zzz=1}))", .text = "lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items" },
-        .{ .source = "return select(2, pcall(lesson, {fix={1, {}}}))", .text = "invalid value (table) at index 2 in table for 'concat'" },
-        .{ .source = "return select(2, pcall(lesson, {topic='t', rule={'a', 2}}))", .text = "lesson: not available in this server yet", .calls = "" },
-        .{ .source = "return select(2, pcall(lesson))", .text = "lesson: not available in this server yet" },
-        .{ .source = "return select(2, pcall(lesson, 'x'))", .text = "lesson{...}: give a table with fields id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified" },
+        .{
+            .source = "return select(2, pcall(search, 'q'))",
+            .text = "search: not available in this server yet",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(search, {qeury='x'}))",
+            .text = "search: not available in this server yet",
+        },
+        .{
+            .source = "return select(2, pcall(search, {}))",
+            .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
+                "in, limit, k, n",
+        },
+        .{
+            .source = "return select(2, pcall(search, {text='', limit=2}))",
+            .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
+                "in, limit, k, n",
+        },
+        .{
+            .source = "return select(2, pcall(search, {query='x', zz=1}))",
+            .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n",
+        },
+        .{
+            .source = "return select(2, pcall(lessons, 'about'))",
+            .text = "lessons: not available in this server yet",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(lessons, 7))",
+            .text = "lessons: not available in this server yet",
+        },
+        .{
+            .source = "return select(2, pcall(lessons, {about='x', zzz=1}))",
+            .text = "lessons: unknown field zzz; fields: about, query, q, text, file, path, " ++
+                "symbol, since, topic, limit, id, full, items",
+        },
+        .{
+            .source = "return select(2, pcall(lesson, {fix={1, {}}}))",
+            .text = "invalid value (table) at index 2 in table for 'concat'",
+        },
+        .{
+            .source = "return select(2, pcall(lesson, {topic='t', rule={'a', 2}}))",
+            .text = "lesson: not available in this server yet",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(lesson))",
+            .text = "lesson: not available in this server yet",
+        },
+        .{
+            .source = "return select(2, pcall(lesson, 'x'))",
+            .text = "lesson{...}: give a table with fields id, topic, title, symptom, problem, " ++
+                "cause, fix, rule, cites, files, paths, body, verified",
+        },
     });
 }
 
@@ -1294,12 +2247,24 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
     const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
     const cases = [_]Want{
         // search: q= is query, k= limit, in= a string is a list of one; the details are the result
-        .{ .source = "return search{q='x', ['in']='lessons', k=3}.state", .text = "queued", .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}" },
+        .{
+            .source = "return search{q='x', ['in']='lessons', k=3}.state",
+            .text = "queued",
+            .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
+        },
         .{ .source = "return search('q').id", .text = "3", .seen = "search {\"query\":\"q\"}" },
         // lessons: a string is about, a number id; path= is file, a number since= days
         .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
-        .{ .source = "return lessons{path='a', since=3, q='w'}", .text = "sent", .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}" },
-        .{ .source = "return lessons{id=2, full=true, about='x'}", .text = "sent", .seen = "lessons {\"full\":true,\"id\":2}" },
+        .{
+            .source = "return lessons{path='a', since=3, q='w'}",
+            .text = "sent",
+            .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}",
+        },
+        .{
+            .source = "return lessons{id=2, full=true, about='x'}",
+            .text = "sent",
+            .seen = "lessons {\"full\":true,\"id\":2}",
+        },
         // A helper puts its correction before the result.
         .{
             .source = "return lessons{abuot='x'}",
@@ -1317,9 +2282,18 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
             .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}",
         },
         // lessons{items=true}: the items of the details
-        .{ .source = "return tostring(lessons{about='x', items=true})", .text = "nil", .seen = "lessons {\"about\":\"x\"}" },
+        .{
+            .source = "return tostring(lessons{about='x', items=true})",
+            .text = "nil",
+            .seen = "lessons {\"about\":\"x\"}",
+        },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
-        .{ .source = "return lesson{topic='t', problem='p', rule={'a', 2}, files='f'}", .text = "sent", .seen = "lesson {\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t\"}" },
+        .{
+            .source = "return lesson{topic='t', problem='p', rule={'a', 2}, files='f'}",
+            .text = "sent",
+            .seen = "lesson {\"cites\":[\"f\"],\"fix\":\"a\\n2\",\"symptom\":\"p\",\"topic\":\"t" ++
+                "\"}",
+        },
     };
     for (cases) |c| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1328,7 +2302,13 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         var stop: std.atomic.Value(bool) = .init(false);
         var desk: Desk = .{ .arena = arena };
         var fake: Fake = .{ .arena = arena };
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop, .coordination = desk.coordination() });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
         try testing.expectEqualStrings(c.text, result.text);
         try testing.expectEqualStrings(c.seen, desk.seen);
     }
@@ -1338,9 +2318,21 @@ test "codemode helpers: claim sends its paths through the coordination interface
     const Want = struct { source: []const u8, text: []const u8, seen: []const u8 };
     const cases = [_]Want{
         // a string or a list is paths; paths= a string is a list of one
-        .{ .source = "return tostring(claim('a'))", .text = "true", .seen = "claim {\"paths\":[\"a\"]}" },
-        .{ .source = "return tostring(claim{'a', 'b'})", .text = "true", .seen = "claim {\"paths\":[\"a\",\"b\"]}" },
-        .{ .source = "return tostring(claim{paths='a', priority=1})", .text = "true", .seen = "claim {\"paths\":[\"a\"],\"priority\":1}" },
+        .{
+            .source = "return tostring(claim('a'))",
+            .text = "true",
+            .seen = "claim {\"paths\":[\"a\"]}",
+        },
+        .{
+            .source = "return tostring(claim{'a', 'b'})",
+            .text = "true",
+            .seen = "claim {\"paths\":[\"a\",\"b\"]}",
+        },
+        .{
+            .source = "return tostring(claim{paths='a', priority=1})",
+            .text = "true",
+            .seen = "claim {\"paths\":[\"a\"],\"priority\":1}",
+        },
         // busy: only the busy lines raise
         .{
             .source = "return select(2, pcall(claim, {paths={'busy'}}))",
@@ -1348,10 +2340,18 @@ test "codemode helpers: claim sends its paths through the coordination interface
             .seen = "claim {\"paths\":[\"busy\"]}",
         },
         // not granted and no busy line: the text raises
-        .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
+        .{
+            .source = "return select(2, pcall(claim, {paths={'closed'}}))",
+            .text = "[string \"codemode\"]:1: the claim store is closed",
+            .seen = "claim {\"paths\":[\"closed\"]}",
+        },
         // no paths: the usage, and no call
         .{ .source = "return select(2, pcall(claim, 5))", .text = helpers.CLAIM_USAGE, .seen = "" },
-        .{ .source = "return select(2, pcall(claim, {}))", .text = helpers.CLAIM_USAGE, .seen = "" },
+        .{
+            .source = "return select(2, pcall(claim, {}))",
+            .text = helpers.CLAIM_USAGE,
+            .seen = "",
+        },
     };
     for (cases) |c| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1360,7 +2360,13 @@ test "codemode helpers: claim sends its paths through the coordination interface
         var stop: std.atomic.Value(bool) = .init(false);
         var desk: Desk = .{ .arena = arena };
         var fake: Fake = .{ .arena = arena };
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), c.source, .{ .stop = &stop, .coordination = desk.coordination() });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
         try testing.expectEqualStrings(c.text, result.text);
         try testing.expectEqualStrings(c.seen, desk.seen);
         try testing.expectEqualStrings("", fake.calls.items);
@@ -1370,33 +2376,86 @@ test "codemode helpers: claim sends its paths through the coordination interface
 test "codemode helpers: the field check of a strict tool call and of a helper" {
     try expect_cases(&.{
         // A typo of a behavior field is taken when the field is absent; the note names it.
-        .{ .source = "return tools.probe{mode='a', pth='x'}", .text = "probe {\"mode\":\"a\",\"path\":\"x\"}\n(took pth as path)", .calls = "probe {\"mode\":\"a\",\"path\":\"x\"}\n" },
+        .{
+            .source = "return tools.probe{mode='a', pth='x'}",
+            .text = "probe {\"mode\":\"a\",\"path\":\"x\"}\n(took pth as path)",
+            .calls = "probe {\"mode\":\"a\",\"path\":\"x\"}\n",
+        },
         // Names compare in ASCII lowercase: distance 0.
-        .{ .source = "return tools.probe{MODE='a'}", .text = "probe {\"mode\":\"a\"}\n(took MODE as mode)" },
+        .{
+            .source = "return tools.probe{MODE='a'}",
+            .text = "probe {\"mode\":\"a\"}\n(took MODE as mode)",
+        },
         // A swap of two neighbour bytes is a typo. A field that is neither required nor a
         // behavior field (offset) is no typo target for a tool call.
-        .{ .source = "return tools.probe{mdoe='a', ofset=1}", .text = "probe {\"mode\":\"a\"}\n(took mdoe as mode)\n(ignored unknown field ofset; fields: limit, mode, offset, path)" },
+        .{
+            .source = "return tools.probe{mdoe='a', ofset=1}",
+            .text = "probe {\"mode\":\"a\"}\n(took mdoe as mode)\n(ignored unknown field ofset; " ++
+                "fields: limit, mode, offset, path)",
+        },
         // Two unknown fields: "fields" in the note; they are not sent.
-        .{ .source = "return tools.probe{mode='a', zz=1, yy=2}", .text = "probe {\"mode\":\"a\"}\n(ignored unknown fields yy, zz; fields: limit, mode, offset, path)", .calls = "probe {\"mode\":\"a\"}\n" },
+        .{
+            .source = "return tools.probe{mode='a', zz=1, yy=2}",
+            .text = "probe {\"mode\":\"a\"}\n(ignored unknown fields yy, zz; fields: limit, " ++
+                "mode, offset, path)",
+            .calls = "probe {\"mode\":\"a\"}\n",
+        },
         // The real field given too: an error.
-        .{ .source = "return select(2, pcall(tools.probe, {mode='a', path='x', pth='y'}))", .text = "probe: unknown field pth (did you mean path? it is given too); fields: limit, mode, offset, path", .calls = "" },
+        .{
+            .source = "return select(2, pcall(tools.probe, {mode='a', path='x', pth='y'}))",
+            .text = "probe: unknown field pth (did you mean path? it is given too); fields: " ++
+                "limit, mode, offset, path",
+            .calls = "",
+        },
         // A missing required field with an enum names its choices.
-        .{ .source = "return select(2, pcall(tools.probe, {path='x'}))", .text = "probe: mode is required (a, b); fields: limit, mode, offset, path", .calls = "" },
+        .{
+            .source = "return select(2, pcall(tools.probe, {path='x'}))",
+            .text = "probe: mode is required (a, b); fields: limit, mode, offset, path",
+            .calls = "",
+        },
         // Every problem goes into one error.
-        .{ .source = "return select(2, pcall(tools.probe, {path='x', pth='y'}))", .text = "probe: unknown field pth (did you mean path? it is given too); mode is required (a, b); fields: limit, mode, offset, path", .calls = "" },
+        .{
+            .source = "return select(2, pcall(tools.probe, {path='x', pth='y'}))",
+            .text = "probe: unknown field pth (did you mean path? it is given too); mode is " ++
+                "required (a, b); fields: limit, mode, offset, path",
+            .calls = "",
+        },
         // Types are not checked.
         .{ .source = "return tools.probe{mode=5}", .text = "probe {\"mode\":5}" },
         // One positional value and one required field: the value is that field.
         .{ .source = "return tools.probe{'b'}", .text = "probe {\"mode\":\"b\"}" },
         // A name of more than 40 bytes is no typo.
-        .{ .source = "return tools.probe{mode='a', paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath=1}", .text = "probe {\"mode\":\"a\"}\n(ignored unknown field paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath; fields: limit, mode, offset, path)" },
+        .{
+            .source = "return " ++
+                "tools.probe{mode='a', paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath=1}",
+            .text = "probe {\"mode\":\"a\"}\n(ignored unknown field " ++
+                "paaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaath; fields: limit, mode, offset, " ++
+                "path)",
+        },
         // A helper: any valid field can be the one meant (match is no behavior field).
-        .{ .source = "return tostring(tail{path='a.txt', mtach='l'}.text)", .text = "     4\tfoo one\n     9\tfoo two", .calls = "bash {\"command\":\"[ -f 'a.txt' ] || { echo \\\"no such file: \\\"'a.txt'; exit 2; }; grep -nF -e 'l' -- 'a.txt' | tail -n 30\"}\n" },
+        .{
+            .source = "return tostring(tail{path='a.txt', mtach='l'}.text)",
+            .text = "     4\tfoo one\n     9\tfoo two",
+            .calls = "bash " ++
+                "{\"command\":\"[ -f 'a.txt' ] || { echo \\\"no such file: \\\"'a.txt'; exit 2; " ++
+                "}; grep -nF -e 'l' -- 'a.txt' | tail -n 30\"}\n",
+        },
         // A helper: an unknown field is an error.
-        .{ .source = "local t = {path='a.txt'} t.zz = 1 return select(2, pcall(tail, t))", .text = "tail: unknown field zz; fields: path, n, match, regex" },
+        .{
+            .source = "local t = {path='a.txt'} t.zz = 1 return select(2, pcall(tail, t))",
+            .text = "tail: unknown field zz; fields: path, n, match, regex",
+        },
         // A helper: a typo with its field given too is an error.
-        .{ .source = "return select(2, pcall(tail, {path='a.txt', pth='b'}))", .text = "tail: unknown field pth (did you mean path? it is given too); fields: path, n, match, regex" },
+        .{
+            .source = "return select(2, pcall(tail, {path='a.txt', pth='b'}))",
+            .text = "tail: unknown field pth (did you mean path? it is given too); fields: " ++
+                "path, n, match, regex",
+        },
         // The pre-run check refuses an unknown literal field of a helper, not a typo.
-        .{ .source = "return tail{path='a.txt', zz=1}", .text = "[script error: no code ran]\n[string \"codemode\"]:1: tail: unknown field zz; fields: path, n, match, regex" },
+        .{
+            .source = "return tail{path='a.txt', zz=1}",
+            .text = "[script error: no code ran]\n[string \"codemode\"]:1: tail: unknown field " ++
+                "zz; fields: path, n, match, regex",
+        },
     });
 }

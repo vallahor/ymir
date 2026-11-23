@@ -51,7 +51,21 @@ const Row = struct {
 };
 
 /// The tools of the golden catalog when a case gives none: the public tools of this server.
-const TOOL_NAMES = [_][]const u8{ "read", "write", "edit", "find", "ls", "bash", "grep", "plan", "msg", "worker", "claim", "check", "lsp" };
+const TOOL_NAMES = [_][]const u8{
+    "read",
+    "write",
+    "edit",
+    "find",
+    "ls",
+    "bash",
+    "grep",
+    "plan",
+    "msg",
+    "worker",
+    "claim",
+    "check",
+    "lsp",
+};
 
 fn effect_of(name: []const u8) catalog_module.Effect {
     const Name = enum { write, edit, claim, bash, check, plan, msg, worker };
@@ -96,7 +110,13 @@ const Fake = struct {
         return fake.tools;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
@@ -113,7 +133,11 @@ const Fake = struct {
     fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
         const fake: *Fake = @ptrCast(@alignCast(context));
         const r = fake.results.items[@backingInt(id)];
-        return .{ .text = try arena.dupe(u8, r.text), .details_json = try arena.dupe(u8, r.details_json), .failed = r.failed };
+        return .{
+            .text = try arena.dupe(u8, r.text),
+            .details_json = try arena.dupe(u8, r.details_json),
+            .failed = r.failed,
+        };
     }
 };
 
@@ -126,7 +150,13 @@ const Desk = struct {
         return .{ .context = desk, .call = call };
     }
 
-    fn call(context: *anyopaque, arena: Allocator, helper: helpers.Helper, args_json: []const u8, _: *const std.atomic.Value(bool)) Allocator.Error!Result {
+    fn call(
+        context: *anyopaque,
+        arena: Allocator,
+        helper: helpers.Helper,
+        args_json: []const u8,
+        _: *const std.atomic.Value(bool),
+    ) Allocator.Error!Result {
         _ = arena;
         const desk: *Desk = @ptrCast(@alignCast(context));
         try desk.fake.calls.print(desk.fake.arena, "{s} {s}\n", .{ @tagName(helper), args_json });
@@ -134,7 +164,11 @@ const Desk = struct {
     }
 };
 
-const DB_ROWS = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}";
+const DB_ROWS =
+    "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\"" ++
+    ",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool" ++
+    "\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n " ++
+    "role\\n1 user\"}";
 
 fn no_hits(comptime query: []const u8) Result {
     return .{
@@ -158,38 +192,77 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         else if (has(args, "\"call\":9"))
             .{ .text = "mail #9 from w2: the answer" }
         else if (has(args, "\"mail\":true"))
-            .{ .text = "mail #4 from w1: done", .details_json = "{\"outcome\":\"found\",\"mail_id\":4}" }
+            .{
+                .text = "mail #4 from w1: done",
+                .details_json = "{\"outcome\":\"found\",\"mail_id\":4}",
+            }
         else if (!has(args, "\"ids\""))
             .{ .text = "No mail after 30 s.", .details_json = "{\"outcome\":\"timeout\"}" }
         else
-            .{ .text = "w1 · ended\n\nthe report\nline 2\nw2 · running", .details_json = "{\"runs\":[{\"id\":\"w1\",\"state\":\"ended\",\"reason\":\"pass\",\"report\":\"the report\\nline 2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}" },
+            .{
+                .text = "w1 · ended\n\nthe report\nline 2\nw2 · running",
+                .details_json = "{\"runs\":[{\"id\":\"w1\",\"state\":\"ended\",\"reason\":\"pass" ++
+                    "\",\"report\":\"the report\\nline " ++
+                    "2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}",
+            },
         .plan => if (has(args, "\"title\""))
             .{ .text = "plan P7", .details_json = "{\"plan\":7}" }
         else if (has(args, "\"state\""))
             .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
         else
             .{ .text = "plan P7: t\n  1. s · open" },
-        .start => .{ .text = "started yw_new", .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}" },
+        .start => .{
+            .text = "started yw_new",
+            .details_json = "{\"run\":\"yw_new\",\"text\":\"started yw_new\"}",
+        },
         .close => .{ .text = "step 4 closed" },
         .review => .{ .text = "review approve on step 2" },
         .msg => if (has(args, "\"call\":true"))
             .{ .text = "call #4 sent", .details_json = "{\"id\":4,\"state\":\"delivered\"}" }
         else
             .{ .text = "sent", .details_json = "{\"id\":3,\"state\":\"queued\"}" },
-        .query => .{ .text = "id\nw1", .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"id\\nw1\"}" },
-        .me => .{ .text = "w1", .details_json = "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}" },
+        .query => .{
+            .text = "id\nw1",
+            .details_json = "{\"rows\":[{\"id\":\"w1\"}],\"count\":1,\"more\":false,\"text\":\"i" ++
+                "d\\nw1\"}",
+        },
+        .me => .{
+            .text = "w1",
+            .details_json = "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"st" ++
+                "ep\":2}",
+        },
         .parent => .{ .text = "no parent run", .failed = true },
-        .children, .siblings => .{ .text = "1 run", .details_json = "[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]" },
-        .db => if (has(args, "bad")) .{ .text = "db: near \"bad\": syntax error", .failed = true } else .{ .text = "n role\n1 user", .details_json = DB_ROWS },
+        .children, .siblings => .{
+            .text = "1 run",
+            .details_json = "[" ++
+                "{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]",
+        },
+        .db => if (has(args, "bad")) .{
+            .text = "db: near \"bad\": syntax error",
+            .failed = true,
+        } else .{ .text = "n role\n1 user", .details_json = DB_ROWS },
         .claim => if (has(args, "busy"))
-            .{ .text = "2 paths busy\nbusy: a.odin held by w1\r\nbusy: b.odin held by w2", .details_json = "{\"outcome\":\"busy\",\"count\":2}" }
+            .{
+                .text = "2 paths busy\nbusy: a.odin held by w1\r\nbusy: b.odin held by w2",
+                .details_json = "{\"outcome\":\"busy\",\"count\":2}",
+            }
         else
             .{ .text = "granted", .details_json = "{\"outcome\":\"granted\",\"count\":0}" },
-        .done => .{ .text = "pass · s", .details_json = "{\"status\":\"pass\",\"summary\":\"s\",\"line\":\"pass · s\"}" },
-        .worker => .{ .text = "w1 · cancelled", .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}" },
+        .done => .{
+            .text = "pass · s",
+            .details_json = "{\"status\":\"pass\",\"summary\":\"s\",\"line\":\"pass · s\"}",
+        },
+        .worker => .{
+            .text = "w1 · cancelled",
+            .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}",
+        },
         .decisions => .{ .text = "No earlier answers match." },
         .consult => .{ .text = "Use the bell." },
-        .ask_user => .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true },
+        .ask_user => .{
+            .text = "ask_user: the user's question card is not built in this server yet; ask in " ++
+                "your final answer.",
+            .failed = true,
+        },
         .search => if (has(args, "\"query\":\"q\"")) no_hits("q") else no_hits("x"),
         .lessons => if (has(args, "\"id\":7"))
             missing_lesson("7")
@@ -212,7 +285,12 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .text = "lesson 3 saved: docs/lessons/t/x.md",
             .details_json = "{\"id\":3,\"text\":\"lesson 3 saved: docs/lessons/t/x.md\"}",
         },
-        .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
+        .transcript => .{
+            .text = "#1 user: hi there\n#2 assistant [read,bash]: ok",
+            .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"}," ++
+                "{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5" ++
+                "}],\"more\":false}",
+        },
         else => .{ .text = "not a coordination helper", .failed = true },
     };
 }
@@ -313,7 +391,9 @@ fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
 /// A structured bash answer: an ended command with its exit, its milliseconds and its output.
 fn ran(exit: u8, ms: u32, output: []const u8) Result {
     const details = switch (exit) {
-        0 => if (ms == 40) "{\"exit\":0,\"state\":\"passed\",\"ms\":40,\"output\":\"built\"}" else "{\"exit\":0,\"state\":\"passed\",\"ms\":1200,\"output\":\"err1\\nerr2\"}",
+        0 => if (ms ==
+            40) "{\"exit\":0,\"state\":\"passed\",\"ms\":40,\"output\":\"built\"}" else "{\"exit" ++
+            "\":0,\"state\":\"passed\",\"ms\":1200,\"output\":\"err1\\nerr2\"}",
         else => "{\"exit\":1,\"state\":\"failed\",\"ms\":40,\"output\":\"FAIL t1\\nmore detail\"}",
     };
     return .{ .text = output, .details_json = details, .failed = exit != 0 };
@@ -352,11 +432,25 @@ fn has(args: []const u8, s: []const u8) bool {
     return std.mem.find(u8, args, s) != null;
 }
 
-fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, structured: bool, files: ?std.json.Value) Allocator.Error!Result {
+fn answer(
+    arena: Allocator,
+    name: []const u8,
+    args: []const u8,
+    number: usize,
+    structured: bool,
+    files: ?std.json.Value,
+) Allocator.Error!Result {
     const eql = std.mem.eql;
-    if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{ .text = "bash failed", .failed = true };
+    if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{
+        .text = "bash failed",
+        .failed = true,
+    };
     if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
-    if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{ .text = "a.txt: 10 lines", .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}" };
+    if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{
+        .text = "a.txt: 10 lines",
+        .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l" ++
+            "1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}",
+    };
     if (eql(u8, name, "bash") and structured) {
         if (has(args, "merge-base")) return .{
             .text = "main\nabc1234\nabc1234abc\n0\t0\n\n__ymir_git_section__\n" ++
@@ -379,67 +473,182 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
             .details_json = "{\"exit\":122}",
         };
     }
-    if (eql(u8, name, "bash") and has(args, "__FOUND__")) return .{ .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b" };
-    if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
-    if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
-    if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{ .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30" };
-    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"fail now\"")) return .{ .text = "bash failed", .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{ .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n", .details_json = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tmp/j1.log\"}" };
+    if (eql(u8, name, "bash") and has(args, "__FOUND__")) return .{
+        .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b",
+    };
+    if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{
+        .text = "12\nalpha\nbeta",
+    };
+    if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{
+        .text = "4:foo one\n9:foo two",
+    };
+    if (eql(u8, name, "bash") and has(args, "ps -eo")) return .{
+        .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 " ++
+            "sleep 30",
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"fail now\"")) return .{
+        .text = "bash failed",
+        .failed = true,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"status_only\":true")) return .{
+        .text = "[job 1 · exit 0 · 0 ms · whole output: /tmp/j1.log]\n",
+        .details_json = "{\"job\":\"j1\",\"state\":\"ended\",\"exit\":0,\"ms\":0,\"spill\":\"/tm" ++
+            "p/j1.log\"}",
+    };
     // wait_for reads the job's output file that its status names.
-    if (eql(u8, name, "bash") and structured and has(args, "tail -c 65537 -- '/tmp/j1.log'")) return .{ .text = "start\nready at 3\n", .details_json = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}" };
-    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true") and !has(args, "\"timeout\":3000")) return .{ .text = "bash is busy", .details_json = "{\"state\":\"running\"}" };
-    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{ .text = "job 3 timed out", .details_json = GATE_TIMED_OUT, .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{ .text = "job 1 started", .details_json = "{\"job\":\"g1\",\"state\":\"running\"}" };
-    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{ .text = "job 2 running", .details_json = GATE_RUNNING };
-    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g5\"")) return .{ .text = "job 5 ended", .details_json = GATE_NO_LOG, .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g4\"")) return .{ .text = "job 4 ended", .details_json = GATE_LOG, .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{ .text = "job 1 ended", .details_json = GATE_ENDED, .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"./test.sh")) return ran(1, 40, "FAIL t1\nmore detail");
-    if (eql(u8, name, "bash") and structured and has(args, "headless_check.sh testdata")) return .{ .text = "FAIL testdata/headless/a.txt", .details_json = HEADLESS_FAILED, .failed = true };
-    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make test\"")) return ran(0, 1200, "err1\nerr2");
-    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make")) return ran(0, 40, "built");
+    if (eql(u8, name, "bash") and structured and has(
+        args,
+        "tail -c 65537 -- '/tmp/j1.log'",
+    )) return .{
+        .text = "start\nready at 3\n",
+        .details_json = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}",
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true") and !has(
+        args,
+        "\"timeout\":3000",
+    )) return .{ .text = "bash is busy", .details_json = "{\"state\":\"running\"}" };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g3\"")) return .{
+        .text = "job 3 timed out",
+        .details_json = GATE_TIMED_OUT,
+        .failed = true,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"background\":true")) return .{
+        .text = "job 1 started",
+        .details_json = "{\"job\":\"g1\",\"state\":\"running\"}",
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g2\"")) return .{
+        .text = "job 2 running",
+        .details_json = GATE_RUNNING,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g5\"")) return .{
+        .text = "job 5 ended",
+        .details_json = GATE_NO_LOG,
+        .failed = true,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g4\"")) return .{
+        .text = "job 4 ended",
+        .details_json = GATE_LOG,
+        .failed = true,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"job\":\"g1\"")) return .{
+        .text = "job 1 ended",
+        .details_json = GATE_ENDED,
+        .failed = true,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"./test.sh")) return ran(
+        1,
+        40,
+        "FAIL t1\nmore detail",
+    );
+    if (eql(u8, name, "bash") and structured and has(args, "headless_check.sh testdata")) return .{
+        .text = "FAIL testdata/headless/a.txt",
+        .details_json = HEADLESS_FAILED,
+        .failed = true,
+    };
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make test\"")) return ran(
+        0,
+        1200,
+        "err1\nerr2",
+    );
+    if (eql(u8, name, "bash") and structured and has(args, "\"command\":\"make")) return ran(
+        0,
+        40,
+        "built",
+    );
     if (eql(u8, name, "lsp") and has(args, "lspok")) return .{ .text = "3 references in 2 files" };
     if (eql(u8, name, "grep") and has(args, "near")) return .{ .text = "5:a\n6:b\r\n30:c\n" };
     // The grep tool gives its structured items in the details: the match rows, with the
     // definition that holds each one when expand=definition.
     if (eql(u8, name, "grep") and has(args, "ctxmulti")) return .{
-        .text = "a.odin-3-x\na.odin:4:ctxmulti y\na.odin-5-z\na.odin-9-far\n--\nb:c.odin:9:Q\nb:c.odin-10-w\r\n[12 more lines; 40 of 52 shown]\n",
-        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":4,\"col\":1,\"text\":\"ctxmulti y\"},{\"path\":\"b:c.odin\",\"line\":9,\"col\":1,\"text\":\"Q\"}],\"truncated\":true}" else "",
+        .text = "a.odin-3-x\na.odin:4:ctxmulti " ++
+            "y\na.odin-5-z\na.odin-9-far\n--\nb:c.odin:9:Q\nb:c.odin-10-w\r\n[12 more lines; 40 " ++
+            "of 52 shown]\n",
+        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":4,\"col\":1," ++
+            "\"text\":\"ctxmulti " ++
+            "y\"},{\"path\":\"b:c.odin\",\"line\":9,\"col\":1,\"text\":\"Q\"}],\"truncated\":tru" ++
+            "e}" else "",
     };
     if (eql(u8, name, "grep") and has(args, "ctxone")) return .{
-        .text = "2-pre\n3:one ctxone\n4-mid\n5:two\n6-post\n--\n20:three\nNo matches\n[more lines]\n",
-        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":5,\"text\":\"one ctxone\"},{\"path\":\"a.odin\",\"line\":5,\"col\":1,\"text\":\"two\"},{\"path\":\"a.odin\",\"line\":20,\"col\":1,\"text\":\"three\"}],\"truncated\":true}" else "",
+        .text = "2-pre\n3:one ctxone\n4-mid\n5:two\n6-post\n--\n20:three\nNo matches\n[more " ++
+            "lines]\n",
+        .details_json = if (structured) "{\"items\":[{\"path\":\"a.odin\",\"line\":3,\"col\":5," ++
+            "\"text\":\"one ctxone\"},{\"path\":\"a.odin\",\"line\":5,\"col\":1,\"text\":\"two\"" ++
+            "},{\"path\":\"a.odin\",\"line\":20,\"col\":1,\"text\":\"three\"}],\"truncated\":tru" ++
+            "e}" else "",
     };
-    if (eql(u8, name, "grep") and structured and has(args, "\"pattern\":\"\\\\b")) return refs_grep(arena, args);
+    if (eql(u8, name, "grep") and structured and has(args, "\"pattern\":\"\\\\b")) return refs_grep(
+        arena,
+        args,
+    );
     if (eql(u8, name, "grep") and has(args, "hit")) return .{
         .text = "a.odin:12:x\n7: y\n:3:z\nb:c:9:w\n99999999999999999999:q",
         .details_json = if (!structured) "" else if (has(args, "\"expand\":\"definition\""))
-            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\",\"def\":{\"name\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\",\"def\":{\"name\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}"
+            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\",\"def\":{\"na" ++
+                "me\":\"hit_fn\",\"kind\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"a." ++
+                "odin\",\"line\":13,\"col\":1,\"text\":\"y\",\"def\":{\"name\":\"hit_fn\",\"kind" ++
+                "\":\"function\",\"first\":10,\"last\":14}},{\"path\":\"b:c\",\"line\":9,\"col\"" ++
+                ":1,\"text\":\"w\"}],\"truncated\":false}"
         else
-            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\"},{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\"},{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}",
+            "{\"items\":[{\"path\":\"a.odin\",\"line\":12,\"col\":1,\"text\":\"x\"}," ++
+                "{\"path\":\"a.odin\",\"line\":13,\"col\":1,\"text\":\"y\"}," ++
+                "{\"path\":\"b:c\",\"line\":9,\"col\":1,\"text\":\"w\"}],\"truncated\":false}",
     };
     if (eql(u8, name, "check") and has(args, "none")) return .{ .text = "no check for: a.txt" };
     if (eql(u8, name, "check") and has(args, "diag")) return .{ .text = CHECK_TEXT };
-    if (eql(u8, name, "find") and has(args, "many")) return .{ .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows all)\n\"src/\"[1]: a.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\"],\"total\":10001,\"truncated\":true}" else "" };
-    if (eql(u8, name, "find") and has(args, "none")) return .{ .text = "No files", .details_json = if (structured) "{\"paths\":[],\"total\":0,\"truncated\":false}" else "" };
-    if (eql(u8, name, "find")) return .{ .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt", .details_json = if (structured) "{\"paths\":[\"src/a.txt\",\"src/bin.dat\",\"src/b.txt\"],\"total\":3,\"truncated\":false}" else "" };
-    if (eql(u8, name, "claim") and has(args, "busy")) return .{ .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n" };
+    if (eql(u8, name, "find") and has(args, "many")) return .{
+        .text = "summary: 10001 files in 1 folder\nshown: 1 of 10001 files (limit=10001 shows " ++
+            "all)\n\"src/\"[1]: a.txt",
+        .details_json = if (structured) "{\"paths\":[\"src/a.txt\"],\"total\":10001,\"truncated" ++
+            "\":true}" else "",
+    };
+    if (eql(u8, name, "find") and has(args, "none")) return .{
+        .text = "No files",
+        .details_json = if (structured) "{\"paths\":[],\"total\":0,\"truncated\":false}" else "",
+    };
+    if (eql(u8, name, "find")) return .{
+        .text = "summary: 3 files in 1 folder\n\"src/\"[3]: a.txt,bin.dat,b.txt",
+        .details_json = if (structured) "{\"paths\":[\"src/a.txt\",\"src/bin.dat\",\"src/b.txt\"" ++
+            "],\"total\":3,\"truncated\":false}" else "",
+    };
+    if (eql(u8, name, "claim") and has(args, "busy")) return .{
+        .text = "busy: a.odin held by w1\nother\r\nbusy: b.odin held by w2\n",
+    };
     if (control(name, args)) |r| return r;
-    if (eql(u8, name, "grep") and structured) return .{ .text = try arena.print("grep result {d}: {s}\nline two", .{ number, args }), .details_json = "{\"items\":[],\"truncated\":false}" };
+    if (eql(u8, name, "grep") and structured) return .{
+        .text = try arena.print("grep result {d}: {s}\nline two", .{ number, args }),
+        .details_json = "{\"items\":[],\"truncated\":false}",
+    };
     return .{ .text = try arena.print("{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
 /// A word grep of refs: the definition of the name, a call and a use, in two files.
 fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
     const Args = struct { pattern: []const u8 };
-    const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+    const parsed = std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        args,
+        .{ .ignore_unknown_fields = true },
+    ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => Args{ .pattern = "\\bx\\b" },
     };
     const word = parsed.pattern[2 .. parsed.pattern.len - 2];
     return .{
-        .text = try arena.print("a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  [in other 9-12]", .{word}),
-        .details_json = try arena.print("{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() {{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated\":false}}", .{word}),
+        .text = try arena.print(
+            "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  " ++
+                "[in other 9-12]",
+            .{word},
+        ),
+        .details_json = try arena.print(
+            "{{\"items\":[{{\"path\":\"a.odin\",\"line\":3,\"col\":1,\"text\":\"{0s} :: proc() " ++
+                "{{\",\"def\":{{\"name\":\"{0s}\",\"kind\":\"proc\",\"first\":3,\"last\":8}}}},{" ++
+                "{\"path\":\"b.odin\",\"line\":5,\"col\":3,\"text\":\"  {0s}(1)\"}},{" ++
+                "{\"path\":\"a.odin\",\"line\":9,\"col\":6,\"text\":\"x := {0s}\",\"def\":{" ++
+                "{\"name\":\"other\",\"kind\":\"proc\",\"first\":9,\"last\":12}}}}],\"truncated" ++
+                "\":false}}",
+            .{word},
+        ),
     };
 }
 
@@ -473,13 +682,21 @@ const PAGE_LINES: u32 = 2;
 /// lines; the first page of e.txt reads and the next fails.
 fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Error!Result {
     const Args = struct { path: []const u8 = "", offset: ?u64 = null, byte: ?u64 = null };
-    const parsed = std.json.parseFromSliceLeaky(Args, arena, args, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+    const parsed = std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        args,
+        .{ .ignore_unknown_fields = true },
+    ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => Args{},
     };
     const path = parsed.path;
     if (std.mem.eql(u8, path, "e.txt") and parsed.offset == 1) {
-        return .{ .text = "e1\n", .details_json = "{\"path\":\"e.txt\",\"content\":\"e1\\n\",\"next\":2,\"next_byte\":3}" };
+        return .{
+            .text = "e1\n",
+            .details_json = "{\"path\":\"e.txt\",\"content\":\"e1\\n\",\"next\":2,\"next_byte\":3}",
+        };
     }
     for (FILES_FAILED) |f| {
         if (has(path, f[0])) return .{ .text = f[1], .failed = true };
@@ -493,12 +710,22 @@ fn raw(arena: Allocator, args: []const u8, files: ?std.json.Value) Allocator.Err
         if (own.object.get(path)) |c| content = c.string;
     }
     if (parsed.offset) |offset| return page(arena, path, content, offset, parsed.byte orelse 0);
-    const details = std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = content }, .{}) catch return error.OutOfMemory;
+    const details = std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = path, .content = content },
+        .{},
+    ) catch return error.OutOfMemory;
     return .{ .text = content, .details_json = details };
 }
 
 /// The raw page of `content` from line `first`, or from `byte` when it is not 0.
-fn page(arena: Allocator, path: []const u8, content: []const u8, first: u64, byte: u64) Allocator.Error!Result {
+fn page(
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+    first: u64,
+    byte: u64,
+) Allocator.Error!Result {
     var start: usize = @min(byte, content.len);
     if (byte == 0) {
         var line: u64 = 1;
@@ -519,23 +746,63 @@ fn page(arena: Allocator, path: []const u8, content: []const u8, first: u64, byt
         .next = if (more) first + PAGE_LINES else null,
         .next_byte = if (more) end else null,
     };
-    const details = std.json.Stringify.valueAlloc(arena, fields, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+    const details = std.json.Stringify.valueAlloc(
+        arena,
+        fields,
+        .{ .emit_null_optional_fields = false },
+    ) catch return error.OutOfMemory;
     return .{ .text = fields.content, .details_json = details };
 }
 
 /// The worker, plan and db tools as their owners answer: text, and the outcome as details.
 fn control(name: []const u8, args: []const u8) ?Result {
     const eql = std.mem.eql;
-    if (eql(u8, name, "msg") and has(args, "\"action\":\"read\"") and has(args, "\"timeout\":7")) return .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"Timeout\"}" };
-    if (eql(u8, name, "msg") and has(args, "\"action\":\"read\"")) return .{ .text = "mail #4 from w1: done", .details_json = "{\"outcome\":\"Found\",\"mail_id\":4}" };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"wait\"") and has(args, "\"w2\"")) return .{ .text = "w2 · running", .details_json = "{\"state\":\"running\",\"phase\":\"running\",\"reason\":\"working\",\"next\":\"\",\"since\":5}" };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"wait\"")) return .{ .text = "w1 · ended\n\nthe report\nline 2", .details_json = "{\"run\":\"yw_r1\",\"state\":\"ended\",\"phase\":\"done\",\"reason\":\"pass\",\"next\":\"review\",\"since\":9,\"verdict\":\"approve\",\"verdict_by\":\"rv\"}" };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"") and has(args, "\"parent\"")) return .{ .text = "no run", .details_json = "{\"runs\":[]}" };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"")) return .{ .text = "1 run", .details_json = "{\"runs\":[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\":1,\"step\":2}]}" };
-    if (eql(u8, name, "worker") and has(args, "\"action\":\"start\"")) return .{ .text = "started yw_new", .details_json = "{\"run\":\"yw_new\"}" };
-    if (eql(u8, name, "plan") and has(args, "\"action\":\"create\"")) return .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
-    if (eql(u8, name, "plan") and has(args, "\"action\":\"decide\"")) return .{ .text = "decision D3", .details_json = "{\"decision\":3}" };
-    if (eql(u8, name, "plan") and has(args, "\"state\":\"done\"")) return .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"next_owner\":\"\",\"plan\":7}" };
+    if (eql(u8, name, "msg") and has(args, "\"action\":\"read\"") and has(
+        args,
+        "\"timeout\":7",
+    )) return .{ .text = "No mail after 7 s.", .details_json = "{\"outcome\":\"Timeout\"}" };
+    if (eql(u8, name, "msg") and has(args, "\"action\":\"read\"")) return .{
+        .text = "mail #4 from w1: done",
+        .details_json = "{\"outcome\":\"Found\",\"mail_id\":4}",
+    };
+    if (eql(u8, name, "worker") and has(args, "\"action\":\"wait\"") and has(
+        args,
+        "\"w2\"",
+    )) return .{
+        .text = "w2 · running",
+        .details_json = "{\"state\":\"running\",\"phase\":\"running\",\"reason\":\"working\",\"n" ++
+            "ext\":\"\",\"since\":5}",
+    };
+    if (eql(u8, name, "worker") and has(args, "\"action\":\"wait\"")) return .{
+        .text = "w1 · ended\n\nthe report\nline 2",
+        .details_json = "{\"run\":\"yw_r1\",\"state\":\"ended\",\"phase\":\"done\",\"reason\":\"" ++
+            "pass\",\"next\":\"review\",\"since\":9,\"verdict\":\"approve\",\"verdict_by\":\"rv\"}",
+    };
+    if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"") and has(
+        args,
+        "\"parent\"",
+    )) return .{ .text = "no run", .details_json = "{\"runs\":[]}" };
+    if (eql(u8, name, "worker") and has(args, "\"action\":\"list\"")) return .{
+        .text = "1 run",
+        .details_json = "{\"runs\":[{\"id\":\"w1\",\"name\":\"a\",\"state\":\"running\",\"plan\"" ++
+            ":1,\"step\":2}]}",
+    };
+    if (eql(u8, name, "worker") and has(args, "\"action\":\"start\"")) return .{
+        .text = "started yw_new",
+        .details_json = "{\"run\":\"yw_new\"}",
+    };
+    if (eql(u8, name, "plan") and has(args, "\"action\":\"create\"")) return .{
+        .text = "plan P7",
+        .details_json = "{\"plan\":7}",
+    };
+    if (eql(u8, name, "plan") and has(args, "\"action\":\"decide\"")) return .{
+        .text = "decision D3",
+        .details_json = "{\"decision\":3}",
+    };
+    if (eql(u8, name, "plan") and has(args, "\"state\":\"done\"")) return .{
+        .text = "step done",
+        .details_json = "{\"ended\":true,\"next_step\":2,\"next_owner\":\"\",\"plan\":7}",
+    };
     return null;
 }
 
@@ -543,7 +810,12 @@ fn control(name: []const u8, args: []const u8) ?Result {
 fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
     if (catalog_json.len == 0) {
         const out = try arena.alloc(Tool, TOOL_NAMES.len);
-        for (TOOL_NAMES, out) |name, *tool| tool.* = .{ .name = name, .description = "", .schema_json = "{}", .effect = effect_of(name) };
+        for (TOOL_NAMES, out) |name, *tool| tool.* = .{
+            .name = name,
+            .description = "",
+            .schema_json = "{}",
+            .effect = effect_of(name),
+        };
         return out;
     }
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, catalog_json, .{});
@@ -557,7 +829,11 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
         tool.* = .{
             .name = name,
             .description = if (o.get("description")) |d| d.string else "",
-            .schema_json = try std.json.Stringify.valueAlloc(arena, o.get("schema") orelse .null, .{}),
+            .schema_json = try std.json.Stringify.valueAlloc(
+                arena,
+                o.get("schema") orelse .null,
+                .{},
+            ),
             .effect = effect_of(name),
             .nested_refusal = if (nested) null else reason,
             .strict = if (o.get("strict")) |s| s.bool else false,
@@ -601,8 +877,17 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
-        var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
+        const row = try std.json.parseFromSliceLeaky(
+            Row,
+            arena,
+            line,
+            .{ .ignore_unknown_fields = true },
+        );
+        var fake: Fake = .{
+            .arena = arena,
+            .tools = try tools_of(arena, row.catalog),
+            .files = row.files,
+        };
         fake.process = number >= 57 and number <= 59;
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
@@ -633,7 +918,10 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             const want = if (!same_text) row.text else row.calls;
             const got = if (!same_text) result.text else fake.calls.items;
             const at = std.mem.findDiff(u8, want, got) orelse 0;
-            try metric.line("vm_golden {d}: {s} differ at byte {d}", .{ number, if (!same_text) "text" else "calls", at });
+            try metric.line(
+                "vm_golden {d}: {s} differ at byte {d}",
+                .{ number, if (!same_text) "text" else "calls", at },
+            );
             try metric.line("  want: {s}", .{escaped(&want_buffer, window(want, at))});
             try metric.line("  got:  {s}", .{escaped(&got_buffer, window(got, at))});
         }
@@ -702,8 +990,20 @@ test "codemode vm_golden: gate names a job that did not start and the state of a
         code,
         golden_options(&stop, &desk),
     );
-    try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
-    try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL") != null);
+    try testing.expect(
+        std.mem.startsWith(
+            u8,
+            result.text,
+            "gate: the background job did not start: bash is busy\n",
+        ),
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            result.text,
+            "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL",
+        ) != null,
+    );
 }
 
 test "codemode vm_golden: tests{} and gate{} give the guide's record their own calls in place of their bash calls" {
@@ -725,8 +1025,15 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     try testing.expectEqual(@as(usize, 3), nested.len);
     // tests{} records its packages and names, and its report.
     try testing.expectEqualStrings("tests", nested[0].name);
-    try testing.expectEqualStrings("{\"packages\":[\"src\"],\"names\":[\"t1\"]}", nested[0].args_json);
-    try testing.expectEqualStrings("{\"ok\":false,\"failures\":[{\"name\":\"t1\",\"pkg\":\"\",\"path\":\"\",\"line\":0,\"message\":\"FAIL t1\",\"log_excerpt\":\"FAIL t1\",\"finished\":false,\"frames\":[]}]}", nested[0].text);
+    try testing.expectEqualStrings(
+        "{\"packages\":[\"src\"],\"names\":[\"t1\"]}",
+        nested[0].args_json,
+    );
+    try testing.expectEqualStrings(
+        "{\"ok\":false,\"failures\":[{\"name\":\"t1\",\"pkg\":\"\",\"path\":\"\",\"line\":0,\"me" ++
+            "ssage\":\"FAIL t1\",\"log_excerpt\":\"FAIL t1\",\"finished\":false,\"frames\":[]}]}",
+        nested[0].text,
+    );
     // A failed run is a failed call.
     try testing.expect(nested[0].failed);
     // A gate job that still runs is marked running and is no failure.
@@ -758,28 +1065,51 @@ test "codemode vm_golden: mail a wait took joins the result when the output does
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Taken and dropped: the result shows it under its head.
-    try testing.expectEqualStrings("(no output)\n\n[mail this script took and did not show]\n\nmail #9 from w2: the answer", try run_desk(arena, "wait{mail = true, call = 9}"));
+    try testing.expectEqualStrings(
+        "(no output)\n\n[mail this script took and did not show]\n\nmail #9 from w2: the answer",
+        try run_desk(arena, "wait{mail = true, call = 9}"),
+    );
     // Shown by the script: no note.
-    try testing.expectEqualStrings("mail #9 from w2: the answer", try run_desk(arena, "text(wait{mail = true, call = 9})"));
+    try testing.expectEqualStrings(
+        "mail #9 from w2: the answer",
+        try run_desk(arena, "text(wait{mail = true, call = 9})"),
+    );
     // A wait that took no mail: no note.
-    try testing.expectEqualStrings("(no output)", try run_desk(arena, "pcall(wait, {seconds = 7})"));
+    try testing.expectEqualStrings(
+        "(no output)",
+        try run_desk(arena, "pcall(wait, {seconds = 7})"),
+    );
 }
 
 test "codemode vm_golden: a filed report gives its line in place of no output, else after the output" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("report filed: pass · s", try run_desk(arena, "done{status = 'pass', summary = 's'}"));
-    try testing.expectEqualStrings("x\nreport filed: pass · s", try run_desk(arena, "text('x') done{status = 'pass', summary = 's'}"));
+    try testing.expectEqualStrings(
+        "report filed: pass · s",
+        try run_desk(arena, "done{status = 'pass', summary = 's'}"),
+    );
+    try testing.expectEqualStrings(
+        "x\nreport filed: pass · s",
+        try run_desk(arena, "text('x') done{status = 'pass', summary = 's'}"),
+    );
     // The output holds the line already: no second line.
-    try testing.expectEqualStrings("pass · s", try run_desk(arena, "text(done{status = 'pass', summary = 's'}.line)"));
+    try testing.expectEqualStrings(
+        "pass · s",
+        try run_desk(arena, "text(done{status = 'pass', summary = 's'}.line)"),
+    );
 }
 
 test "codemode vm_golden: a gate marker does not grant a read of the named path" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const files = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"/tmp/g4.log\":\"FAIL t9\\nwhole detail\\n\"}", .{});
+    const files = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        "{\"/tmp/g4.log\":\"FAIL t9\\nwhole detail\\n\"}",
+        .{},
+    );
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, ""), .files = files };
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
@@ -812,11 +1142,20 @@ test "codemode vm_golden: the gate script makes each runner step's log in the lo
         "text(gate{wait = 0}.text)",
         golden_options(&stop, &desk),
     );
-    const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp '/s/spill/gate-XXXXXX') || { echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 command - build'";
+    const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp " ++
+        "'/s/spill/gate-XXXXXX') || " ++
+        "{ echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 " ++
+        "command - build'";
     try testing.expect(std.mem.find(u8, fake.calls.items, prelude) != null);
     try testing.expect(has(fake.calls.items, "echo '@@ymir-gate 2 tests - tests'"));
     // A runner whose exit file is missing ends its step with 127.
-    try testing.expect(std.mem.find(u8, fake.calls.items, "rc=$(cat \\\"$log2.rc\\\" 2>/dev/null || echo 127)") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            fake.calls.items,
+            "rc=$(cat \\\"$log2.rc\\\" 2>/dev/null || echo 127)",
+        ) != null,
+    );
 }
 
 test "codemode vm_golden: with no private folder for the log the whole gate fails and no step runs" {
@@ -827,8 +1166,16 @@ test "codemode vm_golden: with no private folder for the log the whole gate fail
     // No log folder: gate fails before its job starts.
     var bare: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var bare_desk: Desk = .{ .fake = &bare };
-    const bare_result = try codemode.run(testing.allocator, arena, bare.catalog(), "text(select(2, pcall(gate)))", .{ .stop = &stop, .coordination = bare_desk.coordination(), .checks = CHECKS });
-    try testing.expect(std.mem.find(u8, bare_result.text, "test_run: no private folder for the log") != null);
+    const bare_result = try codemode.run(
+        testing.allocator,
+        arena,
+        bare.catalog(),
+        "text(select(2, pcall(gate)))",
+        .{ .stop = &stop, .coordination = bare_desk.coordination(), .checks = CHECKS },
+    );
+    try testing.expect(
+        std.mem.find(u8, bare_result.text, "test_run: no private folder for the log") != null,
+    );
     try testing.expectEqualStrings("", bare.calls.items);
     // The folder did not open when the job ran: the job ran no step, and gate fails the same way.
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
@@ -840,6 +1187,8 @@ test "codemode vm_golden: with no private folder for the log the whole gate fail
         "text(select(2, pcall(gate, {job = 'g5'})))",
         golden_options(&stop, &desk),
     );
-    try testing.expect(std.mem.find(u8, result.text, "test_run: no private folder for the log") != null);
+    try testing.expect(
+        std.mem.find(u8, result.text, "test_run: no private folder for the log") != null,
+    );
     try testing.expect(std.mem.find(u8, result.text, "steps ran") == null);
 }

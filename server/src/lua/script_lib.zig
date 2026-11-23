@@ -166,7 +166,13 @@ pub fn setup(ev: *Eval) Error!void {
     try @import("os_lib.zig").setup(ev);
 
     const a = try value.new_table(&ev.o, ev.arena, c.args.len, .none);
-    for (c.args, 0..) |s, i| try value.raw_set(&ev.o, ev.arena, a, value.int_value(@intCast(i)), try value.str_copy(&ev.o, ev.arena, s));
+    for (c.args, 0..) |s, i| try value.raw_set(
+        &ev.o,
+        ev.arena,
+        a,
+        value.int_value(@intCast(i)),
+        try value.str_copy(&ev.o, ev.arena, s),
+    );
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "arg", value.table_value(a));
 
     _ = try add_table(ev, "fs", &.{
@@ -178,16 +184,30 @@ pub fn setup(ev: *Eval) Error!void {
     const p = try add_table(ev, "path", &.{
         .{ "join", path_join }, .{ "dir", path_dir }, .{ "base", path_base }, .{ "ext", path_ext },
     });
-    try value.raw_set_str(&ev.o, ev.arena, p, "sep", try value.str_copy(&ev.o, ev.arena, if (builtin.os.tag == .windows) "\\" else "/"));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        p,
+        "sep",
+        try value.str_copy(&ev.o, ev.arena, if (builtin.os.tag == .windows) "\\" else "/"),
+    );
     _ = try add_table(ev, "proc", &.{ .{ "run", proc_run }, .{ "spawn", proc_spawn } });
     _ = try add_table(ev, "sqlite", &.{.{ "read", sqlite_read }});
     _ = try add_table(ev, "env", &.{.{ "get", env_get }});
-    _ = try add_table(ev, "time", &.{ .{ "now", time_now }, .{ "clock", time_clock }, .{ "sleep", time_sleep } });
+    _ = try add_table(
+        ev,
+        "time",
+        &.{ .{ "now", time_now }, .{ "clock", time_clock }, .{ "sleep", time_sleep } },
+    );
     _ = try add_table(ev, "sock", &.{.{ "connect", sock_connect }});
     _ = try add_table(ev, "pty", &.{.{ "spawn", pty_spawn }});
 }
 
-fn add_table(ev: *Eval, name: []const u8, fns: []const struct { []const u8, value.Builtin }) Error!TableId {
+fn add_table(
+    ev: *Eval,
+    name: []const u8,
+    fns: []const struct { []const u8, value.Builtin },
+) Error!TableId {
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, value.table_value(t));
     for (fns) |f| try lib.set_fn(ev, t, f[0], f[1]);
@@ -210,15 +230,21 @@ fn str(ev: *Eval, s: []const u8) Error!Value {
 }
 
 /// The errors of the file, folder, database and socket calls whose failure `fail` reports.
-const FsError = Io.Dir.ReadFileAllocError || Io.Dir.WriteFileError || Io.Dir.OpenError || Io.Dir.Iterator.Error ||
-    Io.Dir.CreateDirPathError || Io.Dir.DeleteTreeError || Io.Dir.RealPathFileAllocError || sqlite.Error ||
+const FsError =
+    Io.Dir.ReadFileAllocError || Io.Dir.WriteFileError || Io.Dir.OpenError ||
+    Io.Dir.Iterator.Error ||
+    Io.Dir.CreateDirPathError || Io.Dir.DeleteTreeError || Io.Dir.RealPathFileAllocError ||
+    sqlite.Error ||
     line_socket.ConnectError || Io.Dir.CopyFileError || Io.Reader.ShortError || error{FileTooBig};
 
 /// nil and a message naming the path and the error: the result of a call that failed.
 fn fail(ev: *Eval, path: []const u8, e: FsError) Error![]const Value {
     const msg = switch (e) {
         error.FileNotFound => try ev.arena.print("{s}: No such file or directory", .{path}),
-        error.AccessDenied, error.PermissionDenied => try ev.arena.print("{s}: Permission denied", .{path}),
+        error.AccessDenied, error.PermissionDenied => try ev.arena.print(
+            "{s}: Permission denied",
+            .{path},
+        ),
         else => try ev.arena.print("{s}: {s}", .{ path, @errorName(e) }),
     };
     return lib.ret2(ev, NIL, try str(ev, msg));
@@ -229,7 +255,12 @@ fn fail(ev: *Eval, path: []const u8, e: FsError) Error![]const Value {
 /// fs.read(path): the file's bytes, or nil and a message.
 fn fs_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const path = try check_text(ev, args, 0, "read");
-    const data = Io.Dir.cwd().readFileAlloc(ctx_of(ev).io, path, ev.arena, .limited(cm_io.FILE_MAX)) catch |e| switch (e) {
+    const data = Io.Dir.cwd().readFileAlloc(
+        ctx_of(ev).io,
+        path,
+        ev.arena,
+        .limited(cm_io.FILE_MAX),
+    ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail(ev, path, e),
     };
@@ -241,7 +272,10 @@ fn fs_write(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const path = try check_text(ev, args, 0, "write");
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     const data = try lib.check_str(ev, args, 1, "write", &buf);
-    Io.Dir.cwd().writeFile(ctx_of(ev).io, .{ .sub_path = path, .data = data }) catch |e| return fail(ev, path, e);
+    Io.Dir.cwd().writeFile(
+        ctx_of(ev).io,
+        .{ .sub_path = path, .data = data },
+    ) catch |e| return fail(ev, path, e);
     return lib.ret1(ev, value.TRUE);
 }
 
@@ -270,17 +304,30 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
 fn fs_list(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const path = try check_text(ev, args, 0, "list");
     const io = ctx_of(ev).io;
-    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |e| return fail(ev, path, e);
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |e| return fail(
+        ev,
+        path,
+        e,
+    );
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (it.next(io) catch |e| return fail(ev, path, e)) |entry| {
-        if (names.items.len >= LIST_MAX) return eval.throw_at_caller(ev, "fs.list: the folder has too many entries");
+        if (names.items.len >= LIST_MAX) return eval.throw_at_caller(
+            ev,
+            "fs.list: the folder has too many entries",
+        );
         try names.append(ev.arena, try ev.arena.dupe(u8, entry.name));
     }
     std.mem.sort([]const u8, names.items, {}, less);
     const t = try value.new_table(&ev.o, ev.arena, names.items.len, .none);
-    for (names.items, 1..) |n, i| try value.raw_set(&ev.o, ev.arena, t, value.int_value(@intCast(i)), try str(ev, n));
+    for (names.items, 1..) |n, i| try value.raw_set(
+        &ev.o,
+        ev.arena,
+        t,
+        value.int_value(@intCast(i)),
+        try str(ev, n),
+    );
     return lib.ret1(ev, value.table_value(t));
 }
 
@@ -377,7 +424,8 @@ fn path_join(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     for (0..args.len) |i| {
         const part = try check_text(ev, args, i, "join");
         if (part.len == 0) continue;
-        const absolute = is_sep(part[0]) or (builtin.os.tag == .windows and part.len > 1 and part[1] == ':');
+        const absolute =
+            is_sep(part[0]) or (builtin.os.tag == .windows and part.len > 1 and part[1] == ':');
         if (absolute) {
             out.clearRetainingCapacity();
         } else if (out.items.len > 0 and !is_sep(out.items[out.items.len - 1])) {
@@ -455,9 +503,16 @@ fn proc_options(ev: *Eval, args: []const Value, name: []const u8) Error!ProcOpti
             );
         } else if (i.kind != .nil) return lib.arg_error(ev, 1, name, "stdin is not a string");
         const e = value.raw_get_str(&ev.o, opts.u.t, "env");
-        if (e.kind == .table) extra = try env_extra(ev, e.u.t, name) else if (e.kind != .nil) return lib.arg_error(ev, 1, name, "env is not a table");
+        if (e.kind == .table) extra = try env_extra(
+            ev,
+            e.u.t,
+            name,
+        ) else if (e.kind != .nil) return lib.arg_error(ev, 1, name, "env is not a table");
         const c = value.raw_get_str(&ev.o, opts.u.t, "cwd");
-        if (c.kind == .string) result.cwd = try ev.arena.dupe(u8, value.as_str(&ev.o, c)) else if (c.kind != .nil) return lib.arg_error(ev, 1, name, "cwd is not a string");
+        if (c.kind == .string) result.cwd = try ev.arena.dupe(
+            u8,
+            value.as_str(&ev.o, c),
+        ) else if (c.kind != .nil) return lib.arg_error(ev, 1, name, "cwd is not a string");
     } else if (opts.kind != .nil) return lib.type_error(ev, args, 1, name, "table");
 
     const c = ctx_of(ev);
@@ -497,11 +552,19 @@ fn argv_of(ev: *Eval, args: []const Value, name: []const u8) Error![]const []con
 }
 
 /// The errors of the event loop that runs the script's children.
-const WrapperError = error{ LoopExists, SystemResources, WrongThread, TooManyTimers } || Allocator.Error;
+const WrapperError = error{
+    LoopExists,
+    SystemResources,
+    WrongThread,
+    TooManyTimers,
+} || Allocator.Error;
 
 fn wrapper_failed(ev: *Eval, name: []const u8, e: WrapperError) Error {
     if (e == error.OutOfMemory) return error.OutOfMemory;
-    return eval.throw_at_caller(ev, try ev.arena.print("{s}: the process wrapper failed: {s}", .{ name, @errorName(e) }));
+    return eval.throw_at_caller(
+        ev,
+        try ev.arena.print("{s}: the process wrapper failed: {s}", .{ name, @errorName(e) }),
+    );
 }
 
 /// The loop of the script's children, made at the first call that needs it.
@@ -509,7 +572,12 @@ fn loop_of(ev: *Eval, name: []const u8) Error!*Loop {
     const c = ctx_of(ev);
     if (c.loop == null) {
         c.system_clock = .init(c.io);
-        c.loop = Loop.init(c.gpa, c.io, c.system_clock.clock(), .{ .post_max = 4 * (SPAWNS_MAX + 1) }) catch |e| switch (e) {
+        c.loop = Loop.init(
+            c.gpa,
+            c.io,
+            c.system_clock.clock(),
+            .{ .post_max = 4 * (SPAWNS_MAX + 1) },
+        ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.LoopExists, error.SystemResources => return wrapper_failed(ev, name, e),
         };
@@ -562,7 +630,12 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (opts.kind == .table) {
         const s = value.raw_get_str(&ev.o, opts.u.t, "timeout");
         if (number(ev, s)) |secs| {
-            if (!(secs > 0) or secs > 1e9) return lib.arg_error(ev, 1, "run", "timeout is not a positive number of seconds");
+            if (!(secs > 0) or secs > 1e9) return lib.arg_error(
+                ev,
+                1,
+                "run",
+                "timeout is not a positive number of seconds",
+            );
             timeout_ns = @intFromFloat(secs * 1e9);
         } else if (s.kind != .nil) return lib.arg_error(ev, 1, "run", "timeout is not a number");
     }
@@ -586,7 +659,11 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (timeout_ns) |ns| {
         if (!c.run.done()) {
             c.run_timeout_token = take_tokens(c);
-            timer = loop.timer_after(ns, c.run_timeout_token) catch |e| return wrapper_failed(ev, "run", e);
+            timer = loop.timer_after(ns, c.run_timeout_token) catch |e| return wrapper_failed(
+                ev,
+                "run",
+                e,
+            );
         }
     }
     defer if (timer) |id| {
@@ -613,7 +690,12 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     try set(ev, r, "timed_out", value.bool_value(timed_out));
     try set(ev, r, "stdout", try str(ev, c.run.stdout.data.items));
     try set(ev, r, "stderr", try str(ev, c.run.stderr.data.items));
-    try set(ev, r, "truncated", value.bool_value(c.run.stdout.truncated() or c.run.stderr.truncated()));
+    try set(
+        ev,
+        r,
+        "truncated",
+        value.bool_value(c.run.stdout.truncated() or c.run.stderr.truncated()),
+    );
     const argv0 = o.argv[0];
     var why: ?[]const u8 = null;
     switch (end) {
@@ -652,7 +734,13 @@ fn proc_spawn(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const c = ctx_of(ev);
     const loop = try loop_of(ev, "spawn");
     const index = try free_spawn_slot(ev) orelse {
-        return eval.throw_at_caller(ev, try ev.arena.print("proc.spawn: {d} handles are live; kill one or read one to its end first", .{SPAWNS_MAX}));
+        return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "proc.spawn: {d} handles are live; kill one or read one to its end first",
+                .{SPAWNS_MAX},
+            ),
+        );
     };
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     try lib.set_fn(ev, t, "read_line", spawn_read_line);
@@ -672,7 +760,11 @@ fn proc_spawn(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     }, take_tokens(c));
     if (slot.child.end) |end| {
         slot.child.deinit();
-        return lib.ret2(ev, NIL, try str(ev, try start_failure_text(ev, o.argv[0], end.failed_start)));
+        return lib.ret2(
+            ev,
+            NIL,
+            try str(ev, try start_failure_text(ev, o.argv[0], end.failed_start)),
+        );
     }
     slot.live = true;
     try value.raw_set_str(&ev.o, ev.arena, t, "pid", value.int_value(@intCast(slot.child.os.pid)));
@@ -707,7 +799,9 @@ fn spawn_end(ev: *Eval, ch: *const Child) Error!SpawnEnd {
         .exited => |code| .{ .code = code },
         .signaled => |sig| .{ .why = try ev.arena.print("ended by signal {d}", .{sig}) },
         .crashed => |code| .{ .why = try ev.arena.print("crashed (exception 0x{X})", .{code}) },
-        .failed_start => |f| .{ .why = try ev.arena.print("did not start: {s} ({d})", .{ @tagName(f.reason), f.code }) },
+        .failed_start => |f| .{
+            .why = try ev.arena.print("did not start: {s} ({d})", .{ @tagName(f.reason), f.code }),
+        },
     };
 }
 
@@ -725,10 +819,28 @@ fn release_spawn(ev: *Eval, index: usize) Error!void {
     const slot = &c.spawns[index];
     std.debug.assert(slot.live);
     switch (try spawn_end(ev, &slot.child)) {
-        .code => |code| try value.raw_set_str(&ev.o, ev.arena, slot.table, "_exit", value.int_value(code)),
-        .why => |why| try value.raw_set_str(&ev.o, ev.arena, slot.table, "_error", try str(ev, why)),
+        .code => |code| try value.raw_set_str(
+            &ev.o,
+            ev.arena,
+            slot.table,
+            "_exit",
+            value.int_value(code),
+        ),
+        .why => |why| try value.raw_set_str(
+            &ev.o,
+            ev.arena,
+            slot.table,
+            "_error",
+            try str(ev, why),
+        ),
     }
-    try value.raw_set_str(&ev.o, ev.arena, slot.table, "_stderr", try str(ev, slot.child.stderr.data.items));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        slot.table,
+        "_stderr",
+        try str(ev, slot.child.stderr.data.items),
+    );
     slot.child.deinit();
     slot.live = false;
 }
@@ -747,9 +859,20 @@ fn handle_arg(ev: *Eval, args: []const Value, name: []const u8) Error!HandleArg 
 
 /// Argument 2 of a handle method: a timeout of 0 to `SPAWN_TIMEOUT_MS_MAX` ms, in ns.
 fn spawn_timeout_arg(ev: *Eval, args: []const Value, name: []const u8) Error!u64 {
-    const ms = number(ev, lib.arg(args, 1)) orelse return lib.type_error(ev, args, 1, name, "number");
+    const ms = number(ev, lib.arg(args, 1)) orelse return lib.type_error(
+        ev,
+        args,
+        1,
+        name,
+        "number",
+    );
     if (!(ms >= 0) or ms > SPAWN_TIMEOUT_MS_MAX) {
-        return lib.arg_error(ev, 1, name, try ev.arena.print("timeout out of range (0 to {d} ms)", .{SPAWN_TIMEOUT_MS_MAX}));
+        return lib.arg_error(
+            ev,
+            1,
+            name,
+            try ev.arena.print("timeout out of range (0 to {d} ms)", .{SPAWN_TIMEOUT_MS_MAX}),
+        );
     }
     return @intFromFloat(ms * 1e6);
 }
@@ -772,7 +895,12 @@ fn spawn_read_line(ev: *Eval, args: []const Value, _: FuncId) Error![]const Valu
             const line = if (nl > 0 and data[nl - 1] == '\r') data[0 .. nl - 1] else data[0..nl];
             return take_line(ev, ch, line, nl + 1);
         }
-        if (data.len >= SPAWN_LINE_MAX) return take_line(ev, ch, data[0..SPAWN_LINE_MAX], SPAWN_LINE_MAX);
+        if (data.len >= SPAWN_LINE_MAX) return take_line(
+            ev,
+            ch,
+            data[0..SPAWN_LINE_MAX],
+            SPAWN_LINE_MAX,
+        );
         if (!ch.stdout.open) {
             if (data.len > 0) return take_line(ev, ch, data, data.len);
             return lib.ret2(ev, NIL, try str(ev, "closed"));
@@ -1068,14 +1196,19 @@ fn pty_kill(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     return lib.ret1(ev, value.TRUE);
 }
 
-/// The NAME = value pairs of the env option of proc.run and proc.spawn (`name_of_call`). A name is a non-empty string without
-/// "=" or a zero byte; a value is a string or a number.
+/// The NAME = value pairs of the env option of proc.run and proc.spawn (`name_of_call`). A name is
+/// a non-empty string without "=" or a zero byte; a value is a string or a number.
 fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][]const u8 {
     var pairs: std.ArrayList([2][]const u8) = .empty;
     var key = NIL;
     // Each pass takes one key of t: bounded by Child.ENV_MAX.
     while (true) {
-        const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(ev, 1, name_of_call, "env changed during the call");
+        const n = value.table_next(&ev.o, t, key) orelse return lib.arg_error(
+            ev,
+            1,
+            name_of_call,
+            "env changed during the call",
+        );
         if (n.k.kind == .nil) break;
         if (pairs.items.len >= Child.ENV_MAX) return lib.arg_error(
             ev,
@@ -1084,15 +1217,36 @@ fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][
             "env has too many variables",
         );
         key = n.k;
-        if (n.k.kind != .string) return lib.arg_error(ev, 1, name_of_call, "an env name is not a string");
+        if (n.k.kind != .string) return lib.arg_error(
+            ev,
+            1,
+            name_of_call,
+            "an env name is not a string",
+        );
         const name = try ev.arena.dupe(u8, value.as_str(&ev.o, n.k));
         if (name.len == 0 or std.mem.findAny(u8, name, "=\x00") != null) {
-            return lib.arg_error(ev, 1, name_of_call, try ev.arena.print("env name \"{s}\" is empty or holds \"=\" or a zero byte", .{name}));
+            return lib.arg_error(
+                ev,
+                1,
+                name_of_call,
+                try ev.arena.print(
+                    "env name \"{s}\" is empty or holds \"=\" or a zero byte",
+                    .{name},
+                ),
+            );
         }
         var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
         const text = switch (n.v.kind) {
             .string, .int, .float => try ev.arena.dupe(u8, value.basic_tostring(&ev.o, &buf, n.v)),
-            else => return lib.arg_error(ev, 1, name_of_call, try ev.arena.print("env {s} is a {s}, not a string", .{ name, value.type_name(n.v) })),
+            else => return lib.arg_error(
+                ev,
+                1,
+                name_of_call,
+                try ev.arena.print(
+                    "env {s} is a {s}, not a string",
+                    .{ name, value.type_name(n.v) },
+                ),
+            ),
         };
         try pairs.append(ev.arena, .{ name, text });
     }
@@ -1102,7 +1256,10 @@ fn env_extra(ev: *Eval, t: TableId, name_of_call: []const u8) Error![]const [2][
 /// True when `name` is one of the pairs; Windows names ignore case.
 fn env_has(pairs: []const [2][]const u8, name: []const u8) bool {
     for (pairs) |kv| {
-        const same = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(kv[0], name) else std.mem.eql(u8, kv[0], name);
+        const same = if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(
+            kv[0],
+            name,
+        ) else std.mem.eql(u8, kv[0], name);
         if (same) return true;
     }
     return false;
@@ -1124,12 +1281,21 @@ fn sqlite_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     defer statement.finalize();
     const columns = statement.column_count();
     const names = try value.new_table(&ev.o, ev.arena, columns, .none);
-    for (0..columns) |j| try value.raw_set(&ev.o, ev.arena, names, value.int_value(@intCast(j + 1)), try str(ev, statement.column_name(@intCast(j))));
+    for (0..columns) |j| try value.raw_set(
+        &ev.o,
+        ev.arena,
+        names,
+        value.int_value(@intCast(j + 1)),
+        try str(ev, statement.column_name(@intCast(j))),
+    );
     const rows = try value.new_table(&ev.o, ev.arena, 0, .none);
     var count: u32 = 0;
     var bytes: u64 = 0;
     while (statement.step() catch |e| return sqlite_fail(ev, file, e, db.error_message())) {
-        if (count >= SQLITE_ROWS_MAX) return eval.throw_at_caller(ev, "sqlite.read: the result has too many rows");
+        if (count >= SQLITE_ROWS_MAX) return eval.throw_at_caller(
+            ev,
+            "sqlite.read: the result has too many rows",
+        );
         count += 1;
         const row = try value.new_table(&ev.o, ev.arena, columns, .none);
         for (0..columns) |j| {
@@ -1138,14 +1304,25 @@ fn sqlite_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
                 .integer => value.int_value(statement.column_int(index)),
                 .float => value.float_value(statement.column_float(index)),
                 .text, .blob => blk: {
-                    const data = if (statement.column_type(index) == .text) statement.column_text(index) else statement.column_blob(index);
+                    const data = if (statement.column_type(index) == .text) statement.column_text(
+                        index,
+                    ) else statement.column_blob(index);
                     bytes += data.len;
-                    if (bytes > SQLITE_BYTES_MAX) return eval.throw_at_caller(ev, "sqlite.read: the result has too many bytes");
+                    if (bytes > SQLITE_BYTES_MAX) return eval.throw_at_caller(
+                        ev,
+                        "sqlite.read: the result has too many bytes",
+                    );
                     break :blk try str(ev, data);
                 },
                 .null => NIL,
             };
-            if (v.kind != .nil) try value.raw_set(&ev.o, ev.arena, row, value.int_value(@intCast(j + 1)), v);
+            if (v.kind != .nil) try value.raw_set(
+                &ev.o,
+                ev.arena,
+                row,
+                value.int_value(@intCast(j + 1)),
+                v,
+            );
         }
         try value.raw_set(&ev.o, ev.arena, rows, value.int_value(count), value.table_value(row));
     }
@@ -1153,7 +1330,12 @@ fn sqlite_read(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 }
 
 /// nil and "file: SQLite's message (the error name)".
-fn sqlite_fail(ev: *Eval, file: []const u8, e: sqlite.Error, message: []const u8) Error![]const Value {
+fn sqlite_fail(
+    ev: *Eval,
+    file: []const u8,
+    e: sqlite.Error,
+    message: []const u8,
+) Error![]const Value {
     const msg = try ev.arena.print("{s}: {s} ({s})", .{ file, message, @errorName(e) });
     return lib.ret2(ev, NIL, try str(ev, msg));
 }
@@ -1189,8 +1371,16 @@ fn time_clock(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn time_sleep(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const v = lib.arg(args, 0);
     const secs = number(ev, v) orelse return lib.type_error(ev, args, 0, "sleep", "number");
-    if (!(secs >= 0) or secs > 86400) return lib.arg_error(ev, 0, "sleep", "seconds out of range (0 to 86400)");
-    ctx_of(ev).io.sleep(.fromNanoseconds(@intFromFloat(secs * 1e9)), .awake) catch return eval.throw_at_caller(ev, "time.sleep: canceled");
+    if (!(secs >= 0) or secs > 86400) return lib.arg_error(
+        ev,
+        0,
+        "sleep",
+        "seconds out of range (0 to 86400)",
+    );
+    ctx_of(ev).io.sleep(
+        .fromNanoseconds(@intFromFloat(secs * 1e9)),
+        .awake,
+    ) catch return eval.throw_at_caller(ev, "time.sleep: canceled");
     return lib.ret1(ev, NIL);
 }
 
@@ -1210,7 +1400,13 @@ fn sock_connect(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
         }
     }
     if (slot_index == null and c.sockets_len >= SOCKETS_MAX) {
-        return eval.throw_at_caller(ev, try ev.arena.print("sock.connect: {d} connections are open; close one first", .{SOCKETS_MAX}));
+        return eval.throw_at_caller(
+            ev,
+            try ev.arena.print(
+                "sock.connect: {d} connections are open; close one first",
+                .{SOCKETS_MAX},
+            ),
+        );
     }
     const socket = line_socket.connect(path) catch |e| return fail(ev, path, e);
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -1248,8 +1444,18 @@ fn socket_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!
 fn sock_send(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const socket = try socket_arg(ev, args, 0, "send");
     const line = try check_text(ev, args, 1, "send");
-    if (std.mem.findScalar(u8, line, '\n') != null) return lib.arg_error(ev, 1, "send", "the line holds a newline");
-    if (line.len > SOCK_LINE_MAX) return lib.arg_error(ev, 1, "send", try ev.arena.print("the line is over {d} bytes", .{SOCK_LINE_MAX}));
+    if (std.mem.findScalar(u8, line, '\n') != null) return lib.arg_error(
+        ev,
+        1,
+        "send",
+        "the line holds a newline",
+    );
+    if (line.len > SOCK_LINE_MAX) return lib.arg_error(
+        ev,
+        1,
+        "send",
+        try ev.arena.print("the line is over {d} bytes", .{SOCK_LINE_MAX}),
+    );
     const c = ctx_of(ev);
     socket.send(c.gpa, c.io, line) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1266,7 +1472,12 @@ fn sock_recv(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const v = lib.arg(args, 1);
     const ms = number(ev, v) orelse return lib.type_error(ev, args, 1, "recv", "number");
     if (!(ms >= 0) or ms > SOCK_TIMEOUT_MS_MAX) {
-        return lib.arg_error(ev, 1, "recv", try ev.arena.print("timeout out of range (0 to {d} ms)", .{SOCK_TIMEOUT_MS_MAX}));
+        return lib.arg_error(
+            ev,
+            1,
+            "recv",
+            try ev.arena.print("timeout out of range (0 to {d} ms)", .{SOCK_TIMEOUT_MS_MAX}),
+        );
     }
     const c = ctx_of(ev);
     const line = socket.recv(c.gpa, c.io, @intFromFloat(ms)) catch |e| switch (e) {
@@ -1310,7 +1521,11 @@ fn echo_peer(listener: line_socket.Handle) void {
     var len: usize = 0;
     var rounds: u32 = 0;
     // Reads one line, then sends it back twice and closes.
-    while (rounds < 5000 and std.mem.findScalar(u8, buffer[0..len], '\n') == null and len < buffer.len) : (rounds += 1) {
+    while (rounds < 5000 and std.mem.findScalar(
+        u8,
+        buffer[0..len],
+        '\n',
+    ) == null and len < buffer.len) : (rounds += 1) {
         poll_fd[0] = .{ .fd = peer, .events = std.c.POLL.IN, .revents = 0 };
         _ = std.c.poll(&poll_fd, 1, 1);
         const n = std.c.read(peer, buffer[len..].ptr, buffer.len - len);
@@ -1327,12 +1542,19 @@ test "script library: sock sends and receives lines, times out, ends and closes"
     var random: [4]u8 = undefined;
     io.random(&random);
     var path_buffer: [64]u8 = undefined;
-    const path = try std.mem.print(&path_buffer, "/tmp/ysl_{x:0>8}.sock", .{std.mem.readInt(u32, &random, .little)});
+    const path = try std.mem.print(
+        &path_buffer,
+        "/tmp/ysl_{x:0>8}.sock",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     const unix_socket = @import("../loop/unix_socket.zig");
     const listener = try unix_socket.listen(path);
     defer {
         @import("../loop/fd.zig").close(listener);
-        Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug("sock test: remove {s}: {t}", .{ path, err });
+        Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.debug(
+            "sock test: remove {s}: {t}",
+            .{ path, err },
+        );
     }
     const thread = try std.Thread.spawn(.{}, echo_peer, .{listener});
     defer thread.join();
@@ -1359,8 +1581,17 @@ test "script library: sock sends and receives lines, times out, ends and closes"
     defer out.deinit();
     var err: Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &err.writer, .err = &err.writer };
-    const end = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = &ctx });
+    var w: @import("host.zig").WriterHost = .{
+        .text = &out.writer,
+        .console = &err.writer,
+        .err = &err.writer,
+    };
+    const end = try @import("engine.zig").run(
+        gpa,
+        w.host(),
+        source,
+        .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = &ctx },
+    );
     try testing.expectEqualStrings("", err.written());
     try testing.expectEqual(@import("engine.zig").End.done, end);
     try testing.expectEqualStrings("send true\n" ++
@@ -1368,7 +1599,8 @@ test "script library: sock sends and receives lines, times out, ends and closes"
         "two hello\n" ++
         "end nil closed\n" ++
         "newline false t.lua:6: bad argument #2 to 'send' (the line holds a newline)\n" ++
-        "range false t.lua:7: bad argument #2 to 'recv' (timeout out of range (0 to 3600000 ms))\n" ++
+        "range false t.lua:7: bad argument #2 to 'recv' (timeout out of range (0 to 3600000 " ++
+        "ms))\n" ++
         "close true\n" ++
         "closed false t.lua:9: attempt to use a closed connection\n" ++
         "missing nil /tmp/ymir-no-such.sock: NotFound\n", out.written());
@@ -1408,8 +1640,17 @@ test "script library: spawn reads long lines in parts and kills every live group
     defer out.deinit();
     var err: Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    var w: @import("host.zig").WriterHost = .{ .text = &out.writer, .console = &err.writer, .err = &err.writer };
-    const end = try @import("engine.zig").run(gpa, w.host(), source, .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = &ctx });
+    var w: @import("host.zig").WriterHost = .{
+        .text = &out.writer,
+        .console = &err.writer,
+        .err = &err.writer,
+    };
+    const end = try @import("engine.zig").run(
+        gpa,
+        w.host(),
+        source,
+        .{ .chunk = "@t.lua", .setup = setup, .lib_ctx = &ctx },
+    );
     try testing.expectEqualStrings("", err.written());
     try testing.expectEqual(@import("engine.zig").End.done, end);
     var lines = std.mem.splitScalar(u8, out.written(), '\n');

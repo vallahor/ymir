@@ -1,10 +1,10 @@
 //! Metatables and metamethods (Lua 5.4 manual §2.4). A table's metatable is its `mt`; every
 //! string shares `Eval.string_mt` ({__index = string}); other types have none. The engine's own
-//! metatables (JSON arrays and objects, text-like tables) stay tags (`Table.meta`): getmetatable gives what the VM gives for them (meta_of_tag) and
-//! setmetatable replaces the tag. Each check here runs only after the raw operation found nil or
-//! failed, so a table without a metatable costs nothing more.
-//! __gc and __mode are accepted and never run: the run allocator frees nothing before the run
-//! ends, so no value is collected (a finalizer never runs; a weak table keeps its entries).
+//! metatables (JSON arrays and objects, text-like tables) stay tags (`Table.meta`): getmetatable
+//! gives what the VM gives for them (meta_of_tag) and setmetatable replaces the tag. Each check
+//! here runs only after the raw operation found nil or failed, so a table without a metatable costs
+//! nothing more. __gc and __mode are accepted and never run: the run allocator frees nothing before
+//! the run ends, so no value is collected (a finalizer never runs; a weak table keeps its entries).
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
@@ -137,7 +137,12 @@ pub fn mm_call(ev: *Eval, h: Value, args: []const Value) Error![]const Value {
     const copy = try eval.vals_push(ev, args.len);
     @memcpy(copy, args);
     const t = try call_target(ev, h, copy) orelse
-        return eval.rt_errorf(ev, eval.current_line(ev), "attempt to call a {s} value", .{value.type_name(h)});
+        return eval.rt_errorf(
+            ev,
+            eval.current_line(ev),
+            "attempt to call a {s} value",
+            .{value.type_name(h)},
+        );
     assert(t.args.len >= args.len);
     ev.lua_call = true;
     return eval.call_function(ev, t.f, t.args);
@@ -193,7 +198,11 @@ pub fn newindex_meta(ev: *Eval, t: Value, k: Value, v: Value, site: ?Site) Error
             }
             if (h.kind == .nil) {
                 if (k.kind == .nil) return eval.rt_error(ev, line, "table index is nil");
-                if (k.kind == .float and std.math.isNan(k.u.f)) return eval.rt_error(ev, line, "table index is NaN");
+                if (k.kind == .float and std.math.isNan(k.u.f)) return eval.rt_error(
+                    ev,
+                    line,
+                    "table index is NaN",
+                );
                 return value.raw_set(&ev.o, ev.arena, cur.u.t, k, v);
             }
         } else {
@@ -201,9 +210,21 @@ pub fn newindex_meta(ev: *Eval, t: Value, k: Value, v: Value, site: ?Site) Error
             if (h.kind == .nil) {
                 if (site != null and i == 0) {
                     const info = try eval.var_info(ev, site.?.a);
-                    return @import("origin.zig").type_errorf(ev, line, site.?.a, cur, "attempt to index a {s} value{s}", .{ value.type_name(cur), info });
+                    return @import("origin.zig").type_errorf(
+                        ev,
+                        line,
+                        site.?.a,
+                        cur,
+                        "attempt to index a {s} value{s}",
+                        .{ value.type_name(cur), info },
+                    );
                 }
-                return eval.rt_errorf(ev, line, "attempt to index a {s} value", .{value.type_name(cur)});
+                return eval.rt_errorf(
+                    ev,
+                    line,
+                    "attempt to index a {s} value",
+                    .{value.type_name(cur)},
+                );
             }
         }
         if (h.kind == .function) {
@@ -243,7 +264,10 @@ fn text_of(ev: *Eval, t: TableId) Error!Value {
 /// tostring of the engine's tagged tables, as a string value: a text-tagged table gives its text.
 pub fn tostring_value(ev: *Eval, v: Value) Error!Value {
     if (v.kind == .string) return v;
-    if (v.kind == .table and ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return text_of(ev, v.u.t);
+    if (v.kind == .table and ev.o.tables.items(.meta)[@backingInt(v.u.t)] == .text) return text_of(
+        ev,
+        v.u.t,
+    );
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     return value.str_copy(&ev.o, ev.arena, value.basic_tostring(&ev.o, &buf, v));
 }
@@ -314,7 +338,13 @@ pub fn lib_setmetatable(ev: *Eval, args: []const Value, f: FuncId) Error![]const
     _ = f;
     const t = try lib.check_table(ev, args, 0, "setmetatable");
     const m = lib.arg(args, 1);
-    if (m.kind != .nil and m.kind != .table) return lib.type_error(ev, args, 1, "setmetatable", "nil or table");
+    if (m.kind != .nil and m.kind != .table) return lib.type_error(
+        ev,
+        args,
+        1,
+        "setmetatable",
+        "nil or table",
+    );
     const ti = @backingInt(t);
     const mt = table_mt(ev, t);
     if (mt != .none) {
@@ -355,7 +385,9 @@ pub fn string_metatable(ev: *Eval, string_lib: TableId) Error!void {
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", value.table_value(string_lib));
     ev.string_mt = mt;
-    ev.string_index = @intCast(value.hash_find(&ev.o, mt, try value.str_copy(&ev.o, ev.arena, "__index")).?);
+    ev.string_index = @intCast(
+        value.hash_find(&ev.o, mt, try value.str_copy(&ev.o, ev.arena, "__index")).?,
+    );
     assert(string_mt_index(ev).kind == .table);
 }
 

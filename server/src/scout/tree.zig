@@ -28,9 +28,18 @@ pub const Tree = struct {
         /// What `path` is; null when it does not exist, is a link or is something else.
         kind: *const fn (context: *anyopaque, path: []const u8) ?Kind,
         /// The files and folders in folder `path`, in any order; links and others left out.
-        list: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const Entry,
+        list: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+        ) Allocator.Error![]const Entry,
         /// The bytes of file `path`, at most `bytes_max`.
-        read: *const fn (context: *anyopaque, arena: Allocator, path: []const u8, bytes_max: u32) Allocator.Error!Read,
+        read: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+            bytes_max: u32,
+        ) Allocator.Error!Read,
     };
 
     pub fn kind(tree: Tree, path: []const u8) ?Kind {
@@ -41,7 +50,12 @@ pub const Tree = struct {
         return tree.vtable.list(tree.context, arena, path);
     }
 
-    pub fn read(tree: Tree, arena: Allocator, path: []const u8, bytes_max: u32) Allocator.Error!Read {
+    pub fn read(
+        tree: Tree,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Read {
         return tree.vtable.read(tree.context, arena, path, bytes_max);
     }
 };
@@ -59,7 +73,11 @@ pub const DiskTree = struct {
 
     fn kind(context: *anyopaque, path: []const u8) ?Kind {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const stat = disk.root.statFile(disk.io, path, .{ .follow_symlinks = false }) catch return null;
+        const stat = disk.root.statFile(
+            disk.io,
+            path,
+            .{ .follow_symlinks = false },
+        ) catch return null;
         return switch (stat.kind) {
             .file => .file,
             .directory => .directory,
@@ -70,7 +88,11 @@ pub const DiskTree = struct {
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const Entry {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
         var out: std.ArrayList(Entry) = .empty;
-        var dir = disk.root.openDir(disk.io, path, .{ .iterate = true, .follow_symlinks = false }) catch return out.items;
+        var dir = disk.root.openDir(
+            disk.io,
+            path,
+            .{ .iterate = true, .follow_symlinks = false },
+        ) catch return out.items;
         defer dir.close(disk.io);
         var it = dir.iterate();
         while (it.next(disk.io) catch |err| list_end(err)) |entry| {
@@ -84,9 +106,19 @@ pub const DiskTree = struct {
         return out.items;
     }
 
-    fn read(context: *anyopaque, arena: Allocator, path: []const u8, bytes_max: u32) Allocator.Error!Read {
+    fn read(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        bytes_max: u32,
+    ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const data = disk.root.readFileAlloc(disk.io, path, arena, .limited(@as(usize, bytes_max) + 1)) catch |e| switch (e) {
+        const data = disk.root.readFileAlloc(
+            disk.io,
+            path,
+            arena,
+            .limited(@as(usize, bytes_max) + 1),
+        ) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return .{ .too_big = true },
             else => return .{ .missing = true },

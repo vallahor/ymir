@@ -582,14 +582,24 @@ fn outline(
     var kinds: KindMemo = .{};
     var match: ts.QueryMatch = undefined;
     var matches: u32 = 0;
-    while (matches < MATCHES_MAX and ts.ts_query_cursor_next_match(cursor, &match)) : (matches += 1) {
+    while (matches < MATCHES_MAX and ts.ts_query_cursor_next_match(
+        cursor,
+        &match,
+    )) : (matches += 1) {
         if (!predicates_pass(query, match, data)) continue;
         const captures = match.captures[0..@min(match.capture_count, CAPTURES_MAX)];
         var item_count: u32 = 0;
         for (captures) |capture| item_count += @intFromBool(parsed.role(capture.index) == .item);
         for (captures, 0..) |capture, at| {
             if (parsed.role(capture.index) != .item) continue;
-            if (try item_of(arena, &kinds, captures, parsed, at, item_count)) |item| try items.append(arena, item);
+            if (try item_of(
+                arena,
+                &kinds,
+                captures,
+                parsed,
+                at,
+                item_count,
+            )) |item| try items.append(arena, item);
         }
     }
     std.mem.sort(Item, items.items, {}, Item.before);
@@ -598,7 +608,8 @@ fn outline(
     for (items.items, 0..) |item, index| {
         if (index > 0) {
             const last = items.items[kept - 1];
-            if (last.start == item.start and last.end == item.end and last.name_start == item.name_start) continue;
+            if (last.start == item.start and last.end == item.end and
+                last.name_start == item.name_start) continue;
         }
         items.items[kept] = item;
         kept += 1;
@@ -608,7 +619,14 @@ fn outline(
 
 /// The item of capture `at` with the names it owns (each name goes to its smallest holding item
 /// of the match); null: it owns no name.
-fn item_of(arena: Allocator, kinds: *KindMemo, captures: []const ts.QueryCapture, parsed: Parsed, at: usize, item_count: u32) Allocator.Error!?Item {
+fn item_of(
+    arena: Allocator,
+    kinds: *KindMemo,
+    captures: []const ts.QueryCapture,
+    parsed: Parsed,
+    at: usize,
+    item_count: u32,
+) Allocator.Error!?Item {
     var name_start: u32 = std.math.maxInt(u32);
     var name_end: u32 = 0;
     for (captures) |name| {
@@ -635,7 +653,9 @@ fn item_of(arena: Allocator, kinds: *KindMemo, captures: []const ts.QueryCapture
     // The item holds its names: a narrow @item (one identifier) climbs to its declaration.
     var node = captures[at].node;
     var climbs: u32 = 0;
-    while (climbs < CLIMB_MAX and (ts.ts_node_start_byte(node) > name_start or ts.ts_node_end_byte(node) < name_end)) : (climbs += 1) {
+    while (climbs < CLIMB_MAX and (ts.ts_node_start_byte(node) > name_start or ts.ts_node_end_byte(
+        node,
+    ) < name_end)) : (climbs += 1) {
         const parent = ts.ts_node_parent(node);
         if (ts.ts_node_is_null(parent)) break;
         node = parent;
@@ -644,7 +664,9 @@ fn item_of(arena: Allocator, kinds: *KindMemo, captures: []const ts.QueryCapture
     const start_point = ts.ts_node_start_point(node);
     const end_point = ts.ts_node_end_point(node);
     // A node that ends with its line end (a Markdown section) ends on the line before.
-    const last_row = if (end_point.column == 0 and end_point.row > start_point.row) end_point.row - 1 else end_point.row;
+    const last_row =
+        if (end_point.column == 0 and
+        end_point.row > start_point.row) end_point.row - 1 else end_point.row;
     return .{
         .start = ts.ts_node_start_byte(node),
         .end = ts.ts_node_end_byte(node),
@@ -672,7 +694,8 @@ fn doc_row(node: ts.Node) u32 {
         if (std.mem.find(u8, ts.kind(previous), "comment") == null) break;
         if (ts.ts_node_end_point(previous).row + 1 < row) break;
         const before = ts.ts_node_prev_sibling(previous);
-        if (!ts.ts_node_is_null(before) and ts.ts_node_end_point(before).row == ts.ts_node_start_point(previous).row) break;
+        if (!ts.ts_node_is_null(before) and
+            ts.ts_node_end_point(before).row == ts.ts_node_start_point(previous).row) break;
         row = ts.ts_node_start_point(previous).row;
         current = previous;
     }
@@ -685,8 +708,16 @@ fn declaration_of(node: ts.Node) ts.Node {
     var climbs: u32 = 0;
     while (climbs < CLIMB_MAX) : (climbs += 1) {
         const node_type = ts.kind(current);
-        if (std.mem.eql(u8, node_type, "field") or std.mem.find(u8, node_type, "declaration") != null or
-            std.mem.find(u8, node_type, "declarator") != null or std.mem.endsWith(u8, node_type, "_spec")) return current;
+        if (std.mem.eql(u8, node_type, "field") or std.mem.find(
+            u8,
+            node_type,
+            "declaration",
+        ) != null or
+            std.mem.find(u8, node_type, "declarator") != null or std.mem.endsWith(
+            u8,
+            node_type,
+            "_spec",
+        )) return current;
         const parent = ts.ts_node_parent(current);
         if (ts.ts_node_is_null(parent)) return node;
         current = parent;
@@ -706,7 +737,14 @@ fn kind_of(arena: Allocator, kinds: *KindMemo, declaration: ts.Node) Allocator.E
         if (std.mem.startsWith(u8, ts.kind(child), "builtin_")) continue;
         const child_kind = try kinds.of(arena, child);
         switch (child_kind) {
-            .@"struct", .@"enum", .@"union", .class, .interface, .type, .function => return child_kind,
+            .@"struct",
+            .@"enum",
+            .@"union",
+            .class,
+            .interface,
+            .type,
+            .function,
+            => return child_kind,
             else => {},
         }
     }
@@ -722,7 +760,9 @@ const KindMemo = struct {
     fn of(memo: *KindMemo, arena: Allocator, node: ts.Node) Allocator.Error!DefKind {
         const name = ts.ts_node_type(node);
         const entry = try memo.map.getOrPut(arena, @intFromPtr(name));
-        if (!entry.found_existing) entry.value_ptr.* = grammars.kind_of_node_type(std.mem.span(name));
+        if (!entry.found_existing) entry.value_ptr.* = grammars.kind_of_node_type(
+            std.mem.span(name),
+        );
         return entry.value_ptr.*;
     }
 };
@@ -753,13 +793,18 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
         const local = inside_body and (kind == .constant or kind == .variable);
         const dropped = if (parent) |p| !p.kept else false;
         if (local or dropped) {
-            stack.appendBounded(.{ .start = item.start, .end = item.end, .kept = false, .kind = kind }) catch continue;
+            stack.appendBounded(
+                .{ .start = item.start, .end = item.end, .kept = false, .kind = kind },
+            ) catch continue;
             continue;
         }
         if (parent) |p| {
-            if (kind == .function and p.kind != .function and p.kind != .method and p.kind != .module and p.kind != .section) kind = .method;
+            if (kind == .function and p.kind != .function and p.kind != .method and
+                p.kind != .module and p.kind != .section) kind = .method;
         }
-        stack.appendBounded(.{ .start = item.start, .end = item.end, .kept = true, .kind = kind }) catch continue;
+        stack.appendBounded(
+            .{ .start = item.start, .end = item.end, .kept = true, .kind = kind },
+        ) catch continue;
         out.appendAssumeCapacity(.{
             .name = try squash(arena, data[item.name_start..item.name_end]),
             .kind = kind,
@@ -842,7 +887,14 @@ fn capture_text(match: ts.QueryMatch, id: u32, data: []const u8) ?[]const u8 {
 }
 
 /// One walk of the tree for at most `NAMES_MAX` names: `out[k]` gets the uses of `names[k]`.
-fn walk_refs(arena: Allocator, parsed: Parsed, items: []const Item, data: []const u8, names: []const []const u8, out: [][]const Ref) Allocator.Error!void {
+fn walk_refs(
+    arena: Allocator,
+    parsed: Parsed,
+    items: []const Item,
+    data: []const u8,
+    names: []const []const u8,
+    out: [][]const Ref,
+) Allocator.Error!void {
     assert(names.len == out.len and names.len <= NAMES_MAX);
     var words_buffer: [NAMES_MAX][]const u8 = undefined;
     var lists_buffer: [NAMES_MAX]std.ArrayList(Ref) = undefined;
@@ -865,7 +917,11 @@ fn walk_refs(arena: Allocator, parsed: Parsed, items: []const Item, data: []cons
             for (words, lists) |word, *list| {
                 if (word.len > 0) try comment_refs(arena, list, node, data, word);
             }
-        } else if (std.mem.find(u8, node_type, "string") != null or std.mem.eql(u8, node_type, "heredoc_body")) {
+        } else if (std.mem.find(u8, node_type, "string") != null or std.mem.eql(
+            u8,
+            node_type,
+            "heredoc_body",
+        )) {
             descend = false;
         } else if (ts.ts_node_child_count(node) == 0) {
             descend = false;
@@ -903,13 +959,23 @@ fn is_callee(node: ts.Node, data: []const u8) bool {
         current = ts.ts_node_parent(current);
         if (ts.ts_node_is_null(current)) return false;
         const node_type = ts.kind(current);
-        if (std.mem.find(u8, node_type, "call") != null or std.mem.find(u8, node_type, "invocation") != null) return true;
+        if (std.mem.find(u8, node_type, "call") != null or std.mem.find(
+            u8,
+            node_type,
+            "invocation",
+        ) != null) return true;
     }
     return false;
 }
 
 /// The lines of a comment that hold `word` as a whole word.
-fn comment_refs(arena: Allocator, out: *std.ArrayList(Ref), node: ts.Node, data: []const u8, word: []const u8) Allocator.Error!void {
+fn comment_refs(
+    arena: Allocator,
+    out: *std.ArrayList(Ref),
+    node: ts.Node,
+    data: []const u8,
+    word: []const u8,
+) Allocator.Error!void {
     const comment = ts.text(node, data);
     var row = ts.ts_node_start_point(node).row;
     var from: usize = 0;
@@ -932,7 +998,12 @@ fn is_word_byte(byte: u8) bool {
 
 /// One reference per line: a later use on the same line keeps the strongest kind (a call, then
 /// a reference, then a comment).
-fn add_ref(arena: Allocator, out: *std.ArrayList(Ref), line: u32, kind: RefKind) Allocator.Error!void {
+fn add_ref(
+    arena: Allocator,
+    out: *std.ArrayList(Ref),
+    line: u32,
+    kind: RefKind,
+) Allocator.Error!void {
     if (out.items.len > 0) {
         const last = &out.items[out.items.len - 1];
         if (last.line == line) {

@@ -1,6 +1,6 @@
 //! The parsers of the test runners' own output: cargo test, go test, pytest, zig test and the Odin
-//! test runner (core:testing, and the FAIL / ok / cached lines of a runner script like test.sh). Each
-//! reads the plain output, with no special output mode, into a test_report.Report.
+//! test runner (core:testing, and the FAIL / ok / cached lines of a runner script like test.sh).
+//! Each reads the plain output, with no special output mode, into a test_report.Report.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -176,7 +176,16 @@ const Out = struct {
         if (starts(t, "--> ") and out.error_message.len > 0) {
             const loc = loc_of(t[4..]);
             if (!loc.ok) return false;
-            try out.add(arena, .{ .name = "build", .path = loc.path, .line = loc.line, .message = out.error_message, .log_excerpt = s });
+            try out.add(
+                arena,
+                .{
+                    .name = "build",
+                    .path = loc.path,
+                    .line = loc.line,
+                    .message = out.error_message,
+                    .log_excerpt = s,
+                },
+            );
             out.error_message = "";
             return true;
         }
@@ -184,7 +193,16 @@ const Out = struct {
         switch (d.severity) {
             .warning, .note => return false,
             .@"error", .issue => {
-                try out.add(arena, .{ .name = "build", .path = d.path, .line = d.line, .message = d.message, .log_excerpt = s });
+                try out.add(
+                    arena,
+                    .{
+                        .name = "build",
+                        .path = d.path,
+                        .line = d.line,
+                        .message = d.message,
+                        .log_excerpt = s,
+                    },
+                );
                 return true;
             },
         }
@@ -214,7 +232,10 @@ pub fn parse_cargo(arena: Allocator, text: []const u8) Allocator.Error!Report {
             continue;
         }
         if (starts(s, "test ") and ends(s, " ... FAILED")) {
-            if (failed.items.len < ITEMS_MAX) try failed.append(arena, s["test ".len .. s.len - " ... FAILED".len]);
+            if (failed.items.len < ITEMS_MAX) try failed.append(
+                arena,
+                s["test ".len .. s.len - " ... FAILED".len],
+            );
             continue;
         }
         if (starts(s, "test ") and ends(s, " ... ignored")) {
@@ -329,7 +350,10 @@ pub fn parse_gotest(arena: Allocator, text: []const u8) Allocator.Error!Report {
         // A parent test fails with its subtest: the subtest is the failure.
         var parent = false;
         for (tests.items.items) |q| {
-            if (q.failed and q.name.len > p.name.len and starts(q.name, p.name) and q.name[p.name.len] == '/') parent = true;
+            if (q.failed and q.name.len > p.name.len and starts(
+                q.name,
+                p.name,
+            ) and q.name[p.name.len] == '/') parent = true;
         }
         if (!parent) try out.add(arena, p.failure());
     }
@@ -349,7 +373,10 @@ pub fn parse_pytest(arena: Allocator, text: []const u8) Allocator.Error!Report {
     var lines: Lines = .{ .text = text };
     while (lines.next()) |s| {
         const lead = leading_int(s);
-        if (lead.len > 0 and (starts(s[lead.len..], " failed") or starts(s[lead.len..], " passed"))) {
+        if (lead.len > 0 and (starts(s[lead.len..], " failed") or starts(
+            s[lead.len..],
+            " passed",
+        ))) {
             // -q: "3 failed, 1 passed in 0.01s" without the = bar.
             pytest_counts(&r, s);
             continue;
@@ -376,7 +403,13 @@ pub fn parse_pytest(arena: Allocator, text: []const u8) Allocator.Error!Report {
             const message = if (dash) |d| rest[d + 3 ..] else "";
             const colons = std.mem.find(u8, id, "::");
             const path = if (colons) |c| id[0..c] else id;
-            const joined = try std.mem.replaceOwned(u8, arena, if (colons) |c| id[c + 2 ..] else "", "::", ".");
+            const joined = try std.mem.replaceOwned(
+                u8,
+                arena,
+                if (colons) |c| id[c + 2 ..] else "",
+                "::",
+                ".",
+            );
             const name = if (joined.len == 0) path else joined;
             const p = &tests.items.items[try tests.get(arena, name)];
             if (p.message.len == 0) p.message = message;
@@ -393,7 +426,9 @@ pub fn parse_pytest(arena: Allocator, text: []const u8) Allocator.Error!Report {
         if (std.mem.find(u8, s, ".py:")) |c| {
             if (c > 0 and !starts(s, " ")) {
                 const k = std.mem.find(u8, s, ": ");
-                if (loc_of(if (k) |at| s[0..at] else s).ok and locations.items.len < ITEMS_MAX) try locations.append(arena, s);
+                if (loc_of(
+                    if (k) |at| s[0..at] else s,
+                ).ok and locations.items.len < ITEMS_MAX) try locations.append(arena, s);
             }
         }
     }
@@ -404,7 +439,12 @@ pub fn parse_pytest(arena: Allocator, text: []const u8) Allocator.Error!Report {
 
 /// The end of a block: the deepest location first (where it raised, then its callers up to the
 /// test) gives the test's place, and all of them join its excerpt.
-fn pytest_close(arena: Allocator, tests: *Tests, current: ?usize, locations: *std.ArrayList([]const u8)) Allocator.Error!void {
+fn pytest_close(
+    arena: Allocator,
+    tests: *Tests,
+    current: ?usize,
+    locations: *std.ArrayList([]const u8),
+) Allocator.Error!void {
     defer locations.clearRetainingCapacity();
     const index = current orelse return;
     const p = &tests.items.items[index];
@@ -462,7 +502,9 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
                     f.path = frame.path;
                     f.line = frame.line;
                 }
-                if (!std_frame(frame.path) and frames.items.len < test_report.FRAMES_MAX) try frames.append(arena, frame);
+                if (!std_frame(
+                    frame.path,
+                ) and frames.items.len < test_report.FRAMES_MAX) try frames.append(arena, frame);
                 f.frames = frames.items;
             } else if (!framed and t.len > 0 and message.items.len < ZIG_MESSAGE_MAX) {
                 if (message.items.len > 0) try message.append(arena, ' ');
@@ -496,7 +538,16 @@ pub fn parse_zig(arena: Allocator, text: []const u8) Allocator.Error!Report {
         }
         const d = test_report.parse_line(s) orelse continue;
         if (d.severity != .@"error" or failures.items.len >= ITEMS_MAX) continue;
-        try failures.append(arena, .{ .name = "build", .path = d.path, .line = d.line, .message = d.message, .log_excerpt = s });
+        try failures.append(
+            arena,
+            .{
+                .name = "build",
+                .path = d.path,
+                .line = d.line,
+                .message = d.message,
+                .log_excerpt = s,
+            },
+        );
     }
     // A failure with frames and no source frame of a test keeps its innermost frame's place.
     for (failures.items) |*f| {
@@ -537,7 +588,10 @@ fn zig_frame(t: []const u8) ?Frame {
 
 /// A frame of Zig's own library (std, compiler_rt, the test runner).
 fn std_frame(path: []const u8) bool {
-    return has(path, "/lib/std/") or has(path, "/lib/compiler") or has(path, "\\lib\\std\\") or has(path, "\\lib\\compiler");
+    return has(path, "/lib/std/") or has(path, "/lib/compiler") or has(path, "\\lib\\std\\") or has(
+        path,
+        "\\lib\\compiler",
+    );
 }
 
 const ZigCounts = struct { passed: u32 = 0, failed: u32 = 0, skipped: u32 = 0 };
@@ -604,7 +658,12 @@ const Package = struct {
     tail: std.ArrayList([]const u8) = .empty,
 };
 
-const LogLocation = struct { file: []const u8 = "", line: u32 = 0, procname: []const u8 = "", ok: bool = false };
+const LogLocation = struct {
+    file: []const u8 = "",
+    line: u32 = 0,
+    procname: []const u8 = "",
+    ok: bool = false,
+};
 
 /// "file.odin:14:proc()": the file, the line and the proc.
 fn parse_loc(s: []const u8) LogLocation {
@@ -614,7 +673,12 @@ fn parse_loc(s: []const u8) LogLocation {
     const n = int_of(rest[0..b]) orelse return .{};
     var procname = rest[b + 1 ..];
     if (ends(procname, "()")) procname = procname[0 .. procname.len - 2];
-    return .{ .file = s[0..a], .line = std.math.cast(u32, n) orelse 0, .procname = procname, .ok = true };
+    return .{
+        .file = s[0..a],
+        .line = std.math.cast(u32, n) orelse 0,
+        .procname = procname,
+        .ok = true,
+    };
 }
 
 /// "[ERROR] --- [date] [file:line:proc()] message": the location (file "" when the line has
@@ -630,7 +694,11 @@ fn log_line(s: []const u8) ?Entry {
         // rest starts with "[", so "] " is not at 0
         assert(e >= 1);
         const loc = parse_loc(rest[1..e]);
-        if (loc.ok and has(loc.file, ".")) entry.file, entry.line, entry.procname = .{ loc.file, loc.line, loc.procname };
+        if (loc.ok and has(loc.file, ".")) entry.file, entry.line, entry.procname = .{
+            loc.file,
+            loc.line,
+            loc.procname,
+        };
         rest = rest[e + 2 ..];
     }
     entry.message = rest;
@@ -728,7 +796,10 @@ pub fn parse_odin(arena: Allocator, text: []const u8) Allocator.Error!Report {
             } else {
                 r.ok_uncounted +|= 1;
                 const words = try fields(arena, rest);
-                if (words.len > 0 and uncounted.items.len < ITEMS_MAX) try uncounted.append(arena, words[0]);
+                if (words.len > 0 and uncounted.items.len < ITEMS_MAX) try uncounted.append(
+                    arena,
+                    words[0],
+                );
             }
             current = null;
             continue;
@@ -751,7 +822,10 @@ pub fn parse_odin(arena: Allocator, text: []const u8) Allocator.Error!Report {
         if (p.tail.items.len < TAIL_LINES_MAX) try p.tail.append(arena, s);
         if (starts(s, test_report.NO_MATCH)) {
             // A name filter that matched no test.
-            if (p.builds.items.len < ITEMS_MAX) try p.builds.append(arena, .{ .name = test_report.NO_MATCH, .pkg = p.name, .message = s, .log_excerpt = s });
+            if (p.builds.items.len < ITEMS_MAX) try p.builds.append(
+                arena,
+                .{ .name = test_report.NO_MATCH, .pkg = p.name, .message = s, .log_excerpt = s },
+            );
             continue;
         }
         if (log_line(s)) |found| {
@@ -777,10 +851,17 @@ pub fn parse_odin(arena: Allocator, text: []const u8) Allocator.Error!Report {
         const t = std.mem.trimStart(u8, s, WHITESPACE);
         if (starts(t, "+++ ") and memory_test.len > 0) {
             const bad_free = starts(t, "+++ bad free");
-            var leak: Leak = .{ .name = memory_test, .pkg = p.name, .kind = if (bad_free) .@"bad free" else .leak };
+            var leak: Leak = .{
+                .name = memory_test,
+                .pkg = p.name,
+                .kind = if (bad_free) .@"bad free" else .leak,
+            };
             if (!bad_free) {
                 const words = try fields(arena, t[4..]);
-                if (words.len > 1) leak.bytes = std.math.cast(u64, int_of(std.mem.trimEnd(u8, words[1], "BKMGi")) orelse 0) orelse 0;
+                if (words.len > 1) leak.bytes = std.math.cast(
+                    u64,
+                    int_of(std.mem.trimEnd(u8, words[1], "BKMGi")) orelse 0,
+                ) orelse 0;
             }
             if (std.mem.findScalarLast(u8, t, '[')) |o| {
                 if (ends(t, "]")) {
@@ -801,13 +882,26 @@ pub fn parse_odin(arena: Allocator, text: []const u8) Allocator.Error!Report {
         if (in_summary and starts(s, " - ")) {
             const body = s[3..];
             var item: [2][]const u8 = .{ body, "" };
-            if (std.mem.findScalar(u8, body, '\t')) |tab| item = .{ trim(body[0..tab]), trim(body[tab + 1 ..]) };
+            if (std.mem.findScalar(u8, body, '\t')) |tab| item = .{
+                trim(body[0..tab]),
+                trim(body[tab + 1 ..]),
+            };
             if (p.summary.items.len < ITEMS_MAX) try p.summary.append(arena, item);
             continue;
         }
         if (test_report.parse_line(s)) |d| {
             if (d.severity == .@"error" and p.builds.items.len < ITEMS_MAX) {
-                try p.builds.append(arena, .{ .name = "build", .pkg = p.name, .path = d.path, .line = d.line, .message = d.message, .log_excerpt = s });
+                try p.builds.append(
+                    arena,
+                    .{
+                        .name = "build",
+                        .pkg = p.name,
+                        .path = d.path,
+                        .line = d.line,
+                        .message = d.message,
+                        .log_excerpt = s,
+                    },
+                );
             }
         }
     }
@@ -823,7 +917,12 @@ pub fn parse_odin(arena: Allocator, text: []const u8) Allocator.Error!Report {
 /// The failures of one package: its summary's tests with their first error's place and the
 /// other errors in the message, the tests still running at a timeout, its build errors, and
 /// one failure with the log's end when it failed with nothing known.
-fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: []Leak) Allocator.Error!void {
+fn odin_package_failures(
+    arena: Allocator,
+    out: *Out,
+    p: *const Package,
+    leaks: []Leak,
+) Allocator.Error!void {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (p.summary.items) |x| {
         var f: Failure = .{ .name = x[0], .pkg = p.name, .message = x[1] };
@@ -836,12 +935,20 @@ fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: 
         var crashed = false;
         for (p.entries.items) |e| {
             // A crash's FATAL line has no proc name.
-            const mine = std.mem.eql(u8, e.procname, short) or has(e.message, x[0]) or std.mem.eql(u8, e.message, x[1]);
+            const mine = std.mem.eql(u8, e.procname, short) or has(e.message, x[0]) or std.mem.eql(
+                u8,
+                e.message,
+                x[1],
+            );
             if (mine and starts(e.raw, "[FATAL]")) crashed = true;
             // The summary has the test's last error; its first one (in the test's own proc) is
             // the first frame.
             const own = std.mem.eql(u8, e.procname, short);
-            if (e.file.len > 0 and !std.mem.eql(u8, e.file, "runner.odin") and !first and (own or (f.path.len == 0 and std.mem.eql(u8, e.message, x[1])))) {
+            if (e.file.len > 0 and !std.mem.eql(
+                u8,
+                e.file,
+                "runner.odin",
+            ) and !first and (own or (f.path.len == 0 and std.mem.eql(u8, e.message, x[1])))) {
                 f.path, f.line = .{ e.file, e.line };
                 first = own;
                 if (first) f.message = e.message;
@@ -852,7 +959,10 @@ fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: 
             if (!std.mem.eql(u8, l.name, x[0])) continue;
             l.after_crash = crashed;
             if (f.path.len == 0) f.path, f.line = .{ l.path, l.line };
-            try excerpt.add(arena, try arena.print("{s} {s}:{d}", .{ @tagName(l.kind), l.path, l.line }));
+            try excerpt.add(
+                arena,
+                try arena.print("{s} {s}:{d}", .{ @tagName(l.kind), l.path, l.line }),
+            );
         }
         f.log_excerpt = excerpt.text();
         // The test's other errors join its message: a projection of name, line and message
@@ -864,7 +974,14 @@ fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: 
     for (p.running) |name| {
         if (seen.contains(name)) continue;
         try seen.put(arena, name, {});
-        try out.add(arena, .{ .name = name, .pkg = p.name, .message = if (p.timeout.len > 0) p.timeout else "timeout" });
+        try out.add(
+            arena,
+            .{
+                .name = name,
+                .pkg = p.name,
+                .message = if (p.timeout.len > 0) p.timeout else "timeout",
+            },
+        );
     }
     for (p.builds.items) |b| {
         var build = b;
@@ -881,7 +998,12 @@ fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: 
             }
         }
         const tail = p.tail.items[p.tail.items.len -| TAIL_SHOWN..];
-        var f: Failure = .{ .name = p.name, .pkg = p.name, .message = message, .log_excerpt = try std.mem.join(arena, "\n", tail) };
+        var f: Failure = .{
+            .name = p.name,
+            .pkg = p.name,
+            .message = message,
+            .log_excerpt = try std.mem.join(arena, "\n", tail),
+        };
         for (p.entries.items) |e| {
             if (e.file.len > 0 and !std.mem.eql(u8, e.file, "runner.odin")) {
                 f.path, f.line = .{ e.file, e.line };
@@ -893,7 +1015,12 @@ fn odin_package_failures(arena: Allocator, out: *Out, p: *const Package, leaks: 
 }
 
 /// The message of a test with its other [ERROR] lines: "msg (+N more errors: line 9: m; …)".
-fn other_errors(arena: Allocator, f: Failure, short: []const u8, entries: []const Entry) Allocator.Error![]const u8 {
+fn other_errors(
+    arena: Allocator,
+    f: Failure,
+    short: []const u8,
+    entries: []const Entry,
+) Allocator.Error![]const u8 {
     var extra: std.ArrayList(u8) = .empty;
     var n: u32 = 0;
     for (entries) |e| {
@@ -911,7 +1038,10 @@ fn other_errors(arena: Allocator, f: Failure, short: []const u8, entries: []cons
     }
     if (n > MORE_SHOWN) try extra.print(arena, "; {d} more", .{n - MORE_SHOWN});
     if (n == 0) return f.message;
-    return arena.print("{s} (+{d} more error{s}: {s})", .{ f.message, n, if (n == 1) "" else "s", extra.items });
+    return arena.print(
+        "{s} (+{d} more error{s}: {s})",
+        .{ f.message, n, if (n == 1) "" else "s", extra.items },
+    );
 }
 
 const testing = std.testing;
@@ -924,22 +1054,32 @@ fn find(r: Report, name: []const u8) ?Failure {
 }
 
 const ODIN_FAIL = "FAIL zz_parse_probe (1s)\n" ++
-    "[INFO ] --- [2026-11-10 22:25:08] Starting test runner with 8 threads. Set with -define:ODIN_TEST_THREADS=n.\n" ++
-    "[ERROR] --- [2026-11-10 22:25:08] [runner.odin:191:run_test_task()] Memory failure in `zz_parse_probe.test_bad_free` with 0 leaks and 1 bad free.\n" ++
-    "[ERROR] --- [2026-11-10 22:25:08] [probe_test.odin:14:test_expect_fails()] expected 1 + 1 to be 3, got 2\n" ++
-    "[ERROR] --- [2026-11-10 22:25:08] [runner.odin:191:run_test_task()] Memory failure in `zz_parse_probe.test_leaks` with 1 leak and 0 bad frees.\n" ++
-    "[FATAL] --- [2026-11-10 22:27:22] Caught signal to stop test #1 zz_parse_probe.test_crash for: Segmentation_Fault.\n" ++
-    "[FATAL] --- [2026-11-10 22:25:08] [probe_test.odin:43:test_panics()] runtime assertion: probe assertion\n" ++
-    "[ERROR] --- [2026-11-10 22:25:08] <        0B/        0B> <        0B> (    0/    0) :: zz_parse_probe.test_bad_free\n" ++
+    "[INFO ] --- [2026-11-10 22:25:08] Starting test runner with 8 threads. Set with " ++
+    "-define:ODIN_TEST_THREADS=n.\n" ++
+    "[ERROR] --- [2026-11-10 22:25:08] [runner.odin:191:run_test_task()] Memory failure in " ++
+    "`zz_parse_probe.test_bad_free` with 0 leaks and 1 bad free.\n" ++
+    "[ERROR] --- [2026-11-10 22:25:08] [probe_test.odin:14:test_expect_fails()] expected 1 + 1 " ++
+    "to be 3, got 2\n" ++
+    "[ERROR] --- [2026-11-10 22:25:08] [runner.odin:191:run_test_task()] Memory failure in " ++
+    "`zz_parse_probe.test_leaks` with 1 leak and 0 bad frees.\n" ++
+    "[FATAL] --- [2026-11-10 22:27:22] Caught signal to stop test #1 zz_parse_probe.test_crash " ++
+    "for: Segmentation_Fault.\n" ++
+    "[FATAL] --- [2026-11-10 22:25:08] [probe_test.odin:43:test_panics()] runtime assertion: " ++
+    "probe assertion\n" ++
+    "[ERROR] --- [2026-11-10 22:25:08] <        0B/        0B> <        0B> (    0/    0) :: " ++
+    "zz_parse_probe.test_bad_free\n" ++
     "        +++ bad free        @ 0x16D9CA958 [probe_test.odin:31:test_bad_free()]\n" ++
-    "[ERROR] --- [2026-11-10 22:25:08] <        8B/        8B> <        8B> (    0/    1) :: zz_parse_probe.test_leaks\n" ++
+    "[ERROR] --- [2026-11-10 22:25:08] <        8B/        8B> <        8B> (    0/    1) :: " ++
+    "zz_parse_probe.test_leaks\n" ++
     "        +++ leak         8B @ 0x427000038 [probe_test.odin:24:test_leaks()]\n" ++
     "\n" ++
     "Finished 8 tests in 275\u{b5}s. 5 tests failed.\n" ++
-    " - zz_parse_probe.test_bad_free      \tMemory failure in `zz_parse_probe.test_bad_free` with 0 leaks and 1 bad free.\n" ++
+    " - zz_parse_probe.test_bad_free      \tMemory failure in `zz_parse_probe.test_bad_free` " ++
+    "with 0 leaks and 1 bad free.\n" ++
     " - zz_parse_probe.test_crash         \tSignal caught: Segmentation_Fault\n" ++
     " - zz_parse_probe.test_expect_fails  \texpected 1 + 1 to be 3, got 2\n" ++
-    " - zz_parse_probe.test_leaks         \tMemory failure in `zz_parse_probe.test_leaks` with 1 leak and 0 bad frees.\n" ++
+    " - zz_parse_probe.test_leaks         \tMemory failure in `zz_parse_probe.test_leaks` with " ++
+    "1 leak and 0 bad frees.\n" ++
     " - zz_parse_probe.test_panics        \truntime assertion: probe assertion\n" ++
     "\n" ++
     "To run only the failed tests, use:\n" ++
@@ -963,7 +1103,9 @@ test "test_report odin: failures with their first error's place, crashes, leaks 
     const leaks = find(r, "zz_parse_probe.test_leaks").?;
     try testing.expectEqualStrings("probe_test.odin", leaks.path);
     try testing.expectEqual(@as(u32, 24), leaks.line);
-    try testing.expect(has(find(r, "zz_parse_probe.test_crash").?.log_excerpt, "Segmentation_Fault"));
+    try testing.expect(
+        has(find(r, "zz_parse_probe.test_crash").?.log_excerpt, "Segmentation_Fault"),
+    );
     try testing.expectEqual(@as(usize, 2), r.leaks.len);
     try testing.expectEqual(test_report.LeakKind.leak, r.leaks[1].kind);
     try testing.expectEqual(@as(u64, 8), r.leaks[1].bytes);
@@ -974,7 +1116,8 @@ test "test_report odin: failures with their first error's place, crashes, leaks 
 test "test_report odin: a timeout names the tests still running; a build error is a failure" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const r = try test_report.parse(arena_state.allocator(), .odin, "FAIL zz (15s): timeout after 15 s; still running: zz.test_hangs zz.test_panics\n" ++
+    const r = try test_report.parse(arena_state.allocator(), .odin, "FAIL zz (15s): timeout " ++
+        "after 15 s; still running: zz.test_hangs zz.test_panics\n" ++
         "[FATAL] --- [d] [probe_test.odin:43:test_panics()] runtime assertion: probe assertion\n" ++
         "\n" ++
         "Finished 7 tests in 13.8s. 1 test was left undone. 1 test failed.\n" ++
@@ -995,10 +1138,19 @@ test "test_report odin: a failure with no summary quotes the log's end" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const one = try test_report.parse(arena, .odin, "FAIL p (1s)\nFinished 1 test in 188\u{b5}s. The test failed.\n - p.t \tboom\nok   q (1s) Finished 1 test in 1ms. The test was successful.\n");
+    const one = try test_report.parse(
+        arena,
+        .odin,
+        "FAIL p (1s)\nFinished 1 test in 188\u{b5}s. The test failed.\n - p.t \tboom\nok   q " ++
+            "(1s) Finished 1 test in 1ms. The test was successful.\n",
+    );
     try testing.expectEqual(@as(u32, 1), one.passed);
     try testing.expectEqual(@as(u32, 1), one.failed);
-    const r = try test_report.parse(arena, .odin, "FAIL net (1s)\nld: library not found for -lcurl\nclang: error: linker command failed\n");
+    const r = try test_report.parse(
+        arena,
+        .odin,
+        "FAIL net (1s)\nld: library not found for -lcurl\nclang: error: linker command failed\n",
+    );
     try testing.expectEqual(@as(u32, 1), r.failed);
     try testing.expectEqualStrings("net", r.failures[0].name);
     try testing.expect(has(r.failures[0].log_excerpt, "-lcurl"));
@@ -1022,31 +1174,108 @@ test "test_report: the plain output of go test, cargo test and pytest; build err
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const go = try test_report.parse(arena, .gotest, @embedFile("testdata/test_report/go_test.txt"));
+    const go = try test_report.parse(
+        arena,
+        .gotest,
+        @embedFile("testdata/test_report/go_test.txt"),
+    );
     try expect_same(go, 0, &.{
         .{ .name = "TestSum", .path = "m_test.go", .line = 7, .message = "Sum = 3, want 12" },
         .{ .name = "TestSub/inner", .path = "m_test.go", .line = 13, .message = "inner broke" },
-        .{ .name = "TestPanic", .path = "", .line = 0, .message = "panic: runtime error: index out of range [1] with length 1 [recovered, repanicked]" },
+        .{
+            .name = "TestPanic",
+            .path = "",
+            .line = 0,
+            .message = "panic: runtime error: index out of range [1] with length 1 [recovered, " ++
+                "repanicked]",
+        },
     });
     try testing.expect(has(go.failures[2].log_excerpt, "/tmp/p713real/go/m.go:12"));
-    const cargo = try test_report.parse(arena, .cargo, @embedFile("testdata/test_report/cargo_test.txt"));
+    const cargo = try test_report.parse(
+        arena,
+        .cargo,
+        @embedFile("testdata/test_report/cargo_test.txt"),
+    );
     try expect_same(cargo, 1, &.{
-        .{ .name = "tests::test_sum", .path = "src/lib.rs", .line = 11, .message = "assertion `left == right` failed" },
-        .{ .name = "tests::test_index", .path = "src/lib.rs", .line = 20, .message = "index out of bounds: the len is 1 but the index is 3" },
+        .{
+            .name = "tests::test_sum",
+            .path = "src/lib.rs",
+            .line = 11,
+            .message = "assertion `left == right` failed",
+        },
+        .{
+            .name = "tests::test_index",
+            .path = "src/lib.rs",
+            .line = 20,
+            .message = "index out of bounds: the len is 1 but the index is 3",
+        },
     });
     try testing.expect(has(cargo.failures[0].log_excerpt, "right: 12"));
-    const pytest = try test_report.parse(arena, .pytest, @embedFile("testdata/test_report/pytest.txt"));
+    const pytest = try test_report.parse(
+        arena,
+        .pytest,
+        @embedFile("testdata/test_report/pytest.txt"),
+    );
     try expect_same(pytest, 1, &.{
-        .{ .name = "test_total", .path = "tests/test_m.py", .line = 5, .message = "assert 3 == 12" },
-        .{ .name = "test_at", .path = "m.py", .line = 6, .message = "IndexError: list index out of range" },
-        .{ .name = "TestK.test_k", .path = "tests/test_m.py", .line = 18, .message = "assert 1 == 2" },
+        .{
+            .name = "test_total",
+            .path = "tests/test_m.py",
+            .line = 5,
+            .message = "assert 3 == 12",
+        },
+        .{
+            .name = "test_at",
+            .path = "m.py",
+            .line = 6,
+            .message = "IndexError: list index out of range",
+        },
+        .{
+            .name = "TestK.test_k",
+            .path = "tests/test_m.py",
+            .line = 18,
+            .message = "assert 1 == 2",
+        },
     });
-    const quiet = try test_report.parse(arena, .pytest, "F.\n====== FAILURES ======\n_______ test_a _______\nE   assert 1 == 2\ntests/test_a.py:3: AssertionError\n====== short test summary info ======\nFAILED tests/test_a.py::test_a - assert 1 == 2\n1 failed, 1 passed in 0.01s\n");
-    try expect_same(quiet, 1, &.{.{ .name = "test_a", .path = "tests/test_a.py", .line = 3, .message = "assert 1 == 2" }});
-    const go_build = try test_report.parse(arena, .gotest, "# m [m.test]\n./m.go:5:2: undefined: x\nFAIL\tm [build failed]\n");
-    try expect_same(go_build, 0, &.{.{ .name = "build", .path = "./m.go", .line = 5, .message = "undefined: x" }});
-    const cargo_build = try test_report.parse(arena, .cargo, "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:2:5\n  |\n2 |     x\n  |     ^ not found\n");
-    try expect_same(cargo_build, 0, &.{.{ .name = "build", .path = "src/lib.rs", .line = 2, .message = "error[E0425]: cannot find value `x` in this scope" }});
+    const quiet = try test_report.parse(
+        arena,
+        .pytest,
+        "F.\n====== FAILURES ======\n_______ test_a _______\nE   assert 1 == " ++
+            "2\ntests/test_a.py:3: AssertionError\n====== short test summary info " ++
+            "======\nFAILED tests/test_a.py::test_a - assert 1 == 2\n1 failed, 1 passed in 0.01s\n",
+    );
+    try expect_same(
+        quiet,
+        1,
+        &.{.{ .name = "test_a", .path = "tests/test_a.py", .line = 3, .message = "assert 1 == 2" }},
+    );
+    const go_build = try test_report.parse(
+        arena,
+        .gotest,
+        "# m [m.test]\n./m.go:5:2: undefined: x\nFAIL\tm [build failed]\n",
+    );
+    try expect_same(
+        go_build,
+        0,
+        &.{.{ .name = "build", .path = "./m.go", .line = 5, .message = "undefined: x" }},
+    );
+    const cargo_build = try test_report.parse(
+        arena,
+        .cargo,
+        "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:2:5\n  |\n2 |     " ++
+            "x\n  |     ^ not found\n",
+    );
+    try expect_same(
+        cargo_build,
+        0,
+        &.{
+            .{
+                .name = "build",
+                .path = "src/lib.rs",
+                .line = 2,
+                .message = "error[E0425]: cannot find value `x` in this scope",
+            },
+        },
+    );
 }
 
 test "test_report zig: failures with their message, place and frames; compile errors; counts" {
@@ -1079,7 +1308,12 @@ test "test_report zig: failures with their message, place and frames; compile er
     const r = try test_report.parse(arena, .zig, output);
     // The counts come from the Build Summary line.
     try expect_same(r, 1, &.{
-        .{ .name = "add fails", .path = "/w/src/a_test.zig", .line = 4, .message = "expected 3, found 1" },
+        .{
+            .name = "add fails",
+            .path = "/w/src/a_test.zig",
+            .line = 4,
+            .message = "expected 3, found 1",
+        },
         .{ .name = "check errors", .path = "/w/src/a_test.zig", .line = 7, .message = "" },
     });
     // The module is the failure's package.
@@ -1093,10 +1327,30 @@ test "test_report zig: failures with their message, place and frames; compile er
     try testing.expectEqualStrings("check", r.failures[1].frames[0].symbol);
     try testing.expectEqualStrings("test.check errors", r.failures[1].frames[1].symbol);
     // A compile error is a build failure.
-    const build = try test_report.parse(arena, .zig, "test\n+- compile test Debug native 1 errors\nsrc/a.zig:2:12: error: expected ';' after statement\nsrc/a.zig:1:1: note: here\n");
-    try expect_same(build, 0, &.{.{ .name = "build", .path = "src/a.zig", .line = 2, .message = "expected ';' after statement" }});
+    const build = try test_report.parse(
+        arena,
+        .zig,
+        "test\n+- compile test Debug native 1 errors\nsrc/a.zig:2:12: error: expected ';' after " ++
+            "statement\nsrc/a.zig:1:1: note: here\n",
+    );
+    try expect_same(
+        build,
+        0,
+        &.{
+            .{
+                .name = "build",
+                .path = "src/a.zig",
+                .line = 2,
+                .message = "expected ';' after statement",
+            },
+        },
+    );
     // zig test's own count line.
-    const direct = try test_report.parse(arena, .zig, "1/2 a_test.test.x...OK\n1 passed; 1 skipped; 0 failed.\n");
+    const direct = try test_report.parse(
+        arena,
+        .zig,
+        "1/2 a_test.test.x...OK\n1 passed; 1 skipped; 0 failed.\n",
+    );
     try testing.expectEqual(@as(u32, 1), direct.passed);
     try testing.expectEqual(@as(u32, 1), direct.skipped);
     const all = try test_report.parse(arena, .zig, "All 3 tests passed.\n");
@@ -1109,7 +1363,12 @@ test "test_report zig: failures with their message, place and frames; compile er
 test "test_report odin: a name filter that matched no test is a failure, never a pass" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const r = try test_report.parse(arena_state.allocator(), .odin, "FAIL test_run (1s)\nNo test found for the name: \"nope\"\nNo tests to run.\nno test matched ODIN_TEST_NAMES=nope\nFAILED: test_run\n");
+    const r = try test_report.parse(
+        arena_state.allocator(),
+        .odin,
+        "FAIL test_run (1s)\nNo test found for the name: \"nope\"\nNo tests to run.\nno test " ++
+            "matched ODIN_TEST_NAMES=nope\nFAILED: test_run\n",
+    );
     const f = find(r, test_report.NO_MATCH).?;
     try testing.expectEqualStrings("test_run", f.pkg);
     try testing.expectEqualStrings("no test matched ODIN_TEST_NAMES=nope", f.message);
@@ -1121,9 +1380,12 @@ test "test_report odin: a test's other errors join its message" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const r = try test_report.parse(arena_state.allocator(), .odin, "FAIL agent (2s)\n" ++
-        "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:135:test_api_tool_null_args()] no pending change\n" ++
-        "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:137:test_api_tool_null_args()] DEBUG title=\"null\" input=\"\"\n" ++
-        "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:139:test_api_tool_null_args()] \"null\" shows null\n" ++
+        "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:135:test_api_tool_null_args()] " ++
+        "no pending change\n" ++
+        "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:137:test_api_tool_null_args()] " ++
+        "DEBUG title=\"null\" input=\"\"\n" ++
+        "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:139:test_api_tool_null_args()] " ++
+        "\"null\" shows null\n" ++
         "[ERROR] --- [2026-11-17 12:59:18] [api_events_test.odin:20:test_other()] other test\n" ++
         "\n" ++
         "Finished 2 tests in 1ms. 2 tests failed.\n" ++
@@ -1131,7 +1393,11 @@ test "test_report odin: a test's other errors join its message" {
         " - agent.test_other \tother test\n");
     const f = find(r, "agent.test_api_tool_null_args").?;
     try testing.expectEqual(@as(u32, 135), f.line);
-    try testing.expectEqualStrings("no pending change (+2 more errors: line 137: DEBUG title=\"null\" input=\"\"; line 139: \"null\" shows null)", f.message);
+    try testing.expectEqualStrings(
+        "no pending change (+2 more errors: line 137: DEBUG title=\"null\" input=\"\"; line " ++
+            "139: \"null\" shows null)",
+        f.message,
+    );
     try testing.expectEqualStrings("other test", find(r, "agent.test_other").?.message);
     try testing.expectEqual(@as(u32, 0), r.ok_uncounted);
 }
@@ -1141,19 +1407,39 @@ test "test_report odin: a pass with no test count and a cached one say what happ
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_][2][]const u8{
-        .{ "ok   a (2s)\ncached b\n", "ok a ran and passed (no test count printed), 1 cached (passed before with these same files; not run again), 0 leaks" },
-        .{ "cached b\n", "ok 1 cached (passed before with these same files; not run again), 0 leaks" },
+        .{
+            "ok   a (2s)\ncached b\n",
+            "ok a ran and passed (no test count printed), 1 cached (passed before with these " ++
+                "same files; not run again), 0 leaks",
+        },
+        .{
+            "cached b\n",
+            "ok 1 cached (passed before with these same files; not run again), 0 leaks",
+        },
         .{ "ok   a (2s) Finished 3 tests in 2ms.\n", "ok 3 tests, 0 leaks" },
         .{ "ok   a (2s) Finished 1 test in 2ms.\n", "ok 1 test, 0 leaks" },
         // A child test run's summary comes first in the package log; the package's own is the last.
-        .{ "ok   worker_host (24s) Finished 1 test in 6.9s. The test was successful. Finished 226 tests in 18.4s. \n", "ok 226 tests, 0 leaks" },
+        .{
+            "ok   worker_host (24s) Finished 1 test in 6.9s. The test was successful. Finished " ++
+                "226 tests in 18.4s. \n",
+            "ok 226 tests, 0 leaks",
+        },
     };
     for (cases) |c| {
         const r = try test_report.parse(arena, .odin, c[0]);
-        try testing.expectEqualStrings(c[1], try test_report.report_text(arena, r, true, .tests, 0, 1));
+        try testing.expectEqualStrings(
+            c[1],
+            try test_report.report_text(arena, r, true, .tests, 0, 1),
+        );
     }
-    try testing.expectEqual(@as(u32, 1), (try test_report.parse(arena, .odin, "ok   a (2s)\n")).ok_uncounted);
+    try testing.expectEqual(
+        @as(u32, 1),
+        (try test_report.parse(arena, .odin, "ok   a (2s)\n")).ok_uncounted,
+    );
     // A runner that does not check memory says nothing of leaks.
     const tap = try test_report.parse(arena, .tap, "ok 1 - a\n");
-    try testing.expectEqualStrings("ok 1 test", try test_report.report_text(arena, tap, true, .tests, 0, 1));
+    try testing.expectEqualStrings(
+        "ok 1 test",
+        try test_report.report_text(arena, tap, true, .tests, 0, 1),
+    );
 }

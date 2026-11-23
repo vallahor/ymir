@@ -54,7 +54,13 @@ fn guard_alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_ad
     return p;
 }
 
-fn guard_resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+fn guard_resize(
+    ctx: *anyopaque,
+    memory: []u8,
+    alignment: std.mem.Alignment,
+    new_len: usize,
+    ret_addr: usize,
+) bool {
     const g: *MemGuard = @ptrCast(@alignCast(ctx));
     if (!g.inner.rawResize(memory, alignment, new_len, ret_addr)) return false;
     // a resize that grows in place adds only the growth
@@ -63,7 +69,13 @@ fn guard_resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new
     return true;
 }
 
-fn guard_remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+fn guard_remap(
+    ctx: *anyopaque,
+    memory: []u8,
+    alignment: std.mem.Alignment,
+    new_len: usize,
+    ret_addr: usize,
+) ?[*]u8 {
     const g: *MemGuard = @ptrCast(@alignCast(ctx));
     const p = g.inner.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
     if (new_len > memory.len) g.used += new_len - memory.len;
@@ -121,7 +133,10 @@ pub const Options = struct {
 pub fn run(gpa: Allocator, h: host.Host, source: []const u8, options: Options) Error!End {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
+    var guard: MemGuard = .{
+        .inner = arena_state.allocator(),
+        .limit = MEM_BOUND_FACTOR * options.mem_limit,
+    };
     const arena = guard.allocator();
     if (source.len > ast.SOURCE_MAX) return fail(h, "source exceeds 1 MiB");
     var p: Parser = undefined;
@@ -140,16 +155,28 @@ pub fn run(gpa: Allocator, h: host.Host, source: []const u8, options: Options) E
 pub fn run_tree(gpa: Allocator, h: host.Host, tree: ast.Ast, options: Options) Error!End {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
+    var guard: MemGuard = .{
+        .inner = arena_state.allocator(),
+        .limit = MEM_BOUND_FACTOR * options.mem_limit,
+    };
     var ev: Eval = undefined;
     return run_tree_at(guard.allocator(), &ev, h, tree, options);
 }
 
 /// `run_tree` in the caller's run arena and evaluator: both outlive the call, so a failed run
 /// can go on (`resume_tree`). `tree` lives as long as the evaluator.
-pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, options: Options) Error!End {
+pub fn run_tree_at(
+    arena: Allocator,
+    ev: *Eval,
+    h: host.Host,
+    tree: ast.Ast,
+    options: Options,
+) Error!End {
     if (tree.nodes.len > ast.NODES_MAX) {
-        const m = try arena.print("the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+        const m = try arena.print(
+            "the script is over {d} syntax nodes; split it into more runs",
+            .{ast.NODES_MAX},
+        );
         return fail(h, m);
     }
     try ev.init(arena, h);
@@ -172,14 +199,24 @@ pub fn run_tree_at(arena: Allocator, ev: *Eval, h: host.Host, tree: ast.Ast, opt
 
 /// The refusal of a script with a function over `ir.INSTS_MAX` instructions.
 fn too_large(arena: Allocator) Allocator.Error![]const u8 {
-    return arena.print("the script is over {d} instructions in one function; split it", .{ir.INSTS_MAX});
+    return arena.print(
+        "the script is over {d} instructions in one function; split it",
+        .{ir.INSTS_MAX},
+    );
 }
 
 /// Runs `tree`'s main chunk again in the evaluator of a failed run (`run_tree_at`): the globals
 /// and every value stay, the top-level statements before `from` do not run, and the chunk's
 /// first slots hold `slots` (the locals those statements declared). The setup does not run
 /// again; `options.lib_ctx` and `h` replace the old run's. `tree` lives as long as `ev`.
-pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []const Value, options: Options) Error!End {
+pub fn resume_tree(
+    ev: *Eval,
+    h: host.Host,
+    tree: ast.Ast,
+    from: u32,
+    slots: []const Value,
+    options: Options,
+) Error!End {
     assert(ev.cs.frames.len == 0);
     assert(ev.cs.vtop == 0);
     assert(ev.co.list.len <= 1);
@@ -208,7 +245,10 @@ pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []c
     ev.builtin_lua = false;
     ev.call_site = 0;
     if (tree.nodes.len > ast.NODES_MAX) {
-        const m = try ev.arena.print("the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+        const m = try ev.arena.print(
+            "the script is over {d} syntax nodes; split it into more runs",
+            .{ast.NODES_MAX},
+        );
         return fail(h, m);
     }
     ev.main = chunk_func(ev, tree, options.chunk) catch |e| switch (e) {
@@ -222,12 +262,18 @@ pub fn resume_tree(ev: *Eval, h: host.Host, tree: ast.Ast, from: u32, slots: []c
 
 /// Runs the main chunk of an evaluator its embedder set up (`ev.main` is set) to the end of
 /// the run: the end hooks, the returned values, and an error as one error output.
-pub fn run_main(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!End {
+pub fn run_main(
+    ev: *Eval,
+    on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void,
+) Error!End {
     assert(ev.main != .none);
     finish_run(ev, on_return) catch |e| switch (e) {
         error.LuaError => {
             if (ev.exit_code) |code| return .{ .exited = code };
-            const msg = if (ev.err.kind == .string) try origin.with_note(ev, value.as_str(&ev.o, ev.err)) else "Lua failed";
+            const msg = if (ev.err.kind == .string) try origin.with_note(
+                ev,
+                value.as_str(&ev.o, ev.err),
+            ) else "Lua failed";
             _ = try fail(ev.host, msg);
             return if (ev.stopped) .stopped else .failed;
         },
@@ -242,13 +288,22 @@ fn fail(h: host.Host, msg: []const u8) Error!End {
 }
 
 /// The main proto's function, named `chunk`; its _ENV upvalue holds the globals.
-pub fn chunk_func(ev: *Eval, tree: ast.Ast, chunk: []const u8) (Error || error{TooLarge})!value.FuncId {
+pub fn chunk_func(
+    ev: *Eval,
+    tree: ast.Ast,
+    chunk: []const u8,
+) (Error || error{TooLarge})!value.FuncId {
     const code = try eval_ast.code_init(&ev.o, ev.arena, tree);
     return main_func(ev, code, chunk, eval_ast.proto_of(&code, tree.main).upvals.len);
 }
 
 /// The function of `code`'s main proto with `upvals` upvalues, the first one _ENV.
-fn main_func(ev: *Eval, code_parsed: eval_ast.Code, chunk: []const u8, upvals: usize) Error!value.FuncId {
+fn main_func(
+    ev: *Eval,
+    code_parsed: eval_ast.Code,
+    chunk: []const u8,
+    upvals: usize,
+) Error!value.FuncId {
     var code = code_parsed;
     code.chunk = try @import("parser.zig").chunk_id(ev.arena, chunk);
     code.source = try ev.arena.dupe(u8, chunk);
@@ -263,12 +318,19 @@ fn main_func(ev: *Eval, code_parsed: eval_ast.Code, chunk: []const u8, upvals: u
 
 /// The chunk, the end hooks of the libraries, then its first returned value shown as an output
 /// of kind `result`.
-fn finish_run(ev: *Eval, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!void {
+fn finish_run(
+    ev: *Eval,
+    on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void,
+) Error!void {
     const r = try eval.exec_chunk(ev, ev.main);
     return finish_values(ev, r, on_return);
 }
 
-fn finish_values(ev: *Eval, r: []const Value, on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void) Error!void {
+fn finish_values(
+    ev: *Eval,
+    r: []const Value,
+    on_return: ?*const fn (ev: *Eval, results: []const Value) Error!void,
+) Error!void {
     if (ev.at_end) |at_end| try at_end(ev);
     if (on_return) |take| return take(ev, r);
     const v = if (r.len > 0) r[0] else value.NIL;
@@ -329,7 +391,8 @@ pub fn run_streamed(
 ) Error!StreamEnd {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
+    var guard: MemGuard =
+        .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
     const arena = guard.allocator();
     var p: Parser = undefined;
     p.init(gpa);
@@ -349,7 +412,10 @@ pub fn run_streamed(
                 s.end = .{ .exited = code };
                 return s;
             }
-            const msg = if (ev.err.kind == .string) try origin.with_note(&ev, value.as_str(&ev.o, ev.err)) else "Lua failed";
+            const msg = if (ev.err.kind == .string) try origin.with_note(
+                &ev,
+                value.as_str(&ev.o, ev.err),
+            ) else "Lua failed";
             _ = try fail(h, msg);
             s.end = if (ev.stopped) .stopped else .failed;
             return s;
@@ -384,9 +450,14 @@ fn stream_main(
     while (true) {
         const step = try p.stream_next();
         if (step == .failed) return stream_syntax(ev, p, s, true);
-        if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(ev, "source exceeds 1 MiB", true);
+        if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(
+            ev,
+            "source exceeds 1 MiB",
+            true,
+        );
         if (p.ast.nodes.len > ast.NODES_MAX) {
-            const m = try ev.arena.print("the script is over {d} syntax nodes; split it into more runs", .{ast.NODES_MAX});
+            const m = try ev.arena.print("the script is over {d} syntax nodes; split it into " ++
+                "more runs", .{ast.NODES_MAX});
             return stream_error(ev, m, true);
         }
         try eval_ast.code_grow(&ev.o, ev.arena, &ev.codes.items[cid], p.ast);
@@ -400,7 +471,10 @@ fn stream_main(
                 .statements = p.stream_statements(),
                 .last = last,
             };
-            const verdict: StreamGate.Verdict = if (gate) |g| try g.check(g.context, batch) else .run;
+            const verdict: StreamGate.Verdict = if (gate) |g| try g.check(
+                g.context,
+                batch,
+            ) else .run;
             switch (verdict) {
                 .hold => assert(!last),
                 .stop => |message| return stream_error(ev, message, true),
@@ -411,7 +485,12 @@ fn stream_main(
                     s.statements = @intCast(list.len);
                     try captures.update(ev, p);
                     const nslots = p.stream_slots();
-                    const code_ir = lowering.batch(&ev.codes.items[cid], list, start, nslots) catch |e| switch (e) {
+                    const code_ir = lowering.batch(
+                        &ev.codes.items[cid],
+                        list,
+                        start,
+                        nslots,
+                    ) catch |e| switch (e) {
                         error.TooLarge => return stream_error(ev, try too_large(ev.arena), true),
                         error.OutOfMemory => return error.OutOfMemory,
                     };
@@ -479,7 +558,12 @@ fn stream_error(ev: *Eval, msg: []const u8, open: bool) Error!void {
 
 /// Runs `source` with text, results and the error on `out`, console lines on `console`: 0 when
 /// the chunk ran to its end, else 1.
-pub fn run_to(gpa: Allocator, source: []const u8, out: *std.Io.Writer, console: *std.Io.Writer) Error!u8 {
+pub fn run_to(
+    gpa: Allocator,
+    source: []const u8,
+    out: *std.Io.Writer,
+    console: *std.Io.Writer,
+) Error!u8 {
     var w: host.WriterHost = .{ .text = out, .console = console, .err = out };
     const end = try run(gpa, w.host(), source, .{});
     return if (end == .done) 0 else 1;
@@ -500,10 +584,26 @@ fn expect_run(source: []const u8, expected: []const u8, code: u8) !void {
 test "a run prints, returns and fails" {
     try expect_run("print('a', 1, 2.5, true, nil)", "a 1 2.5 true nil\n", 0);
     try expect_run("return 1 + 2", "3\n", 0);
-    try expect_run("local function f(n) if n < 2 then return n end return f(n-1) + f(n-2) end print(f(20))", "6765\n", 0);
-    try expect_run("local t = {} print(t.x.y)", "error: [string \"codemode\"]:1: attempt to index a nil value (field 'x')\n", 1);
-    try expect_run("undefined_fn()", "error: [string \"codemode\"]:1: attempt to call a nil value (global 'undefined_fn')\n", 1);
-    try expect_run("print(type())", "error: [string \"codemode\"]:1: bad argument #1 to 'type' (value expected)\n", 1);
+    try expect_run(
+        "local function f(n) if n < 2 then return n end return f(n-1) + f(n-2) end print(f(20))",
+        "6765\n",
+        0,
+    );
+    try expect_run(
+        "local t = {} print(t.x.y)",
+        "error: [string \"codemode\"]:1: attempt to index a nil value (field 'x')\n",
+        1,
+    );
+    try expect_run(
+        "undefined_fn()",
+        "error: [string \"codemode\"]:1: attempt to call a nil value (global 'undefined_fn')\n",
+        1,
+    );
+    try expect_run(
+        "print(type())",
+        "error: [string \"codemode\"]:1: bad argument #1 to 'type' (value expected)\n",
+        1,
+    );
 }
 
 test "constant keys hashed once find the same entries as computed keys" {
@@ -670,12 +770,22 @@ const Pieces = struct {
     }
 };
 
-fn expect_streamed(text: []const u8, ends: []const usize, expected: []const u8) !struct { StreamEnd, Pieces } {
+fn expect_streamed(
+    text: []const u8,
+    ends: []const usize,
+    expected: []const u8,
+) !struct { StreamEnd, Pieces } {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var w: host.WriterHost = .{ .text = &out.writer, .console = &out.writer, .err = &out.writer };
     var pieces: Pieces = .{ .text = text, .ends = ends, .out = &out };
-    const end = try run_streamed(testing.allocator, w.host(), .{ .context = &pieces, .more = Pieces.more }, .{}, null);
+    const end = try run_streamed(
+        testing.allocator,
+        w.host(),
+        .{ .context = &pieces, .more = Pieces.more },
+        .{},
+        null,
+    );
     try testing.expectEqualStrings(expected, out.written());
     pieces.out = undefined;
     return .{ end, pieces };
@@ -693,7 +803,8 @@ test "a streamed run runs each statement when it is complete and keeps the main 
 }
 
 test "a streamed run: a function of a later batch captures a local of an earlier one" {
-    const text = "local n = 1\nprint(n)\nlocal function f() n = n + 1 return n end\nprint(f(), n)\n";
+    const text =
+        "local n = 1\nprint(n)\nlocal function f() n = n + 1 return n end\nprint(f(), n)\n";
     var r = try expect_streamed(text, &.{ 21, text.len }, "1\n2 2\n");
     defer r[1].deinit();
     try testing.expect(r[0].end == .done);
@@ -722,7 +833,8 @@ test "a streamed run: a goto back to an earlier batch after a later batch captur
 }
 
 test "a streamed run holds a statement while its goto has no label" {
-    const text = "local i = 0\n::top:: i = i + 1\nif i < 3 then goto top end\nprint('before', i)\ngoto done\nprint('skipped')\n::done:: print(i)\n";
+    const text = "local i = 0\n::top:: i = i + 1\nif i < 3 then goto top end\nprint('before', " ++
+        "i)\ngoto done\nprint('skipped')\n::done:: print(i)\n";
     var r = try expect_streamed(text, &.{ 57, 103, text.len }, "before 3\n3\n");
     defer r[1].deinit();
     try testing.expect(r[0].end == .done);
@@ -732,7 +844,11 @@ test "a streamed run holds a statement while its goto has no label" {
 
 test "a streamed run that does not parse at its end keeps what ran" {
     const text = "print('one')\nlocal a = 1\nx = = 2\n";
-    var r = try expect_streamed(text, &.{ 25, text.len }, "one\nerror: [string \"codemode\"]:3: unexpected symbol near '='\n");
+    var r = try expect_streamed(
+        text,
+        &.{ 25, text.len },
+        "one\nerror: [string \"codemode\"]:3: unexpected symbol near '='\n",
+    );
     defer r[1].deinit();
     try testing.expect(r[0].end == .failed);
     try testing.expect(r[0].syntax_error);
@@ -780,5 +896,9 @@ test "a run past its memory limit ends with not enough memory, and the next run 
 }
 
 test "deep recursion stops at the call depth" {
-    try expect_run("local function f() return 1 + f() end f()", "error: [string \"codemode\"]:1: stack overflow\n", 1);
+    try expect_run(
+        "local function f() return 1 + f() end f()",
+        "error: [string \"codemode\"]:1: stack overflow\n",
+        1,
+    );
 }

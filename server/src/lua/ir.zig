@@ -223,14 +223,23 @@ pub const Stream = struct {
         return s.l.fn_of();
     }
 
-    fn lower_batch(s: *Stream, c: *const Code, list: []const NodeId, start: usize, nslots: u32) Fail!void {
+    fn lower_batch(
+        s: *Stream,
+        c: *const Code,
+        list: []const NodeId,
+        start: usize,
+        nslots: u32,
+    ) Fail!void {
         const l = &s.l;
         l.c = c;
         l.nslots = nslots;
         l.top = nslots;
         l.max = @max(l.max, nslots);
         if (l.extra.items.len == 0) try l.extra.append(l.arena, 0); // c = 0: no marks
-        if (l.scopes.items.len == 0) try l.scopes.append(l.arena, .{ .list = list, .marks_len = 0 });
+        if (l.scopes.items.len == 0) try l.scopes.append(
+            l.arena,
+            .{ .list = list, .marks_len = 0 },
+        );
         assert(l.scopes.items.len == 1);
         l.scopes.items[0].list = list;
         try l.top_pcs.ensureTotalCapacity(l.arena, list.len);
@@ -383,8 +392,16 @@ const Lower = struct {
             .nil => _ = try l.emit(.nil, dst, 1, 0, id),
             .true => _ = try l.emit(.true, dst, 0, 0, id),
             .false => _ = try l.emit(.false, dst, 0, 0, id),
-            .int => try l.konst(dst, value.int_value(eval_ast.int_of(eval_ast.field(c, id, .v))), id),
-            .float => try l.konst(dst, value.float_value(eval_ast.float_of(eval_ast.field(c, id, .v))), id),
+            .int => try l.konst(
+                dst,
+                value.int_value(eval_ast.int_of(eval_ast.field(c, id, .v))),
+                id,
+            ),
+            .float => try l.konst(
+                dst,
+                value.float_value(eval_ast.float_of(eval_ast.field(c, id, .v))),
+                id,
+            ),
             .string => try l.konst(dst, eval_ast.str_of(c, @intCast(d.lhs)), id),
             .vararg => _ = try l.emit(.vararg_n, dst, 1, 0, id),
             .function => _ = try l.emit(.closure, dst, d.lhs, 0, id),
@@ -421,7 +438,13 @@ const Lower = struct {
                 const op = c.nodes.items(.op)[id];
                 if (op == .@"and" or op == .@"or") {
                     try l.expr(d.lhs, dst);
-                    const j = try l.emit(if (op == .@"and") .jump_if_not else .jump_if, dst, 0, 0, id);
+                    const j = try l.emit(
+                        if (op == .@"and") .jump_if_not else .jump_if,
+                        dst,
+                        0,
+                        0,
+                        id,
+                    );
                     try l.expr(d.rhs, dst);
                     l.insts.items(.b)[j] = l.here();
                     return;
@@ -525,7 +548,13 @@ const Lower = struct {
                 l.top = mark;
             }
         }
-        if (list.len < n) _ = try l.emit(.nil, at + @as(u32, @intCast(list.len)), n - @as(u32, @intCast(list.len)), 0, 0);
+        if (list.len < n) _ = try l.emit(
+            .nil,
+            at + @as(u32, @intCast(list.len)),
+            n - @as(u32, @intCast(list.len)),
+            0,
+            0,
+        );
     }
 
     fn table(l: *Lower, id: NodeId, dst: u32) Fail!void {
@@ -958,7 +987,13 @@ const Lower = struct {
             if (l.kind(t) == .local) {
                 const lv = l.var_of(v);
                 if (l.plain(lv)) {
-                    if (@as(u32, @intCast(lv.slot)) != r) _ = try l.emit(.move, @intCast(lv.slot), r, 0, src);
+                    if (@as(u32, @intCast(lv.slot)) != r) _ = try l.emit(
+                        .move,
+                        @intCast(lv.slot),
+                        r,
+                        0,
+                        src,
+                    );
                     return;
                 }
             }
@@ -1029,7 +1064,10 @@ test "lua ir: every function of a chunk is lowered" {
         lowered += 1;
         // the main chunk's statements and its end have a pc each; the other protos have none
         const body = c.tree.protos.items[i].body;
-        const tops: usize = if (i == c.tree.main) eval_ast.kids(&c, eval_ast.field(&c, body, .list)).len + 1 else 0;
+        const tops: usize = if (i == c.tree.main) eval_ast.kids(
+            &c,
+            eval_ast.field(&c, body, .list),
+        ).len + 1 else 0;
         try std.testing.expectEqual(tops, f.top_pcs.len);
         for (f.top_pcs) |pc| try std.testing.expect(pc < f.tags.len);
         try std.testing.expectEqual(Tag.ret, f.tags[f.tags.len - 1]);

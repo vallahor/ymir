@@ -1,6 +1,7 @@
-//! The TOON display of an array of like objects (TOON spec 4.4), the part `show` uses: a root array whose items are objects of
-//! one shape (host.zig tabular) as `[N]{a,b{c}}:` and one row per item, keys sorted, comma
-//! delimiter, indent 2. The values are read from the tables (a Lua integer is a JSON integer, a float a JSON float).
+//! The TOON display of an array of like objects (TOON spec 4.4), the part `show` uses: a root array
+//! whose items are objects of one shape (host.zig tabular) as `[N]{a,b{c}}:` and one row per item,
+//! keys sorted, comma delimiter, indent 2. The values are read from the tables (a Lua integer is a
+//! JSON integer, a float a JSON float).
 const std = @import("std");
 const assert = std.debug.assert;
 const value = @import("value.zig");
@@ -142,7 +143,8 @@ fn write_float(arena: Allocator, out: *Out, f: f64) Error!void {
 
 /// Bytes that force quotes with the comma delimiter (§7.2), and non-ASCII.
 fn quote_byte(c: u8) bool {
-    return c < 0x20 or c == ':' or c == '"' or c == '\\' or c == '[' or c == ']' or c == '{' or c == '}' or c == ',';
+    return c < 0x20 or c == ':' or c == '"' or c == '\\' or c == '[' or c == ']' or c == '{' or
+        c == '}' or c == ',';
 }
 
 /// write_string: a string value, quoted when §7.2 requires it; false when not valid UTF-8.
@@ -234,7 +236,10 @@ fn write_quoted(arena: Allocator, out: *Out, s: []const u8) Error!void {
             '\n' => try out.appendSlice(arena, "\\n"),
             '\r' => try out.appendSlice(arena, "\\r"),
             '\t' => try out.appendSlice(arena, "\\t"),
-            0...8, 0x0b, 0x0c, 0x0e...0x1f => try out.appendSlice(arena, &.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf] }),
+            0...8, 0x0b, 0x0c, 0x0e...0x1f => try out.appendSlice(
+                arena,
+                &.{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf] },
+            ),
             else => try out.append(arena, c),
         }
     }

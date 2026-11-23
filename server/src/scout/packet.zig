@@ -30,22 +30,39 @@ pub const Coverage = enum {
         return switch (coverage) {
             .syntax => "syntax; bounded parsed definitions, not semantic resolution",
             .body_compact => "syntax identities; bodies omitted in compact view; use full view",
-            .metadata => "metadata and cited declarations inside explicit roots; commands are not executed; ancestor instructions outside roots are not read",
+            .metadata => "metadata and cited declarations inside explicit roots; commands are " ++
+                "not executed; ancestor instructions outside roots are not read",
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
             .references => "syntax; uses of the defined name by line, not semantic references",
             .semantic => "LSP confirmed",
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
-            .unresolved => "dependency has no resolved targets; inspect its status and partial coverage",
-            .unavailable => "partial syntax coverage; no definition finder for selected files; use explicit text occurrences or narrow paths",
+            .unresolved => "dependency has no resolved targets; inspect its status and partial " ++
+                "coverage",
+            .unavailable => "partial syntax coverage; no definition finder for selected files; " ++
+                "use explicit text occurrences or narrow paths",
         };
     }
 };
 
 /// The status of a scout LSP row.
-pub const LspStatus = enum { confirmed, recovery, empty, unavailable, startup, @"error", timeout, cancelled, blocked, busy, skipped };
+pub const LspStatus =
+    enum {
+        confirmed,
+        recovery,
+        empty,
+        unavailable,
+        startup,
+        @"error",
+        timeout,
+        cancelled,
+        blocked,
+        busy,
+        skipped,
+    };
 
-/// Why the language server did not confirm a query's rows: `[LSP <path>: <status>; <detail>; <recovery>]`.
+/// Why the language server did not confirm a query's rows: `[LSP <path>: <status>; <detail>;
+/// <recovery>]`.
 pub const LspRow = struct {
     path: []const u8,
     status: LspStatus,
@@ -54,7 +71,8 @@ pub const LspRow = struct {
 };
 
 /// The coverage suffix of a scan a bound stopped early.
-pub const INCOMPLETE_SCAN = "; incomplete scan (shared source, entry or parse bounds); narrow path and rerun; no_match is not proof of absence";
+pub const INCOMPLETE_SCAN = "; incomplete scan (shared source, entry or parse bounds); narrow " ++
+    "path and rerun; no_match is not proof of absence";
 
 pub const Note = enum {
     none,
@@ -65,7 +83,8 @@ pub const Note = enum {
         return switch (note) {
             .none => "",
             .literal => "pattern is literal, not a regex; search each alternative separately",
-            .bodies_omitted => "bodies past the output bound omitted; ask for them with symbol and path",
+            .bodies_omitted => "bodies past the output bound omitted; ask for them with symbol " ++
+                "and path",
         };
     }
 };
@@ -148,7 +167,8 @@ pub const QueryResult = struct {
     note: Note = .none,
     /// References: the definition whose uses the rows are.
     seed: ?Symbol = null,
-    /// References: why the language server did not confirm the rows; null: it did, or it was not asked.
+    /// References: why the language server did not confirm the rows; null: it did, or it was not
+    /// asked.
     lsp: ?LspRow = null,
     /// Occurrences: hits counted and files with hits.
     hits: u32 = 0,
@@ -179,10 +199,34 @@ pub const Packet = struct {
     partial: bool = false,
 };
 
-const SymbolOut = struct { name: []const u8, kind: []const u8, path: []const u8, first: u32, last: u32 };
-const RangeOut = struct { path: []const u8, name: []const u8, first: u32, last: u32, text: []const u8, def: []const u8 };
-const GroupOut = struct { path: []const u8, kind: []const u8, language: []const u8, symbols: []const SymbolOut, ranges: []const RangeOut };
-const LspOut = struct { path: []const u8, status: []const u8, detail: []const u8, recovery: []const u8 };
+const SymbolOut = struct {
+    name: []const u8,
+    kind: []const u8,
+    path: []const u8,
+    first: u32,
+    last: u32,
+};
+const RangeOut = struct {
+    path: []const u8,
+    name: []const u8,
+    first: u32,
+    last: u32,
+    text: []const u8,
+    def: []const u8,
+};
+const GroupOut = struct {
+    path: []const u8,
+    kind: []const u8,
+    language: []const u8,
+    symbols: []const SymbolOut,
+    ranges: []const RangeOut,
+};
+const LspOut = struct {
+    path: []const u8,
+    status: []const u8,
+    detail: []const u8,
+    recovery: []const u8,
+};
 const QueryOut = struct {
     id: []const u8,
     op: []const u8,
@@ -200,17 +244,40 @@ const QueryOut = struct {
 };
 
 /// The packet as one JSON object `{queries, partial, recall}` for a structured call.
-pub fn details(arena: Allocator, packet: *const Packet, recall: []const u8) Allocator.Error![]const u8 {
+pub fn details(
+    arena: Allocator,
+    packet: *const Packet,
+    recall: []const u8,
+) Allocator.Error![]const u8 {
     const queries = try arena.alloc(QueryOut, packet.queries.items.len);
     for (packet.queries.items, queries) |q, *out| {
         const groups = try arena.alloc(GroupOut, q.groups.items.len);
         for (q.groups.items, groups) |g, *group_out| {
             const symbols = try arena.alloc(SymbolOut, g.symbols.items.len);
-            for (g.symbols.items, symbols) |s, *o| o.* = .{ .name = s.name, .kind = @tagName(s.kind), .path = s.path, .first = s.first, .last = s.last };
+            for (g.symbols.items, symbols) |s, *o| o.* = .{
+                .name = s.name,
+                .kind = @tagName(s.kind),
+                .path = s.path,
+                .first = s.first,
+                .last = s.last,
+            };
             const ranges = try arena.alloc(RangeOut, g.ranges.items.len);
-            for (g.ranges.items, ranges) |r, *o| o.* = .{ .path = r.path, .name = r.name, .first = r.first, .last = r.last, .text = r.text, .def = r.def };
+            for (g.ranges.items, ranges) |r, *o| o.* = .{
+                .path = r.path,
+                .name = r.name,
+                .first = r.first,
+                .last = r.last,
+                .text = r.text,
+                .def = r.def,
+            };
             const language = if (g.language) |l| @tagName(l) else "";
-            group_out.* = .{ .path = g.path, .kind = @tagName(g.kind), .language = language, .symbols = symbols, .ranges = ranges };
+            group_out.* = .{
+                .path = g.path,
+                .kind = @tagName(g.kind),
+                .language = language,
+                .symbols = symbols,
+                .ranges = ranges,
+            };
         }
         var coverage: []const u8 = q.coverage.message();
         if (q.incomplete) coverage = try arena.print("{s}{s}", .{ coverage, INCOMPLETE_SCAN });
@@ -226,9 +293,18 @@ pub fn details(arena: Allocator, packet: *const Packet, recall: []const u8) Allo
             .hit_files = q.hit_files,
             .stop = try q.stop.text(arena),
             .note = q.note.message(),
-            .lsp = if (q.lsp) |row| .{ .path = row.path, .status = @tagName(row.status), .detail = row.detail, .recovery = row.recovery } else null,
+            .lsp = if (q.lsp) |row| .{
+                .path = row.path,
+                .status = @tagName(row.status),
+                .detail = row.detail,
+                .recovery = row.recovery,
+            } else null,
             .groups = groups,
         };
     }
-    return std.json.Stringify.valueAlloc(arena, .{ .queries = queries, .partial = packet.partial, .recall = recall }, .{});
+    return std.json.Stringify.valueAlloc(
+        arena,
+        .{ .queries = queries, .partial = packet.partial, .recall = recall },
+        .{},
+    );
 }

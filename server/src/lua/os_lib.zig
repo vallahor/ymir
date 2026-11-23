@@ -93,8 +93,20 @@ fn os_difftime(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 /// setallfields (loslib.c): the fields of tm into t.
 fn date_fields(ev: *Eval, t: TableId, tm: *const os_date.Tm) Error!void {
-    for (os_date.tm_fields(tm)) |f| try value.raw_set_str(&ev.o, ev.arena, t, f.name, value.int_value(f.value));
-    if (tm.tm_isdst >= 0) try value.raw_set_str(&ev.o, ev.arena, t, "isdst", value.bool_value(tm.tm_isdst > 0));
+    for (os_date.tm_fields(tm)) |f| try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        t,
+        f.name,
+        value.int_value(f.value),
+    );
+    if (tm.tm_isdst >= 0) try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        t,
+        "isdst",
+        value.bool_value(tm.tm_isdst > 0),
+    );
 }
 
 fn os_time(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
@@ -104,7 +116,9 @@ fn os_time(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     var fields: [6]c_int = undefined;
     for (os_date.TIME_FIELDS, 0..) |f, i| {
         const fv = value.raw_get_str(&ev.o, v.u.t, f.name);
-        const state: os_date.FieldValue = if (eval.to_integer_strict(&ev.o, fv)) |n| .{ .int = n } else if (fv.kind == .nil) .absent else .other;
+        const state: os_date.FieldValue = if (eval.to_integer_strict(&ev.o, fv)) |n| .{
+            .int = n,
+        } else if (fv.kind == .nil) .absent else .other;
         switch (try os_date.time_field(ev.arena, f, state)) {
             .err => |e| return eval.throw_at_caller(ev, e),
             .ok => |n| fields[i] = n,

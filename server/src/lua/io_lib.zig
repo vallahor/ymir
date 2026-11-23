@@ -47,9 +47,27 @@ pub fn setup(ev: *Eval) Error!void {
         .{ "input", io_input }, .{ "output", io_output }, .{ "tmpfile", io_tmpfile },
     };
     for (fns) |f| try lib.set_fn(ev, io, f[0], f[1]);
-    try value.raw_set_str(&ev.o, ev.arena, io, "stdin", value.table_value(table_of(ev, st.core.stdin)));
-    try value.raw_set_str(&ev.o, ev.arena, io, "stdout", value.table_value(table_of(ev, st.core.stdout)));
-    try value.raw_set_str(&ev.o, ev.arena, io, "stderr", value.table_value(table_of(ev, st.core.stderr)));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        io,
+        "stdin",
+        value.table_value(table_of(ev, st.core.stdin)),
+    );
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        io,
+        "stdout",
+        value.table_value(table_of(ev, st.core.stdout)),
+    );
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        io,
+        "stderr",
+        value.table_value(table_of(ev, st.core.stderr)),
+    );
 }
 
 /// io_new_table: the table of the first core file without one (the newest after setup).
@@ -79,7 +97,11 @@ fn result_fail(ev: *Eval, fl: cm_io.Fail) Error![]const Value {
 }
 
 /// io_open_file: the file's table, or the failure.
-fn open_file(ev: *Eval, path: []const u8, mode: []const u8) Error!union(enum) { t: TableId, fail: cm_io.Fail } {
+fn open_file(
+    ev: *Eval,
+    path: []const u8,
+    mode: []const u8,
+) Error!union(enum) { t: TableId, fail: cm_io.Fail } {
     switch (try cm_io.open_file(&ev.io.core, ev.arena, path, mode)) {
         .fail => |fl| return .{ .fail = fl },
         .file => return .{ .t = try new_table(ev) },
@@ -108,7 +130,10 @@ fn file_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!Fi
     const v = lib.arg(args, i);
     if (v.kind == .table) {
         if (ev.io.ids.get(v.u.t)) |id| {
-            if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "attempt to use a closed file");
+            if (ev.io.core.get(id).closed) return eval.throw_at_caller(
+                ev,
+                "attempt to use a closed file",
+            );
             return id;
         }
     }
@@ -132,7 +157,14 @@ fn write_stdout(ev: *Eval, s: []const u8) Error!void {
 }
 
 /// io_write_to: g_write of args[from..] to the file id; self is what a success returns.
-fn write_to(ev: *Eval, id: FileId, self: Value, args: []const Value, from: usize, name: []const u8) Error![]const Value {
+fn write_to(
+    ev: *Eval,
+    id: FileId,
+    self: Value,
+    args: []const Value,
+    from: usize,
+    name: []const u8,
+) Error![]const Value {
     if (cm_io.writable(ev.io.core.get(id))) |fl| return result_fail(ev, fl);
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     for (from..args.len) |i| {
@@ -145,7 +177,11 @@ fn write_to(ev: *Eval, id: FileId, self: Value, args: []const Value, from: usize
         const f = ev.io.core.get(id);
         switch (f.kind) {
             .stdout => try write_stdout(ev, s),
-            .stderr => try host.out(ev, .console, if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s),
+            .stderr => try host.out(
+                ev,
+                .console,
+                if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s,
+            ),
             .disk => if (try cm_io.write_disk(ev.arena, f, s)) |fl| return result_fail(ev, fl),
             .stdin => unreachable,
         }
@@ -166,12 +202,22 @@ fn io_write(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 /// io_read_from: g_read of the formats in args[from..] ("l" when none); after the first nil no
 /// more.
-fn read_from(ev: *Eval, id: FileId, args: []const Value, from: usize, name: []const u8) Error![]const Value {
+fn read_from(
+    ev: *Eval,
+    id: FileId,
+    args: []const Value,
+    from: usize,
+    name: []const u8,
+) Error![]const Value {
     if (cm_io.readable(ev.io.core.get(id))) |fl| return result_fail(ev, fl);
     const count = if (from < args.len) args.len - from else 1;
     var res: std.ArrayList(Value) = try .initCapacity(ev.arena, count);
     for (0..count) |k| {
-        const r: cm_io.Read = if (from + k >= args.len) cm_io.read_one(ev.io.core.get(id), .line, 0) else blk: {
+        const r: cm_io.Read = if (from + k >= args.len) cm_io.read_one(
+            ev.io.core.get(id),
+            .line,
+            0,
+        ) else blk: {
             const fv = args[from + k];
             switch (fv.kind) {
                 .int, .float => {
@@ -179,7 +225,9 @@ fn read_from(ev: *Eval, id: FileId, args: []const Value, from: usize, name: []co
                     break :blk cm_io.read_one(ev.io.core.get(id), .count, n);
                 },
                 .string => {
-                    const format = cm_io.format_of(value.as_str(&ev.o, fv)) orelse return lib.arg_error(ev, from + k, name, "invalid format");
+                    const format = cm_io.format_of(
+                        value.as_str(&ev.o, fv),
+                    ) orelse return lib.arg_error(ev, from + k, name, "invalid format");
                     break :blk cm_io.read_one(ev.io.core.get(id), format, 0);
                 },
                 else => return lib.arg_error(ev, from + k, name, "invalid format"),
@@ -250,8 +298,14 @@ fn file_lines(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn io_lines(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     if (lib.arg(args, 0).kind == .nil) {
         const id = ev.io.core.input;
-        if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "default input file is closed");
-        return lib.ret1(ev, try lines_fn(ev, table_of(ev, id), if (args.len > 1) args[1..] else &.{}, false));
+        if (ev.io.core.get(id).closed) return eval.throw_at_caller(
+            ev,
+            "default input file is closed",
+        );
+        return lib.ret1(
+            ev,
+            try lines_fn(ev, table_of(ev, id), if (args.len > 1) args[1..] else &.{}, false),
+        );
     }
     const path = try check_path(ev, args, 0, "lines");
     switch (try open_file(ev, path, "r")) {
@@ -264,7 +318,11 @@ fn io_lines(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn close_file(ev: *Eval, id: FileId, ending: bool) Error![]const Value {
     switch (try cm_io.close(&ev.io.core, ev.arena, id, ending)) {
         .err => |e| return if (ending) eval.throw(ev, e) else eval.throw_at_caller(ev, e),
-        .standard => return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, cm_io.STD_CLOSE_LINE)),
+        .standard => return lib.ret2(
+            ev,
+            NIL,
+            try value.str_copy(&ev.o, ev.arena, cm_io.STD_CLOSE_LINE),
+        ),
         .done => return lib.ret1(ev, value.TRUE),
     }
 }
@@ -277,7 +335,8 @@ fn file_close(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 fn io_close(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (lib.arg(args, 0).kind == .nil) {
         const id = ev.io.core.output;
-        if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "attempt to use a closed file");
+        if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "attempt to use a closed " ++
+            "file");
         return close_file(ev, id, false);
     }
     return file_close(ev, args, f);

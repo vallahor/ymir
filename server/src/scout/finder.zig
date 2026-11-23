@@ -12,7 +12,25 @@ context: *anyopaque,
 vtable: *const VTable,
 
 /// What a definition is; shown by its tag name.
-pub const DefKind = enum { function, method, procedure, type, class, constant, @"test", module, macro, heading, @"struct", @"enum", @"union", interface, variable, section };
+pub const DefKind =
+    enum {
+        function,
+        method,
+        procedure,
+        type,
+        class,
+        constant,
+        @"test",
+        module,
+        macro,
+        heading,
+        @"struct",
+        @"enum",
+        @"union",
+        interface,
+        variable,
+        section,
+    };
 
 /// One definition: its name, its kind and its lines (from 1).
 pub const Def = struct {

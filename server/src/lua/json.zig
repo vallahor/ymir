@@ -52,7 +52,10 @@ pub const Entries = struct {
         while (it.i < arr.len) {
             const i = it.i;
             it.i += 1;
-            if (arr[i].kind != .nil) return .{ .k = value.int_value(@as(i64, @intCast(i)) + 1), .v = arr[i] };
+            if (arr[i].kind != .nil) return .{
+                .k = value.int_value(@as(i64, @intCast(i)) + 1),
+                .v = arr[i],
+            };
         }
         const keys = s.items(.keys)[ti].items;
         const vals = s.items(.vals)[ti].items;
@@ -124,7 +127,12 @@ fn extract_table(o: *const Objects, w: *Walk, t: TableId, depth: u32) ?[]const u
         // an array part and string keys: no JSON form, after the walk
         w.fail_late("object keys must be strings");
         for (1..c.ints + 1) |n| {
-            if (extract(o, w, value.raw_get(o, t, value.int_value(@intCast(n))), depth + 1)) |e| return e;
+            if (extract(
+                o,
+                w,
+                value.raw_get(o, t, value.int_value(@intCast(n))),
+                depth + 1,
+            )) |e| return e;
         }
         var it: Entries = .{};
         while (it.next(o, t)) |e| {
@@ -148,7 +156,8 @@ fn extract_table(o: *const Objects, w: *Walk, t: TableId, depth: u32) ?[]const u
         return null;
     }
     for (1..c.count + 1) |n| {
-        if (extract(o, w, value.raw_get(o, t, value.int_value(@intCast(n))), depth + 1)) |e| return e;
+        if (extract(o, w, value.raw_get(o, t, value.int_value(@intCast(n))), depth +
+            1)) |e| return e;
     }
     return null;
 }
@@ -183,7 +192,10 @@ pub fn encode(ev: *Eval, args: []const Value) Error![]const u8 {
     switch (v.kind) {
         .nil => return "null",
         .function, .thread, .pending => {
-            const msg = try ev.arena.print("json.encode: {s} is not a JSON value", .{value.type_name(v)});
+            const msg = try ev.arena.print(
+                "json.encode: {s} is not a JSON value",
+                .{value.type_name(v)},
+            );
             return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
         },
         else => {},
@@ -243,7 +255,11 @@ fn write_array(ev: *Eval, t: TableId) Error!bool {
 
 fn key_less(o: *const Objects, a: Pair, b: Pair) bool {
     const bytes = o.bytes.items;
-    return std.mem.lessThan(u8, bytes[@backingInt(a.key.id)..][0..a.key.n], bytes[@backingInt(b.key.id)..][0..b.key.n]);
+    return std.mem.lessThan(
+        u8,
+        bytes[@backingInt(a.key.id)..][0..a.key.n],
+        bytes[@backingInt(b.key.id)..][0..b.key.n],
+    );
 }
 
 /// An object with its keys sorted by their bytes (unparse sort_maps_by_key); keys made equal by
@@ -269,7 +285,11 @@ fn write_object(ev: *Eval, t: TableId) Error!bool {
         if (i + 1 < end and !key_less(&ev.o, p, ev.json_pairs.items[i + 1])) continue;
         if (!first) try ev.json_buf.append(ev.arena, ',');
         first = false;
-        try cm_json.write_string(ev.arena, &ev.json_buf, value.as_str(&ev.o, value.str_value(p.key)));
+        try cm_json.write_string(
+            ev.arena,
+            &ev.json_buf,
+            value.as_str(&ev.o, value.str_value(p.key)),
+        );
         try ev.json_buf.append(ev.arena, ':');
         if (!try write(ev, p.v)) return false;
     }
@@ -287,9 +307,16 @@ pub fn lib_encode(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
 /// Json.array(t) and json.object(t) tag t (a new table for nil or false).
 fn tag(ev: *Eval, args: []const Value, meta: value.Meta) Error![]const Value {
     var v = lib.arg(args, 0);
-    if (v.kind == .nil or (v.kind == .bool and !v.u.b)) v = value.table_value(try value.new_table(&ev.o, ev.arena, 0, .none));
+    if (v.kind == .nil or (v.kind == .bool and !v.u.b)) v = value.table_value(
+        try value.new_table(&ev.o, ev.arena, 0, .none),
+    );
     if (v.kind != .table) {
-        return eval.rt_errorf(ev, eval.current_line(ev), "bad argument #1 to 'setmeta' (table expected, got {s})", .{value.type_name(v)});
+        return eval.rt_errorf(
+            ev,
+            eval.current_line(ev),
+            "bad argument #1 to 'setmeta' (table expected, got {s})",
+            .{value.type_name(v)},
+        );
     }
     ev.o.tables.items(.meta)[@backingInt(v.u.t)] = meta;
     return lib.ret1(ev, v);
@@ -423,7 +450,9 @@ const Decoder = struct {
         }
         // json_whole_numbers: when every number is read as a float, the whole ones within 2^53
         // become integers again.
-        if (!d.integers and @abs(f) <= 1 << 53 and f == @trunc(f)) return value.int_value(@intFromFloat(f));
+        if (!d.integers and @abs(f) <= 1 << 53 and f == @trunc(f)) return value.int_value(
+            @intFromFloat(f),
+        );
         return value.float_value(f);
     }
 
@@ -463,7 +492,10 @@ const Decoder = struct {
             const key = try d.string(first);
             const v = try d.parse_value(try d.next());
             // The duplicate check comes after the value: an error in the value comes first.
-            const k: value.StrKey = .{ .s = value.str_of(key), .hash = value.str_hash(value.as_str(&ev.o, key)) };
+            const k: value.StrKey = .{
+                .s = value.str_of(key),
+                .hash = value.str_hash(value.as_str(&ev.o, key)),
+            };
             if (!try value.raw_add_key(&ev.o, ev.arena, t, k, v)) return error.Unexpected;
             n += 1;
         }
@@ -484,7 +516,10 @@ fn parse(ev: *Eval, s: Value, len: u32, integers: bool) (Error || ParseError)!De
     // some targets) at its first growth.
     var stack_buffer: [256]u8 = undefined;
     var stack_memory: std.heap.FixedBufferAllocator = .init(&stack_buffer);
-    var scanner: std.json.Scanner = .initCompleteInput(stack_memory.allocator(), src[cm_json.first_offset(src)..]);
+    var scanner: std.json.Scanner = .initCompleteInput(
+        stack_memory.allocator(),
+        src[cm_json.first_offset(src)..],
+    );
     scanner.ensureTotalStackCapacity(cm_json.DECODE_DEPTH_MAX + 1) catch unreachable;
     var d: Decoder = .{ .ev = ev, .scanner = &scanner, .integers = integers };
     const v = try d.parse_value(try d.next());
@@ -522,7 +557,13 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
     const from_lua = ev.builtin_lua;
     try eval.check_stop(ev, 0);
     if (v.kind != .string) {
-        return eval.throw(ev, try ev.arena.print("bad argument #1 to '?' (string expected, got {s})", .{value.type_name(v)}));
+        return eval.throw(
+            ev,
+            try ev.arena.print(
+                "bad argument #1 to '?' (string expected, got {s})",
+                .{value.type_name(v)},
+            ),
+        );
     }
     const first = switch (try decode_text(ev, v, v.n)) {
         .ok => |x| return x,
@@ -535,7 +576,9 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }
     if (db_cut(s)) {
-        const msg = "json.decode: db{} cut this cell at 4000 bytes, so it is no whole JSON. Select the part you need in SQL: json_extract(data,'$.path'), json_each(data,'$.list') or substr(x, from, n)";
+        const msg = "json.decode: db{} cut this cell at 4000 bytes, so it is no whole JSON. " ++
+            "Select the part you need in SQL: json_extract(data,'$.path'), " ++
+            "json_each(data,'$.list') or substr(x, from, n)";
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }
     if (std.mem.findLast(u8, s, "\n[exit 0 \u{B7} ")) |last| {
@@ -547,7 +590,8 @@ pub fn decode(ev: *Eval, v: Value) Error!Value {
         }
     }
     if (read_numbered(s)) {
-        const msg = "json.decode: the text has tools.read's line numbers (\"     1\\t...\"): read_all(path) gives the bytes, read_json(path) and jsonl(path) the values";
+        const msg = "json.decode: the text has tools.read's line numbers (\"     1\\t...\"): " ++
+            "read_all(path) gives the bytes, read_json(path) and jsonl(path) the values";
         return if (from_lua) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
     }
     return eval.throw(ev, first);
@@ -654,7 +698,8 @@ test "json.decode keeps the codec policy and its error texts" {
     ,
         "value exceeds 1 MiB\n" ++
             "1\n" ++
-            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" ++
+            "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]" ++
+            "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]\n" ++
             "JSON depth limit\n" ++
             "[1]\n" ++
             "invalid or oversized JSON text\n" ++
@@ -700,6 +745,7 @@ test "json.decode limits the nodes, the array items and the object keys" {
         \\d("{" .. table.concat(keys, ",", 1, 4096) .. "}")
         \\d("{" .. table.concat(keys, ",") .. "}")
     ,
-        "ok\nJSON depth/node limit\nok\nJSON array cardinality limit\nok\nJSON object cardinality limit\n",
+        "ok\nJSON depth/node limit\nok\nJSON array cardinality limit\nok\nJSON object " ++
+            "cardinality limit\n",
     );
 }

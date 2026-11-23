@@ -30,7 +30,11 @@ pub const READ_WHOLE_MAX: usize = 1 << 20;
 
 /// The refusal of a file over READ_WHOLE_MAX.
 pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Error![]const u8 {
-    return arena.print("{s} is {d} bytes: over the {d} limit of a whole read; page it with tools.read{{path=..., offset=N}}", .{ path, size, READ_WHOLE_MAX });
+    return arena.print(
+        "{s} is {d} bytes: over the {d} limit of a whole read; page it with " ++
+            "tools.read{{path=..., offset=N}}",
+        .{ path, size, READ_WHOLE_MAX },
+    );
 }
 
 pub const REPLACE_USAGE =
@@ -46,7 +50,11 @@ const KIND_NAMES = [_][]const u8{ "code", "comment", "string" };
 /// A file read: its exact bytes, or binary (left as it is), or why it cannot be read.
 pub const Read = struct { content: []const u8 = "", binary: bool = false, err: []const u8 = "" };
 /// The files of one glob, or why the find failed.
-pub const Found = struct { paths: []const []const u8 = &.{}, truncated: bool = false, err: []const u8 = "" };
+pub const Found = struct {
+    paths: []const []const u8 = &.{},
+    truncated: bool = false,
+    err: []const u8 = "",
+};
 
 /// The catalog calls of the helpers. Each may end the run (a stop, an unread failure).
 pub const Files = struct {
@@ -55,9 +63,19 @@ pub const Files = struct {
 
     pub const VTable = struct {
         read: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Failure!Read,
-        find: *const fn (context: *anyopaque, arena: Allocator, pattern: []const u8, limit: u32) Failure!Found,
+        find: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            pattern: []const u8,
+            limit: u32,
+        ) Failure!Found,
         /// "": written; else why not.
-        write: *const fn (context: *anyopaque, arena: Allocator, path: []const u8, content: []const u8) Failure![]const u8,
+        write: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+            content: []const u8,
+        ) Failure![]const u8,
     };
 
     fn read(files: Files, arena: Allocator, path: []const u8) Failure!Read {
@@ -66,13 +84,22 @@ pub const Files = struct {
     fn find(files: Files, arena: Allocator, pattern: []const u8, limit: u32) Failure!Found {
         return files.vtable.find(files.context, arena, pattern, limit);
     }
-    fn write(files: Files, arena: Allocator, path: []const u8, content: []const u8) Failure![]const u8 {
+    fn write(
+        files: Files,
+        arena: Allocator,
+        path: []const u8,
+        content: []const u8,
+    ) Failure![]const u8 {
         return files.vtable.write(files.context, arena, path, content);
     }
 };
 
 /// A helper's end: its error (failed), or its result as JSON.
-pub const Outcome = struct { failed: bool = false, text: []const u8 = "", details_json: []const u8 = "" };
+pub const Outcome = struct {
+    failed: bool = false,
+    text: []const u8 = "",
+    details_json: []const u8 = "",
+};
 
 fn fail(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Outcome {
     return .{ .failed = true, .text = try arena.print(format, args) };
@@ -89,7 +116,11 @@ pub const Comment = struct {
 };
 
 /// The comment tokens of `path` by its extension in the language table.
-pub fn comment_of(arena: Allocator, table: *const languages.Table, path: []const u8) Allocator.Error!Comment {
+pub fn comment_of(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error!Comment {
     const slash = if (std.mem.findScalarLast(u8, path, '/')) |at| at + 1 else 0;
     const dot = std.mem.findScalarLast(u8, path[slash..], '.') orelse return .{};
     const ext = path[slash + dot ..];
@@ -102,13 +133,23 @@ pub fn comment_of(arena: Allocator, table: *const languages.Table, path: []const
         var comment: Comment = .{ .known = true };
         if (entry.get("comment")) |text| {
             // A value of another type names no token.
-            comment.line = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err| switch (err) {
+            comment.line = std.json.parseFromSliceLeaky(
+                []const u8,
+                arena,
+                text,
+                .{},
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => "",
             };
         }
         if (entry.get("block")) |text| {
-            const block = std.json.parseFromSliceLeaky([]const []const u8, arena, text, .{}) catch |err| switch (err) {
+            const block = std.json.parseFromSliceLeaky(
+                []const []const u8,
+                arena,
+                text,
+                .{},
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => &.{},
             };
@@ -137,7 +178,11 @@ pub fn line_kind(comment: Comment, line: []const u8, column: usize) Kind {
             } else if (c == quote) quote = 0;
             continue;
         }
-        if (comment.line.len > 0 and std.mem.startsWith(u8, line[i..], comment.line)) return .comment;
+        if (comment.line.len > 0 and std.mem.startsWith(
+            u8,
+            line[i..],
+            comment.line,
+        )) return .comment;
         if (c == '"' or c == '\'' or c == '`') quote = c;
     }
     return if (quote != 0) .string else .code;
@@ -175,7 +220,13 @@ pub fn dollar_refs(arena: Allocator, with: []const u8) Allocator.Error!DollarRef
             const end = std.mem.findScalar(u8, with[i..], '}');
             if (end == null or end.? != 3 or with[i + 2] < '0' or with[i + 2] > '9') {
                 const shown = if (end) |e| with[i .. i + e + 1] else with[i..];
-                return .{ .err = try arena.print("with has {s}: a capture is $1-$9, ${{1}}-${{9}} or %1-%9 (no named groups); $$ is a $", .{shown}) };
+                return .{
+                    .err = try arena.print(
+                        "with has {s}: a capture is $1-$9, ${{1}}-${{9}} or %1-%9 (no named " ++
+                            "groups); $$ is a $",
+                        .{shown},
+                    ),
+                };
             }
             try b.appendSlice(arena, &.{ '%', with[i + 2] });
             top = @max(top, with[i + 2] - '0');
@@ -185,16 +236,30 @@ pub fn dollar_refs(arena: Allocator, with: []const u8) Allocator.Error!DollarRef
     return .{ .repl = b.items, .top = top };
 }
 
-const Replaced = struct { out: []const u8 = "", count: u32 = 0, first: usize = 0, err: []const u8 = "" };
+const Replaced = struct {
+    out: []const u8 = "",
+    count: u32 = 0,
+    first: usize = 0,
+    err: []const u8 = "",
+};
 
 fn too_big(arena: Allocator, n: usize) Allocator.Error![]const u8 {
-    return arena.print("the text is {d} bytes, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end) or on parts", .{n});
+    return arena.print(
+        "the text is {d} bytes, over the 1 MiB of one pattern call: match per line (for l in " ++
+            "string.lines(s) do ... end) or on parts",
+        .{n},
+    );
 }
 
 const TOO_MANY_MATCHES_TEXT = "over 10000 matches; narrow the pattern or the files";
 
 /// Every literal occurrence of `pattern`, as (start, end) pairs.
-fn literal_matches(arena: Allocator, s: []const u8, pattern: []const u8, ints: *std.ArrayList(i64)) error{ TooManyMatches, OutOfMemory }!void {
+fn literal_matches(
+    arena: Allocator,
+    s: []const u8,
+    pattern: []const u8,
+    ints: *std.ArrayList(i64),
+) error{ TooManyMatches, OutOfMemory }!void {
     assert(pattern.len > 0);
     var pos: usize = 0;
     while (std.mem.find(u8, s[pos..], pattern)) |at| {
@@ -206,7 +271,9 @@ fn literal_matches(arena: Allocator, s: []const u8, pattern: []const u8, ints: *
 
 /// The text of group `g` of the match at `base`.
 fn group_text(s: []const u8, ints: []const i64, base: usize, g: usize, groups: usize) []const u8 {
-    if (g == 0 or (groups == 1 and g == 1)) return s[@intCast(ints[base])..@intCast(ints[base + 1])];
+    if (g == 0 or (groups == 1 and g == 1)) return s[@intCast(ints[base])..@intCast(
+        ints[base + 1],
+    )];
     const a = ints[base + 2 * g];
     const b = ints[base + 2 * g + 1];
     if (a < 0 or b < a) return "";
@@ -214,7 +281,14 @@ fn group_text(s: []const u8, ints: []const i64, base: usize, g: usize, groups: u
 }
 
 /// s with each match of `ints` replaced: raw, or with %0-%9 and %%.
-fn substitute(arena: Allocator, s: []const u8, repl: []const u8, ints: []const i64, groups: usize, raw: bool) Allocator.Error!Replaced {
+fn substitute(
+    arena: Allocator,
+    s: []const u8,
+    repl: []const u8,
+    ints: []const i64,
+    groups: usize,
+    raw: bool,
+) Allocator.Error!Replaced {
     const per = 2 * groups;
     var b: std.ArrayList(u8) = .empty;
     var pos: usize = 0;
@@ -232,14 +306,21 @@ fn substitute(arena: Allocator, s: []const u8, repl: []const u8, ints: []const i
                     continue;
                 }
                 i += 1;
-                if (i == repl.len) return .{ .err = "invalid use of '%' in replacement string (%% is a %)" };
+                if (i == repl.len) return .{
+                    .err = "invalid use of '%' in replacement string (%% is a %)",
+                };
                 const d = repl[i];
                 if (d == '%') {
                     try b.append(arena, '%');
                 } else if (d >= '0' and d <= '9') {
                     const g: usize = d - '0';
                     if (g >= groups and !(groups == 1 and g == 1)) {
-                        return .{ .err = try arena.print("invalid capture index %{d} in replacement string", .{g}) };
+                        return .{
+                            .err = try arena.print(
+                                "invalid capture index %{d} in replacement string",
+                                .{g},
+                            ),
+                        };
                     }
                     try b.appendSlice(arena, group_text(s, ints, m, g, groups));
                 } else return .{ .err = "invalid use of '%' in replacement string (%% is a %)" };
@@ -253,14 +334,35 @@ fn substitute(arena: Allocator, s: []const u8, repl: []const u8, ints: []const i
 
 /// One replacement in s: the matches whose kind `keep` names (all without a filter)
 /// substituted; `skipped` counts the others by kind. count 0: no match.
-fn replace_text(arena: Allocator, comment: Comment, s: []const u8, pattern: []const u8, repl: []const u8, is_regex: bool, top: u8, keep: ?[3]bool, skipped: *[3]u32) Allocator.Error!Replaced {
+fn replace_text(
+    arena: Allocator,
+    comment: Comment,
+    s: []const u8,
+    pattern: []const u8,
+    repl: []const u8,
+    is_regex: bool,
+    top: u8,
+    keep: ?[3]bool,
+    skipped: *[3]u32,
+) Allocator.Error!Replaced {
     if (s.len + pattern.len + repl.len > TEXT_MAX) return .{ .err = try too_big(arena, s.len) };
     var out: Replaced = .{};
     var groups: usize = 1;
     if (keep) |kinds| {
         var ints: std.ArrayList(i64) = .empty;
         if (is_regex) {
-            groups = regex.exec(arena, s, pattern, "", 0, regex.MATCHES_MAX, &ints, true, std.math.maxInt(usize), -1) catch |err| switch (err) {
+            groups = regex.exec(
+                arena,
+                s,
+                pattern,
+                "",
+                0,
+                regex.MATCHES_MAX,
+                &ints,
+                true,
+                std.math.maxInt(usize),
+                -1,
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => |e| return .{ .err = regex_call.describe(e, .{}) },
             };
@@ -289,7 +391,12 @@ fn replace_text(arena: Allocator, comment: Comment, s: []const u8, pattern: []co
     } else {
         var res: regex_call.Result = .{};
         var diagnostics: regex_call.Diagnostics = .{};
-        regex_call.run(arena, .{ .op = if (is_regex) 's' else 'l', .pattern = pattern, .repl = repl, .s = s }, &res, &diagnostics) catch |err| switch (err) {
+        regex_call.run(
+            arena,
+            .{ .op = if (is_regex) 's' else 'l', .pattern = pattern, .repl = repl, .s = s },
+            &res,
+            &diagnostics,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |e| return .{ .err = regex_call.describe(e, diagnostics) },
         };
@@ -299,7 +406,12 @@ fn replace_text(arena: Allocator, comment: Comment, s: []const u8, pattern: []co
         out.out = res.out;
     }
     if (out.count > 0 and top >= groups) {
-        return .{ .err = try arena.print("with uses ${d} but find has {d} capture groups", .{ top, groups - 1 }) };
+        return .{
+            .err = try arena.print(
+                "with uses ${d} but find has {d} capture groups",
+                .{ top, groups - 1 },
+            ),
+        };
     }
     return out;
 }
@@ -310,7 +422,18 @@ const Matches = struct { ints: []const i64 = &.{}, per: usize = 2, err: []const 
 fn line_matches(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.Error!Matches {
     if (s.len + pattern.len > TEXT_MAX) return .{ .err = try too_big(arena, s.len) };
     var ints: std.ArrayList(i64) = .empty;
-    const groups = regex.exec(arena, s, pattern, "m", 0, regex.MATCHES_MAX, &ints, true, std.math.maxInt(usize), -1) catch |err| switch (err) {
+    const groups = regex.exec(
+        arena,
+        s,
+        pattern,
+        "m",
+        0,
+        regex.MATCHES_MAX,
+        &ints,
+        true,
+        std.math.maxInt(usize),
+        -1,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return .{ .err = regex_call.describe(e, .{}) },
     };
@@ -320,7 +443,12 @@ fn line_matches(arena: Allocator, s: []const u8, pattern: []const u8) Allocator.
 const Found1 = struct { at: usize = 0, found: bool = false, err: []const u8 = "" };
 
 /// The first (or the last) match of a regex in s, ^ and $ at line bounds.
-fn line_find(arena: Allocator, s: []const u8, pattern: []const u8, last: bool) Allocator.Error!Found1 {
+fn line_find(
+    arena: Allocator,
+    s: []const u8,
+    pattern: []const u8,
+    last: bool,
+) Allocator.Error!Found1 {
     const m = try line_matches(arena, s, pattern);
     if (m.err.len > 0) return .{ .err = m.err };
     if (m.ints.len < m.per) return .{};
@@ -390,7 +518,10 @@ fn preview_of(s: []const u8, at: usize) struct { line: u32, text: []const u8 } {
     const start = if (std.mem.findScalarLast(u8, s[0..at], '\n')) |x| x + 1 else 0;
     const end = if (std.mem.findScalar(u8, s[start..], '\n')) |x| start + x else s.len;
     const line: u32 = @intCast(1 + std.mem.count(u8, s[0..at], "\n"));
-    return .{ .line = line, .text = std.mem.trimEnd(u8, s[start..@min(end, start + PREVIEW)], "\r") };
+    return .{
+        .line = line,
+        .text = std.mem.trimEnd(u8, s[start..@min(end, start + PREVIEW)], "\r"),
+    };
 }
 
 // ---- arguments
@@ -471,7 +602,14 @@ fn outside(path: []const u8) bool {
 }
 
 /// The files of a glob (a pattern or a list of them), each pattern by the catalog's find.
-fn glob_paths(arena: Allocator, files: Files, glob: JsonValue, name: []const u8, usage: []const u8, list: *std.ArrayList([]const u8)) Failure!?Outcome {
+fn glob_paths(
+    arena: Allocator,
+    files: Files,
+    glob: JsonValue,
+    name: []const u8,
+    usage: []const u8,
+    list: *std.ArrayList([]const u8),
+) Failure!?Outcome {
     const patterns: []const JsonValue = switch (glob) {
         .array => |a| a.items,
         else => &.{glob},
@@ -479,18 +617,36 @@ fn glob_paths(arena: Allocator, files: Files, glob: JsonValue, name: []const u8,
     for (patterns) |pattern| {
         if (pattern != .string) return try fail(arena, "{s}", .{usage});
         const found = try files.find(arena, pattern.string, FILES_MAX);
-        if (found.err.len > 0) return try fail(arena, "{s}: find {s}: {s}", .{ name, pattern.string, found.err });
-        if (found.truncated) return try fail(arena, "{s}: glob {s} matches over {d} files; narrow it", .{ name, pattern.string, FILES_MAX });
+        if (found.err.len > 0) return try fail(
+            arena,
+            "{s}: find {s}: {s}",
+            .{ name, pattern.string, found.err },
+        );
+        if (found.truncated) return try fail(
+            arena,
+            "{s}: glob {s} matches over {d} files; narrow it",
+            .{ name, pattern.string, FILES_MAX },
+        );
         try list.appendSlice(arena, found.paths);
     }
     return null;
 }
 
 /// paths: a list in its order, or a set {[path]=true} sorted.
-fn listed_paths(arena: Allocator, paths: JsonValue, name: []const u8, usage: []const u8, list: *std.ArrayList([]const u8)) Allocator.Error!?Outcome {
+fn listed_paths(
+    arena: Allocator,
+    paths: JsonValue,
+    name: []const u8,
+    usage: []const u8,
+    list: *std.ArrayList([]const u8),
+) Allocator.Error!?Outcome {
     switch (paths) {
         .array => |a| for (a.items, 1..) |item, i| {
-            if (item != .string) return try fail(arena, "{s}: paths item {d} is {s}, not a path; {s}", .{ name, i, try text_of(arena, item), usage });
+            if (item != .string) return try fail(
+                arena,
+                "{s}: paths item {d} is {s}, not a path; {s}",
+                .{ name, i, try text_of(arena, item), usage },
+            );
             try list.append(arena, item.string);
         },
         .object => |o| {
@@ -500,7 +656,11 @@ fn listed_paths(arena: Allocator, paths: JsonValue, name: []const u8, usage: []c
             }
             std.mem.sort([]const u8, list.items, {}, less_than);
         },
-        .string => return try fail(arena, "{s}: paths is text, not a list: take tools.grep(args,{{structured=true}}).items; {s}", .{ name, usage }),
+        .string => return try fail(
+            arena,
+            "{s}: paths is text, not a list: take tools.grep(args,{{structured=true}}).items; {s}",
+            .{ name, usage },
+        ),
         else => return try fail(arena, "{s}: paths is a list of paths; {s}", .{ name, usage }),
     }
     return null;
@@ -510,7 +670,13 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn known_fields(arena: Allocator, o: std.json.ObjectMap, known: []const []const u8, name: []const u8, usage: []const u8) Allocator.Error!?Outcome {
+fn known_fields(
+    arena: Allocator,
+    o: std.json.ObjectMap,
+    known: []const []const u8,
+    name: []const u8,
+    usage: []const u8,
+) Allocator.Error!?Outcome {
     for (o.keys()) |key| {
         for (known) |field| {
             if (std.mem.eql(u8, field, key)) break;
@@ -520,7 +686,13 @@ fn known_fields(arena: Allocator, o: std.json.ObjectMap, known: []const []const 
 }
 
 /// Writes each file in order. On a failure: the error, the files written and the rest.
-fn write_all(arena: Allocator, files: Files, name: []const u8, paths: []const []const u8, contents: []const []const u8) Failure!?Outcome {
+fn write_all(
+    arena: Allocator,
+    files: Files,
+    name: []const u8,
+    paths: []const []const u8,
+    contents: []const []const u8,
+) Failure!?Outcome {
     assert(paths.len == contents.len);
     for (paths, contents, 0..) |path, content, done| {
         const err = try files.write(arena, path, content);
@@ -528,7 +700,11 @@ fn write_all(arena: Allocator, files: Files, name: []const u8, paths: []const []
         if (done == 0) return try fail(arena, "{s}: {s}\nNo file was written.", .{ name, err });
         const written = try std.mem.join(arena, ", ", paths[0..done]);
         const rest = try std.mem.join(arena, ", ", paths[done..]);
-        return try fail(arena, "{s}: {s}\nwritten: {s}; not written: {s}", .{ name, err, written, rest });
+        return try fail(
+            arena,
+            "{s}: {s}\nwritten: {s}; not written: {s}",
+            .{ name, err, written, rest },
+        );
     }
     return null;
 }
@@ -557,16 +733,42 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
     const with = string_of(get(o, "with"));
     const glob = get(o, "glob");
     const paths = get(o, "paths");
-    if (find.len == 0 or with == null or (glob == null) == (paths == null)) return fail(arena, "{s}", .{REPLACE_USAGE});
-    const fields = [_][]const u8{ "find", "with", "glob", "paths", "regex", "expect", "dry", "kinds" };
+    if (find.len == 0 or with == null or (glob == null) == (paths == null)) return fail(
+        arena,
+        "{s}",
+        .{REPLACE_USAGE},
+    );
+    const fields = [_][]const u8{
+        "find",
+        "with",
+        "glob",
+        "paths",
+        "regex",
+        "expect",
+        "dry",
+        "kinds",
+    };
     if (try known_fields(arena, o, &fields, "replace_all", REPLACE_USAGE)) |refused| return refused;
     var bad: []const u8 = "";
     const keep = try kinds_of(arena, get(o, "kinds"), &bad);
     if (bad.len > 0) return fail(arena, "replace_all: {s}; {s}", .{ bad, REPLACE_USAGE });
     var list: std.ArrayList([]const u8) = .empty;
     if (glob) |g| {
-        if (try glob_paths(arena, files, g, "replace_all", REPLACE_USAGE, &list)) |refused| return refused;
-    } else if (try listed_paths(arena, paths.?, "replace_all", REPLACE_USAGE, &list)) |refused| return refused;
+        if (try glob_paths(
+            arena,
+            files,
+            g,
+            "replace_all",
+            REPLACE_USAGE,
+            &list,
+        )) |refused| return refused;
+    } else if (try listed_paths(
+        arena,
+        paths.?,
+        "replace_all",
+        REPLACE_USAGE,
+        &list,
+    )) |refused| return refused;
     const is_regex = truthy(get(o, "regex"));
     var refs: DollarRefs = .{ .repl = with.? };
     if (is_regex) refs = try dollar_refs(arena, with.?);
@@ -578,17 +780,42 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
     var total: u32 = 0;
     for (list.items) |path| {
         if (path.len == 0) return fail(arena, "replace_all: a path string is required", .{});
-        if (outside(path)) return fail(arena, "replace_all: {s} is outside the project (use a relative path inside it)", .{path});
+        if (outside(path)) return fail(
+            arena,
+            "replace_all: {s} is outside the project (use a relative path inside it)",
+            .{path},
+        );
         const read = try files.read(arena, path);
         if (read.binary) continue;
         if (read.err.len > 0) return fail(arena, "replace_all: {s}", .{read.err});
-        if (read.content.len > READ_WHOLE_MAX) return fail(arena, "replace_all: {s}", .{try over_whole(arena, path, read.content.len)});
+        if (read.content.len > READ_WHOLE_MAX) return fail(
+            arena,
+            "replace_all: {s}",
+            .{try over_whole(arena, path, read.content.len)},
+        );
         const comment = if (keep != null) try comment_of(arena, &table, path) else Comment{};
-        const res = try replace_text(arena, comment, read.content, find, refs.repl, is_regex, refs.top, keep, &skipped);
-        if (res.err.len > 0) return fail(arena, "replace_all: {s}\nNo file was written.", .{res.err});
+        const res = try replace_text(
+            arena,
+            comment,
+            read.content,
+            find,
+            refs.repl,
+            is_regex,
+            refs.top,
+            keep,
+            &skipped,
+        );
+        if (res.err.len > 0) return fail(
+            arena,
+            "replace_all: {s}\nNo file was written.",
+            .{res.err},
+        );
         if (res.count == 0) continue;
         const shown = preview_of(read.content, res.first);
-        try changed.append(arena, .{ .path = path, .count = res.count, .line = shown.line, .preview = shown.text });
+        try changed.append(
+            arena,
+            .{ .path = path, .count = res.count, .line = shown.line, .preview = shown.text },
+        );
         try contents.append(arena, res.out);
         total += res.count;
     }
@@ -600,15 +827,29 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
         try w.print(arena, "\n{s}: {d} (line {d}: {s})", .{ f.path, f.count, f.line, f.preview });
     }
     if (!expect_ok(get(o, "expect"), total)) {
-        return fail(arena, "replace_all: expected {s} replacements, found {s}\nNo file was written.", .{ try text_of(arena, get(o, "expect").?), w.items });
+        return fail(
+            arena,
+            "replace_all: expected {s} replacements, found {s}\nNo file was written.",
+            .{ try text_of(arena, get(o, "expect").?), w.items },
+        );
     }
     if (!dry and changed.items.len > 0) {
         const names = try arena.alloc([]const u8, changed.items.len);
         for (changed.items, names) |f, *name| name.* = f.path;
-        if (try write_all(arena, files, "replace_all", names, contents.items)) |refused| return refused;
+        if (try write_all(
+            arena,
+            files,
+            "replace_all",
+            names,
+            contents.items,
+        )) |refused| return refused;
     }
     const text = if (dry) try std.mem.concat(arena, u8, &.{ "dry run: ", w.items }) else w.items;
-    const details = try std.json.Stringify.valueAlloc(arena, .{ .total = total, .files = changed.items, .written = !dry, .text = text }, .{});
+    const details = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .total = total, .files = changed.items, .written = !dry, .text = text },
+        .{},
+    );
     return .{ .text = text, .details_json = details };
 }
 
@@ -630,21 +871,43 @@ const Step = struct {
     keep: ?[3]bool = null,
 };
 
-const EditFile = struct { path: []const u8, replaced: u32, inserted: u32, deleted: u32, line: u32, preview: []const u8 };
+const EditFile = struct {
+    path: []const u8,
+    replaced: u32,
+    inserted: u32,
+    deleted: u32,
+    line: u32,
+    preview: []const u8,
+};
 
 /// An insert's text in one file: placed by a step, already there, or without its anchor.
-const Insert = struct { text: []const u8, placed: bool = false, there: bool = false, lost: bool = false };
+const Insert = struct {
+    text: []const u8,
+    placed: bool = false,
+    there: bool = false,
+    lost: bool = false,
+};
 
 /// The steps of edit_files, checked; an Outcome when one is refused.
 fn parse_steps(arena: Allocator, steps: []const JsonValue, plan: []Step) Allocator.Error!?Outcome {
     for (steps, plan, 1..) |item, *step, n| {
-        if (item != .object) return try fail(arena, "edit_files: step {d} is not a table of fields; {s}", .{ n, EDIT_FILES_USAGE });
+        if (item != .object) return try fail(
+            arena,
+            "edit_files: step {d} is not a table of fields; {s}",
+            .{ n, EDIT_FILES_USAGE },
+        );
         const s = item.object;
         const find = get(s, "find");
         const insert = get(s, "insert");
         const delete = get(s, "delete");
-        const forms = @as(u8, @intFromBool(find != null)) + @intFromBool(insert != null) + @intFromBool(delete != null);
-        if (forms != 1) return try fail(arena, "edit_files: step {d} takes find (a replacement), insert or delete, one of them; {s}", .{ n, EDIT_FILES_USAGE });
+        const forms = @as(u8, @intFromBool(find != null)) + @intFromBool(
+            insert != null,
+        ) + @intFromBool(delete != null);
+        if (forms != 1) return try fail(
+            arena,
+            "edit_files: step {d} takes find (a replacement), insert or delete, one of them; {s}",
+            .{ n, EDIT_FILES_USAGE },
+        );
         const allowed: []const []const u8 = if (find != null)
             &.{ "find", "with", "regex", "kinds" }
         else if (delete != null)
@@ -654,26 +917,46 @@ fn parse_steps(arena: Allocator, steps: []const JsonValue, plan: []Step) Allocat
         for (s.keys()) |key| {
             for (allowed) |field| {
                 if (std.mem.eql(u8, field, key)) break;
-            } else return try fail(arena, "edit_files: step {d}: unknown field {s}; fields: {s}", .{ n, key, try std.mem.join(arena, ", ", allowed) });
+            } else return try fail(
+                arena,
+                "edit_files: step {d}: unknown field {s}; fields: {s}",
+                .{ n, key, try std.mem.join(arena, ", ", allowed) },
+            );
         }
         if (delete) |d| {
-            if (d != .string or d.string.len == 0) return try fail(arena, "edit_files: step {d}: delete is a regex of the lines to remove (not empty); {s}", .{ n, EDIT_FILES_USAGE });
+            if (d != .string or d.string.len == 0) return try fail(
+                arena,
+                "edit_files: step {d}: delete is a regex of the lines to remove (not empty); {s}",
+                .{ n, EDIT_FILES_USAGE },
+            );
             step.* = .{ .delete = d.string };
             continue;
         }
         if (find) |f| {
             const with = string_of(get(s, "with"));
-            if (f != .string or f.string.len == 0 or with == null) return try fail(arena, "edit_files: step {d}: find (not empty) and with are strings; {s}", .{ n, EDIT_FILES_USAGE });
+            if (f != .string or f.string.len == 0 or with == null) return try fail(
+                arena,
+                "edit_files: step {d}: find (not empty) and with are strings; {s}",
+                .{ n, EDIT_FILES_USAGE },
+            );
             step.* = .{ .find = f.string, .repl = with.?, .is_regex = truthy(get(s, "regex")) };
             if (step.is_regex) {
                 const refs = try dollar_refs(arena, with.?);
-                if (refs.err.len > 0) return try fail(arena, "edit_files: step {d}: {s}\nNo file was written.", .{ n, refs.err });
+                if (refs.err.len > 0) return try fail(
+                    arena,
+                    "edit_files: step {d}: {s}\nNo file was written.",
+                    .{ n, refs.err },
+                );
                 step.repl = refs.repl;
                 step.top = refs.top;
             }
             var bad: []const u8 = "";
             step.keep = try kinds_of(arena, get(s, "kinds"), &bad);
-            if (bad.len > 0) return try fail(arena, "edit_files: step {d}: {s}; {s}", .{ n, bad, EDIT_FILES_USAGE });
+            if (bad.len > 0) return try fail(
+                arena,
+                "edit_files: step {d}: {s}; {s}",
+                .{ n, bad, EDIT_FILES_USAGE },
+            );
             continue;
         }
         const after = get(s, "after");
@@ -683,9 +966,18 @@ fn parse_steps(arena: Allocator, steps: []const JsonValue, plan: []Step) Allocat
         const wrong = text.len == 0 or (after != null and before != null) or
             (after != null and after.? != .string) or (before != null and before.? != .string) or
             (unless != null and unless.? != .string);
-        if (wrong) return try fail(arena, "edit_files: step {d}: insert is a text (not empty); after or before (one of them) and unless are regex strings; {s}", .{ n, EDIT_FILES_USAGE });
+        if (wrong) return try fail(
+            arena,
+            "edit_files: step {d}: insert is a text (not empty); after or before (one of them) " ++
+                "and unless are regex strings; {s}",
+            .{ n, EDIT_FILES_USAGE },
+        );
         step.* = .{
-            .insert = if (std.mem.endsWith(u8, text, "\n")) text else try std.mem.concat(arena, u8, &.{ text, "\n" }),
+            .insert = if (std.mem.endsWith(u8, text, "\n")) text else try std.mem.concat(
+                arena,
+                u8,
+                &.{ text, "\n" },
+            ),
             .anchor = if (after) |a| a.string else if (before) |b| b.string else "",
             .before = before != null,
             .unless = if (unless) |u| u.string else "",
@@ -707,12 +999,24 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
     const paths = get(o, "paths");
     const glob = get(o, "glob");
     const steps = get(o, "steps");
-    if (steps == null or steps.? != .array or steps.?.array.items.len == 0 or (paths != null and glob != null)) {
+    if (steps == null or steps.? != .array or steps.?.array.items.len == 0 or
+        (paths != null and glob != null))
+    {
         return fail(arena, "{s}", .{EDIT_FILES_USAGE});
     }
-    if (paths == null and glob == null) return fail(arena, "edit_files: no paths and no glob; {s}", .{EDIT_FILES_USAGE});
+    if (paths == null and glob == null) return fail(
+        arena,
+        "edit_files: no paths and no glob; {s}",
+        .{EDIT_FILES_USAGE},
+    );
     const fields = [_][]const u8{ "paths", "glob", "steps", "expect", "dry" };
-    if (try known_fields(arena, o, &fields, "edit_files", EDIT_FILES_USAGE)) |refused| return refused;
+    if (try known_fields(
+        arena,
+        o,
+        &fields,
+        "edit_files",
+        EDIT_FILES_USAGE,
+    )) |refused| return refused;
     const plan = try arena.alloc(Step, steps.?.array.items.len);
     if (try parse_steps(arena, steps.?.array.items, plan)) |refused| return refused;
     var has_find = false;
@@ -721,12 +1025,26 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
     for (plan) |step| {
         has_find = has_find or step.find.len > 0;
         filter = filter or step.keep != null;
-        extra += step.find.len + step.repl.len + step.insert.len + step.anchor.len + step.unless.len + step.delete.len;
+        extra += step.find.len + step.repl.len + step.insert.len + step.anchor.len +
+            step.unless.len + step.delete.len;
     }
     var list: std.ArrayList([]const u8) = .empty;
     if (glob) |g| {
-        if (try glob_paths(arena, files, g, "edit_files", EDIT_FILES_USAGE, &list)) |refused| return refused;
-    } else if (try listed_paths(arena, paths.?, "edit_files", EDIT_FILES_USAGE, &list)) |refused| return refused;
+        if (try glob_paths(
+            arena,
+            files,
+            g,
+            "edit_files",
+            EDIT_FILES_USAGE,
+            &list,
+        )) |refused| return refused;
+    } else if (try listed_paths(
+        arena,
+        paths.?,
+        "edit_files",
+        EDIT_FILES_USAGE,
+        &list,
+    )) |refused| return refused;
     const table = try languages.merge(arena, &.{});
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var changed: std.ArrayList(EditFile) = .empty;
@@ -746,10 +1064,18 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
         while (std.mem.startsWith(u8, path, "./")) path = path[2..];
         if ((try seen.getOrPut(arena, path)).found_existing) continue;
         if (path.len == 0) return fail(arena, "edit_files: a path string is required", .{});
-        if (outside(path)) return fail(arena, "edit_files: {s} is outside the project (use a relative path inside it)", .{path});
+        if (outside(path)) return fail(
+            arena,
+            "edit_files: {s} is outside the project (use a relative path inside it)",
+            .{path},
+        );
         const read = try files.read(arena, path);
         if (read.binary) continue;
-        if (read.err.len > 0) return fail(arena, "edit_files: {s}\nNo file was written.", .{read.err});
+        if (read.err.len > 0) return fail(
+            arena,
+            "edit_files: {s}\nNo file was written.",
+            .{read.err},
+        );
         read_count += 1;
         const original = read.content;
         if (original.len + extra > TEXT_MAX) {
@@ -770,8 +1096,22 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
         var had = false;
         for (plan, 0..) |step, i| {
             if (step.find.len > 0) {
-                const res = try replace_text(arena, comment, s, step.find, step.repl, step.is_regex, step.top, step.keep, &skipped);
-                if (res.err.len > 0) return fail(arena, "edit_files: step {d}: {s}\nNo file was written.", .{ i + 1, res.err });
+                const res = try replace_text(
+                    arena,
+                    comment,
+                    s,
+                    step.find,
+                    step.repl,
+                    step.is_regex,
+                    step.top,
+                    step.keep,
+                    &skipped,
+                );
+                if (res.err.len > 0) return fail(
+                    arena,
+                    "edit_files: step {d}: {s}\nNo file was written.",
+                    .{ i + 1, res.err },
+                );
                 if (res.count > 0) {
                     s = res.out;
                     replaced += res.count;
@@ -781,7 +1121,11 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             }
             if (step.delete.len > 0) {
                 const res = try delete_lines(arena, s, step.delete);
-                if (res.err.len > 0) return fail(arena, "edit_files: step {d} delete: {s}\nNo file was written.", .{ i + 1, res.err });
+                if (res.err.len > 0) return fail(
+                    arena,
+                    "edit_files: step {d} delete: {s}\nNo file was written.",
+                    .{ i + 1, res.err },
+                );
                 s = res.out;
                 deleted += res.n;
                 per[i] += res.n;
@@ -800,7 +1144,11 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             var there = false;
             if (step.unless.len > 0) {
                 const res = try line_find(arena, s, step.unless, false);
-                if (res.err.len > 0) return fail(arena, "edit_files: step {d} unless: {s}\nNo file was written.", .{ i + 1, res.err });
+                if (res.err.len > 0) return fail(
+                    arena,
+                    "edit_files: step {d} unless: {s}\nNo file was written.",
+                    .{ i + 1, res.err },
+                );
                 there = res.found;
             } else there = try has_line(arena, s, step.insert);
             if (there) {
@@ -812,7 +1160,11 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             var text = step.insert;
             if (step.anchor.len > 0) {
                 const res = try line_find(arena, s, step.anchor, step.last);
-                if (res.err.len > 0) return fail(arena, "edit_files: step {d} anchor: {s}\nNo file was written.", .{ i + 1, res.err });
+                if (res.err.len > 0) return fail(
+                    arena,
+                    "edit_files: step {d} anchor: {s}\nNo file was written.",
+                    .{ i + 1, res.err },
+                );
                 if (!res.found) {
                     x.lost = true;
                     continue;
@@ -823,7 +1175,8 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
                         x.lost = true;
                         continue;
                     };
-                    if (at == s.len and s.len > 0 and s[s.len - 1] != '\n') text = try std.mem.concat(arena, u8, &.{ "\n", text });
+                    if (at == s.len and s.len > 0 and s[s.len - 1] != '\n') text =
+                        try std.mem.concat(arena, u8, &.{ "\n", text });
                 }
             }
             s = try std.mem.concat(arena, u8, &.{ s[0..at], text, s[at..] });
@@ -845,7 +1198,17 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
         var q: usize = 0;
         while (q < s.len and q < original.len and s[q] == original[q]) q += 1;
         const shown = preview_of(s, q);
-        try changed.append(arena, .{ .path = path, .replaced = replaced, .inserted = inserted, .deleted = deleted, .line = shown.line, .preview = shown.text });
+        try changed.append(
+            arena,
+            .{
+                .path = path,
+                .replaced = replaced,
+                .inserted = inserted,
+                .deleted = deleted,
+                .line = shown.line,
+                .preview = shown.text,
+            },
+        );
         try contents.append(arena, s);
         try writes.append(arena, !std.mem.eql(u8, s, original));
         total += replaced;
@@ -858,7 +1221,11 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
         deleted_all += f.deleted;
     }
     var w: std.ArrayList(u8) = .empty;
-    try w.print(arena, "{d} replacements, {d} inserts and {d} deleted lines in {d} files", .{ total, inserted_all, deleted_all, changed.items.len });
+    try w.print(
+        arena,
+        "{d} replacements, {d} inserts and {d} deleted lines in {d} files",
+        .{ total, inserted_all, deleted_all, changed.items.len },
+    );
     for (counts, plan, 1..) |n, step, i| {
         if (n > 0) continue;
         var what: []const u8 = "find";
@@ -871,17 +1238,29 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             text = step.delete;
         }
         if (text.len > PREVIEW / 2) text = text[0 .. PREVIEW / 2];
-        try w.print(arena, "\nstep {d} ({s} \"{s}\"): 0 changes in {d} files", .{ i, what, text, read_count });
+        try w.print(
+            arena,
+            "\nstep {d} ({s} \"{s}\"): 0 changes in {d} files",
+            .{ i, what, text, read_count },
+        );
     }
     if (filter and skipped[0] + skipped[1] + skipped[2] > 0) try skipped_line(&w, arena, skipped);
     try paths_line(&w, arena, "no anchor (file not changed)", missing.items);
     try paths_line(&w, arena, "over 1 MiB (file not changed)", big.items);
     try paths_line(&w, arena, "insert already there", present.items);
     for (changed.items[0..@min(changed.items.len, SHOWN)]) |f| {
-        try w.print(arena, "\n{s}: {d} replaced, {d} inserted, {d} deleted (line {d}: {s})", .{ f.path, f.replaced, f.inserted, f.deleted, f.line, f.preview });
+        try w.print(
+            arena,
+            "\n{s}: {d} replaced, {d} inserted, {d} deleted (line {d}: {s})",
+            .{ f.path, f.replaced, f.inserted, f.deleted, f.line, f.preview },
+        );
     }
     if (!expect_ok(get(o, "expect"), total)) {
-        return fail(arena, "edit_files: expected {s} replacements, found {s}\nNo file was written.", .{ try text_of(arena, get(o, "expect").?), w.items });
+        return fail(
+            arena,
+            "edit_files: expected {s} replacements, found {s}\nNo file was written.",
+            .{ try text_of(arena, get(o, "expect").?), w.items },
+        );
     }
     if (!dry) {
         var names: std.ArrayList([]const u8) = .empty;
@@ -891,7 +1270,13 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
             try names.append(arena, f.path);
             try texts.append(arena, content);
         }
-        if (try write_all(arena, files, "edit_files", names.items, texts.items)) |refused| return refused;
+        if (try write_all(
+            arena,
+            files,
+            "edit_files",
+            names.items,
+            texts.items,
+        )) |refused| return refused;
     }
     const text = if (dry) try std.mem.concat(arena, u8, &.{ "dry run: ", w.items }) else w.items;
     const details = try std.json.Stringify.valueAlloc(arena, .{
@@ -906,7 +1291,12 @@ pub fn edit_files(arena: Allocator, files: Files, args: JsonValue) Failure!Outco
 }
 
 /// "\nlabel: N files: a, b" (nothing when no path).
-fn paths_line(w: *std.ArrayList(u8), arena: Allocator, label: []const u8, paths: []const []const u8) Allocator.Error!void {
+fn paths_line(
+    w: *std.ArrayList(u8),
+    arena: Allocator,
+    label: []const u8,
+    paths: []const []const u8,
+) Allocator.Error!void {
     if (paths.len == 0) return;
     try w.print(arena, "\n{s}: {d} files: ", .{ label, paths.len });
     for (paths, 0..) |path, i| {

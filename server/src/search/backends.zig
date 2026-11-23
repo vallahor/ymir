@@ -638,7 +638,12 @@ fn by_rg(
 
 /// A `.gitignore` in a folder between `root` and `root/scope` (both excluded); true too for a
 /// scope deeper than RG_SCOPE_DEPTH_MAX folders, which the walk then takes.
-fn ignore_between(arena: Allocator, io: Io, root: []const u8, scope: []const u8) Allocator.Error!bool {
+fn ignore_between(
+    arena: Allocator,
+    io: Io,
+    root: []const u8,
+    scope: []const u8,
+) Allocator.Error!bool {
     var parts = std.mem.tokenizeAny(u8, scope, "/\\");
     var base: []const u8 = root;
     var depth: u32 = 0;
@@ -646,7 +651,10 @@ fn ignore_between(arena: Allocator, io: Io, root: []const u8, scope: []const u8)
         if (depth >= RG_SCOPE_DEPTH_MAX) return true;
         if (parts.peek() == null) return false;
         base = try std.fs.path.join(arena, &.{ base, part });
-        if (exists(io, try std.fs.path.join(arena, &.{ base, ignore_module.FILE_NAME }))) return true;
+        if (exists(
+            io,
+            try std.fs.path.join(arena, &.{ base, ignore_module.FILE_NAME }),
+        )) return true;
     }
     return false;
 }
@@ -659,7 +667,9 @@ fn exists(io: Io, path: []const u8) bool {
 /// `start` relative to `root`: "" for the root itself; null when it is not under it.
 pub fn scope_of(root: []const u8, start: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, start, root)) return "";
-    if (start.len > root.len and std.mem.startsWith(u8, start, root) and std.fs.path.isSep(start[root.len])) {
+    if (start.len > root.len and std.mem.startsWith(u8, start, root) and std.fs.path.isSep(
+        start[root.len],
+    )) {
         return start[root.len + 1 ..];
     }
     return null;
@@ -736,7 +746,10 @@ test "search backends: a coverage verdict holds per folder until a rescan or its
     try testing.expectEqual(Searcher.CoverLookup{ .kept = true }, try searcher.cover_get("/r/a"));
     // The time of a verdict ends.
     try testing.expectEqualStrings("/r/a", searcher.covers[0].start);
-    searcher.covers[0].expires = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake });
+    searcher.covers[0].expires = .fromNow(
+        testing.io,
+        .{ .raw = .fromMilliseconds(-1), .clock = .awake },
+    );
     try testing.expectEqual(Searcher.CoverLookup{ .check = 1 }, try searcher.cover_get("/r/a"));
     // More folders than entries: a new one takes the next entry in turn.
     for (0..COVERS_MAX + 2) |n| {
@@ -766,9 +779,15 @@ test "search backends: a missing rg and a missing fff fall back to the walk" {
     const missing = try std.fs.path.join(arena, &.{ root, "none" });
     var searcher = try test_searcher(root, .{ .rg = missing, .fff = .{ .override = missing } });
     defer searcher.deinit();
-    try testing.expectEqual(null, try searcher.files(arena, root, .list, 10, .{ .io = testing.io }));
+    try testing.expectEqual(
+        null,
+        try searcher.files(arena, root, .list, 10, .{ .io = testing.io }),
+    );
     // A library whose index does not open: fff stays skipped.
-    var broken = try test_searcher(root, .{ .rg = missing, .fff = .{ .override = test_options.fake_fff } });
+    var broken = try test_searcher(
+        root,
+        .{ .rg = missing, .fff = .{ .override = test_options.fake_fff } },
+    );
     defer broken.deinit();
     try testing.expectEqual(null, try broken.files(arena, root, .list, 10, .{ .io = testing.io }));
     try testing.expect(broken.fff_state == .absent);
@@ -790,7 +809,9 @@ test "search backends: a cancel and the deadline end an rg that hangs, and its p
     // The fake rg prints one file and hangs.
     var searcher = try test_searcher(root, .{ .order = .rg, .rg = test_options.fake_rg });
     defer searcher.deinit();
-    const query: Query = .{ .grep = .{ .pattern = "word", .literal = false, .ignore_case = false } };
+    const query: Query = .{
+        .grep = .{ .pattern = "word", .literal = false, .ignore_case = false },
+    };
     var flag: std.atomic.Value(bool) = .init(false);
     const setter = try std.Thread.spawn(.{}, set_after, .{ &flag, 100 });
     const start = Io.Clock.Timestamp.now(testing.io, .awake);
@@ -799,10 +820,16 @@ test "search backends: a cancel and the deadline end an rg that hangs, and its p
     try testing.expectError(error.Canceled, canceled);
     try testing.expect(start.untilNow(testing.io).raw.toMilliseconds() < 2_000);
     const timed = Io.Clock.Timestamp.now(testing.io, .awake);
-    try testing.expectError(error.Timeout, searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 150)));
+    try testing.expectError(
+        error.Timeout,
+        searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 150)),
+    );
     try testing.expect(timed.untilNow(testing.io).raw.toMilliseconds() < 2_000);
     // A stop set before the search: no backend starts.
-    try testing.expectError(error.Canceled, searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag }));
+    try testing.expectError(
+        error.Canceled,
+        searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag }),
+    );
 }
 
 test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB)" {
@@ -820,23 +847,47 @@ test "search backends: a cancel and the deadline end an fff search (YMIR_FFF_LIB
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "word\n" });
     var searcher = try test_searcher(root, .{ .rg = "", .fff = .{ .override = library } });
     defer searcher.deinit();
-    const query: Query = .{ .grep = .{ .pattern = "word", .literal = false, .ignore_case = false } };
+    const query: Query =
+        .{ .grep = .{ .pattern = "word", .literal = false, .ignore_case = false } };
     var flag: std.atomic.Value(bool) = .init(true);
-    try testing.expectError(error.Canceled, searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag }));
-    const passed: Stop = .{ .io = testing.io, .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }) };
+    try testing.expectError(
+        error.Canceled,
+        searcher.files(arena, root, query, 10, .{ .io = testing.io, .flag = &flag }),
+    );
+    const passed: Stop = .{
+        .io = testing.io,
+        .deadline = .fromNow(testing.io, .{ .raw = .fromMilliseconds(-1), .clock = .awake }),
+    };
     try testing.expectError(error.Timeout, searcher.files(arena, root, query, 10, passed));
     // The stops came before the index opened: this search opens it, waits for its scan and answers.
-    const found = (try searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 20_000))).?;
+    const found = (try searcher.files(
+        arena,
+        root,
+        query,
+        10,
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
     try testing.expectEqual(Backend.fff, found.backend);
     try testing.expectEqual(1, found.paths.len);
     try testing.expectEqualStrings("a.txt", found.paths[0]);
     // A file written after the scan: a noted change rescans before the next search.
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.txt", .data = "word\n" });
     searcher.note_change();
-    const again = (try searcher.files(arena, root, query, 10, Stop.after_ms(testing.io, null, 20_000))).?;
+    const again = (try searcher.files(
+        arena,
+        root,
+        query,
+        10,
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
     try testing.expectEqual(2, again.paths.len);
     // The file finder: fff ranks the paths; another order leaves the ranking to the caller.
-    const best = (try searcher.ranked(arena, "b.txt", 5, Stop.after_ms(testing.io, null, 20_000))).?;
+    const best = (try searcher.ranked(
+        arena,
+        "b.txt",
+        5,
+        Stop.after_ms(testing.io, null, 20_000),
+    )).?;
     try testing.expect(best.len >= 1);
     try testing.expectEqualStrings("b.txt", best[0]);
     const empty = (try searcher.ranked(arena, "", 5, Stop.after_ms(testing.io, null, 20_000))).?;

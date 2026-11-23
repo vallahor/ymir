@@ -85,8 +85,8 @@ pub const CallStack = struct {
     base: u32 = 0,
     func: FuncId = .none,
     line: i32 = 0,
-    /// A builtin's result list of up to three values is this buffer, valid until the next builtin call of this coroutine
-    /// (every caller copies or reads it before it calls again).
+    /// A builtin's result list of up to three values is this buffer, valid until the next builtin
+    /// call of this coroutine (every caller copies or reads it before it calls again).
     ret_buf: [3]Value = @splat(NIL),
     /// The `<close>` values in scope (close.zig).
     tbc: std.ArrayList(Value) = .empty,
@@ -489,7 +489,11 @@ fn eval_global(ev: *Eval, id: NodeId) Error!Value {
     const c = ev.cur();
     assert(c.nodes.items(.data)[id].lhs == 0);
     if (c.env_moved) return env_get(ev, id);
-    const v = value.raw_get_key(&ev.o, ev.globals, eval_ast.name_key(c, c.nodes.items(.data)[id].rhs));
+    const v = value.raw_get_key(
+        &ev.o,
+        ev.globals,
+        eval_ast.name_key(c, c.nodes.items(.data)[id].rhs),
+    );
     if (v.kind == .nil and ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
         return env_get(ev, id); // _G's __index (setmetatable(_G, ...))
     }
@@ -526,13 +530,23 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
             if (t.u.t == ev.watch) watched(ev, k);
             const v = value.raw_get(&ev.o, t.u.t, k);
             if (v.kind != .nil) return v;
-            if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(ev, t, k, site);
+            if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(
+                ev,
+                t,
+                k,
+                site,
+            );
             return v;
         },
         .string => {
             assert(ev.string_mt != .none);
             const h = meta.string_mt_index(ev);
-            if (h.kind != .table or h.u.t != ev.string_lib) return meta.string_index_meta(ev, t, k, site);
+            if (h.kind != .table or h.u.t != ev.string_lib) return meta.string_index_meta(
+                ev,
+                t,
+                k,
+                site,
+            );
             return value.raw_get(&ev.o, ev.string_lib, k);
         },
         else => {},
@@ -553,13 +567,23 @@ fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
             if (t.u.t == ev.watch) watched(ev, value.str_value(key.s));
             const v = value.raw_get_key(&ev.o, t.u.t, key);
             if (v.kind != .nil) return v;
-            if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(ev, t, value.str_value(key.s), site);
+            if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(
+                ev,
+                t,
+                value.str_value(key.s),
+                site,
+            );
             return v;
         },
         .string => {
             assert(ev.string_mt != .none);
             const h = meta.string_mt_index(ev);
-            if (h.kind != .table or h.u.t != ev.string_lib) return meta.string_index_meta(ev, t, value.str_value(key.s), site);
+            if (h.kind != .table or h.u.t != ev.string_lib) return meta.string_index_meta(
+                ev,
+                t,
+                value.str_value(key.s),
+                site,
+            );
             return value.raw_get_key(&ev.o, ev.string_lib, key);
         },
         else => {},
@@ -580,7 +604,14 @@ fn index_error(ev: *Eval, t: Value, site: ?Site) Error {
     @branchHint(.cold);
     const line = if (site) |s| s.line else current_line(ev);
     const a = if (site) |s| s.a else 0;
-    return origin.type_errorf(ev, line, a, t, "attempt to index a {s} value{s}", .{ value.type_name(t), try var_info(ev, a) });
+    return origin.type_errorf(
+        ev,
+        line,
+        a,
+        t,
+        "attempt to index a {s} value{s}",
+        .{ value.type_name(t), try var_info(ev, a) },
+    );
 }
 
 /// t[k] = v with metatables. site null: no node.
@@ -617,7 +648,12 @@ fn env_of(ev: *Eval, id: NodeId) Error!Value {
     const cell = env_cell(ev);
     const env = if (cell != .none) ev.o.cells.items[@backingInt(cell)] else NIL;
     if (env.kind != .table) {
-        return rt_errorf(ev, c.nodes.items(.line)[id], "attempt to index a {s} value (upvalue '_ENV')", .{value.type_name(env)});
+        return rt_errorf(
+            ev,
+            c.nodes.items(.line)[id],
+            "attempt to index a {s} value (upvalue '_ENV')",
+            .{value.type_name(env)},
+        );
     }
     return env;
 }
@@ -646,16 +682,33 @@ fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
     const line = c.nodes.items(.line)[id];
     if (c.nodes.items(.kind)[id] == .method_call) {
         const name = eval_ast.name_text(c, eval_ast.field(c, id, .name));
-        return rt_errorf(ev, line, "attempt to call a {s} value (method '{s}')", .{ value.type_name(fv), name });
+        return rt_errorf(
+            ev,
+            line,
+            "attempt to call a {s} value (method '{s}')",
+            .{ value.type_name(fv), name },
+        );
     }
     const a = c.nodes.items(.data)[id].lhs;
-    return origin.type_errorf(ev, line, a, fv, "attempt to call a {s} value{s}", .{ value.type_name(fv), try var_info(ev, a) });
+    return origin.type_errorf(
+        ev,
+        line,
+        a,
+        fv,
+        "attempt to call a {s} value{s}",
+        .{ value.type_name(fv), try var_info(ev, a) },
+    );
 }
 
 pub fn call_value(ev: *Eval, fv: Value, args: []const Value) Error![]const Value {
     if (fv.kind == .function) return call_function(ev, fv.u.func, args);
     const t = try meta.call_target(ev, fv, args) orelse
-        return rt_errorf(ev, current_line(ev), "attempt to call a {s} value", .{value.type_name(fv)});
+        return rt_errorf(
+            ev,
+            current_line(ev),
+            "attempt to call a {s} value",
+            .{value.type_name(fv)},
+        );
     return call_function(ev, t.f, t.args);
 }
 
@@ -718,7 +771,12 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
 }
 
 /// A built-in called where Lua names it so in argument errors (the generic for's iterator).
-fn call_function_named(ev: *Eval, f: FuncId, args: []const Value, name: []const u8) Error![]const Value {
+fn call_function_named(
+    ev: *Eval,
+    f: FuncId,
+    args: []const Value,
+    name: []const u8,
+) Error![]const Value {
     const fi = @backingInt(f);
     if (ev.o.funcs.items(.native)[fi] == .none) return call_function(ev, f, args);
     const saved = ev.o.natives.items(.name)[ev.o.native_index(fi)];
@@ -785,7 +843,14 @@ fn bitwise_meta(ev: *Eval, op: Op, a: Value, b: Value, id: NodeId) Error!Value {
     if (aok and bok) return rt_error(ev, line, "number has no integer representation");
     const culprit = if (aok) b else a;
     const cn = if (aok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
-    return origin.type_errorf(ev, line, cn, culprit, "attempt to perform bitwise operation on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
+    return origin.type_errorf(
+        ev,
+        line,
+        cn,
+        culprit,
+        "attempt to perform bitwise operation on a {s} value{s}",
+        .{ value.type_name(culprit), try var_info(ev, cn) },
+    );
 }
 
 /// An arithmetic operand that is no number: the metamethod, else the error.
@@ -797,14 +862,33 @@ fn arith_meta(ev: *Eval, op: Op, a: Value, b: Value, xok: bool, id: NodeId) Erro
     const line = c.nodes.items(.line)[id];
     // a string operand: the string metatable's __add (lstrlib.c trymt) raises
     if (a.kind == .string or b.kind == .string) {
-        return rt_errorf(ev, line, "attempt to {s} a '{s}' with a '{s}'", .{ string_mm_name(op), value.type_name(a), value.type_name(b) });
+        return rt_errorf(
+            ev,
+            line,
+            "attempt to {s} a '{s}' with a '{s}'",
+            .{ string_mm_name(op), value.type_name(a), value.type_name(b) },
+        );
     }
     const culprit = if (xok) b else a;
     const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
     if (culprit.kind == .string) {
-        return origin.type_errorf(ev, line, cn, culprit, "attempt to perform arithmetic on a string value{s}", .{try var_info(ev, cn)});
+        return origin.type_errorf(
+            ev,
+            line,
+            cn,
+            culprit,
+            "attempt to perform arithmetic on a string value{s}",
+            .{try var_info(ev, cn)},
+        );
     }
-    return origin.type_errorf(ev, line, cn, culprit, "attempt to perform arithmetic on a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
+    return origin.type_errorf(
+        ev,
+        line,
+        cn,
+        culprit,
+        "attempt to perform arithmetic on a {s} value{s}",
+        .{ value.type_name(culprit), try var_info(ev, cn) },
+    );
 }
 
 /// The metamethod name lstrlib.c trymt prints (mtname + 2).
@@ -831,11 +915,19 @@ fn arith(ev: *Eval, comptime op: Op, x: Value, y: Value, id: NodeId) Error!Value
                 .sub => return value.int_value(a -% b),
                 .mul => return value.int_value(a *% b),
                 .idiv => {
-                    if (b == 0) return rt_error(ev, ev.cur().nodes.items(.line)[id], "attempt to perform 'n//0'");
+                    if (b == 0) return rt_error(
+                        ev,
+                        ev.cur().nodes.items(.line)[id],
+                        "attempt to perform 'n//0'",
+                    );
                     return value.int_value(int_idiv(a, b));
                 },
                 .mod => {
-                    if (b == 0) return rt_error(ev, ev.cur().nodes.items(.line)[id], "attempt to perform 'n%%0'");
+                    if (b == 0) return rt_error(
+                        ev,
+                        ev.cur().nodes.items(.line)[id],
+                        "attempt to perform 'n%%0'",
+                    );
                     return value.int_value(int_mod(a, b));
                 },
                 else => comptime unreachable,
@@ -874,7 +966,12 @@ fn compare_meta(ev: *Eval, a: Value, b: Value, le: bool, id: NodeId) Error!Value
     const line = ev.cur().nodes.items(.line)[id];
     const ta = value.type_name(a);
     const tb = value.type_name(b);
-    if (std.mem.eql(u8, ta, tb)) return rt_errorf(ev, line, "attempt to compare two {s} values", .{ta});
+    if (std.mem.eql(u8, ta, tb)) return rt_errorf(
+        ev,
+        line,
+        "attempt to compare two {s} values",
+        .{ta},
+    );
     return rt_errorf(ev, line, "attempt to compare {s} with {s}", .{ ta, tb });
 }
 
@@ -933,7 +1030,14 @@ fn concat_meta(ev: *Eval, a: Value, b: Value, xok: bool, id: NodeId) Error!Value
     const c = ev.cur();
     const culprit = if (xok) b else a;
     const cn = if (xok) c.nodes.items(.data)[id].rhs else c.nodes.items(.data)[id].lhs;
-    return origin.type_errorf(ev, c.nodes.items(.line)[id], cn, culprit, "attempt to concatenate a {s} value{s}", .{ value.type_name(culprit), try var_info(ev, cn) });
+    return origin.type_errorf(
+        ev,
+        c.nodes.items(.line)[id],
+        cn,
+        culprit,
+        "attempt to concatenate a {s} value{s}",
+        .{ value.type_name(culprit), try var_info(ev, cn) },
+    );
 }
 
 /// A unary operator's value; id is the unary node.
@@ -965,7 +1069,11 @@ fn unary_op(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
         },
         else => {
             @branchHint(.cold);
-            return rt_error(ev, ev.cur().nodes.items(.line)[id], "native engine: unsupported operator");
+            return rt_error(
+                ev,
+                ev.cur().nodes.items(.line)[id],
+                "native engine: unsupported operator",
+            );
         },
     }
 }
@@ -981,14 +1089,41 @@ fn unary_meta(ev: *Eval, op: Op, x: Value, id: NodeId) Error!Value {
     const line = c.nodes.items(.line)[id];
     const a = c.nodes.items(.data)[id].lhs;
     switch (op) {
-        .len => return origin.type_errorf(ev, line, a, x, "attempt to get length of a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) }),
+        .len => return origin.type_errorf(
+            ev,
+            line,
+            a,
+            x,
+            "attempt to get length of a {s} value{s}",
+            .{ value.type_name(x), try var_info(ev, a) },
+        ),
         .neg => {
-            if (x.kind == .string) return rt_error(ev, line, "attempt to unm a 'string' with a 'string'");
-            return origin.type_errorf(ev, line, a, x, "attempt to perform arithmetic on a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) });
+            if (x.kind == .string) return rt_error(
+                ev,
+                line,
+                "attempt to unm a 'string' with a 'string'",
+            );
+            return origin.type_errorf(
+                ev,
+                line,
+                a,
+                x,
+                "attempt to perform arithmetic on a {s} value{s}",
+                .{ value.type_name(x), try var_info(ev, a) },
+            );
         },
         .bnot => {
-            if (value.to_number(&ev.o, x) != null) return rt_error(ev, line, "number has no integer representation");
-            return rt_errorf(ev, line, "attempt to perform bitwise operation on a {s} value{s}", .{ value.type_name(x), try var_info(ev, a) });
+            if (value.to_number(&ev.o, x) != null) return rt_error(
+                ev,
+                line,
+                "number has no integer representation",
+            );
+            return rt_errorf(
+                ev,
+                line,
+                "attempt to perform bitwise operation on a {s} value{s}",
+                .{ value.type_name(x), try var_info(ev, a) },
+            );
         },
         else => unreachable,
     }
@@ -1000,7 +1135,12 @@ fn assign_target(ev: *Eval, t: NodeId, v: Value) Error!void {
     const ci = @backingInt(ev.code);
     const c = ev.cur();
     switch (c.nodes.items(.kind)[t]) {
-        .local => return set_local(ev, eval_ast.var_of(c, @intCast(c.nodes.items(.data)[t].lhs)), v, false),
+        .local => return set_local(
+            ev,
+            eval_ast.var_of(c, @intCast(c.nodes.items(.data)[t].lhs)),
+            v,
+            false,
+        ),
         .upvalue => {
             const cell = upvals(ev)[@intCast(c.nodes.items(.data)[t].lhs)];
             ev.o.cells.items[@backingInt(cell)] = v;
@@ -1011,11 +1151,21 @@ fn assign_target(ev: *Eval, t: NodeId, v: Value) Error!void {
             if (c.env_moved or ev.o.tables.items(.mt)[@backingInt(ev.globals)] != .none) {
                 return env_set(ev, t, v);
             }
-            try value.raw_set_key(&ev.o, ev.arena, ev.globals, eval_ast.name_key(c, c.nodes.items(.data)[t].rhs), v);
+            try value.raw_set_key(
+                &ev.o,
+                ev.arena,
+                ev.globals,
+                eval_ast.name_key(c, c.nodes.items(.data)[t].rhs),
+                v,
+            );
         },
         else => {
             @branchHint(.cold);
-            return rt_error(ev, c.nodes.items(.line)[t], "native engine: unsupported assignment target");
+            return rt_error(
+                ev,
+                c.nodes.items(.line)[t],
+                "native engine: unsupported assignment target",
+            );
         },
     }
 }
@@ -1057,8 +1207,14 @@ fn for_count(init: i64, limit: Value, si: i64) ?u64 {
         }
     }
     if ((si > 0 and init > lim) or (si < 0 and init < lim)) return null;
-    if (si > 0) return (@as(u64, @bitCast(lim)) -% @as(u64, @bitCast(init))) / @as(u64, @intCast(si));
-    return (@as(u64, @bitCast(init)) -% @as(u64, @bitCast(lim))) / (@as(u64, @intCast(-(si + 1))) + 1);
+    if (si > 0) return (@as(u64, @bitCast(lim)) -% @as(u64, @bitCast(init))) / @as(
+        u64,
+        @intCast(si),
+    );
+    return (@as(u64, @bitCast(init)) -% @as(u64, @bitCast(lim))) / (@as(
+        u64,
+        @intCast(-(si + 1)),
+    ) + 1);
 }
 
 /// The main chunk's statements in order. Futures, the
@@ -1219,7 +1375,12 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 regs_of(ev)[a] = v;
             },
             .get_field => {
-                const v = try index_key(ev, r[b], eval_ast.str_key(ev.cur(), c), site_at(lines, datas, src));
+                const v = try index_key(
+                    ev,
+                    r[b],
+                    eval_ast.str_key(ev.cur(), c),
+                    site_at(lines, datas, src),
+                );
                 regs_of(ev)[a] = v;
             },
             .get_index => {
@@ -1230,11 +1391,21 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 const t = try value.new_table(&ev.o, ev.arena, b, .none);
                 regs_of(ev)[a] = value.table_value(t);
             },
-            .init_field => try value.raw_set_key(&ev.o, ev.arena, r[a].u.t, eval_ast.str_key(ev.cur(), b), r[c]),
+            .init_field => try value.raw_set_key(
+                &ev.o,
+                ev.arena,
+                r[a].u.t,
+                eval_ast.str_key(ev.cur(), b),
+                r[c],
+            ),
             .init_index => {
                 const k = r[b];
                 if (k.kind == .nil) return rt_error(ev, lines[src], "table index is nil");
-                if (k.kind == .float and std.math.isNan(k.u.f)) return rt_error(ev, lines[src], "table index is NaN");
+                if (k.kind == .float and std.math.isNan(k.u.f)) return rt_error(
+                    ev,
+                    lines[src],
+                    "table index is NaN",
+                );
                 try value.raw_set(&ev.o, ev.arena, r[a].u.t, k, r[c]);
             },
             .init_pos => try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(c), r[b]),
@@ -1243,7 +1414,12 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 try value.raw_set(&ev.o, ev.arena, r[a].u.t, value.int_value(pos), x);
             },
             .self => {
-                const v = try index_key(ev, r[a + 1], eval_ast.name_key(ev.cur(), b), site_at(lines, datas, src));
+                const v = try index_key(
+                    ev,
+                    r[a + 1],
+                    eval_ast.name_key(ev.cur(), b),
+                    site_at(lines, datas, src),
+                );
                 regs_of(ev)[a] = v;
             },
             .call => try ir_call(ev, a, b, c, src, lines[src]),
@@ -1259,7 +1435,26 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 }
                 return ev.ret;
             },
-            inline .add, .sub, .mul, .div, .idiv, .mod, .pow, .concat, .eq, .ne, .lt, .le, .gt, .ge, .band, .bor, .bxor, .shl, .shr => |t| {
+            inline .add,
+            .sub,
+            .mul,
+            .div,
+            .idiv,
+            .mod,
+            .pow,
+            .concat,
+            .eq,
+            .ne,
+            .lt,
+            .le,
+            .gt,
+            .ge,
+            .band,
+            .bor,
+            .bxor,
+            .shl,
+            .shr,
+            => |t| {
                 const v = try binary_op(ev, @field(Op, @tagName(t)), r[b], r[c], src);
                 regs_of(ev)[a] = v;
             },
@@ -1280,7 +1475,13 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
             },
             .bind => try set_local(ev, eval_ast.var_of(ev.cur(), a), r[b], c == 0),
             .assign => try assign_target(ev, src, r[a]),
-            .set_field => try set_key(ev, r[a], eval_ast.str_key(ev.cur(), b), r[c], site_at(lines, datas, src)),
+            .set_field => try set_key(
+                ev,
+                r[a],
+                eval_ast.str_key(ev.cur(), b),
+                r[c],
+                site_at(lines, datas, src),
+            ),
             .set_index => try set_index(ev, r[a], r[b], r[c], site_at(lines, datas, src)),
             .for_prep => if (!try for_prep(ev, r[a..][0..3], lines[src])) {
                 pc = b;
@@ -1293,7 +1494,10 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 pc = c;
             },
             .tbc => {
-                const name = if (b == 0) "(for state)" else eval_ast.name_text(ev.cur(), eval_ast.var_of(ev.cur(), b).name);
+                const name = if (b == 0) "(for state)" else eval_ast.name_text(
+                    ev.cur(),
+                    eval_ast.var_of(ev.cur(), b).name,
+                );
                 try close.tbc_push(ev, r[a], name, lines[src]);
             },
             .get_env => {
@@ -1301,7 +1505,13 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 const v = try index_value(ev, r[b], key, site_at(lines, datas, src));
                 regs_of(ev)[a] = v;
             },
-            .set_env => try set_index(ev, r[a], eval_ast.name_value(ev.cur(), datas[src].rhs), r[b], site_at(lines, datas, src)),
+            .set_env => try set_index(
+                ev,
+                r[a],
+                eval_ast.name_value(ev.cur(), datas[src].rhs),
+                r[b],
+                site_at(lines, datas, src),
+            ),
             .tick => try tick(ev, lines[src]),
             .mark => r[a] = value.int_value(@intCast(cs.tbc.items.len)),
             .close => if (!chunk or a != f.chunk_mark) {
@@ -1442,7 +1652,12 @@ fn gfor_call(ev: *Eval, a: u32, nvars: u32, line: i32) Error!bool {
         fid = f.u.func;
     } else {
         const t = try meta.call_target(ev, f, args) orelse
-            return rt_errorf(ev, line, "attempt to call a {s} value (for iterator 'for iterator')", .{value.type_name(f)});
+            return rt_errorf(
+                ev,
+                line,
+                "attempt to call a {s} value (for iterator 'for iterator')",
+                .{value.type_name(f)},
+            );
         fid = t.f;
         call_args = t.args;
     }

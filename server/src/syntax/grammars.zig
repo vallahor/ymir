@@ -117,9 +117,21 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
 pub const ManifestEntry = struct { package: []const u8, path: []const u8, sha256: []const u8 };
 
 pub const MANIFEST = [_]ManifestEntry{
-    .{ .package = "tree_sitter", .path = "src/lib.c", .sha256 = "a9830f5a1e72db564afef45f690510cf0aa751075ed855789e26c9f25f087b80" },
-    .{ .package = "grammar_lua", .path = "src/parser.c", .sha256 = "933206d96a78f7785c13b2600182f1527dcd755c200b1271bb5bc4d8da4b17b3" },
-    .{ .package = "grammar_lua", .path = "src/scanner.c", .sha256 = "35bbd630b5a7421d46d2e91185eeea09bf78565d44cb676b63ca20d0f1b54bbd" },
+    .{
+        .package = "tree_sitter",
+        .path = "src/lib.c",
+        .sha256 = "a9830f5a1e72db564afef45f690510cf0aa751075ed855789e26c9f25f087b80",
+    },
+    .{
+        .package = "grammar_lua",
+        .path = "src/parser.c",
+        .sha256 = "933206d96a78f7785c13b2600182f1527dcd755c200b1271bb5bc4d8da4b17b3",
+    },
+    .{
+        .package = "grammar_lua",
+        .path = "src/scanner.c",
+        .sha256 = "35bbd630b5a7421d46d2e91185eeea09bf78565d44cb676b63ca20d0f1b54bbd",
+    },
     .{
         .package = "grammar_odin",
         .path = "src/parser.c",
@@ -130,21 +142,81 @@ pub const MANIFEST = [_]ManifestEntry{
         .path = "src/scanner.c",
         .sha256 = "e342d07d3e35c3865a6bda0587f3a3b46a7b2411fd93cbee01dc40ab7631c93b",
     },
-    .{ .package = "grammar_go", .path = "src/parser.c", .sha256 = "3dbf6ed1238b5dfcf2be4d2f2d4cb27a14d34f34d7784eccccbfd532fd4a6d85" },
-    .{ .package = "grammar_rust", .path = "src/parser.c", .sha256 = "9602518f9e57919910bf0e777e52f6bfc9325d4c182e998bdb4efd5682b76e4a" },
-    .{ .package = "grammar_rust", .path = "src/scanner.c", .sha256 = "9609a2f92dbb7c32bc056fd8fb94e5478428f04496696aa08b048a9b66caf283" },
-    .{ .package = "grammar_cpp", .path = "src/parser.c", .sha256 = "2a35a43b4af6c9f7b69624ac00c2c50808912591450dc79c05dea03ac1bae814" },
-    .{ .package = "grammar_cpp", .path = "src/scanner.c", .sha256 = "cf60387d290271f4d2fb558d0569b2b9ef879cb72206a9df5cc73b0b1a4b20ff" },
-    .{ .package = "grammar_java", .path = "src/parser.c", .sha256 = "4add5150cf4531eb5dd97f3343dcf65cd11704c84711348b328582b83424a0e4" },
-    .{ .package = "grammar_csharp", .path = "src/parser.c", .sha256 = "6a6c7fc492b13581067ce15295a4da9531a3195b4098f1b35c26dee71a17107f" },
-    .{ .package = "grammar_csharp", .path = "src/scanner.c", .sha256 = "00920daa0fdf3050d441475e8effe996b60ee8acc1bdbcbbc4c83d56a6987705" },
-    .{ .package = "grammar_ruby", .path = "src/parser.c", .sha256 = "4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15" },
-    .{ .package = "grammar_ruby", .path = "src/scanner.c", .sha256 = "e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58" },
-    .{ .package = "grammar_php", .path = "php/src/parser.c", .sha256 = "59ad8e5e4fde3fe60687a488ab8420612840cc966b83739af1b3a4317ed27ec6" },
-    .{ .package = "grammar_php", .path = "php/src/scanner.c", .sha256 = "58c92cafe4ebda509c3ad3864fa6fc0e9877bbac26e17a03d23ea2101c291ad5" },
-    .{ .package = "grammar_zig", .path = "src/parser.c", .sha256 = "5449f98eb876939fcb12be76891ecb0c99b78be3bfe843e140d64c680b66ae63" },
-    .{ .package = "grammar_yaml", .path = "src/parser.c", .sha256 = "8a3baaab33fb63cf9a89f97ec61dbb3ab0d4ef69be9f0f229092c79d129617c9" },
-    .{ .package = "grammar_yaml", .path = "src/scanner.c", .sha256 = "9cd962f7c7541247cfc7ebf661abaa5d9b642d27de16575c87093496557aae59" },
+    .{
+        .package = "grammar_go",
+        .path = "src/parser.c",
+        .sha256 = "3dbf6ed1238b5dfcf2be4d2f2d4cb27a14d34f34d7784eccccbfd532fd4a6d85",
+    },
+    .{
+        .package = "grammar_rust",
+        .path = "src/parser.c",
+        .sha256 = "9602518f9e57919910bf0e777e52f6bfc9325d4c182e998bdb4efd5682b76e4a",
+    },
+    .{
+        .package = "grammar_rust",
+        .path = "src/scanner.c",
+        .sha256 = "9609a2f92dbb7c32bc056fd8fb94e5478428f04496696aa08b048a9b66caf283",
+    },
+    .{
+        .package = "grammar_cpp",
+        .path = "src/parser.c",
+        .sha256 = "2a35a43b4af6c9f7b69624ac00c2c50808912591450dc79c05dea03ac1bae814",
+    },
+    .{
+        .package = "grammar_cpp",
+        .path = "src/scanner.c",
+        .sha256 = "cf60387d290271f4d2fb558d0569b2b9ef879cb72206a9df5cc73b0b1a4b20ff",
+    },
+    .{
+        .package = "grammar_java",
+        .path = "src/parser.c",
+        .sha256 = "4add5150cf4531eb5dd97f3343dcf65cd11704c84711348b328582b83424a0e4",
+    },
+    .{
+        .package = "grammar_csharp",
+        .path = "src/parser.c",
+        .sha256 = "6a6c7fc492b13581067ce15295a4da9531a3195b4098f1b35c26dee71a17107f",
+    },
+    .{
+        .package = "grammar_csharp",
+        .path = "src/scanner.c",
+        .sha256 = "00920daa0fdf3050d441475e8effe996b60ee8acc1bdbcbbc4c83d56a6987705",
+    },
+    .{
+        .package = "grammar_ruby",
+        .path = "src/parser.c",
+        .sha256 = "4ce468358b6f4e25a35c8cf6bc0eaf60665bc22d602f8c939323c2347255cd15",
+    },
+    .{
+        .package = "grammar_ruby",
+        .path = "src/scanner.c",
+        .sha256 = "e7a6196d6e78bf4c6728502e924c867dee5d851c6253e43fcdb8ba169009bc58",
+    },
+    .{
+        .package = "grammar_php",
+        .path = "php/src/parser.c",
+        .sha256 = "59ad8e5e4fde3fe60687a488ab8420612840cc966b83739af1b3a4317ed27ec6",
+    },
+    .{
+        .package = "grammar_php",
+        .path = "php/src/scanner.c",
+        .sha256 = "58c92cafe4ebda509c3ad3864fa6fc0e9877bbac26e17a03d23ea2101c291ad5",
+    },
+    .{
+        .package = "grammar_zig",
+        .path = "src/parser.c",
+        .sha256 = "5449f98eb876939fcb12be76891ecb0c99b78be3bfe843e140d64c680b66ae63",
+    },
+    .{
+        .package = "grammar_yaml",
+        .path = "src/parser.c",
+        .sha256 = "8a3baaab33fb63cf9a89f97ec61dbb3ab0d4ef69be9f0f229092c79d129617c9",
+    },
+    .{
+        .package = "grammar_yaml",
+        .path = "src/scanner.c",
+        .sha256 = "9cd962f7c7541247cfc7ebf661abaa5d9b642d27de16575c87093496557aae59",
+    },
 };
 
 /// One pinned file of a downloaded grammar: its path in the repository at `rev`.
@@ -183,10 +255,16 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
         .outline = @embedFile("queries/c/outline.scm"),
         .extensions = &.{ "c", "h" },
         .files = &.{
-            .{ .path = "src/parser.c", .sha256 = "f2883ff9b21f4a5bd5553c1b10366c418947d17a7bc6bf256124a7542f079dd2" },
+            .{
+                .path = "src/parser.c",
+                .sha256 = "f2883ff9b21f4a5bd5553c1b10366c418947d17a7bc6bf256124a7542f079dd2",
+            },
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{ .path = "src/tree_sitter/array.h", .sha256 = "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c" },
+            .{
+                .path = "src/tree_sitter/array.h",
+                .sha256 = "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c",
+            },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
         .queries = &.{
@@ -208,11 +286,20 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
         .outline = @embedFile("queries/python/outline.scm"),
         .extensions = &.{ "py", "pyi" },
         .files = &.{
-            .{ .path = "src/parser.c", .sha256 = "a895f10b3cf7b2608f3283b43cd5cfed70971c7ee4a0136abbaaccbc4a7a25e0" },
-            .{ .path = "src/scanner.c", .sha256 = "6db82134ac2d4c90a1a1475487a625cface02662ebda9b7478cad9c7147e9afe" },
+            .{
+                .path = "src/parser.c",
+                .sha256 = "a895f10b3cf7b2608f3283b43cd5cfed70971c7ee4a0136abbaaccbc4a7a25e0",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "6db82134ac2d4c90a1a1475487a625cface02662ebda9b7478cad9c7147e9afe",
+            },
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
+            .{
+                .path = "src/tree_sitter/array.h",
+                .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+            },
             .{
                 .path = "LICENSE",
                 .sha256 = "d724405ce238a22c0d35769c5a36b386ad5958192efe8bbb304fb2896254575f",
@@ -237,11 +324,18 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
         .outline = @embedFile("queries/javascript/outline.scm"),
         .extensions = &.{ "js", "mjs", "cjs", "jsx" },
         .files = &.{
-            .{ .path = "src/parser.c", .sha256 = "67209ca7ef6e1a4f74e29e48b5928455f892fe1821a3960fbcd62f4e972f7384" },
-            .{ .path = "src/scanner.c", .sha256 = "b3d3f64284d97bf80749c026862427782cf7ecc0b7dc094e6698ab311c9a42c7" },
+            .{
+                .path = "src/parser.c",
+                .sha256 = "67209ca7ef6e1a4f74e29e48b5928455f892fe1821a3960fbcd62f4e972f7384",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "b3d3f64284d97bf80749c026862427782cf7ecc0b7dc094e6698ab311c9a42c7",
+            },
             .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94" },
+            .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c1" ++
+                "88a5d082aaf7f819bccd53a471c94" },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
         .queries = &.{
@@ -267,10 +361,19 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
         .outline = @embedFile("queries/json/outline.scm"),
         .extensions = &.{"json"},
         .files = &.{
-            .{ .path = "src/parser.c", .sha256 = "9a266ae4a0305b8a2769bee90a14ac06914bdc83a509f16428311eac2845637e" },
-            .{ .path = "src/tree_sitter/parser.h", .sha256 = "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a" },
+            .{
+                .path = "src/parser.c",
+                .sha256 = "9a266ae4a0305b8a2769bee90a14ac06914bdc83a509f16428311eac2845637e",
+            },
+            .{
+                .path = "src/tree_sitter/parser.h",
+                .sha256 = "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+            },
             .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{ .path = "src/tree_sitter/array.h", .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1" },
+            .{
+                .path = "src/tree_sitter/array.h",
+                .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+            },
             .{ .path = "LICENSE", .sha256 = MIT },
         },
         .queries = &.{
@@ -395,19 +498,38 @@ pub fn kind_of_node_type(node_type: []const u8) DefKind {
         }
     }.f;
     if (std.mem.eql(u8, node_type, "test_declaration")) return .@"test";
-    if (has(node_type, "method") or has(node_type, "constructor") or std.mem.eql(u8, node_type, "init_declaration") or
+    if (has(node_type, "method") or has(node_type, "constructor") or std.mem.eql(
+        u8,
+        node_type,
+        "init_declaration",
+    ) or
         std.mem.eql(u8, node_type, "deinit_declaration")) return .method;
-    if (has(node_type, "enum_constant") or has(node_type, "enum_entry") or has(node_type, "enum_member")) return .constant;
-    if (has(node_type, "function") or has(node_type, "procedure") or has(node_type, "subroutine")) return .function;
-    if (has(node_type, "interface") or has(node_type, "protocol") or has(node_type, "trait") or has(node_type, "annotation_type")) return .interface;
+    if (has(node_type, "enum_constant") or has(node_type, "enum_entry") or has(
+        node_type,
+        "enum_member",
+    )) return .constant;
+    if (has(node_type, "function") or has(node_type, "procedure") or has(
+        node_type,
+        "subroutine",
+    )) return .function;
+    if (has(node_type, "interface") or has(node_type, "protocol") or has(node_type, "trait") or has(
+        node_type,
+        "annotation_type",
+    )) return .interface;
     if (has(node_type, "struct") or has(node_type, "record")) return .@"struct";
     if (has(node_type, "enum")) return .@"enum";
     if (has(node_type, "union")) return .@"union";
     if (has(node_type, "class") or has(node_type, "object")) return .class;
-    if (has(node_type, "module") or has(node_type, "namespace") or has(node_type, "package")) return .module;
+    if (has(node_type, "module") or has(node_type, "namespace") or has(
+        node_type,
+        "package",
+    )) return .module;
     if (has(node_type, "type") or has(node_type, "opaque")) return .type;
     if (has(node_type, "const")) return .constant;
-    if (has(node_type, "field") or has(node_type, "propert") or has(node_type, "variable") or has(node_type, "assignment") or
+    if (has(node_type, "field") or has(node_type, "propert") or has(node_type, "variable") or has(
+        node_type,
+        "assignment",
+    ) or
         has(node_type, "binding") or std.mem.eql(u8, node_type, "pair")) return .variable;
     // An HTML element, a Ruby DSL call (`describe "x" do`), a YAML key.
     return .section;

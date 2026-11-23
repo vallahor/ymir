@@ -185,7 +185,11 @@ test "scout store: ids carry the tag, the session is checked, the oldest goes fi
     defer state.deinit();
     const arena = state.allocator();
     const files = [_]File{.{ .path = "a.zig", .version = 7 }};
-    const first = (try store.put(arena, .{ .session = "s1", .scope = ".", .text = "rows", .files = &files }, 1000)).?;
+    const first = (try store.put(
+        arena,
+        .{ .session = "s1", .scope = ".", .text = "rows", .files = &files },
+        1000,
+    )).?;
     try std.testing.expectEqualStrings("s1-ab", first);
     const got = try store.get(arena, "s1", first, 61_000);
     try std.testing.expectEqualStrings("rows", got.record.text);
@@ -193,9 +197,20 @@ test "scout store: ids carry the tag, the session is checked, the oldest goes fi
     try std.testing.expectEqual(@as(i64, 60_000), got.age_ms);
     try std.testing.expectEqual(Why.foreign, (try store.get(arena, "s2", first, 1000)).why);
     try std.testing.expectEqual(Why.unknown, (try store.get(arena, "s1", "s1-cd", 1000)).why);
-    for (0..RESULTS_MAX) |_| _ = (try store.put(arena, .{ .session = "s1", .text = "more" }, 2000)).?;
+    for (
+        0..RESULTS_MAX,
+    ) |_| _ = (try store.put(arena, .{ .session = "s1", .text = "more" }, 2000)).?;
     try std.testing.expectEqual(Why.unknown, (try store.get(arena, "s1", first, 2000)).why);
-    try std.testing.expectEqualStrings("more", (try store.get(arena, "s1", "s2-ab", 2000)).record.text);
-    try std.testing.expectEqual(Why.unknown, (try store.get(arena, "s1", "s2-ab", 2000 + TTL_MS)).why);
-    try std.testing.expectEqual(@as(?[]const u8, null), try store.put(arena, .{ .session = "s1", .text = "" }, 0));
+    try std.testing.expectEqualStrings(
+        "more",
+        (try store.get(arena, "s1", "s2-ab", 2000)).record.text,
+    );
+    try std.testing.expectEqual(
+        Why.unknown,
+        (try store.get(arena, "s1", "s2-ab", 2000 + TTL_MS)).why,
+    );
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        try store.put(arena, .{ .session = "s1", .text = "" }, 0),
+    );
 }

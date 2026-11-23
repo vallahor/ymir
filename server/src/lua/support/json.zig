@@ -42,7 +42,14 @@ pub fn valid_utf8(gpa: Allocator, s: []const u8) Allocator.Error!?[]const u8 {
 const HEX_DIGITS = "0123456789abcdef";
 
 fn write_u16_escape(gpa: Allocator, out: *std.ArrayList(u8), c: u16) Allocator.Error!void {
-    const e = [6]u8{ '\\', 'u', HEX_DIGITS[c >> 12], HEX_DIGITS[(c >> 8) & 0xF], HEX_DIGITS[(c >> 4) & 0xF], HEX_DIGITS[c & 0xF] };
+    const e = [6]u8{
+        '\\',
+        'u',
+        HEX_DIGITS[c >> 12],
+        HEX_DIGITS[(c >> 8) & 0xF],
+        HEX_DIGITS[(c >> 4) & 0xF],
+        HEX_DIGITS[c & 0xF],
+    };
     try out.appendSlice(gpa, &e);
 }
 
@@ -176,8 +183,14 @@ test "write_string escapes and repairs strings" {
         .{ .s = "a\xff\xfeb", .json = "\"a\u{FFFD}b\"" },
         .{ .s = "\xed\xa0\x80x", .json = "\"\u{FFFD}x\"" },
         .{ .s = "\xe2\x82z", .json = "\"\u{FFFD}z\"" },
-        .{ .s = "\x01\x7f\x08\x0c\n\r\t\"\\/", .json = "\"\\u0001\\u007f\\b\\f\\n\\r\\t\\\"\\\\/\"" },
-        .{ .s = "\u{300}\u{345}\u{2028}\u{a0}\u{ad}\u{1F600}\u{e9}", .json = "\"\\u0300\u{345}\\u2028\\u00a0\\u00ad\u{1F600}\u{e9}\"" },
+        .{
+            .s = "\x01\x7f\x08\x0c\n\r\t\"\\/",
+            .json = "\"\\u0001\\u007f\\b\\f\\n\\r\\t\\\"\\\\/\"",
+        },
+        .{
+            .s = "\u{300}\u{345}\u{2028}\u{a0}\u{ad}\u{1F600}\u{e9}",
+            .json = "\"\\u0300\u{345}\\u2028\\u00a0\\u00ad\u{1F600}\u{e9}\"",
+        },
         .{ .s = "\u{E0001}", .json = "\"\\udb40\\udc01\"" },
     };
     for (cases) |c| {
@@ -276,7 +289,9 @@ pub fn next_token(s: []const u8, at: *u32) Token {
         '"' => blk: {
             const r = string_end(s, i);
             end = r.end;
-            break :blk if (r.closed and valid_string_literal(s[i + 1 .. end - 1])) .string else .invalid;
+            break :blk if (r.closed and valid_string_literal(
+                s[i + 1 .. end - 1],
+            )) .string else .invalid;
         },
         'A'...'Z', 'a'...'z', '_' => blk: {
             while (end < s.len and is_alnum(s[end])) end += 1;
@@ -411,9 +426,11 @@ pub fn surrogates_ok(s: []const u8) bool {
 
 /// json_preflight: the policy error for JSON text s, or null when the parser may read it.
 pub fn preflight(s: []const u8) ?[]const u8 {
-    if (s.len > DECODE_TEXT_MAX or !std.unicode.utf8ValidateSlice(s)) return "invalid or oversized JSON text";
+    if (s.len > DECODE_TEXT_MAX or !std.unicode.utf8ValidateSlice(s)) return "invalid or " ++
+        "oversized JSON text";
     for (s) |c| {
-        if (c < 0x20 and c != '\t' and c != '\r' and c != '\n') return "invalid or oversized JSON text";
+        if (c < 0x20 and c != '\t' and c != '\r' and c != '\n') return "invalid or oversized " ++
+            "JSON text";
     }
     var at = first_offset(s);
     var depth: u32 = 0;

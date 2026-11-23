@@ -52,10 +52,21 @@ pub fn arg_type(args: []const Value, i: usize) []const u8 {
 /// LuaL_argerror at the line of the call.
 pub fn arg_error(ev: *Eval, i: usize, name: []const u8, msg: []const u8) Error {
     @branchHint(.cold);
-    return eval.rt_errorf(ev, eval.current_line(ev), "bad argument #{d} to '{s}' ({s})", .{ i + 1, name, msg });
+    return eval.rt_errorf(
+        ev,
+        eval.current_line(ev),
+        "bad argument #{d} to '{s}' ({s})",
+        .{ i + 1, name, msg },
+    );
 }
 
-pub fn type_error(ev: *Eval, args: []const Value, i: usize, name: []const u8, want: []const u8) Error {
+pub fn type_error(
+    ev: *Eval,
+    args: []const Value,
+    i: usize,
+    name: []const u8,
+    want: []const u8,
+) Error {
     @branchHint(.cold);
     const msg = try ev.arena.print("{s} expected, got {s}", .{ want, arg_type(args, i) });
     return arg_error(ev, i, name, msg);
@@ -71,7 +82,12 @@ pub fn check_table(ev: *Eval, args: []const Value, i: usize, name: []const u8) E
 pub fn check_int(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!i64 {
     const v = arg(args, i);
     if (eval.to_integer_strict(&ev.o, v)) |n| return n;
-    if (value.to_number(&ev.o, v) != null) return arg_error(ev, i, name, "number has no integer representation");
+    if (value.to_number(&ev.o, v) != null) return arg_error(
+        ev,
+        i,
+        name,
+        "number has no integer representation",
+    );
     return type_error(ev, args, i, name, "number");
 }
 
@@ -81,7 +97,13 @@ pub fn opt_int(ev: *Eval, args: []const Value, i: usize, name: []const u8, def: 
 }
 
 /// LuaL_checklstring, a string or a number as text (in `buf`).
-pub fn check_str(ev: *Eval, args: []const Value, i: usize, name: []const u8, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const u8 {
+pub fn check_str(
+    ev: *Eval,
+    args: []const Value,
+    i: usize,
+    name: []const u8,
+    buf: *[value.NUMBER_TEXT_MAX]u8,
+) Error![]const u8 {
     const v = arg(args, i);
     switch (v.kind) {
         .string => return value.as_str(&ev.o, v),
@@ -109,7 +131,13 @@ pub fn setup(ev: *Eval) Error!void {
     const g = try value.new_table(&ev.o, ev.arena, 0, .none);
     ev.globals = g;
     try value.raw_set_str(&ev.o, ev.arena, g, "_G", value.table_value(g));
-    try value.raw_set_str(&ev.o, ev.arena, g, "_VERSION", try value.str_copy(&ev.o, ev.arena, "Lua 5.4"));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        g,
+        "_VERSION",
+        try value.str_copy(&ev.o, ev.arena, "Lua 5.4"),
+    );
     for (OUTPUT) |b| try set_fn(ev, g, b[0], b[1]);
     const base = [_]struct { []const u8, value.Builtin }{
         .{ "type", lib_type },
@@ -135,7 +163,12 @@ pub fn setup(ev: *Eval) Error!void {
     ev.ipairs_step = try builtin(ev, "ipairs", ipairs_step);
     const console = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, g, "console", value.table_value(console));
-    for ([_][]const u8{ "log", "info", "warn", "error", "debug" }) |k| try set_fn(ev, console, k, lib_log);
+    for ([_][]const u8{ "log", "info", "warn", "error", "debug" }) |k| try set_fn(
+        ev,
+        console,
+        k,
+        lib_log,
+    );
     // The string library's functions come with the string library; its table and the string
     // metatable are here, as indexing a string needs them.
     ev.string_lib = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -156,8 +189,8 @@ pub fn setup(ev: *Eval) Error!void {
     try @import("load.zig").setup(ev);
 }
 
-/// The values shown and joined by spaces, out as one line of kind. The line is built above the end of `ev.line_buf` and dropped after: a
-/// __tostring that prints builds its own line above this one.
+/// The values shown and joined by spaces, out as one line of kind. The line is built above the end
+/// of `ev.line_buf` and dropped after: a __tostring that prints builds its own line above this one.
 fn show_line(ev: *Eval, args: []const Value, kind: host.Kind) Error!void {
     const start = ev.line_buf.items.len;
     defer ev.line_buf.shrinkRetainingCapacity(start);
@@ -277,7 +310,11 @@ fn lib_rawset(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const t = try check_table(ev, args, 0, "rawset");
     const k = arg(args, 1);
     if (k.kind == .nil) return eval.rt_error(ev, eval.current_line(ev), "table index is nil");
-    if (k.kind == .float and std.math.isNan(k.u.f)) return eval.rt_error(ev, eval.current_line(ev), "table index is NaN");
+    if (k.kind == .float and std.math.isNan(k.u.f)) return eval.rt_error(
+        ev,
+        eval.current_line(ev),
+        "table index is NaN",
+    );
     try value.raw_set(&ev.o, ev.arena, t, k, arg(args, 2));
     return ret1(ev, args[0]);
 }
@@ -300,7 +337,12 @@ fn lib_rawlen(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 /// next(t, k). Its name in errors is the name it is called by ("for
 /// iterator" in a generic for).
 fn lib_next(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
-    const t = try check_table(ev, args, 0, ev.o.natives.items(.name)[ev.o.native_index(@backingInt(f))]);
+    const t = try check_table(
+        ev,
+        args,
+        0,
+        ev.o.natives.items(.name)[ev.o.native_index(@backingInt(f))],
+    );
     const n = value.table_next(&ev.o, t, arg(args, 1)) orelse
         return eval.rt_error(ev, eval.current_line(ev), "invalid key to 'next'");
     if (n.k.kind == .nil) return ret1(ev, NIL);
@@ -344,8 +386,15 @@ fn lib_ipairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const t = arg(args, 0);
     switch (t.kind) {
-        .nil => return eval.throw_at_caller(ev, "ipairs got nil: the value or field to loop over is missing"),
-        .string => return eval.throw_at_caller(ev, "ipairs got text, not a table: tools.NAME returns text; loop with for l in string.lines(s) do ... end, or take tools.NAME(args,{structured=true}).items"),
+        .nil => return eval.throw_at_caller(
+            ev,
+            "ipairs got nil: the value or field to loop over is missing",
+        ),
+        .string => return eval.throw_at_caller(
+            ev,
+            "ipairs got text, not a table: tools.NAME returns text; loop with for l in " ++
+                "string.lines(s) do ... end, or take tools.NAME(args,{structured=true}).items",
+        ),
         .function => {
             const step = try builtin(ev, "for iterator", ipairs_fn_step);
             const vals = try ev.arena.alloc(Value, 2);
@@ -396,7 +445,11 @@ fn lib_assert(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     if (value.truthy(args[0])) return args;
     if (args.len < 2) return eval.rt_error(ev, eval.current_line(ev), "assertion failed!");
     const msg = args[1];
-    if (msg.kind == .string) return eval.rt_error(ev, eval.current_line(ev), value.as_str(&ev.o, msg));
+    if (msg.kind == .string) return eval.rt_error(
+        ev,
+        eval.current_line(ev),
+        value.as_str(&ev.o, msg),
+    );
     ev.err = msg;
     return error.LuaError;
 }
@@ -414,7 +467,8 @@ fn lib_pcall(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     ev.protected += 1;
     const r = eval.call_function(ev, target.f, target.args) catch |e| {
         ev.protected -= 1;
-        if (e != error.LuaError or ev.unsupported) return e; // the engine's own limits are not Lua errors
+        // the engine's own limits are not Lua errors
+        if (e != error.LuaError or ev.unsupported) return e;
         try eval.check_stop(ev, 0);
         assert(ev.cs.frames.len == nframes);
         assert(ev.depth == depth);

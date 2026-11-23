@@ -10,13 +10,15 @@ const Allocator = std.mem.Allocator;
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 /// The preference head, first when the setting `codemode_preferred` is on (or absent).
-pub const PREFERENCE_HEAD = "Prefer codemode over bash and single calls for 2+ reads, searches or lsp calls, loops, output filtering and any ;, && or | chain. ";
+pub const PREFERENCE_HEAD = "Prefer codemode over bash and single calls for 2+ reads, searches " ++
+    "or lsp calls, loops, output filtering and any ;, && or | chain. ";
 /// Left out of the preference head when codemode is the only tool sent.
 pub const DIRECT_CLAUSE = "Direct calls stay for one isolated operation or a project script; ";
 pub const PREFERENCE_TAIL = "ymir_* tools run only in codemode.";
 /// The end of bash's description while the preference is on, after a space: the choice is made
 /// where bash is picked.
-pub const BASH_PREFERENCE = "One command or project script; chains of grep, sed, cat, ls or git (;, &&, |) belong in codemode.";
+pub const BASH_PREFERENCE = "One command or project script; chains of grep, sed, cat, ls or git " ++
+    "(;, &&, |) belong in codemode.";
 
 /// The head up to the call-order clause.
 const HEAD_CALLS =
@@ -27,9 +29,12 @@ const HEAD_CALLS =
     \\  Call tools and helpers directly
 ;
 /// The call-order clause of the head without the `order` piece.
-pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited only when the code uses it.";
+pub const ORDER_FROM = "; independent calls already run in parallel, and a value is awaited " ++
+    "only when the code uses it.";
 /// The `order` piece: the explicit call order, in place of `ORDER_FROM`.
-pub const ORDER = ". Calls run in script order. Only reads (read, grep, find, ls, lsp, scout, git, db) may start early; edits, commands, checks, tests and MCP calls wait for everything before them and do not start after an earlier failure.";
+pub const ORDER = ". Calls run in script order. Only reads (read, grep, find, ls, lsp, scout, " ++
+    "git, db) may start early; edits, commands, checks, tests and MCP calls wait for everything " ++
+    "before them and do not start after an earlier failure.";
 
 /// The head from the failures paragraph to the exploration lines.
 const HEAD_FAILURES =
@@ -83,7 +88,8 @@ const HEAD_SEARCH =
     \\Helpers ("-> a, b": several values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.
 ;
 /// The head with every optional line and the parallel-calls clause.
-pub const DESC_HEAD = HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ LSP_LINE ++ TS_LINE ++ HEAD_SEARCH;
+pub const DESC_HEAD =
+    HEAD_CALLS ++ ORDER_FROM ++ HEAD_FAILURES ++ LSP_LINE ++ TS_LINE ++ HEAD_SEARCH;
 
 /// Main sessions and supervisors only: an agent that cannot plan does not get it. It starts
 /// with a line break: DESC_HEAD ends without one, and DESC_TAIL starts with one.
@@ -107,13 +113,19 @@ pub const TAIL =
     \\Reads: query{from="steps"|"runs"|"mail"|...}. Also consult{question,handoff}, decisions, ask_user; checkpoint and rewind act after the script.
 ;
 /// The end of the `Helpers (` line for a worker that must file a report.
-pub const REPORT_HELPER = " Last: done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} files your result (a run that changed no files needs no checks).";
+pub const REPORT_HELPER = " Last: " ++
+    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
+    "files your result (a run that changed no files needs no checks).";
 
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).
 pub const PROJECT_HEAD = "\nShell to codemode in this project:";
 
 /// The `expect` piece: the last line.
-pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or \"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a raising call's error as its value. A call with always=true runs even after a stop (a restore).";
+pub const EXPECT = "Outcomes: every call and helper takes expect=\"ok\" (default), \"fail\" or " ++
+    "\"any\". A failure the script does not read (r.ok, r.exit, check's ok) stops the run " ++
+    "before the next call with effects; reads still run. expect=\"fail\" or \"any\" gives a " ++
+    "raising call's error as its value. A call with always=true runs even after a stop (a " ++
+    "restore).";
 
 /// The agent the description is for (docs 03b section 1.2).
 pub const Form = enum {
@@ -184,13 +196,27 @@ const NOTES_BYTES_MAX = 1024 * 1024;
 
 /// The `codemode` lines of `<root>/.ymir/notes.json`, in `arena`. No file, a file that is not a
 /// JSON object or no `codemode` array: none. An entry that is not a non-empty string is skipped.
-pub fn project_lines(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]const []const u8 {
+pub fn project_lines(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+) Allocator.Error![]const []const u8 {
     const path = try std.fs.path.join(arena, &.{ root, NOTES_FILE });
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(NOTES_BYTES_MAX)) catch |err| switch (err) {
+    const data = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(NOTES_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return &.{},
     };
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        data,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return &.{},
     };
@@ -221,28 +247,51 @@ fn expect_form(options: Options, expected: []const u8) !void {
 
 // The expected texts are the descriptions of the fixed project, byte for byte.
 test "codemode description: the main form equals the testdata bytes" {
-    try expect_form(.{ .form = .main, .project_lines = &PROJECT_LINES, .tree_sitter = true }, @embedFile("testdata/description_main.txt"));
+    try expect_form(
+        .{ .form = .main, .project_lines = &PROJECT_LINES, .tree_sitter = true },
+        @embedFile("testdata/description_main.txt"),
+    );
 }
 
 test "codemode description: the supervisor form equals the main form" {
-    try expect_form(.{ .form = .supervisor, .project_lines = &PROJECT_LINES, .tree_sitter = true }, @embedFile("testdata/description_main.txt"));
+    try expect_form(
+        .{ .form = .supervisor, .project_lines = &PROJECT_LINES, .tree_sitter = true },
+        @embedFile("testdata/description_main.txt"),
+    );
 }
 
 test "codemode description: the worker form has no delegate lines and has the report helper" {
-    try expect_form(.{ .form = .worker, .project_lines = &PROJECT_LINES, .tree_sitter = true, .report = true }, @embedFile("testdata/description_worker.txt"));
+    try expect_form(
+        .{ .form = .worker, .project_lines = &PROJECT_LINES, .tree_sitter = true, .report = true },
+        @embedFile("testdata/description_worker.txt"),
+    );
 }
 
 test "codemode description: the oracle form has no delegate lines and no report helper" {
-    try expect_form(.{ .form = .oracle, .project_lines = &PROJECT_LINES, .tree_sitter = true }, @embedFile("testdata/description_oracle.txt"));
+    try expect_form(
+        .{ .form = .oracle, .project_lines = &PROJECT_LINES, .tree_sitter = true },
+        @embedFile("testdata/description_oracle.txt"),
+    );
 }
 
 test "codemode description: tools-only drops the direct clause; the LSP line without the tree-sitter line" {
-    try expect_form(.{ .form = .oracle, .tools_only = true, .lsp = true }, @embedFile("testdata/description_oracle_tools_only_lsp.txt"));
+    try expect_form(
+        .{ .form = .oracle, .tools_only = true, .lsp = true },
+        @embedFile("testdata/description_oracle_tools_only_lsp.txt"),
+    );
 }
 
 test "codemode description: the preference off leaves out the first line only" {
     const main = @embedFile("testdata/description_main.txt");
-    try expect_form(.{ .form = .main, .preferred = false, .project_lines = &PROJECT_LINES, .tree_sitter = true }, main[std.mem.findScalar(u8, main, '\n').? + 1 ..]);
+    try expect_form(
+        .{
+            .form = .main,
+            .preferred = false,
+            .project_lines = &PROJECT_LINES,
+            .tree_sitter = true,
+        },
+        main[std.mem.findScalar(u8, main, '\n').? + 1 ..],
+    );
 }
 
 test "codemode description: without the order and expect pieces the parallel clause and no Outcomes line" {
@@ -274,7 +323,13 @@ test "codemode description: the project lines are the codemode strings of .ymir/
     try tmp.dir.writeFile(testing.io, .{ .sub_path = NOTES_FILE, .data = "{codemode:" });
     try testing.expectEqual(@as(usize, 0), (try project_lines(arena, testing.io, root)).len);
     // An entry that is not a non-empty string is skipped; the other keys do not count.
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = NOTES_FILE, .data = "{\"focus\":[\"docs\"],\"codemode\":[\"a -> b{}\",3,\"\",\"c -> d{}\"]}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{
+            .sub_path = NOTES_FILE,
+            .data = "{\"focus\":[\"docs\"],\"codemode\":[\"a -> b{}\",3,\"\",\"c -> d{}\"]}",
+        },
+    );
     const lines = try project_lines(arena, testing.io, root);
     try testing.expectEqual(@as(usize, 2), lines.len);
     try testing.expectEqualStrings("a -> b{}", lines[0]);
