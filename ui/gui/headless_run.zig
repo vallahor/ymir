@@ -727,6 +727,7 @@ const Runner = struct {
                 return .{ .command = .get_messages };
             },
             .none,
+            .worker_read,
             .create,
             .write_setting,
             .load_diff,
@@ -758,7 +759,7 @@ const Runner = struct {
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
         switch (intent) {
-            .none, .grammars_status, .grammars_install, .grammars_never => {},
+            .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             .write_setting, .interrupt, .load_diff => {},
             .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
             .find_files => {

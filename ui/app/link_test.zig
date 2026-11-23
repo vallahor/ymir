@@ -268,6 +268,108 @@ test "link: a host that does not list project/sessions or settings/read gets nei
     try testing.expectEqual(null, try reader.interface.takeDelimiter('\n'));
 }
 
+test "worker objective: session/read display title wins over the session name and plan step" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var host: FakeHost = try .init(testing.io);
+    defer host.deinit(testing.io);
+    var client: Client = try .init(gpa, testing.io, .{
+        .name = "worker-title",
+        .timeout_ms = TIMEOUT_MS,
+    });
+    defer client.deinit();
+    try client.connect(host.path());
+    const peer = try host.server.accept(testing.io);
+    defer peer.close(testing.io);
+    var writer = peer.writer(testing.io, &.{});
+    try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
+        "\"session\":{\"id\":\"w\",\"title\":\"Run name\",\"status\":\"running\",\"last_seq\":0}," ++
+        "\"settings\":[{\"key\":\"x-ymir/state\",\"value\":{\"display_title\":\"Check the parser\"}}]}}\n");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("root");
+    const worker: ymir_client.wire.WorkerInfo = .{
+        .session = "w",
+        .state = "running",
+        .plan = 8,
+        .step = 3,
+    };
+    try app.workers.update(worker);
+    app.open_worker(0);
+    try link.perform(&app, &client, arena.allocator(), .{ .id = "project" });
+    try testing.expectEqualStrings("root", app.current().?);
+    try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
+    try testing.expect(!app.workers.load(&.{ .{ .session = "w2", .state = "done" }, worker }));
+    try testing.expectEqualStrings("Check the parser", app.worker_tab_label(0));
+}
+
+test "worker objective: invalid display titles leave the updated session name before the plan" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "w", .state = "running", .plan = 3, .step = 1 });
+    var event: ymir_client.wire.Event = .{
+        .session = "w",
+        .type = .@"session.updated",
+        .data = try std.json.parseFromSliceLeaky(
+            ymir_client.wire.Value,
+            scratch,
+            "{\"title\":\"Review\"}",
+            .{},
+        ),
+    };
+    try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
+    event.type = .@"settings.updated";
+    const prefix = "{\"scope\":\"session\",\"key\":\"x-ymir/state\",\"value\":{\"display_title\":";
+    for ([_][]const u8{ "42", "\"bad\\u202eorder\"", "\"bad\\u2028line\"", "\"bad\\nline\"" }) |field| {
+        const valid = prefix ++ "\"Display\"}}";
+        event.data = try std.json.parseFromSliceLeaky(ymir_client.wire.Value, scratch, valid, .{});
+        _ = try link.apply(&app, scratch, .{ .event = event });
+        try testing.expectEqualStrings("Display", app.worker_label(0));
+        const invalid = try std.mem.concat(scratch, u8, &.{ prefix, field, "}}" });
+        event.data = try std.json.parseFromSliceLeaky(ymir_client.wire.Value, scratch, invalid, .{});
+        _ = try link.apply(&app, scratch, .{ .event = event });
+        try testing.expectEqualStrings("Review", app.worker_label(0));
+    }
+}
+
+test "worker objective: positive plan and step supply the label on the wire event" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("root");
+    const msg = (try ymir_client.client.decode_message(
+        arena.allocator(),
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"root\",\"type\":\"worker.updated\"," ++
+            "\"data\":{\"session\":\"w\",\"state\":\"running\",\"plan\":7,\"step\":2}}}",
+    )).?;
+    try testing.expectEqual(.applied, try link.apply(&app, arena.allocator(), msg));
+    try testing.expectEqualStrings("P7 step 2", app.worker_label(0));
+}
+
+test "worker objective: a missing name and incomplete plan never show the task or run ID" {
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const worker = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.WorkerInfo,
+        arena.allocator(),
+        "{\"session\":\"yw_one\",\"state\":\"queued\",\"plan\":1,\"task\":\"Do not display this brief\"}",
+        .{ .ignore_unknown_fields = true },
+    );
+    try app.workers.update(worker);
+    try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
+    try app.workers.update(.{ .session = "yw_one", .state = "done", .step = 3 });
+    try testing.expectEqualStrings("Unnamed worker", app.worker_label(0));
+}
+
 test "worker tabs: snapshot, preview, pin, resync and close follow session ids" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -297,7 +399,8 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     try testing.expectEqualStrings("w_b", app.worker_tab_id(app.active_worker_tab().?));
     app.close_worker_tab(0);
     try testing.expectEqual(null, app.active_worker_tab());
-    try testing.expectEqualStrings("w_a", app.worker_tab_label(0));
+    try testing.expectEqualStrings("w_a", app.worker_tab_id(0));
+    try testing.expectEqualStrings("Unnamed worker", app.worker_tab_label(0));
     try app.set_current("s_2");
     try testing.expectEqual(0, app.worker_tab_count());
     try testing.expectEqual(0, app.worker_count());
@@ -309,8 +412,38 @@ test "worker tabs: snapshot, preview, pin, resync and close follow session ids" 
     }
     try testing.expect(app.workers.load(&workers));
     try testing.expectEqual(capacity, app.worker_count());
-    try testing.expectEqualStrings("w_1", app.worker_label(0));
+    try testing.expectEqualStrings("w_1", app.workers.session_id(0));
     try testing.expectEqualStrings("s_2", app.current().?);
+}
+
+test "worker tabs: the bar changes ends without changing content and Back restores Main" {
+    var app: App = .init(testing.allocator);
+    defer app.deinit();
+    try app.set_current("root");
+    try app.workers.update(.{ .session = "worker_1", .state = "running" });
+    app.open_worker(0);
+    const ctx = try Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var t: Testing = .init(testing.allocator, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    var top_y: f32 = 0;
+    for ([_]bool{ false, true }) |bottom| {
+        app.take_setting(.{ .key = "worker_bar_bottom", .value = .{ .bool = bottom } });
+        _ = try t.settle(ctx, &app);
+        const title = ctx.box_of(ctx.find_tag("worker_bar_title").?).?;
+        const back = ctx.box_of(ctx.find_tag("worker_bar_back").?).?;
+        const card = ctx.box_of(ctx.find_tag("center_card").?).?;
+        try testing.expectApproxEqAbs(card.center().x, title.center().x, 1);
+        try testing.expectApproxEqAbs(back.center().y, title.center().y, 1);
+        try testing.expect(ctx.find_tag("prompt") == null);
+        if (bottom) try testing.expect(title.center().y > card.center().y and title.y > top_y);
+        if (!bottom) top_y = title.y;
+    }
+    try t.click_tag(ctx, "worker_bar_back");
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(null, app.active_worker_tab());
+    try testing.expectEqual(1, app.worker_tab_count());
+    try testing.expect(ctx.find_tag("prompt") != null);
 }
 
 test "worker tabs: only the root's fresh updates change the roster; worker input stays local" {
@@ -330,7 +463,7 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     try testing.expectEqual(.ignored, try link.apply(&app, scratch, .{ .event = event }));
     app.intent = .submit;
     app.open_worker(0);
-    try testing.expectEqual(.none, app.take_intent());
+    try testing.expectEqual(.worker_read, app.take_intent());
     app.intent = .interrupt;
     try testing.expectEqual(.none, app.take_intent());
     event.seq = null;
@@ -339,7 +472,7 @@ test "worker tabs: only the root's fresh updates change the roster; worker input
     , .{});
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     try testing.expectEqual(1, app.worker_count());
-    try testing.expectEqualStrings("done", app.workers.state(0));
+    try testing.expectEqualStrings("Done", app.workers.status(0));
     // Keyboard, paste and Escape on the read-only worker must not reach Main's draft.
     const ctx = try Context.create(testing.allocator, .{});
     defer ctx.destroy(testing.allocator);

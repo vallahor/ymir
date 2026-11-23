@@ -515,7 +515,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
         var buf: [TAG_BYTES_MAX]u8 = undefined;
         // Use the session identity: a fresh roster may assign the worker another index.
         ids[i] = try ctx.make_id(@src(), .{
-            .number = std.hash.Wyhash.hash(0, app.worker_tab_id(worker)),
+            .number = app.workers.view_keys[app.workers.index_at(worker)],
         });
         const result = try center_tab(view, ctx, sizes, .{
             .id = ids[i],

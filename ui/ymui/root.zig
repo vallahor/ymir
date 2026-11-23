@@ -62,6 +62,7 @@ pub const toggle = component.toggle;
 pub const segmented = component.segmented;
 pub const layer_begin = layer.layer_begin;
 pub const layer_end = layer.layer_end;
+pub const tooltip = @import("tooltip.zig").request;
 
 test {
     std.testing.refAllDecls(@This());

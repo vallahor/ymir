@@ -11,17 +11,45 @@ const Worker = enum(u16) { _ };
 const State = enum { queued, running, sleeping, done, failed, cancelled, died };
 pub const Error = error{ TooManyWorkers, InvalidWorker };
 
+const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
+const DISPLAY_BYTES_MAX = 96;
+const PLAN_LABEL_BYTES_MAX = "P step ".len + 2 * 19; // Two positive i64 values.
+
+const Identity = struct {
+    display: [DISPLAY_BYTES_MAX]u8 = undefined,
+    display_len: u8 = 0,
+    name: [TITLE_BYTES_MAX]u8 = undefined,
+    name_len: ?u16 = null,
+};
+
+fn display_text(value: wire.Value) []const u8 {
+    if (value != .object) return "";
+    const field = value.object.get("display_title") orelse return "";
+    if (field != .string or field.string.len > DISPLAY_BYTES_MAX) return "";
+    const view = std.unicode.Utf8View.init(field.string) catch return "";
+    var it = view.iterator();
+    while (it.nextCodepoint()) |r| switch (r) {
+        0...0x1f, 0x7f...0x9f, 0x61c, 0x200e...0x200f, 0x2028...0x202e, 0x2066...0x2069 => return "",
+        else => {},
+    };
+    return field.string;
+}
+
 pub const Tabs = struct {
     ids: [WORKERS_MAX][ID_MAX]u8 = undefined,
     lengths: [WORKERS_MAX]u8 = undefined,
+    view_keys: [WORKERS_MAX]u64 = undefined,
     states: [WORKERS_MAX]State = undefined,
+    identities: [WORKERS_MAX]Identity = undefined,
+    plan_labels: [WORKERS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
+    plan_lengths: [WORKERS_MAX]u8 = undefined,
     count: u16 = 0,
     opened: [WORKERS_MAX]Worker = undefined,
     pinned: [WORKERS_MAX]bool = undefined,
     open_count: u16 = 0,
     active: ?u32 = null,
 
-    pub fn label(self: *const Tabs, index: u32) []const u8 {
+    pub fn session_id(self: *const Tabs, index: u32) []const u8 {
         std.debug.assert(index < self.count);
         return self.ids[index][0..self.lengths[index]];
     }
@@ -31,8 +59,16 @@ pub const Tabs = struct {
         return @backingInt(self.opened[tab]);
     }
 
-    pub fn state(self: *const Tabs, index: u32) []const u8 {
-        return @tagName(self.states[index]);
+    pub fn status(self: *const Tabs, index: u32) []const u8 {
+        return switch (self.states[index]) {
+            .queued => "Queued",
+            .running => "Running",
+            .sleeping => "Waiting",
+            .done => "Done",
+            .failed => "Failed",
+            .cancelled => "Cancelled",
+            .died => "Died",
+        };
     }
 
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
@@ -44,9 +80,23 @@ pub const Tabs = struct {
         };
     }
 
-    fn find(self: *const Tabs, id: []const u8) ?Worker {
+    pub fn set_name(self: *Tabs, worker: Worker, title: []const u8) void {
+        const identity = &self.identities[@backingInt(worker)];
+        const kept = @import("markdown.zig").clip_utf8(title, identity.name.len);
+        @memcpy(identity.name[0..kept.len], kept);
+        identity.name_len = @intCast(kept.len);
+    }
+
+    pub fn set_display(self: *Tabs, worker: Worker, value: wire.Value) void {
+        const identity = &self.identities[@backingInt(worker)];
+        const title = display_text(value);
+        @memcpy(identity.display[0..title.len], title);
+        identity.display_len = @intCast(title.len);
+    }
+
+    pub fn find(self: *const Tabs, id: []const u8) ?Worker {
         for (0..self.count) |i| {
-            if (std.mem.eql(u8, self.label(@intCast(i)), id)) return @fromBackingInt(@intCast(i));
+            if (std.mem.eql(u8, self.session_id(@intCast(i)), id)) return @fromBackingInt(@intCast(i));
         }
         return null;
     }
@@ -59,10 +109,20 @@ pub const Tabs = struct {
             const i = self.count;
             @memcpy(self.ids[i][0..data.session.len], data.session);
             self.lengths[i] = @intCast(data.session.len);
+            self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
+            self.identities[i] = .{};
             self.count += 1;
             break :add @as(Worker, @fromBackingInt(i));
         };
-        self.states[@backingInt(worker)] = next;
+        const i = @backingInt(worker);
+        self.states[i] = next;
+        const plan = data.plan orelse 0;
+        const step = data.step orelse 0;
+        const label = if (plan > 0 and step > 0)
+            std.mem.print(&self.plan_labels[i], "P{d} step {d}", .{ plan, step }) catch unreachable
+        else
+            "";
+        self.plan_lengths[i] = @intCast(label.len);
     }
 
     /// Rebuild by session id, not snapshot order. An absent worker loses its tab.
@@ -74,10 +134,15 @@ pub const Tabs = struct {
         for (list[start..]) |entry| {
             next.update(entry) catch {
                 partial = true;
+                continue;
             };
+            if (self.find(entry.session)) |old| {
+                const i = @backingInt(next.find(entry.session).?);
+                next.identities[i] = self.identities[@backingInt(old)];
+            }
         }
         for (0..self.open_count) |i| {
-            const worker = next.find(self.label(self.index_at(@intCast(i)))) orelse continue;
+            const worker = next.find(self.session_id(self.index_at(@intCast(i)))) orelse continue;
             next.opened[next.open_count] = worker;
             next.pinned[next.open_count] = self.pinned[i];
             if (self.active == @as(u32, @intCast(i))) next.active = next.open_count;

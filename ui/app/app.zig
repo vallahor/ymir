@@ -70,6 +70,8 @@ pub const Intent = union(enum) {
     none,
     /// Open the session at this index of the list.
     open: u32,
+    /// Read the selected worker's identity without switching the root subscription.
+    worker_read,
     /// Make a session in the project, then open it.
     create,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
@@ -185,6 +187,7 @@ pub const App = struct {
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
+    worker_bar_bottom: bool = false,
 
     pub fn init(gpa: Allocator) App {
         return .{ .gpa = gpa, .timeline = .init(gpa), .diff = .{ .gpa = gpa } };
@@ -210,13 +213,26 @@ pub const App = struct {
     }
 
     pub fn worker_label(app: *const App, index: u32) []const u8 {
-        return app.workers.label(index);
+        std.debug.assert(index < app.worker_count());
+        const identity = &app.workers.identities[index];
+        if (identity.display_len > 0) return identity.display[0..identity.display_len];
+        const id = app.workers.session_id(index);
+        const name = if (identity.name_len) |len|
+            identity.name[0..len]
+        else if (app.find_session(id)) |session|
+            app.session_title(session)
+        else
+            "";
+        if (name.len > 0 and !std.mem.eql(u8, name, id)) return name;
+        const plan_len = app.workers.plan_lengths[index];
+        if (plan_len > 0) return app.workers.plan_labels[index][0..plan_len];
+        return "Unnamed worker";
     }
 
     pub fn open_worker(app: *App, index: u32) void {
         if (index >= app.worker_count()) return;
         app.workers.open(index);
-        app.intent = .none;
+        app.intent = .worker_read;
     }
 
     pub fn worker_tab_count(app: *const App) u32 {
@@ -225,7 +241,7 @@ pub const App = struct {
 
     /// The wire carries the run id and state, but no separate display name.
     pub fn worker_tab_id(app: *const App, index: u32) []const u8 {
-        return app.worker_label(app.workers.index_at(index));
+        return app.workers.session_id(app.workers.index_at(index));
     }
 
     pub fn worker_tab_label(app: *const App, index: u32) []const u8 {
@@ -247,7 +263,7 @@ pub const App = struct {
     pub fn activate_worker_tab(app: *App, index: ?u32) void {
         if (index) |tab| if (tab >= app.worker_tab_count()) return;
         app.workers.active = index;
-        app.intent = .none;
+        app.intent = if (index != null) .worker_read else .none;
     }
 
     pub fn close_worker_tab(app: *App, index: u32) void {
@@ -476,7 +492,14 @@ pub const App = struct {
         const value = setting.value;
         app.status.set_setting(setting);
         app.palette.schema.take(key, value);
-        if (!std.mem.eql(u8, key, "theme")) return;
+        const Setting = enum { worker_bar_bottom, theme };
+        switch (std.meta.stringToEnum(Setting, key) orelse return) {
+            .worker_bar_bottom => {
+                if (value == .bool) app.worker_bar_bottom = value.bool;
+                return;
+            },
+            .theme => {},
+        }
         const name = switch (value) {
             .string => |name| name,
             else => return,
@@ -535,7 +558,7 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create => {},
+            .none, .open, .create, .worker_read => {},
             else => return .none,
         };
         return intent;
@@ -827,6 +850,50 @@ pub const App = struct {
         card_row: ?u32,
     };
 
+    fn draw_worker_bar(app: *App, ctx: *Context, tab: u32, width: f32) Error!void {
+        if (app.worker_bar_bottom) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .height = .grow });
+            ymui.box_end(ctx);
+        }
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .toolbar_pad });
+        defer ymui.column_end(ctx);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .align_y = .center,
+            .fill = .raised,
+            .padding = .sm,
+            .radius = .card,
+        });
+        defer ymui.row_end(ctx);
+
+        const back = "Back to main";
+        const title = app.worker_tab_label(tab);
+        const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const reserve = @min(ctx.text_size(.ui, back).width + 2 * inset, width * 0.24);
+        _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = reserve } });
+        ymui.box_end(ctx);
+        const owner = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = app.workers.view_keys[app.workers.index_at(tab)] },
+            .tag = "worker_bar_title",
+            .width = .grow,
+            .align_x = .center,
+        });
+        _ = try ymui.label(ctx, @src(), title, .{});
+        ymui.row_end(ctx);
+        var buf: [TITLE_BYTES_MAX + "\nRuns on its own · Cancelled".len]u8 = undefined;
+        const tip = std.mem.print(&buf, "{s}\nRuns on its own · {s}", .{
+            title, app.workers.status(app.workers.index_at(tab)),
+        }) catch unreachable;
+        try ymui.tooltip(ctx, owner, tip, .above);
+
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .{ .fixed = reserve }, .align_x = .end });
+        defer ymui.row_end(ctx);
+        if (try ymui.button(ctx, @src(), back, .{ .tag = "worker_bar_back" })) {
+            app.activate_worker_tab(null);
+            ctx.refresh(@src());
+        }
+    }
+
     /// The center card: the timeline, a popup, the composer and the status row.
     fn draw_center(app: *App, ctx: *Context, center: Center) Error!void {
         const zone = ctx.zone_begin(@src());
@@ -854,12 +921,7 @@ pub const App = struct {
         // Main owns the writable connection and draft. A worker shows its real run state,
         // never Main's composer or request card. On return, input resumes next frame.
         if (app.active_worker_tab() != null or before != null) {
-            if (app.active_worker_tab()) |tab| {
-                _ = try ymui.label(ctx, @src(), app.worker_tab_label(tab), .{});
-                _ = try ymui.label(ctx, @src(), "Runs on its own", .{});
-                const state = app.workers.state(app.workers.index_at(tab));
-                _ = try ymui.label(ctx, @src(), state, .{});
-            }
+            if (app.active_worker_tab()) |tab| try app.draw_worker_bar(ctx, tab, center.width);
             if (pixels) {
                 ymui.column_end(ctx);
                 ymui.column_end(ctx);
