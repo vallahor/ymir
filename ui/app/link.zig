@@ -201,6 +201,7 @@ fn install_queue_snapshot(app: *App, arena: Allocator, snapshot: wire.Snapshot) 
         if (q.hold.kind == .none) q.hold.kind = .gap;
     }
     q.needs_snapshot = false;
+    q.awaiting_steer = false;
 }
 
 /// The model, the settings and the stats of the open session, for the status row and the
@@ -818,14 +819,25 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
 /// app got (the client's reconnect), then load the list again. The screen does not draw while
 /// it tries.
 pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !void {
-    // Reconnect replays durable events, not ephemeral runner exits. A parked queue cannot
-    // advance from a prefix of that replay; reopening supplies its authoritative snapshot.
+    // A runner can exit during the gap. Durable replay alone cannot account for a pending
+    // steer. The active projection lives on App; parked projections live in their slots.
     for (app.queues.slots.items) |*slot| {
-        if (slot.watching) slot.queue.needs_snapshot = true;
+        const active = if (app.current()) |id| std.mem.eql(u8, slot.session(), id) else false;
+        const pending = if (active) app.pending.count else slot.pending.count;
+        const q = &slot.queue;
+        if (slot.watching or pending != 0 or q.awaiting_steer or q.count != 0 or q.hold.kind != .none) {
+            q.needs_snapshot = true;
+            q.due = false;
+            if (active) slot.last_seq = app.timeline.last_seq;
+        }
     }
     for (0..RECONNECT_TRIES_MAX) |_| {
         if (client.reconnect(arena)) |_| {
             try start_sessions(app, client, arena, project);
+            if (app.local_queue()) |q| if (q.needs_snapshot) {
+                const id = try arena.dupe(u8, app.current().?);
+                open(app, client, arena, id) catch |err| try report(app, client, "open", err);
+            };
             return;
         } else |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},

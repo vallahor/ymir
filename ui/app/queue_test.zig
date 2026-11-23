@@ -685,6 +685,76 @@ test "queue controls: missing pending text after a resync is for review, not del
     try s.requests(&.{ &.{"session/subscribe"}, &.{"session/read"}, &.{"session/unsubscribe"} });
 }
 
+/// Second socket, after the runner exited during the disconnect. Replay has no exit event.
+fn serve_reconnect(server: *std.Io.net.Server) !void {
+    var peer = try server.accept(io);
+    defer peer.close(io);
+    const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":12}";
+    const results = [_][]const u8{
+        \\{"protocol_version":1,"server_info":{"name":"test","version":"1"},"client":{"id":"c","level":"drive"}}
+        ,
+        \\{"last_seq":12}
+        ,
+        "{\"last_seq\":12,\"snapshot\":{\"session\":" ++ session ++ ",\"snapshot_seq\":12," ++
+            \\"items":[{"id":"delivered","kind":"user_message","status":"completed","data":{"text":"seen"}}],
+            \\"queue":[{"id":"waiting","mode":"steer","text":"still pending"}]}}
+        ,
+        "{\"session\":" ++ session ++ "}",
+    };
+    var writer = peer.writer(io, &.{});
+    for (results, 3..) |result, id| {
+        try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ id, result });
+    }
+    try writer.interface.flush();
+    var buf: [4096]u8 = undefined;
+    var reader = peer.reader(io, &buf);
+    const expected = [_][]const u8{ "\"initialize\"", "\"initialized\"", "\"snapshot\":\"none\"", "\"snapshot\":\"full\"", "\"session/read\"" };
+    for (expected) |field| {
+        const line = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+        try t.expect(std.mem.find(u8, line, field) != null);
+    }
+    try t.expectEqual(null, try reader.interface.takeDelimiter('\n'));
+}
+
+test "queue controls: active disconnect reviews only the missing steer after reconnect" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.grammars.checked = true;
+    const arena = s.arena.allocator();
+    try s.reply(0, "\"result\":{\"last_seq\":1}");
+    _ = try s.client.subscribe(arena, .{ .session = "s_1", .snapshot = .none });
+    s.app.composer.set_text("missing steer");
+    try s.reply(0, ACCEPTED);
+    try s.key(.enter, .{ .super = true });
+    _ = try s.event(
+        \\{"session":"s_1","seq":8,"type":"queue.updated","data":[
+        \\{"id":"u_7","mode":"steer","text":"missing steer"},
+        \\{"id":"delivered","mode":"steer","text":"seen"},
+        \\{"id":"waiting","mode":"steer","text":"still pending"}]}
+    );
+    try s.enqueue("local follow-up");
+    try t.expectEqual(3, s.app.pending.count);
+    // End the actual connection after checking its mutations. read_host must reconnect,
+    // reconcile A without a switch or an exit event, and not retry the missing item.
+    try s.requests(&.{ &.{"session/subscribe"}, &.{ "turn/start", "missing steer", "steer" } });
+    var responder = try io.concurrent(serve_reconnect, .{&s.host.server});
+    errdefer if (responder.cancel(io)) |_| {} else |_| {};
+    try t.expect(try link.read_host(&s.app, &s.client, arena, .{ .id = "p" }));
+    try s.dispatch();
+    s.client.close_link();
+    try responder.await(io);
+    const q = s.app.local_queue().?;
+    try t.expect(!q.needs_snapshot);
+    try t.expectEqual(.gap, q.hold.kind);
+    try t.expectEqualStrings("missing steer", q.hold.bytes.items);
+    try t.expectEqualStrings("local follow-up", q.text(0));
+    try t.expectEqualStrings("", s.app.composer.text());
+    try t.expect(s.app.timeline.find("delivered") != null);
+    try t.expectEqual(1, s.app.pending.count);
+    try t.expectEqualStrings("waiting", s.app.pending.id(0));
+}
+
 test "queue controls: switching preserves the unsaved edit and leaves the draft in its session" {
     var s: Screen = undefined;
     try s.init();
