@@ -118,5 +118,11 @@ test "ymui wave7 calendar: seven columns and six weeks in cells and pixels" {
         try expect_equal(first.x + width, second.x);
         try expect(probe.has("color=selection"));
         try expect(probe.has("\"Mo\""));
+        try probe.key(.tab);
+        if (frame.unit == .pixel) try expect(probe.has("kind=focus radius=inner width=2,2,2,2"));
+        probe.date = .{ .year = 2024, .month = 9, .day = 3 };
+        probe.options.size = .compact;
+        try probe.settle();
+        try expect(probe.has("Sep 2024"));
     }
 }

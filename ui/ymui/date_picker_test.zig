@@ -1,0 +1,162 @@
+//! Verify the control in whole frames.
+const std = @import("std");
+const widget = @import("date_picker.zig");
+const context = @import("context.zig");
+const metrics = @import("metrics.zig");
+const Testing = @import("testing.zig").Testing;
+const gpa = std.testing.allocator;
+const expect = std.testing.expect;
+const expect_equal = std.testing.expectEqual;
+const FRAMES = [_]metrics.Metrics{
+    .cells(50, 20),
+    .pixels(.{ .width = 400, .height = 350 }, 1),
+};
+
+const Date = @import("calendar.zig").Date;
+const INITIAL_DATE: Date = .{ .year = 2024, .month = 2, .day = 28 };
+
+const Probe = struct {
+    ctx: *context.Context,
+    testing: Testing,
+    date: ?Date = null,
+    options: widget.DatePickerOptions = .{
+        .tag = "date",
+        .popup_tag = "popup",
+        .cleanable = true,
+        .calendar = .{ .tag = "grid", .initial_date = INITIAL_DATE },
+    },
+    opens: u32 = 0,
+    closes: u32 = 0,
+    changes: u32 = 0,
+
+    fn init(frame: metrics.Metrics) error{OutOfMemory}!Probe {
+        return .{ .ctx = try context.Context.create(gpa, .{}), .testing = .init(gpa, frame) };
+    }
+
+    fn deinit(probe: *Probe) void {
+        probe.testing.deinit();
+        probe.ctx.destroy(gpa);
+    }
+
+    pub fn run(probe: *Probe, ctx: *context.Context) context.Error!void {
+        const result = try widget.date_picker(ctx, @src(), &probe.date, probe.options);
+        probe.opens += @intFromBool(result.opened);
+        probe.closes += @intFromBool(result.closed);
+        probe.changes += @intFromBool(result.changed);
+    }
+
+    fn settle(probe: *Probe) !void {
+        _ = try probe.testing.settle(probe.ctx, probe);
+    }
+
+    fn key(probe: *Probe, code: @import("event.zig").KeyCode) !void {
+        try probe.testing.press_key(code, .{});
+        try probe.settle();
+    }
+
+    fn click(probe: *Probe, tag: []const u8) !void {
+        try probe.testing.click_tag(probe.ctx, tag);
+        try probe.settle();
+    }
+
+    fn has(probe: *Probe, text: []const u8) bool {
+        return std.mem.find(u8, probe.testing.recorded(), text) != null;
+    }
+
+    fn box(probe: *Probe, tag: []const u8) error{TagNotFound}!metrics.Rect {
+        const id = probe.ctx.find_tag(tag) orelse return error.TagNotFound;
+        return probe.ctx.box_of(id) orelse error.TagNotFound;
+    }
+};
+
+test "ymui wave7 date picker: keyboard picks, returns focus and clears" {
+    var probe: Probe = try .init(FRAMES[0]);
+    defer probe.deinit();
+    try probe.settle();
+    try expect(probe.has("Pick a date"));
+    try probe.key(.tab);
+    const trigger = probe.ctx.find_tag("date").?;
+    try expect_equal(trigger, probe.ctx.focus);
+    try probe.key(.enter);
+    try expect_equal(1, probe.opens);
+    try expect_equal(probe.ctx.find_tag("grid").?, probe.ctx.focus);
+    try probe.key(.right);
+    try expect_equal(null, probe.date);
+    try probe.key(.enter);
+    try expect_equal(Date{ .year = 2024, .month = 2, .day = 29 }, probe.date.?);
+    try expect_equal(trigger, probe.ctx.focus);
+    try expect_equal(1, probe.closes);
+    try expect(probe.has("2024-02-29"));
+    try probe.key(.delete);
+    try expect_equal(null, probe.date);
+    try expect_equal(2, probe.changes);
+}
+
+test "ymui wave7 date picker: Escape and outside press preserve the value" {
+    var probe: Probe = try .init(FRAMES[0]);
+    defer probe.deinit();
+    probe.date = INITIAL_DATE;
+    try probe.settle();
+    try probe.click("date");
+    try probe.key(.page_down);
+    try expect(probe.has("March 2024"));
+    try probe.key(.escape);
+    try expect_equal(INITIAL_DATE, probe.date.?);
+    try expect_equal(probe.ctx.find_tag("date").?, probe.ctx.focus);
+    try probe.click("date");
+    try expect(probe.has("February 2024"));
+    try probe.testing.click(.{ .x = 48, .y = 18 });
+    try probe.settle();
+    try expect_equal(2, probe.closes);
+    try expect_equal(INITIAL_DATE, probe.date.?);
+    try expect_equal(0, probe.changes);
+    probe.options.disabled = true;
+    try probe.settle();
+    try probe.click("date");
+    try probe.key(.tab);
+    try probe.key(.enter);
+    try expect_equal(2, probe.opens);
+    try expect_equal(@import("id.zig").Id.none, probe.ctx.focus);
+}
+
+test "ymui wave7 date picker: popup fits the grid in cells and pixels" {
+    for (FRAMES, [_]f32{ 1, 4 }, [_]f32{ 1, 28 }) |frame, inset, row| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        try probe.settle();
+        const trigger = try probe.box("date");
+        try probe.click("date");
+        const popup = try probe.box("popup");
+        const grid = try probe.box("grid");
+        try expect_equal(row, trigger.height);
+        try expect_equal(trigger.y + trigger.height, popup.y);
+        try expect_equal(popup.x + inset, grid.x);
+        try expect_equal(popup.y + inset, grid.y);
+        try expect_equal(grid.width + 2 * inset, popup.width);
+        try expect_equal(grid.height + 2 * inset, popup.height);
+        try expect(probe.has("February 2024"));
+        try probe.click("grid.7");
+        try expect_equal(7, probe.date.?.day);
+    }
+}
+test "ymui wave7 date picker gallery: draw at the body origin" {
+    const Page = @import("Wave7Dates.zig");
+    const Screen = struct {
+        page: Page = .{},
+
+        pub fn run(screen: *@This(), ctx: *context.Context) context.Error!void {
+            try screen.page.draw(ctx);
+        }
+    };
+    for (FRAMES) |frame| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, frame);
+        defer testing.deinit();
+        var screen: Screen = .{};
+        _ = try testing.settle(ctx, &screen);
+        try expect(ctx.find_tag("wave7_calendar") != null);
+        try expect(ctx.find_tag("wave7_date_picker") != null);
+        try expect(ctx.find_tag("wave7_time_field") != null);
+    }
+}

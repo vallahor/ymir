@@ -156,7 +156,7 @@ pub fn calendar(
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
     const current = selected.*;
-    const start = if (current) |date| (if (date.valid()) date else options.initial_date) else options.initial_date;
+    const start = if (current != null and current.?.valid()) current.? else options.initial_date;
     var cursor = state.cursor orelse start;
     if (!std.meta.eql(current, state.seen) or options.focus_on_open) cursor = start;
     cursor = options.clamp(cursor);
@@ -378,7 +378,8 @@ fn draw_header(
     const previous = hits.previous.states(false, nav_off(options, cursor, .previous));
     const next = hits.next.states(false, nav_off(options, cursor, .next));
     const prev_id = try ctx.make_id(part_source(), nav_key(.previous));
-    try draw_cell(ctx, prev_id, "‹", child_tag(&tags, options.tag, "prev"), "Previous month", width, previous);
+    const prev_tag = child_tag(&tags, options.tag, "prev");
+    try draw_cell(ctx, prev_id, "‹", prev_tag, "Previous month", width, previous);
     _ = try element.box_begin(ctx, @src(), .{
         .width = .grow,
         .height = .grow,
@@ -386,16 +387,17 @@ fn draw_header(
         .align_y = .center,
     });
     var bytes: [14]u8 = undefined; // September and four year digits fit.
-    const label = std.mem.print(&bytes, "{s} {d}", .{
-        MONTH_NAMES[cursor.month - 1], cursor.year,
-    }) catch unreachable;
+    const name = MONTH_NAMES[cursor.month - 1];
+    const month = if (options.size == .compact or options.size == .default) name[0..3] else name;
+    const label = std.mem.print(&bytes, "{s} {d}", .{ month, cursor.year }) catch unreachable;
     _ = try element.label(ctx, @src(), label, .{
         .wrap = .none,
         .color = if (options.disabled) .faint else .strong,
     });
     ctx.close();
     const next_id = try ctx.make_id(part_source(), nav_key(.next));
-    try draw_cell(ctx, next_id, "›", child_tag(&tags, options.tag, "next"), "Next month", width, next);
+    const next_tag = child_tag(&tags, options.tag, "next");
+    try draw_cell(ctx, next_id, "›", next_tag, "Next month", width, next);
 }
 
 fn draw_cell(
@@ -407,7 +409,8 @@ fn draw_cell(
     width: f32,
     states: @import("style.zig").States,
 ) Error!void {
-    const look = element.resolve(ctx, .segment, .none, states);
+    var look = element.resolve(ctx, .segment, .none, states);
+    if (states.focus and ctx.metrics.unit == .pixel) look.border = .focus;
     try element.styled_open(ctx, id, look, .{
         .tag = tag,
         .semantic = .button,
