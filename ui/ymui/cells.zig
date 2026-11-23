@@ -43,7 +43,7 @@ pub fn corners(radius: metrics.Radius, border: metrics.BorderKind) Corners {
         },
         .none => switch (border) {
             .focus => .{ .top_left = '┏', .top_right = '┓', .bottom_left = '┗', .bottom_right = '┛' },
-            .none, .thin => .{ .top_left = '┌', .top_right = '┐', .bottom_left = '└', .bottom_right = '┘' },
+            .none, .thin, .hairline => .{ .top_left = '┌', .top_right = '┐', .bottom_left = '└', .bottom_right = '┘' },
         },
     };
 }
