@@ -188,6 +188,7 @@ pub const Find = struct {
         const edited = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "find_query",
             .embedded = true,
+            .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
             .height = .grow,
             .focus = true,
         });
