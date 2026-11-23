@@ -60,6 +60,7 @@ const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
 const Searcher = @import("../search/backends.zig");
+const fff_release = @import("../search/fff_release.zig");
 const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const Finds = @import("finds.zig");
@@ -175,6 +176,7 @@ shells: ?*Procs,
 gate: agent_module.Gate,
 undo: ?*Undo,
 search: ?*Searcher,
+fff_jobs: fff_release.Jobs = .{},
 highlighter: ?*highlight.Highlighter,
 /// When the streaming agent message is highlighted again.
 message_throttle: highlight.Throttle = .{},
@@ -987,6 +989,7 @@ pub fn end_jobs(runner: *Runner) void {
     runner.finds = null;
     if (runner.grammar_jobs) |jobs| jobs.destroy();
     runner.grammar_jobs = null;
+    runner.fff_jobs.deinit(runner.gpa, runner.io);
 }
 
 /// Ends a running turn as interrupted, then writes nothing more and releases the lock.
@@ -2843,7 +2846,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
         .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
         .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
-        .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
+        .@"x-ymir/plugin/command" => runner.plugin_command(arena, message, caller),
         .@"model/list" => runner.model_list(arena, message),
         .@"commands/list" => runner.commands_list(arena, message),
         .@"files/history" => runner.files_history(arena, message),
@@ -4907,8 +4910,16 @@ fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 
 /// x-ymir/plugin/command: runs `command.<id>` of the plugin with `args` (default `{}`); its
 /// JSON text is the value.
-fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+fn plugin_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
+    if (std.mem.eql(u8, params.plugin, fff_release.COMMAND_NAMESPACE)) {
+        return runner.fff_command(arena, message, caller, params);
+    }
     const host = runner.plugins orelse return runner.reply_unsupported(
         message.id,
         message.method,
@@ -4920,6 +4931,39 @@ fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     if (!try std.json.validate(arena, outcome.text))
         return runner.reply_kind(message.id, .internal, "the command result is not JSON");
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
+}
+
+fn fff_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    params: protocol.PluginCommandParams,
+) !void {
+    if (!caller.drives()) return runner.reply_kind(message.id, .forbidden, "drive access required");
+    if (params.args.json.len > 0) {
+        return runner.reply_kind(message.id, .invalid_params, "fff commands take no arguments");
+    }
+    const command = std.meta.stringToEnum(fff_release.Command, params.command) orelse
+        return runner.reply_kind(message.id, .invalid_params, "unknown fff command");
+    const search = runner.search orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no search backend",
+    );
+    const result = runner.fff_jobs.request(
+        arena,
+        runner.gpa,
+        runner.io,
+        search.places,
+        command,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConcurrencyUnavailable => return runner.reply_kind(message.id, .internal, "cannot start fff job"),
+        error.NoRelease => return runner.reply_kind(message.id, .conflict, "check for an fff release first"),
+    };
+    const json = try std.json.Stringify.valueAlloc(arena, result, .{});
+    try runner.reply(message.id, protocol.XResult{ .value = .{ .json = json } });
 }
 
 /// `/reload_settings`: the checked reload of `x-ymir/settings/reload`. The outcome goes out

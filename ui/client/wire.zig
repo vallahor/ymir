@@ -126,6 +126,7 @@ pub const Method = enum {
     @"vcs/diff",
     @"x-ymir/files/find",
     @"x-ymir/symbols/find",
+    @"x-ymir/plugin/command",
     @"x-ymir/grammars/status",
     @"x-ymir/grammars/install",
     @"x-ymir/providers/list",
@@ -741,6 +742,14 @@ pub const VcsDiffParams = struct {
 
 pub const VcsDiffResult = struct { diff: []const u8 };
 
+pub const PluginCommandParams = struct {
+    session: []const u8,
+    plugin: []const u8,
+    command: []const u8,
+};
+
+pub const PluginCommandResult = struct { value: Value };
+
 /// The params type of a method.
 pub fn Params(comptime method: Method) type {
     return switch (method) {
@@ -773,6 +782,7 @@ pub fn Params(comptime method: Method) type {
         .@"vcs/diff" => VcsDiffParams,
         .@"x-ymir/files/find" => FilesFindParams,
         .@"x-ymir/symbols/find" => SymbolsFindParams,
+        .@"x-ymir/plugin/command" => PluginCommandParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
         .@"x-ymir/providers/list" => SessionParams,
@@ -808,6 +818,7 @@ pub fn Result(comptime method: Method) type {
         .@"vcs/diff" => VcsDiffResult,
         .@"x-ymir/files/find" => FilesFindResult,
         .@"x-ymir/symbols/find" => SymbolsFindResult,
+        .@"x-ymir/plugin/command" => PluginCommandResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
         .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,

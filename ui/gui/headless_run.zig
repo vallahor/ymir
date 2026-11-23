@@ -1027,6 +1027,14 @@ const Runner = struct {
             }
         }
         if (runner.real) |real| return link.perform(app, real.client, arena, real.project);
+        if (app.settings_window.fff.take_command()) |command| switch (command) {
+            .status => app.settings_window.fff.accept(.{ .local = .{
+                .version = "0.11.0",
+                .installed = false,
+                .loads = true,
+            } }),
+            .check, .install, .previous => app.settings_window.fff.accept(null),
+        };
         const intent = app.take_intent();
         _ = app.grammars.take_census_wanted();
         switch (intent) {
