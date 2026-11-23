@@ -14,6 +14,7 @@ const File = struct { path: []const u8, data: []const u8 };
 /// A tree of files in memory; folders are the path prefixes of the files.
 const MemoryTree = struct {
     files: []const File,
+    reads: u32 = 0,
 
     const VTABLE: tree_module.Tree.VTable = .{ .kind = kind, .list = list, .read = read };
 
@@ -68,6 +69,7 @@ const MemoryTree = struct {
     ) Allocator.Error!tree_module.Read {
         _ = arena;
         const memory: *MemoryTree = @ptrCast(@alignCast(context));
+        memory.reads += 1;
         for (memory.files) |f| {
             if (!std.mem.eql(u8, f.path, path)) continue;
             if (f.data.len > bytes_max) return .{ .too_big = true };
@@ -480,6 +482,28 @@ test "scout tool: a result starts with its recall id; recall checks the session 
     );
 }
 
+test "scout tool: readable output bound" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var memory: MemoryTree = .{ .files = &FILES };
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    var scout: tool.Scout = .{
+        .io = testing.io,
+        .tree = memory.tree(),
+        .finder = finder_state.finder(),
+        .store = null,
+        .session = "s1",
+        .bounds = .{ .packet_bytes_max = 32 },
+    };
+    const result = try scout.call(arena,
+        \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"twice"}]}
+    , false);
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("scout packet exceeds output bound; narrow queries", result.text);
+}
+
 test "scout tool: codemode calls scout through the scout catalog, text and structured" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -510,4 +534,463 @@ test "scout tool: codemode calls scout through the scout catalog, text and struc
     try testing.expect(
         std.mem.find(u8, result.text, "Evidence s1-cd recalled, not rerun (scope: src;") != null,
     );
+}
+
+const Value = std.json.Value;
+const expect_text = testing.expectEqualStrings;
+const Fixture = struct {
+    memory: MemoryTree,
+    finder: TreeFinder,
+    store: Store,
+    scout: tool.Scout,
+
+    fn init(fixture: *Fixture, files: []const File) void {
+        fixture.memory = .{ .files = files };
+        fixture.finder = .{ .io = testing.io };
+        fixture.store = .init(testing.allocator, "ab".*);
+        fixture.store.root = "/checkout";
+        fixture.scout = .{
+            .io = testing.io,
+            .tree = fixture.memory.tree(),
+            .finder = fixture.finder.finder(),
+            .store = &fixture.store,
+            .session = "test",
+        };
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.finder.deinit();
+        fixture.store.deinit();
+    }
+};
+
+const Refusal = struct { request: []const u8, text: []const u8 };
+
+fn expect_refusal(scout: *tool.Scout, arena: Allocator, request: []const u8, expected: []const u8) !void {
+    const result = try scout.call(arena, request, false);
+    try testing.expect(result.failed);
+    try expect_text(expected, result.text);
+}
+
+fn object(arena: Allocator, text: []const u8) !std.json.ObjectMap {
+    const parsed = try std.json.parseFromSliceLeaky(Value, arena, text, .{});
+    try testing.expect(parsed == .object);
+    return parsed.object;
+}
+
+fn expect_line(text: []const u8, expected: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| if (std.mem.eql(u8, line, expected)) return;
+    std.debug.print("Missing line: {s}\nTool result:\n{s}\n", .{ expected, text });
+    return error.TestUnexpectedResult;
+}
+
+const Denied = struct { path: []const u8 };
+
+fn deny(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const denied: *const Denied = @ptrCast(@alignCast(context));
+    return if (std.mem.eql(u8, path, denied.path)) "private source" else "";
+}
+
+test "scout tool: read scope stop hides denied paths and does not offer a rerun" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "src/private.zig", .data = "const hidden = 912;\n" }});
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/checkout/src/private.zig" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":"src","queries":[{"id":"o","op":"occurrences","pattern":"hidden"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try expect_text(
+        "Evidence s1-ab (src); recall: tools.scout{recall=\"s1-ab\"}\n" ++
+            "o (occurrences): no_match; partial\n" ++
+            "  Stopped: read scope; 0 files searched; no match here does not establish absence. " ++
+            "Next: denied paths stay unread; no rerun reaches them\n",
+        result.text,
+    );
+    try testing.expectEqual(0, fixture.memory.reads);
+}
+
+const DISCOVER =
+    \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"use"}]}
+;
+
+fn expand_args(arena: Allocator, scope: []const u8, handle: []const u8, target: []const u8, op: []const u8, json: bool) ![]const u8 {
+    return std.json.Stringify.valueAlloc(arena, .{
+        .path = scope,
+        .view = "full",
+        .json = json,
+        .expand = .{ .result_id = handle, .targets = .{target}, .op = op },
+    }, .{});
+}
+
+test "scout tool: discovery prints a runnable retained body example" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const found = try fixture.scout.call(arena, DISCOVER, true);
+    try testing.expect(!found.failed);
+    const receipt = (try object(arena, found.details_json)).get("retention").?.object;
+    const handle = receipt.get("result_id").?.string;
+    const target = receipt.get("targets").?.array.items[0].object.get("id").?.string;
+    try testing.expectStringStartsWith(handle, "scout:");
+    try expect_text(try arena.print("{s}:t1", .{handle}), target);
+    try expect_text(try arena.print(
+        "Evidence s1-ab (src); recall: tools.scout{{recall=\"s1-ab\"}}\n" ++
+            "s (symbols): ok\n  \"src/util.zig\"[1]{{lines,kind,name,target}}:\n" ++
+            "    5-7,function,use,t1\n  body: tools.scout{{path=\"src\"," ++
+            "expand={{result_id=\"{s}\",targets={{\"{s}\"}},op=\"body\"}},view=\"full\"}}\n",
+        .{ handle, target },
+    ), found.text);
+    const start = std.mem.find(u8, found.text, "tools.scout{path=").?;
+    const script = try arena.print("text({s})", .{std.mem.trimEnd(u8, found.text[start..], "\n")});
+    var empty: EmptyCatalog = .{};
+    var catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
+    defer catalog.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const expanded = try codemode.run(testing.allocator, arena, catalog.catalog(), script, .{ .stop = &stop });
+    try testing.expect(!expanded.failed);
+    try expect_line(expanded.text, "expand_1 (body): ok");
+    try expect_line(expanded.text, "6:     return twice(3);");
+    var denied: Denied = .{ .path = "/checkout/src/util.zig" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const reads = fixture.memory.reads;
+    try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "recall blocked: private source");
+    try testing.expectEqual(reads, fixture.memory.reads);
+}
+
+test "scout tool: ambiguous targets print a result id instead of a body hint" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/a.zig", .data = "pub fn same() u32 { return 1; }\n" },
+        .{ .path = "src/b.zig", .data = "pub fn same() u32 { return 2; }\n" },
+    });
+    defer fixture.deinit();
+    const result = try fixture.scout.call(arena,
+        \\{"path":"src","view":"full","queries":[{"id":"b","op":"body","symbol":"same"}]}
+    , true);
+    try testing.expect(!result.failed);
+    const handle = (try object(arena, result.details_json)).get("retention").?.object.get("result_id").?.string;
+    try expect_line(result.text, try arena.print("result_id: {s}", .{handle}));
+    try expect_line(result.text, "b (body): ambiguous");
+    try expect_line(result.text, "    1-1,function,same,t2");
+    try testing.expect(std.mem.find(u8, result.text, "  body: ") == null);
+}
+
+const INVESTIGATE =
+    \\{"path":"src","view":"full","queries":[{"id":"seed","op":"symbols","symbol":"use"},{"id":"body","op":"body","from":"seed"},{"id":"hits","op":"occurrences","pattern":"twice"}],"run":["body"]}
+;
+fn registry_args(arena: Allocator, id: []const u8, options: []const u8) ![]const u8 {
+    return arena.print("{{\"path\":\"src\",\"investigation_id\":\"{s}\",{s}}}", .{ id, options });
+}
+
+test "scout tool: investigations return fresh named evidence and metadata without source reads" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = FILES;
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const created = try fixture.scout.call(arena, INVESTIGATE, true);
+    try testing.expect(!created.failed);
+    const detail = try object(arena, created.details_json);
+    const meta = detail.get("investigation").?.object;
+    const handle = meta.get("id").?.string;
+    try testing.expectStringStartsWith(handle, "scout:");
+    try expect_text("executed now; inspect per-query partial coverage", meta.get("freshness").?.string);
+    try expect_text("query recipes retained; rerun named queries for fresh evidence", detail.get("retention").?.object.get("status").?.string);
+    try testing.expectEqual(2, meta.get("executed").?.array.items.len);
+    try testing.expectEqual(1, detail.get("queries").?.array.items.len);
+    try expect_line(created.text, try arena.print("investigation_id: {s}", .{handle}));
+    try expect_line(created.text, "seed [stored; not executed]");
+    try expect_line(created.text, "hits [stored; not executed]");
+    try expect_line(created.text, "6:     return twice(3);");
+
+    fixture.memory.files = &.{};
+    const reads = fixture.memory.reads;
+    const listing_args = try registry_args(arena, handle, "\"run\":[]");
+    const listing = try fixture.scout.call(arena, listing_args, true);
+    try testing.expect(!listing.failed);
+    try expect_text(try arena.print(
+        "Evidence s3-ab (src); recall: tools.scout{{recall=\"s3-ab\"}}\n" ++
+            "investigation_id: {s}\nseed (symbols) [stored; not executed]\n" ++
+            "body (body) [stored; not executed]\nhits (occurrences) [stored; not executed]\n",
+        .{handle},
+    ), listing.text);
+    const listed = (try object(arena, listing.details_json)).get("investigation").?.object;
+    try expect_text("query metadata only; source not read", listed.get("freshness").?.string);
+    try testing.expectEqual(reads, fixture.memory.reads);
+
+    fixture.memory.files = &files;
+    files[2].data = "pub fn use() u32 {\n    return 177;\n}\n";
+    const fresh = try fixture.scout.call(arena, try registry_args(arena, handle, "\"run\":[\"body\"],\"view\":\"full\""), false);
+    try testing.expect(!fresh.failed);
+    try expect_line(fresh.text, "2:     return 177;");
+    try testing.expect(std.mem.find(u8, fresh.text, "return twice(3)") == null);
+    var denied: Denied = .{ .path = "/checkout/src" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    try expect_refusal(&fixture.scout, arena, listing_args, "investigation listing blocked");
+    fixture.scout.read_scope = null;
+    fixture.scout.session = "another";
+    try expect_refusal(&fixture.scout, arena, listing_args, "investigation belongs to another session or checkout");
+    fixture.scout.session = "test";
+    fixture.scout.store = null;
+    try expect_refusal(&fixture.scout, arena, listing_args, "query retention unavailable; submit explicit queries");
+    const without_store = try fixture.scout.call(arena, INVESTIGATE, false);
+    try testing.expect(!without_store.failed);
+    try expect_line(without_store.text, "Investigation: retention unavailable; executed now; inspect per-query partial coverage");
+}
+
+fn check_refusals(fixture: *Fixture, arena: Allocator, cases: []const Refusal) !void {
+    for (cases) |case| try expect_refusal(&fixture.scout, arena, case.request, case.text);
+    try testing.expectEqual(0, fixture.memory.reads);
+}
+
+test "scout tool: investigation refuses invalid controls, updates and bounds" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    try check_refusals(&fixture, arena, &.{
+        .{ .request = "{\"run\":[]}", .text = "investigation requires explicit path or paths" },
+        .{ .request = "{\"path\":\"src\",\"run\":[],\"extra\":0}", .text = "unknown investigation control: extra" },
+        .{ .request = "{\"path\":\"src\",\"run\":[],\"json\":0}", .text = "json must be boolean" },
+        .{ .request = "{\"path\":\"src\",\"run\":[],\"watch\":true}", .text = "investigation watch is unsupported" },
+        .{ .request = "{\"path\":\"src\",\"investigation_id\":\"\"}", .text = "investigation_id must be nonempty" },
+        .{ .request = "{\"path\":\"src\",\"investigation_id\":\"absent\",\"run\":[]}", .text = "investigation expired; submit explicit queries" },
+        .{ .request = "{\"path\":\"src\",\"queries\":true,\"run\":[]}", .text = "queries must be a bounded array" },
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"a\"},{\"id\":\"a\"}],\"run\":[]}", .text = "duplicate query update" },
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"files\"}],\"run\":true}", .text = "run must name 0..8 queries" },
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"files\"}],\"run\":[]}", .text = "listing requires an existing investigation_id" },
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"files\"}],\"run\":[7]}", .text = "run entries must be query names" },
+        .{ .request = "{\"path\":\"src\",\"queries\":[{\"id\":\"a\",\"op\":\"files\"}],\"run\":[\"b\"]}", .text = "unknown query name; add its specification first" },
+    });
+    const big = try arena.alloc(u8, Store.RECIPE_BYTES_MAX);
+    @memset(big, 'x');
+    const big_args = try arena.print("{{\"path\":\"src\",\"queries\":[{{\"id\":\"o\",\"op\":\"occurrences\",\"pattern\":\"{s}\"}}],\"run\":[\"o\"]}}", .{big});
+    try expect_refusal(&fixture.scout, arena, big_args, "query registry exceeds 8 KiB");
+    const created = try fixture.scout.call(arena, INVESTIGATE, true);
+    try testing.expect(!created.failed);
+    const handle = (try object(arena, created.details_json)).get("investigation").?.object.get("id").?.string;
+    try expect_refusal(&fixture.scout, arena, try registry_args(arena, handle, "\"queries\":[],\"run\":[]"), "listing cannot update query definitions");
+    const widened = try arena.print("{{\"path\":\".\",\"investigation_id\":\"{s}\",\"run\":[]}}", .{handle});
+    try expect_refusal(&fixture.scout, arena, widened, "investigation scopes changed; start a new investigation");
+    const many = try registry_args(arena, handle,
+        \\"queries":[{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"},{"id":"5"},{"id":"6"}],"run":["body"]
+    );
+    try expect_refusal(&fixture.scout, arena, many, "investigation supports at most 8 queries");
+    fixture.scout.bounds.packet_bytes_max = 32;
+    try expect_refusal(&fixture.scout, arena, try registry_args(arena, handle, "\"run\":[]"), "investigation listing exceeds output bound");
+    try expect_refusal(&fixture.scout, arena, try registry_args(arena, handle, "\"run\":[\"body\"],\"json\":true"), "investigation output bound; narrow query limits");
+}
+
+test "scout tool: expansion validates controls before source reads" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    try check_refusals(&fixture, arena, &.{
+        .{ .request = "{\"expand\":{},\"typo\":0}", .text = "unknown expansion control: typo" },
+        .{ .request = "{\"expand\":{}}", .text = "expansion requires explicit roots" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{},\"json\":0}", .text = "json must be boolean" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{},\"watch\":0}", .text = "watch must be boolean" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{},\"watch\":true}", .text = "composed scout watch=true is unsupported" },
+        .{ .request = "{\"path\":\"src\",\"expand\":[]}", .text = "expand must be an object" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"typo\":0}}", .text = "unknown expand control: typo" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"offset\":-1}}", .text = "invalid expansion offset/limit" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"limit\":129}}", .text = "invalid expansion offset/limit" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"op\":\"files\"}}", .text = "expand op must be body, references or occurrences" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"op\":\"body\",\"targets\":[]}}", .text = "expand targets must contain 1..8 IDs" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"op\":\"body\",\"targets\":[4]}}", .text = "expand target IDs must be nonempty strings" },
+        .{ .request = "{\"path\":\"/external\",\"expand\":{\"op\":\"body\",\"targets\":[\"t\"]}}", .text = "external source requires read_scope" },
+        .{ .request = "{\"path\":\"src\",\"expand\":{\"op\":\"body\",\"targets\":[\"t\"],\"result_id\":\"absent\"}}", .text = "retained result unavailable or expired; rerun scout discovery" },
+    });
+    const stopped = try fixture.scout.call(arena, "{\"path\":\"src\",\"expand\":{},\"watch\":false}", false);
+    try testing.expect(!stopped.failed);
+    try expect_text("scout watch stopped", stopped.text);
+}
+
+test "scout tool: expansion checks ownership, roots, target access and version" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = FILES;
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const first = try fixture.scout.call(arena, DISCOVER, true);
+    try testing.expect(!first.failed);
+    const receipt = (try object(arena, first.details_json)).get("retention").?.object;
+    const handle = receipt.get("result_id").?.string;
+    const target = receipt.get("targets").?.array.items[0].object.get("id").?.string;
+    const args = try expand_args(arena, "src", handle, target, "body", false);
+    const reads = fixture.memory.reads;
+    try expect_refusal(&fixture.scout, arena, try expand_args(arena, "src/main.zig", handle, target, "body", false), "retained target exceeds explicit roots; rerun discovery");
+    try expect_refusal(&fixture.scout, arena, try expand_args(arena, ".", handle, target, "body", false), "expansion cannot widen original roots; rerun discovery");
+    fixture.scout.session = "another";
+    try expect_refusal(&fixture.scout, arena, args, "retained result belongs to another session or worktree; rerun scout discovery");
+    fixture.scout.session = "test";
+    var denied: Denied = .{ .path = "/checkout/src" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    try expect_refusal(&fixture.scout, arena, args, "scout source blocked: private source");
+    denied.path = "/checkout/src/util.zig";
+    try expect_refusal(&fixture.scout, arena, args, "retained target blocked; rerun discovery");
+    try testing.expectEqual(reads, fixture.memory.reads);
+    fixture.scout.read_scope = null;
+    const occurrences = try fixture.scout.call(arena, try expand_args(arena, "src", handle, target, "occurrences", false), false);
+    try testing.expect(!occurrences.failed);
+    try expect_line(occurrences.text, "expand_1 (occurrences): ok; 1 hit in 1 file");
+    const references = try fixture.scout.call(arena, try expand_args(arena, "src", handle, target, "references", false), false);
+    try testing.expect(!references.failed);
+    try testing.expect(std.mem.find(u8, references.text, "expand_1 (references): ") != null);
+    fixture.scout.bounds.packet_bytes_max = 32;
+    try expect_refusal(&fixture.scout, arena, try expand_args(arena, "src", handle, target, "body", true), "expansion output budget exhausted; select fewer targets");
+    fixture.scout.bounds = .{};
+    files[2].data = "pub fn use() u32 { return 423; }\n";
+    try expect_refusal(&fixture.scout, arena, args, "retained target is stale; rerun scout discovery");
+    fixture.memory.files = &.{};
+    try expect_refusal(&fixture.scout, arena, args, "retained target unavailable; rerun scout discovery");
+}
+
+test "scout tool: invalid stored recipes fail closed" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const now = fixture.scout.now_ms();
+    const cases = [_]struct { recipe: []const u8, reason: []const u8 }{
+        .{ .recipe = "{", .reason = "invalid retained query; rerun discovery" },
+        .{ .recipe = "{\"paths\":[]}", .reason = "invalid retained roots; rerun discovery" },
+        .{ .recipe = "{\"path\":\"src\",\"queries\":[]}", .reason = "invalid retained target; rerun discovery" },
+    };
+    for (cases, 1..) |case, index| {
+        const handle = try arena.print("scout:invalid:{d}", .{index});
+        const target = try arena.print("{s}:t1", .{handle});
+        try testing.expect((try fixture.store.put(arena, .{
+            .session = "test",
+            .result_id = handle,
+            .targets = &.{.{ .id = target, .path = "src/util.zig", .recipe_json = case.recipe, .version = 0 }},
+        }, now)) != null);
+        try expect_refusal(&fixture.scout, arena, try expand_args(arena, "src", handle, target, "body", false), case.reason);
+    }
+    try testing.expect((try fixture.store.put(arena, .{
+        .session = "test",
+        .investigation = .{ .id = "scout:invalid:recipe", .recipe_json = "{" },
+    }, now)) != null);
+    try expect_refusal(&fixture.scout, arena, try registry_args(arena, "scout:invalid:recipe", "\"run\":[]"), "invalid retained investigation; resubmit queries");
+    try testing.expectEqual(0, fixture.memory.reads);
+}
+
+test "scout tool: mixed body and identity rows name the retained target inline" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const result = try fixture.scout.call(arena,
+        \\{"path":"src/util.zig","view":"full","queries":[{"id":"s","op":"symbols"},{"id":"b","op":"body","symbol":"twice"}]}
+    , true);
+    try testing.expect(!result.failed);
+    const retention = (try object(arena, result.details_json)).get("retention").?.object;
+    const id = retention.get("result_id").?.string;
+    try expect_line(result.text, "    function use:5-7");
+    try expect_line(result.text, "      target_id = result_id .. \":t2\"");
+    try expect_line(result.text, try arena.print(
+        "  body: tools.scout{{path=\"src/util.zig\",expand={{result_id=\"{s}\",targets={{\"{s}:t2\"}},op=\"body\"}},view=\"full\"}}",
+        .{ id, id },
+    ));
+    try expect_line(result.text, "b (body): ok; shown above");
+}
+
+test "scout tool: unavailable retention prints a direct body request" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const oversized = try arena.alloc(u8, Store.LABEL_BYTES_MAX + 1);
+    @memset(oversized, 'x');
+    oversized[0] = '/';
+    fixture.store.root = oversized;
+    const result = try fixture.scout.call(arena, DISCOVER, false);
+    try testing.expect(!result.failed);
+    try expect_text(
+        "Retention: retention identity limit\n" ++
+            "s (symbols): ok\n  \"src/util.zig\"[1]{lines,kind,name}:\n" ++
+            "    5-7,function,use\n  body: tools.scout{path=\"src/util.zig\"," ++
+            "queries={{id=\"b\",op=\"body\",symbol=\"use\"}},view=\"full\"}\n",
+        result.text,
+    );
+}
+
+test "scout tool: external investigation listing requires current authorization" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "/external/demo.zig", .data = "const x = 1;\n" }});
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/not-this-source" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const result = try fixture.scout.call(arena,
+        \\{"path":"/external/demo.zig","queries":[{"id":"o","op":"occurrences","pattern":"const"}],"run":["o"]}
+    , true);
+    try testing.expect(!result.failed);
+    const id = (try object(arena, result.details_json)).get("investigation").?.object.get("id").?.string;
+    fixture.scout.read_scope = null;
+    const reads = fixture.memory.reads;
+    const args = try arena.print("{{\"path\":\"/external/demo.zig\",\"investigation_id\":\"{s}\",\"run\":[]}}", .{id});
+    try expect_refusal(&fixture.scout, arena, args, "external listing requires read authorization");
+    try testing.expectEqual(reads, fixture.memory.reads);
+}
+
+test "scout tool: recall keeps its text after the retained target expires" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const handle = "scout:expired:1";
+    const target = handle ++ ":t1";
+    const short = (try fixture.store.put(arena, .{
+        .session = "test",
+        .scope = "src",
+        .text = "result_id: " ++ handle ++ "\n",
+        .handle = handle,
+        .request_json = DISCOVER,
+        .result_id = handle,
+        .targets = &.{.{ .id = target, .path = "src/util.zig", .recipe_json = "{}", .version = 0 }},
+    }, fixture.scout.now_ms() - Store.REGISTRY_TTL_MS)).?;
+    try expect_text("s1-ab", short);
+    try expect_refusal(&fixture.scout, arena, try expand_args(arena, "src", handle, target, "body", false), "retained result unavailable or expired; rerun scout discovery");
+    const recalled = try fixture.scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!recalled.failed);
+    try expect_text(
+        "Evidence s1-ab recalled, not rerun (scope: src; stored 15 min ago).\n" ++
+            "Source: not tracked for this result (no cited files recorded); rerun the query to check freshness.\n" ++
+            "Expired: handle " ++ handle ++ " in this text no longer works (handles last 15 min and a clone does not carry them); rerun for live ones: " ++
+            "tools.scout{path=\"src\",queries={{id=\"s\",op=\"symbols\",symbol=\"use\"}}}\n" ++
+            "result_id: " ++ handle ++ "\n",
+        recalled.text,
+    );
+    try testing.expectEqual(0, fixture.memory.reads);
 }

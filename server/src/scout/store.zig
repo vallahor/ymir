@@ -22,6 +22,10 @@ pub const RESULTS_MAX: u32 = 16;
 pub const TTL_MS: i64 = 2 * 60 * 60 * 1000;
 pub const REGISTRY_TTL_MS: i64 = 15 * 60 * 1000;
 pub const RECIPE_BYTES_MAX: u32 = 8192;
+pub const TARGETS_MAX: u32 = 64;
+pub const SESSION_BYTES_MAX: u32 = 256;
+pub const METADATA_BYTES_MAX: u32 = 64 * 1024;
+pub const ID_OVERHEAD_BYTES: u32 = 64;
 /// The letters of a store's tag.
 pub const TAG_BYTES: u32 = 2;
 /// The cited files a result tracks for freshness.
@@ -40,9 +44,20 @@ pub const Investigation = struct {
     recipe_json: []const u8,
 };
 
+pub const Target = struct {
+    id: []const u8,
+    path: []const u8,
+    recipe_json: []const u8,
+    version: u64,
+};
+
 pub const Record = struct {
     root: []const u8 = "",
     investigation: ?Investigation = null,
+    result_id: []const u8 = "",
+    targets: []const Target = &.{},
+    handle: []const u8 = "",
+    request_json: []const u8 = "",
     short: []const u8 = "",
     session: []const u8 = "",
     scope: []const u8 = "",
@@ -58,6 +73,7 @@ const Slot = struct {
     serial: u32 = 0,
     memory: std.heap.ArenaAllocator,
     record: Record = .{},
+    recipe_buffer: []u8 = &.{},
 };
 
 pub const Why = enum {
@@ -108,7 +124,8 @@ pub fn put(
     if (record.investigation) |entry| {
         if (entry.id.len == 0 or entry.id.len > LABEL_BYTES_MAX) return null;
         if (entry.recipe_json.len == 0 or entry.recipe_json.len > RECIPE_BYTES_MAX) return null;
-    } else if (record.text.len == 0) return null;
+    } else if (record.text.len == 0 and record.targets.len == 0) return null;
+    if (record.targets.len > TARGETS_MAX) return null;
     if (record.files.len > FILES_MAX) return null;
     const root = if (record.root.len == 0) store.root else record.root;
     if (root.len > LABEL_BYTES_MAX) return null;
@@ -122,19 +139,23 @@ pub fn put(
     slot.used = true;
     slot.serial = store.serial;
     errdefer slot.used = false;
-    const files = try memory.alloc(File, record.files.len);
-    for (record.files, files) |from, *to| to.* = .{
-        .path = try memory.dupe(u8, from.path),
-        .version = from.version,
-    };
-    const roots = try memory.alloc([]const u8, record.roots.len);
-    for (record.roots, roots) |from, *to| to.* = try memory.dupe(u8, from);
+    const files, const roots = try copy_evidence(memory, &record);
+    const targets = try memory.alloc(Target, record.targets.len);
+    for (record.targets, targets) |from, *to| to.* = try copy_target(memory, from);
+    slot.recipe_buffer = if (record.investigation != null)
+        try memory.alloc(u8, RECIPE_BYTES_MAX)
+    else
+        &.{};
     slot.record = .{
         .root = try memory.dupe(u8, root),
         .investigation = if (record.investigation) |entry| .{
             .id = try memory.dupe(u8, entry.id),
-            .recipe_json = try memory.dupe(u8, entry.recipe_json),
+            .recipe_json = slot.recipe_buffer[0..entry.recipe_json.len],
         } else null,
+        .result_id = try memory.dupe(u8, record.result_id),
+        .targets = targets,
+        .handle = try memory.dupe(u8, record.handle),
+        .request_json = try memory.dupe(u8, record.request_json),
         .short = try memory.print("s{d}-{s}", .{ store.serial, &store.tag }),
         .session = try memory.dupe(u8, record.session),
         .scope = try memory.dupe(u8, record.scope),
@@ -144,7 +165,168 @@ pub fn put(
         .files_cut = record.files_cut,
         .at_ms = now_ms,
     };
+    if (record.investigation) |entry| {
+        @memcpy(slot.recipe_buffer[0..entry.recipe_json.len], entry.recipe_json);
+    }
     return try arena.dupe(u8, slot.record.short);
+}
+
+fn copy_evidence(
+    arena: Allocator,
+    record: *const Record,
+) Allocator.Error!struct { []const File, []const []const u8 } {
+    const files = try arena.alloc(File, record.files.len);
+    for (record.files, files) |from, *to| to.* = .{
+        .path = try arena.dupe(u8, from.path),
+        .version = from.version,
+    };
+    const roots = try arena.alloc([]const u8, record.roots.len);
+    for (record.roots, roots) |from, *to| to.* = try arena.dupe(u8, from);
+    return .{ files, roots };
+}
+
+fn copy_target(arena: Allocator, target: Target) Allocator.Error!Target {
+    return .{
+        .id = try arena.dupe(u8, target.id),
+        .path = try arena.dupe(u8, target.path),
+        .recipe_json = try arena.dupe(u8, target.recipe_json),
+        .version = target.version,
+    };
+}
+
+/// A handle from a destroyed store must not name a result in a new store.
+pub fn new_handle(store: *const Store, arena: Allocator, io: std.Io) Allocator.Error![]const u8 {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    return arena.print("scout:{s}-{s}-{s}-{s}-{s}:{d}", .{
+        hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..], store.serial + 1,
+    });
+}
+
+fn by_handle(store: *Store, id: []const u8, now_ms: i64) ?*Slot {
+    store.expire(now_ms);
+    if (id.len == 0) return null;
+    for (&store.slots) |*slot| {
+        if (!slot.used) continue;
+        if (now_ms - slot.record.at_ms >= REGISTRY_TTL_MS) continue;
+        const handle = if (slot.record.investigation) |entry| entry.id else slot.record.result_id;
+        if (std.mem.eql(u8, handle, id)) return slot;
+    }
+    return null;
+}
+
+fn owned(store: *const Store, record: *const Record, session: []const u8) bool {
+    return std.mem.eql(u8, record.session, session) and
+        std.mem.eql(u8, record.root, store.root);
+}
+
+pub const Recipe = union(enum) { json: []const u8, expired, foreign };
+
+pub fn recipe(
+    store: *Store,
+    arena: Allocator,
+    session: []const u8,
+    id: []const u8,
+    now_ms: i64,
+) Allocator.Error!Recipe {
+    const slot = store.by_handle(id, now_ms) orelse return .expired;
+    const entry = slot.record.investigation orelse return .foreign;
+    if (!store.owned(&slot.record, session)) return .foreign;
+    return .{ .json = try arena.dupe(u8, entry.recipe_json) };
+}
+
+pub fn update_recipe(
+    store: *Store,
+    session: []const u8,
+    id: []const u8,
+    encoded: []const u8,
+    now_ms: i64,
+) bool {
+    std.debug.assert(encoded.len > 0);
+    std.debug.assert(encoded.len <= RECIPE_BYTES_MAX);
+    const slot = store.by_handle(id, now_ms) orelse return false;
+    if (slot.record.investigation == null) return false;
+    if (!store.owned(&slot.record, session)) return false;
+    @memcpy(slot.recipe_buffer[0..encoded.len], encoded);
+    slot.record.investigation.?.recipe_json = slot.recipe_buffer[0..encoded.len];
+    slot.record.at_ms = now_ms;
+    return true;
+}
+
+pub const Selected = union(enum) {
+    targets: []const Target,
+    expired,
+    investigation,
+    foreign,
+    duplicate,
+    unknown,
+};
+
+pub fn select_targets(
+    store: *Store,
+    arena: Allocator,
+    session: []const u8,
+    id: []const u8,
+    targets: []const []const u8,
+    now_ms: i64,
+) Allocator.Error!Selected {
+    const slot = store.by_handle(id, now_ms) orelse return .expired;
+    if (slot.record.investigation != null) return .investigation;
+    if (!store.owned(&slot.record, session)) return .foreign;
+    const selected = try arena.alloc(Target, targets.len);
+    for (targets, 0..) |requested, index| {
+        for (targets[0..index]) |previous| {
+            if (std.mem.eql(u8, requested, previous)) return .duplicate;
+        }
+        for (slot.record.targets) |target| {
+            if (!std.mem.eql(u8, requested, target.id)) continue;
+            selected[index] = try copy_target(arena, target);
+            break;
+        } else return .unknown;
+    }
+    return .{ .targets = selected };
+}
+
+pub fn live_handle(store: *Store, session: []const u8, id: []const u8, now_ms: i64) bool {
+    const slot = store.by_handle(id, now_ms) orelse return false;
+    return store.owned(&slot.record, session);
+}
+
+/// Attach the rendered evidence to its target record rather than taking another slot.
+pub fn put_evidence(
+    store: *Store,
+    arena: Allocator,
+    record: Record,
+    now_ms: i64,
+) Allocator.Error!?[]const u8 {
+    if (record.result_id.len > 0) {
+        if (store.by_handle(record.result_id, now_ms)) |slot| {
+            if (slot.record.text.len == 0 and store.owned(&slot.record, record.session)) {
+                const memory = slot.memory.allocator();
+                const files, const roots = try copy_evidence(memory, &record);
+                const handle = try memory.dupe(u8, record.handle);
+                const request_json = try memory.dupe(u8, record.request_json);
+                const scope = try memory.dupe(u8, record.scope);
+                const text = try memory.dupe(u8, record.text);
+                const short = try arena.dupe(u8, slot.record.short);
+                errdefer comptime unreachable;
+                slot.record.files = files;
+                slot.record.roots = roots;
+                slot.record.files_cut = record.files_cut;
+                slot.record.handle = handle;
+                slot.record.request_json = request_json;
+                slot.record.scope = scope;
+                slot.record.text = text;
+                return short;
+            }
+        }
+    }
+    var evidence = record;
+    evidence.result_id = "";
+    return store.put(arena, evidence, now_ms);
 }
 
 /// The record with this short id, copied into `arena`, or why there is none.
@@ -159,7 +341,7 @@ pub fn get(
     for (&store.slots) |*slot| {
         if (!slot.used or slot.record.text.len == 0) continue;
         if (!std.mem.eql(u8, slot.record.short, short)) continue;
-        if (!std.mem.eql(u8, slot.record.session, session)) return .{ .why = .foreign };
+        if (!store.owned(&slot.record, session)) return .{ .why = .foreign };
         const r = slot.record;
         const files = try arena.alloc(File, r.files.len);
         for (r.files, files) |from, *to| to.* = .{
@@ -175,6 +357,8 @@ pub fn get(
                 .session = try arena.dupe(u8, r.session),
                 .scope = try arena.dupe(u8, r.scope),
                 .text = try arena.dupe(u8, r.text),
+                .handle = try arena.dupe(u8, r.handle),
+                .request_json = try arena.dupe(u8, r.request_json),
                 .files = files,
                 .roots = roots,
                 .files_cut = r.files_cut,
@@ -239,9 +423,17 @@ fn victim(store: *Store) *Slot {
     var oldest: *Slot = &store.slots[0];
     for (&store.slots) |*slot| {
         if (!slot.used) return slot;
-        if (slot.serial < oldest.serial) oldest = slot;
+        const rank = victim_rank(&slot.record);
+        const old_rank = victim_rank(&oldest.record);
+        if (rank < old_rank or (rank == old_rank and slot.serial < oldest.serial)) oldest = slot;
     }
     return oldest;
+}
+
+fn victim_rank(record: *const Record) u8 {
+    if (record.investigation != null) return 3;
+    if (record.targets.len > 0) return 2;
+    return 1;
 }
 
 test "scout store: ids carry the tag, the session is checked, the oldest goes first, ids expire" {

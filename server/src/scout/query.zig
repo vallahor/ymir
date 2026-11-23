@@ -157,14 +157,14 @@ pub const VIEWS = std.StaticStringMap(View).initComptime(.{
     .{ "full", .full },
 });
 
-fn get(v: JsonValue, name: []const u8) ?JsonValue {
+pub fn get(v: JsonValue, name: []const u8) ?JsonValue {
     return switch (v) {
         .object => |o| o.get(name),
         else => null,
     };
 }
 
-fn string_of(v: ?JsonValue) ?[]const u8 {
+pub fn string_of(v: ?JsonValue) ?[]const u8 {
     const x = v orelse return null;
     return switch (x) {
         .string => |s| s,
@@ -188,13 +188,24 @@ pub fn clean_path(arena: Allocator, raw: []const u8) Allocator.Error!?[]const u8
     return try std.mem.join(arena, "/", parts.items);
 }
 
-/// `path` is `scope` or inside it.
-fn under(path: []const u8, scope: []const u8) bool {
-    if (std.mem.eql(u8, scope, ".") or std.mem.eql(u8, path, scope)) return true;
+/// Use relative paths inside the checkout and canonical absolute paths outside it.
+fn clean_at(arena: Allocator, checkout: []const u8, raw: []const u8) Allocator.Error!?[]const u8 {
+    if (checkout.len == 0 and !std.fs.path.isAbsolute(raw)) return clean_path(arena, raw);
+    const full = try tree_module.canonical(arena, checkout, raw);
+    if (checkout.len == 0 or !under(full, checkout)) return full;
+    if (std.mem.eql(u8, full, checkout)) return ".";
+    return full[std.mem.trimEnd(u8, checkout, "/").len + 1 ..];
+}
+
+/// `path` is `scope` or inside it, in the same path namespace.
+pub fn under(path: []const u8, scope: []const u8) bool {
+    if (std.mem.eql(u8, scope, ".")) return !std.fs.path.isAbsolute(path);
+    if (std.mem.eql(u8, scope, "/")) return std.fs.path.isAbsolute(path);
+    if (std.mem.eql(u8, path, scope)) return true;
     return path.len > scope.len and std.mem.startsWith(u8, path, scope) and path[scope.len] == '/';
 }
 
-fn inside(path: []const u8, roots: []const []const u8) bool {
+pub fn inside(path: []const u8, roots: []const []const u8) bool {
     for (roots) |root| {
         if (under(path, root)) return true;
     }
@@ -208,6 +219,10 @@ fn join(arena: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]c
 
 /// The request of a scout call, checked: every error is a message a model can act on.
 pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
+    return parse_request(arena, v, null);
+}
+
+pub fn parse_request(arena: Allocator, v: JsonValue, checkout: ?[]const u8) Allocator.Error!Parsed {
     if (v != .object) return .{ .failure = "scout arguments must be an object" };
     var request: Request = .{ .roots = &.{}, .queries = &.{} };
     var it = v.object.iterator();
@@ -233,7 +248,7 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
             },
         }
     }
-    const roots = switch (try parse_roots(arena, v)) {
+    const roots = switch (try parse_roots(arena, v, checkout)) {
         .request => |r| r.roots,
         .failure => |f| return .{ .failure = f },
     };
@@ -245,7 +260,7 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     const queries = try arena.alloc(Query, all.array.items.len);
     for (all.array.items, queries, 0..) |x, *q, index| {
         var diagnostics: QueryDiagnostics = .{};
-        parse_query(arena, x, queries[0..index], roots, q, &diagnostics) catch |err| switch (err) {
+        parse_query(arena, x, queries[0..index], roots, checkout, q, &diagnostics) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |refusal| return .{
                 .failure = try describe_query(arena, refusal, diagnostics),
@@ -256,7 +271,11 @@ pub fn parse(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     return .{ .request = request };
 }
 
-fn parse_roots(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
+pub fn parse_roots(
+    arena: Allocator,
+    v: JsonValue,
+    checkout: ?[]const u8,
+) Allocator.Error!Parsed {
     const one = get(v, "path");
     const many = get(v, "paths");
     if (one == null and many == null) return .{
@@ -286,7 +305,8 @@ fn parse_roots(arena: Allocator, v: JsonValue) Allocator.Error!Parsed {
     }
     const roots = try arena.alloc([]const u8, raw.items.len);
     for (raw.items, roots) |p, *root| {
-        root.* = try clean_path(arena, p) orelse return .{
+        const cleaned = if (checkout) |base| try clean_at(arena, base, p) else try clean_path(arena, p);
+        root.* = cleaned orelse return .{
             .failure = "scout path must be inside the project",
         };
     }
@@ -299,6 +319,7 @@ fn parse_query(
     x: JsonValue,
     earlier: []const Query,
     roots: []const []const u8,
+    checkout: ?[]const u8,
     q: *Query,
     diagnostics: *QueryDiagnostics,
 ) (QueryError || Allocator.Error)!void {
@@ -399,11 +420,13 @@ fn parse_query(
     if ((q.op == .body or q.op == .definition or q.op == .references) and q.symbol.len == 0 and
         q.from.len == 0) return error.NeedsSymbol;
     if (q.path.len > 0) {
-        q.path = try clean_path(arena, q.path) orelse return error.PathOutside;
+        const cleaned = if (checkout) |base| try clean_at(arena, base, q.path) else try clean_path(arena, q.path);
+        q.path = cleaned orelse return error.PathOutside;
         if (!inside(q.path, roots)) return error.PathOutsideRoots;
     }
     if (q.target.path.len > 0) {
-        q.target.path = try clean_path(arena, q.target.path) orelse return error.TargetOutside;
+        const cleaned = if (checkout) |base| try clean_at(arena, base, q.target.path) else try clean_path(arena, q.target.path);
+        q.target.path = cleaned orelse return error.TargetOutside;
         if (!inside(q.target.path, roots)) return error.TargetOutsideRoots;
     }
 }
@@ -494,7 +517,7 @@ fn describe_query(
 }
 
 /// An integer option: `default` when absent, null when it is not an integer of at least `min`.
-fn option(v: ?JsonValue, default: u32, min: u32) ?u32 {
+pub fn option(v: ?JsonValue, default: u32, min: u32) ?u32 {
     const x = v orelse return default;
     const n: i64 = switch (x) {
         .integer => |i| i,
@@ -536,6 +559,15 @@ const Scan = struct {
     parses: u32 = 0,
     partial: bool = false,
     entries_out: bool = false,
+    blocked: bool = false,
+
+    fn admit(scan: *Scan, path: []const u8) Allocator.Error!bool {
+        const denied = try scan.tree.denied(scan.arena, path);
+        if (denied.len == 0) return true;
+        scan.blocked = true;
+        scan.partial = true;
+        return false;
+    }
 };
 
 const Node = struct { path: []const u8, kind: tree_module.Kind };
@@ -564,10 +596,9 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
                 break;
             }
             scan.entries_left -= 1;
-            try nodes.append(
-                scan.arena,
-                .{ .path = try join(scan.arena, dir, entry.name), .kind = entry.kind },
-            );
+            const path = try join(scan.arena, dir, entry.name);
+            if (!try scan.admit(path)) continue;
+            try nodes.append(scan.arena, .{ .path = path, .kind = entry.kind });
         }
         var index = nodes.items.len;
         while (index > start) {
@@ -652,6 +683,7 @@ fn collect(
     var sources: std.ArrayList(Source) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (roots) |root| {
+        if (!try scan.admit(root)) continue;
         const kind = scan.tree.kind(root) orelse continue;
         if (kind == .file) {
             if (seen.contains(root)) continue;
@@ -892,7 +924,11 @@ fn run_query(
             r.status = .unresolved;
             r.coverage = .unresolved;
             if (parse_skipped) r.partial = true;
-            if (r.partial) r.stop = .{ .parses = parse_skipped, .other = !parse_skipped };
+            if (r.partial) r.stop = .{
+                .parses = parse_skipped,
+                .read_scope = scan.blocked,
+                .other = !parse_skipped and !scan.blocked,
+            };
             return r;
         }
     }
@@ -1140,6 +1176,7 @@ fn run_query(
             .entries = scan.entries_out,
             .source_size = size_skipped,
             .parses = parse_skipped,
+            .read_scope = scan.blocked,
         };
         if (!r.stop.any()) r.stop.other = true;
     }
@@ -1482,10 +1519,25 @@ pub const Outcome = union(enum) {
 pub const Result = struct {
     packet: Packet,
     /// The files the rows cite, with a version of their content, at most store.FILES_MAX.
-    files: []const Store.File,
+    files: []Store.File,
     /// More files were cited than `files` holds.
     files_cut: bool,
 };
+
+/// After a registry cut, only the evidence the caller selected can name a file.
+pub fn filter_files(result: *Result) void {
+    var count: usize = 0;
+    for (result.files) |file| {
+        var visible = false;
+        for (result.packet.queries.items) |item| for (item.groups.items) |group| {
+            if (std.mem.eql(u8, file.path, group.path)) visible = true;
+        };
+        if (!visible) continue;
+        result.files[count] = file;
+        count += 1;
+    }
+    result.files = result.files[0..count];
+}
 
 /// Runs a parsed request over `tree`, reading definitions through `finder` and references
 /// through `semantic` when given.
@@ -1536,12 +1588,67 @@ pub fn run(
     }
     if (all_targeted and targeted.items.len > 0) scan_roots = targeted.items;
     const sources = try collect(&scan, scan_roots, request.queries);
+    return .{ .packet = try run_queries(&scan, request, sources) };
+}
+
+pub fn run_expansion(
+    arena: Allocator,
+    tree: Tree,
+    finder: Finder,
+    request: Request,
+    bounds: Bounds,
+    semantic: ?Semantic,
+    targets: []const Store.Target,
+    operation: Op,
+) Allocator.Error!Outcome {
+    assert(targets.len == request.queries.len);
+    var scan: Scan = .{
+        .arena = arena,
+        .tree = tree,
+        .finder = finder,
+        .bounds = bounds,
+        .semantic = semantic,
+        .entries_left = bounds.entries_max,
+        .source_left = bounds.source_bytes_max,
+    };
+    var exact: [QUERIES_MAX][]const u8 = undefined;
+    for (targets, 0..) |target, index| exact[index] = target.path;
+    var sources = try collect(&scan, exact[0..targets.len], request.queries);
+    for (targets) |target| {
+        const source = find_source(sources, target.path) orelse return .{
+            .failure = "retained target unavailable; rerun scout discovery",
+        };
+        if (!sources[source].measured) return .{
+            .failure = "retained target unavailable; rerun scout discovery",
+        };
+        if (std.hash.Fnv1a_64.hash(sources[source].data) != target.version) return .{
+            .failure = "retained target is stale; rerun scout discovery",
+        };
+    }
+    if (operation == .body) return .{ .packet = try run_queries(&scan, request, sources) };
+    var queries: [QUERIES_MAX]Query = undefined;
+    @memcpy(queries[0..request.queries.len], request.queries);
+    for (queries[0..request.queries.len]) |*spec| {
+        spec.op = operation;
+        if (operation == .occurrences) {
+            spec.pattern = spec.symbol;
+            spec.path = "";
+        }
+    }
+    var search = request;
+    search.queries = queries[0..request.queries.len];
+    sources = try collect(&scan, search.roots, search.queries);
+    return .{ .packet = try run_queries(&scan, search, sources) };
+}
+
+fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error!Result {
+    const arena = scan.arena;
     var packet: Packet = .{};
     const full = request.view == .full;
-    const half = bounds.packet_bytes_max / 2;
+    const half = scan.bounds.packet_bytes_max / 2;
     var text_used: u32 = 0;
     for (request.queries, 0..) |q, index| {
-        var result = try run_query(&scan, q, sources, packet.queries.items, full);
+        var result = try run_query(scan, q, sources, packet.queries.items, full);
         const room = half -| text_used;
         const left: u32 = @intCast(request.queries.len - index);
         text_used += try fit(arena, &result, q.offset, room / left, room);
@@ -1549,7 +1656,7 @@ pub fn run(
         try packet.queries.append(arena, result);
         packet.partial = packet.partial or result.partial;
     }
-    try name_hits(&scan, &packet, sources);
+    try name_hits(scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
     var files: std.ArrayList(Store.File) = .empty;
     var files_cut = false;
@@ -1568,5 +1675,5 @@ pub fn run(
             .{ .path = g.path, .version = std.hash.Fnv1a_64.hash(sources[index].data) },
         );
     };
-    return .{ .packet = .{ .packet = packet, .files = files.items, .files_cut = files_cut } };
+    return .{ .packet = packet, .files = files.items, .files_cut = files_cut };
 }

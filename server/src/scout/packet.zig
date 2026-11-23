@@ -95,11 +95,13 @@ pub const Stop = packed struct {
     source_size: bool = false,
     parses: bool = false,
     output: bool = false,
+    read_scope: bool = false,
     /// A partial dependency or an unread file, with no bound named.
     other: bool = false,
 
     pub fn any(stop: Stop) bool {
-        return stop.entries or stop.source_size or stop.parses or stop.output or stop.other;
+        return stop.entries or stop.source_size or stop.parses or stop.output or
+            stop.read_scope or stop.other;
     }
 
     /// The bounds as one line ("" when none).
@@ -108,6 +110,7 @@ pub const Stop = packed struct {
         if (stop.entries) try parts.append(arena, "entry bound");
         if (stop.source_size) try parts.append(arena, "source size bound");
         if (stop.parses) try parts.append(arena, "parse budget");
+        if (stop.read_scope) try parts.append(arena, "read scope");
         if (stop.output) try parts.append(arena, "output budget");
         if (parts.items.len == 0 and stop.other) return "incomplete read or partial dependency";
         return std.mem.join(arena, ", ", parts.items);
@@ -194,9 +197,98 @@ pub const QueryResult = struct {
     }
 };
 
+pub const RetainedTarget = struct {
+    id: []const u8,
+    path: []const u8,
+    name: []const u8,
+    first: u32,
+    last: u32,
+    version: u64,
+    body: Body,
+
+    const Body = enum {
+        present,
+        truncated,
+        @"omitted; expand body",
+    };
+};
+
+pub const Retention = union(enum) {
+    none,
+    no_targets,
+    available: Available,
+    recipe,
+    unavailable: []const u8,
+
+    pub const Available = struct {
+        result_id: []const u8,
+        targets: []const RetainedTarget = &.{},
+    };
+
+    fn status(retention: Retention) []const u8 {
+        return switch (retention) {
+            .none, .no_targets, .available => @tagName(retention),
+            .recipe => "query recipes retained; rerun named queries for fresh evidence",
+            .unavailable => |reason| reason,
+        };
+    }
+};
+
+pub const Investigation = struct {
+    id: []const u8 = "",
+    refusal: []const u8 = "",
+    mode: union(enum) {
+        listing: []const std.json.Value,
+        run: Run,
+    },
+
+    pub const Run = struct {
+        names: []const []const u8,
+        executed: []const []const u8,
+        next_specs: []const std.json.Value,
+    };
+
+    pub fn freshness(investigation: Investigation) []const u8 {
+        return switch (investigation.mode) {
+            .listing => "query metadata only; source not read",
+            .run => "executed now; inspect per-query partial coverage",
+        };
+    }
+
+    // The listing contains definitions, not a source result.
+    pub fn jsonStringify(investigation: Investigation, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        try json.objectField("id");
+        try json.write(investigation.id);
+        try json.objectField("status");
+        try json.write(if (investigation.refusal.len == 0) "available" else investigation.refusal);
+        try json.objectField("freshness");
+        try json.write(investigation.freshness());
+        switch (investigation.mode) {
+            .listing => |specs| {
+                try json.objectField("queries");
+                try json.write(specs);
+            },
+            .run => |run| {
+                try json.objectField("executed");
+                try json.write(run.executed);
+                try json.objectField("names");
+                try json.write(run.names);
+                if (run.next_specs.len > 0) {
+                    try json.objectField("continue");
+                    try json.write(run.next_specs);
+                }
+            },
+        }
+        try json.endObject();
+    }
+};
+
 pub const Packet = struct {
     queries: std.ArrayList(QueryResult) = .empty,
     partial: bool = false,
+    retention: Retention = .none,
+    investigation: ?Investigation = null,
 };
 
 const SymbolOut = struct {
@@ -302,9 +394,43 @@ pub fn details(
             .groups = groups,
         };
     }
-    return std.json.Stringify.valueAlloc(
-        arena,
-        .{ .queries = queries, .partial = packet.partial, .recall = recall },
-        .{},
-    );
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    write_details(&json, packet, queries, recall) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn write_details(
+    json: *std.json.Stringify,
+    packet: *const Packet,
+    queries: []const QueryOut,
+    recall: []const u8,
+) std.Io.Writer.Error!void {
+    try json.beginObject();
+    if (packet.investigation) |investigation| {
+        try json.objectField("investigation");
+        try json.write(investigation);
+        if (investigation.mode == .listing) return json.endObject();
+    }
+    try json.objectField("queries");
+    try json.write(queries);
+    try json.objectField("partial");
+    try json.write(packet.partial);
+    if (packet.retention != .none) {
+        const retained: Retention.Available = switch (packet.retention) {
+            .available => |available| available,
+            else => .{ .result_id = "" },
+        };
+        try json.objectField("retention");
+        try json.write(.{
+            .status = packet.retention.status(),
+            .result_id = retained.result_id,
+            .targets = retained.targets,
+        });
+    }
+    if (packet.investigation == null or recall.len > 0) {
+        try json.objectField("recall");
+        try json.write(recall);
+    }
+    try json.endObject();
 }
