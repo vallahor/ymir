@@ -20,15 +20,21 @@ pub fn focused(menu: StatusMore, ctx: *const Context) bool {
 }
 
 /// Take dismissal before pane focus, shortcuts and the prompt. A press has a separate
-/// synthetic focus event; neither event may reach the control behind the menu.
+/// synthetic focus event; neither event may reach the control behind the menu. A press after
+/// a key of the open list waits: the caller calls again after the list took its keys, because
+/// a key can open a modal that takes the press.
 pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool) Action {
     if (menu.card == .none) return .none;
+    var list_keys = false;
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
         switch (event.data) {
             .key => |key| {
                 if (list_open and key.mods.is_none()) switch (key.code) {
-                    .enter, .up, .down, .left, .right, .home, .end, .escape => continue,
+                    .enter, .up, .down, .left, .right, .home, .end, .escape => {
+                        list_keys = true;
+                        continue;
+                    },
                     else => {},
                 };
                 ctx.handle(event, @src());
@@ -42,6 +48,7 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
             },
             .mouse => |mouse| {
                 if (mouse.action != .press) continue;
+                if (list_keys) return .none;
                 for ([_]ymui.Id{ menu.opener, menu.card, menu.list }) |id| {
                     const box = ctx.box_of(id) orelse continue;
                     if (box.contains(mouse.position)) break;

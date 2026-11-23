@@ -613,7 +613,9 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     screen.app.palette.skill_rows = false;
     try screen.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "review" }} }, .{}, &.{});
     try screen.settle();
-    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.t.click_tag(screen.ctx, "status_more");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
     try screen.settle();
     try testing.expect(screen.app.skills.shown);
     try screen.t.press_key(.end, .{});

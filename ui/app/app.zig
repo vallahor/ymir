@@ -780,16 +780,7 @@ pub const App = struct {
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         } else if (app.status.more.card != .none) {
-            const has_skills = app.skills_button() != null;
-            switch (app.status.more.take_input(ctx, has_skills, app.skills.shown)) {
-                .skills => {
-                    ctx.focus = .none;
-                    app.toggle_skills(ctx);
-                },
-                .closed => app.skills.close(),
-                .none => {},
-                .opened => unreachable,
-            }
+            app.more_input(ctx);
         }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
@@ -817,6 +808,8 @@ pub const App = struct {
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
                 if (!app.skills.shown) app.status.more.card = .none;
+                // A press that waited for the list's keys: the More bar takes it now.
+                if (app.status.more.card != .none and !app.palette.shown) app.more_input(ctx);
             } else if (!finding and app.focus == .composer) {
                 if (app.composer.editing == .none) {
                     try app.menu_keys(ctx);
@@ -1045,6 +1038,20 @@ pub const App = struct {
         const loaded = skills_menu_file.skill_count(&app.palette, true);
         if (loaded + skills_menu_file.skill_count(&app.palette, false) == 0) return null;
         return .{ .loaded = loaded, .open = app.skills.shown };
+    }
+
+    /// The open More bar takes its keys and the presses outside it.
+    fn more_input(app: *App, ctx: *Context) void {
+        const has_skills = app.skills_button() != null;
+        switch (app.status.more.take_input(ctx, has_skills, app.skills.shown)) {
+            .skills => {
+                ctx.focus = .none;
+                app.toggle_skills(ctx);
+            },
+            .closed => app.skills.close(),
+            .none => {},
+            .opened => unreachable,
+        }
     }
 
     /// A click on the "Skills (N)" button opens or closes its menu.
