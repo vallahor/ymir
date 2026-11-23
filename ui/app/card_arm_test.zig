@@ -72,13 +72,14 @@ const Screen = struct {
         try s.expect_quiet();
     }
 
-    fn choice_position(s: *Screen, label: []const u8) !ymui.event.Point {
+    fn label_position(s: *Screen, label: []const u8) !ymui.event.Point {
         for (s.ctx.commands.items) |command| {
-            if (command.kind != .text) continue;
+            // The timeline can show the same reason behind the approval.
+            if (command.z == 0 or command.kind != .text) continue;
             const bytes = s.ctx.event_text(command.kind.text.text);
             if (std.mem.eql(u8, bytes, label)) return command.box.center();
         }
-        return error.ChoiceNotShown;
+        return error.LabelNotShown;
     }
 };
 
@@ -142,9 +143,9 @@ test "app card: click the reason to arm or click an offered decision directly" {
         try s.receive(opened);
         try s.frame();
         if (direct) {
-            try s.renderer.click(try s.choice_position("n  Deny"));
+            try s.renderer.click(try s.label_position("n  Deny"));
         } else {
-            try s.renderer.click_tag(s.ctx, "card_reason");
+            try s.renderer.click(try s.label_position("Run tool?"));
             try s.renderer.type_char('y');
             try s.frame();
             try s.expect_quiet();
@@ -171,7 +172,7 @@ test "app card: a request replacing a popup rejects its pending Tab and Enter" {
     try s.renderer.type_char('y');
     try s.frame();
     try s.expect_quiet();
-    try s.renderer.click(try s.choice_position("n  Deny"));
+    try s.renderer.click(try s.label_position("n  Deny"));
     try s.frame();
     try s.expect_answer("first", .deny);
 }
@@ -184,7 +185,7 @@ test "app card: the next request cannot inherit a press or an armed keyboard" {
     try s.frame();
     try s.renderer.press_key(.tab, .{});
     try s.frame();
-    const point = try s.choice_position("y  Allow once");
+    const point = try s.label_position("y  Allow once");
     try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
     try s.frame();
     try s.expect_quiet();
