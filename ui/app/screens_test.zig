@@ -1665,7 +1665,40 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     try testing.expectEqual(36, toast.height);
     try testing.expectEqual(1400 - 16, toast.x + toast.width);
     try testing.expectEqual(900 - 16, toast.y + toast.height);
-    try expect_golden("right_pane_pixels.txt", t.recorded());
+    try expect_right_pane_pixels(t.recorded());
+}
+
+fn expect_right_pane_pixels(record: []const u8) !void {
+    // The reference insets the 380 px card by 12 px on each side, then cuts off
+    // the 20 px close control, two 12 px gaps and the measured 136 px action.
+    // That leaves 176 px for the message. Clay stops distributing space within
+    // 0.01 px of the target. Check those three coordinates, and no others, with
+    // that tolerance: both records paint the same pixels at density 1.
+    const message_x = 1004 + 12;
+    const message_width = 380 - 2 * 12 - 20 - 2 * 12 - 136;
+    const action_x = message_x + message_width + 12;
+    const close_x = action_x + 136 + 12 + (20 - 16) / 2;
+    var expected: []const u8 = @embedFile("testdata/right_pane_pixels.txt");
+    var actual = record;
+    const coordinates = [_]struct { golden: []const u8, end: u8, pixel: f32 }{
+        .{ .golden = "176.00684x16 z=5", .end = 'x', .pixel = message_width },
+        .{ .golden = "1204.0068,858", .end = ',', .pixel = action_x },
+        .{ .golden = "1354.0068,858", .end = ',', .pixel = close_x },
+    };
+    for (coordinates) |coordinate| {
+        const prefix = std.mem.find(u8, expected, coordinate.golden) orelse unreachable;
+        try testing.expect(actual.len >= prefix);
+        try testing.expectEqualStrings(expected[0..prefix], actual[0..prefix]);
+        expected = expected[prefix..];
+        actual = actual[prefix..];
+        const end = std.mem.findScalar(u8, actual, coordinate.end) orelse
+            return error.MissingCoordinate;
+        const value = try std.fmt.parseFloat(f32, actual[0..end]);
+        try testing.expectApproxEqAbs(coordinate.pixel, value, 0.01);
+        actual = actual[end..];
+        expected = expected[std.mem.findScalar(u8, expected, coordinate.end).?..];
+    }
+    try testing.expectEqualStrings(expected, actual);
 }
 
 test "app right pane: the terminal form at 150 columns" {

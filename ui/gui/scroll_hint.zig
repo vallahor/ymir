@@ -21,11 +21,9 @@ pub fn resolve(frame: *const ymui.Frame, density: f32, view: Rect) ?Pixels {
     const hint = frame.scroll_hint orelse return null;
     const offset = hint.offset_y * density;
     const box = hint.box;
-    if (!whole(offset) or !whole(box.x * density) or !whole(box.y * density) or
-        !whole((box.x + box.width) * density) or !whole((box.y + box.height) * density))
-    {
-        return null;
-    }
+    if (!whole(offset)) return null;
+    // The painter rounds the clip edges. Only the translation must be a whole pixel;
+    // the cache compares the resulting physical clip and primitives before it copies.
     const region = paint.pixel_rect(box, density);
     if (region.is_empty() or !std.meta.eql(region, region.intersect(view))) return null;
     var clips: [paint.CLIP_DEPTH_MAX]Rect = undefined;
