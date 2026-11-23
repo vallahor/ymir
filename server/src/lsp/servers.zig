@@ -41,7 +41,8 @@ loop: Loop = undefined,
 thread: ?std.Thread = null,
 ready: Io.Event = .unset,
 start_failed: bool = false,
-quit: std.atomic.Value(bool) = .init(false),
+// Protected by mutex, like posts to the loop.
+quit: bool = false,
 mutex: Io.Mutex = .init,
 /// Broadcast under the mutex when a server ends (`Slot.end` is set).
 ended: Io.Condition = .init,
@@ -139,14 +140,18 @@ pub fn start(servers: *Servers, options: Options) error{ SystemResources, OutOfM
 /// Ends every server and stops the thread. No caller may still talk to a server.
 pub fn deinit(servers: *Servers) void {
     if (servers.thread) |thread| {
-        servers.quit.store(true, .release);
-        servers.wake();
+        // The loop must not observe quit and free its queue while this post is in progress.
+        servers.lock();
+        servers.wake_locked();
+        servers.quit = true;
+        servers.unlock();
         thread.join();
     }
     servers.* = undefined;
 }
 
-fn wake(servers: *Servers) void {
+fn wake_locked(servers: *Servers) void {
+    if (servers.quit) return;
     // A full queue already holds a wake: the thread scans every slot on each wake.
     servers.loop.post(TOKEN_WAKE) catch |err| switch (err) {
         error.QueueFull => {},
@@ -168,26 +173,32 @@ fn unlock(servers: *Servers) void {
 pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Launched {
     if (IS_WINDOWS) return .{ .failure = .unsupported };
     assert(argv.len > 0);
+    const stopped: Launched = .{ .failure = .{ .start = .{
+        .reason = .system_resources,
+        .code = 0,
+    } } };
     const index = blk: {
         servers.lock();
         defer servers.unlock();
+        if (servers.quit) return stopped;
         for (&servers.slots, 0..) |*slot, index| {
             if (slot.phase != .free) continue;
             slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd };
+            servers.wake_locked();
             break :blk index;
         }
         return .{ .failure = .busy };
     };
-    servers.wake();
     const slot = &servers.slots[index];
     slot.started.waitUncancelable(servers.io);
     servers.lock();
     defer servers.unlock();
     slot.argv = &.{};
     slot.cwd = "";
+    if (servers.quit) return stopped;
     if (slot.failure) |failure| {
         slot.phase = .releasing;
-        servers.wake();
+        servers.wake_locked();
         return .{ .failure = failure };
     }
     return .{ .server = .{ .id = @fromBackingInt(@intCast(index)), .socket = slot.socket } };
@@ -230,8 +241,8 @@ pub fn free(servers: *Servers, id: ServerId) void {
     const slot = &servers.slots[@backingInt(id)];
     assert(slot.phase == .running or slot.phase == .ended);
     slot.phase = .releasing;
+    servers.wake_locked();
     servers.unlock();
-    servers.wake();
 }
 
 /// The servers that hold a slot, for tests and the status.
@@ -255,7 +266,11 @@ fn thread_main(servers: *Servers) void {
     };
     servers.ready.set(servers.io);
     var events: [32]Event = undefined;
-    while (!servers.quit.load(.acquire)) {
+    while (true) {
+        servers.lock();
+        const quit = servers.quit;
+        servers.unlock();
+        if (quit) break;
         const ready = servers.loop.wait(&events, null) catch |err| switch (err) {
             error.WrongThread => unreachable,
             error.SystemResources => break,
@@ -263,6 +278,10 @@ fn thread_main(servers: *Servers) void {
         for (ready) |ev| servers.dispatch(ev);
         servers.service();
     }
+    // Stop new posts even if the loop ended because its wait failed.
+    servers.lock();
+    servers.quit = true;
+    servers.unlock();
     for (0..SLOTS_MAX) |index| servers.release(index);
     // A caller still waiting on a start would never wake: release it (the contract says
     // none waits).
