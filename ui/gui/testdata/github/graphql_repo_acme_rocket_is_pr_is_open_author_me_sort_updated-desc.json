@@ -1,0 +1,33 @@
+{
+ "data": {
+  "search": {
+   "nodes": [
+    {
+     "number": 9,
+     "title": "Fix the crash on start",
+     "state": "OPEN",
+     "url": "https://github.com/acme/rocket/pull/9",
+     "updatedAt": "2026-01-01T09:30:00Z",
+     "isDraft": false,
+     "author": {
+      "login": "octocat"
+     },
+     "comments": {
+      "totalCount": 5
+     },
+     "commits": {
+      "nodes": [
+       {
+        "commit": {
+         "statusCheckRollup": {
+          "state": "SUCCESS"
+         }
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ }
+}

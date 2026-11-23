@@ -1,0 +1,10 @@
+{
+ "state": "success",
+ "statuses": [
+  {
+   "context": "ci/deploy-preview",
+   "state": "success",
+   "target_url": "https://preview.example.com/12"
+  }
+ ]
+}

@@ -13,6 +13,7 @@
 --   is listed first;
 -- - on the standard output: the app's other arguments, one per line (`--session ID` opens a
 --   session of the launch folder at the start).
+-- - BASE/github (when present): the saved API replies for that case.
 -- One builder serves each shared fixture; USES names the scripts of each builder.
 
 local LOCAL = { id = "local", name = "", via = "local" }
@@ -479,6 +480,26 @@ main :: proc() {
   builders.themes_matrix(fx)
 end
 
+-- A clean repository with a remote name but no remote access.
+function builders.pull_requests(fx)
+  repo(fx, "launch", { ["a.txt"] = "a\n" })
+  git(fx, "launch", { "remote", "add", "origin", "https://github.com/acme/rocket.git" })
+  write(fx, "state.json", json.encode({ version = 1,
+    projects = { path.join(fx.base, "launch") } }) .. "\n")
+  mkdir(fx, "github")
+  local source = path.join(path.dir(path.dir(arg[0])), "ui/gui/testdata/github")
+  for _, name in ipairs({ "user.json",
+    "graphql_repo_acme_rocket_is_pr_is_open_sort_updated-desc.json",
+    "graphql_repo_acme_rocket_is_pr_is_open_author_me_sort_updated-desc.json",
+    "repos_acme_rocket_pulls_12.json", "repos_acme_rocket_pulls_12_files.json",
+    "repos_acme_rocket_pulls_12_reviews.json", "repos_acme_rocket_pulls_12_comments.json",
+    "repos_acme_rocket_issues_12_comments.json",
+    "repos_acme_rocket_commits_abc1234def5678_check-runs.json",
+    "repos_acme_rocket_commits_abc1234def5678_status.json" }) do
+    write(fx, path.join("github", name), assert(fs.read(path.join(source, name))))
+  end
+end
+
 -- A clean repository with a nested file, a 60-line source file and two non-text files.
 function builders.files_tree(fx)
   local lines = {}
@@ -564,6 +585,7 @@ local USES = {
   themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
   files_tree = { "files_chip", "files_tree", "files_view", "wave1_files_btns" },
+  pull_requests = { "pr_list", "pr_list_keys" },
 }
 
 local builder_of = {}

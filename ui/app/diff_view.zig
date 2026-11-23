@@ -75,6 +75,7 @@ pub const Action = union(enum) {
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
+pub const Surface = enum(u8) { diff, files, pulls };
 
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
@@ -172,7 +173,9 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     wants_refresh: bool = false,
-    surface: enum { diff, files } = .diff,
+    surface: Surface = .diff,
+    launcher_choice: ?Surface = null,
+    pull_tab: ?@import("github.zig").Number = null,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
     files: [FILES_MAX]File = undefined,
@@ -604,7 +607,11 @@ pub fn panel_strip(
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
     try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
-    const icon: Icon = if (view.surface == .files) .folder else .file_diff;
+    const icon: Icon = switch (view.surface) {
+        .diff => .file_diff,
+        .files => .folder,
+        .pulls => .git_pull_request,
+    };
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
         .icon = icon,
@@ -612,15 +619,20 @@ pub fn panel_strip(
         .wrap = .none,
     });
     try space(ctx, @src(), sizes.tab_gap);
-    const title = if (view.surface == .files) "Files" else "Diff";
+    const title = switch (view.surface) {
+        .diff => "Diff",
+        .files => "Files",
+        .pulls => "Pull requests",
+    };
     const opened = if (files) |state| state.open_path() else null;
-    if (opened != null) {
+    if (opened != null or view.pull_tab != null) {
         if (try ymui.button(ctx, @src(), title, .{
             .style = .subtle,
             .tag = "files_back",
             .role = .small,
         })) {
-            files.?.open_len = 0;
+            if (files) |state| state.open_len = 0;
+            view.pull_tab = null;
             ctx.refresh(@src());
         }
     } else {
@@ -686,6 +698,7 @@ fn view_launcher(
     defer ymui.row_end(ctx);
     if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
         view.launcher = if (view.launcher == owner) .closed else owner;
+        view.launcher_choice = null;
         ctx.refresh(@src());
     }
     if (view.launcher != owner) return false;
@@ -706,13 +719,32 @@ fn view_launcher(
     const picked = try ymui.list_item(ctx, @src(), "Diff", .{
         .tag = "view_diff",
         .icon = .file_diff,
+        .selected = view.launcher_choice == .diff,
     });
     const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
+        .selected = view.launcher_choice == .files,
     });
     if (files_picked) {
         view.surface = .files;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
+    const pulls_picked = ctx.metrics.unit == .pixel and try ymui.component.menu_item(
+        ctx,
+        @src(),
+        "Pull requests",
+        "L",
+        .{
+            .tag = "view_pulls",
+            .icon = .git_pull_request,
+            .selected = view.launcher_choice == .pulls,
+        },
+    );
+    if (pulls_picked) {
+        view.surface = .pulls;
+        view.pull_tab = null;
         view.launcher = .closed;
         ctx.refresh(@src());
     }
@@ -743,7 +775,7 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    return picked or files_picked;
+    return picked or files_picked or pulls_picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
