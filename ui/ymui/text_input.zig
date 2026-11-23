@@ -540,7 +540,9 @@ pub fn text_input(
         .clip_y = true,
     };
     if (options.embedded) {
-        try element.box_open(ctx, id, box);
+        var embedded = box;
+        embedded.fill = options.fill orelse .none;
+        try element.box_open(ctx, id, embedded);
     } else {
         try element.styled_open(ctx, id, resolved, box);
     }

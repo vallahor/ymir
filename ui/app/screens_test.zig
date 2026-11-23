@@ -1347,6 +1347,23 @@ fn surface_color(
     return error.MissingFill;
 }
 
+/// The panel body spans the full card width below its tabs.
+fn panel_color(
+    ctx: *const Context,
+    frame: *const ymui.command.Frame,
+    tag: []const u8,
+) !ymui.command.Rgba {
+    const pane = try box_of(ctx, tag);
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .rectangle) continue;
+        if (cmd.box.x != pane.x or cmd.box.width != pane.width) continue;
+        if (cmd.box.y + cmd.box.height == pane.y + pane.height) {
+            return cmd.kind.rectangle.color;
+        }
+    }
+    return error.MissingFill;
+}
+
 fn surface_value(color: ymui.command.Rgba) u32 {
     return @as(u32, color.r) << 24 | @as(u32, color.g) << 16 | @as(u32, color.b) << 8 | color.a;
 }
@@ -1372,7 +1389,7 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
     var record: std.Io.Writer.Allocating = .init(gpa);
     defer record.deinit();
     try record.writer.writeAll(
-        "theme title composer sidebar_search bubble code diff_header settings_search\n",
+        "theme chat diff diff_header title composer sidebar_search bubble code settings_search\n",
     );
     const themes = ymui.themes;
     for (std.enums.values(themes.ThemeId)) |id| {
@@ -1381,26 +1398,40 @@ test "app pixel surfaces: title, editor, bubble, code and Diff in each window th
         app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
         _ = try t.settle(ctx, &app);
         const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const chat = try panel_color(ctx, &frame, "center_card");
+        const diff = try panel_color(ctx, &frame, "diff_view");
         const title = try surface_color(ctx, &frame, "title");
         const prompt = try surface_color(ctx, &frame, "prompt_card");
         const search = try surface_color(ctx, &frame, "side_search");
         const bubble = try surface_color(ctx, &frame, "user_bubble");
         const code = try surface_color(ctx, &frame, "markdown_fence");
         const file = try surface_color(ctx, &frame, "file_0");
-        try testing.expectEqual(title, prompt);
-        try testing.expectEqual(title, search);
-        try testing.expectEqual(code, file);
+        try testing.expectEqual(chat, diff);
+        try testing.expectEqual(chat, file);
+        try testing.expectEqual(bubble, prompt);
+        try testing.expectEqual(bubble, code);
+        try testing.expectEqual(bubble, title);
+        try testing.expectEqual(bubble, search);
+        try testing.expect(!std.meta.eql(chat, bubble));
         app.settings_window.open();
         _ = try t.settle(ctx, &app);
         const settings_frame = try ymui.renderer.run_frame(ctx, &t, &app);
         const settings_search = try surface_color(ctx, &settings_frame, "settings_search");
-        try testing.expectEqual(title, settings_search);
+        try testing.expectEqual(bubble, settings_search);
         app.settings_window.shown = false;
         try record.writer.print(
-            "{s} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8}\n",
+            "{s} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8} {x:0>8}\n",
             .{
-                name,                  surface_value(title), surface_value(prompt), surface_value(search),
-                surface_value(bubble), surface_value(code),  surface_value(file),   surface_value(settings_search),
+                name,
+                surface_value(chat),
+                surface_value(diff),
+                surface_value(file),
+                surface_value(title),
+                surface_value(prompt),
+                surface_value(search),
+                surface_value(bubble),
+                surface_value(code),
+                surface_value(settings_search),
             },
         );
     }
@@ -1435,8 +1466,8 @@ test "app Diff: the file header hover overlays only a 3 px stripe at alpha 61" {
         count += 1;
     }
     try testing.expectEqual(1, count);
-    const code = comptime ymui.themes.hex("#121112");
-    try testing.expectEqual(code, try surface_color(ctx, &frame, "file_0"));
+    const panel = try panel_color(ctx, &frame, "diff_view");
+    try testing.expectEqual(panel, try surface_color(ctx, &frame, "file_0"));
 }
 
 test "app right pane: mono geometry, semantic colors and stable disclosure" {

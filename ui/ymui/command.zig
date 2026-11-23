@@ -106,8 +106,8 @@ pub const Theme = struct {
     code: std.EnumArray(CodeRole, Rgba),
     source: ColorSource = .rgb,
     panel_fill: ColorToken = .surface,
-    /// The visible title band, also used for the app’s grounded text fields.
-    title_fill: ColorToken = .background,
+    /// The title bar, text fields, and inset chat surfaces share this fill.
+    title_fill: ColorToken = .code,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,

@@ -99,7 +99,7 @@ pub const MOLOKAI_LIGHT: themes.Preset = .{
         .scrim = .{ .a = 0x80 }, // Half-black modal overlay.
         .input = hex("#fefaf9"), // editor.background
         .bubble = hex("#fefaf9"), // surface
-        .code = hex("#fefaf9"), // editor fill, same as input
+        .code = hex("#f1ecea"), // Halfway from the panel fill to its border.
         .tab_hover = hex("#eee9e6"), // hover
         .border_focus = hex("#e4deda"), // input.border
         .faint_text = hex("#0a0a0a"), // Same readable ink as strong.
