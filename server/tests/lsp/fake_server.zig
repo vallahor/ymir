@@ -32,6 +32,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer init_options.deinit(init.gpa);
     var root_uri: std.ArrayList(u8) = .empty;
     defer root_uri.deinit(init.gpa);
+    var definition_moved = false;
     var messages: u32 = 0;
     while (messages < MESSAGES_MAX) : (messages += 1) {
         var scratch: std.heap.ArenaAllocator = .init(init.gpa);
@@ -70,6 +71,7 @@ pub fn main(init: std.process.Init) !u8 {
             const document = params.object.get("textDocument").?;
             const uri = document.object.get("uri").?.string;
             const version = document.object.get("version").?.integer;
+            if (std.mem.endsWith(u8, uri, "/repaired.zig")) definition_moved = version > 1;
             if (mode == .pull) continue;
             // A log line first: the client skips notifications it does not use.
             try send(arena, out, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\"," ++
@@ -99,12 +101,19 @@ pub fn main(init: std.process.Init) !u8 {
         }
         const document = (params.object.get("textDocument") orelse .null);
         const uri = if (document == .object) document.object.get("uri").?.string else "";
+        if (std.mem.eql(u8, method, "textDocument/definition") and std.mem.endsWith(u8, uri, "/blank_markup.fk")) return 4;
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
             try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))
             try references(arena, uri)
         else if (std.mem.eql(u8, method, "workspace/symbol"))
             try workspace_symbols(arena, params, root_uri.items)
+        else if (std.mem.eql(u8, method, "textDocument/hover") and std.mem.endsWith(u8, uri, "/empty.fk"))
+            "{\"contents\":null}"
+        else if (std.mem.eql(u8, method, "textDocument/hover") and std.mem.endsWith(u8, uri, "/blank_markup.fk"))
+            "{\"contents\":{\"language\":\"zig\",\"value\":\"\"}}"
+        else if (std.mem.eql(u8, method, "textDocument/hover") and std.mem.endsWith(u8, uri, "/markup.fk"))
+            "{\"contents\":[\"Signature:\",{\"language\":\"zig\",\"value\":\"fn alpha() void\"}]}"
         else if (std.mem.eql(u8, method, "textDocument/hover"))
             try arena.print(
                 "{{\"contents\":{{\"kind\":\"plaintext\",\"value\":{f}}}}}",
@@ -117,7 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
                 },
             )
         else if (std.mem.eql(u8, method, "textDocument/documentSymbol"))
-            try document_symbols(arena, uri)
+            try document_symbols(arena, uri, definition_moved)
         else {
             try send(arena, out, try arena.print(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32601,\"message\":\"unkn" ++
@@ -165,8 +174,15 @@ fn workspace_symbols(arena: std.mem.Allocator, params: std.json.Value, root_uri:
     if (std.mem.eql(u8, query.string, "absent")) return "[]";
     if (std.mem.eql(u8, query.string, "outside")) return "[" ++ outside ++ "]";
     const uri = try arena.print("{s}/a.fk", .{root_uri});
-    const hit = try arena.print("{{\"name\":\"alpha\",\"kind\":12,\"location\":{{\"uri\":{f}," ++
-        "\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}}}", .{std.json.fmt(uri, .{})});
+    const hit = try workspace_hit(arena, "alpha", uri);
+    if (std.mem.eql(u8, query.string, "alpha") or std.mem.eql(u8, query.string, "alph") or
+        std.mem.eql(u8, query.string, "alphabet")) return arena.print("[{s}]", .{hit});
+    if (std.mem.eql(u8, query.string, "ambig")) {
+        const other = try arena.print("{s}/sub/b.fk", .{root_uri});
+        return arena.print("[{s},{s}]", .{
+            try workspace_hit(arena, "ambig", uri), try workspace_hit(arena, "ambig", other),
+        });
+    }
     if (std.mem.eql(u8, query.string, "many")) return repeated_rows(arena, hit, 51);
     if (std.mem.eql(u8, query.string, "mixed")) return arena.print(
         "[{s},{s},{{\"name\":\"no_uri\",\"kind\":12,\"location\":{{}}}}]",
@@ -175,13 +191,24 @@ fn workspace_symbols(arena: std.mem.Allocator, params: std.json.Value, root_uri:
     return error.UnexpectedQuery;
 }
 
+fn workspace_hit(arena: std.mem.Allocator, name: []const u8, uri: []const u8) ![]const u8 {
+    return arena.print("{{\"name\":{f},\"kind\":12,\"location\":{{\"uri\":{f}," ++
+        "\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}}}", .{
+        std.json.fmt(name, .{}), std.json.fmt(uri, .{}),
+    });
+}
+
 const SINGLE_SYMBOL = "{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0}," ++
     "\"end\":{\"line\":0,\"character\":8}}}";
 const RANGED_SYMBOL = "{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0}," ++
     "\"end\":{\"line\":2,\"character\":1}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":3}," ++
     "\"end\":{\"line\":0,\"character\":8}}";
 
-fn document_symbols(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
+fn document_symbols(arena: std.mem.Allocator, uri: []const u8, definition_moved: bool) ![]const u8 {
+    if (std.mem.endsWith(u8, uri, "/repaired.zig") and definition_moved)
+        return "[{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":1,\"character\":0}," ++
+            "\"end\":{\"line\":3,\"character\":1}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":3}," ++
+            "\"end\":{\"line\":1,\"character\":8}}}]";
     if (std.mem.endsWith(u8, uri, "/empty.fk")) return "[]";
     if (std.mem.endsWith(u8, uri, "/one_line.fk")) return "[" ++ SINGLE_SYMBOL ++ "]";
     if (std.mem.endsWith(u8, uri, "/ranged.fk")) return "[" ++ RANGED_SYMBOL ++ "}]";

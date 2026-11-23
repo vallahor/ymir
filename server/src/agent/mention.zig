@@ -475,7 +475,11 @@ fn envelope_match(
 }
 
 /// One read's answer: its text (the JSON of `json=true`, or the refusal) and whether it failed.
-pub const Read = struct { text: []const u8, failed: bool };
+pub const Read = struct {
+    text: []const u8,
+    failed: bool,
+    details: []const u8 = "",
+};
 
 /// How the expansion reads: the agent's gate, then its read tool.
 pub const Reader = struct {
@@ -612,8 +616,10 @@ fn expand_one(
         );
     }
     const read = try reader.read(arena, args);
-    const parsed = parse_object(arena, read.text);
-    var why = try result_error(arena, read, parsed, names.items, kinds.items);
+    const diagnostic = try read_diagnostic(arena, read);
+    // An invalid or unavailable outline cannot establish a declaration's location.
+    const parsed = if (diagnostic == null) parse_object(arena, read.text) else null;
+    var why = diagnostic orelse try result_error(arena, read, parsed, names.items, kinds.items);
     var bytes: usize = 0;
     if (why == null) {
         const items = array_of(parsed.?, "items");
@@ -761,6 +767,20 @@ fn covers(item: Value) bool {
 
 /// Why a read gives no inline source; null: every requested body came whole. A read can
 /// succeed with missing, ambiguous or cut results: none of them is inline source.
+fn read_diagnostic(arena: Allocator, read: Read) Allocator.Error!?[]const u8 {
+    if (read.failed or read.details.len == 0) return null;
+    const value = std.json.parseFromSliceLeaky(Value, arena, read.details, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "unavailable: invalid read diagnostics",
+    };
+    if (value != .object) return null;
+    const outline = value.object.get("outline") orelse return null;
+    if (outline == .null) return null;
+    return try arena.print("unavailable outline: {s}; {s}", .{
+        string_of(outline, "state"), string_of(outline, "hint"),
+    });
+}
+
 fn result_error(
     arena: Allocator,
     read: Read,

@@ -1560,7 +1560,7 @@ fn mention_read(
         .name = "read",
         .args_json = args_json,
     }, &native.stop);
-    return .{ .text = result.text, .failed = result.is_error };
+    return .{ .text = result.text, .failed = result.is_error, .details = result.details };
 }
 
 fn append_user_input(
