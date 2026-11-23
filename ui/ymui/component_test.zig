@@ -432,6 +432,37 @@ const HoverControl = enum {
     }
 };
 
+test "ymui component: each button height centers an icon and text with a six point gap" {
+    const Screen = struct {
+        size: element.ButtonSize,
+
+        pub fn run(screen: @This(), ctx: *Context) Error!void {
+            _ = try element.button(ctx, @src(), "Add", .{
+                .tag = "add",
+                .icon = .plus,
+                .size = screen.size,
+            });
+        }
+    };
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe: Probe = try .init(pixels.with_density(density), .{});
+        defer probe.deinit();
+        for ([_]element.ButtonSize{ .medium, .large, .default, .compact }, [_]f32{ 28, 32, 22, 18 }) |size, height| {
+            _ = try probe.settle(Screen{ .size = size });
+            const box = probe.ctx.box_of(try probe.id_of("add")).?;
+            const face = shown(&probe, @import("command.zig").Icon.plus.glyph()).?;
+            const label = shown(&probe, "Add").?;
+            try std.testing.expectEqual(height, box.height);
+            try std.testing.expectEqual(12, face.x - box.x);
+            try std.testing.expectEqual(14, face.width);
+            try std.testing.expectEqual(6, label.x - face.x - face.width);
+            try std.testing.expectEqual(12, box.x + box.width - label.x - label.width);
+            try std.testing.expectEqual(box.center().y, face.center().y);
+            try std.testing.expectEqual(box.center().y, label.center().y);
+        }
+    }
+}
+
 test "ymui component: medium text and icon targets do not move on keyboard focus" {
     for ([_]f32{ 1, 2 }) |density| {
         for ([_]HoverControl{ .button, .icon_button }) |control| {
