@@ -12,9 +12,9 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const c = @import("ymir_plugin_h");
-const invoke_module = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 
-const Outcome = invoke_module.Outcome;
+const Outcome = Plugin.Outcome;
 
 gpa: Allocator,
 /// Null for a table the caller gave (tests and statically linked plugins).
@@ -215,7 +215,7 @@ pub fn refuses_major(plugin: *NativePlugin, major: u32) bool {
     return entry(major, ABI_MINOR) == null;
 }
 
-pub fn as_plugin(native: *NativePlugin) invoke_module {
+pub fn as_plugin(native: *NativePlugin) Plugin {
     return .{ .context = native, .invoke_fn = invoke_erased };
 }
 
@@ -279,7 +279,7 @@ fn emit(context: ?*anyopaque, is_error: i32, text: String) callconv(.c) void {
     sink.count +|= 1;
     if (sink.count != 1) return;
     sink.is_error = is_error != 0;
-    if (text.len > invoke_module.PAYLOAD_BYTES_MAX) {
+    if (text.len > Plugin.PAYLOAD_BYTES_MAX) {
         sink.too_large = true;
         return;
     }

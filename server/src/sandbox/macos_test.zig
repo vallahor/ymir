@@ -71,7 +71,7 @@ const Fixture = struct {
     }
 
     /// Runs `script` in bash under the profile, in the root.
-    fn bash(fixture: *Fixture, p: *const Profile, script: []const u8) !process.child.Output {
+    fn bash(fixture: *Fixture, p: *const Profile, script: []const u8) !process.Child.Output {
         const arena = fixture.arena_state.allocator();
         const home_entry = try std.fmt.allocPrint(arena, "HOME={s}", .{fixture.home});
         var missing: guard.Capabilities = .empty;
@@ -91,7 +91,7 @@ const Fixture = struct {
     }
 };
 
-fn refused(output: *const process.child.Output) bool {
+fn refused(output: *const process.Child.Output) bool {
     return !output.end.success() and std.mem.find(u8, output.stderr, "Operation not permitted") != null;
 }
 
@@ -157,7 +157,7 @@ test "sandbox macos: python, nested bash and a link do not leave the root" {
     try testing.expect(!fixture.exists("out/e"));
 
     // python3 from the system, when it runs here (the Xcode tools may be missing).
-    var probe = try process.child.run(testing.allocator, testing.io, fixture.system.clock(), .{
+    var probe = try process.Child.run(testing.allocator, testing.io, fixture.system.clock(), .{
         .argv = &.{ "/usr/bin/python3", "-c", "pass" },
         .env = &.{"PATH=/usr/bin:/bin"},
     }, TIMEOUT_NS);
@@ -293,7 +293,7 @@ test "sandbox macos: start time per shell" {
         try testing.expect(output.end.success());
         output.deinit(testing.allocator);
         const plain_start = clock.monotonic_ns();
-        var bare = try process.child.run(testing.allocator, testing.io, clock, .{ .argv = &.{"/usr/bin/true"}, .env = &.{} }, TIMEOUT_NS);
+        var bare = try process.Child.run(testing.allocator, testing.io, clock, .{ .argv = &.{"/usr/bin/true"}, .env = &.{} }, TIMEOUT_NS);
         plain_ns += clock.monotonic_ns() - plain_start;
         bare.deinit(testing.allocator);
     }

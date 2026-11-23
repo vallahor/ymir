@@ -1046,7 +1046,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     const db_module = @import("../workers/db.zig");
     const requests = @import("../workers/requests.zig");
     const Bell = @import("../workers/bell.zig");
-    const prep_module = @import("../workers/prep.zig");
+    const Prep = @import("../workers/prep.zig");
     const Run = @import("../workers/run.zig").Run;
 
     var random: [4]u8 = undefined;
@@ -1089,9 +1089,9 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
 
     // A run whose tree a person kept, and that runs again (as after a resume): the host's
     // restart queues it, and it runs with its cleanup done.
-    const kept_tree = try paths.join(gpa, .native, &.{ root, prep_module.TREES_DIR, "yw_kept" });
+    const kept_tree = try paths.join(gpa, .native, &.{ root, Prep.TREES_DIR, "yw_kept" });
     defer gpa.free(kept_tree);
-    try testing.expect(try git_ok(io, root, &.{ "worktree", "add", "-q", "-b", prep_module.BRANCH_PREFIX ++ "yw_kept", kept_tree, "HEAD" }));
+    try testing.expect(try git_ok(io, root, &.{ "worktree", "add", "-q", "-b", Prep.BRANCH_PREFIX ++ "yw_kept", kept_tree, "HEAD" }));
     try db_module.run_put(db, gpa, &.{
         .id = "yw_kept",
         .parent = "sup:s_1",
@@ -1099,7 +1099,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
         .state = .running,
         .worktree = true,
         .wt_path = kept_tree,
-        .wt_branch = prep_module.BRANCH_PREFIX ++ "yw_kept",
+        .wt_branch = Prep.BRANCH_PREFIX ++ "yw_kept",
         .cleanup = .done,
         .cleanup_why = "kept by you: its worktrees and branches stay",
     }, SESSION, null);
@@ -1168,7 +1168,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var id: u32 = 10;
     try list_until_run(&client, &buffer, &id, "yw_gone", "running");
     try list_until_run(&client, &buffer, &id, "yw_kept", "running");
-    const tree = try paths.join(gpa, .native, &.{ root, prep_module.TREES_DIR, "yw_gone" });
+    const tree = try paths.join(gpa, .native, &.{ root, Prep.TREES_DIR, "yw_gone" });
     defer gpa.free(tree);
     const file = try paths.join(gpa, .native, &.{ tree, "new.txt" });
     defer gpa.free(file);
@@ -1179,7 +1179,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var removed = false;
     for (0..1000) |_| {
         const tree_gone = if (std.Io.Dir.cwd().statFile(io, tree, .{})) |_| false else |_| true;
-        if (tree_gone and !try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", prep_module.BRANCH_PREFIX ++ "yw_gone" })) {
+        if (tree_gone and !try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++ "yw_gone" })) {
             removed = true;
             break;
         }
@@ -1194,7 +1194,7 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     try testing.expect(std.mem.find(u8, refused, "the run does not wait for its cleanup") != null);
     try list_until_run(&client, &buffer, &id, "yw_kept", "cancelled");
     _ = try std.Io.Dir.cwd().statFile(io, kept_tree, .{});
-    try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", prep_module.BRANCH_PREFIX ++ "yw_kept" }));
+    try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++ "yw_kept" }));
 
     host.request_stop();
     thread.join();

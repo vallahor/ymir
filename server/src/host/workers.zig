@@ -12,13 +12,13 @@ const host = @import("host.zig");
 const Host = host.Host;
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
-const scheduler_module = @import("../workers/scheduler.zig");
+const Scheduler = @import("../workers/scheduler.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const requests = @import("../workers/requests.zig");
 const Prep = @import("../workers/prep.zig");
 const bell_module = @import("../workers/bell.zig");
 const run_module = @import("../workers/run.zig");
-const actor_module = @import("../workers/actor.zig");
+const Actor = @import("../workers/actor.zig");
 const wire = @import("../workers/wire.zig");
 const Child = @import("../process/child.zig");
 const paths = @import("../platform/paths.zig");
@@ -30,8 +30,6 @@ const limit_module = @import("../workers/limit.zig");
 const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
-
-const Scheduler = scheduler_module;
 const Run = run_module.Run;
 
 /// Rings one bell event drains at most.
@@ -40,7 +38,7 @@ const RINGS_PER_EVENT = 64;
 const BELL_PORTS_MAX = 16;
 const SLICE_NS: u64 = @as(u64, @intCast(bell_module.SLICE_MS)) * std.time.ns_per_ms;
 /// Worker runner processes at once over all projects: each project's run slots.
-pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (actor_module.Config{}).slots_max;
+pub const PROCS_MAX: u32 = host.PROJECTS_MAX * (Actor.Config{}).slots_max;
 /// The longest stdout line of a worker runner that is kept: its end line has the agent's last text.
 const STDOUT_LINE_MAX: u32 = 256 * 1024;
 /// The stdout of a worker runner kept at once: its usage lines are taken as they come, its end
@@ -119,7 +117,7 @@ pub const Project = struct {
     }
 };
 
-const RUNNERS: scheduler_module.Runners.VTable = .{ .spawn = spawn, .kill = kill };
+const RUNNERS: Scheduler.Runners.VTable = .{ .spawn = spawn, .kill = kill };
 
 /// Opens the bell and arms the slice timer. Without a bell, the slice alone reads the rows.
 pub fn start(h: *Host) void {
@@ -816,7 +814,7 @@ fn finish(h: *Host, proc: *Proc) void {
         return;
     }
     const output = child.stdout.data.items;
-    const msg: actor_module.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
+    const msg: Actor.Msg = if (wire.find_end(arena, output)) |line| switch (line.status) {
         .completed => .{ .turn_ended = .{ .run = index, .end = .{ .done = line.text }, .usage = line.usage } },
         // An interrupted turn is no cause by itself: a cancel ended the run already, so
         // here the agent went away, a death.

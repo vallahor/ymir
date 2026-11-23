@@ -9,9 +9,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const table = @import("table.zig");
 const layers = @import("layers.zig");
-const document_module = @import("../wire/document.zig");
-const Document = document_module;
-const Index = document_module.Index;
+const Document = @import("../wire/document.zig");
+const Index = Document.Index;
 
 const Layer = table.Layer;
 const Member = layers.Member;
@@ -157,7 +156,7 @@ fn apply(arena: std.mem.Allocator, list: *std.ArrayList(Building), text: []const
 }
 
 /// Sets the field to the member's value, or removes it when the value is null.
-fn set_field(arena: std.mem.Allocator, fields: *std.ArrayList(Member), document: *const Document, member: document_module.Member) std.mem.Allocator.Error!void {
+fn set_field(arena: std.mem.Allocator, fields: *std.ArrayList(Member), document: *const Document, member: Document.Member) std.mem.Allocator.Error!void {
     var found: ?usize = null;
     for (fields.items, 0..) |field, index| {
         if (std.mem.eql(u8, field.key, member.name)) found = index;

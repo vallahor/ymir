@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Package = @import("package.zig");
 const Registry = @import("registry.zig");
-const native_plugin = @import("native_plugin.zig");
+const NativePlugin = @import("native_plugin.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
 
 pub const Options = struct {
@@ -94,11 +94,11 @@ pub fn check(
     try out.print("load: {s} {s} ({t})\n", .{ manifest.id, manifest.version, manifest.runtime });
     switch (package.runtime) {
         .native => |*native| {
-            const other = native_plugin.ABI_MAJOR + 1;
+            const other = NativePlugin.ABI_MAJOR + 1;
             if (!native.refuses_major(other)) {
-                return try std.fmt.allocPrint(scratch, native_plugin.ENTRY ++ " returned a table for ABI major {d}; it must return NULL for a major it was not built for", .{other});
+                return try std.fmt.allocPrint(scratch, NativePlugin.ENTRY ++ " returned a table for ABI major {d}; it must return NULL for a major it was not built for", .{other});
             }
-            try out.print("abi: " ++ native_plugin.ENTRY ++ " refuses ABI major {d}\n", .{other});
+            try out.print("abi: " ++ NativePlugin.ENTRY ++ " refuses ABI major {d}\n", .{other});
         },
         .lua => {},
     }

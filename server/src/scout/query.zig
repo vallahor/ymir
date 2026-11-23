@@ -10,9 +10,9 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const packet_module = @import("packet.zig");
 const tree_module = @import("tree.zig");
-const finder_module = @import("finder.zig");
+const Finder = @import("finder.zig");
 const line_finder = @import("line_finder.zig");
-const store_module = @import("store.zig");
+const Store = @import("store.zig");
 
 const Op = packet_module.Op;
 const Packet = packet_module.Packet;
@@ -23,8 +23,7 @@ const Range = packet_module.Range;
 const Rest = packet_module.Rest;
 const Unsearched = packet_module.Unsearched;
 const Tree = tree_module.Tree;
-const Finder = finder_module;
-const Def = finder_module.Def;
+const Def = Finder.Def;
 
 pub const QUERIES_MAX: u32 = 8;
 pub const ROOTS_MAX: u32 = 4;
@@ -736,7 +735,7 @@ fn run_query(scan: *Scan, q: Query, sources: []Source, previous: []const QueryRe
                 const index = find_source(sources, span.path) orelse continue;
                 try parse_source(scan, &sources[index]);
                 if (sources[index].parse_skipped) parse_skipped = true;
-                const d = finder_module.enclosing(sources[index].defs orelse continue, span.first) orelse continue;
+                const d = Finder.enclosing(sources[index].defs orelse continue, span.first) orelse continue;
                 const key = try std.fmt.allocPrint(arena, "{s}:{s}:{d}", .{ span.path, d.name, d.first });
                 if (seen.contains(key)) continue;
                 try seen.put(arena, key, {});
@@ -1189,7 +1188,7 @@ fn name_hits(scan: *Scan, packet: *Packet, sources: []Source) Allocator.Error!vo
             try parse_source(scan, &sources[index]);
             const defs = sources[index].defs orelse continue;
             for (g.ranges.items) |*span| {
-                const d = finder_module.enclosing(defs, span.first) orelse continue;
+                const d = Finder.enclosing(defs, span.first) orelse continue;
                 span.def = try clip(scan.arena, d.name, DEF_BYTES_MAX - "…".len);
             }
         }
@@ -1204,7 +1203,7 @@ pub const Outcome = union(enum) {
 pub const Result = struct {
     packet: Packet,
     /// The files the rows cite, with a version of their content, at most store.FILES_MAX.
-    files: []const store_module.File,
+    files: []const Store.File,
     /// More files were cited than `files` holds.
     files_cut: bool,
 };
@@ -1261,7 +1260,7 @@ pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bound
     }
     try name_hits(&scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
-    var files: std.ArrayList(store_module.File) = .empty;
+    var files: std.ArrayList(Store.File) = .empty;
     var files_cut = false;
     for (packet.queries.items) |q| for (q.groups.items) |g| {
         const index = find_source(sources, g.path) orelse continue;
@@ -1269,7 +1268,7 @@ pub fn run(arena: Allocator, tree: Tree, finder: Finder, request: Request, bound
         var listed = false;
         for (files.items) |f| listed = listed or std.mem.eql(u8, f.path, g.path);
         if (listed) continue;
-        if (files.items.len >= store_module.FILES_MAX) {
+        if (files.items.len >= Store.FILES_MAX) {
             files_cut = true;
             continue;
         }

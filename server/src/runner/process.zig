@@ -44,7 +44,7 @@ const agent_tools = @import("../harness/agent_tools.zig");
 const project_notes = @import("../harness/project_notes.zig");
 const NoteSources = @import("note_sources.zig");
 const notes_module = @import("../agent/notes.zig");
-const procs_module = @import("../harness/procs.zig");
+const Procs = @import("../harness/procs.zig");
 const spill_module = @import("../harness/spill.zig");
 const Searcher = @import("../search/backends.zig");
 const tools_module = @import("../agent/tools.zig");
@@ -521,7 +521,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
         .secrets = &secrets.known,
         .guard = sandbox_guard,
-        .bash = try procs_module.find_bash(arena, io, shell_env) orelse "",
+        .bash = try Procs.find_bash(arena, io, shell_env) orelse "",
         .settings_files = settings_files,
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
@@ -552,8 +552,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
-    var plugins: plugin.host = try .init(gpa, io, .{
-        .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
+    var plugins: plugin.Host = try .init(gpa, io, .{
+        .plugins_dir = try layout.file(arena, os, plugin.Host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
         .root = root,
         .built_in_providers = built_in,
@@ -643,10 +643,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
         defer scratch.deinit();
-        var refused: plugin.host.Diagnostics = .{};
+        var refused: plugin.Host.Diagnostics = .{};
         plugins.reload(scratch.allocator(), &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => |refusal| std.log.warn("plugins: no plugin loads: {s}", .{try plugin.host.describe(scratch.allocator(), refusal, refused)}),
+            else => |refusal| std.log.warn("plugins: no plugin loads: {s}", .{try plugin.Host.describe(scratch.allocator(), refusal, refused)}),
         };
     }
     // Without global state, prices are unknown and prefix pins stay in memory.
@@ -1059,7 +1059,7 @@ const OwnProvider = enum { fake };
 /// The model of `full` (`provider/model`) with the published plugin set `entries`. The
 /// provider `fake` is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the
 /// fake agent answers). The model and the URL live in `arena`.
-fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.registry.Entry) error{OutOfMemory}!?ModelConfig {
+fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.Registry.Entry) error{OutOfMemory}!?ModelConfig {
     const slash = std.mem.findScalar(u8, full, '/') orelse return null;
     const provider = full[0..slash];
     const model = try arena.dupe(u8, full[slash + 1 ..]);
@@ -1228,7 +1228,7 @@ fn custom_models(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
 
 /// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
 /// models; another provider runs any model when its endpoint and key are there.
-fn model_usable(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.registry.Entry) error{OutOfMemory}!bool {
+fn model_usable(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.Registry.Entry) error{OutOfMemory}!bool {
     const slash = std.mem.findScalar(u8, full, '/') orelse return false;
     if (env.get(try custom_var(arena, full[0..slash], "MODELS")) != null) {
         return agent_module.listed(try custom_models(arena, env), full);
@@ -1243,7 +1243,7 @@ const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The published provider plugin `id`. `claude-code` names the first claude-subscription
 /// provider: the native route of a claude-code session.
-fn plugin_provider_of(entries: []const plugin.registry.Entry, id: []const u8) ?plugin.descriptor.Provider {
+fn plugin_provider_of(entries: []const plugin.Registry.Entry, id: []const u8) ?plugin.descriptor.Provider {
     var subscription: ?plugin.descriptor.Provider = null;
     for (entries) |entry| {
         if (entry.descriptor != .provider) continue;
@@ -1465,7 +1465,7 @@ const Models = struct {
     fold_block: ?@import("../agent/fold.zig").BlockSource = null,
     /// The published plugin set: its providers name models too. The runner reloads it on its
     /// own thread, the one that selects.
-    registry: ?*const plugin.registry = null,
+    registry: ?*const plugin.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
     /// The session's tools: the codemode description follows the tools mode.
@@ -1637,7 +1637,7 @@ const Models = struct {
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
         var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
         errdefer next_arena.deinit();
-        const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
+        const entries: []const plugin.Registry.Entry = if (models.registry) |registry| registry.entries else &.{};
         const found = try model_of(next_arena.allocator(), full, models.env, entries);
         const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
         // A provider whose key is not set gets no request: the guide says which key to set. A
@@ -1762,7 +1762,7 @@ const Models = struct {
 
     fn vt_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
         const models = from(context);
-        const entries: []const plugin.registry.Entry = if (models.registry) |registry| registry.entries else &.{};
+        const entries: []const plugin.Registry.Entry = if (models.registry) |registry| registry.entries else &.{};
         return model_usable(arena, model, models.env, entries);
     }
 
@@ -2025,7 +2025,7 @@ const SandboxSetting = struct {
     /// The shells of the tools and the runner ask from their own threads.
     mutex: std.Io.Mutex = .init,
 
-    fn procs_switch(setting: *SandboxSetting) procs_module.SandboxSwitch {
+    fn procs_switch(setting: *SandboxSetting) Procs.SandboxSwitch {
         return .{ .context = setting, .on_fn = on_entry };
     }
 
@@ -2739,7 +2739,7 @@ test "runner process: a custom provider of the environment: its models, the usab
 }
 
 /// Models with no model in force over the published plugin set `registry`.
-fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.registry) Models {
+fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.Registry) Models {
     var models: Models = .init(std.testing.allocator, std.testing.io, clock.clock(), env, false, .{
         .descriptor = undefined,
         .model = "",
@@ -2752,7 +2752,7 @@ fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.
 }
 
 /// Publishes one plugin with the one provider `provider`.
-fn publish_provider(registry: *plugin.registry, provider: plugin.descriptor.Provider) !void {
+fn publish_provider(registry: *plugin.Registry, provider: plugin.descriptor.Provider) !void {
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
@@ -2764,7 +2764,7 @@ test "runner process: a provider plugin's model runs on the native agent from th
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry = .init(testing.allocator, &.{});
+    var registry: plugin.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
@@ -2785,7 +2785,7 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     defer env.deinit();
     try env.put(CLAUDE_TOKEN_ENV, "token-1");
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry = .init(testing.allocator, &.{});
+    var registry: plugin.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .key_env = "OTHER_KEY", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);
@@ -2804,7 +2804,7 @@ test "runner process: claude-code native route: the session's provider is claude
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var registry: plugin.registry = .init(testing.allocator, &.{});
+    var registry: plugin.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription", .override = true });
     var models = plugin_models(&env, &clock, &registry);

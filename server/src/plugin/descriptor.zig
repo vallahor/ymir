@@ -4,7 +4,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const sse = @import("../providers/sse.zig");
+const Framer = @import("../providers/sse.zig");
 const mcp_names = @import("../mcp/names.zig");
 const service_module = @import("service.zig");
 
@@ -12,7 +12,7 @@ pub const Kind = enum { provider, tool, context, command, limit };
 /// The wire of a provider descriptor. `custom` is the direct provider API: the plugin builds
 /// the request and reads the frames (custom_wire.zig).
 pub const Wire = enum { anthropic, responses, openai, custom };
-pub const Framing = sse.Framing;
+pub const Framing = Framer.Framing;
 pub const ProviderHook = enum { response };
 pub const ContextHook = enum { before_request, fold };
 /// A provider's credential strategy instead of `key_env`; the tags are the descriptor's words.

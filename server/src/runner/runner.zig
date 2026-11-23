@@ -39,7 +39,7 @@ const files = @import("../settings/files.zig");
 const languages_module = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
 const agent_module = @import("agent.zig");
-const folders_module = @import("folders.zig");
+const Folders = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const approval_module = @import("../policy/approval.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
@@ -783,7 +783,7 @@ fn settle_folders(runner: *Runner, launch_folder: []const u8) OpenError![]u8 {
         if (layers.plain_string(text)) |path| return runner.gpa.dupe(u8, path);
     }
     if (runner.writer.last_seq > 0) return runner.gpa.dupe(u8, runner.root);
-    const start = folders_module.SessionStart.of((try layers.merge(arena, &runner.settings.stack, "session_start")).value);
+    const start = Folders.SessionStart.of((try layers.merge(arena, &runner.settings.stack, "session_start")).value);
     const work = if (start == .git_root) runner.root else launch_folder;
     runner.store_setting_row(arena, WORK_DIR_KEY, work) catch return error.Session;
     runner.store_setting_row(arena, PROJECT_ROOT_KEY, runner.root) catch return error.Session;

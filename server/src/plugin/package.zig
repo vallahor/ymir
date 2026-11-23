@@ -11,7 +11,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const manifest_module = @import("manifest.zig");
 const descriptor_module = @import("descriptor.zig");
-const invoke_module = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 const LuaPlugin = @import("lua_plugin.zig");
 const NativePlugin = @import("native_plugin.zig");
 
@@ -107,7 +107,7 @@ pub fn deinit(package: *Package) void {
     package.* = undefined;
 }
 
-pub fn as_plugin(package: *Package) invoke_module {
+pub fn as_plugin(package: *Package) Plugin {
     return switch (package.runtime) {
         .lua => |*lua| lua.as_plugin(),
         .native => |*native| native.as_plugin(),
@@ -183,7 +183,7 @@ pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.
 
 /// The registration: `register` with the input {}, then the descriptors. A failed call or a
 /// bad descriptor refuses the whole package.
-pub fn register(arena: Allocator, plugin: invoke_module) Allocator.Error!descriptor_module.Parsed {
+pub fn register(arena: Allocator, plugin: Plugin) Allocator.Error!descriptor_module.Parsed {
     const outcome = try plugin.invoke(arena, "register", "{}");
     if (outcome.is_error) return .{ .refused = try std.fmt.allocPrint(arena, "register failed: {s}", .{outcome.text}) };
     return descriptor_module.parse_batch(arena, outcome.text);

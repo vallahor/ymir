@@ -9,7 +9,7 @@ const JsonValue = std.json.Value;
 const catalog_module = @import("../codemode/catalog.zig");
 const tree_module = @import("tree.zig");
 const Finder = @import("finder.zig");
-const store_module = @import("store.zig");
+const Store = @import("store.zig");
 const query = @import("query.zig");
 const render = @import("render.zig");
 const packet_module = @import("packet.zig");
@@ -18,7 +18,6 @@ const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
-const Store = store_module;
 
 pub const NAME = "scout";
 
@@ -130,7 +129,7 @@ pub const Scout = struct {
             else => "",
         };
         if (short.len == 0) return failure("recall needs a scout id such as \"s3-ab\"");
-        const store = scout.store orelse return failure(store_module.Why.unknown.text());
+        const store = scout.store orelse return failure(Store.Why.unknown.text());
         const got = try store.get(arena, scout.session, short, scout.now_ms());
         if (got.why != .found) return failure(got.why.text());
         const r = got.record;
@@ -142,7 +141,7 @@ pub const Scout = struct {
         return .{ .text = text };
     }
 
-    fn write_recall(scout: *Scout, w: *std.Io.Writer, arena: Allocator, r: store_module.Record, age_ms: i64) (std.Io.Writer.Error || Allocator.Error)!void {
+    fn write_recall(scout: *Scout, w: *std.Io.Writer, arena: Allocator, r: Store.Record, age_ms: i64) (std.Io.Writer.Error || Allocator.Error)!void {
         try w.print("Evidence {s} recalled, not rerun (scope: ", .{r.short});
         try write_label(w, arena, r.scope);
         try w.print("; stored {d} min ago).\n", .{@divFloor(age_ms, 60_000)});

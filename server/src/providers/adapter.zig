@@ -5,7 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("types.zig");
 const descriptor_mod = @import("descriptor.zig");
-const sse = @import("sse.zig");
+const Framer = @import("sse.zig");
 const stream = @import("stream.zig");
 const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
@@ -134,11 +134,11 @@ pub fn account_of(arena: std.mem.Allocator, token: []const u8) std.mem.Allocator
 /// The parser of one response stream: bytes in, normalized events out.
 pub const Parser = struct {
     wire: descriptor_mod.Wire,
-    framer: sse,
+    framer: Framer,
     state: stream.State,
     finished: bool = false,
 
-    pub const Error = stream.Error || sse.Error || error{CustomWire};
+    pub const Error = stream.Error || Framer.Error || error{CustomWire};
 
     pub fn init(gpa: std.mem.Allocator, wire: descriptor_mod.Wire) Parser {
         return .{ .wire = wire, .framer = .init(.sse), .state = .init(gpa) };
@@ -150,7 +150,7 @@ pub const Parser = struct {
         parser.* = undefined;
     }
 
-    pub fn push(parser: *Parser, bytes: []const u8) sse.Error!void {
+    pub fn push(parser: *Parser, bytes: []const u8) Framer.Error!void {
         try parser.framer.push(parser.state.gpa, bytes);
     }
 

@@ -41,7 +41,7 @@ const Profile = @import("../sandbox/profile.zig");
 const Host = @import("../plugin/host.zig");
 const Registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig");
-const stream_module = @import("../codemode/stream.zig");
+const Stream = @import("../codemode/stream.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig");
@@ -87,7 +87,7 @@ pub const Inputs = struct {
     /// that codemode calls; it outlives the catalog. Null: none.
     coordination: ?*Coordination = null,
     /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
-    stream_mode: stream_module.Mode = .on,
+    stream_mode: Stream.Mode = .on,
     /// The policy of the pre-run check and of the stream's layer probe; null: neither.
     policy: ?*PolicyGate = null,
     /// The test runners and the gate of checks.json; the strings outlive the catalog.
@@ -795,7 +795,7 @@ const PolicyHooks = struct {
         return .{ .context = hooks, .check = prerun_check };
     }
 
-    fn probe(hooks: *PolicyHooks) stream_module.Probe {
+    fn probe(hooks: *PolicyHooks) Stream.Probe {
         return .{ .context = hooks, .layered = layered };
     }
 

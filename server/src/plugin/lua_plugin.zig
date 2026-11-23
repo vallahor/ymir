@@ -26,14 +26,14 @@ const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("../codemode/catalog.zig");
 const codemode = @import("../codemode/codemode.zig");
-const invoke_module = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
 const FuncId = value.FuncId;
 const LuaFailure = value.Error;
 const NIL = value.NIL;
-const Outcome = invoke_module.Outcome;
+const Outcome = Plugin.Outcome;
 
 gpa: Allocator,
 source: []u8,
@@ -140,7 +140,7 @@ fn free_texts(plugin: *LuaPlugin) void {
     plugin.* = undefined;
 }
 
-pub fn as_plugin(lua: *LuaPlugin) invoke_module {
+pub fn as_plugin(lua: *LuaPlugin) Plugin {
     return .{ .context = lua, .invoke_fn = invoke_erased };
 }
 
@@ -307,7 +307,7 @@ fn keep_out(call: *Invocation, kind: lua_host.Kind, text: []const u8) Allocator.
     switch (kind) {
         .err => call.err = try call.arena.dupe(u8, text),
         .text, .console => {
-            const room = invoke_module.LOG_BYTES_MAX - call.log.items.len;
+            const room = Plugin.LOG_BYTES_MAX - call.log.items.len;
             if (room == 0) return;
             const kept = text[0..@min(text.len, room - 1)];
             try call.log.appendSlice(call.arena, kept);
@@ -346,7 +346,7 @@ fn dispatch(ev: *Eval, results: []const Value) LuaFailure!void {
     const returned = lib.arg(try eval.call_value(ev, entry, &args), 0);
     if (returned.kind != .string) return eval.throw(ev, "the plugin's dispatch function returns no JSON text");
     const text = value.as_str(&ev.o, returned);
-    if (text.len > invoke_module.PAYLOAD_BYTES_MAX) return eval.throw(ev, "the plugin's output is over 1 MiB");
+    if (text.len > Plugin.PAYLOAD_BYTES_MAX) return eval.throw(ev, "the plugin's output is over 1 MiB");
     call.result = try call.arena.dupe(u8, text);
 }
 

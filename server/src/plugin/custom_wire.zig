@@ -7,13 +7,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const sse = @import("../providers/sse.zig");
+const Framer = @import("../providers/sse.zig");
 const types = @import("../providers/types.zig");
 const codec = @import("../wire/codec.zig");
-const invoke_module = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 const descriptor_module = @import("descriptor.zig");
-
-const Plugin = invoke_module;
 const Event = types.Event;
 
 /// The most bytes of the state a stream call returns.
@@ -161,7 +159,7 @@ pub fn request(arena: Allocator, plugin: Plugin, provider_id: []const u8, input:
     const operation = try std.fmt.allocPrint(arena, "provider.{s}.request", .{provider_id});
     const outcome = try plugin.invoke(arena, operation, try input_json(arena, input));
     if (outcome.is_error) return .{ .failed = outcome.text };
-    if (outcome.text.len > invoke_module.PAYLOAD_BYTES_MAX) return .{ .failed = "the request callback output is over 1 MiB" };
+    if (outcome.text.len > Plugin.PAYLOAD_BYTES_MAX) return .{ .failed = "the request callback output is over 1 MiB" };
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = "the request callback returned no JSON" },
@@ -195,12 +193,12 @@ pub const Stream = struct {
     operation: []u8,
     /// The names of the offered tools: a started tool must be one of them.
     offered: []const []const u8,
-    framer: sse,
+    framer: Framer,
     /// The state the last call returned, as JSON text.
     state: std.ArrayList(u8) = .empty,
     stopped: bool = false,
 
-    pub fn init(gpa: Allocator, plugin: Plugin, provider_id: []const u8, framing: sse.Framing, offered: []const []const u8) Allocator.Error!Stream {
+    pub fn init(gpa: Allocator, plugin: Plugin, provider_id: []const u8, framing: Framer.Framing, offered: []const []const u8) Allocator.Error!Stream {
         const operation = try std.fmt.allocPrint(gpa, "provider.{s}.stream", .{provider_id});
         errdefer gpa.free(operation);
         var stream: Stream = .{ .gpa = gpa, .plugin = plugin, .operation = operation, .offered = offered, .framer = .init(framing) };

@@ -23,15 +23,14 @@ const Io = std.Io;
 const JsonValue = std.json.Value;
 const Clock = @import("../clock.zig").Clock;
 const languages = @import("../settings/languages.zig");
-const finder_module = @import("../scout/finder.zig");
-const Finder = finder_module;
+const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const rpc = @import("rpc.zig");
 const config_module = @import("config.zig");
 const Servers = @import("servers.zig");
 const ServerId = Servers.ServerId;
 const Fd = Servers.Fd;
-const End = @import("../process/root.zig").child.End;
+const End = @import("../process/root.zig").Child.End;
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 

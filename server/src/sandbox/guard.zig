@@ -311,7 +311,7 @@ pub const SpawnError = error{ CapabilityMissing, OutOfMemory };
 pub const Start = struct {
     /// Null: the user turned the sandbox off for this session; the process runs as it is.
     profile: ?*const Profile,
-    options: process.child.Options,
+    options: process.Child.Options,
     /// The missing capabilities the user accepted (the Windows safe default: an `exec` card
     /// was answered, or `sandbox_windows_exec_ask` is false).
     accepted: Capabilities = .empty,
@@ -328,7 +328,7 @@ pub fn prepare(
     guard: *const Guard,
     start: Start,
     missing: *Capabilities,
-) SpawnError!process.child.Options {
+) SpawnError!process.Child.Options {
     missing.* = .empty;
     var options = start.options;
     const profile = start.profile orelse return options;
@@ -375,7 +375,7 @@ pub fn spawn(
     child.start(gpa, loop, options, token_base);
 }
 
-pub const RunError = SpawnError || process.child.RunError;
+pub const RunError = SpawnError || process.Child.RunError;
 
 /// Runs an agent process to its end on a private loop (scripts, tests, check commands).
 pub fn run(
@@ -386,11 +386,11 @@ pub fn run(
     start: Start,
     timeout_ns: ?u64,
     missing: *Capabilities,
-) RunError!process.child.Output {
+) RunError!process.Child.Output {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const options = try prepare(arena_state.allocator(), guard, start, missing);
-    return process.child.run(gpa, io, clock, options, timeout_ns);
+    return process.Child.run(gpa, io, clock, options, timeout_ns);
 }
 
 /// The keys of the proxy environment; a caller's value of one of them is replaced.

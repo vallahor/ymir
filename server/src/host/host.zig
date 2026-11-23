@@ -41,7 +41,7 @@ pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
 const Bell = @import("../workers/bell.zig");
-const prep_module = @import("../workers/prep.zig");
+const Prep = @import("../workers/prep.zig");
 
 pub const Fd = c.fd_t;
 pub const ErrorKind = errors.ErrorKind;
@@ -371,7 +371,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     defer loop.deinit();
     var pool = Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
         .threads = config.pool_threads,
-        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * prep_module.PREP_MAX,
+        .jobs_max = work.SNAPSHOT_JOBS + work.FORK_JOBS + 4 * Prep.PREP_MAX,
     }) catch return fail(config.error_out, "no pool");
     defer pool.deinit();
     const signal_id = loop.signal_register(token(.stop, 0, 0, 0)) catch return fail(config.error_out, "no stop signal");

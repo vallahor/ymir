@@ -5,8 +5,8 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
-const trace_module = @import("trace.zig");
-const revert_module = @import("revert.zig");
+const Trace = @import("trace.zig");
+const Revert = @import("revert.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -694,7 +694,7 @@ test "codemode: a syntax error quotes the line of the bracket it left open and n
 
 const AgentTool = @import("agent_tool.zig");
 const agent_tools = @import("../agent/tools.zig");
-const stream_module = @import("stream.zig");
+const Stream = @import("stream.zig");
 const agent_seam = @import("../runner/agent.zig");
 
 fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
@@ -979,7 +979,7 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
 }
 
 /// The observer's lines for one codemode call of `code` in stream mode `mode`.
-fn observed_calls(mode: stream_module.Mode, code: []const u8) ![]u8 {
+fn observed_calls(mode: Stream.Mode, code: []const u8) ![]u8 {
     var r: Run = .init();
     defer r.deinit();
     r.fake.tools = &Fake.WIDE;
@@ -1077,11 +1077,11 @@ test "codemode stream on: an item's text is cut to the tool limit; past the run'
     // The kept texts stay under the budget; the calls past it get the cut mark.
     var kept: usize = 0;
     for (texts) |text| {
-        if (std.mem.eql(u8, text, stream_module.RECORDED_CUT)) continue;
+        if (std.mem.eql(u8, text, Stream.RECORDED_CUT)) continue;
         kept += text.len;
     }
-    try testing.expect(kept <= stream_module.RECORDED_BYTES_MAX);
-    try testing.expect(kept > stream_module.RECORDED_BYTES_MAX - texts[0].len);
+    try testing.expect(kept <= Stream.RECORDED_BYTES_MAX);
+    try testing.expect(kept > Stream.RECORDED_BYTES_MAX - texts[0].len);
     const cut = "[output not kept: the calls of this script passed 1024 KiB of output]";
     try testing.expectEqualStrings(cut, texts[24]);
 }
@@ -1382,11 +1382,11 @@ test "codemode notes: the project hints of the nested calls end the result, each
 
 /// Workspace files that are all there: each write replaces an existing file whole.
 const AllThere = struct {
-    fn files(all: *AllThere) trace_module.Files {
+    fn files(all: *AllThere) Trace.Files {
         return .{ .context = all, .read = read, .display = display };
     }
 
-    fn read(_: *anyopaque, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!trace_module.Snapshot {
+    fn read(_: *anyopaque, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!Trace.Snapshot {
         return .{ .content = "x\n" };
     }
 
@@ -1526,11 +1526,11 @@ const Disk = struct {
         return .{ .text = try arena.dupe(u8, result.text), .details_json = result.details_json, .failed = result.failed };
     }
 
-    fn workspace(disk: *Disk) trace_module.Files {
+    fn workspace(disk: *Disk) Trace.Files {
         return .{ .context = disk, .read = read, .display = display, .list = folder };
     }
 
-    fn read(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!trace_module.Snapshot {
+    fn read(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!Trace.Snapshot {
         const disk: *Disk = @ptrCast(@alignCast(context));
         const content = disk.files.get(path) orelse return .absent;
         return .{ .content = try arena.dupe(u8, content) };
@@ -1540,7 +1540,7 @@ const Disk = struct {
         return path;
     }
 
-    fn folder(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?trace_module.Listing {
+    fn folder(context: *anyopaque, arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error!?Trace.Listing {
         const disk: *Disk = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, path, "d")) return null;
         var paths: std.ArrayList([]const u8) = .empty;
@@ -1685,7 +1685,7 @@ test "codemode revert: a file past the budget, or a run without a workspace, is 
     defer arena_state.deinit();
     var disk: Disk = .{ .gpa = testing.allocator };
     defer disk.deinit();
-    const big = try testing.allocator.alloc(u8, revert_module.BUDGET + 1);
+    const big = try testing.allocator.alloc(u8, Revert.BUDGET + 1);
     defer testing.allocator.free(big);
     @memset(big, 'z');
     try disk.put("big.txt", big);
@@ -1708,9 +1708,9 @@ test "codemode revert: mark takes only paths, revert only a mark" {
     var disk: Disk = .{ .gpa = testing.allocator };
     defer disk.deinit();
     const bad_mark = try disk.go(arena_state.allocator(), "mark{path='a.txt'}", true);
-    try expect_has(bad_mark.text, revert_module.MARK_USAGE);
+    try expect_has(bad_mark.text, Revert.MARK_USAGE);
     const bad_revert = try disk.go(arena_state.allocator(), "revert({})", true);
-    try expect_has(bad_revert.text, revert_module.REVERT_USAGE);
+    try expect_has(bad_revert.text, Revert.REVERT_USAGE);
 }
 
 test "codemode revert: the restore of revert{m, always=true} runs after a failure the script did not read" {

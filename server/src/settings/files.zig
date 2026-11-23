@@ -11,9 +11,8 @@ const paths = @import("../platform/paths.zig");
 const scan = @import("../wire/scan.zig");
 const json5 = @import("json5.zig");
 const codec = @import("../wire/codec.zig");
-const document_module = @import("../wire/document.zig");
-const Document = document_module;
-const Index = document_module.Index;
+const Document = @import("../wire/document.zig");
+const Index = Document.Index;
 
 const Layer = table.Layer;
 const Member = layers.Member;
@@ -109,7 +108,7 @@ fn quoted(arena: std.mem.Allocator, key: []const u8) std.mem.Allocator.Error![]c
 }
 
 /// One JSON value as compact text.
-pub fn compact(arena: std.mem.Allocator, text: []const u8) (document_module.ParseError || error{NonFiniteFloat})![]const u8 {
+pub fn compact(arena: std.mem.Allocator, text: []const u8) (Document.ParseError || error{NonFiniteFloat})![]const u8 {
     var document = try Document.parse(arena, text);
     defer document.deinit(arena);
     var out: std.Io.Writer.Allocating = .init(arena);

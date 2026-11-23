@@ -7,7 +7,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const files = @import("../harness/files.zig");
-const codemode_tool = @import("../codemode/agent_tool.zig");
+const AgentTool = @import("../codemode/agent_tool.zig");
 const Allocator = std.mem.Allocator;
 
 const Message = types.Message;
@@ -160,7 +160,7 @@ pub fn codemode_digest(arena: Allocator, span: []const Message, calls: *const Ca
     for (span, 0..) |message, index| {
         if (message.role != .assistant) continue;
         for (message.blocks) |block| {
-            if (block != .tool_call or !std.mem.eql(u8, block.tool_call.name, codemode_tool.NAME)) continue;
+            if (block != .tool_call or !std.mem.eql(u8, block.tool_call.name, AgentTool.NAME)) continue;
             const result = result_of(span[index + 1 ..], block.tool_call.id) orelse continue;
             if (result.is_error) {
                 const failure = try harness_error(arena, result);
@@ -421,7 +421,7 @@ const Span = struct {
 
     fn add(span: *Span, id: []const u8, code: []const u8, count: u32, failed: bool, out: []const u8) !void {
         const call = try span.arena.alloc(types.Block, 1);
-        call[0] = .{ .tool_call = .{ .id = id, .name = codemode_tool.NAME, .args_json = try std.json.Stringify.valueAlloc(span.arena, .{ .code = code }, .{}) } };
+        call[0] = .{ .tool_call = .{ .id = id, .name = AgentTool.NAME, .args_json = try std.json.Stringify.valueAlloc(span.arena, .{ .code = code }, .{}) } };
         const parts = try span.arena.alloc(types.ResultPart, 1);
         parts[0] = .{ .text = out };
         const result = try span.arena.alloc(types.Block, 1);

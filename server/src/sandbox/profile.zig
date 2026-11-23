@@ -32,7 +32,7 @@ limits: Limits = .{},
 /// The environment keys the process gets; null: every key the caller passes.
 env_allow: ?[]const []const u8 = null,
 
-pub const Limits = process.child.Limits;
+pub const Limits = process.Child.Limits;
 
 /// The network of a sandboxed process, from closed to open: `off` (none), `localhost` (only
 /// local addresses), `allowlist` (only the proxy, which allows the listed hosts), `on` (open).

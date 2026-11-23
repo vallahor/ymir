@@ -5,12 +5,11 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const finder_module = @import("finder.zig");
+const Finder = @import("finder.zig");
 
-const Def = finder_module.Def;
-const DefKind = finder_module.DefKind;
-const Ref = finder_module.Ref;
-const Finder = finder_module;
+const Def = Finder.Def;
+const DefKind = Finder.DefKind;
+const Ref = Finder.Ref;
 
 /// The most lines a definition without braces may take before its end is the line itself.
 const OPEN_LINES_MAX: u32 = 40;
@@ -159,7 +158,7 @@ pub fn refs(arena: Allocator, syntax: Syntax, data: []const u8, name: []const u8
         if (match_line(syntax, line)) |match| {
             if (same_name(match.name, name, word)) continue;
         }
-        var kind: finder_module.RefKind = .ref;
+        var kind: Finder.RefKind = .ref;
         if (is_comment(syntax, line)) {
             kind = .comment;
         } else {
@@ -618,8 +617,8 @@ test "line finder: go types without braces end on their line; C signatures; refe
     try std.testing.expectEqual(@as(u32, 4), c[0].last);
     const r = try refs(arena, .zig, "fn run() void {}\n// run it\nconst x = run();\nconst running = 1;\nx.run = 2;\n", "run");
     try std.testing.expectEqual(@as(usize, 3), r.len);
-    try std.testing.expectEqual(finder_module.RefKind.comment, r[0].kind);
-    try std.testing.expectEqual(finder_module.RefKind.call, r[1].kind);
+    try std.testing.expectEqual(Finder.RefKind.comment, r[0].kind);
+    try std.testing.expectEqual(Finder.RefKind.call, r[1].kind);
     try std.testing.expectEqual(@as(u32, 5), r[2].line);
-    try std.testing.expectEqual(finder_module.RefKind.ref, r[2].kind);
+    try std.testing.expectEqual(Finder.RefKind.ref, r[2].kind);
 }

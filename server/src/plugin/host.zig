@@ -20,16 +20,13 @@ const sqlite = @import("../store/sqlite.zig");
 const store = @import("../store/store.zig");
 const consent = @import("consent.zig");
 const manifest_module = @import("manifest.zig");
-const package_module = @import("package.zig");
-const registry_module = @import("registry.zig");
+const Package = @import("package.zig");
+const Registry = @import("registry.zig");
 const descriptor_module = @import("descriptor.zig");
-const invoke_module = @import("invoke.zig");
-const lua_plugin = @import("lua_plugin.zig");
+const Plugin = @import("invoke.zig");
+const LuaPlugin = @import("lua_plugin.zig");
 const service_module = @import("service.zig");
-
-const Package = package_module;
-const Registry = registry_module;
-const Outcome = invoke_module.Outcome;
+const Outcome = Plugin.Outcome;
 
 gpa: Allocator,
 io: Io,
@@ -37,7 +34,7 @@ plugins_dir: []u8,
 store_path: [:0]u8,
 root: []u8,
 /// The harness a Lua plugin's `ymir.call` reaches; null: the call is refused.
-harness: ?lua_plugin.Harness = null,
+harness: ?LuaPlugin.Harness = null,
 services: ?service_module.Services,
 registry: Registry,
 /// The loaded packages of the published set, in plugin id order. The slice never moves
@@ -49,7 +46,7 @@ revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
 mutex: Io.Mutex = .init,
 
 pub const PLUGINS_FOLDER = "plugins";
-const PLUGINS_MAX = registry_module.PLUGINS_MAX;
+const PLUGINS_MAX = Registry.PLUGINS_MAX;
 /// The most bytes of one file of a package (a native library is the largest).
 pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
@@ -109,7 +106,7 @@ pub const InstallError = error{
 /// Why a trust, enable, disable or configuration change is refused.
 pub const ChangeError = error{ ConfigInvalid, IdInvalid, StoreOpen, StoreBusy, StoreRead, PluginUnusable, ContentUnreadable, TrustMissing, ConsentWrite, ConsentCommit };
 /// Why a reload is refused: a step of one plugin, or the publish of the set.
-pub const ReloadError = error{ PluginFolderOpen, RegisterRefused } || package_module.LoadError || registry_module.PublishError;
+pub const ReloadError = error{ PluginFolderOpen, RegisterRefused } || Package.LoadError || Registry.PublishError;
 pub const Error = InstallError || ChangeError || ReloadError;
 
 /// The detail of a refusal.
@@ -119,8 +116,8 @@ pub const Diagnostics = struct {
     /// The refusal line of a step below: the manifest, the package state or the registration;
     /// or the error name of a store that does not open.
     cause: []const u8 = "",
-    package: package_module.Diagnostics = .{},
-    publish: registry_module.Diagnostics = .{},
+    package: Package.Diagnostics = .{},
+    publish: Registry.Diagnostics = .{},
 };
 
 /// The refusal line of `err`, in `arena`.
@@ -160,8 +157,8 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
         error.ProviderBuiltIn,
         error.ProviderTwice,
         error.DescriptorTwice,
-        => |publish_error| registry_module.describe(arena, publish_error, d.publish),
-        else => |load_error| std.fmt.allocPrint(arena, "plugin {s}: {s}", .{ d.subject, try package_module.describe(arena, load_error, d.package) }),
+        => |publish_error| Registry.describe(arena, publish_error, d.publish),
+        else => |load_error| std.fmt.allocPrint(arena, "plugin {s}: {s}", .{ d.subject, try Package.describe(arena, load_error, d.package) }),
     };
 }
 
@@ -216,7 +213,7 @@ pub fn install(
         error.SourceOpen,
     );
     defer source_dir.close(io);
-    const read = switch (try package_module.read_manifest(
+    const read = switch (try Package.read_manifest(
         scratch,
         scratch,
         io,
@@ -257,7 +254,7 @@ pub fn install(
         var stage_dir = plugins.openDir(io, stage, .{}) catch return error.StageOpen;
         defer stage_dir.close(io);
         stage_dir.writeFile(io, .{
-            .sub_path = package_module.MANIFEST_NAME,
+            .sub_path = Package.MANIFEST_NAME,
             .data = read.text,
         }) catch return error.ManifestWrite;
         try copy_file(scratch, io, source_dir, stage_dir, read.manifest.entry, diagnostics);
@@ -417,7 +414,7 @@ fn find(host: *Host, arena: Allocator, id: []const u8) Allocator.Error!Found {
         .@"error" = "the plugin is not installed",
     };
     defer dir.close(io);
-    const read = switch (try package_module.read_manifest(arena, arena, io, dir, path)) {
+    const read = switch (try Package.read_manifest(arena, arena, io, dir, path)) {
         .manifest => |read| read,
         .refused => |why| return .{ .id = id, .@"error" = why },
     };
@@ -442,12 +439,12 @@ fn fingerprint_of(host: *Host, scratch: Allocator, id: []const u8) Allocator.Err
     const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, id });
     var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
     defer dir.close(io);
-    const read = switch (try package_module.read_manifest(scratch, scratch, io, dir, path)) {
+    const read = switch (try Package.read_manifest(scratch, scratch, io, dir, path)) {
         .manifest => |read| read,
         .refused => return null,
     };
     var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
-    feed_part(&hash, package_module.MANIFEST_NAME, read.text.len);
+    feed_part(&hash, Package.MANIFEST_NAME, read.text.len);
     hash.update(read.text);
     if (!hash_file(&hash, io, dir, read.manifest.entry)) return null;
     for (read.manifest.modules) |module| {
@@ -476,7 +473,7 @@ pub fn reload(
         for (next[0..loaded]) |*package| package.deinit();
         host.gpa.free(next);
     }
-    const batches = try scratch.alloc(registry_module.Batch, count);
+    const batches = try scratch.alloc(Registry.Batch, count);
     for (found) |item| {
         if (!item.selected()) continue;
         const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, item.id });
@@ -501,7 +498,7 @@ pub fn reload(
             return err;
         };
         loaded += 1;
-        const descriptors = switch (try package_module.register(
+        const descriptors = switch (try Package.register(
             scratch,
             next[loaded - 1].as_plugin(),
         )) {
@@ -629,7 +626,7 @@ fn call(
     };
 }
 
-const Active = union(enum) { plugin: invoke_module, refused: Outcome };
+const Active = union(enum) { plugin: Plugin, refused: Outcome };
 
 /// The active, not disabled plugin `plugin`, or the error outcome of a call to it.
 fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Error!Active {
@@ -650,7 +647,7 @@ fn active_plugin(host: *Host, arena: Allocator, plugin: []const u8) Allocator.Er
 }
 
 /// The published tools: the entries of kind tool, in plugin id order.
-pub fn tool_entries(host: *Host) []const registry_module.Entry {
+pub fn tool_entries(host: *Host) []const Registry.Entry {
     return host.registry.entries;
 }
 

@@ -15,10 +15,10 @@ const Ignore = @import("../search/ignore.zig");
 const skipped_folder = @import("../harness/files.zig").skipped_folder;
 const grammars = @import("../syntax/grammars.zig");
 const TreeFinder = @import("../syntax/tree_finder.zig");
-const finder_module = @import("../scout/finder.zig");
+const Finder = @import("../scout/finder.zig");
 
-const Def = finder_module.Def;
-pub const DefKind = finder_module.DefKind;
+const Def = Finder.Def;
+pub const DefKind = Finder.DefKind;
 
 /// The most definitions in one answer.
 pub const ROWS_MAX = 8;

@@ -14,7 +14,7 @@ const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const net = @import("../sandbox/net.zig");
 const lsp_config = @import("../lsp/config.zig");
-const Output = @import("../process/root.zig").child.Output;
+const Output = @import("../process/root.zig").Child.Output;
 const paths = @import("../platform/paths.zig");
 
 const Profile = profile_module;

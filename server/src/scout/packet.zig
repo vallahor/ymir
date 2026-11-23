@@ -2,11 +2,11 @@
 //! packet into the text a model reads; `details` gives the same rows as JSON for a script.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const finder_module = @import("finder.zig");
+const Finder = @import("finder.zig");
 const tree_module = @import("tree.zig");
 const line_finder = @import("line_finder.zig");
 
-const DefKind = finder_module.DefKind;
+const DefKind = Finder.DefKind;
 const Language = line_finder.Language;
 
 pub const Op = enum { orient, files, symbols, body, occurrences, references, definition };

@@ -29,7 +29,7 @@ pub const SERVERS_MAX: u32 = 16;
 /// A waiting read or write checks its stop flag this often.
 pub const POLL_MS: u32 = 10;
 const READ_CHUNK = 64 * 1024;
-const TOKEN_QUIT: Token = SERVERS_MAX * process.child.TOKEN_SPAN;
+const TOKEN_QUIT: Token = SERVERS_MAX * process.Child.TOKEN_SPAN;
 
 comptime {
     assert(TOKEN_QUIT <= Loop.TOKEN_MAX);
@@ -125,7 +125,7 @@ pub const Host = struct {
                     running = false;
                     continue;
                 }
-                const index = ev.token / process.child.TOKEN_SPAN;
+                const index = ev.token / process.Child.TOKEN_SPAN;
                 if (index < SERVERS_MAX and host.child_live[index]) host.children[index].handle(ev);
             }
         }
@@ -139,7 +139,7 @@ pub const Host = struct {
         const pair = socket_pair() orelse return;
         var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
         defer arena_state.deinit();
-        var options: process.child.Options = .{
+        var options: process.Child.Options = .{
             .argv = spawn.argv,
             .env = spawn.env,
             .cwd = spawn.cwd,
@@ -158,7 +158,7 @@ pub const Host = struct {
             };
         }
         const child = &host.children[index];
-        child.start(host.gpa, &host.loop, options, @intCast(index * process.child.TOKEN_SPAN));
+        child.start(host.gpa, &host.loop, options, @intCast(index * process.Child.TOKEN_SPAN));
         host.child_live[index] = true;
         fd_module.close(pair[1]);
         if (child.end) |end| {

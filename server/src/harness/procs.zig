@@ -26,7 +26,7 @@ const TimerId = Loop.TimerId;
 const Clock = @import("../clock.zig").Clock;
 const process = @import("../process/root.zig");
 const Child = process.Child;
-const End = process.child.End;
+const End = process.Child.End;
 const guard_module = @import("../sandbox/guard.zig");
 const Guard = guard_module.Guard;
 const Capabilities = guard_module.Capabilities;
@@ -125,7 +125,7 @@ const PART_CHANNEL: Token = 5;
 const TOKEN_WAKE: Token = SLOTS_MAX * PARTS;
 
 comptime {
-    assert(process.child.TOKEN_SPAN <= PART_TIMER);
+    assert(process.Child.TOKEN_SPAN <= PART_TIMER);
     assert(PART_CHANNEL + std.enums.values(Channel).len <= PARTS);
     assert(HEAD_MAX <= TAIL_MAX);
 }
@@ -413,7 +413,7 @@ const Slot = struct {
     failed: ?End = null,
     done: Io.Event = .unset,
 
-    fn fail_start(slot: *Slot, reason: process.child.StartFailure.Reason) void {
+    fn fail_start(slot: *Slot, reason: process.Child.StartFailure.Reason) void {
         slot.failed = .{ .failed_start = .{ .reason = reason, .code = 0 } };
     }
 
@@ -900,7 +900,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
     const part = ev.token % PARTS;
     if (index >= SLOTS_MAX) return;
     const slot = &procs.slots[index];
-    if (part < process.child.TOKEN_SPAN) {
+    if (part < process.Child.TOKEN_SPAN) {
         if (slot.child_live and slot.child.owns(ev.token)) slot.child.handle(ev);
         if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
             procs.cancel_timer(index);
@@ -1078,7 +1078,7 @@ fn start_windows(
         slot.fail_start(.system_resources);
         return;
     };
-    const options: process.child.Options = .{
+    const options: process.Child.Options = .{
         .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", slot.command.items },
         .env = env,
         .cwd = procs.root,
@@ -1109,7 +1109,7 @@ fn start_posix(
         slot.fail_start(.system_resources);
         return;
     };
-    const options: process.child.Options = .{
+    const options: process.Child.Options = .{
         // $0 stays the bash path (bash's own messages start with it); $1 is the root.
         .argv = &.{
             procs.bash,
@@ -1157,7 +1157,7 @@ fn spawn(
     index: usize,
     arena: std.mem.Allocator,
     profile: ?*const Profile,
-    options: process.child.Options,
+    options: process.Child.Options,
 ) void {
     const slot = &procs.slots[index];
     var missing: Capabilities = .empty;

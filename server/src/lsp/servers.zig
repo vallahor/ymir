@@ -20,13 +20,13 @@ const TimerId = Loop.TimerId;
 const Clock = @import("../clock.zig").Clock;
 const process = @import("../process/root.zig");
 const Child = process.Child;
-const End = process.child.End;
+const End = process.Child.End;
 const guard_module = @import("../sandbox/guard.zig");
 const Guard = guard_module.Guard;
 const Capabilities = guard_module.Capabilities;
 const Profile = @import("../sandbox/profile.zig");
 const fd_module = @import("../loop/fd.zig");
-const procs = @import("../harness/procs.zig");
+const Procs = @import("../harness/procs.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -53,7 +53,7 @@ pub const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
 /// The most servers at once.
 pub const SLOTS_MAX: u32 = 16;
 
-const PARTS: Token = process.child.TOKEN_SPAN;
+const PARTS: Token = process.Child.TOKEN_SPAN;
 const TOKEN_WAKE: Token = SLOTS_MAX * PARTS;
 
 pub const ServerId = enum(u32) { _ };
@@ -66,7 +66,7 @@ pub const Failure = union(enum) {
     unsupported,
     /// The sandbox lacks these capabilities and the user did not accept their absence.
     sandbox: Capabilities,
-    start: process.child.StartFailure,
+    start: process.Child.StartFailure,
 };
 
 pub const Launched = union(enum) {
@@ -329,7 +329,7 @@ fn start_server(servers: *Servers, index: usize) void {
 fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
     if (IS_WINDOWS) return .unsupported;
     const slot = &servers.slots[index];
-    const pair = procs.socket_pair() orelse
+    const pair = Procs.socket_pair() orelse
         return .{ .start = .{ .reason = .system_resources, .code = 0 } };
     defer fd_module.close(pair[1]);
     var missing: Capabilities = .empty;

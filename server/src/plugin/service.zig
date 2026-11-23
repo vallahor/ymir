@@ -11,7 +11,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const invoke = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 const provider_transport = @import("../providers/transport.zig");
 
 pub const VERSION: i64 = 1;
@@ -335,12 +335,12 @@ pub fn check_credential(value: []const u8) CredentialError!void {
 /// the operation; requests sent before it are not undone and are never sent again.
 pub fn call(
     arena: Allocator,
-    plugin: invoke,
+    plugin: Plugin,
     tool_id: []const u8,
     service: Service,
     args_json: []const u8,
     services: Services,
-) Allocator.Error!invoke.Outcome {
+) Allocator.Error!Plugin.Outcome {
     const built = try plugin.invoke(arena, try std.fmt.allocPrint(arena, "tool.{s}", .{tool_id}), args_json);
     if (built.is_error) return built;
     const envelope = switch (try parse_envelope(arena, built.text)) {
@@ -370,13 +370,13 @@ pub fn call(
         if (bytes > BODY_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
     }
     const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{});
-    if (input.len > invoke.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
+    if (input.len > Plugin.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
     const result = try plugin.invoke(arena, try std.fmt.allocPrint(arena, "tool.{s}.response", .{tool_id}), input);
-    if (!result.is_error and result.text.len > invoke.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
+    if (!result.is_error and result.text.len > Plugin.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
     return result;
 }
 
-fn failed(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!invoke.Outcome {
+fn failed(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Plugin.Outcome {
     return .{ .is_error = true, .text = try std.fmt.allocPrint(arena, format, args) };
 }
 
@@ -567,11 +567,11 @@ const FakeService = struct {
     result: []const u8 = "{\"ok\":true}",
     response_input: []const u8 = "",
 
-    fn plugin(fake: *FakeService) invoke {
+    fn plugin(fake: *FakeService) Plugin {
         return .{ .context = fake, .invoke_fn = run };
     }
 
-    fn run(context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!invoke.Outcome {
+    fn run(context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Plugin.Outcome {
         const fake: *FakeService = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, operation, "tool.t")) return .{ .is_error = false, .text = fake.envelope };
         fake.response_input = try arena.dupe(u8, input);
@@ -611,7 +611,7 @@ const FakeCredentials = struct {
 
 const TWO_GETS = "{\"kind\":\"http\",\"requests\":[" ++ GET ++ "," ++ GET ++ "]}";
 
-fn call_test(arena: Allocator, plugin: *FakeService, transport: *FakeTransport, key_env: []const u8, value: []const u8) !invoke.Outcome {
+fn call_test(arena: Allocator, plugin: *FakeService, transport: *FakeTransport, key_env: []const u8, value: []const u8) !Plugin.Outcome {
     const credentials: FakeCredentials = .{ .value = value };
     return call(arena, plugin.plugin(), "t", .{ .base = "https://h", .key_env = key_env }, "{}", .{ .transport = transport.transport(), .credentials = credentials.credentials() });
 }
@@ -655,7 +655,7 @@ test "plugin service: responses: the response callback gets the statuses and bod
 test "plugin service: result: a final result over 1 MiB fails" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const big = try arena.allocator().alloc(u8, invoke.PAYLOAD_BYTES_MAX + 1);
+    const big = try arena.allocator().alloc(u8, Plugin.PAYLOAD_BYTES_MAX + 1);
     @memset(big, ' ');
     var plugin: FakeService = .{ .envelope = TWO_GETS, .result = big };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };

@@ -7,7 +7,7 @@ const custom_wire = @import("custom_wire.zig");
 const LuaPlugin = @import("lua_plugin.zig");
 const NativePlugin = @import("native_plugin.zig");
 const descriptor = @import("descriptor.zig");
-const invoke_module = @import("invoke.zig");
+const Plugin = @import("invoke.zig");
 
 const testing = std.testing;
 const Runtime = enum { lua, native };
@@ -37,7 +37,7 @@ const Fixture = struct {
         fixture.arena.deinit();
     }
 
-    fn plugin(fixture: *Fixture) invoke_module {
+    fn plugin(fixture: *Fixture) Plugin {
         return switch (fixture.runtime) {
             .lua => fixture.lua.as_plugin(),
             .native => fixture.native.as_plugin(),
@@ -235,11 +235,11 @@ const FakeRequest = struct {
     output: []const u8,
     input: []const u8 = "",
 
-    fn plugin(fake: *FakeRequest) invoke_module {
+    fn plugin(fake: *FakeRequest) Plugin {
         return .{ .context = fake, .invoke_fn = invoke };
     }
 
-    fn invoke(context: *anyopaque, arena: Allocator, _: []const u8, input: []const u8) Allocator.Error!invoke_module.Outcome {
+    fn invoke(context: *anyopaque, arena: Allocator, _: []const u8, input: []const u8) Allocator.Error!Plugin.Outcome {
         const fake: *FakeRequest = @ptrCast(@alignCast(context));
         fake.input = try arena.dupe(u8, input);
         return .{ .is_error = false, .text = fake.output };
@@ -324,7 +324,7 @@ test "custom wire request: size: an input over 1 MiB fails" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var built = BUILT;
-    built.body = try arena.allocator().alloc(u8, invoke_module.PAYLOAD_BYTES_MAX);
+    built.body = try arena.allocator().alloc(u8, Plugin.PAYLOAD_BYTES_MAX);
     @memset(@constCast(built.body), 'a');
     try testing.expectEqualStrings("failed: the input is over 1 MiB", try fake_request_text(arena.allocator(), GOOD_OUTPUT, .{ .built = built }));
 }
@@ -332,7 +332,7 @@ test "custom wire request: size: an input over 1 MiB fails" {
 test "custom wire request: size: an output over 1 MiB fails" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const big = try arena.allocator().alloc(u8, invoke_module.PAYLOAD_BYTES_MAX + 1);
+    const big = try arena.allocator().alloc(u8, Plugin.PAYLOAD_BYTES_MAX + 1);
     @memset(big, ' ');
     try testing.expectEqualStrings("failed: the request callback output is over 1 MiB", try fake_request_text(arena.allocator(), big, .{ .built = BUILT }));
 }
