@@ -106,7 +106,10 @@ fn compile_chunk(ev: *Eval, src: []const u8, name: []const u8, env: Value) Error
     var code = eval_ast.code_init(&ev.o, ev.arena, p.ast) catch |e| switch (e) {
         error.TooLarge => {
             const insts_max = @import("ir.zig").INSTS_MAX;
-            const m = try ev.arena.print("{s}: a function is over {d} instructions", .{ chunk, insts_max });
+            const m = try ev.arena.print(
+                "{s}: a function is over {d} instructions",
+                .{ chunk, insts_max },
+            );
             try ev.load.cache.put(ev.arena, key, .{ .code = .none, .msg = m });
             return .{ .msg = m };
         },
@@ -122,21 +125,39 @@ fn compile_chunk(ev: *Eval, src: []const u8, name: []const u8, env: Value) Error
 /// undump: the function string.dump gave in this run, or the message.
 fn undump(ev: *Eval, s: []const u8, env: Value) Error!Compiled {
     var id: ?usize = null;
-    if (std.mem.startsWith(u8, s, DUMP_HEAD)) id = std.fmt.parseInt(usize, s[DUMP_HEAD.len..], 10) catch null;
-    const i = id orelse return .{ .msg = "native engine: a string.dump chunk loads only in the run that made it" };
-    if (i >= ev.load.dumps.items.len) return .{ .msg = "native engine: a string.dump chunk loads only in the run that made it" };
+    if (std.mem.startsWith(u8, s, DUMP_HEAD)) id = std.fmt.parseInt(
+        usize,
+        s[DUMP_HEAD.len..],
+        10,
+    ) catch null;
+    const i = id orelse return .{
+        .msg = "native engine: a string.dump chunk loads only in the run that made it",
+    };
+    if (i >= ev.load.dumps.items.len) return .{
+        .msg = "native engine: a string.dump chunk loads only in the run that made it",
+    };
     const d = ev.load.dumps.items[i];
     return .{ .func = try load_func(ev, d.code, d.proto, env) };
 }
 
 /// load_source: luaD_protectedparser with its mode check; the chunk's function, or nil and the
 /// message.
-fn load_source(ev: *Eval, src: []const u8, name: []const u8, mode: []const u8, env: Value) Error![]const Value {
+fn load_source(
+    ev: *Eval,
+    src: []const u8,
+    name: []const u8,
+    mode: []const u8,
+    env: Value,
+) Error![]const Value {
     const binary = src.len > 0 and src[0] == DUMP_SIG[0];
     const allowed = std.mem.findScalar(u8, mode, if (binary) 'b' else 't') != null;
     if (!allowed) {
         const what = if (binary) "binary" else "text";
-        const msg = try eval.str_fmt(ev, "attempt to load a {s} chunk (mode is '{s}')", .{ what, mode });
+        const msg = try eval.str_fmt(
+            ev,
+            "attempt to load a {s} chunk (mode is '{s}')",
+            .{ what, mode },
+        );
         return lib.ret2(ev, NIL, msg);
     }
     const r = if (binary) try undump(ev, src, env) else try compile_chunk(ev, src, name, env);
@@ -178,7 +199,11 @@ fn read_pieces(ev: *Eval, reader: Value) Error!Pieces {
                 try out.appendSlice(ev.arena, value.basic_tostring(&ev.o, &buf, p));
             },
             else => {
-                const e = eval.rt_error(ev, eval.current_line(ev), "reader function must return a string");
+                const e = eval.rt_error(
+                    ev,
+                    eval.current_line(ev),
+                    "reader function must return a string",
+                );
                 if (e != error.LuaError) return e;
                 const err = ev.err;
                 ev.err = NIL;
@@ -211,7 +236,11 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             .fail => |e| return lib.ret2(ev, NIL, e),
         },
         .string, .int, .float => {
-            src = if (v.kind == .string) value.as_str(&ev.o, v) else value.basic_tostring(&ev.o, &buf, v);
+            src = if (v.kind == .string) value.as_str(&ev.o, v) else value.basic_tostring(
+                &ev.o,
+                &buf,
+                v,
+            );
             name = src;
         },
         else => return lib.type_error(ev, args, 0, "load", "string"),
@@ -223,7 +252,12 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     // the env argument, even nil (lbaselib.c: not none)
     const env = if (args.len > 3) args[3] else value.table_value(ev.globals);
     // read before the load adds strings to the store
-    const key_like = args.len <= 1 and v.kind == .string and v.n <= STORE_KEY_MAX and !std.mem.startsWith(u8, src, DUMP_SIG);
+    const key_like =
+        args.len <= 1 and v.kind == .string and v.n <= STORE_KEY_MAX and !std.mem.startsWith(
+            u8,
+            src,
+            DUMP_SIG,
+        );
     const r = try load_source(ev, src, name, mode, env);
     // a one-argument load of a possible store key that does not compile: both readings
     if (key_like and r[0].kind == .nil and r.len > 1) {
@@ -237,11 +271,17 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const v = lib.arg(args, 1);
-    if (v.kind == .function) return eval.throw_at_caller(ev, "json.encode: function is not a JSON value");
+    if (v.kind == .function) return eval.throw_at_caller(
+        ev,
+        "json.encode: function is not a JSON value",
+    );
     const text = try ev.arena.dupe(u8, try json.encode(ev, &.{v}));
     if (lib.arg(args, 0).kind != .string) return lib.type_error(ev, args, 0, "store", "string");
     if (text.len > STORE_VALUE_MAX) return eval.throw_at_caller(ev, "value exceeds 1 MiB");
-    const keep = ev.host.vtable.store orelse return eval.throw_at_caller(ev, "store: this run keeps no values");
+    const keep = ev.host.vtable.store orelse return eval.throw_at_caller(
+        ev,
+        "store: this run keeps no values",
+    );
     const refused = try keep(ev.host.ctx, value.as_str(&ev.o, lib.arg(args, 0)), text);
     if (refused.len > 0) return eval.throw_at_caller(ev, refused);
     return &.{};
@@ -253,9 +293,18 @@ fn lib_dump(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     const v = lib.arg(args, 0);
     if (v.kind != .function) return lib.type_error(ev, args, 0, "dump", "function");
     const fi = @backingInt(v.u.func);
-    if (ev.o.funcs.items(.native)[fi] != .none) return eval.throw(ev, "unable to dump given function");
-    try ev.load.dumps.append(ev.arena, .{ .code = ev.o.funcs.items(.code)[fi], .proto = ev.o.funcs.items(.proto)[fi] });
-    return lib.ret1(ev, try eval.str_fmt(ev, "{s}{d}", .{ DUMP_HEAD, ev.load.dumps.items.len - 1 }));
+    if (ev.o.funcs.items(.native)[fi] != .none) return eval.throw(
+        ev,
+        "unable to dump given function",
+    );
+    try ev.load.dumps.append(
+        ev.arena,
+        .{ .code = ev.o.funcs.items(.code)[fi], .proto = ev.o.funcs.items(.proto)[fi] },
+    );
+    return lib.ret1(
+        ev,
+        try eval.str_fmt(ev, "{s}{d}", .{ DUMP_HEAD, ev.load.dumps.items.len - 1 }),
+    );
 }
 
 test "load compiles text chunks with names, modes and env" {

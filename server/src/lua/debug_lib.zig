@@ -1,5 +1,5 @@
-//! The debug library subset (Lua 5.4 manual §6.10). Levels count the Lua functions of the running coroutine
-//! (its call stack): level 1 is the function that calls debug.*, the main chunk the last.
+//! The debug library subset (Lua 5.4 manual §6.10). Levels count the Lua functions of the running
+//! coroutine (its call stack): level 1 is the function that calls debug.*, the main chunk the last.
 //! Library functions take no level, except level 0 (the debug function itself).
 //! - traceback([thread,] [msg [, level]]): stock Lua's text; a frame is named as stock names it
 //!   (a global function 'name', then the call's local/upvalue/global/field/method name, else
@@ -136,7 +136,10 @@ fn global_name(ev: *const Eval, f: FuncId) []const u8 {
     const keys = ev.o.tables.items(.keys)[g].items;
     const vals = ev.o.tables.items(.vals)[g].items;
     for (keys, vals) |k, v| {
-        if (k.kind == .string and v.kind == .function and v.u.func == f) return value.as_str(&ev.o, k);
+        if (k.kind == .string and v.kind == .function and v.u.func == f) return value.as_str(
+            &ev.o,
+            k,
+        );
     }
     return "";
 }
@@ -153,15 +156,30 @@ fn call_name(ev: *const Eval, view: View, at: usize) CallName {
     if (site == 0 or at == 0 or s.items(.tail)[k]) return .{};
     const c = code_of(ev, s.items(.func)[view.frames[at - 1]]);
     const kinds = c.nodes.items(.kind);
-    if (kinds[site] == .method_call) return .{ .name = eval_ast.name_text(c, eval_ast.field(c, site, .name)), .what = "method" };
+    if (kinds[site] == .method_call) return .{
+        .name = eval_ast.name_text(c, eval_ast.field(c, site, .name)),
+        .what = "method",
+    };
     const callee = c.nodes.items(.data)[site].lhs;
     switch (kinds[callee]) {
-        .local => return .{ .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs), .what = "local" },
-        .upvalue => return .{ .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs), .what = "upvalue" },
-        .global => return .{ .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs), .what = "global" },
+        .local => return .{
+            .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs),
+            .what = "local",
+        },
+        .upvalue => return .{
+            .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs),
+            .what = "upvalue",
+        },
+        .global => return .{
+            .name = eval_ast.name_text(c, c.nodes.items(.data)[callee].rhs),
+            .what = "global",
+        },
         .index => {
             const b = c.nodes.items(.data)[callee].rhs;
-            if (kinds[b] == .string) return .{ .name = eval_ast.str_text(c, @intCast(c.nodes.items(.data)[b].lhs)), .what = "field" };
+            if (kinds[b] == .string) return .{
+                .name = eval_ast.str_text(c, @intCast(c.nodes.items(.data)[b].lhs)),
+                .what = "field",
+            };
         },
         else => {},
     }
@@ -213,7 +231,13 @@ fn lib_traceback(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
         else
             try ev.arena.print("function <{s}:{d}>", .{ short, proto(ev, func).line });
         const tail = if (view.cs.frames.items(.tail)[k]) "\n\t(...tail calls...)" else "";
-        try lines.append(ev.arena, try ev.arena.print("{s}:{d}: in {s}{s}", .{ short, frame_line(view.cs, k), what, tail }));
+        try lines.append(
+            ev.arena,
+            try ev.arena.print(
+                "{s}:{d}: in {s}{s}",
+                .{ short, frame_line(view.cs, k), what, tail },
+            ),
+        );
     }
     // a coroutine's stack ends with its body; the main one with the host's call
     if (!view.other and ev.co.running == .none) try lines.append(ev.arena, "[C]: in ?");
@@ -223,7 +247,10 @@ fn lib_traceback(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value 
         if (long and j >= TRACE_HEAD and j < total - TRACE_TAIL) {
             // lauxlib.c counts one level fewer than it skips
             if (j == TRACE_HEAD) {
-                const skip = try ev.arena.print("\n\t...\t(skipping {d} levels)", .{total - TRACE_HEAD - TRACE_TAIL - 1});
+                const skip = try ev.arena.print(
+                    "\n\t...\t(skipping {d} levels)",
+                    .{total - TRACE_HEAD - TRACE_TAIL - 1},
+                );
                 try b.appendSlice(ev.arena, skip);
             }
             continue;
@@ -248,9 +275,19 @@ fn lib_getinfo(ev: *Eval, args: []const Value, self: FuncId) Error![]const Value
     var what: []const u8 = "flnSrtu";
     var buf: [value.NUMBER_TEXT_MAX]u8 = undefined;
     if (lib.arg(a, 1).kind != .nil) what = try lib.check_str(ev, a, 1, "getinfo", &buf);
-    if (std.mem.startsWith(u8, what, ">")) return lib.arg_error(ev, 1, "getinfo", "invalid option '>'");
+    if (std.mem.startsWith(u8, what, ">")) return lib.arg_error(
+        ev,
+        1,
+        "getinfo",
+        "invalid option '>'",
+    );
     for (what) |ch| {
-        if (std.mem.findScalar(u8, GETINFO_OPTIONS, ch) == null) return lib.arg_error(ev, 1, "getinfo", "invalid option");
+        if (std.mem.findScalar(u8, GETINFO_OPTIONS, ch) == null) return lib.arg_error(
+            ev,
+            1,
+            "getinfo",
+            "invalid option",
+        );
     }
     // copied: the option text may be a string the table's keys below move
     what = try ev.arena.dupe(u8, what);
@@ -263,7 +300,8 @@ fn lib_getinfo(ev: *Eval, args: []const Value, self: FuncId) Error![]const Value
             const level = eval.to_integer_strict(&ev.o, v) orelse
                 return lib.type_error(ev, a, 0, "getinfo", "function or level");
             if (level == 0 and (!view.other or view.frames.len > 0)) {
-                f = self; // getinfo itself, or the yield another thread waits in: a library function
+                // getinfo itself, or the yield another thread waits in: a library function
+                f = self;
             } else {
                 at = level_frame(view, level) orelse return lib.ret1(ev, NIL);
                 f = view.cs.frames.items(.func)[view.frames[at.?]];
@@ -293,13 +331,25 @@ fn lib_getinfo(ev: *Eval, args: []const Value, self: FuncId) Error![]const Value
             try set(ev, t, "linedefined", value.int_value(if (main) 0 else p.line));
             try set(ev, t, "lastlinedefined", value.int_value(if (main) 0 else p.last_line));
         },
-        'l' => try set(ev, t, "currentline", value.int_value(if (k) |x| frame_line(view.cs, x) else -1)),
+        'l' => try set(
+            ev,
+            t,
+            "currentline",
+            value.int_value(if (k) |x| frame_line(view.cs, x) else -1),
+        ),
         'u' => {
-            const nups: i64 = if (lua) @intCast(ev.o.funcs.items(.upvals)[@backingInt(f)].len) else 0;
+            const nups: i64 = if (lua) @intCast(
+                ev.o.funcs.items(.upvals)[@backingInt(f)].len,
+            ) else 0;
             const nparams: i64 = if (lua) proto(ev, f).params.len else 0;
             try set(ev, t, "nups", value.int_value(nups));
             try set(ev, t, "nparams", value.int_value(nparams));
-            try set(ev, t, "isvararg", value.bool_value(!lua or proto(ev, f).vararg or is_main(ev, f)));
+            try set(
+                ev,
+                t,
+                "isvararg",
+                value.bool_value(!lua or proto(ev, f).vararg or is_main(ev, f)),
+            );
         },
         'n' => {
             const name: CallName = if (at) |p| call_name(ev, view, p) else .{};
@@ -310,7 +360,12 @@ fn lib_getinfo(ev: *Eval, args: []const Value, self: FuncId) Error![]const Value
             try set(ev, t, "ftransfer", value.int_value(0));
             try set(ev, t, "ntransfer", value.int_value(0));
         },
-        't' => try set(ev, t, "istailcall", value.bool_value(if (k) |x| view.cs.frames.items(.tail)[x] else false)),
+        't' => try set(
+            ev,
+            t,
+            "istailcall",
+            value.bool_value(if (k) |x| view.cs.frames.items(.tail)[x] else false),
+        ),
         'f' => try set(ev, t, "func", value.func_value(f)),
         'L' => {
             if (!lua) continue;
@@ -324,7 +379,13 @@ fn lib_getinfo(ev: *Eval, args: []const Value, self: FuncId) Error![]const Value
             }
             const lines = try value.new_table(&ev.o, ev.arena, 0, .none);
             var l = first;
-            while (l <= last) : (l += 1) try value.raw_set(&ev.o, ev.arena, lines, value.int_value(l), value.TRUE);
+            while (l <= last) : (l += 1) try value.raw_set(
+                &ev.o,
+                ev.arena,
+                lines,
+                value.int_value(l),
+                value.TRUE,
+            );
             try set(ev, t, "activelines", value.table_value(lines));
         },
         else => unreachable, // checked above
@@ -407,7 +468,8 @@ test "debug.traceback and getinfo name frames" {
         \\print(debug.traceback(co), debug.getlocal(co, 1, 1), debug.getinfo(1, "l").currentline)
     , &out.writer, &console.writer);
     try testing.expectEqualStrings("m\nstack traceback:\n" ++
-        "\t[string \"codemode\"]:1: in function <[string \"codemode\"]:1>\n\t(...tail calls...)\n" ++
+        "\t[string \"codemode\"]:1: in function <[string \"codemode\"]:1>\n\t(...tail " ++
+        "calls...)\n" ++
         "\t[string \"codemode\"]:3: in main chunk\n\t[C]: in ?\nstack traceback:\n" ++
         "\t[C]: in function 'coroutine.yield'\n" ++
         "\t[string \"codemode\"]:4: in function <[string \"codemode\"]:4> a 6\n", out.written());

@@ -36,7 +36,13 @@ pub inline fn tget(ev: *Eval, t: TableId, i: i64) Error!Value {
 
 /// lua_seti: t[i] = v.
 pub inline fn tset(ev: *Eval, t: TableId, i: i64, v: Value) Error!void {
-    if (meta.table_mt(ev, t) == .none) return value.raw_set(&ev.o, ev.arena, t, value.int_value(i), v);
+    if (meta.table_mt(ev, t) == .none) return value.raw_set(
+        &ev.o,
+        ev.arena,
+        t,
+        value.int_value(i),
+        v,
+    );
     return eval.set_index(ev, value.table_value(t), value.int_value(i), v, null);
 }
 
@@ -46,7 +52,13 @@ pub fn sort_meta(ev: *Eval, t: TableId, n: i64, cmp: Value) Error!void {
     assert(n > 1);
     const tmp = try value.new_table(&ev.o, ev.arena, @intCast(n), .none);
     var i: i64 = 1;
-    while (i <= n) : (i += 1) try value.raw_set(&ev.o, ev.arena, tmp, value.int_value(i), try tget(ev, t, i));
+    while (i <= n) : (i += 1) try value.raw_set(
+        &ev.o,
+        ev.arena,
+        tmp,
+        value.int_value(i),
+        try tget(ev, t, i),
+    );
     const s: lib_table.SortState = .{ .ev = ev, .t = tmp, .cmp = cmp };
     try lib_table.auxsort(&s, 1, n, 0);
     i = 1;

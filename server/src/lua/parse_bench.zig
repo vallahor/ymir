@@ -66,7 +66,12 @@ pub fn main(init: std.process.Init) !u8 {
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
+        const row = try std.json.parseFromSliceLeaky(
+            Row,
+            arena,
+            line,
+            .{ .ignore_unknown_fields = true },
+        );
         try sources.append(arena, row.code);
     }
     const golden_count = sources.items.len;
@@ -86,7 +91,12 @@ pub fn main(init: std.process.Init) !u8 {
             try out.print("at most {d} files\n", .{FILES_MAX});
             return 2;
         }
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, arg, arena, .limited(ast.SOURCE_MAX)) catch |e| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(
+            io,
+            arg,
+            arena,
+            .limited(ast.SOURCE_MAX),
+        ) catch |e| {
             try out.print("{s}: {t}\n", .{ arg, e });
             return 2;
         };
@@ -133,17 +143,24 @@ pub fn main(init: std.process.Init) !u8 {
     try out.print("scripts {d} (golden {d}, files {d}), failed {d}, reps {d}\n", .{
         sources.items.len, golden_count, sources.items.len - golden_count, failed, reps,
     });
-    try out.print("source bytes {d}, nodes {d}, ids {d}, vars {d}, strs {d}, names {d}, protos {d}\n", .{
+    try out.print("source bytes {d}, nodes {d}, ids {d}, vars {d}, strs {d}, names {d}, protos " ++
+        "{d}\n", .{
         total.bytes, total.nodes, total.ids, total.vars, total.strs, total.names, total.protos,
     });
     try out.print("parse: {d:.2} MB/s, {d:.1} ms\n", .{ mb_per_s, ns / 1e6 });
     try out.print("node columns {d} B, ids per node {d:.2}, arena bytes per node {d:.1}\n", .{
-        node_bytes(), @as(f64, @floatFromInt(total.ids)) / nodes, @as(f64, @floatFromInt(total.arena)) / nodes,
+        node_bytes(), @as(f64, @floatFromInt(total.ids)) / nodes,
+        @as(
+            f64,
+            @floatFromInt(total.arena),
+        ) / nodes,
     });
-    try out.print("per source byte, max (golden): nodes {d:.3} ids {d:.3} vars {d:.3} strs {d:.3}\n", .{
+    try out.print("per source byte, max (golden): nodes {d:.3} ids {d:.3} vars {d:.3} strs " ++
+        "{d:.3}\n", .{
         golden.nodes, golden.ids, golden.vars, golden.strs,
     });
-    try out.print("per source byte, max (files):  nodes {d:.3} ids {d:.3} vars {d:.3} strs {d:.3}\n", .{
+    try out.print("per source byte, max (files):  nodes {d:.3} ids {d:.3} vars {d:.3} strs " ++
+        "{d:.3}\n", .{
         files.nodes, files.ids, files.vars, files.strs,
     });
     const bytes: f64 = @floatFromInt(@max(total.bytes, 1));

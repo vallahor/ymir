@@ -1,6 +1,6 @@
-//! The evaluator's view of a parse: a `Code` is one parsed chunk (the script or a loaded chunk) with its node accessors.
-//! The nodes stay the parser's struct of arrays; names and string literals are put into the run's
-//! byte store once per Code, so a literal is offset + length.
+//! The evaluator's view of a parse: a `Code` is one parsed chunk (the script or a loaded chunk)
+//! with its node accessors. The nodes stay the parser's struct of arrays; names and string literals
+//! are put into the run's byte store once per Code, so a literal is offset + length.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -137,7 +137,12 @@ pub fn code_open(o: *value.Objects, arena: Allocator, tree: ast.Ast) Allocator.E
 
 /// `c` after its parse grew to `tree`: the new source and decoded bytes and the new names go
 /// to the store. The caller checks the source against `ast.SOURCE_MAX`.
-pub fn code_grow(o: *value.Objects, arena: Allocator, c: *Code, tree: ast.Ast) Allocator.Error!void {
+pub fn code_grow(
+    o: *value.Objects,
+    arena: Allocator,
+    c: *Code,
+    tree: ast.Ast,
+) Allocator.Error!void {
     const old = c.tree;
     assert(tree.source.len <= ast.SOURCE_MAX);
     assert(tree.bytes.items.len <= ast.SOURCE_MAX);
@@ -167,7 +172,10 @@ pub fn code_grow(o: *value.Objects, arena: Allocator, c: *Code, tree: ast.Ast) A
 }
 
 /// Field f of node id (ast.field): 0 or an empty span when its kind has none.
-pub inline fn field(c: *const Code, id: NodeId, comptime f: ast.Field) @FieldType(ast.Full, @tagName(f)) {
+pub inline fn field(c: *const Code, id: NodeId, comptime f: ast.Field) @FieldType(
+    ast.Full,
+    @tagName(f),
+) {
     return ast.field(c.nodes, c.tree.ids.items, id, f);
 }
 

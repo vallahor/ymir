@@ -1,5 +1,6 @@
-//! re.find, re.match, string.find and string.match: one regex/call.zig request a call. The calls work on engine-neutral
-//! arguments (PatternArg) and results (PatternResult); pattern.zig gives them from its values.
+//! re.find, re.match, string.find and string.match: one regex/call.zig request a call. The calls
+//! work on engine-neutral arguments (PatternArg) and results (PatternResult); pattern.zig gives
+//! them from its values.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -105,9 +106,17 @@ pub fn regex_escape(s: []const u8) ?[]const u8 {
 }
 
 /// The regex-escape guard's error: prefix is "string.NAME: ".
-pub fn regex_escape_text(scratch: Allocator, prefix: []const u8, esc: []const u8) Allocator.Error![]const u8 {
+pub fn regex_escape_text(
+    scratch: Allocator,
+    prefix: []const u8,
+    esc: []const u8,
+) Allocator.Error![]const u8 {
     const name = prefix[7 .. prefix.len - 2];
-    return scratch.print("{s}the pattern has {s}, a regex escape: Lua patterns write %{s} (%f[%w] for a word edge) and re.{s} takes regex; a literal backslash is %\\", .{ prefix, esc, esc[1..], name });
+    return scratch.print(
+        "{s}the pattern has {s}, a regex escape: Lua patterns write %{s} (%f[%w] for a word " ++
+            "edge) and re.{s} takes regex; a literal backslash is %\\",
+        .{ prefix, esc, esc[1..], name },
+    );
 }
 
 pub fn size_text(scratch: Allocator, n: usize) Allocator.Error![]const u8 {
@@ -117,29 +126,62 @@ pub fn size_text(scratch: Allocator, n: usize) Allocator.Error![]const u8 {
 }
 
 pub fn parts_hint(scratch: Allocator, n: usize) Allocator.Error![]const u8 {
-    return scratch.print("s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)", .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB });
+    return scratch.print(
+        "s:sub(1, {d}), s:sub({d}, {d}), ... ({d} parts)",
+        .{ MIB, MIB + 1, 2 * MIB, (n + MIB - 1) / MIB },
+    );
 }
 
 /// The error of a pattern call over CALL_BYTES_MAX.
 pub fn too_long_text(scratch: Allocator, prefix: []const u8, n: usize) Allocator.Error![]const u8 {
-    return scratch.print("{s}the text is {s}, over the 1 MiB of one pattern call: match per line (for l in string.lines(s) do ... end; a file: for l in lines(path) do ... end) or on parts: {s}", .{ prefix, try size_text(scratch, n), try parts_hint(scratch, n) });
+    return scratch.print(
+        "{s}the text is {s}, over the 1 MiB of one pattern call: match per line (for l in " ++
+            "string.lines(s) do ... end; a file: for l in lines(path) do ... end) or on parts: {s}",
+        .{ prefix, try size_text(scratch, n), try parts_hint(scratch, n) },
+    );
 }
 
 /// find: the positions of the first match, then its captures; match: the captures (the whole
 /// match when there is no group); nil when nothing matches.
-fn regex_call(scratch: Allocator, prefix: []const u8, lua: bool, is_match: bool, args: [4]PatternArg, flags_arg: bool) Allocator.Error!Called {
+fn regex_call(
+    scratch: Allocator,
+    prefix: []const u8,
+    lua: bool,
+    is_match: bool,
+    args: [4]PatternArg,
+    flags_arg: bool,
+) Allocator.Error!Called {
     const s = args[0];
     const p = args[1];
     const init = args[2];
     const flags: PatternArg = if (flags_arg) args[3] else .{};
     if (lua and p.kind == .string) {
-        if (regex_escape(p.s)) |esc| return .{ .err = try regex_escape_text(scratch, prefix, esc), .at_caller = true };
+        if (regex_escape(p.s)) |esc| return .{
+            .err = try regex_escape_text(scratch, prefix, esc),
+            .at_caller = true,
+        };
     }
     if (!text_like(s) or !text_like(p)) {
-        return .{ .err = try scratch.print("{s}subject and pattern must be strings, got {s} and {s}", .{ prefix, arg_type(s), arg_type(p) }), .at_caller = true };
+        return .{
+            .err = try scratch.print(
+                "{s}subject and pattern must be strings, got {s} and {s}",
+                .{ prefix, arg_type(s), arg_type(p) },
+            ),
+            .at_caller = true,
+        };
     }
     if (flags.kind != .nil and flags.kind != .string) {
-        return .{ .err = try std.mem.concat(scratch, u8, &.{ prefix, "flags must be a string of i (ignore case), m (per line), x (ignore spaces)" }), .at_caller = true };
+        return .{
+            .err = try std.mem.concat(
+                scratch,
+                u8,
+                &.{
+                    prefix,
+                    "flags must be a string of i (ignore case), m (per line), x (ignore spaces)",
+                },
+            ),
+            .at_caller = true,
+        };
     }
     const subject = try arg_text(scratch, s);
     const pattern = try arg_text(scratch, p);
@@ -159,7 +201,10 @@ fn regex_call(scratch: Allocator, prefix: []const u8, lua: bool, is_match: bool,
     var diagnostics: call.Diagnostics = .{};
     call.run(scratch, req, &res, &diagnostics) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => |e| return .{ .err = try std.mem.concat(scratch, u8, &.{ prefix, call.describe(e, diagnostics) }), .at_caller = true },
+        else => |e| return .{
+            .err = try std.mem.concat(scratch, u8, &.{ prefix, call.describe(e, diagnostics) }),
+            .at_caller = true,
+        },
     };
     var c: Called = .{};
     const ints = res.ints.items;
@@ -185,7 +230,10 @@ fn regex_call(scratch: Allocator, prefix: []const u8, lua: bool, is_match: bool,
         if (b == -2) {
             c.r.v[c.r.n] = .{ .int = a + 1 }; // a position capture ()
         } else if (b == -3) {
-            return .{ .err = try std.mem.concat(scratch, u8, &.{ prefix, "unfinished capture" }), .at_caller = true };
+            return .{
+                .err = try std.mem.concat(scratch, u8, &.{ prefix, "unfinished capture" }),
+                .at_caller = true,
+            };
         } else if (a >= 0) {
             c.r.v[c.r.n] = .{ .str = sub_text(subject, a, b) };
         }
@@ -202,19 +250,37 @@ fn sub_text(s: []const u8, a: i64, b: i64) []const u8 {
 
 /// string.find(s, needle, init, true): plain text; one nil past the end or when needle is not
 /// there (Lua's fail).
-fn plain_find(scratch: Allocator, s: PatternArg, needle: PatternArg, init: PatternArg) Allocator.Error!Called {
+fn plain_find(
+    scratch: Allocator,
+    s: PatternArg,
+    needle: PatternArg,
+    init: PatternArg,
+) Allocator.Error!Called {
     if (!text_like(s) or !text_like(needle)) {
-        return .{ .err = try scratch.print("string.find(s, needle, init, true): s and needle must be strings, got {s} and {s}", .{ arg_type(s), arg_type(needle) }) };
+        return .{
+            .err = try scratch.print(
+                "string.find(s, needle, init, true): s and needle must be strings, got {s} and {s}",
+                .{ arg_type(s), arg_type(needle) },
+            ),
+        };
     }
     const str_s = try arg_text(scratch, s);
     const nd = try arg_text(scratch, needle);
-    if (nd.len > MIB) return .{ .err = try scratch.print("string.find: the text to find is {s}, over 1 MiB", .{try size_text(scratch, nd.len)}) };
+    if (nd.len > MIB) return .{
+        .err = try scratch.print(
+            "string.find: the text to find is {s}, over 1 MiB",
+            .{try size_text(scratch, nd.len)},
+        ),
+    };
     var start: i64 = 1;
     switch (init.kind) {
         .nil => {},
         .int => start = init.i,
         .float => {
-            const t = float_to_int(init.f) orelse return .{ .err = "string.find: init must be an integer", .at_caller = true };
+            const t = float_to_int(init.f) orelse return .{
+                .err = "string.find: init must be an integer",
+                .at_caller = true,
+            };
             start = t;
         },
         else => return .{ .err = "string.find: init must be an integer", .at_caller = true },
@@ -257,13 +323,32 @@ test "pattern calls give Lua's results" {
     defer arena.deinit();
     const a = arena.allocator();
     const s: PatternArg = .{ .kind = .string, .s = "hello" };
-    const c = try pattern_call(a, .string_find, .{ s, .{ .kind = .string, .s = "(l)(l)" }, .{}, .{} });
+    const c = try pattern_call(
+        a,
+        .string_find,
+        .{ s, .{ .kind = .string, .s = "(l)(l)" }, .{}, .{} },
+    );
     try testing.expectEqual(@as(usize, 4), c.r.n);
     try testing.expectEqual(@as(i64, 3), c.r.v[0].int);
     try testing.expectEqualStrings("l", c.r.v[3].str);
-    const e = try pattern_call(a, .string_match, .{ s, .{ .kind = .string, .s = "\\d" }, .{}, .{} });
+    const e = try pattern_call(
+        a,
+        .string_match,
+        .{ s, .{ .kind = .string, .s = "\\d" }, .{}, .{} },
+    );
     try testing.expect(e.at_caller);
-    try testing.expect(std.mem.startsWith(u8, e.err.?, "string.match: the pattern has \\d, a regex escape"));
-    const p = try pattern_call(a, .string_find, .{ .{ .kind = .string, .s = "a.b.c" }, .{ .kind = .string, .s = "." }, .{ .kind = .int, .i = 1 }, .{ .kind = .bool, .i = 1 } });
+    try testing.expect(
+        std.mem.startsWith(u8, e.err.?, "string.match: the pattern has \\d, a regex escape"),
+    );
+    const p = try pattern_call(
+        a,
+        .string_find,
+        .{
+            .{ .kind = .string, .s = "a.b.c" },
+            .{ .kind = .string, .s = "." },
+            .{ .kind = .int, .i = 1 },
+            .{ .kind = .bool, .i = 1 },
+        },
+    );
     try testing.expectEqual(@as(i64, 2), p.r.v[0].int);
 }

@@ -101,7 +101,12 @@ fn copy(template: *const Eval, arena: Allocator) Allocator.Error!Eval {
     ev.o.bytes.appendSliceAssumeCapacity(template.o.bytes.items);
     ev.o.tables = try template.o.tables.clone(arena);
     const tables = ev.o.tables.slice();
-    for (tables.items(.arr), tables.items(.keys), tables.items(.vals), tables.items(.index)) |*arr, *keys, *vals, *index| {
+    for (
+        tables.items(.arr),
+        tables.items(.keys),
+        tables.items(.vals),
+        tables.items(.index),
+    ) |*arr, *keys, *vals, *index| {
         arr.* = try list_copy(Value, arena, arr.items);
         keys.* = try list_copy(Value, arena, keys.items);
         vals.* = try list_copy(Value, arena, vals.items);
@@ -135,7 +140,11 @@ fn copy(template: *const Eval, arena: Allocator) Allocator.Error!Eval {
     return ev;
 }
 
-fn list_copy(comptime T: type, arena: Allocator, items: []const T) Allocator.Error!std.ArrayList(T) {
+fn list_copy(
+    comptime T: type,
+    arena: Allocator,
+    items: []const T,
+) Allocator.Error!std.ArrayList(T) {
     var list: std.ArrayList(T) = try .initCapacity(arena, items.len);
     list.appendSliceAssumeCapacity(items);
     return list;

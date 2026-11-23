@@ -170,7 +170,11 @@ fn lib_fmod(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_modf(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const v = try check_number(ev, args, 0, "modf");
-    if (v.kind == .int) return lib.ret2(ev, value.float_value(@floatFromInt(v.u.i)), value.float_value(0));
+    if (v.kind == .int) return lib.ret2(
+        ev,
+        value.float_value(@floatFromInt(v.u.i)),
+        value.float_value(0),
+    );
     const x = v.u.f;
     const ip = if (x >= 0) @floor(x) else @ceil(x);
     const frac = if (std.math.isInf(x)) 0.0 else x - ip;
@@ -188,7 +192,12 @@ fn lib_log(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 }
 
 /// A float function of one number.
-fn math1(ev: *Eval, args: []const Value, comptime name: []const u8, comptime op: fn (f64) f64) Error![]const Value {
+fn math1(
+    ev: *Eval,
+    args: []const Value,
+    comptime name: []const u8,
+    comptime op: fn (f64) f64,
+) Error![]const Value {
     return ret1(ev, value.float_value(op(try num_arg(ev, args, 0, name))));
 }
 

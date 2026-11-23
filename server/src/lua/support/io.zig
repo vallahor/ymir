@@ -25,7 +25,8 @@ pub const FILE_MAX: usize = 64 * 1024 * 1024;
 /// L_MAXLENNUM: the longest numeral read with "n".
 pub const READ_NUMBER_MAX: usize = 200;
 
-pub const CHANGED_LINE = "the file changed since io.open (another write came in between); writing this buffer would lose that change: open it again";
+pub const CHANGED_LINE = "the file changed since io.open (another write came in between); " ++
+    "writing this buffer would lose that change: open it again";
 pub const STD_CLOSE_LINE = "cannot close standard file";
 pub const BAD_FD_LINE = "Bad file descriptor";
 
@@ -101,7 +102,10 @@ pub fn fail_of(arena: Allocator, path: []const u8, text: []const u8) Allocator.E
     const low = try std.ascii.allocLowerString(arena, text);
     for ([_][]const u8{ "not_exist", "no such file", "not exist" }) |w| {
         if (std.mem.find(u8, low, w) != null) {
-            return .{ .msg = try arena.print("{s}: No such file or directory", .{path}), .errno = ENOENT };
+            return .{
+                .msg = try arena.print("{s}: No such file or directory", .{path}),
+                .errno = ENOENT,
+            };
         }
     }
     const t = std.mem.trim(u8, text, " \t\r\n");
@@ -121,7 +125,12 @@ pub const Loaded = union(enum) { data: []const u8, fail: []const u8 };
 
 /// Path's exact bytes (at most FILE_MAX), or why not.
 pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!Loaded {
-    const data = std.Io.Dir.cwd().readFileAlloc(io.sys, path, arena, .limited(FILE_MAX + 1)) catch |e| return .{ .fail = switch (e) {
+    const data = std.Io.Dir.cwd().readFileAlloc(
+        io.sys,
+        path,
+        arena,
+        .limited(FILE_MAX + 1),
+    ) catch |e| return .{ .fail = switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => try arena.print("no such file: {s}", .{path}),
         error.IsDir => try arena.print("{s}: Is a directory", .{path}),
@@ -132,7 +141,12 @@ pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!L
 }
 
 /// content stored whole at path; "" done, else why not.
-fn save(io: *const Io, arena: Allocator, path: []const u8, content: []const u8) Allocator.Error![]const u8 {
+fn save(
+    io: *const Io,
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+) Allocator.Error![]const u8 {
     std.Io.Dir.cwd().writeFile(io.sys, .{ .sub_path = path, .data = content }) catch |e| {
         return arena.print("{s}: cannot write: {s}", .{ path, @errorName(e) });
     };
@@ -142,12 +156,24 @@ fn save(io: *const Io, arena: Allocator, path: []const u8, content: []const u8) 
 pub const Opened = union(enum) { file: FileId, fail: Fail };
 
 /// io_open_file: io.open(path, mode) with a valid mode.
-pub fn open_file(io: *Io, arena: Allocator, path: []const u8, mode: []const u8) Allocator.Error!Opened {
+pub fn open_file(
+    io: *Io,
+    arena: Allocator,
+    path: []const u8,
+    mode: []const u8,
+) Allocator.Error!Opened {
     assert(mode_ok(mode));
     const plus = mode.len > 1 and mode[1] == '+';
     const m = mode[0];
-    var f: File = .{ .kind = .disk, .path = path, .readable = m == 'r' or plus, .writable = m != 'r' or plus, .appends = m == 'a' };
-    // w truncates and a creates: stored at close even with no write; r+ and an existing file only after a write
+    var f: File = .{
+        .kind = .disk,
+        .path = path,
+        .readable = m == 'r' or plus,
+        .writable = m != 'r' or plus,
+        .appends = m == 'a',
+    };
+    // w truncates and a creates: stored at close even with no write; r+ and an existing file only
+    // after a write
     f.dirty = m != 'r';
     var data: []const u8 = "";
     if (m != 'w') {
@@ -222,7 +248,10 @@ pub fn readable(f: *const File) ?Fail {
 pub fn write_disk(arena: Allocator, f: *File, s: []const u8) Allocator.Error!?Fail {
     assert(f.kind == .disk);
     if (f.appends) f.pos = f.data.items.len;
-    if (f.pos + s.len > @max(FILE_MAX, f.data.items.len)) return .{ .msg = "File too large", .errno = EFBIG };
+    if (f.pos + s.len > @max(FILE_MAX, f.data.items.len)) return .{
+        .msg = "File too large",
+        .errno = EFBIG,
+    };
     if (f.appends) try f.added.appendSlice(arena, s);
     // a seek past the end leaves a gap the write fills with zeros
     if (f.pos > f.data.items.len) try f.data.appendNTimes(arena, 0, f.pos - f.data.items.len);
@@ -348,7 +377,12 @@ pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Allocator.Erro
         }
     }
     if (fail.len > 0) {
-        if (ending) return .{ .err = try arena.print("io: {s} was not written at the end of the script: {s}", .{ f.path, fail }) };
+        if (ending) return .{
+            .err = try arena.print(
+                "io: {s} was not written at the end of the script: {s}",
+                .{ f.path, fail },
+            ),
+        };
         return .{ .err = try arena.print("io: {s} was not written: {s}", .{ f.path, fail }) };
     }
     return .done;
@@ -380,13 +414,20 @@ pub fn seek(f: *File, whence: ?SeekOrigin, offset: i64) Seek {
     if (f.kind != .disk) return .{ .fail = .{ .msg = "Illegal seek", .errno = ESPIPE } };
     // base is in [0, limit]: the bounds below cannot overflow
     const limit: i64 = @intCast(@max(FILE_MAX, f.data.items.len));
-    if (offset < -base or offset > limit - base) return .{ .fail = .{ .msg = "Invalid argument", .errno = EINVAL } };
+    if (offset < -base or offset > limit - base) return .{
+        .fail = .{ .msg = "Invalid argument", .errno = EINVAL },
+    };
     f.pos = @intCast(base + offset);
     return .{ .pos = base + offset };
 }
 
 pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!FileId {
-    return add(io, arena, .{ .kind = .disk, .path = "(tmpfile)", .readable = true, .writable = true, .memory = true }, "");
+    return add(
+        io,
+        arena,
+        .{ .kind = .disk, .path = "(tmpfile)", .readable = true, .writable = true, .memory = true },
+        "",
+    );
 }
 
 // ---- os ----
@@ -395,9 +436,17 @@ pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!FileId {
 const OsError = std.Io.Dir.DeleteFileError || std.Io.Dir.DeleteDirError || std.Io.Dir.RenameError;
 
 /// The message and errno of a failed remove or rename of path.
-fn os_fail(arena: Allocator, path: []const u8, cmd_text: []const u8, e: OsError) Allocator.Error!Fail {
+fn os_fail(
+    arena: Allocator,
+    path: []const u8,
+    cmd_text: []const u8,
+    e: OsError,
+) Allocator.Error!Fail {
     if (e == error.FileNotFound) {
-        return .{ .msg = try arena.print("{s}: No such file or directory", .{path}), .errno = ENOENT };
+        return .{
+            .msg = try arena.print("{s}: No such file or directory", .{path}),
+            .errno = ENOENT,
+        };
     }
     return .{ .msg = try arena.print("{s}: {s}", .{ cmd_text, @errorName(e) }), .errno = EACCES };
 }
@@ -415,7 +464,12 @@ pub fn os_remove(io: *const Io, arena: Allocator, path: []const u8) Allocator.Er
 }
 
 /// os.rename(from, to): replaces `to` when it exists.
-pub fn os_rename(io: *const Io, arena: Allocator, from: []const u8, to: []const u8) Allocator.Error!?Fail {
+pub fn os_rename(
+    io: *const Io,
+    arena: Allocator,
+    from: []const u8,
+    to: []const u8,
+) Allocator.Error!?Fail {
     const dir = std.Io.Dir.cwd();
     std.Io.Dir.rename(dir, from, dir, to, io.sys) catch |e| {
         return try os_fail(arena, from, try arena.print("rename {s} to {s}", .{ from, to }), e);
@@ -434,10 +488,16 @@ pub fn os_getenv(io: *const Io, name: []const u8) ?[]const u8 {
 /// file is not created.
 pub fn os_tmpname(io: *Io, arena: Allocator) Allocator.Error![]const u8 {
     const fallback = if (@import("builtin").os.tag == .windows) "." else "/tmp";
-    const dir = os_getenv(io, "TMPDIR") orelse os_getenv(io, "TEMP") orelse os_getenv(io, "TMP") orelse fallback;
+    const dir = os_getenv(io, "TMPDIR") orelse os_getenv(io, "TEMP") orelse os_getenv(
+        io,
+        "TMP",
+    ) orelse fallback;
     io.tmp_count += 1;
     const tag = @intFromPtr(io) & 0xffffff; // a short tag of this run
-    return arena.print("{s}/lua_{x}_{x}_{d}", .{ std.mem.trimEnd(u8, dir, "/\\"), os_date.now(), tag, io.tmp_count });
+    return arena.print(
+        "{s}/lua_{x}_{x}_{d}",
+        .{ std.mem.trimEnd(u8, dir, "/\\"), os_date.now(), tag, io.tmp_count },
+    );
 }
 
 test "io buffers read, write and seek" {
