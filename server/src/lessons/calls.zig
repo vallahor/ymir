@@ -56,7 +56,12 @@ fn broken(arena: Allocator, name: []const u8, err: search.Error) Allocator.Error
 
 /// The argument object; null: the text is no JSON object.
 fn object_of(arena: Allocator, args_json: []const u8) Allocator.Error!?ObjectMap {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -105,20 +110,37 @@ fn limit_of(args: ObjectMap, default: u32, max: u32) u32 {
 /// entries and worker reports; each asked source is brought level first. Details:
 /// {items=[{source, path, line, title, snippet, score}], text}.
 pub fn search_answer(arena: Allocator, place: Place, args_json: []const u8) Allocator.Error!Answer {
-    const args = try object_of(arena, args_json) orelse return .{ .text = "search: the arguments are no JSON object", .failed = true };
+    const args = try object_of(
+        arena,
+        args_json,
+    ) orelse return .{ .text = "search: the arguments are no JSON object", .failed = true };
     const query = std.mem.trim(u8, text_of(args, "query") orelse "", SPACE);
-    if (query.len == 0 or query.len > QUERY_MAX) return refused(arena, "search: query is required (at most {d} bytes)", .{QUERY_MAX});
+    if (query.len == 0 or query.len > QUERY_MAX)
+        return refused(arena, "search: query is required (at most {d} bytes)", .{QUERY_MAX});
     var in: search.Sources = .empty;
     if (args.get("in")) |given| switch (given) {
-        .string => |name| in.insert(search.Source.parse(name) orelse return unknown_source(arena, name)),
+        .string => |name| in.insert(
+            search.Source.parse(name) orelse return unknown_source(arena, name),
+        ),
         .array => |list| for (list.items) |item| switch (item) {
-            .string => |name| in.insert(search.Source.parse(name) orelse return unknown_source(arena, name)),
-            else => return .{ .text = "search: in is a list of source names (lessons, plans, reports)", .failed = true },
+            .string => |name| in.insert(
+                search.Source.parse(name) orelse return unknown_source(arena, name),
+            ),
+            else => return .{
+                .text = "search: in is a list of source names (lessons, plans, reports)",
+                .failed = true,
+            },
         },
         else => {},
     };
     const limit = limit_of(args, search.LIMIT_DEFAULT, search.LIMIT_MAX);
-    const hits = search_run(arena, place, query, in, limit) catch |err| return broken(arena, "search", err);
+    const hits = search_run(
+        arena,
+        place,
+        query,
+        in,
+        limit,
+    ) catch |err| return broken(arena, "search", err);
     var text: std.Io.Writer.Allocating = .init(arena);
     var details: std.Io.Writer.Allocating = .init(arena);
     write_hits(&text.writer, &details.writer, hits, query) catch return error.OutOfMemory;
@@ -126,10 +148,20 @@ pub fn search_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
 }
 
 fn unknown_source(arena: Allocator, name: []const u8) Allocator.Error!Answer {
-    return refused(arena, "search: unknown source {f} (lessons, plans, reports)", .{std.json.fmt(name, .{})});
+    return refused(
+        arena,
+        "search: unknown source {f} (lessons, plans, reports)",
+        .{std.json.fmt(name, .{})},
+    );
 }
 
-fn search_run(arena: Allocator, place: Place, query: []const u8, in: search.Sources, limit: u32) search.Error![]search.Hit {
+fn search_run(
+    arena: Allocator,
+    place: Place,
+    query: []const u8,
+    in: search.Sources,
+    limit: u32,
+) search.Error![]search.Hit {
     const index = try search.prepare(place.gpa, place.db);
     const want = if (in.count() == 0) search.ALL_SOURCES else in;
     if (want.contains(.lessons)) {
@@ -160,12 +192,18 @@ fn project_id(place: Place) Allocator.Error!?[project.ID_LEN]u8 {
 }
 
 /// One text line and one item per hit; "No hit for "q"." without one.
-fn write_hits(text: *std.Io.Writer, details: *std.Io.Writer, hits: []const search.Hit, query: []const u8) std.Io.Writer.Error!void {
+fn write_hits(
+    text: *std.Io.Writer,
+    details: *std.Io.Writer,
+    hits: []const search.Hit,
+    query: []const u8,
+) std.Io.Writer.Error!void {
     assert(text != details);
     try details.writeAll("{\"items\":[");
     for (hits, 0..) |hit, i| {
         if (i > 0) try details.writeByte(',');
-        try details.print("{{\"source\":\"{s}\",\"path\":{f},\"line\":{d},\"title\":{f},\"snippet\":{f},\"score\":{d:.2}}}", .{
+        try details.print("{{\"source\":\"{s}\",\"path\":{f},\"line\":{d},\"title\":{f}," ++
+            "\"snippet\":{f},\"score\":{d:.2}}}", .{
             hit.source.name(),
             std.json.fmt(hit.path, .{}),
             hit.line,
@@ -173,7 +211,10 @@ fn write_hits(text: *std.Io.Writer, details: *std.Io.Writer, hits: []const searc
             std.json.fmt(hit.snippet, .{}),
             hit.score,
         });
-        try text.print("{s} {s}:{d} {s} ({d:.2})\n  {s}\n", .{ hit.source.name(), hit.path, hit.line, hit.title, hit.score, hit.snippet });
+        try text.print(
+            "{s} {s}:{d} {s} ({d:.2})\n  {s}\n",
+            .{ hit.source.name(), hit.path, hit.line, hit.title, hit.score, hit.snippet },
+        );
     }
     if (hits.len == 0) try text.print("No hit for {f}.\n", .{std.json.fmt(query, .{})});
     // The index cannot open without FTS5. Every successful search used it.
@@ -192,8 +233,15 @@ fn open_store(arena: Allocator, place: Place) search.Error!store.Store {
 
 /// lessons{about?, file?, symbol?, since?, topic?, limit?} finds lessons; lessons{id, full?}
 /// gives one. Details: {items, text}.
-pub fn lessons_answer(arena: Allocator, place: Place, args_json: []const u8) Allocator.Error!Answer {
-    const args = try object_of(arena, args_json) orelse return .{ .text = "lessons: the arguments are no JSON object", .failed = true };
+pub fn lessons_answer(
+    arena: Allocator,
+    place: Place,
+    args_json: []const u8,
+) Allocator.Error!Answer {
+    const args = try object_of(
+        arena,
+        args_json,
+    ) orelse return .{ .text = "lessons: the arguments are no JSON object", .failed = true };
     var filter: store.Filter = .{
         .about = std.mem.trim(u8, text_of(args, "about") orelse "", SPACE),
         .file = text_of(args, "file") orelse "",
@@ -201,20 +249,43 @@ pub fn lessons_answer(arena: Allocator, place: Place, args_json: []const u8) All
         .topic = text_of(args, "topic") orelse "",
         .limit = limit_of(args, 0, store.LIMIT_MAX),
     };
-    if (filter.about.len > store.ABOUT_MAX) return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
+    if (filter.about.len > store.ABOUT_MAX)
+        return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
     const since = std.mem.trim(u8, text_of(args, "since") orelse "", SPACE);
     if (since.len > 0) {
-        filter.since = store.parse_since(since, place.now_ms) orelse return refused(arena, "lessons: since {f}: a day (2026-11-01) or an age (7d)", .{std.json.fmt(since, .{})});
+        filter.since = store.parse_since(since, place.now_ms) orelse return refused(
+            arena,
+            "lessons: since {f}: a day (2026-11-01) or an age (7d)",
+            .{std.json.fmt(since, .{})},
+        );
     }
     var s = open_store(arena, place) catch |err| return broken(arena, "lessons", err);
     const id = int_of(args, "id");
     if (id > 0) {
-        const got = store.get(arena, &s, id, place.now_ms) catch |err| return broken(arena, "lessons", err);
-        const l = got orelse return refused(arena, "lessons: no lesson {d} in this tree (lessons{{}} lists them)", .{id});
-        const text = if (bool_of(args, "full")) try store.full_text(arena, &s, l) else try capped(arena, try lesson.block(arena, l, true), l.id);
+        const got = store.get(
+            arena,
+            &s,
+            id,
+            place.now_ms,
+        ) catch |err| return broken(arena, "lessons", err);
+        const l = got orelse return refused(
+            arena,
+            "lessons: no lesson {d} in this tree (lessons{{}} lists them)",
+            .{id},
+        );
+        const text = if (bool_of(args, "full")) try store.full_text(
+            arena,
+            &s,
+            l,
+        ) else try capped(arena, try lesson.block(arena, l, true), l.id);
         return lessons_json(arena, &.{l}, text);
     }
-    const found = store.find(arena, &s, filter, place.now_ms) catch |err| return broken(arena, "lessons", err);
+    const found = store.find(
+        arena,
+        &s,
+        filter,
+        place.now_ms,
+    ) catch |err| return broken(arena, "lessons", err);
     var text: std.ArrayList(u8) = .empty;
     for (found) |l| try text.appendSlice(arena, try lesson.block(arena, l, false));
     if (found.len == 0) {
@@ -233,21 +304,38 @@ fn capped(arena: Allocator, text: []const u8, id: i64) Allocator.Error![]const u
     var end: usize = lesson.CAP;
     while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
     assert(end <= lesson.CAP);
-    return arena.print("{s}\n… (cut at {d} bytes; lessons{{id={d}, full=true}} gives the file)", .{ text[0..end], lesson.CAP, id });
+    return arena.print(
+        "{s}\n… (cut at {d} bytes; lessons{{id={d}, full=true}} gives the file)",
+        .{ text[0..end], lesson.CAP, id },
+    );
 }
 
-fn lessons_json(arena: Allocator, found: []const lesson.Lesson, text: []const u8) Allocator.Error!Answer {
+fn lessons_json(
+    arena: Allocator,
+    found: []const lesson.Lesson,
+    text: []const u8,
+) Allocator.Error!Answer {
     const items = try arena.alloc(lesson.Item, found.len);
     for (items, found) |*item, l| item.* = try lesson.item_of(arena, l);
-    const details = try std.json.Stringify.valueAlloc(arena, .{ .items = items, .text = text }, .{});
+    const details = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .items = items, .text = text },
+        .{},
+    );
     return .{ .text = text, .details_json = details };
 }
 
 /// lesson{topic, title?, symptom, cause, fix, cites?, body?} saves a new lesson; with id=N it
 /// changes the given fields of lesson N; verified=true stamps the tree's HEAD. Details: {id, text}.
 pub fn lesson_answer(arena: Allocator, place: Place, args_json: []const u8) Allocator.Error!Answer {
-    const args = try object_of(arena, args_json) orelse return .{ .text = "lesson: the arguments are no JSON object", .failed = true };
-    var input: store.Input = .{ .id = int_of(args, "id"), .verified = bool_of(args, "verified"), .checkout = place.checkout };
+    const args = try object_of(
+        arena,
+        args_json,
+    ) orelse return .{ .text = "lesson: the arguments are no JSON object", .failed = true };
+    var input: store.Input = .{ .id = int_of(
+        args,
+        "id",
+    ), .verified = bool_of(args, "verified"), .checkout = place.checkout };
     for ([_]store.InputField{ .topic, .title, .symptom, .cause, .fix, .body }) |field| {
         const given = text_of(args, @tagName(field)) orelse continue;
         switch (field) {
@@ -263,7 +351,8 @@ pub fn lesson_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
     }
     if (args.get("cites")) |given| switch (given) {
         .array => |list| {
-            if (list.items.len > lesson.PATHS_MAX) return refused(arena, "lesson: at most {d} cites", .{lesson.PATHS_MAX});
+            if (list.items.len > lesson.PATHS_MAX)
+                return refused(arena, "lesson: at most {d} cites", .{lesson.PATHS_MAX});
             var cites: std.ArrayList([]const u8) = .empty;
             for (list.items) |item| switch (item) {
                 .string => |cite| if (cite.len > 0) try cites.append(arena, cite),
@@ -274,11 +363,23 @@ pub fn lesson_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
         },
         else => {},
     };
-    if (input.id == 0 and !input.verified and input.set.count() == 0) return .{ .text = "lesson: topic, title, symptom, cause, fix and cites are the fields (id=N updates one)", .failed = true };
+    if (input.id == 0 and !input.verified and input.set.count() == 0) return .{
+        .text = "lesson: topic, title, symptom, cause, fix and cites are the fields (id=N " ++
+            "updates one)",
+        .failed = true,
+    };
     var s = open_store(arena, place) catch |err| return broken(arena, "lesson", err);
-    const written = store.write(arena, &s, input, place.now_ms) catch |err| return broken(arena, "lesson", err);
+    const written = store.write(
+        arena,
+        &s,
+        input,
+        place.now_ms,
+    ) catch |err| return broken(arena, "lesson", err);
     return switch (written) {
-        .saved => |saved| .{ .text = saved.text, .details_json = try arena.print("{{\"id\":{d},\"text\":{f}}}", .{ saved.id, std.json.fmt(saved.text, .{}) }) },
+        .saved => |saved| .{ .text = saved.text, .details_json = try arena.print(
+            "{{\"id\":{d},\"text\":{f}}}",
+            .{ saved.id, std.json.fmt(saved.text, .{}) },
+        ) },
         .refused => |text| .{ .text = text, .failed = true },
     };
 }
@@ -310,10 +411,17 @@ const Fixture = struct {
         fixture.tmp = testing.tmpDir(.{});
         errdefer fixture.tmp.cleanup();
         try fixture.tmp.dir.createDirPath(testing.io, "docs/lessons/codemode");
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "docs/lessons/codemode/fold.md", .data = FOLD_MD });
+        try fixture.tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "docs/lessons/codemode/fold.md", .data = FOLD_MD },
+        );
         fixture.arena_state = .init(testing.allocator);
         errdefer fixture.arena_state.deinit();
-        fixture.top = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", fixture.arena_state.allocator());
+        fixture.top = try fixture.tmp.dir.realPathFileAlloc(
+            testing.io,
+            ".",
+            fixture.arena_state.allocator(),
+        );
         var refusal: store_module.Refusal = .{};
         fixture.db = try store_module.open(.project, ":memory:", .read_write, &refusal);
     }
@@ -329,7 +437,13 @@ const Fixture = struct {
     }
 
     fn place(fixture: *Fixture) Place {
-        return .{ .gpa = testing.allocator, .io = testing.io, .db = fixture.db, .top = fixture.top, .now_ms = 1_800_000_000_000 };
+        return .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .db = fixture.db,
+            .top = fixture.top,
+            .now_ms = 1_800_000_000_000,
+        };
     }
 };
 
@@ -337,16 +451,30 @@ test "lesson calls: search{} finds a lesson; its line names the source and the f
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const answer = try search_answer(fixture.arena(), fixture.place(), "{\"query\":\"quokka brief\"}");
-    try testing.expect(std.mem.startsWith(u8, answer.text, "lessons docs/lessons/codemode/fold.md:"));
+    const answer = try search_answer(
+        fixture.arena(),
+        fixture.place(),
+        "{\"query\":\"quokka brief\"}",
+    );
+    try testing.expect(
+        std.mem.startsWith(u8, answer.text, "lessons docs/lessons/codemode/fold.md:"),
+    );
 }
 
 test "lesson calls: search{} details hold one item per hit" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const answer = try search_answer(fixture.arena(), fixture.place(), "{\"query\":\"quokka brief\",\"in\":[\"lessons\"]}");
-    try testing.expect(std.mem.startsWith(u8, answer.details_json, "{\"items\":[{\"source\":\"lessons\",\"path\":\"docs/lessons/codemode/fold.md\""));
+    const answer = try search_answer(
+        fixture.arena(),
+        fixture.place(),
+        "{\"query\":\"quokka brief\",\"in\":[\"lessons\"]}",
+    );
+    try testing.expect(std.mem.startsWith(
+        u8,
+        answer.details_json,
+        "{\"items\":[{\"source\":\"lessons\",\"path\":\"docs/lessons/codemode/fold.md\"",
+    ));
 }
 
 test "lesson calls: search{} without a hit says so" {
@@ -365,8 +493,15 @@ test "lesson calls: search{} refuses an unknown source" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const answer = try search_answer(fixture.arena(), fixture.place(), "{\"query\":\"x\",\"in\":\"vault\"}");
-    try testing.expectEqualStrings("search: unknown source \"vault\" (lessons, plans, reports)", answer.text);
+    const answer = try search_answer(
+        fixture.arena(),
+        fixture.place(),
+        "{\"query\":\"x\",\"in\":\"vault\"}",
+    );
+    try testing.expectEqualStrings(
+        "search: unknown source \"vault\" (lessons, plans, reports)",
+        answer.text,
+    );
 }
 
 test "lesson calls: search{} refuses a blank query" {
@@ -381,7 +516,11 @@ test "lesson calls: lessons{about=} gives the block of the lesson it finds" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const answer = try lessons_answer(fixture.arena(), fixture.place(), "{\"about\":\"quokka brief\"}");
+    const answer = try lessons_answer(
+        fixture.arena(),
+        fixture.place(),
+        "{\"about\":\"quokka brief\"}",
+    );
     try testing.expect(std.mem.find(u8, answer.text, "] Fold drops the quokka brief\n") != null);
 }
 
@@ -389,7 +528,11 @@ test "lesson calls: lessons{} that finds nothing names what it looked for" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const answer = try lessons_answer(fixture.arena(), fixture.place(), "{\"about\":\"zebrafish\"}");
+    const answer = try lessons_answer(
+        fixture.arena(),
+        fixture.place(),
+        "{\"about\":\"zebrafish\"}",
+    );
     try testing.expectEqualStrings("no lesson about zebrafish", answer.text);
 }
 
@@ -398,7 +541,10 @@ test "lesson calls: lessons{since=} that is no day and no age in days is refused
     try fixture.init();
     defer fixture.deinit();
     const answer = try lessons_answer(fixture.arena(), fixture.place(), "{\"since\":\"1.5d\"}");
-    try testing.expectEqualStrings("lessons: since \"1.5d\": a day (2026-11-01) or an age (7d)", answer.text);
+    try testing.expectEqualStrings(
+        "lessons: since \"1.5d\": a day (2026-11-01) or an age (7d)",
+        answer.text,
+    );
 }
 
 test "lesson calls: lessons{id=} of no lesson is refused" {
@@ -406,7 +552,10 @@ test "lesson calls: lessons{id=} of no lesson is refused" {
     try fixture.init();
     defer fixture.deinit();
     const answer = try lessons_answer(fixture.arena(), fixture.place(), "{\"id\":99}");
-    try testing.expectEqualStrings("lessons: no lesson 99 in this tree (lessons{} lists them)", answer.text);
+    try testing.expectEqualStrings(
+        "lessons: no lesson 99 in this tree (lessons{} lists them)",
+        answer.text,
+    );
 }
 
 test "lesson calls: lessons{id=} gives the lesson as one item" {
@@ -421,8 +570,13 @@ test "lesson calls: lesson{} saves a new lesson and names its file" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    const answer = try lesson_answer(fixture.arena(), fixture.place(), "{\"topic\":\"testing\",\"title\":\"Pool leaks\",\"symptom\":\"the harness reports leaks\",\"cause\":\"pool_free is never called\",\"fix\":\"call pool_free in the teardown\"}");
-    try testing.expectEqualStrings("lesson 2 saved: docs/lessons/testing/pool-leaks.md", answer.text);
+    const answer = try lesson_answer(fixture.arena(), fixture.place(), "{\"topic\":\"testing\"," ++
+        "\"title\":\"Pool leaks\",\"symptom\":\"the harness reports leaks\",\"cause\":\"pool_f" ++
+        "ree is never called\",\"fix\":\"call pool_free in the teardown\"}");
+    try testing.expectEqualStrings(
+        "lesson 2 saved: docs/lessons/testing/pool-leaks.md",
+        answer.text,
+    );
 }
 
 test "lesson calls: lesson{} without a field is refused with the fields" {
@@ -430,5 +584,8 @@ test "lesson calls: lesson{} without a field is refused with the fields" {
     try fixture.init();
     defer fixture.deinit();
     const answer = try lesson_answer(fixture.arena(), fixture.place(), "{}");
-    try testing.expectEqualStrings("lesson: topic, title, symptom, cause, fix and cites are the fields (id=N updates one)", answer.text);
+    try testing.expectEqualStrings(
+        "lesson: topic, title, symptom, cause, fix and cites are the fields (id=N updates one)",
+        answer.text,
+    );
 }
