@@ -1026,7 +1026,8 @@ test "status More: empty Skills gives a reason and accepts neither click nor Ent
     try screen.settle();
     screen.t.clock_ms += 600;
     try screen.settle();
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
+    const none_tip = "No skills found for this project";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), none_tip) != null);
     try screen.t.click_tag(screen.ctx, "status_more_skills");
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
@@ -1337,7 +1338,8 @@ test "status More: the fresh composer has a centered handle and no session skill
     try screen.settle();
     screen.t.clock_ms += 600;
     try screen.settle();
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
+    const none_tip = "No skills found for this project";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), none_tip) != null);
     try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
 
