@@ -340,6 +340,17 @@ function builders.mention_nav(fx)
   write(fx, "launch/other.lua", "function same_target() end\n")
 end
 
+-- Give the script enough text to use the large-paste path, regardless of where it runs.
+function builders.large_paste(fx, script)
+  local folder = path.join(path.dir(path.dir(arg[0])), "ui/gui/testdata/headless")
+  local source = assert(fs.read(path.join(folder, script .. ".txt")))
+  local file = source:match("\npaste file (src/[%w_]+%.[%w]+)%s")
+  if not file then die("no paste file in " .. script) end
+  local lines = {}
+  for line = 1, 240 do lines[line] = ("Paste fixture line %03d.\n"):format(line) end
+  write(fx, path.join("launch", file), table.concat(lines))
+end
+
 -- Three sessions in an order other than their creation, one titled, for fixture_sessions.txt:
 -- the newest is listed first, and a title event names a session.
 function builders.fixture_sessions(fx)
@@ -366,6 +377,7 @@ local USES = {
   rail_long = { "rail_long" },
   sidebar_fold_height = { "sidebar_fold_height" },
   mention_nav = { "mention_nav" },
+  large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
 }
 
@@ -390,7 +402,7 @@ local function build(script, base)
   assert(fs.mkdir(fx.home))
   assert(fs.mkdir(fx.tmp))
   mkdir(fx, "launch")
-  builders[builder](fx)
+  builders[builder](fx, script)
   local sessions = {}
   for _, s in ipairs(fx.sessions) do sessions[#sessions + 1] = s end
   table.sort(sessions, function(a, b)

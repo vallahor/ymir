@@ -551,6 +551,29 @@ test "settings window: an empty result list explains the miss and ignores Enter"
     try testing.expectEqual(.none, s.app.take_intent());
 }
 
+test "settings window: undo a paste without changing the prompt draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("theme");
+    const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+        .{ .super = true }
+    else
+        .{ .ctrl = true };
+    try s.renderer.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = command } });
+    try s.settle();
+    try s.renderer.paste("font");
+    try s.settle();
+    const field = try s.rect("settings_search");
+    _ = try s.text_rect("font", field);
+    try s.renderer.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = command } });
+    try s.settle();
+    _ = try s.text_rect("theme", field);
+    try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
+    try s.press(.escape);
+    try testing.expectEqual(0, s.app.settings_window.search_undo.undo_count());
+}
+
 test "settings window: Escape clears the query then releases focus before closing" {
     var s: Screen = undefined;
     try s.init();
