@@ -18,7 +18,7 @@ const claude_module = @import("claude.zig");
 const claude_settings = @import("claude_settings.zig");
 const Backend = claude_module.Backend;
 const FakeAgent = agent_module.FakeAgent;
-const native_module = @import("../agent/agent.zig");
+const Native = @import("../agent/agent.zig");
 const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
@@ -1389,9 +1389,9 @@ const Models = struct {
     /// `--backend fake`: the fake agent answers with any model set.
     fake_only: bool,
     /// The native agent's config without its model.
-    base: native_module.Config,
+    base: Native.Config,
     fake: FakeAgent,
-    native: native_module.Native = undefined,
+    native: Native = undefined,
     native_ready: bool = false,
     use_native: bool = false,
     /// The descriptor in force and the one of the next change: the agent's thread may read the
@@ -1415,7 +1415,7 @@ const Models = struct {
     /// The tools of the native agent; set before the first `select`.
     tools: tools_module.Tools = .none,
     wake: agent_module.Wake = .none,
-    pins: native_module.PinStore = .none,
+    pins: Native.PinStore = .none,
     log: transcript.Log = .none,
     /// The sources of the notes after a batch.
     notes: notes_module.Sources = .none,
@@ -1448,7 +1448,14 @@ const Models = struct {
         mode: tools_module.Mode,
     };
 
-    fn init(gpa: std.mem.Allocator, io: std.Io, clock: Clock, env: *const std.process.Environ.Map, fake_only: bool, base: native_module.Config) Models {
+    fn init(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        clock: Clock,
+        env: *const std.process.Environ.Map,
+        fake_only: bool,
+        base: Native.Config,
+    ) Models {
         return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa), .tools_stack = settings_layers.empty_stack(), .tools_arena = .init(gpa) };
     }
 
@@ -1488,7 +1495,7 @@ const Models = struct {
     }
 
     /// The `thinking` setting in force from the next request.
-    fn set_thinking(models: *Models, level: native_module.thinking_module.Level) void {
+    fn set_thinking(models: *Models, level: Native.thinking_module.Level) void {
         models.base.thinking = level;
         if (models.native_ready) models.native.set_thinking(level);
     }
@@ -1513,7 +1520,7 @@ const Models = struct {
     }
 
     /// The `effort_escalate` setting in force from now on.
-    fn set_effort_escalate(models: *Models, mode: native_module.effort_escalate.Mode) void {
+    fn set_effort_escalate(models: *Models, mode: Native.effort_escalate.Mode) void {
         models.base.effort_escalate = mode;
         if (models.native_ready) models.native.set_effort_escalate(mode);
     }
@@ -1548,7 +1555,7 @@ const Models = struct {
         if (models.native_ready) models.native.wake = wake;
     }
 
-    fn set_pins(models: *Models, pins: native_module.PinStore) void {
+    fn set_pins(models: *Models, pins: Native.PinStore) void {
         models.pins = pins;
         if (models.native_ready) models.native.pins = pins;
     }
@@ -1565,7 +1572,7 @@ const Models = struct {
     }
 
     /// The native agent when it answers the turns; null: the fake agent does.
-    fn active(models: *Models) ?*native_module.Native {
+    fn active(models: *Models) ?*Native {
         if (!models.use_native) return null;
         return &models.native;
     }
@@ -1616,7 +1623,7 @@ const Models = struct {
         };
         const slot: u1 = if (models.native_ready) models.slot +% 1 else 0;
         models.descriptors[slot] = config.descriptor;
-        const credential: @FieldType(native_module.Config, "credential") = .{ .secret = config.secret };
+        const credential: @FieldType(Native.Config, "credential") = .{ .secret = config.secret };
         if (models.native_ready) {
             models.native.set_model(&models.descriptors[slot], credential, config.model);
         } else {
@@ -2184,7 +2191,7 @@ const PinKv = struct {
     db: sqlite.Db,
     clock: Clock,
 
-    fn store(kv: *PinKv) native_module.PinStore {
+    fn store(kv: *PinKv) Native.PinStore {
         return .{ .context = kv, .get_fn = get, .put_fn = put };
     }
 
@@ -2460,7 +2467,10 @@ test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, th
     try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
     // The thinking setting reaches the live agent.
     models.set_thinking(.high);
-    try testing.expectEqual(native_module.thinking_module.Level.high, models.native.thinking_level.load(.acquire));
+    try testing.expectEqual(
+        Native.thinking_module.Level.high,
+        models.native.thinking_level.load(.acquire),
+    );
 }
 
 test "runner process: the fold trigger: CTX_AT over the context setting; each settings change" {

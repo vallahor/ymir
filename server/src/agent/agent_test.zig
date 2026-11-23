@@ -19,7 +19,7 @@
 const std = @import("std");
 const metric = @import("../metric.zig");
 const testing = std.testing;
-const native_module = @import("agent.zig");
+const Native = @import("agent.zig");
 const seam = @import("../runner/agent.zig");
 const types = @import("../providers/types.zig");
 const fake = @import("../providers/fake.zig");
@@ -40,7 +40,6 @@ const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 
-const Native = native_module.Native;
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
 /// A fake provider on a free port and a native agent that calls it.
@@ -397,7 +396,7 @@ test "agent core: a result's details and nested call texts are masked, the detai
         .{ .name = "read", .args_json = "{}" },
         .{ .name = "edit", .args_json = "{}", .patch = "+key " ++ token ++ "\n" },
     };
-    const result = try native_module.mask_result(arena, .{
+    const result = try Native.mask_result(arena, .{
         .text = "out " ++ token,
         .details = "{\"tail\":\"x " ++ token ++ "\",\"exit\":0}",
         .nested = &nested,
@@ -425,12 +424,12 @@ test "agent core: a script's writes and edits are its x-ymir/nested JSON with th
             "{\"id\":\"c1/2\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{\"path\":\"a.txt\"},\"details\":{\"patch\":\"@@ -1,1 +1,1 @@\\n-b\\n+B\\n\"}}," ++
             "{\"id\":\"c1/3\",\"name\":\"write\",\"status\":\"error\",\"arguments\":{\"path\":\"c.txt\"}}" ++
             "],\"complete\":true,\"omitted\":0}",
-        try native_module.nested_patches(arena, "c1", &nested),
+        try Native.nested_patches(arena, "c1", &nested),
     );
     // No write or edit: no field.
-    try testing.expectEqualStrings("", try native_module.nested_patches(arena, "c1", nested[0..1]));
+    try testing.expectEqualStrings("", try Native.nested_patches(arena, "c1", nested[0..1]));
     // A patch the record dropped, and the calls past the byte limit, count as omitted.
-    const big = try arena.alloc(u8, native_module.NESTED_BYTES_MAX / 2);
+    const big = try arena.alloc(u8, Native.NESTED_BYTES_MAX / 2);
     @memset(big, 'x');
     const over = [_]tools_module.Nested{
         .{ .name = "write", .args_json = "{\"path\":\"a\"}", .number = 1, .patch_omitted = true },
@@ -438,8 +437,8 @@ test "agent core: a script's writes and edits are its x-ymir/nested JSON with th
         .{ .name = "write", .args_json = "{\"path\":\"c\"}", .number = 3, .patch = big },
         .{ .name = "edit", .args_json = "{\"path\":\"d\"}", .number = 4, .patch = "small" },
     };
-    const cut = try native_module.nested_patches(arena, "c1", &over);
-    try testing.expect(cut.len <= native_module.NESTED_BYTES_MAX);
+    const cut = try Native.nested_patches(arena, "c1", &over);
+    try testing.expect(cut.len <= Native.NESTED_BYTES_MAX);
     try testing.expect(std.mem.startsWith(u8, cut, "{\"calls\":[{\"id\":\"c1/2\","));
     try testing.expect(std.mem.endsWith(u8, cut, "\"}}],\"complete\":false,\"omitted\":3}"));
 }
@@ -1080,12 +1079,15 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
 test "agent core: tools mode all: every tool goes to the provider" {
     var t: TestTools = .{ .with_codemode = true };
     const offered = t.tools().schemas();
-    try testing.expectEqual(offered.len, native_module.schemas_for(offered, .all).len);
-    const alone = native_module.schemas_for(offered, .codemode);
+    try testing.expectEqual(offered.len, Native.schemas_for(offered, .all).len);
+    const alone = Native.schemas_for(offered, .codemode);
     try testing.expectEqual(@as(usize, 1), alone.len);
     try testing.expectEqualStrings("codemode", alone[0].name);
     // A set with no codemode goes out whole.
-    try testing.expectEqual(TestTools.SCHEMAS.len, native_module.schemas_for(&TestTools.SCHEMAS, .codemode).len);
+    try testing.expectEqual(
+        TestTools.SCHEMAS.len,
+        Native.schemas_for(&TestTools.SCHEMAS, .codemode).len,
+    );
 }
 
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
@@ -1504,11 +1506,16 @@ test "agent core: the pin record survives in the pin store" {
 }
 
 test "agent core: the tool payload stays under its ceilings" {
-    try testing.expectEqual(@as(usize, (4 + 20 + 61) / 4 + (4 + 12 + 17) / 4 + (4 + 12 + 17) / 4), native_module.tool_payload(&TestTools.SCHEMAS));
+    try testing.expectEqual(
+        @as(usize, (4 + 20 + 61) / 4 + (4 + 12 + 17) / 4 + (4 + 12 + 17) / 4),
+        Native.tool_payload(&TestTools.SCHEMAS),
+    );
     // The request sends the tool set as the pin holds it: today the native agent's catalog.
-    try testing.expect(native_module.tool_payload(tools_module.Tools.none.schemas()) <= native_module.TOOL_PAYLOAD_CEILING);
-    try testing.expect(native_module.tool_payload(&TestTools.SCHEMAS) <= native_module.TOOL_PAYLOAD_CEILING);
-    try testing.expect(native_module.TOOL_PAYLOAD_CEILING <= native_module.TOOL_PAYLOAD_DEFAULT_CEILING);
+    try testing.expect(
+        Native.tool_payload(tools_module.Tools.none.schemas()) <= Native.TOOL_PAYLOAD_CEILING,
+    );
+    try testing.expect(Native.tool_payload(&TestTools.SCHEMAS) <= Native.TOOL_PAYLOAD_CEILING);
+    try testing.expect(Native.TOOL_PAYLOAD_CEILING <= Native.TOOL_PAYLOAD_DEFAULT_CEILING);
 }
 
 test "agent core: metrics: fake prompt to first event and to completion" {

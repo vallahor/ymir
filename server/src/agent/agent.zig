@@ -15,6 +15,8 @@
 //! The pin keeps the bytes of the adopted prefix; text after the pin (the policy block and the
 //! notices in the messages) never enters it. See `prompt.zig`.
 
+const Native = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -36,7 +38,7 @@ const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
 pub const thinking_module = @import("thinking.zig");
 const policy_section = @import("../policy/section.zig");
-const tooling = @import("../codemode/tooling.zig");
+const tooling_module = @import("../codemode/tooling.zig");
 const transcript = @import("transcript.zig");
 const prices = @import("../spend/prices.zig");
 const payload_module = @import("payload.zig");
@@ -50,6 +52,115 @@ const telemetry = @import("../telemetry.zig");
 const Tools = tools_module.Tools;
 const Hooks = tools_module.Hooks;
 const CALLS_MAX = tools_module.CALLS_MAX;
+
+gpa: Allocator,
+io: std.Io,
+clock: Clock,
+config: Config,
+tools: Tools = .none,
+hooks: Hooks = .none,
+/// The notes after a batch that need the project, the lessons or the workers.
+notes: notes_module.Sources = .none,
+gate: seam.Gate = .none,
+wake: seam.Wake = .none,
+pins: PinStore = .none,
+/// Where the history's rows live between processes (session.db `agent_message`).
+log: transcript.Log = .none,
+
+client: std.http.Client,
+detached: std.Io.Group = .init,
+lookups: transport.Lookups = .{},
+history: History,
+/// The history came from the log, or there is no log to read.
+history_loaded: bool = false,
+/// The log's first row of each history message (`transcript.KEEP_NONE`: not stored).
+message_rows: std.ArrayList(i64) = .empty,
+/// The history messages whose rows are in the log, and the blocks of the last of them.
+saved_messages: u32 = 0,
+saved_blocks: u32 = 0,
+pin: ?prompt.Pin = null,
+pin_loaded: bool = false,
+/// A fold or a rewind changed the history since the last request.
+rewritten: bool = false,
+/// Why the last prefix was fresh; null: the pin went out as it was.
+pin_why: ?prompt.Why = null,
+last_request_ms: ?i64 = null,
+/// The newest log row that this process wrote (task thread), and the one of the last
+/// request: the capture an oracle seed names. Read from the runner's thread.
+last_row: i64 = 0,
+capture_row: std.atomic.Value(i64) = .init(0),
+/// The tokens of the last request and its answer.
+context_tokens: u64 = 0,
+keepwarm: Keepwarm = .{},
+guide: guide_module.Guide,
+effort: effort_escalate.State,
+/// The thinking level and the tools mode in force: a settings change sets them from the
+/// runner's thread; the next request reads them.
+thinking_level: std.atomic.Value(thinking_module.Level),
+tools_mode: std.atomic.Value(tools_module.Mode),
+/// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
+/// runner's thread; the next fold check reads it.
+fold_at: std.atomic.Value(u64),
+/// The tools mode of the last request's tool set (task thread): its answer's direct calls
+/// are refused in `codemode`.
+sent_tools_mode: tools_module.Mode = .all,
+/// The checkpoint and the rewind the last batch asked for (rewind.zig).
+rewind: rewind_module.State = .{},
+/// The previous request's one direct call, for the chain hint.
+chain: notes_module.Chain = .{},
+/// The policy block in force: `set_policy_block` changes it (under `mutex`). The caller
+/// keeps the text until the next change.
+policy_now: []const u8,
+/// The block that goes after the pin: the one in force when the pin adopted. A policy
+/// change keeps it, so the cached bytes stay; the model gets a notice instead.
+policy_sent: std.ArrayList(u8) = .empty,
+/// The block the model knows: the one sent with the pin, or the last notice's.
+policy_known: std.ArrayList(u8) = .empty,
+/// This process has set `policy_sent` once.
+policy_pinned: bool = false,
+/// The code tooling block: kept as the policy block is (under `mutex`).
+tooling: tooling_module.Block = .{},
+/// Gives the tooling block again at a request, at most every `tooling_module.RECHECK_NS`.
+tooling_source: ?tooling_module.Source = null,
+tooling_checked_ns: u64 = 0,
+/// The backlog block of a fold note; null: none.
+fold_block: ?fold.BlockSource = null,
+/// The last fold's id (0: none).
+fold_id: u64 = 0,
+folds: u32 = 0,
+/// The running turn's telemetry (task thread only).
+run_stats: telemetry.RunStats = .{},
+/// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
+emit_ns: std.atomic.Value(u64) = .init(0),
+/// The nested calls of each codemode result by call id (keys owned by `gpa`), at most
+/// fold.CALLS_KEPT_MAX: the fold's codemode digest reads them.
+script_calls: fold.Calls = .empty,
+
+// Shared with the task thread: under `mutex`.
+mutex: std.Io.Mutex = .init,
+queue: std.ArrayList(Item) = .empty,
+steers: std.ArrayList([]u8) = .empty,
+totals: seam.Stats = .{},
+/// The breakdown of the last request (`x-ymir/payload`); its texts live in `payload_arena`.
+payload: payload_module.Last = .{},
+payload_arena: std.heap.ArenaAllocator,
+waiting_approval: bool = false,
+/// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
+/// this call lets the turn go on.
+waiting_call: []u8 = &.{},
+// Owned by the runner's thread.
+current: ?Item = null,
+/// The runner's view: a turn runs until `done` or `failure` was pulled, or an abort.
+running: bool = false,
+task: Task = .none,
+thread: ?std.Thread = null,
+
+stop: std.atomic.Value(bool) = .init(false),
+/// A steer waits for the next request: a running script stops at its next call.
+steered: std.atomic.Value(bool) = .init(false),
+abort_call: transport.Abort = .{},
+answer_event: std.Io.Event = .unset,
+answer_allow: bool = false,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
@@ -258,8 +369,13 @@ pub fn nested_patches(
             omitted += 1;
             continue;
         }
-        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const parsed = std.json.parseFromSliceLeaky(NestedArguments, arena, call.args_json, options);
+        const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const parsed = std.json.parseFromSliceLeaky(
+            NestedArguments,
+            arena,
+            call.args_json,
+            parse_options,
+        );
         const arguments = parsed catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => NestedArguments{},
@@ -290,1521 +406,1688 @@ pub fn nested_patches(
     return std.fmt.allocPrint(arena, format, .{ records.items, complete, omitted });
 }
 
-pub const Native = struct {
-    gpa: Allocator,
-    io: std.Io,
-    clock: Clock,
-    config: Config,
-    tools: Tools = .none,
-    hooks: Hooks = .none,
-    /// The notes after a batch that need the project, the lessons or the workers.
-    notes: notes_module.Sources = .none,
-    gate: seam.Gate = .none,
-    wake: seam.Wake = .none,
-    pins: PinStore = .none,
-    /// Where the history's rows live between processes (session.db `agent_message`).
-    log: transcript.Log = .none,
-
-    client: std.http.Client,
-    detached: std.Io.Group = .init,
-    lookups: transport.Lookups = .{},
-    history: History,
-    /// The history came from the log, or there is no log to read.
-    history_loaded: bool = false,
-    /// The log's first row of each history message (`transcript.KEEP_NONE`: not stored).
-    message_rows: std.ArrayList(i64) = .empty,
-    /// The history messages whose rows are in the log, and the blocks of the last of them.
-    saved_messages: u32 = 0,
-    saved_blocks: u32 = 0,
-    pin: ?prompt.Pin = null,
-    pin_loaded: bool = false,
-    /// A fold or a rewind changed the history since the last request.
-    rewritten: bool = false,
-    /// Why the last prefix was fresh; null: the pin went out as it was.
-    pin_why: ?prompt.Why = null,
-    last_request_ms: ?i64 = null,
-    /// The newest log row that this process wrote (task thread), and the one of the last
-    /// request: the capture an oracle seed names. Read from the runner's thread.
-    last_row: i64 = 0,
-    capture_row: std.atomic.Value(i64) = .init(0),
-    /// The tokens of the last request and its answer.
-    context_tokens: u64 = 0,
-    keepwarm: Keepwarm = .{},
-    guide: guide_module.Guide,
-    effort: effort_escalate.State,
-    /// The thinking level and the tools mode in force: a settings change sets them from the
-    /// runner's thread; the next request reads them.
-    thinking_level: std.atomic.Value(thinking_module.Level),
-    tools_mode: std.atomic.Value(tools_module.Mode),
-    /// The fold trigger in force (`Config.fold_at`): a settings change sets it from the
-    /// runner's thread; the next fold check reads it.
-    fold_at: std.atomic.Value(u64),
-    /// The tools mode of the last request's tool set (task thread): its answer's direct calls
-    /// are refused in `codemode`.
-    sent_tools_mode: tools_module.Mode = .all,
-    /// The checkpoint and the rewind the last batch asked for (rewind.zig).
-    rewind: rewind_module.State = .{},
-    /// The previous request's one direct call, for the chain hint.
-    chain: notes_module.Chain = .{},
-    /// The policy block in force: `set_policy_block` changes it (under `mutex`). The caller
-    /// keeps the text until the next change.
-    policy_now: []const u8,
-    /// The block that goes after the pin: the one in force when the pin adopted. A policy
-    /// change keeps it, so the cached bytes stay; the model gets a notice instead.
-    policy_sent: std.ArrayList(u8) = .empty,
-    /// The block the model knows: the one sent with the pin, or the last notice's.
-    policy_known: std.ArrayList(u8) = .empty,
-    /// This process has set `policy_sent` once.
-    policy_pinned: bool = false,
-    /// The code tooling block: kept as the policy block is (under `mutex`).
-    tooling: tooling.Block = .{},
-    /// Gives the tooling block again at a request, at most every `tooling.RECHECK_NS`.
-    tooling_source: ?tooling.Source = null,
-    tooling_checked_ns: u64 = 0,
-    /// The backlog block of a fold note; null: none.
-    fold_block: ?fold.BlockSource = null,
-    /// The last fold's id (0: none).
-    fold_id: u64 = 0,
-    folds: u32 = 0,
-    /// The running turn's telemetry (task thread only).
-    run_stats: telemetry.RunStats = .{},
-    /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
-    emit_ns: std.atomic.Value(u64) = .init(0),
-    /// The nested calls of each codemode result by call id (keys owned by `gpa`), at most
-    /// fold.CALLS_KEPT_MAX: the fold's codemode digest reads them.
-    script_calls: fold.Calls = .empty,
-
-    // Shared with the task thread: under `mutex`.
-    mutex: std.Io.Mutex = .init,
-    queue: std.ArrayList(Item) = .empty,
-    steers: std.ArrayList([]u8) = .empty,
-    totals: seam.Stats = .{},
-    /// The breakdown of the last request (`x-ymir/payload`); its texts live in `payload_arena`.
-    payload: payload_module.Last = .{},
-    payload_arena: std.heap.ArenaAllocator,
-    waiting_approval: bool = false,
-    /// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
-    /// this call lets the turn go on.
-    waiting_call: []u8 = &.{},
-    // Owned by the runner's thread.
-    current: ?Item = null,
-    /// The runner's view: a turn runs until `done` or `failure` was pulled, or an abort.
-    running: bool = false,
-    task: Task = .none,
-    thread: ?std.Thread = null,
-
-    stop: std.atomic.Value(bool) = .init(false),
-    /// A steer waits for the next request: a running script stops at its next call.
-    steered: std.atomic.Value(bool) = .init(false),
-    abort_call: transport.Abort = .{},
-    answer_event: std.Io.Event = .unset,
-    answer_allow: bool = false,
-
-    pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
-        var native: Native = .{
-            .gpa = gpa,
-            .io = io,
-            .clock = clock,
-            .config = config,
-            .policy_now = config.policy_block,
-            .client = .{ .allocator = gpa, .io = io },
-            .history = .init(gpa),
-            .guide = .init(gpa),
-            .effort = .init(config.effort_escalate),
-            .thinking_level = .init(config.thinking),
-            .tools_mode = .init(config.tools_mode),
-            .fold_at = .init(config.fold_at),
-            .payload_arena = .init(gpa),
-        };
-        native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
-        native.guide.pieces = config.outcome;
-        native.totals.model = config.model;
-        native.totals.provider = config.descriptor.id;
-        native.totals.context_window = @intCast(config.window);
-        return native;
-    }
-
-    pub fn deinit(native: *Native) void {
-        _ = native.end_task();
-        native.detached.cancel(native.io);
-        native.client.deinit();
-        native.clear_queue();
-        native.queue.deinit(native.gpa);
-        native.clear_steers();
-        native.steers.deinit(native.gpa);
-        if (native.current) |*item| item.free(native.gpa);
-        if (native.pin) |*pin| pin.deinit();
-        native.guide.deinit();
-        native.rewind.deinit(native.gpa);
-        native.history.deinit();
-        var keys = native.script_calls.keyIterator();
-        while (keys.next()) |key| native.gpa.free(key.*);
-        native.script_calls.deinit(native.gpa);
-        native.message_rows.deinit(native.gpa);
-        native.policy_sent.deinit(native.gpa);
-        native.policy_known.deinit(native.gpa);
-        native.tooling.deinit(native.gpa);
-        native.payload_arena.deinit();
-        native.* = undefined;
-    }
-
-    pub fn agent(native: *Native) seam.Agent {
-        return .{ .context = native, .vtable = &vtable };
-    }
-
-    const vtable: seam.Agent.VTable = .{
-        .prompt = vt_prompt,
-        .steer = vt_steer,
-        .abort = vt_abort,
-        .next = vt_next,
-        .answer = vt_answer,
-        .stats = vt_stats,
-        .capture = vt_capture,
-        .payload = vt_payload,
-        .notice = vt_notice,
+pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
+    var native: Native = .{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock,
+        .config = config,
+        .policy_now = config.policy_block,
+        .client = .{ .allocator = gpa, .io = io },
+        .history = .init(gpa),
+        .guide = .init(gpa),
+        .effort = .init(config.effort_escalate),
+        .thinking_level = .init(config.thinking),
+        .tools_mode = .init(config.tools_mode),
+        .fold_at = .init(config.fold_at),
+        .payload_arena = .init(gpa),
     };
+    native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
+    native.guide.pieces = config.outcome;
+    native.totals.model = config.model;
+    native.totals.provider = config.descriptor.id;
+    native.totals.context_window = @intCast(config.window);
+    return native;
+}
 
-    fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        return from(context).notice(text);
-    }
+pub fn deinit(native: *Native) void {
+    _ = native.end_task();
+    native.detached.cancel(native.io);
+    native.client.deinit();
+    native.clear_queue();
+    native.queue.deinit(native.gpa);
+    native.clear_steers();
+    native.steers.deinit(native.gpa);
+    if (native.current) |*item| item.free(native.gpa);
+    if (native.pin) |*pin| pin.deinit();
+    native.guide.deinit();
+    native.rewind.deinit(native.gpa);
+    native.history.deinit();
+    var keys = native.script_calls.keyIterator();
+    while (keys.next()) |key| native.gpa.free(key.*);
+    native.script_calls.deinit(native.gpa);
+    native.message_rows.deinit(native.gpa);
+    native.policy_sent.deinit(native.gpa);
+    native.policy_known.deinit(native.gpa);
+    native.tooling.deinit(native.gpa);
+    native.payload_arena.deinit();
+    native.* = undefined;
+}
 
-    fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
-        const native = from(context);
-        native.lock();
-        defer native.unlock();
-        var out: Writer.Allocating = .init(arena);
-        payload_module.write(&out.writer, native.payload) catch return error.OutOfMemory;
-        return out.written();
-    }
+pub fn agent(native: *Native) seam.Agent {
+    return .{ .context = native, .vtable = &vtable };
+}
 
-    fn vt_capture(context: *anyopaque) i64 {
-        return from(context).capture_row.load(.acquire);
-    }
+const vtable: seam.Agent.VTable = .{
+    .prompt = vt_prompt,
+    .steer = vt_steer,
+    .abort = vt_abort,
+    .next = vt_next,
+    .answer = vt_answer,
+    .stats = vt_stats,
+    .capture = vt_capture,
+    .payload = vt_payload,
+    .notice = vt_notice,
+};
 
-    fn from(context: *anyopaque) *Native {
-        return @ptrCast(@alignCast(context));
-    }
+fn vt_notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    return from(context).notice(text);
+}
 
-    fn lock(native: *Native) void {
-        native.mutex.lockUncancelable(native.io);
-    }
+fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
+    const native = from(context);
+    native.lock();
+    defer native.unlock();
+    var out: Writer.Allocating = .init(arena);
+    payload_module.write(&out.writer, native.payload) catch return error.OutOfMemory;
+    return out.written();
+}
 
-    fn unlock(native: *Native) void {
-        native.mutex.unlock(native.io);
-    }
+fn vt_capture(context: *anyopaque) i64 {
+    return from(context).capture_row.load(.acquire);
+}
 
-    fn stopped(native: *const Native) bool {
-        return native.stop.load(.acquire);
-    }
+fn from(context: *anyopaque) *Native {
+    return @ptrCast(@alignCast(context));
+}
 
-    // The seam
+fn lock(native: *Native) void {
+    native.mutex.lockUncancelable(native.io);
+}
 
-    fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        const native = from(context);
-        assert(!native.running);
-        _ = native.end_task();
-        var bad_row: transcript.BadRow = undefined;
-        native.load_history(&bad_row) catch |err| {
-            var why_buffer: [160]u8 = undefined;
-            const why = switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.LogFailed => "the history could not be read from session.db",
-                error.TooLarge => "the history in session.db is too large to load",
-                error.BadRow => std.fmt.bufPrint(&why_buffer, "the history row {d} in session.db is not valid: {s}", .{ bad_row.n, bad_row.problem.describe() }) catch
-                    "the history in session.db has a row that is not valid",
-            };
-            native.running = true;
-            return native.push_text(.failure, why) catch error.OutOfMemory;
-        };
-        native.history.append_text(.user, text) catch |err| switch (err) {
+fn unlock(native: *Native) void {
+    native.mutex.unlock(native.io);
+}
+
+fn stopped(native: *const Native) bool {
+    return native.stop.load(.acquire);
+}
+
+// The seam
+
+fn vt_prompt(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    const native = from(context);
+    assert(!native.running);
+    _ = native.end_task();
+    var bad_row: transcript.BadRow = undefined;
+    native.load_history(&bad_row) catch |err| {
+        var why_buffer: [160]u8 = undefined;
+        const why = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.HistoryFull => {
-                native.running = true;
-                return native.push_text(.failure, "the history is full: fold or start a new session") catch error.OutOfMemory;
-            },
+            error.LogFailed => "the history could not be read from session.db",
+            error.TooLarge => "the history in session.db is too large to load",
+            error.BadRow => std.fmt.bufPrint(
+                &why_buffer,
+                "the history row {d} in session.db is not valid: {s}",
+                .{ bad_row.n, bad_row.problem.describe() },
+            ) catch
+                "the history in session.db has a row that is not valid",
         };
-        native.tools.request(text);
         native.running = true;
-        native.start_task(.turn) catch {
-            native.push_text(.failure, "the agent thread did not start") catch return error.OutOfMemory;
-        };
-    }
+        return native.push_text(.failure, why) catch error.OutOfMemory;
+    };
+    native.history.append_text(.user, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.HistoryFull => {
+            native.running = true;
+            return native.push_text(
+                .failure,
+                "the history is full: fold or start a new session",
+            ) catch error.OutOfMemory;
+        },
+    };
+    native.tools.request(text);
+    native.running = true;
+    native.start_task(.turn) catch {
+        native.push_text(.failure, "the agent thread did not start") catch return error.OutOfMemory;
+    };
+}
 
-    fn vt_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
-        const native = from(context);
-        assert(native.running);
-        try native.add_steer(text);
-        native.steered.store(true, .release);
-    }
+fn vt_steer(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
+    const native = from(context);
+    assert(native.running);
+    try native.add_steer(text);
+    native.steered.store(true, .release);
+}
 
-    fn vt_abort(context: *anyopaque) bool {
-        const native = from(context);
-        if (!native.running) return false;
-        _ = native.end_task();
-        native.clear_queue();
-        native.clear_steers();
-        // The runner already holds no output of this turn.
-        native.running = false;
-        return true;
-    }
+fn vt_abort(context: *anyopaque) bool {
+    const native = from(context);
+    if (!native.running) return false;
+    _ = native.end_task();
+    native.clear_queue();
+    native.clear_steers();
+    // The runner already holds no output of this turn.
+    native.running = false;
+    return true;
+}
 
-    fn vt_next(context: *anyopaque) ?seam.Output {
-        const native = from(context);
-        if (native.current) |*item| item.free(native.gpa);
-        native.current = null;
-        if (!native.running) return null;
-        native.lock();
-        if (native.queue.items.len == 0) {
-            native.unlock();
-            return .pending;
-        }
-        native.current = native.queue.orderedRemove(0);
+fn vt_next(context: *anyopaque) ?seam.Output {
+    const native = from(context);
+    if (native.current) |*item| item.free(native.gpa);
+    native.current = null;
+    if (!native.running) return null;
+    native.lock();
+    if (native.queue.items.len == 0) {
         native.unlock();
-        const kind = native.current.?.kind;
-        // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
-        // model change or ping stops it after its current step and joins it, so the turn's end
-        // does not wait for it.
-        if (kind == .done or kind == .failure) native.running = false;
-        return native.current.?.output();
+        return .pending;
     }
+    native.current = native.queue.orderedRemove(0);
+    native.unlock();
+    const kind = native.current.?.kind;
+    // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
+    // model change or ping stops it after its current step and joins it, so the turn's end
+    // does not wait for it.
+    if (kind == .done or kind == .failure) native.running = false;
+    return native.current.?.output();
+}
 
-    fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        const native = from(context);
-        native.lock();
-        const waits = native.waiting_approval and std.mem.eql(u8, native.waiting_call, call_id);
-        if (waits) native.answer_allow = allow;
-        native.unlock();
-        // An answer to another call (a stale or a wrong one) changes nothing.
-        if (waits) native.answer_event.set(native.io);
+fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+    const native = from(context);
+    native.lock();
+    const waits = native.waiting_approval and std.mem.eql(u8, native.waiting_call, call_id);
+    if (waits) native.answer_allow = allow;
+    native.unlock();
+    // An answer to another call (a stale or a wrong one) changes nothing.
+    if (waits) native.answer_event.set(native.io);
+}
+
+fn vt_stats(context: *anyopaque) seam.Stats {
+    const native = from(context);
+    native.lock();
+    defer native.unlock();
+    var stats = native.totals;
+    stats.streaming = native.running;
+    return stats;
+}
+
+/// Stops the running task and waits for its thread; the turn stays open for the runner's
+/// abort. After this, the agent's thread calls no wake.
+pub fn halt(native: *Native) void {
+    _ = native.end_task();
+    native.wake = .none;
+}
+
+/// The model of the next request; the history stays. A keepwarm ping that runs ends first.
+/// `descriptor` and `model` must live until the next change.
+pub fn set_model(
+    native: *Native,
+    descriptor: *const Descriptor,
+    credential: adapter.Credential,
+    model: []const u8,
+) void {
+    assert(!native.running);
+    _ = native.end_task();
+    native.config.descriptor = descriptor;
+    native.config.credential = credential;
+    native.config.model = model;
+    native.keepwarm.enabled = native.config.keepwarm and descriptor.flags.keepwarm;
+    native.lock();
+    defer native.unlock();
+    native.totals.model = model;
+    native.totals.provider = descriptor.id;
+}
+
+/// The policy block in force from now on. The next request sends one `[ymir policy]`
+/// notice when the model does not know it; the block after the pin changes only when the
+/// pin adopts a fresh prefix (a fold, a rewind, a model change, a cold cache). `text` must
+/// live until the next call.
+pub fn set_policy_block(native: *Native, text: []const u8) void {
+    native.lock();
+    defer native.unlock();
+    native.policy_now = text;
+}
+
+/// The `effort_escalate` setting in force from now on (any thread).
+pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
+    native.effort.set_mode(mode);
+}
+
+/// The `thinking` setting in force from the next request (any thread).
+pub fn set_thinking(native: *Native, level: thinking_module.Level) void {
+    native.thinking_level.store(level, .release);
+}
+
+/// The fold trigger in force from the next fold check (any thread); 0: the default.
+pub fn set_fold_at(native: *Native, at: u64) void {
+    native.fold_at.store(at, .release);
+}
+
+/// The tools mode in force from the next request (any thread). A change sends a fresh
+/// prefix: the pin's tools differ.
+pub fn set_tools_mode(native: *Native, mode: tools_module.Mode) void {
+    native.tools_mode.store(mode, .release);
+}
+
+fn policy_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
+    native.lock();
+    defer native.unlock();
+    return arena.dupe(u8, native.policy_now);
+}
+
+/// A policy block the model does not know yet goes into the history as one notice, and to
+/// the runner, which stores it as a session item.
+fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
+    const now = try native.policy_current(arena);
+    const change = try policy_section.change_notice(
+        arena,
+        native.policy_known.items,
+        now,
+    ) orelse return;
+    native.policy_known.clearRetainingCapacity();
+    try native.policy_known.appendSlice(native.gpa, now);
+    try native.save(false);
+    try native.append_user_text(change);
+    // The stored notice comes back with the history; a reopened agent knows the block in
+    // force from its first request, so the notice is never sent twice.
+    try native.save(true);
+    try native.push_text(.notice, change);
+}
+
+/// The code tooling block in force from now on (codemode/tooling.zig). The next request
+/// sends one `[ymir tooling]` notice when the model does not know it.
+pub fn set_tooling_block(native: *Native, text: []const u8) error{OutOfMemory}!void {
+    native.lock();
+    defer native.unlock();
+    try native.tooling.set(native.gpa, text);
+}
+
+/// The per-session parts of the system text from now on: the user trusted the working
+/// tree, so its instruction files join. The next request sends the new tail. The slices
+/// must live as long as the agent.
+pub fn set_parts(native: *Native, parts: prompt.Parts) void {
+    native.lock();
+    defer native.unlock();
+    native.config.parts = parts;
+}
+
+/// The source of the tooling recheck; the block set now counts as checked now.
+pub fn set_tooling_source(native: *Native, source: tooling_module.Source) void {
+    native.tooling_source = source;
+    native.tooling_checked_ns = native.clock.monotonic_ns();
+}
+
+/// Checks the code tooling again when `tooling_module.RECHECK_NS` passed since the last check.
+fn tooling_recheck(native: *Native, arena: Allocator) error{OutOfMemory}!void {
+    const source = native.tooling_source orelse return;
+    const now = native.clock.monotonic_ns();
+    if (now -| native.tooling_checked_ns < tooling_module.RECHECK_NS) return;
+    native.tooling_checked_ns = now;
+    try native.set_tooling_block(try source.block(source.context, arena));
+}
+
+/// A tooling block the model does not know yet: one notice, stored as the policy's is. The
+/// notice names the codemode lines that the pinned codemode description lacks.
+fn tooling_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) TurnError!void {
+    var sent: []const u8 = "";
+    for (pin.tools) |tool| {
+        if (std.mem.eql(u8, tool.name, "codemode")) sent = tool.description;
     }
-
-    fn vt_stats(context: *anyopaque) seam.Stats {
-        const native = from(context);
+    const change = change: {
         native.lock();
         defer native.unlock();
-        var stats = native.totals;
-        stats.streaming = native.running;
-        return stats;
-    }
+        break :change try native.tooling.notice(arena, native.gpa, sent);
+    } orelse return;
+    try native.save(false);
+    try native.append_user_text(change);
+    try native.save(true);
+    try native.push_text(.notice, change);
+}
 
-    /// Stops the running task and waits for its thread; the turn stays open for the runner's
-    /// abort. After this, the agent's thread calls no wake.
-    pub fn halt(native: *Native) void {
-        _ = native.end_task();
-        native.wake = .none;
-    }
+// The log
 
-    /// The model of the next request; the history stays. A keepwarm ping that runs ends first.
-    /// `descriptor` and `model` must live until the next change.
-    pub fn set_model(native: *Native, descriptor: *const Descriptor, credential: adapter.Credential, model: []const u8) void {
-        assert(!native.running);
-        _ = native.end_task();
-        native.config.descriptor = descriptor;
-        native.config.credential = credential;
-        native.config.model = model;
-        native.keepwarm.enabled = native.config.keepwarm and descriptor.flags.keepwarm;
-        native.lock();
-        defer native.unlock();
-        native.totals.model = model;
-        native.totals.provider = descriptor.id;
-    }
+const HistoryError = error{ OutOfMemory, LogFailed, TooLarge, BadRow };
 
-    /// The policy block in force from now on. The next request sends one `[ymir policy]`
-    /// notice when the model does not know it; the block after the pin changes only when the
-    /// pin adopts a fresh prefix (a fold, a rewind, a model change, a cold cache). `text` must
-    /// live until the next call.
-    pub fn set_policy_block(native: *Native, text: []const u8) void {
-        native.lock();
-        defer native.unlock();
-        native.policy_now = text;
-    }
-
-    /// The `effort_escalate` setting in force from now on (any thread).
-    pub fn set_effort_escalate(native: *Native, mode: effort_escalate.Mode) void {
-        native.effort.set_mode(mode);
-    }
-
-    /// The `thinking` setting in force from the next request (any thread).
-    pub fn set_thinking(native: *Native, level: thinking_module.Level) void {
-        native.thinking_level.store(level, .release);
-    }
-
-    /// The fold trigger in force from the next fold check (any thread); 0: the default.
-    pub fn set_fold_at(native: *Native, at: u64) void {
-        native.fold_at.store(at, .release);
-    }
-
-    /// The tools mode in force from the next request (any thread). A change sends a fresh
-    /// prefix: the pin's tools differ.
-    pub fn set_tools_mode(native: *Native, mode: tools_module.Mode) void {
-        native.tools_mode.store(mode, .release);
-    }
-
-    fn policy_current(native: *Native, arena: Allocator) error{OutOfMemory}![]const u8 {
-        native.lock();
-        defer native.unlock();
-        return arena.dupe(u8, native.policy_now);
-    }
-
-    /// A policy block the model does not know yet goes into the history as one notice, and to
-    /// the runner, which stores it as a session item.
-    fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
-        const now = try native.policy_current(arena);
-        const change = try policy_section.change_notice(arena, native.policy_known.items, now) orelse return;
-        native.policy_known.clearRetainingCapacity();
-        try native.policy_known.appendSlice(native.gpa, now);
-        try native.save(false);
-        try native.append_user_text(change);
-        // The stored notice comes back with the history; a reopened agent knows the block in
-        // force from its first request, so the notice is never sent twice.
-        try native.save(true);
-        try native.push_text(.notice, change);
-    }
-
-    /// The code tooling block in force from now on (codemode/tooling.zig). The next request
-    /// sends one `[ymir tooling]` notice when the model does not know it.
-    pub fn set_tooling_block(native: *Native, text: []const u8) error{OutOfMemory}!void {
-        native.lock();
-        defer native.unlock();
-        try native.tooling.set(native.gpa, text);
-    }
-
-    /// The per-session parts of the system text from now on: the user trusted the working
-    /// tree, so its instruction files join. The next request sends the new tail. The slices
-    /// must live as long as the agent.
-    pub fn set_parts(native: *Native, parts: prompt.Parts) void {
-        native.lock();
-        defer native.unlock();
-        native.config.parts = parts;
-    }
-
-    /// The source of the tooling recheck; the block set now counts as checked now.
-    pub fn set_tooling_source(native: *Native, source: tooling.Source) void {
-        native.tooling_source = source;
-        native.tooling_checked_ns = native.clock.monotonic_ns();
-    }
-
-    /// Checks the code tooling again when `tooling.RECHECK_NS` passed since the last check.
-    fn tooling_recheck(native: *Native, arena: Allocator) error{OutOfMemory}!void {
-        const source = native.tooling_source orelse return;
-        const now = native.clock.monotonic_ns();
-        if (now -| native.tooling_checked_ns < tooling.RECHECK_NS) return;
-        native.tooling_checked_ns = now;
-        try native.set_tooling_block(try source.block(source.context, arena));
-    }
-
-    /// A tooling block the model does not know yet: one notice, stored as the policy's is. The
-    /// notice names the codemode lines that the pinned codemode description lacks.
-    fn tooling_notice(native: *Native, arena: Allocator, pin: *const prompt.Pin) TurnError!void {
-        var sent: []const u8 = "";
-        for (pin.tools) |tool| {
-            if (std.mem.eql(u8, tool.name, "codemode")) sent = tool.description;
-        }
-        const change = change: {
-            native.lock();
-            defer native.unlock();
-            break :change try native.tooling.notice(arena, native.gpa, sent);
-        } orelse return;
-        try native.save(false);
-        try native.append_user_text(change);
-        try native.save(true);
-        try native.push_text(.notice, change);
-    }
-
-    // The log
-
-    const HistoryError = error{ OutOfMemory, LogFailed, TooLarge, BadRow };
-
-    /// Reads the history from the log before the first request. A refusal leaves the history
-    /// empty; the next prompt tries again. `error.BadRow` leaves the row in `bad_row`.
-    fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void {
-        if (native.history_loaded) return;
-        const newest = native.log.newest_fn orelse {
-            native.history_loaded = true;
-            return;
-        };
-        // A history made before the log was set stays as it is.
-        if (native.history.items().len > 0) {
-            native.history_loaded = true;
-            return;
-        }
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        var loader: transcript.Loader = .{ .arena = arena_state.allocator() };
-        try newest(native.log.context, loader.visit());
-        if (loader.failure) |failure| switch (failure) {
-            .out_of_memory => return error.OutOfMemory,
-            .too_large => return error.TooLarge,
-            .bad_row => |bad| {
-                if (bad_row) |out| out.* = bad;
-                return error.BadRow;
-            },
-        };
-        const loaded = try loader.finish();
-        if (loaded.messages.len > History.MESSAGES_MAX) return error.TooLarge;
-        errdefer {
-            native.history.deinit();
-            native.history = .init(native.gpa);
-            native.message_rows.clearRetainingCapacity();
-        }
-        try native.message_rows.appendSlice(native.gpa, loaded.firsts);
-        for (loaded.messages) |message| native.history.append(message) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.HistoryFull => unreachable,
-        };
-        errdefer comptime unreachable;
-        const messages = native.history.items();
-        native.saved_messages = @intCast(messages.len);
-        native.saved_blocks = if (messages.len > 0) @intCast(messages[messages.len - 1].blocks.len) else 0;
+/// Reads the history from the log before the first request. A refusal leaves the history
+/// empty; the next prompt tries again. `error.BadRow` leaves the row in `bad_row`.
+fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void {
+    if (native.history_loaded) return;
+    const newest = native.log.newest_fn orelse {
         native.history_loaded = true;
+        return;
+    };
+    // A history made before the log was set stays as it is.
+    if (native.history.items().len > 0) {
+        native.history_loaded = true;
+        return;
     }
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    var loader: transcript.Loader = .{ .arena = arena_state.allocator() };
+    try newest(native.log.context, loader.visit());
+    if (loader.failure) |failure| switch (failure) {
+        .out_of_memory => return error.OutOfMemory,
+        .too_large => return error.TooLarge,
+        .bad_row => |bad| {
+            if (bad_row) |out| out.* = bad;
+            return error.BadRow;
+        },
+    };
+    const loaded = try loader.finish();
+    if (loaded.messages.len > History.MESSAGES_MAX) return error.TooLarge;
+    errdefer {
+        native.history.deinit();
+        native.history = .init(native.gpa);
+        native.message_rows.clearRetainingCapacity();
+    }
+    try native.message_rows.appendSlice(native.gpa, loaded.firsts);
+    for (loaded.messages) |message| native.history.append(message) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.HistoryFull => unreachable,
+    };
+    errdefer comptime unreachable;
+    const messages = native.history.items();
+    native.saved_messages = @intCast(messages.len);
+    native.saved_blocks = if (messages.len > 0) @intCast(
+        messages[messages.len - 1].blocks.len,
+    ) else 0;
+    native.history_loaded = true;
+}
 
-    /// Writes the rows of the history that the log does not hold yet. Best effort: a row the
-    /// log did not store is missing in the next process. `is_notice`: the rows are ymir's notice.
-    fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
-        const append = native.log.append_fn orelse return;
-        const messages = native.history.items();
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const at_ms = native.clock.wall_ms();
-        if (native.saved_messages > 0) {
-            // Texts added to the last saved message (a steer, a notice after the results).
-            const index = native.saved_messages - 1;
-            const message = messages[index];
-            if (message.blocks.len > native.saved_blocks) {
-                assert(message.role == .user);
-                const rest: types.Message = .{ .role = .user, .blocks = message.blocks[native.saved_blocks..] };
-                const rows = try transcript.rows_of(arena, rest, calls_before(messages, index), .{ .notice = is_notice }, at_ms);
-                for (rows) |row| native.note_row(append(native.log.context, at_ms, row, 0));
-                native.saved_blocks = @intCast(message.blocks.len);
-            }
-        }
-        try native.message_rows.ensureTotalCapacity(native.gpa, messages.len);
-        var index: usize = native.saved_messages;
-        while (index < messages.len) : (index += 1) {
-            const message = messages[index];
-            const apart = message.role == .user and index > 0 and messages[index - 1].role == .user;
-            const window: u64 = if (message.role == .assistant) native.config.window else 0;
-            const rows = try transcript.rows_of(arena, message, calls_before(messages, index), .{ .apart = apart, .notice = is_notice }, at_ms);
-            var first: i64 = transcript.KEEP_NONE;
-            for (rows, 0..) |row, k| {
-                const n = append(native.log.context, at_ms, row, window);
-                native.note_row(n);
-                if (k == 0) first = n orelse transcript.KEEP_NONE;
-            }
-            native.message_rows.appendAssumeCapacity(first);
-            native.saved_messages = @intCast(index + 1);
+/// Writes the rows of the history that the log does not hold yet. Best effort: a row the
+/// log did not store is missing in the next process. `is_notice`: the rows are ymir's notice.
+fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
+    const append = native.log.append_fn orelse return;
+    const messages = native.history.items();
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const at_ms = native.clock.wall_ms();
+    if (native.saved_messages > 0) {
+        // Texts added to the last saved message (a steer, a notice after the results).
+        const index = native.saved_messages - 1;
+        const message = messages[index];
+        if (message.blocks.len > native.saved_blocks) {
+            assert(message.role == .user);
+            const rest: types.Message = .{
+                .role = .user,
+                .blocks = message.blocks[native.saved_blocks..],
+            };
+            const rows = try transcript.rows_of(arena, rest, calls_before(messages, index), .{
+                .notice = is_notice,
+            }, at_ms);
+            for (rows) |row| native.note_row(append(native.log.context, at_ms, row, 0));
             native.saved_blocks = @intCast(message.blocks.len);
         }
     }
-
-    /// Writes the fold's note row after `history.fold(note, keep)`: the history after it is
-    /// the note and the rows of the kept messages.
-    fn save_fold(native: *Native, keep: usize) error{OutOfMemory}!void {
-        const append = native.log.append_fn orelse return;
-        const messages = native.history.items();
-        const rows = native.message_rows.items;
-        // `save` ran before the fold: each message before it has its row.
-        assert(rows.len >= keep);
-        assert(messages.len == rows.len - keep + 1);
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const at_ms = native.clock.wall_ms();
-        const keep_row = if (keep < rows.len) rows[keep] else transcript.KEEP_NONE;
-        const note_rows = try transcript.rows_of(arena_state.allocator(), messages[0], null, .{ .fold_keep = keep_row }, at_ms);
-        assert(note_rows.len == 1);
-        const stored = append(native.log.context, at_ms, note_rows[0], 0);
-        native.note_row(stored);
-        const n = stored orelse transcript.KEEP_NONE;
-        std.mem.copyForwards(i64, rows[1..], rows[keep..]);
-        rows[0] = n;
-        native.message_rows.shrinkRetainingCapacity(messages.len);
-        native.saved_messages = @intCast(messages.len);
-        native.saved_blocks = @intCast(messages[messages.len - 1].blocks.len);
-    }
-
-    fn note_row(native: *Native, stored: ?i64) void {
-        if (stored) |n| native.last_row = @max(native.last_row, n);
-    }
-
-    fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
-        if (index == 0 or messages[index - 1].role != .assistant) return null;
-        return messages[index - 1];
-    }
-
-    /// A mid-session change for the model (a setting, a policy change): it goes into the next
-    /// request as a text after the pin, never into the cached head.
-    pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {
-        try native.add_steer(text);
-    }
-
-    fn add_steer(native: *Native, text: []const u8) error{OutOfMemory}!void {
-        const copy = try native.gpa.dupe(u8, text);
-        errdefer native.gpa.free(copy);
-        native.lock();
-        defer native.unlock();
-        if (native.steers.items.len >= STEERS_MAX) {
-            native.gpa.free(copy);
-            return;
+    try native.message_rows.ensureTotalCapacity(native.gpa, messages.len);
+    var index: usize = native.saved_messages;
+    while (index < messages.len) : (index += 1) {
+        const message = messages[index];
+        const apart = message.role == .user and index > 0 and messages[index - 1].role == .user;
+        const window: u64 = if (message.role == .assistant) native.config.window else 0;
+        const rows = try transcript.rows_of(arena, message, calls_before(
+            messages,
+            index,
+        ), .{ .apart = apart, .notice = is_notice }, at_ms);
+        var first: i64 = transcript.KEEP_NONE;
+        for (rows, 0..) |row, k| {
+            const n = append(native.log.context, at_ms, row, window);
+            native.note_row(n);
+            if (k == 0) first = n orelse transcript.KEEP_NONE;
         }
-        try native.steers.append(native.gpa, copy);
+        native.message_rows.appendAssumeCapacity(first);
+        native.saved_messages = @intCast(index + 1);
+        native.saved_blocks = @intCast(message.blocks.len);
     }
+}
 
-    fn clear_steers(native: *Native) void {
-        for (native.steers.items) |text| native.gpa.free(text);
-        native.steers.clearRetainingCapacity();
-        native.steered.store(false, .release);
+/// Writes the fold's note row after `history.fold(note, keep)`: the history after it is
+/// the note and the rows of the kept messages.
+fn save_fold(native: *Native, keep: usize) error{OutOfMemory}!void {
+    const append = native.log.append_fn orelse return;
+    const messages = native.history.items();
+    const rows = native.message_rows.items;
+    // `save` ran before the fold: each message before it has its row.
+    assert(rows.len >= keep);
+    assert(messages.len == rows.len - keep + 1);
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const at_ms = native.clock.wall_ms();
+    const keep_row = if (keep < rows.len) rows[keep] else transcript.KEEP_NONE;
+    const note_rows = try transcript.rows_of(arena_state.allocator(), messages[0], null, .{
+        .fold_keep = keep_row,
+    }, at_ms);
+    assert(note_rows.len == 1);
+    const stored = append(native.log.context, at_ms, note_rows[0], 0);
+    native.note_row(stored);
+    const n = stored orelse transcript.KEEP_NONE;
+    std.mem.copyForwards(i64, rows[1..], rows[keep..]);
+    rows[0] = n;
+    native.message_rows.shrinkRetainingCapacity(messages.len);
+    native.saved_messages = @intCast(messages.len);
+    native.saved_blocks = @intCast(messages[messages.len - 1].blocks.len);
+}
+
+fn note_row(native: *Native, stored: ?i64) void {
+    if (stored) |n| native.last_row = @max(native.last_row, n);
+}
+
+fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
+    if (index == 0 or messages[index - 1].role != .assistant) return null;
+    return messages[index - 1];
+}
+
+/// A mid-session change for the model (a setting, a policy change): it goes into the next
+/// request as a text after the pin, never into the cached head.
+pub fn notice(native: *Native, text: []const u8) error{OutOfMemory}!void {
+    try native.add_steer(text);
+}
+
+fn add_steer(native: *Native, text: []const u8) error{OutOfMemory}!void {
+    const copy = try native.gpa.dupe(u8, text);
+    errdefer native.gpa.free(copy);
+    native.lock();
+    defer native.unlock();
+    if (native.steers.items.len >= STEERS_MAX) {
+        native.gpa.free(copy);
+        return;
     }
+    try native.steers.append(native.gpa, copy);
+}
 
-    fn clear_queue(native: *Native) void {
-        for (native.queue.items) |*item| item.free(native.gpa);
-        native.queue.clearRetainingCapacity();
-    }
+fn clear_steers(native: *Native) void {
+    for (native.steers.items) |text| native.gpa.free(text);
+    native.steers.clearRetainingCapacity();
+    native.steered.store(false, .release);
+}
 
-    // The task thread
+fn clear_queue(native: *Native) void {
+    for (native.queue.items) |*item| item.free(native.gpa);
+    native.queue.clearRetainingCapacity();
+}
 
-    fn start_task(native: *Native, task: Task) std.Thread.SpawnError!void {
-        assert(native.thread == null);
-        native.stop.store(false, .release);
-        native.abort_call = .{};
-        native.answer_event.reset();
-        native.task = task;
-        native.thread = std.Thread.spawn(.{}, run_task, .{native}) catch |err| {
-            native.task = .none;
-            return err;
-        };
-    }
+// The task thread
 
-    /// Stops the running task, if any, and waits for its thread. Returns the task it was.
-    fn end_task(native: *Native) Task {
-        const thread = native.thread orelse return .none;
-        native.stop.store(true, .release);
-        native.abort_call.set(native.io);
-        native.answer_event.set(native.io);
-        thread.join();
-        native.thread = null;
-        const task = native.task;
+fn start_task(native: *Native, task: Task) std.Thread.SpawnError!void {
+    assert(native.thread == null);
+    native.stop.store(false, .release);
+    native.abort_call = .{};
+    native.answer_event.reset();
+    native.task = task;
+    native.thread = std.Thread.spawn(.{}, run_task, .{native}) catch |err| {
         native.task = .none;
-        native.lock();
-        native.waiting_approval = false;
-        native.unlock();
-        return task;
-    }
+        return err;
+    };
+}
 
-    fn run_task(native: *Native) void {
-        switch (native.task) {
-            .none => unreachable,
-            .ping => native.ping(),
-            .turn => {
-                native.run_stats = .start(native.clock.monotonic_ns());
-                const turned = native.turn();
-                // The rows of the answer and of a cancel's results; on no memory they go with
-                // the next save.
-                native.save(false) catch |err| switch (err) {
-                    error.OutOfMemory => {},
-                };
-                // Before the turn's end goes out: a reader of the end finds the line.
-                telemetry.append_run(native.io, native.config.run_stats, &native.run_stats, native.telemetry_meta(), native.clock.monotonic_ns());
-                turned catch |err| {
-                    if (!native.stopped()) native.push_text(.failure, switch (err) {
-                        error.OutOfMemory => "the agent ran out of memory",
-                        error.HistoryFull => "the history is full: fold or start a new session",
-                        error.QueueFull => "the agent's output queue is full",
-                    }) catch |push_err| switch (push_err) {
-                        error.OutOfMemory, error.QueueFull => std.log.warn("agent: the turn failure was not queued: {t}", .{push_err}),
-                    };
-                    native.wake.call();
-                    return;
-                };
-                native.hooks.vtable.turn_end(native.hooks.context);
-                if (!native.stopped()) native.push(.{ .kind = .done }) catch |err| switch (err) {
-                    error.OutOfMemory, error.QueueFull => std.log.warn("agent: the turn end was not queued: {t}", .{err}),
+/// Stops the running task, if any, and waits for its thread. Returns the task it was.
+fn end_task(native: *Native) Task {
+    const thread = native.thread orelse return .none;
+    native.stop.store(true, .release);
+    native.abort_call.set(native.io);
+    native.answer_event.set(native.io);
+    thread.join();
+    native.thread = null;
+    const task = native.task;
+    native.task = .none;
+    native.lock();
+    native.waiting_approval = false;
+    native.unlock();
+    return task;
+}
+
+fn run_task(native: *Native) void {
+    switch (native.task) {
+        .none => unreachable,
+        .ping => native.ping(),
+        .turn => {
+            native.run_stats = .start(native.clock.monotonic_ns());
+            const turned = native.turn();
+            // The rows of the answer and of a cancel's results; on no memory they go with
+            // the next save.
+            native.save(false) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
+            // Before the turn's end goes out: a reader of the end finds the line.
+            telemetry.append_run(
+                native.io,
+                native.config.run_stats,
+                &native.run_stats,
+                native.telemetry_meta(),
+                native.clock.monotonic_ns(),
+            );
+            turned catch |err| {
+                if (!native.stopped()) native.push_text(.failure, switch (err) {
+                    error.OutOfMemory => "the agent ran out of memory",
+                    error.HistoryFull => "the history is full: fold or start a new session",
+                    error.QueueFull => "the agent's output queue is full",
+                }) catch |push_err| switch (push_err) {
+                    error.OutOfMemory, error.QueueFull => std.log.warn(
+                        "agent: the turn failure was not queued: {t}",
+                        .{push_err},
+                    ),
                 };
                 native.wake.call();
-                if (!native.stopped()) native.hooks.vtable.idle(native.hooks.context, &native.stop);
-            },
-        }
-    }
-
-    const TurnError = error{ OutOfMemory, HistoryFull, QueueFull };
-
-    fn turn(native: *Native) TurnError!void {
-        var step: u32 = 0;
-        while (step < STEPS_MAX) : (step += 1) {
-            if (native.stopped()) return;
-            try native.take_steers();
-            try native.fold_if_due();
-            if (native.stopped()) return;
-            const calls = try native.request() orelse return;
-            if (native.stopped()) return native.close_calls();
-            if (calls == 0) {
-                native.lock();
-                const more = native.steers.items.len > 0;
-                native.unlock();
-                if (more) continue;
                 return;
-            }
-            const batch_ns = native.clock.monotonic_ns();
-            try native.run_batch();
-            native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
-        }
-        try native.push_text(.failure, "the turn reached its step limit");
+            };
+            native.hooks.vtable.turn_end(native.hooks.context);
+            if (!native.stopped()) native.push(.{ .kind = .done }) catch |err| switch (err) {
+                error.OutOfMemory, error.QueueFull => std.log.warn(
+                    "agent: the turn end was not queued: {t}",
+                    .{err},
+                ),
+            };
+            native.wake.call();
+            if (!native.stopped()) native.hooks.vtable.idle(native.hooks.context, &native.stop);
+        },
     }
+}
 
-    /// Steers and notices go into the history before the next request: one more text in the
-    /// last user message, or a new user message after an answer.
-    fn take_steers(native: *Native) TurnError!void {
-        native.lock();
-        defer native.unlock();
-        for (native.steers.items) |text| try native.append_user_text(text);
-        native.clear_steers();
-    }
+const TurnError = error{ OutOfMemory, HistoryFull, QueueFull };
 
-    /// One more text in the last user message, or a new user message after an answer.
-    fn append_user_text(native: *Native, text: []const u8) TurnError!void {
-        const messages = native.history.items();
-        if (messages.len > 0 and messages[messages.len - 1].role == .user) {
-            try native.history.add_to_last(text);
-        } else {
-            try native.history.append_text(.user, text);
-        }
-    }
-
-    /// Every call of the last answer gets a result (a cancel between the answer and its calls).
-    fn close_calls(native: *Native) TurnError!void {
-        try native.history.close_open_calls();
-    }
-
-    // Requests
-
-    /// The system tail after the pin: the pinned tail, then the policy and tooling blocks of
-    /// the pin.
-    fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{OutOfMemory}!types.System {
-        if (native.policy_sent.items.len == 0 and native.tooling.sent.items.len == 0) return .{ .head = pin.head, .tail = pin.tail };
-        return .{ .head = pin.head, .tail = try std.mem.concat(arena, u8, &.{ pin.tail, native.policy_sent.items, native.tooling.sent.items }) };
-    }
-
-    fn pin_key(native: *const Native, buffer: []u8) []const u8 {
-        return std.fmt.bufPrint(buffer, "prefix_pin:{s}", .{native.config.session}) catch "prefix_pin:";
-    }
-
-    /// The prefix this request sends: the pin, or a fresh prefix the pin adopts.
-    fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pin {
-        var key_buffer: [160]u8 = undefined;
-        const key = native.pin_key(&key_buffer);
-        if (!native.pin_loaded) {
-            native.pin_loaded = true;
-            if (native.pins.get_fn) |get| {
-                if (get(native.pins.context, native.gpa, key)) |text| {
-                    defer native.gpa.free(text);
-                    native.pin = try prompt.Pin.of_record(native.gpa, text);
-                }
-            }
-        }
-        var tail: Writer.Allocating = .init(arena);
-        prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
-        // The tools give their descriptions of now: the preference and the tooling in force.
-        // Checkpoint and rewind go last: the agent runs them itself.
-        // In codemode the agent's own checkpoint and rewind stay: no script can call them.
-        const offered = native.tools.schemas();
-        const mode = native.tools_mode.load(.acquire);
-        const own = schemas_for(offered, mode);
-        // A set with no codemode goes out whole, and its direct calls run.
-        native.sent_tools_mode = if (own.len == 1 and std.mem.eql(u8, own[0].name, CODEMODE_NAME)) mode else .all;
-        const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, &rewind_module.SCHEMAS });
-        const fresh: prompt.Prefix = .{
-            .model = native.config.model,
-            .user = prompt.user_digest(native.config.parts),
-            .head = native.config.head,
-            .tail = tail.written(),
-            .tools = schemas,
-            .preferred = prompt.preferred_of(schemas),
-        };
-        const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
-        const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
-        native.pin_why = prompt.decide(held, fresh, .{ .rewritten = native.rewritten, .since_last_ms = since });
-        const adopts = native.pin_why != null;
-        if (adopts or !native.policy_pinned) {
-            // The fresh block goes out with a fresh prefix; the model knows it from then on.
-            const now = try native.policy_current(arena);
-            native.policy_sent.clearRetainingCapacity();
-            try native.policy_sent.appendSlice(native.gpa, now);
-            native.policy_known.clearRetainingCapacity();
-            try native.policy_known.appendSlice(native.gpa, now);
-            native.policy_pinned = true;
+fn turn(native: *Native) TurnError!void {
+    var step: u32 = 0;
+    while (step < STEPS_MAX) : (step += 1) {
+        if (native.stopped()) return;
+        try native.take_steers();
+        try native.fold_if_due();
+        if (native.stopped()) return;
+        const calls = try native.request() orelse return;
+        if (native.stopped()) return native.close_calls();
+        if (calls == 0) {
             native.lock();
-            defer native.unlock();
-            try native.tooling.adopt(native.gpa);
+            const more = native.steers.items.len > 0;
+            native.unlock();
+            if (more) continue;
+            return;
         }
-        if (adopts) {
-            const next = try prompt.Pin.of(native.gpa, fresh);
-            if (native.pin) |*pin| pin.deinit();
-            native.pin = next;
-            if (native.pins.put_fn) |put| {
-                var record: Writer.Allocating = .init(arena);
-                if (native.pin.?.write_record(&record.writer)) {
-                    put(native.pins.context, key, record.written());
-                } else |_| {}
+        const batch_ns = native.clock.monotonic_ns();
+        try native.run_batch();
+        native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
+    }
+    try native.push_text(.failure, "the turn reached its step limit");
+}
+
+/// Steers and notices go into the history before the next request: one more text in the
+/// last user message, or a new user message after an answer.
+fn take_steers(native: *Native) TurnError!void {
+    native.lock();
+    defer native.unlock();
+    for (native.steers.items) |text| try native.append_user_text(text);
+    native.clear_steers();
+}
+
+/// One more text in the last user message, or a new user message after an answer.
+fn append_user_text(native: *Native, text: []const u8) TurnError!void {
+    const messages = native.history.items();
+    if (messages.len > 0 and messages[messages.len - 1].role == .user) {
+        try native.history.add_to_last(text);
+    } else {
+        try native.history.append_text(.user, text);
+    }
+}
+
+/// Every call of the last answer gets a result (a cancel between the answer and its calls).
+fn close_calls(native: *Native) TurnError!void {
+    try native.history.close_open_calls();
+}
+
+// Requests
+
+/// The system tail after the pin: the pinned tail, then the policy and tooling blocks of
+/// the pin.
+fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
+    OutOfMemory,
+}!types.System {
+    if (native.policy_sent.items.len == 0 and native.tooling.sent.items.len == 0) return .{
+        .head = pin.head,
+        .tail = pin.tail,
+    };
+    return .{ .head = pin.head, .tail = try std.mem.concat(
+        arena,
+        u8,
+        &.{ pin.tail, native.policy_sent.items, native.tooling.sent.items },
+    ) };
+}
+
+fn pin_key(native: *const Native, buffer: []u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "prefix_pin:{s}", .{native.config.session}) catch "prefix_pin:";
+}
+
+/// The prefix this request sends: the pin, or a fresh prefix the pin adopts.
+fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pin {
+    var key_buffer: [160]u8 = undefined;
+    const key = native.pin_key(&key_buffer);
+    if (!native.pin_loaded) {
+        native.pin_loaded = true;
+        if (native.pins.get_fn) |get| {
+            if (get(native.pins.context, native.gpa, key)) |text| {
+                defer native.gpa.free(text);
+                native.pin = try prompt.Pin.of_record(native.gpa, text);
             }
         }
-        native.rewritten = false;
-        return &native.pin.?;
     }
-
-    fn request_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{OutOfMemory}!types.Request {
-        const messages = native.history.items();
-        var marks: []const u32 = &.{};
-        if (native.config.descriptor.flags.cache_marks == .explicit and messages.len > 0) {
-            const mark = try arena.alloc(u32, 1);
-            mark[0] = @intCast(messages.len - 1);
-            marks = mark;
-        }
-        const level = native.thinking_level.load(.acquire);
-        const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
-        return .{
-            .model = native.config.model,
-            .system = try native.system_of(arena, pin),
-            .messages = messages,
-            .tools = pin.tools,
-            .thinking = sent.thinking,
-            .effort = thinking_module.request_effort(native.config.descriptor, native.config.model, level, &native.effort),
-            .cache_marks = marks,
-            .cache_key = native.config.session,
-        };
-    }
-
-    fn options(native: *const Native, mode: transport.Mode) transport.Options {
-        var out = native.config.transport;
-        out.mode = mode;
-        return out;
-    }
-
-    /// One model request of the turn, and its `call_stats` line.
-    fn request(native: *Native) TurnError!?usize {
-        var call: telemetry.Call = .{ .build_ns = native.clock.monotonic_ns() };
-        const result = native.request_answer(&call);
-        call.end_ns = native.clock.monotonic_ns();
-        call.emit_at_done = native.emit_ns.load(.monotonic);
-        telemetry.append_call(native.io, native.config.run_stats, &native.run_stats.call, &call, native.telemetry_meta());
-        native.run_stats.call.done(&call);
-        return result;
-    }
-
-    fn telemetry_meta(native: *const Native) telemetry.Meta {
-        return .{ .ts_ms = native.clock.wall_ms(), .model = native.config.model, .session = native.config.session, .cwd = native.config.parts.cwd };
-    }
-
-    /// Streams the request's text to the runner and adds the answer to the history. Returns
-    /// the answer's tool calls; null: the turn ends (a failure or a cancel).
-    fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        try native.tooling_recheck(arena);
-        const pin = try native.prefix(arena);
-        call.pre_end_ns = native.clock.monotonic_ns();
-        try native.save(false);
-        native.capture_row.store(native.last_row, .release);
-        try native.policy_notice(arena);
-        try native.tooling_notice(arena, pin);
-        const sent = try native.request_of(arena, pin);
-        try native.keep_payload(arena, &sent);
-        call.prepare_end_ns = native.clock.monotonic_ns();
-        call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
-        call.effort = if (sent.effort) |effort| @tagName(effort) else "";
-        var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
-        call.emit_at_send = native.emit_ns.load(.monotonic);
-        const called_ns = native.clock.monotonic_ns();
-        const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
-        call.emit_at_end = native.emit_ns.load(.monotonic);
-        if (outcome) |result| {
-            call.send_ns = called_ns + result.body_ns;
-            call.first_frame_ns = result.first_frame_ns;
-            call.first_block_ns = result.first_delta_ns;
-            call.first_delta_ns = result.first_data_ns;
-            call.total_ns = result.total_ns;
-            call.status = result.status;
-            call.body_bytes = result.body_bytes;
-            native.run_stats.retries += result.attempts -| 1;
-        } else |_| {}
-        native.last_request_ms = native.clock.wall_ms();
-        if (collect.oom) return error.OutOfMemory;
-        if (collect.queue_full) return error.QueueFull;
-        const cost = native.count(collect.usage);
-        if (collect.usage) |usage| call.usage = .{ .input = usage.input, .output = usage.output, .cache_read = usage.cache_read, .cache_write = usage.cache_write };
-        call.text_chars = collect.text.items.len;
-        call.thinking_chars = collect.thinking_bytes;
-        native.run_stats.request(call.usage, cost);
-        if (native.stopped()) {
-            // The text that came stays in the history; calls without their end go.
-            if (collect.text.items.len > 0) try native.history.append_text(.assistant, collect.text.items);
-            return null;
-        }
-        var failure: ?[]const u8 = collect.failure;
-        if (outcome) |result| {
-            if (result.failed and failure == null) failure = "the provider call failed";
-        } else |err| {
-            failure = try std.fmt.allocPrint(arena, "the provider call failed: {t}", .{err});
-        }
-        if (failure) |text| {
-            call.set_error(text);
-            if (collect.text.items.len > 0) try native.history.append_text(.assistant, collect.text.items);
-            try native.push_text(.failure, text);
-            return null;
-        }
-        const blocks = try collect.blocks(arena);
-        if (blocks.len > 0) try native.history.append(.{ .role = .assistant, .blocks = blocks });
-        if (collect.started) try native.push_text(.message_end, collect.text.items);
-        if (collect.usage) |usage| {
-            native.context_tokens = usage.input + usage.cache_read + usage.cache_write + usage.output;
-            native.keepwarm.remember(native.clock.wall_ms(), usage.cache_read, native.context_tokens, sent.cache_long);
-        }
-        return collect.call_count;
-    }
-
-    /// Keeps the breakdown of `sent` for `x-ymir/payload`.
-    fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) error{OutOfMemory}!void {
-        const list = try payload_module.segments(arena, sent);
+    var tail: Writer.Allocating = .init(arena);
+    prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
+    // The tools give their descriptions of now: the preference and the tooling in force.
+    // Checkpoint and rewind go last: the agent runs them itself.
+    // In codemode the agent's own checkpoint and rewind stay: no script can call them.
+    const offered = native.tools.schemas();
+    const mode = native.tools_mode.load(.acquire);
+    const own = schemas_for(offered, mode);
+    // A set with no codemode goes out whole, and its direct calls run.
+    native.sent_tools_mode = if (own.len == 1 and std.mem.eql(
+        u8,
+        own[0].name,
+        CODEMODE_NAME,
+    )) mode else .all;
+    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, &rewind_module.SCHEMAS });
+    const fresh: prompt.Prefix = .{
+        .model = native.config.model,
+        .user = prompt.user_digest(native.config.parts),
+        .head = native.config.head,
+        .tail = tail.written(),
+        .tools = schemas,
+        .preferred = prompt.preferred_of(schemas),
+    };
+    const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
+    const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
+    native.pin_why = prompt.decide(
+        held,
+        fresh,
+        .{ .rewritten = native.rewritten, .since_last_ms = since },
+    );
+    const adopts = native.pin_why != null;
+    if (adopts or !native.policy_pinned) {
+        // The fresh block goes out with a fresh prefix; the model knows it from then on.
+        const now = try native.policy_current(arena);
+        native.policy_sent.clearRetainingCapacity();
+        try native.policy_sent.appendSlice(native.gpa, now);
+        native.policy_known.clearRetainingCapacity();
+        try native.policy_known.appendSlice(native.gpa, now);
+        native.policy_pinned = true;
         native.lock();
         defer native.unlock();
-        _ = native.payload_arena.reset(.retain_capacity);
-        const owned = native.payload_arena.allocator();
-        const copy = try owned.alloc(payload_module.Segment, list.len);
-        for (list, copy) |segment, *out| {
-            out.* = segment;
-            out.name = try owned.dupe(u8, segment.name);
-        }
-        native.payload = .{
-            .known = true,
-            .why = if (native.pin_why) |why| @tagName(why) else "keep",
-            .pinned = native.pin_why == null,
-            .estimate = payload_module.estimate(list),
-            .usage = native.payload.usage,
-            .segments = copy,
-        };
+        try native.tooling.adopt(native.gpa);
     }
+    if (adopts) {
+        const next = try prompt.Pin.of(native.gpa, fresh);
+        if (native.pin) |*pin| pin.deinit();
+        native.pin = next;
+        if (native.pins.put_fn) |put| {
+            var record: Writer.Allocating = .init(arena);
+            if (native.pin.?.write_record(&record.writer)) {
+                put(native.pins.context, key, record.written());
+            } else |_| {}
+        }
+    }
+    native.rewritten = false;
+    return &native.pin.?;
+}
 
-    /// Adds the call's tokens and cost to the totals; returns where the cost came from.
-    fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
-        const got = usage orelse return null;
-        // Outside the lock: the pricer reads ymir.db. The model changes only between turns.
-        const estimate: ?f64 = if (got.cost == null) native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
+fn request_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
+    OutOfMemory,
+}!types.Request {
+    const messages = native.history.items();
+    var marks: []const u32 = &.{};
+    if (native.config.descriptor.flags.cache_marks == .explicit and messages.len > 0) {
+        const mark = try arena.alloc(u32, 1);
+        mark[0] = @intCast(messages.len - 1);
+        marks = mark;
+    }
+    const level = native.thinking_level.load(.acquire);
+    const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
+    return .{
+        .model = native.config.model,
+        .system = try native.system_of(arena, pin),
+        .messages = messages,
+        .tools = pin.tools,
+        .thinking = sent.thinking,
+        .effort = thinking_module.request_effort(
+            native.config.descriptor,
+            native.config.model,
+            level,
+            &native.effort,
+        ),
+        .cache_marks = marks,
+        .cache_key = native.config.session,
+    };
+}
+
+fn options(native: *const Native, mode: transport.Mode) transport.Options {
+    var out = native.config.transport;
+    out.mode = mode;
+    return out;
+}
+
+/// One model request of the turn, and its `call_stats` line.
+fn request(native: *Native) TurnError!?usize {
+    var call: telemetry.Call = .{ .build_ns = native.clock.monotonic_ns() };
+    const result = native.request_answer(&call);
+    call.end_ns = native.clock.monotonic_ns();
+    call.emit_at_done = native.emit_ns.load(.monotonic);
+    telemetry.append_call(
+        native.io,
+        native.config.run_stats,
+        &native.run_stats.call,
+        &call,
+        native.telemetry_meta(),
+    );
+    native.run_stats.call.done(&call);
+    return result;
+}
+
+fn telemetry_meta(native: *const Native) telemetry.Meta {
+    return .{
+        .ts_ms = native.clock.wall_ms(),
+        .model = native.config.model,
+        .session = native.config.session,
+        .cwd = native.config.parts.cwd,
+    };
+}
+
+/// Streams the request's text to the runner and adds the answer to the history. Returns
+/// the answer's tool calls; null: the turn ends (a failure or a cancel).
+fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try native.tooling_recheck(arena);
+    const pin = try native.prefix(arena);
+    call.pre_end_ns = native.clock.monotonic_ns();
+    try native.save(false);
+    native.capture_row.store(native.last_row, .release);
+    try native.policy_notice(arena);
+    try native.tooling_notice(arena, pin);
+    const sent = try native.request_of(arena, pin);
+    try native.keep_payload(arena, &sent);
+    call.prepare_end_ns = native.clock.monotonic_ns();
+    call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
+    call.effort = if (sent.effort) |effort| @tagName(effort) else "";
+    var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
+    call.emit_at_send = native.emit_ns.load(.monotonic);
+    const called_ns = native.clock.monotonic_ns();
+    const outcome = transport.call(
+        &native.client,
+        &native.detached,
+        &native.lookups,
+        native.gpa,
+        &sent,
+        native.config.descriptor,
+        native.config.credential,
+        &native.abort_call,
+        collect.sink(),
+        native.options(.normal),
+    );
+    call.emit_at_end = native.emit_ns.load(.monotonic);
+    if (outcome) |result| {
+        call.send_ns = called_ns + result.body_ns;
+        call.first_frame_ns = result.first_frame_ns;
+        call.first_block_ns = result.first_delta_ns;
+        call.first_delta_ns = result.first_data_ns;
+        call.total_ns = result.total_ns;
+        call.status = result.status;
+        call.body_bytes = result.body_bytes;
+        native.run_stats.retries += result.attempts -| 1;
+    } else |_| {}
+    native.last_request_ms = native.clock.wall_ms();
+    if (collect.oom) return error.OutOfMemory;
+    if (collect.queue_full) return error.QueueFull;
+    const cost = native.count(collect.usage);
+    if (collect.usage) |usage| call.usage = .{
+        .input = usage.input,
+        .output = usage.output,
+        .cache_read = usage.cache_read,
+        .cache_write = usage.cache_write,
+    };
+    call.text_chars = collect.text.items.len;
+    call.thinking_chars = collect.thinking_bytes;
+    native.run_stats.request(call.usage, cost);
+    if (native.stopped()) {
+        // The text that came stays in the history; calls without their end go.
+        if (collect.text.items.len > 0) try native.history.append_text(
+            .assistant,
+            collect.text.items,
+        );
+        return null;
+    }
+    var failure: ?[]const u8 = collect.failure;
+    if (outcome) |result| {
+        if (result.failed and failure == null) failure = "the provider call failed";
+    } else |err| {
+        failure = try std.fmt.allocPrint(arena, "the provider call failed: {t}", .{err});
+    }
+    if (failure) |text| {
+        call.set_error(text);
+        if (collect.text.items.len > 0) try native.history.append_text(
+            .assistant,
+            collect.text.items,
+        );
+        try native.push_text(.failure, text);
+        return null;
+    }
+    const blocks = try collect.blocks(arena);
+    if (blocks.len > 0) try native.history.append(.{ .role = .assistant, .blocks = blocks });
+    if (collect.started) try native.push_text(.message_end, collect.text.items);
+    if (collect.usage) |usage| {
+        native.context_tokens = usage.input + usage.cache_read + usage.cache_write + usage.output;
+        native.keepwarm.remember(
+            native.clock.wall_ms(),
+            usage.cache_read,
+            native.context_tokens,
+            sent.cache_long,
+        );
+    }
+    return collect.call_count;
+}
+
+/// Keeps the breakdown of `sent` for `x-ymir/payload`.
+fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) error{
+    OutOfMemory,
+}!void {
+    const list = try payload_module.segments(arena, sent);
+    native.lock();
+    defer native.unlock();
+    _ = native.payload_arena.reset(.retain_capacity);
+    const owned = native.payload_arena.allocator();
+    const copy = try owned.alloc(payload_module.Segment, list.len);
+    for (list, copy) |segment, *out| {
+        out.* = segment;
+        out.name = try owned.dupe(u8, segment.name);
+    }
+    native.payload = .{
+        .known = true,
+        .why = if (native.pin_why) |why| @tagName(why) else "keep",
+        .pinned = native.pin_why == null,
+        .estimate = payload_module.estimate(list),
+        .usage = native.payload.usage,
+        .segments = copy,
+    };
+}
+
+/// Adds the call's tokens and cost to the totals; returns where the cost came from.
+fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
+    const got = usage orelse return null;
+    // Outside the lock: the pricer reads ymir.db. The model changes only between turns.
+    const estimate: ?f64 = if (got.cost == null)
+        native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
             .output = got.output,
             .cache_read = got.cache_read,
             .cache_write = got.cache_write,
             .cache_write_1h = got.cache_write_1h,
-        }) else null;
-        native.lock();
-        defer native.unlock();
-        native.payload.usage = got;
-        const t = &native.totals;
-        t.input += @intCast(got.input);
-        t.output += @intCast(got.output);
-        t.cache_read += @intCast(got.cache_read);
-        t.cache_write += @intCast(got.cache_write);
-        t.context_tokens = @intCast(got.input + got.cache_read + got.cache_write + got.output);
-        if (got.cost) |cost| {
-            t.cost += cost;
-            t.reported += 1;
-            return .{ .reported = cost };
-        } else if (estimate) |cost| {
-            t.cost += cost;
-            t.estimated += cost;
-            t.estimates += 1;
-            return .{ .estimated = cost };
-        } else {
-            t.unknown += 1;
-            return .unknown;
-        }
+        })
+    else
+        null;
+    native.lock();
+    defer native.unlock();
+    native.payload.usage = got;
+    const t = &native.totals;
+    t.input += @intCast(got.input);
+    t.output += @intCast(got.output);
+    t.cache_read += @intCast(got.cache_read);
+    t.cache_write += @intCast(got.cache_write);
+    t.context_tokens = @intCast(got.input + got.cache_read + got.cache_write + got.output);
+    if (got.cost) |cost| {
+        t.cost += cost;
+        t.reported += 1;
+        return .{ .reported = cost };
+    } else if (estimate) |cost| {
+        t.cost += cost;
+        t.estimated += cost;
+        t.estimates += 1;
+        return .{ .estimated = cost };
+    } else {
+        t.unknown += 1;
+        return .unknown;
     }
+}
 
-    // Folds
+// Folds
 
-    /// When the last context passed the trigger: one summary call over the span before the
-    /// newest step, then the history is the `[ymir summary]` note and that step.
-    fn fold_if_due(native: *Native) TurnError!void {
-        const at = native.fold_at.load(.acquire);
-        if (!fold.due(native.context_tokens, native.config.window, at)) return;
-        const messages = native.history.items();
-        const keep = fold.keep_from(messages);
-        if (keep == 0) return;
-        // The note row names the first row of the kept messages: each needs its row first.
-        try native.save(false);
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        // The previous note's codemode digest leaves the summary input; its items fill the free
-        // slots of the new digest.
-        var span = messages[0..keep];
-        var prev: fold.Digest = .{};
-        if (span[0].blocks.len == 1 and span[0].blocks[0] == .text and std.mem.startsWith(u8, span[0].blocks[0].text, fold.NOTE_PREFIX)) {
-            const cut = try fold.codemode_cut(arena, span[0].blocks[0].text);
-            prev = cut.prev;
-            const copy = try arena.dupe(types.Message, span);
-            const first = try arena.alloc(types.Block, 1);
-            first[0] = .{ .text = try fold.backlog_cut(arena, cut.rest) };
-            copy[0] = .{ .role = span[0].role, .blocks = first };
-            span = copy;
-        }
-        const digest = try fold.codemode_digest(arena, span, &native.script_calls, prev);
-        var rendered: Writer.Allocating = .init(arena);
-        fold.render(&rendered.writer, span, true) catch return error.OutOfMemory;
-        var span_text = rendered.written();
-        if (span_text.len > fold.RENDER_BYTES_MAX) span_text = span_text[span_text.len - fold.RENDER_BYTES_MAX ..];
-        const ask = try std.mem.concat(arena, u8, &.{ span_text, "\n\n", fold.SUMMARY_PROMPT });
-        const pin = try native.prefix(arena);
-        const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
-        const sent: types.Request = .{
-            .model = native.config.model,
-            .system = try native.system_of(arena, pin),
-            .messages = &one,
-            .max_output = SUMMARY_OUTPUT_MAX,
-            .thinking = .off,
-            .cache_key = native.config.session,
-        };
-        var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-        const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.normal));
-        if (collect.oom) return error.OutOfMemory;
-        _ = native.count(collect.usage);
-        if (collect.usage) |usage| {
-            native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
-            native.run_stats.summary_output += usage.output;
-        }
-        const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
-        // A failed summary keeps the history: the next request tries again.
-        if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
-        native.fold_id = fold.fold_id(rendered.written());
-        // A block that the summary wrote anyway goes; the digest built here goes last.
-        const kept = try fold.backlog_cut(arena, (try fold.codemode_cut(arena, collect.text.items)).rest);
-        const backlog_lines = if (native.fold_block) |source| try source.block(source.context, arena) else "";
-        const backlog_block = if (backlog_lines.len > 0) try std.mem.concat(arena, u8, &.{ "\n\n", fold.BACKLOG_HEAD, "\n", backlog_lines }) else "";
-        const note = try std.mem.concat(arena, u8, &.{ fold.NOTE_PREFIX, kept, backlog_block, if (digest.len > 0) "\n\n" else "", digest });
-        // The folded calls leave the history: their counts are in the digest now.
-        for (span) |message| for (message.blocks) |block| {
-            if (block != .tool_call) continue;
-            if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
-        };
-        try native.history.fold(note, keep);
-        native.tools.folded();
-        native.rewind.folded();
-        try native.save_fold(keep);
-        native.folds += 1;
-        native.run_stats.folds += 1;
-        native.rewritten = true;
-        native.context_tokens = 0;
+/// When the last context passed the trigger: one summary call over the span before the
+/// newest step, then the history is the `[ymir summary]` note and that step.
+fn fold_if_due(native: *Native) TurnError!void {
+    const at = native.fold_at.load(.acquire);
+    if (!fold.due(native.context_tokens, native.config.window, at)) return;
+    const messages = native.history.items();
+    const keep = fold.keep_from(messages);
+    if (keep == 0) return;
+    // The note row names the first row of the kept messages: each needs its row first.
+    try native.save(false);
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The previous note's codemode digest leaves the summary input; its items fill the free
+    // slots of the new digest.
+    var span = messages[0..keep];
+    var prev: fold.Digest = .{};
+    if (span[0].blocks.len == 1 and span[0].blocks[0] == .text and std.mem.startsWith(
+        u8,
+        span[0].blocks[0].text,
+        fold.NOTE_PREFIX,
+    )) {
+        const cut = try fold.codemode_cut(arena, span[0].blocks[0].text);
+        prev = cut.prev;
+        const copy = try arena.dupe(types.Message, span);
+        const first = try arena.alloc(types.Block, 1);
+        first[0] = .{ .text = try fold.backlog_cut(arena, cut.rest) };
+        copy[0] = .{ .role = span[0].role, .blocks = first };
+        span = copy;
     }
-
-    // Tool batches
-
-    const Slot = struct {
-        call: tools_module.Call,
-        lane: tools_module.Lane = .read,
-        result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
-        allowed: bool = false,
-        /// The gate refused the call: for the guide it ran nothing.
-        refused: bool = false,
-        /// What `check_args` decided about the call's arguments; "" when nothing.
-        args_note: []const u8 = "",
-        arena: std.heap.ArenaAllocator,
+    const digest = try fold.codemode_digest(arena, span, &native.script_calls, prev);
+    var rendered: Writer.Allocating = .init(arena);
+    fold.render(&rendered.writer, span, true) catch return error.OutOfMemory;
+    var span_text = rendered.written();
+    if (span_text.len > fold.RENDER_BYTES_MAX)
+        span_text = span_text[span_text.len - fold.RENDER_BYTES_MAX ..];
+    const ask = try std.mem.concat(arena, u8, &.{ span_text, "\n\n", fold.SUMMARY_PROMPT });
+    const pin = try native.prefix(arena);
+    const one = [_]types.Message{.{ .role = .user, .blocks = &.{.{ .text = ask }} }};
+    const sent: types.Request = .{
+        .model = native.config.model,
+        .system = try native.system_of(arena, pin),
+        .messages = &one,
+        .max_output = SUMMARY_OUTPUT_MAX,
+        .thinking = .off,
+        .cache_key = native.config.session,
     };
+    var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
+    const outcome = transport.call(
+        &native.client,
+        &native.detached,
+        &native.lookups,
+        native.gpa,
+        &sent,
+        native.config.descriptor,
+        native.config.credential,
+        &native.abort_call,
+        collect.sink(),
+        native.options(.normal),
+    );
+    if (collect.oom) return error.OutOfMemory;
+    _ = native.count(collect.usage);
+    if (collect.usage) |usage| {
+        native.run_stats.summary_input += usage.input + usage.cache_read + usage.cache_write;
+        native.run_stats.summary_output += usage.output;
+    }
+    const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
+    // A failed summary keeps the history: the next request tries again.
+    if (!ok or collect.failure != null or collect.text.items.len == 0 or native.stopped()) return;
+    native.fold_id = fold.fold_id(rendered.written());
+    // A block that the summary wrote anyway goes; the digest built here goes last.
+    const kept = try fold.backlog_cut(
+        arena,
+        (try fold.codemode_cut(arena, collect.text.items)).rest,
+    );
+    const backlog_lines = if (native.fold_block) |source| try source.block(
+        source.context,
+        arena,
+    ) else "";
+    const backlog_block = if (backlog_lines.len > 0) try std.mem.concat(
+        arena,
+        u8,
+        &.{ "\n\n", fold.BACKLOG_HEAD, "\n", backlog_lines },
+    ) else "";
+    const note = try std.mem.concat(
+        arena,
+        u8,
+        &.{ fold.NOTE_PREFIX, kept, backlog_block, if (digest.len > 0) "\n\n" else "", digest },
+    );
+    // The folded calls leave the history: their counts are in the digest now.
+    for (span) |message| for (message.blocks) |block| {
+        if (block != .tool_call) continue;
+        if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
+    };
+    try native.history.fold(note, keep);
+    native.tools.folded();
+    native.rewind.folded();
+    try native.save_fold(keep);
+    native.folds += 1;
+    native.run_stats.folds += 1;
+    native.rewritten = true;
+    native.context_tokens = 0;
+}
 
-    /// Runs the calls of the last answer: writes in call order with a hook before and after
-    /// each batch of them, a shell call alone, the reads last and in parallel. Each call meets
-    /// the gate first. The results go into the history in call order, one user message.
-    fn run_batch(native: *Native) TurnError!void {
-        const messages = native.history.items();
-        const last = messages[messages.len - 1];
-        assert(last.role == .assistant);
-        var slots: [CALLS_MAX]Slot = undefined;
-        var count_calls: usize = 0;
-        defer for (slots[0..count_calls]) |*slot| slot.arena.deinit();
-        var lanes: [CALLS_MAX]tools_module.Lane = undefined;
-        for (last.blocks) |block| {
-            if (block != .tool_call or count_calls == CALLS_MAX) continue;
-            const call = block.tool_call;
-            slots[count_calls] = .{
-                .call = .{ .id = call.id, .name = call.name, .args_json = if (call.args_json.len > 0) call.args_json else "{}" },
-                // A tool outside the catalog (codemode, an MCP tool) may change the tree: it
-                // runs alone. Checkpoint and rewind change no file: they go with the reads.
-                .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(call.name)) |kind| native.tools.lane(kind) else .bash,
-                .arena = .init(native.gpa),
-            };
-            const args = try notes_module.check_args(slots[count_calls].arena.allocator(), slots[count_calls].call.args_json);
-            slots[count_calls].call.args_json = args.json;
-            slots[count_calls].args_note = args.note;
-            lanes[count_calls] = slots[count_calls].lane;
-            count_calls += 1;
+// Tool batches
+
+const Slot = struct {
+    call: tools_module.Call,
+    lane: tools_module.Lane = .read,
+    result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
+    allowed: bool = false,
+    /// The gate refused the call: for the guide it ran nothing.
+    refused: bool = false,
+    /// What `check_args` decided about the call's arguments; "" when nothing.
+    args_note: []const u8 = "",
+    arena: std.heap.ArenaAllocator,
+};
+
+/// Runs the calls of the last answer: writes in call order with a hook before and after
+/// each batch of them, a shell call alone, the reads last and in parallel. Each call meets
+/// the gate first. The results go into the history in call order, one user message.
+fn run_batch(native: *Native) TurnError!void {
+    const messages = native.history.items();
+    const last = messages[messages.len - 1];
+    assert(last.role == .assistant);
+    var slots: [CALLS_MAX]Slot = undefined;
+    var count_calls: usize = 0;
+    defer for (slots[0..count_calls]) |*slot| slot.arena.deinit();
+    var lanes: [CALLS_MAX]tools_module.Lane = undefined;
+    for (last.blocks) |block| {
+        if (block != .tool_call or count_calls == CALLS_MAX) continue;
+        const call = block.tool_call;
+        slots[count_calls] = .{
+            .call = .{
+                .id = call.id,
+                .name = call.name,
+                .args_json = if (call.args_json.len > 0) call.args_json else "{}",
+            },
+            // A tool outside the catalog (codemode, an MCP tool) may change the tree: it
+            // runs alone. Checkpoint and rewind change no file: they go with the reads.
+            .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(
+                call.name,
+            )) |kind| native.tools.lane(kind) else .bash,
+            .arena = .init(native.gpa),
+        };
+        const args = try notes_module.check_args(
+            slots[count_calls].arena.allocator(),
+            slots[count_calls].call.args_json,
+        );
+        slots[count_calls].call.args_json = args.json;
+        slots[count_calls].args_note = args.note;
+        lanes[count_calls] = slots[count_calls].lane;
+        count_calls += 1;
+    }
+    native.config.secrets_refresh.run();
+    // A call of a batch waits for the calls before it: each shows as asked before any runs.
+    if (count_calls > 1) {
+        for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
+    }
+    // The tree before the batch: a change no edit explains shows after it.
+    try native.guide.begin(native.io, native.config.parts.cwd);
+    const plan = tools_module.plan_of(lanes[0..count_calls]);
+    var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
+    for (plan.items()) |step| {
+        const order = plan.calls_of(step);
+        if (native.stopped()) break;
+        switch (step.kind) {
+            .writes => {
+                for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
+                native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..order.len]);
+                for (order) |index| try native.run_one(&slots[index]);
+                native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..order.len]);
+            },
+            .bash => {
+                // A shell command, codemode or an MCP tool may change files too: the hooks
+                // decide with the call's name.
+                calls_buffer[0] = slots[order[0]].call;
+                native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
+                try native.run_one(&slots[order[0]]);
+                native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
+            },
+            .reads => try native.run_reads(slots[0..count_calls], order),
         }
-        native.config.secrets_refresh.run();
-        // A call of a batch waits for the calls before it: each shows as asked before any runs.
-        if (count_calls > 1) {
-            for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
-        }
-        // The tree before the batch: a change no edit explains shows after it.
-        try native.guide.begin(native.io, native.config.parts.cwd);
-        const plan = tools_module.plan_of(lanes[0..count_calls]);
-        var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
-        for (plan.items()) |step| {
-            const order = plan.calls_of(step);
-            if (native.stopped()) break;
-            switch (step.kind) {
-                .writes => {
-                    for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
-                    native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..order.len]);
-                    for (order) |index| try native.run_one(&slots[index]);
-                    native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..order.len]);
-                },
-                .bash => {
-                    // A shell command, codemode or an MCP tool may change files too: the hooks
-                    // decide with the call's name.
-                    calls_buffer[0] = slots[order[0]].call;
-                    native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
-                    try native.run_one(&slots[order[0]]);
-                    native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
-                },
-                .reads => try native.run_reads(slots[0..count_calls], order),
-            }
-        }
-        // The guide line goes after the last result's text.
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        for (slots[0..count_calls]) |slot| {
-            if (slot.result.nested.len == 0 or native.script_calls.contains(slot.call.id)) continue;
-            if (native.script_calls.count() >= fold.CALLS_KEPT_MAX) break;
-            try native.script_calls.ensureUnusedCapacity(native.gpa, 1);
-            native.script_calls.putAssumeCapacityNoClobber(try native.gpa.dupe(u8, slot.call.id), @intCast(slot.result.nested.len));
-        }
-        var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
-        for (slots[0..count_calls], 0..) |slot, index| {
-            const nested = try arena.alloc(guide_module.Call, slot.result.nested.len);
-            for (nested, slot.result.nested) |*call, made| call.* = .{
-                .name = made.name,
-                .args = made.args_json,
-                .text = made.text,
-                .failed = made.failed,
-                .refused = made.refused,
-            };
-            guide_calls[index] = .{
-                .name = slot.call.name,
-                .args = slot.call.args_json,
-                .text = slot.result.text,
-                .failed = slot.result.is_error,
-                .refused = slot.refused,
-                .nested = nested,
-            };
-        }
-        var answer: std.ArrayList([]const u8) = .empty;
-        for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
-        const texts = try arena.alloc([]const u8, count_calls);
-        for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
-        const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .revert = offers_revert(native.tools.schemas()), .results = texts };
-        // A result with the explore block holds the next script: the guide adds no hint.
-        const explored = for (texts) |text| {
-            if (std.mem.find(u8, text, explore.HEAD) != null) break true;
-        } else false;
-        const batch_stopped = native.stopped();
-        const guide_line = if (batch_stopped) "" else try native.guide.turn(arena, context, guide_calls[0..count_calls], explored);
-        if (!batch_stopped) native.effort.after(native.guide.outcome);
-        var note_calls: [CALLS_MAX]notes_module.Call = undefined;
-        for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
+    }
+    // The guide line goes after the last result's text.
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (slots[0..count_calls]) |slot| {
+        if (slot.result.nested.len == 0 or native.script_calls.contains(slot.call.id)) continue;
+        if (native.script_calls.count() >= fold.CALLS_KEPT_MAX) break;
+        try native.script_calls.ensureUnusedCapacity(native.gpa, 1);
+        native.script_calls.putAssumeCapacityNoClobber(
+            try native.gpa.dupe(u8, slot.call.id),
+            @intCast(slot.result.nested.len),
+        );
+    }
+    var guide_calls: [CALLS_MAX]guide_module.Call = undefined;
+    for (slots[0..count_calls], 0..) |slot, index| {
+        const nested = try arena.alloc(guide_module.Call, slot.result.nested.len);
+        for (nested, slot.result.nested) |*call, made| call.* = .{
+            .name = made.name,
+            .args = made.args_json,
+            .text = made.text,
+            .failed = made.failed,
+            .refused = made.refused,
+        };
+        guide_calls[index] = .{
             .name = slot.call.name,
-            .args_json = slot.call.args_json,
-            .text = text,
-            .is_error = slot.result.is_error,
-            .nested = slot.result.nested,
+            .args = slot.call.args_json,
+            .text = slot.result.text,
+            .failed = slot.result.is_error,
+            .refused = slot.refused,
+            .nested = nested,
         };
-        const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
-        // A result holds text in the form of a ymir notice: the notice heads of the batch's
-        // notes get a nonce, and the last result names it.
-        var nonce_buffer: [notice_nonce.NONCE_LEN]u8 = undefined;
-        const nonce = for (texts) |text| {
-            if (notice_nonce.like(text)) break notice_nonce.make(native.io, &nonce_buffer);
-        } else "";
-        const blocks = try arena.alloc(types.Block, count_calls);
-        for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
-            const final = index + 1 == count_calls;
-            const last_lines = if (final) end_lines else "";
-            var notes = try native.result_notes(arena, note_calls[index], count_calls, slot.args_note, last_lines);
-            if (nonce.len > 0) {
-                if (notes.len > 0) notes = try notice_nonce.tag(arena, notes, nonce);
-                if (final) notes = try notes_module.join(arena, &.{ notes, try notice_nonce.intro(arena, nonce) });
-            }
-            var text = texts[index];
-            if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
-            const parts = try arena.alloc(types.ResultPart, 1);
-            parts[0] = .{ .text = text };
-            block.* = .{ .tool_result = .{ .call_id = slot.call.id, .parts = parts, .is_error = slot.result.is_error } };
-        }
-        try native.history.append(.{ .role = .user, .blocks = blocks });
-        try native.rewind_after();
     }
-
-    /// After a batch's results: a rewind drops the messages since the checkpoint and puts its
-    /// report in their place; a checkpoint of the batch marks the end of its results. The log
-    /// keeps every row: a session read again has the exploration and the report.
-    fn rewind_after(native: *Native) TurnError!void {
-        const state = &native.rewind;
-        if (state.report.items.len > 0) {
-            var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            var files: []const u8 = "";
-            if (state.files) files = if (native.hooks.vtable.rewind_files) |rewind_files| rewind_files(native.hooks.context, arena, state.force) else rewind_module.FILES_OFF;
-            const report = try arena.dupe(u8, state.report.items);
-            const mark = state.mark;
-            state.report.clearRetainingCapacity();
-            state.mark = .none;
-            state.rewound = true;
-            state.files = false;
-            state.force = false;
-            const messages = native.history.items();
-            const start: ?usize = switch (mark) {
-                .at => |at| if (at > 0 and at <= messages.len) at else null,
-                .none, .folded => null,
-            };
-            if (start) |at| {
-                // The exploration's rows go into the log before its messages leave.
-                try native.save(false);
-                const dropped = messages[at..];
-                const said = try rewind_module.notice(arena, dropped);
-                const dropped_count = dropped.len;
-                const kept_blocks = messages[at - 1].blocks.len;
-                for (dropped) |message| for (message.blocks) |block| {
-                    if (block != .tool_call) continue;
-                    if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(entry.key);
-                };
-                // `messages` and `dropped` point into the old arena: no use after this.
-                try native.history.truncate(at);
-                if (native.log.append_fn != null) {
-                    native.message_rows.shrinkRetainingCapacity(@min(at, native.message_rows.items.len));
-                    native.saved_messages = @intCast(at);
-                    native.saved_blocks = @intCast(kept_blocks);
-                }
-                native.tools.folded();
-                native.rewritten = true;
-                native.context_tokens = 0;
-                try native.append_user_text(try rewind_module.note(arena, dropped_count, report, files));
-                try native.push_text(.notice, said);
-                native.run_stats.rewinds += 1;
-                native.run_stats.rewound_messages += @intCast(dropped_count);
-            } else {
-                // No mark, or a fold after the checkpoint: the messages stay, the report too.
-                try native.append_user_text(try rewind_module.note(arena, null, report, files));
-            }
-        }
-        if (state.pending) {
-            state.pending = false;
-            state.mark = .{ .at = @intCast(native.history.items().len) };
-        }
-    }
-
-    /// The bytes of a script call's id: the id of the call that runs the script, "/" and the
-    /// call's number.
-    const SCRIPT_CALL_ID_MAX = 256;
-
-    /// Shows each call a script runs as its own tool item under the call that runs the script,
-    /// while the script runs. Lives on the stack of one tool run.
-    const ScriptCalls = struct {
-        native: *Native,
-        /// The id of the call that runs the script.
-        parent: []const u8,
-        /// The call events that did not fit; the first one is logged.
-        dropped: u32 = 0,
-
-        const DropError = error{ NoSpaceLeft, OutOfMemory, QueueFull };
-
-        /// The items only show the script's progress: an event that does not fit is not shown,
-        /// and the client misses that item. The first one of a script is logged.
-        fn drop(calls: *ScriptCalls, number: u32, err: DropError) void {
-            calls.dropped += 1;
-            if (calls.dropped == 1) std.log.warn("agent: the item of script call {s}/{d} is not shown: {t}", .{ calls.parent, number, err });
-        }
-
-        fn observer(calls: *ScriptCalls) tools_module.Observer {
-            return .{ .context = calls, .started = started, .ended = ended };
-        }
-
-        fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
-            const calls: *ScriptCalls = @ptrCast(@alignCast(context));
-            var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
-            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| return calls.drop(number, err);
-            const item = Item.copy(calls.native.gpa, .tool_start, &.{ id, name, args_json, calls.parent }) catch |err| return calls.drop(number, err);
-            calls.native.push(item) catch |err| return calls.drop(number, err);
-            calls.native.wake.call();
-        }
-
-        fn ended(context: *anyopaque, number: u32, text: []const u8, details_json: []const u8, failed: bool) void {
-            const calls: *ScriptCalls = @ptrCast(@alignCast(context));
-            const native = calls.native;
-            var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
-            const id = std.fmt.bufPrint(&id_buffer, "{s}/{d}", .{ calls.parent, number }) catch |err| return calls.drop(number, err);
-            var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
-            // The item shows the call's result: its secrets are masked as the script's are.
-            const masked_text = secret_mask.replace(arena, text, native.config.secrets) catch |err| return calls.drop(number, err);
-            var masked_details = details_json;
-            if (details_json.len > 0) {
-                masked_details = (secret_mask.mask_json(arena, details_json, native.config.secrets) catch |err| return calls.drop(number, err)).text;
-            }
-            var item = Item.copy(native.gpa, .tool_end, &.{ id, masked_text.text, masked_details }) catch |err| return calls.drop(number, err);
-            item.flag = failed;
-            native.push(item) catch |err| return calls.drop(number, err);
-            native.wake.call();
-        }
+    var answer: std.ArrayList([]const u8) = .empty;
+    for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
+    const texts = try arena.alloc([]const u8, count_calls);
+    for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
+    const context: guide_module.Context = .{ .io = native.io, .cwd = native.config.parts.cwd, .answer = answer.items, .revert = offers_revert(native.tools.schemas()), .results = texts };
+    // A result with the explore block holds the next script: the guide adds no hint.
+    const explored = for (texts) |text| {
+        if (std.mem.find(u8, text, explore.HEAD) != null) break true;
+    } else false;
+    const batch_stopped = native.stopped();
+    const guide_line = if (batch_stopped) "" else try native.guide.turn(
+        arena,
+        context,
+        guide_calls[0..count_calls],
+        explored,
+    );
+    if (!batch_stopped) native.effort.after(native.guide.outcome);
+    var note_calls: [CALLS_MAX]notes_module.Call = undefined;
+    for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
+        .name = slot.call.name,
+        .args_json = slot.call.args_json,
+        .text = text,
+        .is_error = slot.result.is_error,
+        .nested = slot.result.nested,
     };
-
-    /// Runs one call: checkpoint and rewind here, any other name with the tools.
-    fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
-        const name = rewind_module.name_of(call.name) orelse return native.tools.run(arena, call, &native.stop);
-        const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{ .text = "out of memory", .is_error = true };
-        if (name == .checkpoint) {
-            if (native.hooks.vtable.checkpoint) |checkpoint| checkpoint(native.hooks.context);
+    const end_lines = try native.batch_lines(arena, note_calls[0..count_calls], guide_line);
+    // A result holds text in the form of a ymir notice: the notice heads of the batch's
+    // notes get a nonce, and the last result names it.
+    var nonce_buffer: [notice_nonce.NONCE_LEN]u8 = undefined;
+    const nonce = for (texts) |text| {
+        if (notice_nonce.like(text)) break notice_nonce.make(native.io, &nonce_buffer);
+    } else "";
+    const blocks = try arena.alloc(types.Block, count_calls);
+    for (slots[0..count_calls], blocks, 0..) |slot, *block, index| {
+        const final = index + 1 == count_calls;
+        const last_lines = if (final) end_lines else "";
+        var notes = try native.result_notes(
+            arena,
+            note_calls[index],
+            count_calls,
+            slot.args_note,
+            last_lines,
+        );
+        if (nonce.len > 0) {
+            if (notes.len > 0) notes = try notice_nonce.tag(arena, notes, nonce);
+            if (final) notes = try notes_module.join(
+                arena,
+                &.{ notes, try notice_nonce.intro(arena, nonce) },
+            );
         }
-        return .{ .text = result.text, .is_error = result.is_error };
+        var text = texts[index];
+        if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
+        const parts = try arena.alloc(types.ResultPart, 1);
+        parts[0] = .{ .text = text };
+        block.* = .{ .tool_result = .{
+            .call_id = slot.call.id,
+            .parts = parts,
+            .is_error = slot.result.is_error,
+        } };
     }
+    try native.history.append(.{ .role = .user, .blocks = blocks });
+    try native.rewind_after();
+}
 
-    /// The lines the last result of a batch ends with: the status lines, the focus note and
-    /// the guide line.
-    fn batch_lines(native: *Native, arena: Allocator, calls: []const notes_module.Call, guide_line: []const u8) error{OutOfMemory}![]const u8 {
-        const sources = native.notes;
-        const status = try sources.vtable.status(sources.context, arena);
-        const focus = try sources.vtable.focus(sources.context, arena, calls);
-        return notes_module.join(arena, &.{ status, focus, guide_line });
-    }
-
-    /// The notes after one result, in their order: the argument notes, the chain hint, the
-    /// navigation hint, the lesson hint, the project hint, the sleep hint for bash, then
-    /// `last_lines` (the last result only).
-    fn result_notes(native: *Native, arena: Allocator, call: notes_module.Call, calls: usize, args_note: []const u8, last_lines: []const u8) error{OutOfMemory}![]const u8 {
-        const sources = native.notes;
-        const chain = try native.chain.next(arena, call, calls);
-        const nav = try sources.vtable.nav(sources.context, arena, call);
-        const lesson = try sources.vtable.lesson(sources.context, arena, call);
-        const project = try sources.vtable.project(sources.context, arena, call);
-        var sleep: []const u8 = "";
-        if (catalog.kind_of(call.name) == .bash) {
-            const command = try notes_module.command_of(arena, call.args_json);
-            if (notes_module.is_sleep_poll(command)) sleep = try notes_module.sleep_hint(arena, command, sources.vtable.live_children(sources.context));
+/// After a batch's results: a rewind drops the messages since the checkpoint and puts its
+/// report in their place; a checkpoint of the batch marks the end of its results. The log
+/// keeps every row: a session read again has the exploration and the report.
+fn rewind_after(native: *Native) TurnError!void {
+    const state = &native.rewind;
+    if (state.report.items.len > 0) {
+        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var files: []const u8 = "";
+        if (state.files) files = if (native.hooks.vtable.rewind_files) |rewind_files| rewind_files(
+            native.hooks.context,
+            arena,
+            state.force,
+        ) else rewind_module.FILES_OFF;
+        const report = try arena.dupe(u8, state.report.items);
+        const mark = state.mark;
+        state.report.clearRetainingCapacity();
+        state.mark = .none;
+        state.rewound = true;
+        state.files = false;
+        state.force = false;
+        const messages = native.history.items();
+        const start: ?usize = switch (mark) {
+            .at => |at| if (at > 0 and at <= messages.len) at else null,
+            .none, .folded => null,
+        };
+        if (start) |at| {
+            // The exploration's rows go into the log before its messages leave.
+            try native.save(false);
+            const dropped = messages[at..];
+            const said = try rewind_module.notice(arena, dropped);
+            const dropped_count = dropped.len;
+            const kept_blocks = messages[at - 1].blocks.len;
+            for (dropped) |message| for (message.blocks) |block| {
+                if (block != .tool_call) continue;
+                if (native.script_calls.fetchRemove(block.tool_call.id)) |entry| native.gpa.free(
+                    entry.key,
+                );
+            };
+            // `messages` and `dropped` point into the old arena: no use after this.
+            try native.history.truncate(at);
+            if (native.log.append_fn != null) {
+                native.message_rows.shrinkRetainingCapacity(
+                    @min(at, native.message_rows.items.len),
+                );
+                native.saved_messages = @intCast(at);
+                native.saved_blocks = @intCast(kept_blocks);
+            }
+            native.tools.folded();
+            native.rewritten = true;
+            native.context_tokens = 0;
+            try native.append_user_text(
+                try rewind_module.note(arena, dropped_count, report, files),
+            );
+            try native.push_text(.notice, said);
+            native.run_stats.rewinds += 1;
+            native.run_stats.rewound_messages += @intCast(dropped_count);
+        } else {
+            // No mark, or a fold after the checkpoint: the messages stay, the report too.
+            try native.append_user_text(try rewind_module.note(arena, null, report, files));
         }
-        return notes_module.join(arena, &.{ args_note, chain, nav, lesson, project, sleep, last_lines });
+    }
+    if (state.pending) {
+        state.pending = false;
+        state.mark = .{ .at = @intCast(native.history.items().len) };
+    }
+}
+
+/// The bytes of a script call's id: the id of the call that runs the script, "/" and the
+/// call's number.
+const SCRIPT_CALL_ID_MAX = 256;
+
+/// Shows each call a script runs as its own tool item under the call that runs the script,
+/// while the script runs. Lives on the stack of one tool run.
+const ScriptCalls = struct {
+    native: *Native,
+    /// The id of the call that runs the script.
+    parent: []const u8,
+    /// The call events that did not fit; the first one is logged.
+    dropped: u32 = 0,
+
+    const DropError = error{ NoSpaceLeft, OutOfMemory, QueueFull };
+
+    /// The items only show the script's progress: an event that does not fit is not shown,
+    /// and the client misses that item. The first one of a script is logged.
+    fn drop(calls: *ScriptCalls, number: u32, err: DropError) void {
+        calls.dropped += 1;
+        if (calls.dropped == 1) std.log.warn(
+            "agent: the item of script call {s}/{d} is not shown: {t}",
+            .{ calls.parent, number, err },
+        );
     }
 
-    /// The gate's answer for one call; an ask waits for the user. False: the call does not run
-    /// and its result says why.
-    fn admit(native: *Native, slot: *Slot) TurnError!bool {
-        const arena = slot.arena.allocator();
-        if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
-            slot.result = .{ .text = try std.fmt.allocPrint(arena, CODEMODE_ONLY_REFUSAL, .{ slot.call.name, slot.call.name }), .is_error = true };
+    fn observer(calls: *ScriptCalls) tools_module.Observer {
+        return .{ .context = calls, .started = started, .ended = ended };
+    }
+
+    fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
+        const calls: *ScriptCalls = @ptrCast(@alignCast(context));
+        var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
+        const id = std.fmt.bufPrint(
+            &id_buffer,
+            "{s}/{d}",
+            .{ calls.parent, number },
+        ) catch |err| return calls.drop(number, err);
+        const item = Item.copy(
+            calls.native.gpa,
+            .tool_start,
+            &.{ id, name, args_json, calls.parent },
+        ) catch |err| return calls.drop(number, err);
+        calls.native.push(item) catch |err| return calls.drop(number, err);
+        calls.native.wake.call();
+    }
+
+    fn ended(
+        context: *anyopaque,
+        number: u32,
+        text: []const u8,
+        details_json: []const u8,
+        failed: bool,
+    ) void {
+        const calls: *ScriptCalls = @ptrCast(@alignCast(context));
+        const native = calls.native;
+        var id_buffer: [SCRIPT_CALL_ID_MAX]u8 = undefined;
+        const id = std.fmt.bufPrint(
+            &id_buffer,
+            "{s}/{d}",
+            .{ calls.parent, number },
+        ) catch |err| return calls.drop(number, err);
+        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        // The item shows the call's result: its secrets are masked as the script's are.
+        const masked_text = secret_mask.replace(
+            arena,
+            text,
+            native.config.secrets,
+        ) catch |err| return calls.drop(number, err);
+        var masked_details = details_json;
+        if (details_json.len > 0) {
+            masked_details = (secret_mask.mask_json(
+                arena,
+                details_json,
+                native.config.secrets,
+            ) catch |err| return calls.drop(number, err)).text;
+        }
+        var item = Item.copy(
+            native.gpa,
+            .tool_end,
+            &.{ id, masked_text.text, masked_details },
+        ) catch |err| return calls.drop(number, err);
+        item.flag = failed;
+        native.push(item) catch |err| return calls.drop(number, err);
+        native.wake.call();
+    }
+};
+
+/// Runs one call: checkpoint and rewind here, any other name with the tools.
+fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
+    const name = rewind_module.name_of(
+        call.name,
+    ) orelse return native.tools.run(arena, call, &native.stop);
+    const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{
+        .text = "out of memory",
+        .is_error = true,
+    };
+    if (name == .checkpoint) {
+        if (native.hooks.vtable.checkpoint) |checkpoint| checkpoint(native.hooks.context);
+    }
+    return .{ .text = result.text, .is_error = result.is_error };
+}
+
+/// The lines the last result of a batch ends with: the status lines, the focus note and
+/// the guide line.
+fn batch_lines(
+    native: *Native,
+    arena: Allocator,
+    calls: []const notes_module.Call,
+    guide_line: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const sources = native.notes;
+    const status = try sources.vtable.status(sources.context, arena);
+    const focus = try sources.vtable.focus(sources.context, arena, calls);
+    return notes_module.join(arena, &.{ status, focus, guide_line });
+}
+
+/// The notes after one result, in their order: the argument notes, the chain hint, the
+/// navigation hint, the lesson hint, the project hint, the sleep hint for bash, then
+/// `last_lines` (the last result only).
+fn result_notes(
+    native: *Native,
+    arena: Allocator,
+    call: notes_module.Call,
+    calls: usize,
+    args_note: []const u8,
+    last_lines: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const sources = native.notes;
+    const chain = try native.chain.next(arena, call, calls);
+    const nav = try sources.vtable.nav(sources.context, arena, call);
+    const lesson = try sources.vtable.lesson(sources.context, arena, call);
+    const project = try sources.vtable.project(sources.context, arena, call);
+    var sleep: []const u8 = "";
+    if (catalog.kind_of(call.name) == .bash) {
+        const command = try notes_module.command_of(arena, call.args_json);
+        if (notes_module.is_sleep_poll(command)) sleep = try notes_module.sleep_hint(
+            arena,
+            command,
+            sources.vtable.live_children(sources.context),
+        );
+    }
+    return notes_module.join(
+        arena,
+        &.{ args_note, chain, nav, lesson, project, sleep, last_lines },
+    );
+}
+
+/// The gate's answer for one call; an ask waits for the user. False: the call does not run
+/// and its result says why.
+fn admit(native: *Native, slot: *Slot) TurnError!bool {
+    const arena = slot.arena.allocator();
+    if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
+        slot.result = .{ .text = try std.fmt.allocPrint(
+            arena,
+            CODEMODE_ONLY_REFUSAL,
+            .{ slot.call.name, slot.call.name },
+        ), .is_error = true };
+        slot.refused = true;
+        return false;
+    }
+    switch (native.gate.check(.{
+        .id = slot.call.id,
+        .name = slot.call.name,
+        .args = slot.call.args_json,
+        .stop = &native.stop,
+    })) {
+        .allow => return true,
+        .deny => |why| {
+            slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
             slot.refused = true;
             return false;
-        }
-        switch (native.gate.check(.{ .id = slot.call.id, .name = slot.call.name, .args = slot.call.args_json, .stop = &native.stop })) {
-            .allow => return true,
-            .deny => |why| {
-                slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
-                slot.refused = true;
-                return false;
-            },
-            .ask => |approval| {
-                const waiting_call = try native.gpa.dupe(u8, slot.call.id);
-                native.answer_event.reset();
+        },
+        .ask => |approval| {
+            const waiting_call = try native.gpa.dupe(u8, slot.call.id);
+            native.answer_event.reset();
+            native.lock();
+            native.waiting_approval = true;
+            native.waiting_call = waiting_call;
+            native.unlock();
+            defer {
                 native.lock();
-                native.waiting_approval = true;
-                native.waiting_call = waiting_call;
+                native.waiting_approval = false;
+                native.gpa.free(native.waiting_call);
+                native.waiting_call = &.{};
                 native.unlock();
-                defer {
-                    native.lock();
-                    native.waiting_approval = false;
-                    native.gpa.free(native.waiting_call);
-                    native.waiting_call = &.{};
-                    native.unlock();
-                }
-                var item = try Item.copy(native.gpa, .approval, &.{ approval.call_id, approval.what, approval.tool, approval.policy, approval.asked });
-                item.audit = approval.audit_id;
-                try native.push(item);
-                native.wake.call();
-                native.answer_event.waitUncancelable(native.io);
-                if (native.stopped()) return false;
-                if (native.answer_allow) return true;
-                slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
-                slot.refused = true;
-                return false;
-            },
-        }
-    }
-
-    fn run_one(native: *Native, slot: *Slot) TurnError!void {
-        if (native.stopped()) return;
-        try native.push_tool_start(slot, false);
-        if (try native.admit(slot)) {
-            var call = slot.call;
-            call.steered = &native.steered;
-            var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
-            call.observer = script_calls.observer();
-            slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
-            try native.mask(slot);
-        }
-        try native.push_tool_end(slot);
-    }
-
-    fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void {
-        for (order) |index| {
-            if (native.stopped()) break;
-            try native.push_tool_start(&slots[index], false);
-            slots[index].allowed = try native.admit(&slots[index]);
-        }
-        // One task per read; each writes only its own slot. With no free thread the Io runs the
-        // read here.
-        var group: std.Io.Group = .init;
-        for (order) |index| {
-            if (!slots[index].allowed or native.stopped()) continue;
-            // Checkpoint and rewind change the agent's own state: here, one at a time.
-            if (rewind_module.name_of(slots[index].call.name) != null) {
-                run_read(native, &slots[index]);
-                continue;
             }
-            group.async(native.io, run_read, .{ native, &slots[index] });
-        }
-        // The turn runs on its own thread, so no Io cancel request reaches it. If one does, every
-        // read has still run when `await` returns; the request stays armed for the next point.
-        group.await(native.io) catch |err| switch (err) {
-            error.Canceled => native.io.recancel(),
-        };
-        for (order) |index| {
-            const slot = &slots[index];
-            if (slot.allowed or !std.mem.eql(u8, slot.result.text, History.NOT_STARTED)) try native.push_tool_end(slot);
-        }
+            var item = try Item.copy(
+                native.gpa,
+                .approval,
+                &.{
+                    approval.call_id,
+                    approval.what,
+                    approval.tool,
+                    approval.policy,
+                    approval.asked,
+                },
+            );
+            item.audit = approval.audit_id;
+            try native.push(item);
+            native.wake.call();
+            native.answer_event.waitUncancelable(native.io);
+            if (native.stopped()) return false;
+            if (native.answer_allow) return true;
+            slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
+            slot.refused = true;
+            return false;
+        },
     }
+}
 
-    fn run_read(native: *Native, slot: *Slot) void {
+fn run_one(native: *Native, slot: *Slot) TurnError!void {
+    if (native.stopped()) return;
+    try native.push_tool_start(slot, false);
+    if (try native.admit(slot)) {
         var call = slot.call;
+        call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
-        slot.result = native.run_tool(slot.arena.allocator(), call);
-        native.mask(slot) catch {
-            slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
-        };
+        slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
+        try native.mask(slot);
     }
+    try native.push_tool_end(slot);
+}
 
-    /// Masks the secrets in a result before its end event, the history and the session see it.
-    fn mask(native: *Native, slot: *Slot) error{OutOfMemory}!void {
-        slot.result = try mask_result(slot.arena.allocator(), slot.result, native.config.secrets);
+fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void {
+    for (order) |index| {
+        if (native.stopped()) break;
+        try native.push_tool_start(&slots[index], false);
+        slots[index].allowed = try native.admit(&slots[index]);
     }
-
-    /// `pending`: the model asked for the call and it has not started.
-    fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!void {
-        var item = try Item.copy(native.gpa, .tool_start, &.{ slot.call.id, slot.call.name, slot.call.args_json });
-        item.flag = pending;
-        try native.push(item);
-        native.wake.call();
-    }
-
-    fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
-        native.run_stats.tool(slot.call.name, slot.result.text.len, slot.result.is_error);
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const result = &slot.result;
-        const nested = try nested_patches(arena_state.allocator(), slot.call.id, result.nested);
-        const texts = [_][]const u8{ slot.call.id, result.text, result.details, nested };
-        var item = try Item.copy(native.gpa, .tool_end, &texts);
-        item.flag = slot.result.is_error;
-        try native.push(item);
-        native.wake.call();
-    }
-
-    // The queue
-
-    fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, QueueFull }!void {
-        // push takes the copy, also when it fails.
-        try native.push(.{ .kind = kind, .a = try native.gpa.dupe(u8, text) });
-        native.wake.call();
-    }
-
-    /// Takes the item's texts; a delta after a delta joins it.
-    fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
-        const entered_ns = native.clock.monotonic_ns();
-        defer _ = native.emit_ns.fetchAdd(native.clock.monotonic_ns() -| entered_ns, .monotonic);
-        var owned = item;
-        native.lock();
-        defer native.unlock();
-        const queue = &native.queue;
-        if (owned.kind == .delta and queue.items.len > 0 and queue.items[queue.items.len - 1].kind == .delta) {
-            const last = &queue.items[queue.items.len - 1];
-            const joined = native.gpa.realloc(last.a, last.a.len + owned.a.len) catch |err| {
-                owned.free(native.gpa);
-                return err;
-            };
-            @memcpy(joined[last.a.len..], owned.a);
-            last.a = joined;
-            owned.free(native.gpa);
-            return;
+    // One task per read; each writes only its own slot. With no free thread the Io runs the
+    // read here.
+    var group: std.Io.Group = .init;
+    for (order) |index| {
+        if (!slots[index].allowed or native.stopped()) continue;
+        // Checkpoint and rewind change the agent's own state: here, one at a time.
+        if (rewind_module.name_of(slots[index].call.name) != null) {
+            run_read(native, &slots[index]);
+            continue;
         }
-        if (queue.items.len >= QUEUE_MAX) {
-            owned.free(native.gpa);
-            return error.QueueFull;
-        }
-        queue.append(native.gpa, owned) catch |err| {
+        group.async(native.io, run_read, .{ native, &slots[index] });
+    }
+    // The turn runs on its own thread, so no Io cancel request reaches it. If one does, every
+    // read has still run when `await` returns; the request stays armed for the next point.
+    group.await(native.io) catch |err| switch (err) {
+        error.Canceled => native.io.recancel(),
+    };
+    for (order) |index| {
+        const slot = &slots[index];
+        if (slot.allowed or !std.mem.eql(
+            u8,
+            slot.result.text,
+            History.NOT_STARTED,
+        )) try native.push_tool_end(slot);
+    }
+}
+
+fn run_read(native: *Native, slot: *Slot) void {
+    var call = slot.call;
+    var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
+    call.observer = script_calls.observer();
+    slot.result = native.run_tool(slot.arena.allocator(), call);
+    native.mask(slot) catch {
+        slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+    };
+}
+
+/// Masks the secrets in a result before its end event, the history and the session see it.
+fn mask(native: *Native, slot: *Slot) error{OutOfMemory}!void {
+    slot.result = try mask_result(slot.arena.allocator(), slot.result, native.config.secrets);
+}
+
+/// `pending`: the model asked for the call and it has not started.
+fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!void {
+    var item = try Item.copy(
+        native.gpa,
+        .tool_start,
+        &.{ slot.call.id, slot.call.name, slot.call.args_json },
+    );
+    item.flag = pending;
+    try native.push(item);
+    native.wake.call();
+}
+
+fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
+    native.run_stats.tool(slot.call.name, slot.result.text.len, slot.result.is_error);
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const result = &slot.result;
+    const nested = try nested_patches(arena_state.allocator(), slot.call.id, result.nested);
+    const texts = [_][]const u8{ slot.call.id, result.text, result.details, nested };
+    var item = try Item.copy(native.gpa, .tool_end, &texts);
+    item.flag = slot.result.is_error;
+    try native.push(item);
+    native.wake.call();
+}
+
+// The queue
+
+fn push_text(native: *Native, kind: Kind, text: []const u8) error{ OutOfMemory, QueueFull }!void {
+    // push takes the copy, also when it fails.
+    try native.push(.{ .kind = kind, .a = try native.gpa.dupe(u8, text) });
+    native.wake.call();
+}
+
+/// Takes the item's texts; a delta after a delta joins it.
+fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
+    const entered_ns = native.clock.monotonic_ns();
+    defer _ = native.emit_ns.fetchAdd(native.clock.monotonic_ns() -| entered_ns, .monotonic);
+    var owned = item;
+    native.lock();
+    defer native.unlock();
+    const queue = &native.queue;
+    if (owned.kind == .delta and queue.items.len > 0 and
+        queue.items[queue.items.len - 1].kind == .delta)
+    {
+        const last = &queue.items[queue.items.len - 1];
+        const joined = native.gpa.realloc(last.a, last.a.len + owned.a.len) catch |err| {
             owned.free(native.gpa);
             return err;
         };
+        @memcpy(joined[last.a.len..], owned.a);
+        last.a = joined;
+        owned.free(native.gpa);
+        return;
     }
-
-    // Keepwarm
-
-    /// When the runner's loop should fire the keepwarm timer (wall ms); null: no ping is due.
-    /// No ping while a turn or a ping runs or an approval waits; a turn's idle work does not
-    /// hold it.
-    pub fn keepwarm_due_ms(native: *Native) ?i64 {
-        if (native.running) return null;
-        if (native.thread != null and native.task == .ping) return null;
-        native.lock();
-        const waiting = native.waiting_approval;
-        native.unlock();
-        return native.keepwarm.due_ms(waiting);
+    if (queue.items.len >= QUEUE_MAX) {
+        owned.free(native.gpa);
+        return error.QueueFull;
     }
+    queue.append(native.gpa, owned) catch |err| {
+        owned.free(native.gpa);
+        return err;
+    };
+}
 
-    /// The loop timer fired: a ping goes when one is due. True: a ping started.
-    pub fn keepwarm_fire(native: *Native, now_ms: i64) bool {
-        if (native.running) return false;
-        if (native.thread != null) {
-            // A ping that ended, or a turn's idle work: stop and collect its thread first.
-            _ = native.end_task();
-        }
-        if (!native.keepwarm.fire(now_ms, false)) return false;
-        native.start_task(.ping) catch |err| {
-            std.log.warn("agent: the keep-warm ping did not start: {t}", .{err});
-            return false;
-        };
-        return true;
-    }
+// Keepwarm
 
-    /// Waits for a running ping (tests and shutdown).
-    pub fn keepwarm_wait(native: *Native) void {
-        const thread = native.thread orelse return;
-        assert(native.task == .ping);
-        thread.join();
-        native.thread = null;
-        native.task = .none;
-    }
+/// When the runner's loop should fire the keepwarm timer (wall ms); null: no ping is due.
+/// No ping while a turn or a ping runs or an approval waits; a turn's idle work does not
+/// hold it.
+pub fn keepwarm_due_ms(native: *Native) ?i64 {
+    if (native.running) return null;
+    if (native.thread != null and native.task == .ping) return null;
+    native.lock();
+    const waiting = native.waiting_approval;
+    native.unlock();
+    return native.keepwarm.due_ms(waiting);
+}
 
-    fn ping(native: *Native) void {
-        var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const pin = &(native.pin orelse return);
-        const sent = native.request_of(arena, pin) catch return;
-        var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-        const outcome = transport.call(&native.client, &native.detached, &native.lookups, native.gpa, &sent, native.config.descriptor, native.config.credential, &native.abort_call, collect.sink(), native.options(.ping));
-        const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
-        const usage = collect.usage orelse types.Usage{};
-        _ = native.count(collect.usage);
-        native.keepwarm.pinged(native.clock.wall_ms(), ok and collect.failure == null, usage.cache_read);
+/// The loop timer fired: a ping goes when one is due. True: a ping started.
+pub fn keepwarm_fire(native: *Native, now_ms: i64) bool {
+    if (native.running) return false;
+    if (native.thread != null) {
+        // A ping that ended, or a turn's idle work: stop and collect its thread first.
+        _ = native.end_task();
     }
-};
+    if (!native.keepwarm.fire(now_ms, false)) return false;
+    native.start_task(.ping) catch |err| {
+        std.log.warn("agent: the keep-warm ping did not start: {t}", .{err});
+        return false;
+    };
+    return true;
+}
+
+/// Waits for a running ping (tests and shutdown).
+pub fn keepwarm_wait(native: *Native) void {
+    const thread = native.thread orelse return;
+    assert(native.task == .ping);
+    thread.join();
+    native.thread = null;
+    native.task = .none;
+}
+
+fn ping(native: *Native) void {
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pin = &(native.pin orelse return);
+    const sent = native.request_of(arena, pin) catch return;
+    var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
+    const outcome = transport.call(
+        &native.client,
+        &native.detached,
+        &native.lookups,
+        native.gpa,
+        &sent,
+        native.config.descriptor,
+        native.config.credential,
+        &native.abort_call,
+        collect.sink(),
+        native.options(.ping),
+    );
+    const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
+    const usage = collect.usage orelse types.Usage{};
+    _ = native.count(collect.usage);
+    native.keepwarm.pinged(
+        native.clock.wall_ms(),
+        ok and collect.failure == null,
+        usage.cache_read,
+    );
+}
 
 /// The sink of one call: the text, the thinking, the tool calls and the usage.
 const Collect = struct {

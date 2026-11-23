@@ -2632,7 +2632,7 @@ test "runner: excluded shell commands stay in history but not in the provider re
         .auth = .bearer,
         .wire = .chat,
     };
-    var native: @import("../agent/agent.zig").Native = .init(gpa, io, system.clock(), .{
+    var native: @import("../agent/agent.zig") = .init(gpa, io, system.clock(), .{
         .descriptor = &descriptor,
         .credential = .{ .secret = "test" },
         .model = "m",
