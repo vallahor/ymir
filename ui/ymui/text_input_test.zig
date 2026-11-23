@@ -383,7 +383,8 @@ test "ymui field: two densities preserve the inset, frame, placeholder and IME a
             },
             .border => |edge| {
                 try testing.expectEqual(theme.rgba(.border), edge.color);
-                try testing.expectEqual(@import("metrics.zig").BorderKind.hairline, rest.user_data(&cmd).?.border);
+                const kind = rest.user_data(&cmd).?.border;
+                try testing.expectEqual(@import("metrics.zig").BorderKind.hairline, kind);
                 edge_count += 1;
             },
             .text => |ink| {
