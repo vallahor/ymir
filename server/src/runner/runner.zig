@@ -5004,6 +5004,16 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
             .internal,
             try std.fmt.allocPrint(arena, "cannot write {s}", .{keys.path}),
         ),
+        error.LockTimeout => return runner.reply_kind(
+            message.id,
+            .internal,
+            "Could not lock env (timed out)",
+        ),
+        error.LockUnavailable => return runner.reply_kind(
+            message.id,
+            .internal,
+            "Could not lock env (file error)",
+        ),
     };
     try runner.reply(message.id, try providers_of(arena, keys));
 }

@@ -1013,7 +1013,31 @@ test "providers transport: a fatal status is not sent again" {
 
 const Renewer = struct {
     calls: u32 = 0,
-    fn renew(context: *anyopaque) ?adapter.Credential {
+    /// The prepare step renews: the call gets no second renewal.
+    prepare_renews: bool = false,
+    prepared: u32 = 0,
+
+    fn login(renewer: *Renewer) transport.Login {
+        return .{ .context = renewer, .prepare_fn = prepare, .renew_fn = renew };
+    }
+
+    fn prepare(
+        context: *anyopaque,
+        _: transport.Link,
+        current: adapter.Credential,
+        _: []u8,
+    ) transport.Login.Prepared {
+        const renewer: *Renewer = @ptrCast(@alignCast(context));
+        renewer.prepared += 1;
+        return .{ .credential = current, .renewed = renewer.prepare_renews };
+    }
+
+    fn renew(
+        context: *anyopaque,
+        _: transport.Link,
+        _: adapter.Credential,
+        _: []u8,
+    ) ?adapter.Credential {
         const renewer: *Renewer = @ptrCast(@alignCast(context));
         renewer.calls += 1;
         return .{ .secret = "fresh-token" };
@@ -1030,12 +1054,29 @@ test "providers transport: a 401 on a login renews once and sends the same body"
         .{ .recorded = STREAMS[7].bytes },
     };
     const result = try call_fake(&replies, descriptor.find("openai-chatgpt").?, &collector, .{
-        .renew = .{ .context = &renewer, .function = Renewer.renew },
+        .login = renewer.login(),
     }, 0);
+    try testing.expectEqual(@as(u32, 1), renewer.prepared);
     try testing.expectEqual(@as(u32, 1), renewer.calls);
     try testing.expect(result.outcome.renewed);
     try testing.expect(result.bodies_equal);
     try testing.expectEqualStrings(STREAMS[7].events, collector.out.written());
+}
+
+test "providers transport: a login that renewed before the request gets no second renewal" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var renewer: Renewer = .{ .prepare_renews = true };
+    const replies = [_]fake.Reply{
+        .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" } },
+    };
+    const result = try call_fake(&replies, descriptor.find("openai-chatgpt").?, &collector, .{
+        .login = renewer.login(),
+    }, 0);
+    try testing.expectEqual(@as(u32, 0), renewer.calls);
+    try testing.expect(!result.outcome.renewed);
+    try testing.expectEqual(@as(u32, 1), result.outcome.attempts);
 }
 
 test "providers transport: the abort flag stops the stream with one stop and no event after it" {

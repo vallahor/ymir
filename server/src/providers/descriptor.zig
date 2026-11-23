@@ -45,6 +45,9 @@ pub const Quirks = struct {
     /// `ChatGPT-Account-Id` (from the token).
     codex_headers: bool = false,
     images: Images = .all,
+    /// A host-managed login whose refusal also comes as an expired-token text or an auth error
+    /// code with another status than 401 (the ChatGPT login).
+    login_refusal_text: bool = false,
 };
 
 /// Whether an effort change between two calls keeps the provider's prompt cache.
@@ -104,7 +107,7 @@ pub const BUILT_IN = [_]Descriptor{
         .auth = .subscription,
         .wire = .responses,
         .key_env = "CHATGPT_ACCESS_TOKEN",
-        .quirks = .{ .session_header = true },
+        .quirks = .{ .session_header = true, .login_refusal_text = true },
         .flags = .{ .thinking_in_history = true, .effort_cache_safe = .yes },
     },
     .{

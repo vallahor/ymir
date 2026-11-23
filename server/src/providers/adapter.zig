@@ -28,6 +28,9 @@ pub const Credential = struct {
     secret: []const u8 = "",
 };
 
+/// The most bytes of a credential that a host-managed login renews.
+pub const CREDENTIAL_BYTES_MAX: u32 = 8192;
+
 pub const BuildError = anthropic.BuildError || chat.BuildError || responses.BuildError ||
     error{ CustomWire, UrlTooLong };
 
@@ -247,6 +250,35 @@ pub fn message_of(arena: std.mem.Allocator, body: []const u8) std.mem.Allocator.
     return fallback;
 }
 
+/// The texts of an expired login token in a failure body (lowercase).
+const EXPIRED_TEXTS = [_][]const u8{
+    "token is expired", "token has expired", "token expired", "token_expired", "expired_token",
+};
+
+/// A failure body that refuses the login's token with another status than 401: an expired
+/// token text, or an `invalid_api_key` or `invalid_token` code, or an `authentication_error` or
+/// `invalid_token` type (in `error`, else at the top).
+pub fn refuses_login(arena: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!bool {
+    const lower = try std.ascii.allocLowerString(arena, body);
+    for (EXPIRED_TEXTS) |expired| {
+        if (std.mem.find(u8, lower, expired) != null) return true;
+    }
+    var doc = Document.parse(arena, std.mem.trim(u8, body, " \t\r\n")) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const failure = stream.get(&doc, .root, "error") orelse .root;
+    const code = stream.string(&doc, stream.get(&doc, failure, "code"));
+    const kind = stream.string(&doc, stream.get(&doc, failure, "type"));
+    for ([_][]const u8{ "invalid_api_key", "invalid_token" }) |refused| {
+        if (std.mem.eql(u8, code, refused)) return true;
+    }
+    for ([_][]const u8{ "authentication_error", "invalid_token" }) |refused| {
+        if (std.mem.eql(u8, kind, refused)) return true;
+    }
+    return false;
+}
+
 /// An HTTP failure as a normalized error.
 pub fn failure_of(
     arena: std.mem.Allocator,
@@ -259,4 +291,26 @@ pub fn failure_of(
         .class = class_of_status(status, auth),
         .message = try arena.print("HTTP {d}: {s}", .{ status, message }),
     };
+}
+
+test "adapter: a login refusal is an expired text or an auth code or type, not other failures" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"error\":{\"message\":\"Your Token Has Expired\"}}",
+        "token_expired",
+        "{\"error\":{\"code\":\"invalid_api_key\"}}",
+        "{\"error\":{\"type\":\"authentication_error\"}}",
+        "{\"code\":\"invalid_token\"}",
+        "{\"type\":\"invalid_token\"}",
+    };
+    for (refused) |body| try std.testing.expect(try refuses_login(arena, body));
+    const other = [_][]const u8{
+        "{\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}",
+        "{\"error\":{\"code\":\"model_not_found\"}}",
+        "<html>bad gateway</html>",
+        "",
+    };
+    for (other) |body| try std.testing.expect(!try refuses_login(arena, body));
 }

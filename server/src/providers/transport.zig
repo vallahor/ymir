@@ -348,10 +348,37 @@ pub const Sink = struct {
     }
 };
 
-/// The host's renewal of a host-managed login: a new credential, or null when it failed.
-pub const Renew = struct {
+/// The HTTP client and its connect state, for a host exchange inside a call (a token renewal).
+pub const Link = struct {
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+};
+
+/// The host's credential of a host-managed login. A function writes a new secret into
+/// `buffer` (`adapter.CREDENTIAL_BYTES_MAX` bytes), which lives to the end of the call.
+pub const Login = struct {
     context: *anyopaque,
-    function: *const fn (context: *anyopaque) ?adapter.Credential,
+    /// Before the first attempt: the credential to send, renewed when it ends soon.
+    prepare_fn: *const fn (
+        context: *anyopaque,
+        link: Link,
+        current: adapter.Credential,
+        buffer: []u8,
+    ) Prepared,
+    /// After a refused attempt: a new credential, or null when the renewal failed.
+    renew_fn: *const fn (
+        context: *anyopaque,
+        link: Link,
+        rejected: adapter.Credential,
+        buffer: []u8,
+    ) ?adapter.Credential,
+
+    pub const Prepared = struct {
+        credential: adapter.Credential,
+        /// The login asked for a new credential: the call gets no second renewal.
+        renewed: bool = false,
+    };
 };
 
 pub const Options = struct {
@@ -361,7 +388,7 @@ pub const Options = struct {
     backoff_ms_max: u32 = BACKOFF_MS_MAX,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
     /// Null: no renewal (a plugin provider without a credential strategy also gets no retry).
-    renew: ?Renew = null,
+    login: ?Login = null,
     /// Overrides the descriptor's base URL (the fake provider, a proxy).
     base_url: ?[]const u8 = null,
     /// `YMIR_CALL_BODY`: each request body, not a ping's, replaces this file. Empty: off.
@@ -446,6 +473,16 @@ pub fn call(
 
     var outcome: Outcome = .{ .body_bytes = @intCast(@min(body.len, std.math.maxInt(u32))) };
     var credential = credential_first;
+    // One buffer for the prepared secret, one for the renewed secret: the renewal reads the
+    // rejected one while it writes the new one.
+    var secret_buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    var renew_left = true;
+    const link: Link = .{ .client = client, .detached = detached, .lookups = lookups };
+    if (options.login) |login| {
+        const prepared = login.prepare_fn(login.context, link, credential, &secret_buffers[0]);
+        credential = prepared.credential;
+        if (prepared.renewed) renew_left = false;
+    }
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
     // Each pass is one attempt; the retry limit and one renewal bound the loop.
@@ -480,9 +517,11 @@ pub fn call(
             .done => break,
             .failure => |failure| {
                 const retries_used = outcome.attempts - 1 - @intFromBool(outcome.renewed);
-                if (failure.class == .auth_renew and !outcome.renewed) {
-                    if (options.renew) |renew| {
-                        if (renew.function(renew.context)) |fresh| {
+                if (failure.class == .auth_renew and renew_left and !outcome.renewed) {
+                    if (options.login) |login| {
+                        renew_left = false;
+                        const buffer = &secret_buffers[1];
+                        if (login.renew_fn(login.context, link, credential, buffer)) |fresh| {
                             credential = fresh;
                             outcome.renewed = true;
                             continue;
@@ -490,7 +529,7 @@ pub fn call(
                     }
                 }
                 // A login without a renewal strategy (a plugin provider) gets no retry.
-                const may_retry = options.renew != null or descriptor.auth != .subscription;
+                const may_retry = options.login != null or descriptor.auth != .subscription;
                 if (failure.class == .retryable and may_retry) {
                     if (retries_used < options.retry_max) {
                         // A cancel ends the wait at once; the next pass sends the stop.
@@ -645,7 +684,11 @@ fn attempt(
             error.ReadFailed, error.StreamTooLong => "",
         };
         if (abort.is_set()) return cancel_early(sink, outcome);
-        return .{ .failure = try adapter.failure_of(arena, status, text, descriptor.auth) };
+        var failure = try adapter.failure_of(arena, status, text, descriptor.auth);
+        if (descriptor.quirks.login_refusal_text and try adapter.refuses_login(arena, text)) {
+            failure.class = .auth_renew;
+        }
+        return .{ .failure = failure };
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
     defer parser.deinit();

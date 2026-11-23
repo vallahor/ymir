@@ -23,6 +23,7 @@ const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
+const ChatgptLogin = @import("chatgpt_login.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
 const policy_section = @import("../policy/section.zig");
@@ -861,6 +862,8 @@ pub fn run(
     // The models read the provider keys of the shell and of ymir's env file.
     var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
     defer keys.deinit();
+    // The ChatGPT login renews its token in that file.
+    var chatgpt: ChatgptLogin = .init(gpa, io, secrets.env_file);
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -896,6 +899,7 @@ pub fn run(
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
     models.keys = &keys;
+    models.chatgpt = &chatgpt;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
     models.set_gate(gate.agent_gate());
@@ -1803,6 +1807,8 @@ const Models = struct {
     /// The provider keys that `env` reads; a changed key selects again.
     keys: ?*const provider_keys.Keys = null,
     keys_generation: u32 = 0,
+    /// The ChatGPT login: the `openai-chatgpt` calls renew their token with it.
+    chatgpt: ?*ChatgptLogin = null,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -2052,6 +2058,13 @@ const Models = struct {
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
+        // A plugin provider that overrides `openai-chatgpt` renews nothing.
+        const chatgpt = std.mem.eql(u8, config.descriptor.id, ChatgptLogin.PROVIDER) and
+            plugin_provider_of(entries, ChatgptLogin.PROVIDER) == null;
+        models.native.config.transport.login = if (models.chatgpt) |login|
+            (if (chatgpt) login.login() else null)
+        else
+            null;
         models.put_tools_mode(tools_mode);
         models.slot = slot;
         models.model_arena.deinit();
