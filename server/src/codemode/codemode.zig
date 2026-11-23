@@ -2676,6 +2676,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         result.details_json,
         "{\"outcome\":\"timeout\"}",
     )) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
+    if (helper == .brief_of or helper == .worker_activity) {
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        return lib.ret1(ev, try helpers.worker_look_result(ev, details));
+    }
     // me() or parent() with no run: nil.
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
     if (result.details_json.len > 0) return lib.ret1(

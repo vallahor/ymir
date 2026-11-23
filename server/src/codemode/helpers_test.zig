@@ -528,6 +528,11 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
+        if (helper == .worker_activity) return .{
+            .text = "No running or sleeping workers.",
+            .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
+        };
+        if (helper == .brief_of) return .{ .text = "worker: no worker w0", .failed = true };
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
@@ -1709,6 +1714,8 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "claim",
         "worker",
         "workers",
+        "worker_activity",
+        "brief_of",
         "done",
         "decide",
         "decisions",
@@ -1726,7 +1733,12 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
         // A valid db request reaches the binding, not the missing-SQL check.
-        const args = if (std.mem.eql(u8, name, "db")) "{schema=true}" else "{}";
+        const args = if (std.mem.eql(u8, name, "db"))
+            "{schema=true}"
+        else if (std.mem.eql(u8, name, "brief_of"))
+            "{id='w0'}"
+        else
+            "{}";
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
         const result = try codemode.run(
             testing.allocator,
@@ -1791,6 +1803,46 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             "it\",\"worktree\":false}",
         desk.seen,
     );
+}
+
+test "codemode helpers: worker look checks its arguments and returns data or raises" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "local r = worker_activity{minutes=1}; assert(#r.workers == 0); return r",
+            .text = "No running or sleeping workers.",
+            .seen = "worker_activity {\"minutes\":1}",
+        },
+        .{
+            .source = "return select(2, pcall(brief_of, 'w0'))",
+            .text = "worker: no worker w0",
+            .seen = "brief_of {\"id\":\"w0\"}",
+        },
+        .{
+            .source = "return select(2, pcall(brief_of, {}))",
+            .text = "brief_of: id is required; fields: id",
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(worker_activity, {zz=1}))",
+            .text = "worker_activity: unknown field zz; fields: id, minutes",
+            .seen = "",
+        },
+    };
+    for (cases) |case| {
+        desk.seen = "";
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), case.source, .{
+            .stop = &stop,
+            .coordination = desk.coordination(),
+        });
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqualStrings(case.seen, desk.seen);
+    }
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {

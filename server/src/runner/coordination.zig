@@ -199,6 +199,7 @@ fn helper_call(
         .me, .parent, .children, .siblings => coordination.runs_of(arena, helper),
         .worker => coordination.worker(arena, args_json),
         .workers => coordination.worker_facts(arena, .workers, args_json),
+        .brief_of, .worker_activity => coordination.worker_look(arena, helper, args_json),
         .done => coordination.done(arena, args_json),
         .decide => coordination.decide(arena, args_json),
         .decisions => coordination.decisions(arena, args_json),
@@ -1028,6 +1029,157 @@ fn runs_of(
         .text = if (count == 0) "no runs" else text.written(),
         .details_json = try arena.print("[{s}]", .{rows.written()}),
     };
+}
+
+const LookArgs = struct { id: []const u8 = "", minutes: f64 = 0 };
+const NO_LIVE_WORKERS = "No running or sleeping workers.";
+
+fn worker_look(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const bad_json: catalog_module.Result = .{
+        .text = "worker_look: the arguments are not JSON",
+        .failed = true,
+    };
+    const input = parse_args(std.json.Value, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return bad_json,
+    };
+    if (input != .object) return bad_json;
+    const id = input.object.get("id") orelse std.json.Value{ .string = "" };
+    if (id != .string) return bad_json;
+    const minutes: f64 = if (input.object.get("minutes")) |field| switch (field) {
+        .integer => |number| @floatFromInt(number),
+        .float => |number| number,
+        else => return bad_json,
+    } else 0;
+    const args: LookArgs = .{ .id = id.string, .minutes = minutes };
+    if (helper == .brief_of and args.id.len == 0) return .{
+        .text = "brief_of: which worker (id)?",
+        .failed = true,
+    };
+    return coordination.read_worker_look(arena, helper, args) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .text = "worker: project.db cannot be opened", .failed = true },
+    };
+}
+
+fn read_worker_look(
+    coordination: *Coordination,
+    arena: Allocator,
+    helper: helpers_module.Helper,
+    args: LookArgs,
+) !catalog_module.Result {
+    const caller = coordination.coordinator.caller.id;
+    const columns = "SELECT id, name, state, coalesce(json_extract(data, '$.task'), ''), " ++
+        "answer, data FROM run ";
+    const all = args.id.len == 0;
+    var statement = try coordination.db.prepare(if (all)
+        columns ++ "WHERE parent = ?1 AND state IN ('running', 'sleeping') ORDER BY created, id"
+    else
+        columns ++ "WHERE id = ?1 OR name = ?1 ORDER BY id = ?1 DESC, " ++
+            "(state IN ('running', 'sleeping', 'queued')) DESC, parent = ?2 DESC, " ++
+            "created DESC, id LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, if (all) caller else args.id);
+    if (!all) try statement.bind_text(2, caller);
+    if (!try statement.step()) {
+        if (!all) return .{ .text = try arena.print("worker: no worker {s}", .{args.id}), .failed = true };
+        return .{
+            .text = NO_LIVE_WORKERS,
+            .details_json = "{\"workers\":[],\"text\":\"" ++ NO_LIVE_WORKERS ++ "\"}",
+        };
+    }
+    if (helper == .brief_of) return try worker_brief(arena, &statement);
+    return try coordination.worker_activity(arena, &statement, args);
+}
+
+fn worker_brief(arena: Allocator, row: *sqlite.Statement) !catalog_module.Result {
+    const id = row.column_text(0);
+    const name = row.column_text(1);
+    const state = row.column_text(2);
+    const task = row.column_text(3);
+    const report = row.column_text(4);
+    const heading = if (name.len == 0) id else try arena.print("{s} ({s})", .{ id, name });
+    const text = try arena.print(
+        "Task of {s} ({s}):\n{s}\n\nSent later (0):\n\nLast report:\n{s}" ++
+            "\n\nResult: none (no report{{}} in this attempt)\n\nNo branch of its own.",
+        .{ heading, state, task, if (report.len == 0) "(none yet)" else report },
+    );
+    return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .id = id,
+        .name = name,
+        .state = state,
+        .task = task,
+        .report = report,
+        .branch = "",
+        .base = "",
+        .later = &[0]struct {}{},
+        .ahead = 0,
+        .commits = &[0]struct {}{},
+        .note = "",
+        .text = text,
+    }, .{}) };
+}
+
+const WorkerActivity = struct {
+    id: []const u8,
+    name: []const u8,
+    state: []const u8,
+    minutes: i64,
+    started_s: i64,
+    attempt: u32,
+    line: []const u8,
+};
+
+fn worker_activity(
+    coordination: *Coordination,
+    arena: Allocator,
+    row: *sqlite.Statement,
+    args: LookArgs,
+) !catalog_module.Result {
+    const minutes: i64 = if (args.minutes >= 1 and args.minutes < @as(f64, @floatFromInt(std.math.maxInt(i64))))
+        @intFromFloat(args.minutes)
+    else
+        20;
+    var rows: std.ArrayList(WorkerActivity) = .empty;
+    const time = coordination.clock.wall_ms();
+    const all = args.id.len == 0;
+    while (true) {
+        const data = try parse_args(run_module.Run, arena, row.column_text(5));
+        const id = try arena.dupe(u8, row.column_text(0));
+        const name = try arena.dupe(u8, row.column_text(1));
+        const state = try arena.dupe(u8, row.column_text(2));
+        const line = try arena.print("{s} {s}", .{ if (name.len == 0) id else name, state });
+        const activity: WorkerActivity = .{
+            .id = id,
+            .name = name,
+            .state = state,
+            .minutes = minutes,
+            .started_s = if (data.started_ms > 0)
+                @divTrunc(@max(time -| data.started_ms, 0), 1_000)
+            else
+                -1,
+            .attempt = data.attempts,
+            .line = line,
+        };
+        if (!all) return .{
+            .text = line,
+            .details_json = try std.json.Stringify.valueAlloc(arena, activity, .{}),
+        };
+        try rows.append(arena, activity);
+        if (!try row.step()) break;
+    }
+    const lines = try arena.alloc([]const u8, rows.items.len);
+    for (rows.items, lines) |item, *line| line.* = item.line;
+    const text = try std.mem.join(arena, "\n", lines);
+    return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .workers = rows.items,
+        .text = text,
+    }, .{}) };
 }
 
 const WorkerArgs = struct {

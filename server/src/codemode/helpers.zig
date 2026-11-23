@@ -83,6 +83,8 @@ pub const Helper = enum {
     claim,
     worker,
     workers,
+    worker_activity,
+    brief_of,
     done,
     decide,
     decisions,
@@ -109,6 +111,8 @@ pub const COORDINATION = [_]Helper{
     .claim,
     .worker,
     .workers,
+    .worker_activity,
+    .brief_of,
     .done,
     .decide,
     .decisions,
@@ -449,6 +453,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = WORKERS_HELP,
         .returns = "rows, text",
     },
+    .worker_activity = .{
+        .fields = &.{ "id", "minutes" },
+        .usage = "worker_activity{id?, minutes?}",
+        .returns = "activity data for one worker or {workers, text}",
+    },
+    .brief_of = .{
+        .fields = &.{"id"},
+        .usage = "brief_of{id} or brief_of(id)",
+        .returns = "the worker's brief as data and text",
+    },
     .worker = .{
         .fields = &(WORKER_FILTER_FIELDS ++ [_][]const u8{
             "cancel", "model", "effort", "brief", "steer", "action", "dry", "discard", "expect",
@@ -693,6 +707,8 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .claim = null,
     .worker = null,
     .workers = null,
+    .worker_activity = null,
+    .brief_of = null,
     .done = null,
     .decide = null,
     .decisions = null,
@@ -948,11 +964,49 @@ fn fail_at(
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
 
+/// Both worker look helpers accept a string in place of {id=...}.
+fn worker_look_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
+    const input = if (given.kind == .string) input: {
+        const fields = try new_table(ev);
+        try put(ev, fields, "id", given);
+        break :input value.table_value(fields);
+    } else if (helper == .worker_activity and !value.truthy(given))
+        value.table_value(try new_table(ev))
+    else
+        given;
+    const fields = try check_named(ev, helper, input, false);
+    if (helper == .brief_of and get(ev, fields, "id").kind == .nil) {
+        return eval.throw(ev, "brief_of: id is required; fields: id");
+    }
+    return value.table_value(fields);
+}
+
+/// The data from worker look has no top-level null fields. A brief (or an activity list)
+/// displays its text field; a single activity row has a line field instead.
+pub fn worker_look_result(ev: *Eval, details: Value) LuaFailure!Value {
+    if (!is_table(ev, details)) return eval.throw(ev, try ev.arena.print(
+        "bad argument #1 to 'for iterator' (table expected, got {s})",
+        .{value.type_name(details)},
+    ));
+    const out = try new_table(ev);
+    var key = NIL;
+    while (value.table_next(&ev.o, details.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.v.kind == .table and next.v.u.t == ev.json_null) continue;
+        try value.raw_set(&ev.o, ev.arena, out, next.k, next.v);
+    }
+    return if (get(ev, out, "text").kind == .string) text_result(ev, out) else value.table_value(out);
+}
+
 /// The named argument table of a coordination helper, as it goes to the Coordination
 /// interface: without the call options (expect, always), then through `check_named`. A value
 /// that is no table, and claim's list of paths, go as they are.
 pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
     assert(is_coordination(helper));
+    if (helper == .brief_of or helper == .worker_activity) {
+        return worker_look_fields(ev, helper, given);
+    }
     if (given.kind == .nil and helper == .db) return eval.throw(ev, DB_NEEDS_SQL);
     if (!is_table(ev, given)) return given;
     if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return given;
