@@ -401,16 +401,16 @@ fn read_form(
         return files.open_error(arena, context, "read", full, err);
     const kind = stat.kind;
     const region = args.int("region");
-    const kinds = outline_kinds(args) orelse return files.fail(
+    const selection = outline_kinds(args) orelse return files.fail(
         arena,
         "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]",
         .{},
     );
     const callers = args.boolean("callers");
     // body=true with kinds: the definitions of those kinds with their lines, as names give.
-    const bodies: KindSet = if (args.boolean("body")) kinds else .empty;
+    const bodies: KindSelection = if (args.boolean("body")) selection else .{};
     if (kind == .directory) {
-        if (names.len > 0 or bodies.count() > 0) return name_search(
+        if (names.len > 0 or bodies.set.count() > 0) return name_search(
             arena,
             context,
             finder,
@@ -423,11 +423,11 @@ fn read_form(
         );
         if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; " ++
             "outline=true lists its files' definitions, symbol= searches it", .{shown});
-        return folder_outline(arena, context, finder, full, kinds, structured);
+        return folder_outline(arena, context, finder, full, selection.set, structured);
     }
     const data = if (source_left) |left| switch (try read_source(arena, context, full, left)) {
         .bytes => |bytes| bytes,
-        .failure => |failure| return if (bodies.count() > 0)
+        .failure => |failure| return if (bodies.set.count() > 0)
             files.fail(arena, "incomplete kind scope: {s}", .{failure.text})
         else
             failure,
@@ -443,7 +443,7 @@ fn read_form(
                 "outline or region",
             .{shown},
         );
-    if (names.len > 0 or bodies.count() > 0) {
+    if (names.len > 0 or bodies.set.count() > 0) {
         const sources = try arena.dupe(Source, &.{source});
         return answer(
             arena,
@@ -456,12 +456,12 @@ fn read_form(
             shown,
             callers,
             structured,
-            source_left != null,
+            if (source_left != null) shown else null,
         );
     }
     if (region) |line| return region_answer(arena, source, line, structured);
     var outline = source;
-    outline.entries = try keep_kinds(arena, source.entries, kinds);
+    outline.entries = try keep_kinds(arena, source.entries, selection.set);
     return outline_file(arena, outline, structured);
 }
 
@@ -509,9 +509,22 @@ fn outline_kind(s: []const u8) ?DefKind {
     return OUTLINE_KINDS.get(s);
 }
 
-fn outline_kinds(args: Args) ?KindSet {
-    const v = args.get("kinds") orelse return .empty;
-    var kinds: KindSet = .empty;
+const KindSelection = struct {
+    set: KindSet = .empty,
+    order: [std.enums.values(DefKind).len]DefKind = undefined,
+    count: u32 = 0,
+
+    fn insert(selection: *KindSelection, kind: DefKind) void {
+        if (selection.set.contains(kind)) return;
+        selection.set.insert(kind);
+        selection.order[selection.count] = kind;
+        selection.count += 1;
+    }
+};
+
+fn outline_kinds(args: Args) ?KindSelection {
+    const v = args.get("kinds") orelse return .{};
+    var kinds: KindSelection = .{};
     switch (v) {
         .string => |name| kinds.insert(outline_kind(name) orelse return null),
         .array => |list| for (list.items) |item| {
@@ -724,7 +737,7 @@ fn name_search(
     finder: Finder,
     full: []const u8,
     names: []const []const u8,
-    bodies: KindSet,
+    bodies: KindSelection,
     callers: bool,
     structured: bool,
     source_left: ?*u32,
@@ -733,25 +746,26 @@ fn name_search(
     const prefix = try files.walk_prefix(arena, context, full);
     var sources: std.ArrayList(Source) = .empty;
     var all: std.ArrayList(Entry) = .empty;
+    const has_kinds = bodies.count > 0;
     for (walked.files.items) |relative| {
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
-        const probe = if (source_left == null or bodies.count() == 0) probe: {
+        const probe = if (source_left == null or !has_kinds) probe: {
             // Discovery nominates paths only. The bounded read supplies the eager snapshot.
             const bytes = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
             if (source_left == null and
                 (bytes.len > files.GREP_FILE_BYTES_MAX or files.has_nul(bytes)))
             {
-                if (bodies.count() > 0) return files.fail(
+                if (has_kinds) return files.fail(
                     arena,
                     "incomplete search: {s} is binary or over {d} bytes; narrow the path",
                     .{ relative, files.GREP_FILE_BYTES_MAX },
                 );
                 continue;
             }
-            if (bodies.count() == 0 and !holds_any(bytes, names)) continue;
+            if (!has_kinds and !holds_any(bytes, names)) continue;
             break :probe bytes;
         } else probe: {
             if (finder.language(file_full) == null) continue;
@@ -769,13 +783,13 @@ fn name_search(
             .bytes => |bytes| data: {
                 if (files.has_nul(bytes)) {
                     const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
-                    if (bodies.count() > 0) return .{ .text = why, .failed = true };
+                    if (has_kinds) return .{ .text = why, .failed = true };
                     return eager_search_failure(arena, why);
                 }
                 break :data bytes;
             },
             .failure => |failure| {
-                if (bodies.count() > 0)
+                if (has_kinds)
                     return files.fail(arena, "incomplete kind scope: {s}", .{failure.text});
                 const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
                 return eager_search_failure(arena, why);
@@ -793,10 +807,11 @@ fn name_search(
         try sources.append(arena, source);
         try all.appendSlice(arena, source.entries);
     }
+    const scope = files.display(context, full);
     var where: Io.Writer.Allocating = .init(arena);
     write_where(
         &where.writer,
-        files.display(context, full),
+        scope,
         sources.items.len,
         names,
     ) catch return error.OutOfMemory;
@@ -811,7 +826,7 @@ fn name_search(
         where.written(),
         callers,
         structured,
-        source_left != null,
+        if (source_left != null) scope else null,
     );
 }
 
@@ -865,19 +880,27 @@ fn answer(
     context: *const files.Context,
     finder: Finder,
     names: []const []const u8,
-    bodies: KindSet,
+    bodies: KindSelection,
     sources: []const Source,
     all: []const Entry,
     where: []const u8,
     callers: bool,
     structured: bool,
-    eager: bool,
+    eager_scope: ?[]const u8,
 ) Allocator.Error!Result {
     var picks: std.ArrayList(Pick) = .empty;
     var many: std.ArrayList(Miss) = .empty;
     var missing: std.ArrayList(Miss) = .empty;
+    const exact_union = eager_scope != null and bodies.count > 0;
     for (names) |name| {
         const found = try find(arena, all, name);
+        if (exact_union) {
+            if (found.at.len != 1 or found.partial) return files.fail(
+                arena,
+                "missing or ambiguous exact declaration \"{s}\" in kind union; source not supplied",
+                .{name},
+            );
+        }
         switch (found.at.len) {
             0 => try missing.append(arena, .{ .name = name, .near = try nearest(
                 arena,
@@ -899,9 +922,21 @@ fn answer(
         }
     }
     const named = picks.items.len;
+    var present: KindSet = .empty;
     for (all) |entry| {
-        if (!kind_wanted(bodies, entry.kind) or has_pick(picks.items, entry)) continue;
-        try picks.append(arena, .{ .entry = entry, .asked = "" });
+        if (!kind_wanted(bodies.set, entry.kind)) continue;
+        present.insert(entry.kind);
+        if (entry.kind == .procedure) present.insert(.function);
+        if (!has_pick(picks.items, entry)) try picks.append(arena, .{ .entry = entry, .asked = "" });
+    }
+    if (eager_scope) |scope| {
+        for (bodies.order[0..bodies.count]) |kind| {
+            if (!present.contains(kind)) return files.fail(
+                arena,
+                "no structural definitions of kind \"{t}\" in bounded scope {s}; source not supplied",
+                .{ kind, scope },
+            );
+        }
     }
     const caller_list: ?Callers = if (callers and picks.items.len == 1)
         try find_callers(arena, context, finder, picks.items[0].entry.name)
@@ -918,7 +953,7 @@ fn answer(
             many.items,
             missing.items,
             caller_list,
-            eager,
+            eager_scope != null,
         );
 
     var out: Io.Writer.Allocating = .init(arena);

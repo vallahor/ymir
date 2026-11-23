@@ -3113,6 +3113,32 @@ test "agent core: eager mention prompt body budget reaches the provider" {
         "body budget; entire mention omitted, not truncated", source.len, 1, true);
 }
 
+test "agent core: eager mention L22 rejects an absent kind before publishing source" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var workspace: EagerWorkspace = undefined;
+    try workspace.init(arena);
+    defer workspace.deinit();
+    try workspace.tmp.dir.createDirPath(testing.io, "src");
+    try workspace.put("src/a.zig", "fn first() void {}\n");
+    const cases = [_]struct { token: []const u8, why: []const u8 }{
+        .{ .token = "@src/a.zig:$method@", .why = "no structural definitions of kind \"method\" in bounded scope src/a.zig; " ++
+            "source not supplied" },
+        .{ .token = "@src/a.zig:first:$method@", .why = "no structural definitions of kind \"method\" in bounded scope src/a.zig; " ++
+            "source not supplied" },
+        .{ .token = "@src/:first:$method:$class@", .why = "no structural definitions of kind \"method\" in bounded scope src; " ++
+            "source not supplied" },
+        .{ .token = "@src/a.zig:fir:$method@", .why = "missing or ambiguous exact declaration \"fir\" in kind union; source not supplied" },
+    };
+    for (cases) |case| try workspace.expect_prompt(
+        arena,
+        case.token,
+        try eager_no_page(arena, case.token, case.why),
+        "read ",
+    );
+}
+
 test "agent core: eager mention read outcomes reach the provider without source" {
     const source =
         \\{"items":[{"path":"a.zig","name":"first","kind":"function",
