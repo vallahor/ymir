@@ -12,6 +12,14 @@ const discover = @import("discover.zig");
 
 pub const TIMEOUT_MS: u32 = 20_000;
 const PATH_BYTES_MAX = 96;
+const ROOT_TEMPLATE = "/tmp/yh.XXXXXXXX";
+const LIVE_TMP_SUFFIX = "/.ymir/local/tmp";
+const Dir = std.Io.Dir;
+
+pub const StartError = RootError || Dir.CreateDirPathError || discover.StartError || error{
+    FixtureNotBounded,
+    SkipZigTest,
+};
 /// The test harness of the server's lifeline (server/src/platform/lifeline.zig): a host, its
 /// runners and a host that ymir-tui starts end when the test process is gone, also when the
 /// test process was killed and ran no teardown.
@@ -26,7 +34,7 @@ pub const Fixture = struct {
     project_len: usize = 0,
     url_buffer: [128]u8 = undefined,
     /// The server binary's absolute path: the host starts in the project folder.
-    server_buffer: [1024]u8 = undefined,
+    server_buffer: [Dir.max_path_bytes]u8 = undefined,
     server_len: usize = 0,
     /// Keep the serialized provider request under the private root for context tests.
     capture_body: bool = false,
@@ -48,30 +56,37 @@ pub const Fixture = struct {
         return fixture.server_buffer[0..fixture.server_len];
     }
 
-    /// Makes the root, starts `ymir-server fake-provider FAKE_ARGS`, then the host.
-    pub fn start(fixture: *Fixture, gpa: std.mem.Allocator, io: std.Io, fake_args: []const []const u8) !void {
+    /// Checks the root before starting `ymir-server fake-provider FAKE_ARGS` or the host.
+    pub fn start(
+        fixture: *Fixture,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        fake_args: []const []const u8,
+    ) StartError!void {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
         if (test_options.ymir_server.len == 0) return error.SkipZigTest;
-        fixture.server_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_server, &fixture.server_buffer);
+        std.debug.assert(fixture.root_len == 0);
+        std.debug.assert(fixture.fake == null);
+        std.debug.assert(fixture.host == null);
+        const cwd = Dir.cwd();
+        fixture.server_len = try cwd.realPathFile(
+            io,
+            test_options.ymir_server,
+            &fixture.server_buffer,
+        );
         const server = fixture.server_path();
-        var random: [4]u8 = undefined;
-        io.random(&random);
-        const base = std.testing.environ.getPosix("YMIR_SCRATCH") orelse "/tmp";
-        const root_path = try std.mem.print(&fixture.root_buffer, "{s}/yc_{x:0>8}", .{
-            base, std.mem.readInt(u32, &random, .little),
-        });
-        fixture.root_len = root_path.len;
+        fixture.root_len = try make_root(gpa, io, &fixture.root_buffer);
         errdefer fixture.stop(io);
-        const cwd = std.Io.Dir.cwd();
+        const root_path = fixture.root();
         var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        // The root's .git ends the project walk of every folder in the fixture: a fixture
-        // under a git checkout never takes the checkout (and its .ymir/local) as its project.
+        // Bound the project walk for both the private HOME and the project.
         try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/.git", .{root_path}));
         try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/h", .{root_path}));
         try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/p/.git", .{root_path}));
-        fixture.project_len = (try std.mem.print(&fixture.project_buffer, "{s}/p", .{root_path})).len;
         const home = try std.mem.print(&path_buffer, "{s}/h", .{root_path});
+        const project_path = try std.mem.print(&fixture.project_buffer, "{s}/p", .{root_path});
+        fixture.project_len = project_path.len;
         if (!std.mem.eql(u8, project_root_of(io, home), root_path)) return error.FixtureNotBounded;
-        const project_path = fixture.project();
         if (!std.mem.eql(u8, project_root_of(io, project_path), project_path)) {
             return error.FixtureNotBounded;
         }
@@ -82,30 +97,34 @@ pub const Fixture = struct {
         @memcpy(fake_argv[2..][0..fake_args.len], fake_args);
         var pid_buffer: [24]u8 = undefined;
         const harness_pid = try std.mem.print(&pid_buffer, "{d}", .{self_pid()});
-        var fake_environ: std.process.Environ.Map = .init(gpa);
-        defer fake_environ.deinit();
-        try fake_environ.put("PATH", "/usr/bin:/bin");
-        try fake_environ.put(HARNESS_ENV, harness_pid);
+        var environ_map: std.process.Environ.Map = .init(gpa);
+        defer environ_map.deinit();
+        try environ_map.put("PATH", "/usr/bin:/bin");
+        try environ_map.put("HOME", home);
+        try environ_map.put("TMPDIR", try std.mem.print(&path_buffer, "{s}/", .{root_path}));
+        try environ_map.put(discover.STATE_ENV, root_path);
+        try environ_map.put(HARNESS_ENV, harness_pid);
         fixture.fake = try std.process.spawn(io, .{
             .argv = fake_argv[0 .. fake_args.len + 2],
-            .environ_map = &fake_environ,
+            .cwd = .{ .path = project_path },
+            .environ_map = &environ_map,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
         });
         var line_buffer: [discover.LINE_BYTES_MAX]u8 = undefined;
-        const url = try discover.wait_line(io, fixture.fake.?.stdout.?, "listening on ", &line_buffer, discover.timeout_of(io, TIMEOUT_MS));
+        const url = try discover.wait_line(
+            io,
+            fixture.fake.?.stdout.?,
+            "listening on ",
+            &line_buffer,
+            discover.timeout_of(io, TIMEOUT_MS),
+        );
         @memcpy(fixture.url_buffer[0..url.len], url);
 
-        var environ_map: std.process.Environ.Map = .init(gpa);
-        defer environ_map.deinit();
-        try environ_map.put("PATH", "/usr/bin:/bin");
-        try environ_map.put("HOME", try std.mem.print(&path_buffer, "{s}/h", .{root_path}));
-        try environ_map.put("TMPDIR", try std.mem.print(&path_buffer, "{s}/", .{root_path}));
         try environ_map.put("YMIR_PROVIDER_FAKE_URL", fixture.url_buffer[0..url.len]);
         try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
         try environ_map.put("YMIR_MODEL", "fake/m");
-        try environ_map.put(HARNESS_ENV, harness_pid);
         if (fixture.capture_body) {
             const path = try std.mem.print(&path_buffer, "{s}/" ++ BODY_FILE, .{root_path});
             try environ_map.put("YMIR_CALL_BODY", path);
@@ -133,6 +152,135 @@ pub const Fixture = struct {
         fixture.root_len = 0;
     }
 };
+
+const RootError = std.process.RunError || Dir.RealPathFileError || Dir.StatFileError ||
+    std.mem.PrintError || error{
+    FixtureRootInProject,
+    FixtureRootInRealHomeState,
+    FixtureTmpInProjectState,
+    MissingFixtureHome,
+    InvalidFixtureRoot,
+};
+
+fn make_root(gpa: std.mem.Allocator, io: std.Io, buffer: []u8) RootError!usize {
+    if (std.testing.environ.getPosix("TMPDIR")) |temp| try refuse_ambient_tmp(gpa, io, temp);
+    const home = std.testing.environ.getPosix("HOME") orelse return error.MissingFixtureHome;
+    if (!std.fs.path.isAbsolutePosix(home)) return error.MissingFixtureHome;
+
+    var temp_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const cwd = Dir.cwd();
+    const temp_len = try cwd.realPathFile(io, "/tmp", &temp_buffer);
+    const temp = temp_buffer[0..temp_len];
+    if (!std.mem.eql(u8, temp, "/tmp")) {
+        if (builtin.os.tag != .macos) return error.InvalidFixtureRoot;
+        if (!std.mem.eql(u8, temp, "/private/tmp")) return error.InvalidFixtureRoot;
+    }
+    try refuse_root(io, temp, home);
+
+    // Never use the agent's scratch or ambient TMPDIR as a runtime root.
+    const environ: std.process.Environ.Map = .init(gpa);
+    const made = try std.process.run(gpa, io, .{
+        .argv = &.{ "/usr/bin/mktemp", "-d", ROOT_TEMPLATE },
+        .environ_map = &environ,
+        .stdout_limit = .limited(ROOT_TEMPLATE.len + 1),
+        .stderr_limit = .limited(PATH_BYTES_MAX),
+        .timeout = discover.timeout_of(io, TIMEOUT_MS),
+    });
+    defer gpa.free(made.stdout);
+    defer gpa.free(made.stderr);
+    const prefix = "/tmp/yh.";
+    if (!made.term.success()) return error.InvalidFixtureRoot;
+    if (made.stdout.len != ROOT_TEMPLATE.len + 1) return error.InvalidFixtureRoot;
+    if (made.stdout[ROOT_TEMPLATE.len] != '\n') return error.InvalidFixtureRoot;
+    if (!std.mem.startsWith(u8, made.stdout, prefix)) return error.InvalidFixtureRoot;
+    const created = made.stdout[0..ROOT_TEMPLATE.len];
+    for (created[prefix.len..]) |byte| {
+        if (!std.ascii.isAlphanumeric(byte)) return error.InvalidFixtureRoot;
+    }
+
+    var physical_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const length = try cwd.realPathFile(io, created, &physical_buffer);
+    const physical = physical_buffer[0..length];
+    if (!std.mem.eql(u8, std.fs.path.dirnamePosix(physical) orelse "", temp)) {
+        return error.InvalidFixtureRoot;
+    }
+    if (!std.mem.eql(u8, std.fs.path.basenamePosix(physical), created["/tmp/".len..])) {
+        return error.InvalidFixtureRoot;
+    }
+    try refuse_root(io, physical, home);
+    return (try std.mem.print(buffer, "{s}", .{physical})).len;
+}
+
+/// Check physical paths before adding the fixture's own .git marker or taking cleanup ownership.
+fn refuse_root(io: std.Io, root_path: []const u8, home: []const u8) RootError!void {
+    const cwd = Dir.cwd();
+    var home_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const home_len = try cwd.realPathFile(io, home, &home_buffer);
+    var path_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const state_path = try std.mem.print(&path_buffer, "{s}/.ymir", .{
+        std.mem.trimEnd(u8, home_buffer[0..home_len], "/"),
+    });
+    if (is_within(root_path, state_path)) return error.FixtureRootInRealHomeState;
+    const state_len = cwd.realPathFile(io, state_path, &home_buffer) catch |err| switch (err) {
+        error.FileNotFound => 0,
+        else => return err,
+    };
+    if (is_within(root_path, home_buffer[0..state_len])) return error.FixtureRootInRealHomeState;
+
+    var folder = root_path;
+    for (0..root_path.len) |_| {
+        const marker = try std.mem.print(&path_buffer, "{s}/.git", .{
+            std.mem.trimEnd(u8, folder, "/"),
+        });
+        if (cwd.statFile(io, marker, .{ .follow_symlinks = false })) |_| {
+            return error.FixtureRootInProject;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        folder = std.fs.path.dirnamePosix(folder) orelse return;
+    }
+    return error.InvalidFixtureRoot;
+}
+
+fn is_within(path: []const u8, parent: []const u8) bool {
+    if (parent.len == 0 or parent.len > path.len) return false;
+    // Use the server's ASCII case rule on macOS, including for a not-yet-created .ymir.
+    const prefix = path[0..parent.len];
+    const equal = if (builtin.os.tag == .macos)
+        std.ascii.eqlIgnoreCase(prefix, parent)
+    else
+        std.mem.eql(u8, prefix, parent);
+    return equal and (path.len == parent.len or path[parent.len] == '/' or parent.len == 1);
+}
+
+fn refuse_ambient_tmp(gpa: std.mem.Allocator, io: std.Io, temp: []const u8) RootError!void {
+    if (temp.len == 0) return;
+    if (temp.len > Dir.max_path_bytes) return error.InvalidFixtureRoot;
+    // Reject both the name we inherited and any alias to existing live scratch.
+    const spelling = try std.fs.path.resolveAllocPosix(gpa, &.{temp});
+    defer gpa.free(spelling);
+    try refuse_live_tmp_path(spelling);
+    var buffer: [Dir.max_path_bytes]u8 = undefined;
+    const length = Dir.cwd().realPathFile(io, temp, &buffer) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    try refuse_live_tmp_path(buffer[0..length]);
+}
+
+fn refuse_live_tmp_path(path: []const u8) RootError!void {
+    if (path.len > Dir.max_path_bytes) return error.InvalidFixtureRoot;
+    var folder = path;
+    for (0..path.len) |_| {
+        const relative_match = std.ascii.eqlIgnoreCase(folder, LIVE_TMP_SUFFIX[1..]);
+        if (relative_match) return error.FixtureTmpInProjectState;
+        if (std.ascii.endsWithIgnoreCase(folder, LIVE_TMP_SUFFIX)) {
+            return error.FixtureTmpInProjectState;
+        }
+        folder = std.fs.path.dirnamePosix(folder) orelse return;
+    }
+}
 
 /// The pid of the test process, for `HARNESS_ENV`.
 pub fn self_pid() i64 {
@@ -177,6 +325,55 @@ fn end_host(host: *discover.Host, io: std.Io) void {
     if (watchdog) |thread| thread.join();
     if (!term.success()) std.log.warn("client test: the host ended: {f}", .{term});
     std.posix.kill(-pid, .KILL) catch {};
+}
+
+test "fixture: refuses unsafe runtime paths" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "p/run");
+    try tmp.dir.writeFile(io, .{ .sub_path = "p/.git", .data = "gitdir: elsewhere\n" });
+    try tmp.dir.createDirPath(io, "h/.ymir/run");
+    try tmp.dir.createDirPath(io, "p/.ymir/local/tmp/run");
+    try tmp.dir.symLink(io, "p/.ymir/local/tmp/run", "temp-alias", .{ .is_directory = true });
+
+    // These are only path probes. No test fixture or child process starts here.
+    const live = "/Users/vallahor/projects/ymir";
+    const home_env = std.testing.environ.getPosix("HOME") orelse return error.MissingFixtureHome;
+    var home_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const home_len = try Dir.cwd().realPathFile(io, home_env, &home_buffer);
+    var state_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const real_state = try std.mem.print(&state_buffer, "{s}/.ymir/probe", .{
+        home_buffer[0..home_len],
+    });
+    try std.testing.expectError(
+        error.FixtureRootInRealHomeState,
+        refuse_root(io, real_state, home_env),
+    );
+    if (Dir.cwd().statFile(io, live ++ "/.git", .{})) |_| {
+        try std.testing.expectError(error.FixtureRootInProject, refuse_root(io, live, home_env));
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    try std.testing.expectError(
+        error.FixtureTmpInProjectState,
+        refuse_ambient_tmp(gpa, io, live ++ LIVE_TMP_SUFFIX),
+    );
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const home = try std.mem.print(&home_buffer, "{s}/h", .{base});
+    var path_buffer: [Dir.max_path_bytes]u8 = undefined;
+    const project = try std.mem.print(&path_buffer, "{s}/p/run", .{base});
+    try std.testing.expectError(error.FixtureRootInProject, refuse_root(io, project, home));
+    const state = try std.mem.print(&path_buffer, "{s}/h/.ymir/run", .{base});
+    try std.testing.expectError(error.FixtureRootInRealHomeState, refuse_root(io, state, home));
+    const temp = try std.mem.print(&path_buffer, "{s}/p/.ymir/local/tmp/missing/", .{base});
+    try std.testing.expectError(error.FixtureTmpInProjectState, refuse_ambient_tmp(gpa, io, temp));
+    const alias = try std.mem.print(&path_buffer, "{s}/temp-alias", .{base});
+    try std.testing.expectError(error.FixtureTmpInProjectState, refuse_ambient_tmp(gpa, io, alias));
 }
 
 fn kill_late(io: std.Io, pid: std.posix.pid_t, ended: *const std.atomic.Value(bool)) void {
