@@ -49,7 +49,7 @@ const USAGE =
     \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
-    \\       --gallery takes [--page NAME]: one kit page (forms)
+    \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions)
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
