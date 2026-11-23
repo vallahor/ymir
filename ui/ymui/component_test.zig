@@ -432,6 +432,43 @@ const HoverControl = enum {
     }
 };
 
+test "ymui component: medium text and icon targets do not move on keyboard focus" {
+    for ([_]f32{ 1, 2 }) |density| {
+        for ([_]HoverControl{ .button, .icon_button }) |control| {
+            var probe: Probe = try .init(pixels.with_density(density), .{});
+            defer probe.deinit();
+            try probe.t.push(.{ .motion = .{ .position = .{ .x = -1, .y = -1 } } });
+            _ = try probe.settle(control);
+            const id = try probe.id_of("control");
+            const box = probe.ctx.box_of(id).?;
+            try std.testing.expectEqual(28, box.height);
+            const label = if (control == .button) "button" else @import("command.zig").Icon.close.glyph();
+            const face = shown(&probe, label) orelse return error.MissingFace;
+            if (control == .button) {
+                try std.testing.expectEqual(12, face.x - box.x);
+                try std.testing.expectEqual(12, box.x + box.width - face.x - face.width);
+            } else {
+                try std.testing.expectEqual(28, box.width);
+                try std.testing.expectEqual(14, face.width);
+                try std.testing.expectEqual(box.center(), face.center());
+            }
+            try std.testing.expectEqual(@as(u8, 0), (try control_fill(&probe)).a);
+            try probe.t.press_key(.tab, .{});
+            _ = try probe.settle(control);
+            try std.testing.expectEqual(box, probe.ctx.box_of(id).?);
+            try std.testing.expectEqual(face, shown(&probe, label).?);
+            try std.testing.expectEqual(@as(u8, 0), (try control_fill(&probe)).a);
+            for (probe.ctx.commands.items) |item| {
+                if (item.kind != .border or item.box.x != box.x) continue;
+                try std.testing.expectEqual(box, item.box);
+                try std.testing.expectEqual(1, item.kind.border.width.left);
+                try std.testing.expectEqual(probe.ctx.options.theme.rgba(.focus), item.kind.border.color);
+                break;
+            } else return error.MissingRing;
+        }
+    }
+}
+
 const Rgba = @import("command.zig").Rgba;
 
 fn control_fill(probe: *Probe) !Rgba {
@@ -448,7 +485,7 @@ const HoverMode = enum { default, animated, reduced };
 fn expect_hover(control: HoverControl, mode: HoverMode) !void {
     var options: context.Options = .{ .reduce_motion = mode == .reduced };
     const style = options.theme.styles.getPtr(switch (control) {
-        .button => .filled,
+        .button => .subtle,
         .icon_button => .icon,
         .list_row => .list,
     });

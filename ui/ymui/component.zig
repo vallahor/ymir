@@ -71,8 +71,7 @@ pub fn divider(ctx: *Context, src: SourceLocation, options: DividerOptions) Erro
 }
 
 pub const IconButtonOptions = struct {
-    /// The side of a square hit target, in logical pixels.
-    side: ?f32 = null,
+    tip: []const u8 = "",
     accessible_label: ?[]const u8 = null,
     key: Key = .none,
     tag: []const u8 = "",
@@ -88,21 +87,25 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const states = hit.states(options.on, options.disabled);
     const resolved = try element.resolve_hover(ctx, src, id, .icon, states);
-    const size: element.Sizing = if (options.side != null and ctx.metrics.unit == .pixel)
-        .{ .fixed = options.side.? * ctx.metrics.line / 20 }
-    else
-        .fit;
+    const side = element.ButtonSize.medium.height(&ctx.metrics);
     try element.styled_open(ctx, id, resolved, .{
-        .width = size,
-        .height = size,
+        .padding = if (ctx.metrics.unit == .pixel) .none else .xs,
+        .width = side,
+        .height = side,
         .align_x = .center,
         .align_y = .center,
-        .padding = .xs,
+        .overlay_border = true,
         .tag = options.tag,
         .semantic = .button,
         .accessible_label = options.accessible_label orelse @tagName(icon),
     });
-    _ = try element.label(ctx, src, icon.glyph(), .{ .color = resolved.text(), .icon = icon, .wrap = .none });
+    try @import("tooltip.zig").request(ctx, id, options.tip, .below);
+    _ = try element.label(ctx, src, icon.glyph(), .{
+        .color = resolved.text(),
+        .icon = icon,
+        .icon_size = .medium,
+        .wrap = .none,
+    });
     ctx.close();
     return hit.fired();
 }
