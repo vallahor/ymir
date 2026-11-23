@@ -151,7 +151,7 @@ pub const Body = struct {
         const theme = &ctx.options.theme;
         const change = if (pixels) change_tints(theme, row.kind, fill, ink) else null;
         const row_fill: Color = if (marked) .selection else fill;
-        const row_ink = if (marked) null else if (change) |colors| colors.row else null;
+        const row_ink = if (marked) null else if (change) |colors| colors.fill else null;
         try tinted_box(ctx, @src(), row_ink, .{
             .key = .{ .number = i },
             .tag = tag,
@@ -160,12 +160,7 @@ pub const Body = struct {
             .fill = row_fill,
             .clip_x = true,
         });
-        const gutter_color = if (marked and pixels)
-            theme.diff_selection_gutter
-        else if (change) |colors|
-            colors.gutter
-        else
-            null;
+        const gutter_color = if (marked and pixels) theme.diff_selection_gutter else null;
         if (gutter_color) |color| {
             try tinted_box(ctx, @src(), color, .{
                 .width = .{ .fixed = gutter },
@@ -198,7 +193,8 @@ pub const Body = struct {
         ymui.row_end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
         if (gutter_color != null) ymui.row_end(ctx);
-        try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
+        const separator: Color = if (change != null and !marked) .none else .border;
+        try stripe(ctx, @src(), g.separator, g.pitch, separator, null);
         try stripe(ctx, @src(), g.text_pad, g.pitch, .none, null);
         const line = store.text(i);
         const spans = store.spans(i);
@@ -223,7 +219,7 @@ pub const Body = struct {
 };
 
 const Rgba = ymui.command.Rgba;
-const ChangeTints = struct { row: Rgba, gutter: Rgba, bar: Rgba };
+const ChangeTints = struct { fill: Rgba, bar: Rgba };
 
 fn change_tints(
     theme: *const ymui.command.Theme,
@@ -238,10 +234,9 @@ fn change_tints(
     };
     const mix = ymui.themes.mix;
     const base = theme.rgba(fill);
-    // Use the stronger tint over the code, not under the line number.
-    const row = if (reference_gutter) |color| mix(base, color, 70) else base;
-    const gutter = mix(theme.rgba(theme.panel_fill), row, 55);
-    return .{ .row = row, .gutter = gutter, .bar = mix(gutter, theme.rgba(ink), 28) };
+    const tint = if (reference_gutter) |color| mix(base, color, 70) else base;
+    const muted = mix(theme.rgba(theme.panel_fill), tint, 55);
+    return .{ .fill = muted, .bar = mix(muted, theme.rgba(ink), 28) };
 }
 
 fn tinted_box(
