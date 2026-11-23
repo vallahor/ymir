@@ -465,7 +465,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         for (ready_events) |ev| dispatch(&h, ev);
     }
     runners.release_all(&h);
-    work.wait_all(&h);
+    work.wait_all(&h) catch |err| {
+        // A pool task can still use the host's storage: no teardown may free it.
+        std.log.err("host: the pool did not stop in time: {t}", .{err});
+        std.process.exit(1);
+    };
     records.finish(gpa, io, config.records_dir);
     return if (h.failed) 1 else 0;
 }

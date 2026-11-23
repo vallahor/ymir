@@ -287,6 +287,38 @@ test "session: a 10k-item replay ends in resync at event 6321 of 15000" {
     }
 }
 
+test "session: a cancelled read stops a full snapshot before its statements" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    _ = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{\"id\":\"t_1\"}"), null);
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    var result = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .full = true,
+        .runner_ready = true,
+        .cancelled = &cancelled,
+    });
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.read, result.failure);
+    try testing.expectEqualStrings("", result.snapshot);
+    cancelled.store(false, .release);
+    var full = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "p_1",
+        .full = true,
+        .cancelled = &cancelled,
+    });
+    defer full.deinit(testing.allocator);
+    try testing.expectEqual(session.Failure.none, full.failure);
+}
+
 test "session: snapshot shape, cut, turn and queue only when running, read while a writer holds the file" {
     var dir = try TestDir.init();
     defer dir.deinit();

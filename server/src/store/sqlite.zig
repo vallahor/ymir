@@ -4,6 +4,7 @@ const std = @import("std");
 const binding = @import("sqlite");
 
 pub const sleep_ms = binding.sleep_ms;
+pub const Interrupt = binding.Interrupt;
 pub const Db = binding.Db;
 pub const Statement = binding.Statement;
 pub const Error = binding.Error;

@@ -257,8 +257,13 @@ pub const SubscribeRead = struct {
     runner_ready: bool = false,
     /// The bytes of the request id, so that the reply stays within one message.
     reply_id_bytes: u32 = 0,
-    /// Set by another thread to stop a replay early (the result is then `read`).
+    /// Set by another thread to stop the read early (the result is then `read`).
     cancelled: ?*const std.atomic.Value(bool) = null,
+
+    fn stopped(request: SubscribeRead) bool {
+        const cancelled = request.cancelled orelse return false;
+        return cancelled.load(.acquire);
+    }
 };
 
 pub const Failure = enum {
@@ -306,12 +311,16 @@ pub const SubscribeResult = struct {
 pub fn read_subscribe(gpa: std.mem.Allocator, request: SubscribeRead) error{OutOfMemory}!SubscribeResult {
     var result: SubscribeResult = .{};
     errdefer result.deinit(gpa);
+    // Declared before the connection: it stays valid until the connection closes.
+    const interrupt: sqlite.Interrupt = .{ .flag = request.cancelled };
     var refusal: store.Refusal = .{};
     var db = store.open(.session, request.db_path, .read_only, &refusal) catch |err| switch (err) {
         error.NoMemory => return error.OutOfMemory,
         else => return result,
     };
     defer db.close();
+    // A cancelled read stops inside a long statement too.
+    db.interrupt_with(&interrupt);
     db.exec("BEGIN") catch return result;
     defer db.exec("ROLLBACK") catch |err| std.log.warn("session: the read rollback failed: {t}", .{err});
     result.last_seq = seq_max(db) catch return result;
@@ -357,7 +366,7 @@ fn replay(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, result: *Subsc
     var bytes: u64 = 0;
     while (spans.items.len < REPLAY_LINES_MAX) {
         if (!try statement.step()) break;
-        if (request.cancelled) |cancelled| if (cancelled.load(.acquire)) return .read;
+        if (request.stopped()) return .read;
         const seq = statement.column_int(0);
         const size = statement.column_int(1);
         if (seq != result.cursor + 1) return .gap;
@@ -391,6 +400,9 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
 
     var title: []const u8 = "";
     var created: i64 = 0;
+    // A cancelled read stops before each statement and each item; the connection's interrupt
+    // stops a long statement.
+    if (request.stopped()) return .read;
     {
         var statement = try db.prepare("SELECT title, created, length(CAST(title AS BLOB)) FROM meta");
         defer statement.finalize();
@@ -404,6 +416,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
     // The data of the running turn's turn.started: the client shows a turn that already ran
     // when it subscribed. A turn.started after `seq` comes as an event.
     var turn: []const u8 = "";
+    if (request.stopped()) return .read;
     {
         var statement = try db.prepare("SELECT type, seq, json_extract(data, '$.data'), length(CAST(json_extract(data, '$.data') AS BLOB)) " ++
             "FROM event WHERE type IN ('turn.started', 'turn.completed') AND seq <= ? ORDER BY seq DESC LIMIT 1");
@@ -422,6 +435,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
     }
     var items: std.ArrayList([]const u8) = .empty;
     var cursor: i64 = 0;
+    if (request.stopped()) return .read;
     {
         const count: u32 = if (request.full) SNAPSHOT_FULL_ITEMS else SNAPSHOT_ITEMS;
         const limit_bytes: i64 = if (request.full) SNAPSHOT_FULL_BYTES else SNAPSHOT_BYTES;
@@ -432,6 +446,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
         var size: i64 = 0;
         var oldest: i64 = 0;
         while (try statement.step()) {
+            if (request.stopped()) return .read;
             const data_bytes = statement.column_int(2);
             if (items.items.len > 0 and (size + data_bytes > limit_bytes or items.items.len == count)) {
                 cursor = oldest;
@@ -446,6 +461,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
     }
     // The queue as the last queue.updated of the running turn left it.
     var queue: []const u8 = "";
+    if (request.stopped()) return .read;
     if (running) {
         var statement = try db.prepare("SELECT payload, length(CAST(payload AS BLOB)) FROM (SELECT json_extract(data, '$.data') AS payload " ++
             "FROM event WHERE type = 'queue.updated' AND seq <= ? AND json_valid(data) AND seq > (SELECT COALESCE(MAX(seq), 0) " ++
@@ -460,6 +476,7 @@ fn snapshot(gpa: std.mem.Allocator, db: Db, request: SubscribeRead, seq: i64, w:
         if (!std.mem.startsWith(u8, queue, "[{")) queue = "";
     }
     var skills: []const u8 = "";
+    if (request.stopped()) return .read;
     if (cursor > 0) {
         skills = (try skill_baseline(arena, db, cursor)) orelse return .limit;
     }
