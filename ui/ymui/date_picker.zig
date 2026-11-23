@@ -10,6 +10,7 @@ const id_file = @import("id.zig");
 const Context = context.Context;
 const Error = context.Error;
 const Date = calendar_file.Date;
+const DateRange = calendar_file.DateRange;
 
 pub const DatePickerOptions = struct {
     key: id_file.Key = .none,
@@ -39,6 +40,26 @@ pub fn date_picker(
     value: *?Date,
     options: DatePickerOptions,
 ) Error!Result {
+    return picker(Date, ctx, src, value, options);
+}
+
+/// Commit the range and close the popup after the second pick.
+pub fn date_picker_range(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    value: *?DateRange,
+    options: DatePickerOptions,
+) Error!Result {
+    return picker(DateRange, ctx, src, value, options);
+}
+
+fn picker(
+    comptime Value: type,
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    value: *?Value,
+    options: DatePickerOptions,
+) Error!Result {
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
     const hit = try element.interact(ctx, src, id, .{
@@ -55,16 +76,19 @@ pub fn date_picker(
             state.open = false;
         }
     }
-    try draw_trigger(ctx, hit, state.open, value.*, &options);
+    var bytes: [RANGE_BYTES]u8 = undefined;
+    const text = if (value.*) |selected| display(Value, selected, &bytes) else null;
+    try draw_trigger(ctx, hit, state.open, text, Value == DateRange, &options);
 
+    const grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
     const edges: f32 = @floatFromInt(2 * padding);
     const popup = try popover.popover_begin(ctx, @src(), id, &state.open, .{
         .key = .{ .number = @backingInt(id) },
         .tag = options.popup_tag,
         .side = options.side,
-        .width = 7 * calendar_file.cell_width(&ctx.metrics, options.calendar.size) + edges,
-        .height = 8 * ctx.metrics.control_height(options.calendar.size) + edges,
+        .width = grid.width + edges,
+        .height = grid.height + edges,
     });
     result.opened = popup.opened;
     result.closed = popup.closed != null;
@@ -72,7 +96,10 @@ pub fn date_picker(
         defer popover.popover_end(ctx);
         var settings = options.calendar;
         settings.focus_on_open = popup.opened;
-        const picked = try calendar_file.calendar(ctx, @src(), value, settings);
+        const picked = if (Value == DateRange)
+            try calendar_file.calendar_range(ctx, @src(), value, settings)
+        else
+            try calendar_file.calendar(ctx, @src(), value, settings);
         result.changed = picked.changed;
         if (picked.picked != null) {
             state.open = false;
@@ -104,21 +131,32 @@ fn try_clear(ctx: *Context, src: std.lang.SourceLocation) bool {
     return false;
 }
 
+const RANGE_BYTES = 23;
+
+fn display(comptime Value: type, value: Value, bytes: *[RANGE_BYTES]u8) ?[]const u8 {
+    if (!value.valid()) return null;
+    if (Value == Date) {
+        bytes[0..10].* = value.iso_text();
+        return bytes[0..10];
+    }
+    bytes[0..10].* = value.start.iso_text();
+    bytes[10..13].* = " - ".*;
+    bytes[13..23].* = value.end.iso_text();
+    return bytes;
+}
+
 fn draw_trigger(
     ctx: *Context,
     hit: element.Interaction,
     open: bool,
-    value: ?Date,
+    value: ?[]const u8,
+    range: bool,
     options: *const DatePickerOptions,
 ) Error!void {
-    var bytes: [10]u8 = undefined;
-    const date = if (value) |date| (if (date.valid()) date else null) else null;
-    const text = if (date) |set| text: {
-        bytes = set.iso_text();
-        break :text &bytes;
-    } else options.placeholder;
+    const text = value orelse options.placeholder;
     const placeholder_width = ctx.text_advance(.mono, options.placeholder);
-    const date_width = ctx.text_advance(.mono, "0000-00-00");
+    const sample = if (range) "0000-00-00 - 0000-00-00" else "0000-00-00";
+    const date_width = ctx.text_advance(.mono, sample);
     const states = hit.states(open, options.disabled);
     const look = element.resolve(ctx, .input, .none, states);
     var face = look;
@@ -137,7 +175,7 @@ fn draw_trigger(
     });
     defer ctx.close();
     _ = try element.label(ctx, @src(), text, .{
-        .color = if (date == null and !options.disabled) .muted else face.text(),
+        .color = if (value == null and !options.disabled) .muted else face.text(),
         .mods = face.focus_mark(&ctx.metrics),
         .role = .mono,
         .wrap = .none,

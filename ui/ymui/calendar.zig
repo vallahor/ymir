@@ -96,6 +96,30 @@ fn days_in_month(year: u16, month: u8) u8 {
     };
 }
 
+pub const DateRange = struct {
+    start: Date,
+    end: Date,
+
+    pub fn ordered(first: Date, second: Date) DateRange {
+        return if (first.order_key() <= second.order_key())
+            .{ .start = first, .end = second }
+        else
+            .{ .start = second, .end = first };
+    }
+
+    pub fn valid(range: DateRange) bool {
+        return range.start.valid() and range.end.valid() and
+            range.start.order_key() <= range.end.order_key();
+    }
+
+    fn contains(range: DateRange, date: Date) bool {
+        return date.order_key() >= range.start.order_key() and
+            date.order_key() <= range.end.order_key();
+    }
+};
+
+pub const DISABLED_INTERVALS_MAX = 32;
+
 pub const CalendarOptions = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
@@ -107,8 +131,15 @@ pub const CalendarOptions = struct {
     minimum: Date = .first,
     maximum: Date = .last,
     weekdays_only: bool = false,
-    /// Set for one frame to focus the grid and start at the current selection.
+    /// The view shows at most this many months within the date bounds.
+    /// Multi-month views use tag.YYYY-MM-DD for day tags, rather than tag.D.
+    months: Months = .one,
+    /// Inclusive, ordered intervals. A completed range must not cross any of them.
+    disabled_intervals: []const DateRange = &.{},
+    /// Set for one frame to focus the grid and restart from the current selection.
     focus_on_open: bool = false,
+
+    pub const Months = enum(u8) { one = 1, two, three };
 
     fn clamp(options: *const CalendarOptions, date: Date) Date {
         if (date.order_key() < options.minimum.order_key()) return options.minimum;
@@ -119,7 +150,29 @@ pub const CalendarOptions = struct {
     pub fn allows(options: *const CalendarOptions, date: Date) bool {
         if (!date.valid()) return false;
         if (options.clamp(date).order_key() != date.order_key()) return false;
-        return !options.weekdays_only or date.weekday() < 5;
+        if (options.weekdays_only and date.weekday() >= 5) return false;
+        assert(options.disabled_intervals.len <= DISABLED_INTERVALS_MAX);
+        for (options.disabled_intervals) |interval| {
+            if (interval.contains(date)) return false;
+        }
+        return true;
+    }
+
+    /// Weekday restrictions apply to the endpoints, not the days in between.
+    pub fn allows_range(options: *const CalendarOptions, range: DateRange) bool {
+        if (!range.valid()) return false;
+        if (!options.allows(range.start) or !options.allows(range.end)) return false;
+        assert(options.disabled_intervals.len <= DISABLED_INTERVALS_MAX);
+        for (options.disabled_intervals) |interval| {
+            if (range.contains(interval.start)) return false;
+        }
+        return true;
+    }
+
+    fn month_count(options: *const CalendarOptions) u8 {
+        const span = options.maximum.month_key() - options.minimum.month_key() + 1;
+        assert(span > 0);
+        return @intCast(@min(span, @backingInt(options.months)));
     }
 };
 
@@ -129,37 +182,131 @@ pub const Result = struct {
     picked: ?Date = null,
 };
 
-const State = struct { cursor: ?Date = null, seen: ?Date = null };
+pub const RangeResult = struct {
+    changed: bool = false,
+    /// Set on the second pick, even when the range did not change.
+    picked: ?DateRange = null,
+};
+
+const Selection = union(enum) {
+    single: ?Date,
+    range: ?DateRange,
+
+    fn start(selection: Selection) ?Date {
+        return switch (selection) {
+            .single => |date| if (date) |value| (if (value.valid()) value else null) else null,
+            .range => |range| if (range) |value| blk: {
+                break :blk if (value.valid()) value.start else null;
+            } else null,
+        };
+    }
+
+    fn contains(selection: Selection, date: Date) bool {
+        return switch (selection) {
+            .single => |value| std.meta.eql(value, @as(?Date, date)),
+            .range => |value| if (value) |range| range.valid() and range.contains(date) else false,
+        };
+    }
+};
+
+const View = struct {
+    cursor: Date,
+    first: Date,
+    count: u8,
+
+    fn follow(view: *View, options: *const CalendarOptions) void {
+        view.cursor = options.clamp(view.cursor);
+        const delta = view.cursor.month_key() - view.first.month_key();
+        if (delta < 0) view.first = view.cursor;
+        if (delta >= view.count) view.first = view.cursor.shift_month(1 - @as(i32, view.count));
+        const last_start = options.maximum.shift_month(1 - @as(i32, view.count));
+        if (view.first.month_key() > last_start.month_key()) view.first = last_start;
+        if (view.first.month_key() < options.minimum.month_key()) view.first = options.minimum;
+    }
+};
+
+const State = struct {
+    view: ?View = null,
+    seen: ?Selection = null,
+    anchor: ?Date = null,
+};
 const Hit = element.Interaction;
 const Hits = struct {
     previous: Hit = .{ .id = .none },
     next: Hit = .{ .id = .none },
     days: [DAY_SLOTS]Hit = @splat(.{ .id = .none }),
 };
+const MONTHS_MAX = @backingInt(CalendarOptions.Months.three);
 
 pub fn cell_width(frame: *const metrics.Metrics, size: metrics.ControlSize) f32 {
     return if (frame.unit == .cell) 3 else frame.control_height(size);
 }
 
-/// The grid is seven columns and eight rows, including the month and weekday headers.
-/// All option dates must be valid and ordered. An invalid caller selection is not drawn.
+pub fn grid_size(frame: *const metrics.Metrics, options: *const CalendarOptions) metrics.Size {
+    const count: f32 = @floatFromInt(options.month_count());
+    const gap: f32 = @floatFromInt(frame.space(.sm));
+    return .{
+        .width = count * WEEKDAYS.len * cell_width(frame, options.size) + (count - 1) * gap,
+        .height = (WEEK_COUNT + 2) * frame.control_height(options.size),
+    };
+}
+
+/// All option dates and intervals must be valid and ordered.
+/// An invalid caller selection is not drawn.
 pub fn calendar(
     ctx: *Context,
     src: SourceLocation,
     selected: *?Date,
     options: CalendarOptions,
 ) Error!Result {
+    const picked = (try run(ctx, src, .{ .single = selected.* }, &options)).single;
+    const value = picked orelse return .{};
+    const changed = !std.meta.eql(selected.*, @as(?Date, value));
+    selected.* = value;
+    return .{ .changed = changed, .picked = value };
+}
+
+/// The first pick starts a range. The next allowed pick orders and commits both endpoints.
+/// `focus_on_open` and external changes to the selection cancel an unfinished range.
+pub fn calendar_range(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: *?DateRange,
+    options: CalendarOptions,
+) Error!RangeResult {
+    const picked = (try run(ctx, src, .{ .range = selected.* }, &options)).range;
+    const value = picked orelse return .{};
+    const changed = !std.meta.eql(selected.*, @as(?DateRange, value));
+    selected.* = value;
+    return .{ .changed = changed, .picked = value };
+}
+
+fn run(
+    ctx: *Context,
+    src: SourceLocation,
+    selection: Selection,
+    options: *const CalendarOptions,
+) Error!Selection {
     assert(options.initial_date.valid());
     assert(options.minimum.valid());
     assert(options.maximum.valid());
     assert(options.minimum.order_key() <= options.maximum.order_key());
+    assert(options.disabled_intervals.len <= DISABLED_INTERVALS_MAX);
+    for (options.disabled_intervals) |interval| assert(interval.valid());
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
-    const current = selected.*;
-    const start = if (current != null and current.?.valid()) current.? else options.initial_date;
-    var cursor = state.cursor orelse start;
-    if (!std.meta.eql(current, state.seen) or options.focus_on_open) cursor = start;
-    cursor = options.clamp(cursor);
+    const start = selection.start() orelse options.initial_date;
+    const initial: View = .{ .first = start, .cursor = start, .count = options.month_count() };
+    var view = state.view orelse initial;
+    if (!std.meta.eql(state.seen, @as(?Selection, selection)) or options.focus_on_open) {
+        view = initial;
+        state.anchor = null;
+    }
+    view.count = initial.count;
+    view.follow(options);
+    if (state.anchor) |anchor| {
+        if (!options.allows(anchor)) state.anchor = null;
+    }
 
     if (options.focus_on_open and !options.disabled) ctx.focus = id;
     const hit = try element.interact(ctx, src, id, .{
@@ -168,20 +315,41 @@ pub fn calendar(
         .disabled = options.disabled,
         .click = false,
     });
-    const shown = cursor;
-    var hits: Hits = .{};
-    var picked = try pointer(ctx, src, id, &cursor, &hits, &options);
+    const shown = view.first;
+    var hits: [MONTHS_MAX]Hits = @splat(.{});
+    var pick = try pointer(ctx, src, id, &view, &hits, options, state.anchor);
     if (hit.focused) {
-        if (navigate(ctx, src, &cursor, &options)) |date| picked = date;
+        if (navigate(ctx, src, &view.cursor, options, state.anchor)) |date| pick = date;
     }
-    const value: ?Date = if (picked) |date| date else current;
-    const visible_hits: Hits = if (shown.month_key() == cursor.month_key()) hits else .{};
-    try draw_grid(ctx, id, cursor, value, &visible_hits, hit.ring, &options);
+    var picked: Selection = switch (selection) {
+        .single => .{ .single = pick },
+        .range => .{ .range = null },
+    };
+    if (selection == .range) if (pick) |date| {
+        if (state.anchor) |anchor| {
+            picked.range = .ordered(anchor, date);
+            state.anchor = null;
+        } else {
+            state.anchor = date;
+        }
+    };
+    const value = if (picked.start() != null) picked else selection;
+    view.follow(options);
+    if (shown.month_key() != view.first.month_key()) hits = @splat(.{});
+    try draw_view(ctx, id, &view, .{
+        .value = value,
+        .anchor = state.anchor,
+        .ring = hit.ring,
+    }, &hits, options);
 
-    state.cursor = cursor;
+    state.view = view;
     state.seen = value;
-    selected.* = value;
-    return .{ .changed = !std.meta.eql(value, current), .picked = picked };
+    return picked;
+}
+
+fn can_pick(options: *const CalendarOptions, date: Date, anchor: ?Date) bool {
+    if (anchor) |start| return options.allows_range(.ordered(start, date));
+    return options.allows(date);
 }
 
 fn navigate(
@@ -189,6 +357,7 @@ fn navigate(
     src: SourceLocation,
     cursor: *Date,
     options: *const CalendarOptions,
+    anchor: ?Date,
 ) ?Date {
     var picked: ?Date = null;
     const events = ctx.frame_events();
@@ -206,11 +375,13 @@ fn navigate(
             .right => cursor.shift_days(1),
             .up => cursor.shift_days(-7),
             .down => cursor.shift_days(7),
+            .home => cursor.shift_days(-@as(i8, @intCast(cursor.weekday()))),
+            .end => cursor.shift_days(6 - @as(i8, @intCast(cursor.weekday()))),
             .page_up => cursor.shift_month(if (key.mods.shift) -12 else -1),
             .page_down => cursor.shift_month(if (key.mods.shift) 12 else 1),
             .enter, .codepoint => saved: {
                 if (key.code == .codepoint and key.codepoint != ' ') continue;
-                if (options.allows(cursor.*)) picked = cursor.*;
+                if (can_pick(options, cursor.*, anchor)) picked = cursor.*;
                 break :saved cursor.*;
             },
             else => continue,
@@ -260,61 +431,112 @@ fn nav_off(options: *const CalendarOptions, date: Date, button: HeaderButton) bo
     };
 }
 
+fn month_id(id: Id, index: usize, options: *const CalendarOptions) Id {
+    if (options.months == .one) return id;
+    return id_file.make(id, @src(), .{ .number = index });
+}
+
 fn pointer(
     ctx: *Context,
     src: SourceLocation,
     id: Id,
-    cursor: *Date,
-    hits: *Hits,
+    view: *View,
+    hits: *[MONTHS_MAX]Hits,
     options: *const CalendarOptions,
+    anchor: ?Date,
 ) Error!?Date {
     if (options.disabled) return null;
-    const shown = cursor.*;
-    hits.previous = try element.interact(ctx, src, nav_id(id, .previous), .{
-        .tab = null,
-        .disabled = nav_off(options, shown, .previous),
-    });
-    hits.next = try element.interact(ctx, src, nav_id(id, .next), .{
-        .tab = null,
-        .disabled = nav_off(options, shown, .next),
-    });
-    if (hits.previous.clicked) cursor.* = options.clamp(shown.shift_month(-1));
-    if (hits.next.clicked) cursor.* = options.clamp(shown.shift_month(1));
+    assert(view.count <= MONTHS_MAX);
+    const first = view.first;
     var picked: ?Date = null;
-    for (&hits.days, 0..) |*hit, slot| {
-        const date = day_at(shown, slot) orelse continue;
-        hit.* = try element.interact(ctx, src, day_id(id, slot, date), .{
-            .tab = null,
-            .disabled = !options.allows(date),
-        });
-        if (hit.clicked) {
-            picked = date;
-            cursor.* = date;
+    for (hits[0..view.count], 0..) |*panel, index| {
+        const month = first.shift_month(@intCast(index));
+        const panel_id = month_id(id, index, options);
+        if (index == 0) {
+            panel.previous = try element.interact(ctx, src, nav_id(panel_id, .previous), .{
+                .tab = null,
+                .disabled = nav_off(options, month, .previous),
+            });
+        }
+        if (index + 1 == view.count) {
+            panel.next = try element.interact(ctx, src, nav_id(panel_id, .next), .{
+                .tab = null,
+                .disabled = nav_off(options, month, .next),
+            });
+        }
+        const step: i32 = if (panel.previous.clicked) -1 else if (panel.next.clicked) 1 else 0;
+        if (step != 0) {
+            view.first = first.shift_month(step);
+            view.cursor = view.cursor.shift_month(step);
+        }
+        for (&panel.days, 0..) |*hit, slot| {
+            const date = day_at(month, slot) orelse continue;
+            hit.* = try element.interact(ctx, src, day_id(panel_id, slot, date), .{
+                .tab = null,
+                .disabled = !can_pick(options, date, anchor),
+            });
+            if (hit.clicked) {
+                picked = date;
+                view.cursor = date;
+            }
         }
     }
     return picked;
 }
 
+const Paint = struct { value: Selection, anchor: ?Date, ring: bool };
+
+fn draw_view(
+    ctx: *Context,
+    id: Id,
+    view: *const View,
+    paint: Paint,
+    hits: *const [MONTHS_MAX]Hits,
+    options: *const CalendarOptions,
+) Error!void {
+    assert(view.count <= MONTHS_MAX);
+    if (options.months != .one) {
+        try element.box_open(ctx, id, .{
+            .tag = options.tag,
+            .width = .{ .fixed = grid_size(&ctx.metrics, options).width },
+            .semantic = .group,
+            .accessible_label = "Calendar",
+            .gap = .sm,
+        });
+    }
+    defer if (options.months != .one) ctx.close();
+    for (hits[0..view.count], 0..) |*panel, index| {
+        const month = view.first.shift_month(@intCast(index));
+        try draw_grid(ctx, month_id(id, index, options), .{
+            .month = month,
+            .cursor = view.cursor,
+            .previous = index == 0,
+            .next = index + 1 == view.count,
+        }, paint, panel, options);
+    }
+}
+
+const Panel = struct { month: Date, cursor: Date, previous: bool, next: bool };
+
 fn draw_grid(
     ctx: *Context,
     id: Id,
-    cursor: Date,
-    value: ?Date,
+    panel: Panel,
+    paint: Paint,
     hits: *const Hits,
-    ring: bool,
     options: *const CalendarOptions,
 ) Error!void {
     const width = cell_width(&ctx.metrics, options.size);
     const height = ctx.metrics.control_height(options.size);
     try element.box_open(ctx, id, .{
-        .tag = options.tag,
+        .tag = if (options.months == .one) options.tag else "",
         .direction = .column,
         .width = .{ .fixed = width * WEEKDAYS.len },
         .semantic = .group,
         .accessible_label = "Calendar",
     });
     defer ctx.close();
-    try draw_header(ctx, cursor, hits, options);
+    try draw_header(ctx, panel, hits, options);
     _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = height } });
     for (WEEKDAYS, 0..) |day, index| {
         _ = try element.box_begin(ctx, @src(), .{
@@ -336,15 +558,22 @@ fn draw_grid(
         defer ctx.close();
         for (0..WEEKDAYS.len) |column| {
             const slot = week * WEEKDAYS.len + column;
-            if (day_at(cursor, slot)) |date| {
+            if (day_at(panel.month, slot)) |date| {
                 var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
                 var bytes: [2]u8 = undefined;
                 const number = std.mem.print(&bytes, "{d}", .{date.day}) catch unreachable;
-                const tag = child_tag(&tag_bytes, options.tag, number);
-                const off = options.disabled or !options.allows(date);
-                var states = hits.days[slot].states(std.meta.eql(value, @as(?Date, date)), off);
-                states.focus = ring and cursor.day == date.day;
                 const iso = date.iso_text();
+                const tag = child_tag(&tag_bytes, options.tag, if (options.months == .one)
+                    number
+                else
+                    &iso);
+                const off = options.disabled or !can_pick(options, date, paint.anchor);
+                const on = if (paint.anchor) |anchor|
+                    std.meta.eql(anchor, date)
+                else
+                    paint.value.contains(date);
+                var states = hits.days[slot].states(on, off);
+                states.focus = paint.ring and std.meta.eql(panel.cursor, date);
                 const day = try ctx.make_id(part_source(), .{ .number = date.order_key() });
                 try draw_cell(ctx, day, number, tag, &iso, width, states);
             } else {
@@ -364,7 +593,7 @@ fn child_tag(bytes: *[TAG_BYTES_MAX]u8, parent: []const u8, part: []const u8) []
 
 fn draw_header(
     ctx: *Context,
-    cursor: Date,
+    panel: Panel,
     hits: *const Hits,
     options: *const CalendarOptions,
 ) Error!void {
@@ -375,11 +604,12 @@ fn draw_header(
     });
     defer ctx.close();
     var tags: [TAG_BYTES_MAX]u8 = undefined;
-    const previous = hits.previous.states(false, nav_off(options, cursor, .previous));
-    const next = hits.next.states(false, nav_off(options, cursor, .next));
-    const prev_id = try ctx.make_id(part_source(), nav_key(.previous));
-    const prev_tag = child_tag(&tags, options.tag, "prev");
-    try draw_cell(ctx, prev_id, "‹", prev_tag, "Previous month", width, previous);
+    if (panel.previous) {
+        const previous = hits.previous.states(false, nav_off(options, panel.month, .previous));
+        const prev_id = try ctx.make_id(part_source(), nav_key(.previous));
+        const prev_tag = child_tag(&tags, options.tag, "prev");
+        try draw_cell(ctx, prev_id, "‹", prev_tag, "Previous month", width, previous);
+    }
     _ = try element.box_begin(ctx, @src(), .{
         .width = .grow,
         .height = .grow,
@@ -387,17 +617,20 @@ fn draw_header(
         .align_y = .center,
     });
     var bytes: [14]u8 = undefined; // September and four year digits fit.
-    const name = MONTH_NAMES[cursor.month - 1];
+    const name = MONTH_NAMES[panel.month.month - 1];
     const month = if (options.size == .compact or options.size == .default) name[0..3] else name;
-    const label = std.mem.print(&bytes, "{s} {d}", .{ month, cursor.year }) catch unreachable;
+    const label = std.mem.print(&bytes, "{s} {d}", .{ month, panel.month.year }) catch unreachable;
     _ = try element.label(ctx, @src(), label, .{
         .wrap = .none,
         .color = if (options.disabled) .faint else .strong,
     });
     ctx.close();
-    const next_id = try ctx.make_id(part_source(), nav_key(.next));
-    const next_tag = child_tag(&tags, options.tag, "next");
-    try draw_cell(ctx, next_id, "›", next_tag, "Next month", width, next);
+    if (panel.next) {
+        const next = hits.next.states(false, nav_off(options, panel.month, .next));
+        const next_id = try ctx.make_id(part_source(), nav_key(.next));
+        const next_tag = child_tag(&tags, options.tag, "next");
+        try draw_cell(ctx, next_id, "›", next_tag, "Next month", width, next);
+    }
 }
 
 fn draw_cell(

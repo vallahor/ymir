@@ -16,6 +16,8 @@ const Probe = struct {
     date: ?Date = .{ .year = 2024, .month = 1, .day = 31 },
     options: calendar_file.CalendarOptions = .{ .tag = "cal" },
     picked: ?Date = null,
+    range_mode: bool = false,
+    range: ?calendar_file.DateRange = null,
 
     fn init(frame: Metrics) error{OutOfMemory}!Probe {
         return .{ .ctx = try context.Context.create(gpa, .{}), .testing = .init(gpa, frame) };
@@ -27,6 +29,10 @@ const Probe = struct {
     }
 
     pub fn run(probe: *Probe, ctx: *context.Context) context.Error!void {
+        if (probe.range_mode) {
+            _ = try calendar_file.calendar_range(ctx, @src(), &probe.range, probe.options);
+            return;
+        }
         const result = try calendar_file.calendar(ctx, @src(), &probe.date, probe.options);
         if (result.picked) |date| probe.picked = date;
     }
@@ -125,4 +131,64 @@ test "ymui wave7 calendar: seven columns and six weeks in cells and pixels" {
         try probe.settle();
         try expect(probe.has("Sep 2024"));
     }
+}
+
+test "ymui wave8 calendar: a bounded multi-month viewport follows keyboard and pointer" {
+    const frames = [_]Metrics{ .cells(60, 20), .pixels(.{ .width = 460, .height = 350 }, 1) };
+    for (frames) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.options.months = .two;
+        probe.options.maximum = .{ .year = 2024, .month = 3, .day = 8 };
+        try probe.settle();
+        try expect(probe.has("January 2024"));
+        try expect(probe.has("February 2024"));
+        const grid = calendar_file.grid_size(&frame, &probe.options);
+        try expect_equal(Rect{ .width = grid.width, .height = grid.height }, try probe.box("cal"));
+        try probe.key(.tab);
+        try probe.key(.right);
+        try probe.key(.home);
+        try probe.key(.enter);
+        try expect_equal(29, probe.date.?.day);
+        try expect_equal(1, probe.date.?.month);
+        try probe.click("cal.next");
+        try expect(!probe.has("January 2024"));
+        try expect(probe.has("March 2024"));
+        try probe.click("cal.next");
+        try expect(probe.has("February 2024"));
+        try probe.click("cal.2024-03-09");
+        try expect_equal(1, probe.date.?.month);
+        try probe.click("cal.2024-03-08");
+        try expect_equal(probe.options.maximum, probe.date.?);
+    }
+}
+
+test "ymui wave8 calendar: ranges reject blocked days and cannot cross a blocked interval" {
+    var probe: Probe = try .init(.cells(60, 20));
+    defer probe.deinit();
+    const start: Date = .{ .year = 2024, .month = 2, .day = 3 };
+    const end: Date = .{ .year = 2024, .month = 2, .day = 5 };
+    probe.range_mode = true;
+    probe.options.initial_date = end;
+    probe.options.disabled_intervals = &.{.{
+        .start = .{ .year = 2024, .month = 2, .day = 1 },
+        .end = .{ .year = 2024, .month = 2, .day = 2 },
+    }};
+    try probe.settle();
+    try probe.click("cal.1");
+    try expect_equal(null, probe.range);
+    try probe.key(.tab);
+    try probe.key(.enter);
+    try expect_equal(null, probe.range);
+    try probe.click("cal.prev");
+    try probe.click("cal.31");
+    try expect_equal(null, probe.range);
+    try expect(!probe.options.allows_range(.ordered(
+        .{ .year = 2024, .month = 1, .day = 31 },
+        end,
+    )));
+    try probe.click("cal.next");
+    try probe.click("cal.3");
+    try expect_equal(calendar_file.DateRange.ordered(start, end), probe.range.?);
+    try expect(probe.has("color=selection"));
 }
