@@ -14,14 +14,7 @@ pub fn perform(app: *App, io: std.Io, arena: std.mem.Allocator, root: []const u8
     if (app.files.backend != .local or app.diff.surface != .files) return false;
     if (!app.panels.shown(.right) or app.composer.image_preview.shown) return false;
     const files = &app.files;
-    if (files.result == .loading) {
-        const paths = list(io, arena, root) catch |err| {
-            std.log.debug("Cannot list project files: {t}", .{err});
-            files.result = .{ .failed = .unavailable };
-            return true;
-        };
-        files.receive(paths);
-    } else if (files.wanted_path()) |path| {
+    if (files.wanted_path()) |path| {
         const source = read(io, arena, root, path) catch |err| {
             std.log.debug("Cannot read project file: {t}", .{err});
             files.missing();
@@ -30,6 +23,13 @@ pub fn perform(app: *App, io: std.Io, arena: std.mem.Allocator, root: []const u8
         files.receive_source(app.gpa, source.bytes, source.size) catch |err| switch (err) {
             error.OutOfMemory => files.missing(),
         };
+    } else if (files.result == .loading and files.open_len == 0) {
+        const paths = list(io, arena, root) catch |err| {
+            std.log.debug("Cannot list project files: {t}", .{err});
+            files.result = .{ .failed = .unavailable };
+            return true;
+        };
+        files.receive(paths);
     } else return false;
     return true;
 }

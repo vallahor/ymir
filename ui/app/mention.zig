@@ -415,8 +415,6 @@ pub fn format_drop(scratch: []u8, path: []const u8, text: []const u8, caret: u32
         separator(path[2]);
     const root: u32 = if (drive) 2 else if (path[0] == '/') 0 else return null;
     if (path.len > root + 1 and separator(path[root + 1])) return null;
-    if (!path_representable(path)) return null;
-    for (path) |byte| if (std.ascii.isControl(byte)) return null;
     // Classify the suffix, not the full name: a special icon for a basename must not hide
     // its image suffix. A directory and a suffixless file are both just path text here.
     const name = std.fs.path.basenameWindows(path);
@@ -427,6 +425,15 @@ pub fn format_drop(scratch: []u8, path: []const u8, text: []const u8, caret: u32
             if (std.ascii.eqlIgnoreCase(ext, extra)) return null;
         }
     }
+    return format_path(scratch, path, text, caret);
+}
+
+/// Appends a path from the project list, including images as mentions rather than attachments.
+pub fn format_path(scratch: []u8, path: []const u8, text: []const u8, caret: u32) ?[]const u8 {
+    assert(caret <= text.len);
+    if (path.len == 0 or path.len > PATH_BYTES_MAX) return null;
+    if (!path_representable(path)) return null;
+    for (path) |byte| if (std.ascii.isControl(byte)) return null;
     const need_space = caret > 0 and !is_space(code_point_before(text, caret));
     const lead: []const u8 = if (need_space) " " else "";
     const quote: []const u8 = if (path_needs_quotes(path)) "\"" else "";

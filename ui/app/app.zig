@@ -907,6 +907,7 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
         const edit = &app.composer.undo;
@@ -1219,6 +1220,7 @@ pub const App = struct {
                         app.panel_maxed,
                     );
                     try app.files.draw(ctx, app.files_session(), app.code_font);
+                    if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
                     if (app.files.backend == .host and app.files.result == .loading and
                         app.diff.surface == .files)
                     {
@@ -1506,6 +1508,15 @@ pub const App = struct {
                 .spacing = app.spacing,
                 .width = center.width,
             });
+            if (app.view.take_source()) |target| {
+                if (app.files.open(target)) {
+                    app.diff.surface = .files;
+                    app.diff.launcher = .closed;
+                    app.composer.image_preview.shown = false;
+                    if (!app.panels.shown(.right)) app.toggle_side(.right);
+                    ctx.refresh(@src());
+                }
+            }
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
@@ -2069,6 +2080,17 @@ pub const App = struct {
             ctx.refresh(@src());
             return;
         }
+    }
+
+    fn add_file_mention(app: *App, ctx: *Context, path: []const u8) Error!void {
+        if (try app.composer.append_file(app.gpa, path, ctx.now_ms)) {
+            app.panel_maxed = false;
+            app.focus = .composer;
+            ctx.focus = .none;
+        } else {
+            app.composer.set_notice(.info, "Cannot add this path to the draft", .{});
+        }
+        ctx.refresh(@src());
     }
 
     fn add_diff_selection(app: *App, ctx: *Context) Error!void {

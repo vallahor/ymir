@@ -4,11 +4,18 @@ const std = @import("std");
 const ymui = @import("ymui");
 const Session = @import("session_views.zig").Id;
 const frame_layout = @import("frame_layout.zig");
+const SourceTarget = @import("markdown.zig").SourceTarget;
 
 backend: enum { host, local } = .host,
 owner: ?Session = null,
 result: Result = .loading,
-selected: ?Path = null,
+menu: ?Path = null,
+menu_id: ymui.Id = .none,
+mention: ?Path = null,
+open_len: u16 = 0,
+open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+reveal_line: ?u32 = null,
+pulse_pending: bool = false,
 preview: Preview = .loading,
 source: std.ArrayList(u8) = .empty,
 lines: std.ArrayList(u32) = .empty,
@@ -21,6 +28,7 @@ pub const SOURCE_BYTES_MAX = 4 << 20;
 const LIMIT_LABEL = std.fmt.comptimePrint("Up to {d} paths", .{PATHS_MAX});
 const LINE_BYTES_MAX = 4096;
 const VISIBLE_ROWS_MAX = 128;
+const REVEAL_MS = 800;
 const Path = enum(u32) { _ };
 const Error = ymui.context.Error;
 const Preview = union(enum) {
@@ -37,8 +45,51 @@ pub fn deinit(files: *Files, gpa: std.mem.Allocator) void {
 }
 
 pub fn wanted_path(files: *const Files) ?[]const u8 {
-    if (files.preview != .loading) return null;
-    return files.path(files.selected orelse return null);
+    if (files.preview != .loading or files.open_len == 0) return null;
+    return files.open_bytes[0..files.open_len];
+}
+
+pub fn open(files: *Files, target: SourceTarget) bool {
+    if (files.backend != .local) return false;
+    if (target.path.len == 0 or target.path.len > files.open_bytes.len) return false;
+    if (target.line) |line| if (line == 0) return false;
+    @memcpy(files.open_bytes[0..target.path.len], target.path);
+    files.open_len = @intCast(target.path.len);
+    files.preview = .loading;
+    files.reveal_line = target.line;
+    files.pulse_pending = target.line != null;
+    files.menu = null;
+    return true;
+}
+
+pub fn dismiss_menu(files: *Files, ctx: *ymui.Context) void {
+    if (files.menu == null) return;
+    for (ctx.frame_events()) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .key => |key| {
+                if (key.action != .press or key.code != .escape) continue;
+                if (!key.mods.is_none()) continue;
+                ctx.handle(event, @src());
+            },
+            .mouse => |mouse| {
+                if (mouse.action != .press) continue;
+                if (ctx.box_of(files.menu_id)) |box| {
+                    if (box.contains(mouse.position)) continue;
+                }
+            },
+            else => continue,
+        }
+        files.menu = null;
+        ctx.refresh(@src());
+        return;
+    }
+}
+
+pub fn take_mention(files: *Files) ?[]const u8 {
+    const index = files.mention orelse return null;
+    files.mention = null;
+    return files.path(index);
 }
 
 fn path(files: *const Files, index: Path) []const u8 {
@@ -142,8 +193,9 @@ pub fn draw(files: *Files, ctx: *ymui.Context, session: ?[]const u8, font: i32) 
             files.result = .loading;
         }
     }
-    if (files.selected) |index| return files.draw_preview(ctx, index, font);
+    if (files.open_len != 0) return files.draw_preview(ctx, font);
     if (try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" })) {
+        files.menu = null;
         files.result = .loading;
         ctx.refresh(@src());
     }
@@ -170,26 +222,62 @@ pub fn draw(files: *Files, ctx: *ymui.Context, session: ?[]const u8, font: i32) 
                     });
                     continue;
                 }
-                if (try ymui.list_item(ctx, @src(), name, .{
-                    .key = .{ .number = @backingInt(index) },
-                    .tag = "files_path",
-                    .icon = .file,
-                })) {
-                    files.selected = index;
-                    files.preview = .loading;
-                    ctx.refresh(@src());
-                }
+                try files.draw_path(ctx, index, name);
             }
         },
     }
 }
-fn draw_preview(files: *Files, ctx: *ymui.Context, index: Path, font: i32) Error!void {
+fn draw_path(files: *Files, ctx: *ymui.Context, index: Path, name: []const u8) Error!void {
+    const row = try ymui.column_begin(ctx, @src(), .{
+        .key = .{ .number = @backingInt(index) },
+        .width = .grow,
+    });
+    defer ymui.column_end(ctx);
+    if (ctx.target_of(row)) |target| for (ctx.frame_events()) |*event| {
+        if (event.data != .mouse or ctx.match(event, target, @src()) != .yes) continue;
+        const mouse = event.data.mouse;
+        if (mouse.button != .right or mouse.action != .press) continue;
+        ctx.handle(event, @src());
+        files.menu = index;
+        ctx.refresh(@src());
+    };
+    if (try ymui.list_item(ctx, @src(), name, .{ .tag = "files_path", .icon = .file })) {
+        if (files.open(.{ .path = name })) ctx.refresh(@src());
+    }
+    if (files.menu == index) try files.draw_menu(ctx, index);
+}
+
+fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
+    files.menu_id = try ymui.layer_begin(ctx, @src(), .{
+        .placement = .below,
+        .trap = true,
+        .card = .{
+            .direction = .column,
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        },
+    });
+    defer ymui.layer_end(ctx);
+    if (try ymui.list_item(ctx, @src(), "Add to prompt", .{ .tag = "file_add_to_prompt" })) {
+        files.mention = index;
+        files.menu = null;
+        ctx.refresh(@src());
+    }
+}
+
+fn draw_preview(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
+    const name = files.open_bytes[0..files.open_len];
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
     const back = try ymui.button(ctx, @src(), "Back to files", .{ .tag = "files_back" });
-    _ = try ymui.label(ctx, @src(), files.path(index), .{ .color = .strong, .wrap = .none });
+    _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
+        .color = .strong,
+        .wrap = .none,
+    });
     ymui.row_end(ctx);
     if (back) {
-        files.selected = null;
+        files.open_len = 0;
         ctx.refresh(@src());
         return;
     }
@@ -204,12 +292,12 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, index: Path, font: i32) Error
         },
         .ready => |cut| {
             if (cut) _ = try ymui.label(ctx, @src(), "Showing the start of this file", .{});
-            try files.draw_lines(ctx, index, font);
+            try files.draw_lines(ctx, name, font);
         },
     }
 }
 
-fn draw_lines(files: *const Files, ctx: *ymui.Context, index: Path, font: i32) Error!void {
+fn draw_lines(files: *Files, ctx: *ymui.Context, name: []const u8, font: i32) Error!void {
     const pane = try ymui.column_begin(ctx, @src(), .{
         .width = .grow,
         .height = .grow,
@@ -222,22 +310,60 @@ fn draw_lines(files: *const Files, ctx: *ymui.Context, index: Path, font: i32) E
     const pitch = @import("diff_body.zig").Geometry.of(ctx, font).pitch;
     const rows: u16 = @intFromFloat(@min(VISIBLE_ROWS_MAX, @max(1, @floor(height / pitch))));
     const count: u32 = @intCast(files.lines.items.len - 1);
+    const reveal = if (files.reveal_line) |line| if (count > 0)
+        @min(line, count) - 1
+    else
+        null else null;
+    if (files.pulse_pending) {
+        try ymui.animation.animate(ctx, @src(), pane, 0, .{
+            .from = 32,
+            .to = 0,
+            .duration_ms = REVEAL_MS,
+            .easing = .linear,
+            .pacing = .decorative,
+        });
+    }
+    const pulse = try ymui.animation.animation_value(ctx, @src(), pane, 0) orelse 0;
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), count, .{
-        .key = .{ .number = @backingInt(index) },
+        .key = .{ .text = name },
         .tag = "file_source",
         .row_height = pitch,
         .rows = rows,
+        .reveal = reveal,
+        .force_reveal = files.pulse_pending,
     });
     defer ymui.scroll.scroll_list_end(ctx);
-    for (window.first..window.end) |line| try files.draw_line(ctx, line, pitch);
+    files.pulse_pending = false;
+    for (window.first..window.end) |line| {
+        const row: u32 = @intCast(line);
+        const percent: u8 = if (reveal == row) @intFromFloat(@round(pulse)) else 0;
+        try files.draw_line(ctx, line, pitch, percent);
+    }
 }
 
-fn draw_line(files: *const Files, ctx: *ymui.Context, line: usize, pitch: f32) Error!void {
+fn draw_line(
+    files: *const Files,
+    ctx: *ymui.Context,
+    line: usize,
+    pitch: f32,
+    percent: u8,
+) Error!void {
     const start = files.lines.items[line];
     const end = files.lines.items[line + 1];
     const text = std.mem.trimEnd(u8, files.source.items[start..end], "\r\n");
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .key = .{ .number = @intCast(line) },
+    const id = try ctx.make_id(@src(), .{ .number = @intCast(line) });
+    const theme = &ctx.options.theme;
+    try ymui.element.styled_open(ctx, id, .{
+        .states = .{},
+        .look = .{ .fill = .none },
+        .fill_override = if (percent == 0) null else ymui.themes.mix(
+            theme.rgba(.code),
+            theme.rgba(.accent),
+            percent,
+        ),
+        .radius = .none,
+        .border = .none,
+    }, .{
         .width = .grow,
         .height = .{ .fixed = pitch },
         .padding = .xs,

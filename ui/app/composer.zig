@@ -326,6 +326,38 @@ pub const Composer = struct {
         composer.own_text();
     }
 
+    /// Put a project path after the draft text, without sending the draft.
+    pub fn append_file(
+        composer: *Composer,
+        gpa: Allocator,
+        path: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!bool {
+        const draft = if (composer.history_cursor == null)
+            composer.text()
+        else
+            composer.draft.items;
+        var scratch: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined;
+        const end: u32 = @intCast(draft.len);
+        const insert = mention_file.format_path(&scratch, path, draft, end) orelse return false;
+        if (insert.len > TEXT_BYTES_MAX - draft.len) return false;
+        try composer.undo.reserve(gpa);
+        errdefer comptime unreachable;
+        if (composer.history_cursor != null) composer.history_cancel();
+        const caret = composer.caret_to orelse composer.caret;
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = caret,
+            .anchor = caret,
+            .typed_prefix = composer.typed_prefix,
+        }, .step, true, now_ms);
+        @memcpy(composer.bytes[composer.len..][0..insert.len], insert);
+        composer.len += @intCast(insert.len);
+        composer.caret_to = composer.len;
+        composer.undo_kept = true;
+        return true;
+    }
+
     /// Attach the selected source to the draft, without sending it or changing its prefix.
     pub fn append_diff(
         composer: *Composer,

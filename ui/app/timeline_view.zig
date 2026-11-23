@@ -245,6 +245,9 @@ pub const View = struct {
     link_epoch: u64 = 0,
     web_bytes: [markdown.WebUrl.BYTES_MAX + 1]u8 = undefined,
     web_len: u16 = 0,
+    source_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+    source_len: u16 = 0,
+    source_line: ?u32 = null,
     copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
     chat_rich_blocks: bool = true,
     rich_enabled: bool = true,
@@ -281,6 +284,21 @@ pub const View = struct {
         return view.web_bytes[0..len :0];
     }
 
+    /// Consume once after drawing the timeline. The view owns the path until the next click.
+    pub fn take_source(view: *View) ?markdown.SourceTarget {
+        const len = view.source_len;
+        if (len == 0) return null;
+        view.source_len = 0;
+        return .{ .path = view.source_bytes[0..len], .line = view.source_line };
+    }
+
+    fn open_source(view: *View, target: markdown.SourceTarget) void {
+        std.debug.assert(target.path.len <= view.source_bytes.len);
+        @memcpy(view.source_bytes[0..target.path.len], target.path);
+        view.source_len = @intCast(target.path.len);
+        view.source_line = target.line;
+    }
+
     /// Consume once after the frame, before its text is released.
     pub fn take_rich_export(view: *View) ?rich_view.ExportRequest {
         const request = view.rich_export;
@@ -313,6 +331,7 @@ pub const View = struct {
         view.link_epoch +%= 1;
         view.rich_reset = true;
         view.web_len = 0;
+        view.source_len = 0;
         view.shift = 0;
         view.forget();
     }
@@ -2945,11 +2964,7 @@ fn draw_inline_color(
                     });
                     try file_badge(ctx, @src(), shown);
                     if (pixels) ymui.row_end(ctx);
-                    if (pixels) if (diff) |changes| if (ctx.target_of(chip)) |target| {
-                        if (ymui.element.clicked(ctx, @src(), target)) {
-                            try changes.reveal_file(ctx, chip, shown);
-                        }
-                    };
+                    if (pixels) try file_chip_action(site.view, ctx, diff, chip, shown);
                 }
                 options.role = if (file) .ui else .mono;
                 try marks.label(
@@ -2994,6 +3009,28 @@ fn draw_inline_color(
             ymui.box_end(ctx);
         }
     }
+}
+
+fn file_chip_action(
+    view: *View,
+    ctx: *Context,
+    diff: ?*DiffView,
+    chip: ymui.Id,
+    text: []const u8,
+) Error!void {
+    const source = markdown.SourceTarget.parse(text) orelse return;
+    try ymui.tooltip(ctx, chip, source.path, .above);
+    const target = ctx.target_of(chip) orelse return;
+    if (!ymui.element.clicked(ctx, @src(), target)) return;
+    if (diff) |changes| {
+        if (changes.find_path(source.path) != null) {
+            try changes.reveal_file(ctx, chip, source.path);
+            changes.surface = .diff;
+            return;
+        }
+    }
+    view.open_source(source);
+    ctx.refresh(@src());
 }
 
 /// The code spans of the text a line shows: its row's spans of that text.
