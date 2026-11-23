@@ -226,6 +226,14 @@ function builders.sidebar_dots(fx)
   session(fx, "ccc", "2026-01-04T10:00:00.000Z", { "user", "scratch one" })
 end
 
+-- Keep the owner in the second sidebar row, where the menu scripts right-click it.
+function builders.worker_menu(fx)
+  session(fx, "aaa", "2026-01-01T10:00:00.000Z", { "user", "alpha one" })
+  session(fx, "aab", "2026-01-02T10:00:00.000Z", { "user", "alpha two" })
+  event(fx.sessions[1], "worker.updated", nil, nil, nil,
+    { session = "yw_menu_1", state = "running" })
+end
+
 -- Projects projA (alpha one, two) and projB (beta one); the launch folder has no session.
 function builders.sidebar_menus(fx)
   for _, dir in ipairs({ "projA", "projB" }) do mkdir(fx, dir) end
@@ -345,8 +353,8 @@ end
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
-    "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave",
-    "menu_covers" },
+    "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
+  worker_menu = { "menu_covers", "dismiss_workers" },
   sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
   btw = { "btw", "btw_mode", "oracle", "tabs_follow", "queue_images_btw",
