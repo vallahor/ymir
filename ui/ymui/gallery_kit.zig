@@ -10,6 +10,10 @@ const checkbox_file = @import("checkbox.zig");
 const radio_file = @import("radio.zig");
 const select_file = @import("select.zig");
 const text_input = @import("text_input.zig");
+const metrics = @import("metrics.zig");
+const buttons = @import("buttons.zig");
+const badges = @import("badge.zig");
+const progress = @import("progress.zig");
 
 const GalleryKit = @This();
 const Context = context.Context;
@@ -41,6 +45,9 @@ fruit_filter_len: u32 = 0,
 locked: u32 = 1,
 
 // actions: button variants, badges, key caps, spinners and progress.
+
+/// The clicks and key activations of the buttons on the actions page.
+actions_fired: u32 = 0,
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -146,6 +153,62 @@ const FRUITS = [_][]const u8{
 
 /// Button variants and sizes, badges, key caps, spinners and progress bars.
 fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
-    _ = kit;
-    _ = try element.label(ctx, @src(), "Buttons, badges and progress", .{ .color = .muted });
+    for (std.enums.values(buttons.Variant)) |variant| {
+        _ = try component.row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(variant) },
+            .gap = .sm,
+            .align_y = .center,
+        });
+        _ = try element.label(ctx, @src(), @tagName(variant), .{ .color = .muted, .wrap = .none });
+        for (std.enums.values(metrics.ControlSize)) |size| {
+            const first = variant == .primary and size == .default;
+            if (try buttons.button(ctx, @src(), "Save", .{
+                .key = .{ .number = @backingInt(size) },
+                .tag = if (first) "primary_save" else "",
+                .variant = variant,
+                .size = size,
+            })) kit.actions_fired += 1;
+        }
+        if (try buttons.button(ctx, @src(), "Done", .{
+            .variant = variant,
+            .icon = .check,
+            .trailing_icon = .chevron_down,
+        })) kit.actions_fired += 1;
+        _ = try buttons.button(ctx, @src(), "Saving", .{ .variant = variant, .loading = true });
+        _ = try buttons.button(ctx, @src(), "Off", .{ .variant = variant, .disabled = true });
+        component.row_end(ctx);
+    }
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    for (std.enums.values(buttons.Variant)) |variant| {
+        if (try buttons.icon_only(ctx, @src(), .settings, .{
+            .key = .{ .number = @backingInt(variant) },
+            .variant = variant,
+            .accessible_label = "Settings",
+            .tooltip_text = "Settings",
+        })) kit.actions_fired += 1;
+    }
+    component.row_end(ctx);
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    for (std.enums.values(badges.Tone)) |tone| {
+        try badges.badge(ctx, @src(), @tagName(tone), .{
+            .key = .{ .number = @backingInt(tone) },
+            .tone = tone,
+        });
+    }
+    try badges.kbd(ctx, @src(), "Cmd+K", .{ .tag = "kbd" });
+    component.row_end(ctx);
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    for (std.enums.values(metrics.ControlSize)) |size| {
+        try progress.spinner(ctx, @src(), .{
+            .key = .{ .number = @backingInt(size) },
+            .size = size,
+        });
+    }
+    component.row_end(ctx);
+    _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
+    const parts = [_]?f32{ 0, 0.4, 1, null };
+    for (parts, 0..) |value, index| {
+        try progress.progress_bar(ctx, @src(), value, .{ .key = .{ .number = index } });
+    }
+    component.column_end(ctx);
 }

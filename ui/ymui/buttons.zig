@@ -1,0 +1,212 @@
+//! Buttons in variants and sizes: a text button with a leading and a trailing icon and a
+//! loading state, and a square button with an icon only. Each reads its events before it
+//! draws (`element.interact`); Enter or Space fires it while it holds the focus, and the focus
+//! ring shows after Tab only. A disabled or loading button takes no event and no tab stop.
+
+const std = @import("std");
+const metrics = @import("metrics.zig");
+const command = @import("command.zig");
+const id_file = @import("id.zig");
+const context = @import("context.zig");
+const element = @import("element.zig");
+const style_file = @import("style.zig");
+const progress = @import("progress.zig");
+const tooltip = @import("tooltip.zig");
+
+const Context = context.Context;
+const Error = context.Error;
+const Key = id_file.Key;
+const ControlSize = metrics.ControlSize;
+const StyleId = style_file.StyleId;
+const SourceLocation = std.lang.SourceLocation;
+
+pub const Variant = enum(u8) {
+    /// The main action: the accent fill.
+    primary,
+    /// A framed button: the default.
+    secondary,
+    /// No fill until hovered.
+    subtle,
+    /// A destructive action.
+    danger,
+    /// A quiet button with a muted glyph.
+    icon,
+    /// An action in the text: accent text, underlined while hovered.
+    link,
+
+    pub fn style(variant: Variant) StyleId {
+        return switch (variant) {
+            .primary => .tinted,
+            .secondary => .filled,
+            .subtle => .subtle,
+            .danger => .danger,
+            .icon => .icon,
+            .link => .link,
+        };
+    }
+};
+
+pub const ButtonOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    variant: Variant = .secondary,
+    size: ControlSize = .default,
+    /// The icon before the text.
+    icon: command.Icon = .none,
+    /// The icon after the text.
+    trailing_icon: command.Icon = .none,
+    /// The disabled look with a spinner in place of the leading icon; it does not fire.
+    loading: bool = false,
+    /// The chosen look (a pressed toolbar button).
+    on: bool = false,
+    disabled: bool = false,
+    /// As wide as its parent.
+    full_width: bool = false,
+    tab_index: u16 = 0,
+};
+
+/// A button with a text, in the height of its size. True on a click (a left press and its
+/// release on it) and on Enter or Space while it holds the focus; never while loading.
+pub fn button(
+    ctx: *Context,
+    src: SourceLocation,
+    text: []const u8,
+    options: ButtonOptions,
+) Error!bool {
+    std.debug.assert(text.len > 0);
+    const id = try ctx.make_id(src, options.key);
+    const inert = options.disabled or options.loading;
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = inert,
+        .tab_index = options.tab_index,
+    });
+    const states = hit.states(options.on, inert);
+    const resolved = try element.resolve_hover(ctx, src, id, options.variant.style(), states);
+    try element.styled_open(ctx, id, resolved, frame_options(ctx, .{
+        .size = options.size,
+        .tag = options.tag,
+        .accessible_label = text,
+        .width = if (options.full_width) .grow else .fit,
+        .square = false,
+    }));
+    const icon_size = progress.icon_size_of(options.size);
+    if (options.loading) {
+        _ = try element.label(ctx, src, progress.spin_glyph(ctx, src), .{
+            .key = .{ .text = "leading" },
+            .color = resolved.text(),
+            .icon = .loader_circle,
+            .icon_size = icon_size,
+            .wrap = .none,
+        });
+    } else if (options.icon != .none) {
+        _ = try element.label(ctx, src, options.icon.glyph(), .{
+            .key = .{ .text = "leading" },
+            .color = resolved.text(),
+            .icon = options.icon,
+            .icon_size = icon_size,
+            .wrap = .none,
+        });
+    }
+    var mods = resolved.focus_mark(&ctx.metrics);
+    if (options.variant == .link and hit.hovered) mods.underline = true;
+    _ = try element.label(ctx, src, text, .{
+        .color = resolved.text(),
+        .mods = mods,
+        .wrap = .none,
+    });
+    if (options.trailing_icon != .none) {
+        _ = try element.label(ctx, src, options.trailing_icon.glyph(), .{
+            .key = .{ .text = "trailing" },
+            .color = resolved.text(),
+            .icon = options.trailing_icon,
+            .icon_size = icon_size,
+            .wrap = .none,
+        });
+    }
+    ctx.close();
+    if (inert) std.debug.assert(!hit.fired());
+    return hit.fired();
+}
+
+pub const IconOnlyOptions = struct {
+    key: Key = .none,
+    tag: []const u8 = "",
+    variant: Variant = .icon,
+    size: ControlSize = .default,
+    /// Null: the name of the icon.
+    accessible_label: ?[]const u8 = null,
+    /// Shown after a hover delay; empty: no tooltip.
+    tooltip_text: []const u8 = "",
+    on: bool = false,
+    disabled: bool = false,
+    tab_index: u16 = 0,
+};
+
+/// A square button with an icon. True on a click and on Enter or Space while it holds the
+/// focus.
+pub fn icon_only(
+    ctx: *Context,
+    src: SourceLocation,
+    icon: command.Icon,
+    options: IconOnlyOptions,
+) Error!bool {
+    std.debug.assert(icon != .none);
+    const id = try ctx.make_id(src, options.key);
+    const hit = try element.interact(ctx, src, id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
+    const states = hit.states(options.on, options.disabled);
+    const resolved = try element.resolve_hover(ctx, src, id, options.variant.style(), states);
+    try element.styled_open(ctx, id, resolved, frame_options(ctx, .{
+        .size = options.size,
+        .tag = options.tag,
+        .accessible_label = options.accessible_label orelse @tagName(icon),
+        .width = .fit,
+        .square = true,
+    }));
+    try tooltip.request(ctx, id, options.tooltip_text, .below);
+    _ = try element.label(ctx, src, icon.glyph(), .{
+        .color = resolved.text(),
+        .mods = resolved.focus_mark(&ctx.metrics),
+        .icon = icon,
+        .icon_size = progress.icon_size_of(options.size),
+        .wrap = .none,
+    });
+    ctx.close();
+    return hit.fired();
+}
+
+const Frame = struct {
+    size: ControlSize,
+    tag: []const u8,
+    accessible_label: []const u8,
+    width: element.Sizing,
+    /// As wide as high, with no side padding.
+    square: bool,
+};
+
+/// The box of a button: the control height in pixels (one line of content in cells), the side
+/// padding by size, the content centered. The frame overlays the edge in pixels, so the focus
+/// ring never moves the content.
+fn frame_options(ctx: *const Context, frame: Frame) element.BoxOptions {
+    const height = ctx.metrics.control_height(frame.size);
+    const pixel = ctx.metrics.unit == .pixel;
+    const padding_x: metrics.Space = switch (frame.size) {
+        .compact, .default => .sm,
+        .medium, .large => .md,
+    };
+    return .{
+        .tag = frame.tag,
+        .semantic = .button,
+        .accessible_label = frame.accessible_label,
+        .width = if (frame.square and pixel) .{ .fixed = height } else frame.width,
+        .height = if (pixel) .{ .fixed = height } else .fit,
+        .padding = if (pixel) .none else .xs,
+        .padding_x = if (frame.square) null else padding_x,
+        .gap = .xs,
+        .align_x = .center,
+        .align_y = .center,
+        .overlay_border = true,
+    };
+}

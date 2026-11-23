@@ -37,6 +37,9 @@ pub const cells = @import("cells.zig");
 pub const capture = @import("capture.zig");
 pub const testing = @import("testing.zig");
 pub const conformance = @import("conformance.zig");
+pub const buttons = @import("buttons.zig");
+pub const badges = @import("badge.zig");
+pub const progress = @import("progress.zig");
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
@@ -71,6 +74,11 @@ pub const checkbox = @import("checkbox.zig").checkbox;
 pub const radio_group = @import("radio.zig").radio_group;
 pub const select = @import("select.zig").select;
 pub const combobox = @import("select.zig").combobox;
+pub const icon_only = buttons.icon_only;
+pub const badge = badges.badge;
+pub const kbd = badges.kbd;
+pub const spinner = progress.spinner;
+pub const progress_bar = progress.progress_bar;
 
 test {
     std.testing.refAllDecls(@This());
@@ -85,4 +93,7 @@ test {
     _ = @import("checkbox_test.zig");
     _ = @import("radio_test.zig");
     _ = @import("select_test.zig");
+    _ = @import("buttons_test.zig");
+    _ = @import("badge_test.zig");
+    _ = @import("progress_test.zig");
 }
