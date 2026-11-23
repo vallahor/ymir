@@ -9,7 +9,11 @@ pub const ROWS_MAX: u32 = 64;
 const GROUP_LIMIT = 3;
 pub const Key = enum(u32) { none = 0, _ };
 pub const Source = enum { local, remote };
-pub const Action = struct { source: Source, key: Key, kind: enum { remove, send, back, edit } };
+pub const Action = struct {
+    source: Source,
+    key: Key,
+    kind: enum { remove, send, back, edit, cancel_edit },
+};
 pub const Editor = union(enum) { none, queue: Key, steer: Key };
 const Span = struct { at: u32, len: u32 };
 pub const Error = Allocator.Error ||
@@ -265,6 +269,8 @@ pub const Queue = struct {
         budget: u16,
         /// The row the composer edits: it shows that, not its actions.
         editing: Key,
+        images: *const @import("Images.zig"),
+        preview: *@import("ImagePreview.zig"),
     ) ymui.context.Error!?Action {
         if (budget == 0) return null;
         const window = try ymui.scroll.scroll_list_begin(ctx, src, lines, .{
@@ -312,7 +318,8 @@ pub const Queue = struct {
                 if (!edited and try control(ctx, @src(), "Remove", "queue_remove"))
                     action = .{ .source = source, .key = key, .kind = .remove };
                 if (edited) {
-                    // The composer saves or cancels the edit.
+                    if (try control(ctx, @src(), "Cancel", "queue_cancel_edit"))
+                        action = .{ .source = source, .key = key, .kind = .cancel_edit };
                 } else if (steer) {
                     const tip = "Edit: takes it back from the agent; saving steers it again";
                     if (try icon_control(ctx, @src(), .pencil, tip, "steer_edit"))
@@ -320,7 +327,7 @@ pub const Queue = struct {
                     if (try control(ctx, @src(), "Back to queue", "steer_back"))
                         action = .{ .source = source, .key = key, .kind = .back };
                 } else if (source == .local) {
-                    if (try control(ctx, @src(), "Edit", "queue_edit"))
+                    if (try icon_control(ctx, @src(), .pencil, "Edit", "queue_edit"))
                         action = .{ .source = source, .key = key, .kind = .edit };
                     if (try control(ctx, @src(), "Send now", "queue_send"))
                         action = .{ .source = source, .key = key, .kind = .send };
@@ -345,9 +352,7 @@ pub const Queue = struct {
                     .width = .grow,
                     .fill = .surface,
                 });
-                _ = try ymui.label(ctx, @src(), q.text(@intCast(i))[piece.start..piece.end], .{
-                    .wrap = .none,
-                });
+                try preview.draw_queue(ctx, images, q.text(@intCast(i))[piece.start..piece.end]);
                 ymui.row_end(ctx);
             }
             cursor += count;

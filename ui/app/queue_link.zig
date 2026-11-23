@@ -8,7 +8,8 @@ const queue = @import("queue.zig");
 const composer = @import("composer.zig");
 const Client = client_file.Client;
 const Allocator = std.mem.Allocator;
-pub const Error = client_file.client.Error || queue.Error || error{ DraftTooLarge, FinishEdit };
+pub const Error = client_file.client.Error || queue.Error ||
+    @import("Images.zig").PayloadError || error{ DraftTooLarge, FinishEdit };
 
 /// The host can report an internal error after a runner committed the request and died.
 /// Only a known precondition or admission failure proves that no mutation occurred.
@@ -40,6 +41,16 @@ pub fn enqueue(app: *App, session: []const u8) Error!void {
 
 pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     const editor = app.composer.editing;
+    try save_local(app);
+    if (editor == .steer and app.turn_running()) {
+        const q = app.local_queue() orelse return;
+        const index = q.find(editor.steer) orelse return;
+        try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
+    }
+}
+
+pub fn save_local(app: *App) Error!void {
+    const editor = app.composer.editing;
     const key = switch (editor) {
         .none => return,
         .queue, .steer => |key| key,
@@ -48,9 +59,6 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     const index = q.find(key) orelse return;
     try q.replace(app.gpa, index, app.composer.text());
     app.composer.end_edit();
-    if (editor == .steer and app.turn_running()) {
-        try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
-    }
 }
 
 fn send(
@@ -67,11 +75,11 @@ fn send(
     q.due = false;
     if (q.needs_snapshot) return error.CheckDelivery;
     const body = q.text(i);
-    const text = try app.composer.tokens.expand(arena, body);
+    const input = try app.composer.input_for(arena, body);
     try q.hold.begin(client.io, app.gpa, body.len);
     const started = client.call(arena, .@"turn/start", .{
         .session = session,
-        .input = .{ .text = text },
+        .input = input,
         .mode = mode,
         .client_request_id = &q.hold.request,
     }) catch |err| {
@@ -120,13 +128,13 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
     const q = try app.queues.get(app.gpa, app.current().?);
     if (q.needs_snapshot) return error.CheckDelivery;
     const body = app.composer.text();
-    const text = try app.composer.send_text(arena);
+    const input = try app.composer.input_for(arena, body);
     // If an ordinary submit races another client's turn, a cancellation ACK returns it here.
     if (mode == .queue) try q.reserve_prompt(app.gpa, body);
     try q.hold.begin(client.io, app.gpa, body.len);
     const started = client.call(arena, .@"turn/start", .{
         .session = app.current().?,
-        .input = .{ .text = text },
+        .input = input,
         .mode = mode,
         .client_request_id = &q.hold.request,
     }) catch |err| {
@@ -161,13 +169,8 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                     const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
                     try send(app, client, arena, session, &app.pending, q, i, mode);
                 },
-                .edit => {
-                    try prepare_edit(app, q.text(i));
-                    app.composer.begin_edit(.{ .queue = a.key }, q.text(i));
-                    app.focus = .composer;
-                    q.all = true;
-                },
-                .back => return,
+                .edit => try edit_local(app, q, i),
+                .back, .cancel_edit => return,
             }
         },
         .remote => {
@@ -235,6 +238,15 @@ pub fn recover_parked(gpa: Allocator, q: *queue.Queue, pending: *queue.Queue) Er
     for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
     pending.reset();
     q.reset();
+}
+
+pub fn edit_local(app: *App, q: *queue.Queue, index: u32) Error!void {
+    if (app.composer.editing != .none) return error.FinishEdit;
+    const body = q.text(index);
+    try prepare_edit(app, body);
+    app.composer.begin_edit(.{ .queue = q.keys[index] }, body);
+    app.focus = .composer;
+    q.all = true;
 }
 
 pub fn prepare_edit(app: *App, body: []const u8) Error!void {

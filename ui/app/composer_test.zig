@@ -533,7 +533,7 @@ test "prompt footer: only a named model has a chip" {
         screen.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
         try screen.settle();
         try testing.expect(screen.ctx.find_tag("model") != null);
-        try testing.expect(std.mem.find(u8, screen.t.recorded(), "fake/one ▾") != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "one ▾") != null);
     }
 }
 
@@ -573,14 +573,14 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "access");
     try screen.settle();
     try testing.expectEqual(.access, app.palette.level);
-    try screen.t.press_key(.up, .{});
+    try screen.t.press_key(.down, .{});
     try screen.t.press_key(.enter, .{});
     try screen.settle();
-    const sandbox = app.palette.write_of(app.take_intent().write_setting).?;
-    try testing.expectEqualStrings("sandbox", sandbox.key);
-    try testing.expectEqualStrings("off", sandbox.value.string);
-    app.take_setting(.{ .key = "sandbox", .value = sandbox.value });
-    try testing.expectEqualStrings("Auto", app.status.access_label());
+    const mode = app.palette.write_of(app.take_intent().write_setting).?;
+    try testing.expectEqualStrings("mode", mode.key);
+    try testing.expectEqualStrings("ask", mode.value.string);
+    app.take_setting(.{ .key = "mode", .value = mode.value });
+    try testing.expectEqualStrings("Ask · sandbox", app.status.access_label());
     try screen.t.click_tag(screen.ctx, "send");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.none, app.take_intent());
@@ -595,6 +595,37 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "stop");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "composer images: paste replaces the selection with one atomic chip" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    screen.app.composer.image_io = testing.io;
+    screen.app.composer.set_text("replace this");
+    try screen.settle();
+    try screen.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .action = .press,
+        .mods = .{ .ctrl = true },
+    } });
+    try screen.settle();
+    const png = "\x89PNG\r\n\x1a\n";
+    const path = try screen.t.script.events.append_text(gpa, png);
+    try screen.t.push(.{ .drop = .{
+        .path = path,
+        .position = .{ .x = 0, .y = 0 },
+        .source = .clipboard_image,
+    } });
+    try screen.settle();
+    const composer = &screen.app.composer;
+    const input = try composer.input_for(arena.allocator(), composer.text());
+    try testing.expectEqualStrings("[Image #1]", input.text);
+    try testing.expect(input.images != null);
+    try testing.expect(std.mem.find(u8, composer.text(), "pasted-1.png") != null);
 }
 
 test "app composer: a paste is one edit with its new lines" {

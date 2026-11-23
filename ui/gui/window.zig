@@ -202,7 +202,7 @@ pub const Renderer = struct {
             log.info("no vsync: {s}", .{std.mem.span(c.SDL_GetError())});
         if (!c.SDL_SetRenderDrawBlendMode(sdl_renderer, c.SDL_BLENDMODE_BLEND))
             return sdl_error("SDL_SetRenderDrawBlendMode");
-        const wake_type = c.SDL_RegisterEvents(1);
+        const wake_type = c.SDL_RegisterEvents(2);
         if (wake_type == 0) return sdl_error("SDL_RegisterEvents");
         const atlas_texture = try create_atlas_texture(sdl_renderer);
         errdefer c.SDL_DestroyTexture(atlas_texture);
@@ -411,6 +411,13 @@ pub const Renderer = struct {
         bytes: []const u8,
     ) ImageStore.RegisterError!ImageStore.ImageId {
         return r.images.register(r.gpa, bytes);
+    }
+
+    pub fn image_size(r: *const Renderer, id: ImageStore.ImageId) ?ymui.metrics.Size {
+        return switch (r.images.info(id) orelse return null) {
+            .failed => null,
+            .ready => |dimensions| dimensions.size(),
+        };
     }
 
     pub fn end_frame(
@@ -906,6 +913,17 @@ pub const Renderer = struct {
 
     /// One SDL event into the list; true when it is the host watch's wake.
     fn take(r: *Renderer, sdl_event: *const c.SDL_Event, exposed: *bool) WaitError!bool {
+        if (sdl_event.type == r.wake_type + 1) {
+            const raw: [*:0]const u8 = @ptrCast(sdl_event.user.data1 orelse return false);
+            defer c.SDL_free(sdl_event.user.data1);
+            const span = try r.event_list.append_text(r.gpa, std.mem.span(raw));
+            try r.event_list.append(r.gpa, .{ .drop = .{
+                .path = span,
+                .position = .{ .x = 0, .y = 0 },
+                .source = .file_picker,
+            } });
+            return false;
+        }
         switch (sdl_event.type) {
             c.SDL_EVENT_WINDOW_SHOWN, c.SDL_EVENT_WINDOW_RESTORED => {
                 // A hidden window can accumulate model changes without producing a frame.
@@ -951,9 +969,10 @@ pub const Renderer = struct {
 
     fn append_paste(r: *Renderer) WaitError!void {
         const raw: [*c]u8 = c.SDL_GetClipboardText();
-        if (raw == null) return;
+        if (raw == null) return r.append_image_paste();
         defer c.SDL_free(raw);
         const text = std.mem.span(raw);
+        if (text.len == 0) return r.append_image_paste();
         const kept = paint.utf8_prefix(text, PASTE_BYTES_MAX);
         if (kept.len == 0) return;
         const span = try r.event_list.append_text(r.gpa, kept);
@@ -961,6 +980,50 @@ pub const Renderer = struct {
             r.gpa,
             .{ .paste = .{ .text = span, .truncated = kept.len < text.len } },
         );
+    }
+
+    fn append_image_paste(r: *Renderer) ymui.event.Error!void {
+        for ([_][*:0]const u8{ "image/png", "image/jpeg" }) |mime| {
+            if (!c.SDL_HasClipboardData(mime)) continue;
+            var size: usize = 0;
+            const raw: [*]const u8 = @ptrCast(c.SDL_GetClipboardData(mime, &size) orelse continue);
+            defer c.SDL_free(@constCast(raw));
+            // Do not copy a clipboard item larger than a whole wire prompt.
+            const copied = if (size <= IMAGE_PASTE_BYTES_MAX) size else 0;
+            const span = try r.event_list.append_text(r.gpa, raw[0..copied]);
+            try r.event_list.append(r.gpa, .{ .drop = .{
+                .path = span,
+                .position = .{ .x = 0, .y = 0 },
+                .source = .clipboard_image,
+            } });
+            return;
+        }
+    }
+
+    pub fn pick_files(r: *Renderer) void {
+        const tag: *anyopaque = @ptrFromInt(r.wake_type + 1);
+        c.SDL_ShowOpenFileDialog(files_picked, tag, r.window, null, 0, null, true);
+    }
+
+    const IMAGE_PASTE_BYTES_MAX = 2 * 1024 * 1024;
+    const FILE_SELECTION_MAX = 32;
+
+    fn files_picked(tag: ?*anyopaque, files: [*c]const [*c]const u8, _: c_int) callconv(.c) void {
+        if (files == null) return;
+        for (0..FILE_SELECTION_MAX) |index| {
+            const path = files[index];
+            if (path == null) break;
+            const limit = input.TEXT_BYTES_MAX;
+            var len: u32 = 0;
+            while (len <= limit and path[len] != 0) len += 1;
+            if (len > limit) continue;
+            const copy = c.SDL_strdup(path);
+            if (copy == null) break;
+            var event = std.mem.zeroes(c.SDL_Event);
+            event.user.type = @intCast(@intFromPtr(tag));
+            event.user.data1 = copy;
+            if (!c.SDL_PushEvent(&event)) c.SDL_free(copy);
+        }
     }
 
     fn watch_handle(r: *Renderer, handle: u32) (std.Thread.SpawnError || error{OutOfMemory})!void {
