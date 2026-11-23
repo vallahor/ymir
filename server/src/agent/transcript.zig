@@ -20,6 +20,8 @@ const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const codec = @import("../wire/codec.zig");
 const scan = @import("../wire/scan.zig");
+const telemetry = @import("../telemetry.zig");
+const prompt = @import("prompt.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -75,6 +77,16 @@ pub const Mark = struct {
     fold_cache_row: ?i64 = null,
     context_ratio: ?f64 = null,
     fold_skills: []const types.FoldSkill = &.{},
+    answer: ?AnswerUsage = null,
+};
+
+/// Usage and identity of one provider answer, not the totals of the turn.
+pub const AnswerUsage = struct {
+    model: []const u8,
+    usage: types.Usage,
+    cost: telemetry.Cost,
+    stop: ?types.StopReason,
+    cache_why: ?prompt.Why,
 };
 
 /// The rows of `message`, in `arena`. `calls`: the assistant message before it, whose calls
@@ -156,7 +168,48 @@ fn write_assistant(w: *Writer, blocks: []const Block, mark: Mark, at_ms: i64) Wr
         try write_block(w, block);
     }
     try w.writeByte(']');
+    if (mark.answer) |*answer| try write_answer_usage(w, answer);
     try write_tail(w, mark, at_ms);
+}
+
+fn write_answer_usage(w: *Writer, answer: *const AnswerUsage) Writer.Error!void {
+    if (answer.stop) |stop| {
+        const reason = switch (stop) {
+            .end_turn => "stop",
+            .tool_use => "toolUse",
+            .length => "length",
+            .cancelled => "aborted",
+        };
+        try w.writeAll(",\"stopReason\":");
+        try codec.write_string(w, reason);
+    }
+    try w.writeAll(",\"model\":");
+    try codec.write_string(w, answer.model);
+    const usage = answer.usage;
+    try w.print(
+        ",\"usage\":{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d}",
+        .{ usage.input, usage.output, usage.cache_read, usage.cache_write },
+    );
+    if (usage.cache_write_1h > 0) try w.print(",\"cacheWrite1h\":{d}", .{usage.cache_write_1h});
+    // `cost.total` holds the reported amount. An estimate is separate from that amount.
+    const reported = if (answer.cost == .reported) answer.cost.reported else 0;
+    const estimated = if (answer.cost == .estimated) answer.cost.estimated else 0;
+    try w.print(
+        ",\"costAccounting\":{{\"reported\":{d:.9},\"estimated\":{d:.9},\"known\":{d}," ++
+            "\"estimates\":{d},\"unknown\":{d}}},\"cost\":{{\"total\":{d:.9}}}}}",
+        .{
+            reported,
+            estimated,
+            @intFromBool(answer.cost == .reported),
+            @intFromBool(answer.cost == .estimated),
+            @intFromBool(answer.cost == .unknown),
+            reported,
+        },
+    );
+    if (answer.cache_why) |why| {
+        try w.writeAll(",\"cacheWhy\":");
+        try codec.write_string(w, @tagName(why));
+    }
 }
 
 fn write_user(w: *Writer, blocks: []const Block, mark: Mark, at_ms: i64) Writer.Error!void {

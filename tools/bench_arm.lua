@@ -4,7 +4,8 @@
 --   ymir-server script tools/bench_arm.lua --clean DIR
 --
 -- APP_TREE is a git checkout of the app with a finished build: build/ymir and build/ymir.server-build. The script
--- builds this server (`zig build -j2 -Dbuild_id=ID`, Debug) with ID, the first field of build/ymir.server-build, so
+-- builds this server (`zig build -j1 -Doptimize=ReleaseFast -Dbuild_id=ID`) with ID, the first field of
+-- build/ymir.server-build, so
 -- the app takes it as its own server. It makes DIR (it must not exist):
 --   DIR/.git                     a shared clone of APP_TREE with HEAD at its commit (no files checked out)
 --   DIR/.bench-arm               the marker: --clean removes only a dir that has it
@@ -80,7 +81,7 @@ if not fs.exists(path.join(app, "build", "ymir")) then fail(1, "no build/ymir in
 local commit = run({ "git", "-C", app, "rev-parse", "--verify", "HEAD^{commit}" }, { timeout = GIT_SECONDS_MAX }):match("%x+")
 
 -- The server first: a failed build leaves no dir.
-run({ zig, "build", "-j2", "-Dbuild_id=" .. id }, { cwd = repo, timeout = BUILD_SECONDS_MAX })
+run({ zig, "build", "-j1", "-Doptimize=ReleaseFast", "-Dbuild_id=" .. id }, { cwd = repo, timeout = BUILD_SECONDS_MAX })
 local server = path.join(repo, "zig-out", "bin", "ymir-server")
 local version = run({ server, "--version" }, { timeout = 30 })
 if not version:find(id, 1, true) then fail(1, "the server reports another build id: " .. version) end

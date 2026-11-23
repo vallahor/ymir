@@ -868,7 +868,7 @@ test "agent core: a result with text in the form of a ymir notice puts a nonce i
     try h.finish();
 }
 
-test "agent core: a call with no reported cost is priced from model_price in ymir.db" {
+test "agent core: fake provider usage and cost reach session.db per answer" {
     var home = try ymir_db.TestHome.init();
     defer home.deinit();
     var db = try home.open_db();
@@ -885,12 +885,27 @@ test "agent core: a call with no reported cost is priced from model_price in ymi
     // The tool call reports no cost; the answer reports its own, which wins over the price.
     const replies = [_]fake.Reply{
         .{ .script = .{ .tool = "ls" } },
-        .{ .script = .{ .text = "done", .cost = 0.25 } },
+        .{ .script = .{ .text = "done", .prompt_tokens = 10, .cost = 0.25 } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
     h.native.config.pricer = db_pricer.pricer();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const database_path = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/session.db",
+        .{tmp.sub_path},
+        0,
+    );
+    const Sqlite = @import("../store/sqlite.zig");
+    var history_db = try Sqlite.Db.open(database_path, .read_write_create);
+    defer history_db.close();
+    const MessageLog = @import("../runner/message_log.zig");
+    var message_log: MessageLog = .{ .db = history_db };
+    h.native.log = message_log.log();
     var t: TestTools = .{};
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
@@ -903,16 +918,72 @@ test "agent core: a call with no reported cost is priced from model_price in ymi
     try testing.expectEqual(@as(i64, 1), stats.reported);
     try testing.expectEqual(@as(i64, 1), stats.estimates);
     try testing.expectEqual(@as(i64, 0), stats.unknown);
-    // The first call: 100 prompt tokens at 3 US$ and its output at 15 US$ per million.
-    try testing.expect(stats.estimated >= 100.0 * 3.0 / 1_000_000.0);
-    try testing.expect(
-        stats.estimated <= @as(
-            f64,
-            @floatFromInt(stats.input * 3 + stats.output * 15),
-        ) / 1_000_000.0,
-    );
-    try testing.expectApproxEqAbs(0.25 + stats.estimated, stats.cost, 1e-12);
+    const estimated = (100.0 * 3.0 + 12.0 * 15.0) / 1_000_000.0;
+    try testing.expectApproxEqAbs(estimated, stats.estimated, 1e-12);
+    try testing.expectApproxEqAbs(0.25 + estimated, stats.cost, 1e-12);
+    try testing.expectEqual(@as(?i64, 11), stats.context_tokens);
     try h.finish();
+
+    // Read the same rows as the benchmark, not the live totals or telemetry.
+    var reader = try Sqlite.Db.open(database_path, .read_only);
+    defer reader.close();
+    var rows = try reader.prepare("SELECT data FROM agent_message ORDER BY n");
+    defer rows.finalize();
+    const Role = enum { user, assistant, toolResult };
+    const Answer = struct {
+        role: Role,
+        model: ?[]const u8 = null,
+        usage: ?struct {
+            input: u64,
+            output: u64,
+            cacheRead: u64,
+            cacheWrite: u64,
+            cost: struct { total: f64 },
+            costAccounting: struct {
+                reported: f64,
+                estimated: f64,
+                known: u8,
+                estimates: u8,
+                unknown: u8,
+            },
+        } = null,
+    };
+    const expected_roles: []const Role = &.{
+        .user, .assistant, .toolResult, .assistant,
+    };
+    for (expected_roles, 0..) |role, index| {
+        try testing.expect(try rows.step());
+        const parsed = try std.json.parseFromSlice(Answer, testing.allocator, rows.column_text(0), .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+        try testing.expectEqual(role, parsed.value.role);
+        if (role != .assistant) {
+            try testing.expect(parsed.value.usage == null);
+            continue;
+        }
+        const usage = parsed.value.usage orelse return error.MissingAnswerUsage;
+        try testing.expectEqualStrings("fake/m", parsed.value.model orelse "");
+        try testing.expectEqual(0, usage.cacheRead);
+        try testing.expectEqual(0, usage.cacheWrite);
+        try testing.expectEqual(0, usage.costAccounting.unknown);
+        if (index == 1) {
+            try testing.expectEqual(100, usage.input);
+            try testing.expectEqual(12, usage.output);
+            try testing.expectEqual(0, usage.cost.total);
+            try testing.expectEqual(0, usage.costAccounting.known);
+            try testing.expectEqual(1, usage.costAccounting.estimates);
+            try testing.expectApproxEqAbs(estimated, usage.costAccounting.estimated, 1e-12);
+        } else {
+            try testing.expectEqual(10, usage.input);
+            try testing.expectEqual(1, usage.output);
+            try testing.expectEqual(0.25, usage.cost.total);
+            try testing.expectEqual(0.25, usage.costAccounting.reported);
+            try testing.expectEqual(1, usage.costAccounting.known);
+            try testing.expectEqual(0, usage.costAccounting.estimates);
+        }
+    }
+    try testing.expect(!try rows.step());
 }
 
 test "agent core: writes batch with a hook before and after, bash alone with its own, reads last" {

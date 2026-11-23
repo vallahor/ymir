@@ -1114,12 +1114,20 @@ fn load_history(native: *Native, bad_row: ?*transcript.BadRow) HistoryError!void
 /// Writes the rows of the history that the log does not hold yet. Best effort: a row the
 /// log did not store is missing in the next process. `is_notice`: the rows are ymir's notice.
 fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
+    try native.save_rows(.{ .notice = is_notice });
+}
+
+fn save_rows(native: *Native, mark: transcript.Mark) error{OutOfMemory}!void {
     const append = native.log.append_fn orelse return;
     const messages = native.history.items();
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const at_ms = native.clock.wall_ms();
+    if (mark.answer != null) {
+        assert(native.saved_messages < messages.len);
+        assert(messages[messages.len - 1].role == .assistant);
+    }
     if (native.saved_messages > 0) {
         // Texts added to the last saved message (a steer, a notice after the results).
         const index = native.saved_messages - 1;
@@ -1131,7 +1139,7 @@ fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
                 .blocks = message.blocks[native.saved_blocks..],
             };
             const rows = try transcript.rows_of(arena, rest, calls_before(messages, index), .{
-                .notice = is_notice,
+                .notice = mark.notice,
             }, at_ms);
             for (rows) |row| native.note_row(append(native.log.context, at_ms, row, 0));
             native.saved_blocks = @intCast(message.blocks.len);
@@ -1148,8 +1156,9 @@ fn save(native: *Native, is_notice: bool) error{OutOfMemory}!void {
             index,
         ), .{
             .apart = apart,
-            .notice = is_notice,
+            .notice = mark.notice,
             .context_ratio = if (message.role == .assistant) native.context_ratio else null,
+            .answer = if (index + 1 == messages.len) mark.answer else null,
         }, at_ms);
         var first: i64 = transcript.KEEP_NONE;
         for (rows, 0..) |row, k| {
@@ -1923,6 +1932,7 @@ fn request_answer(
         return .ended;
     }
     const answer = try collect.answer();
+    const before_answer = native.history.items().len;
     switch (answer) {
         .ended => return .ended,
         .fallback => unreachable,
@@ -1936,6 +1946,14 @@ fn request_answer(
             }
         },
     }
+    // Save while the model and usage still belong to this answer, before tools or a switch.
+    if (native.history.items().len > before_answer) try native.save_rows(.{ .answer = .{
+        .model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, sent.model }),
+        .usage = collect.usage orelse .{},
+        .cost = cost orelse .unknown,
+        .stop = collect.stop,
+        .cache_why = native.pin_why,
+    } });
     if (collect.started) {
         try native.push_text(.message_end, collect.text.items);
         // The runner delivers queued steers after it publishes the completed message.
