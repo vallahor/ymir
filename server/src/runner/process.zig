@@ -1809,7 +1809,9 @@ fn model_usable(
         return agent_module.listed(chatgpt, full);
     }
     const config = try model_of(arena, full, env, entries) orelse return false;
-    return can_use(config);
+    // The Claude subscription can read its login on the first request.
+    if (std.mem.eql(u8, config.descriptor.id, ClaudeLogin.PROVIDER)) return true;
+    return config.descriptor.key_env.len == 0 or config.secret.len > 0;
 }
 
 /// The environment variable of a Claude login token (`claude setup-token`): a
