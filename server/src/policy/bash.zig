@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const InputPlan = @import("shell_flow.zig").Plan;
 const paths = @import("../platform/paths.zig");
 const action = @import("action.zig");
 const Action = action.Action;
@@ -113,8 +114,8 @@ const Lexer = struct {
     text: []const u8,
     depth: u32,
     at: usize = 0,
-    /// Where the current line starts: a here-doc's header line ends at the next newline.
-    line_start: usize = 0,
+    /// The operator offset excludes an optional file descriptor.
+    redirect_start: u32 = 0,
     /// Where the last word starts in `text`: a here-doc delimiter as written.
     word_start: usize = 0,
     /// The here-docs whose bodies start after the next newline.
@@ -184,6 +185,7 @@ const Lexer = struct {
 
     fn redirect(lexer: *Lexer, digits: usize) Token {
         lexer.at += digits;
+        lexer.redirect_start = @intCast(lexer.at);
         const rest = lexer.text[lexer.at..];
         if (std.mem.startsWith(u8, rest, "<<<")) {
             lexer.at += 3;
@@ -281,11 +283,9 @@ const Lexer = struct {
 
     /// After a newline: the bodies of the pending here-docs. A body is text, and its `$(...)`
     /// and backtick bodies are read when the delimiter is not quoted (the shell expands
-    /// them). Read commands if the owner takes its script from stdin, the header names a shell,
-    /// the delimiter is odd (`<<1`, `<<$(x)`), or no terminator line follows.
-    fn heredoc_bodies(lexer: *Lexer, header: []const u8) Error!void {
+    /// them). The shared input plan has already queued any body read as a shell script.
+    fn heredoc_bodies(lexer: *Lexer) Error!void {
         const text = lexer.text;
-        const commands_line = shell_line(header);
         for (lexer.heredocs.items) |heredoc| {
             const start = lexer.at;
             var end = text.len;
@@ -302,7 +302,8 @@ const Lexer = struct {
                 }
             }
             const body = text[start..end];
-            if (heredoc.shell_stdin or !terminated or heredoc.odd or commands_line) {
+            if (heredoc.shell_stdin) continue;
+            if (!terminated or heredoc.odd) {
                 try lexer.parser.push_source(body, lexer.depth + 1);
             } else if (!heredoc.quoted) {
                 try lexer.scan(body);
@@ -385,24 +386,6 @@ fn heredoc_tag(raw: []const u8) []const u8 {
     return name[0..end];
 }
 
-/// The words of a here-doc header line that feed its bodies to a shell.
-const ShellWord = enum { sh, bash, zsh, dash, ksh, eval, source };
-
-/// Does `line` hold a shell word (`cat <<EOF | sh`)?
-fn shell_line(line: []const u8) bool {
-    var at: usize = 0;
-    while (at < line.len) {
-        const start = at;
-        while (at < line.len and is_word_byte(line[at])) at += 1;
-        if (at == start) {
-            at += 1;
-            continue;
-        }
-        if (std.meta.stringToEnum(ShellWord, line[start..at]) != null) return true;
-    }
-    return false;
-}
-
 const FETCH_LOCK = "downloads and runs a script (curl|wget … | sh)";
 
 /// `sh -c "$(curl ...)"` and `bash <(curl ...)`, on the command without quotes and
@@ -467,7 +450,7 @@ const Command = struct {
 fn parse_source(parser: *Parser, source: Source) Error!void {
     var lexer: Lexer = .{ .parser = parser, .text = source.text, .depth = source.depth };
     var command: Command = .{};
-    var first_heredoc: usize = 0;
+    const plan = try queue_shell_inputs(parser, source);
     var pending: ?Redirect = null;
     var tokens: usize = 0;
     const tokens_max = source.text.len + 2;
@@ -478,7 +461,8 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
                 if (secret_text(text)) parser.lock("touches ~/.ssh or ~/.aws");
                 if (pending) |kind| {
                     pending = null;
-                    try redirect_action(parser, &lexer, kind, text);
+                    const owned = plan.reads(lexer.redirect_start);
+                    try redirect_action(parser, &lexer, kind, text, owned);
                     continue;
                 }
                 if (command.words.items.len >= WORDS_MAX) {
@@ -489,13 +473,7 @@ fn parse_source(parser: *Parser, source: Source) Error!void {
             },
             .redirect => |kind| pending = kind,
             .separator => |separator| {
-                const docs = lexer.heredocs.items[first_heredoc..];
-                try mark_shell_input(parser.arena, command.words.items, docs);
-                if (separator == .newline) {
-                    try lexer.heredoc_bodies(lexer.text[lexer.line_start .. lexer.at - 1]);
-                    lexer.line_start = lexer.at;
-                }
-                first_heredoc = lexer.heredocs.items.len;
+                if (separator == .newline) try lexer.heredoc_bodies();
                 const program = try finish(parser, &command, source.depth);
                 command = .{ .piped_from = if (separator == .pipe) program else null };
             },
@@ -523,7 +501,13 @@ fn secret_text(word: []const u8) bool {
     return false;
 }
 
-fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []const u8) Error!void {
+fn redirect_action(
+    parser: *Parser,
+    lexer: *Lexer,
+    kind: Redirect,
+    target: []const u8,
+    shell_stdin: bool,
+) Error!void {
     switch (kind) {
         .write => {
             // A write to a standard device is no file write.
@@ -536,6 +520,7 @@ fn redirect_action(parser: *Parser, lexer: *Lexer, kind: Redirect, target: []con
             const tag = heredoc_tag(raw);
             try lexer.heredocs.append(parser.arena, .{
                 .delimiter = target,
+                .shell_stdin = shell_stdin,
                 .quoted = std.mem.findAny(u8, raw, "'\"\\") != null,
                 .odd = tag.len == 0 or !std.mem.eql(u8, tag, target),
             });
@@ -879,6 +864,7 @@ const ShellInput = union(enum) {
 /// Both policy passes use the same test for a shell that takes its script from stdin.
 pub fn shell_input(args: []const []const u8) ShellInput {
     var operand = false;
+    var stdin_mode = false;
     var at: usize = 0;
     while (at < args.len) : (at += 1) {
         const arg = args[at];
@@ -888,7 +874,12 @@ pub fn shell_input(args: []const []const u8) ShellInput {
             at += 1;
             continue;
         }
+        if (!operand and (option_of(arg) == .@"--" or std.mem.eql(u8, arg, "-"))) {
+            // After -s, the remaining operands are script parameters, not a script path.
+            return if (stdin_mode or at + 1 == args.len) .stdin else .operand;
+        }
         const short = arg.len > 1 and arg[0] == '-' and arg[1] != '-';
+        if (!operand and short and std.mem.findScalar(u8, arg, 's') != null) stdin_mode = true;
         if (short and std.mem.findScalar(u8, arg, 'c') != null) {
             return .{ .command = .{
                 .script = if (at + 1 < args.len) args[at + 1] else null,
@@ -896,27 +887,39 @@ pub fn shell_input(args: []const []const u8) ShellInput {
             } };
         }
         const word = arg.len == 0 or (arg[0] != '-' and arg[0] != '+');
-        if (word or option_of(arg) == .@"--") operand = true;
+        if (word) {
+            if (stdin_mode) return .stdin;
+            operand = true;
+        }
     }
     return if (operand) .operand else .stdin;
 }
 
-/// Mark only the redirects of this simple command, not the whole header line.
-fn mark_shell_input(
-    arena: std.mem.Allocator,
-    words: []const []const u8,
-    heredocs: []Heredoc,
-) Error!void {
-    if (heredocs.len == 0) return;
-    const head = try command_head(arena, words);
-    if (head.at == words.len) return;
-    switch (Program.of(basename(words[head.at])) orelse return) {
-        .sh, .bash, .zsh, .dash, .ksh => {},
-        else => return,
-    }
-    if (shell_input(words[head.at + 1 ..]) == .stdin) {
-        for (heredocs) |*doc| doc.shell_stdin = true;
-    }
+/// The plan matches decoded redirects to consumers even if the body precedes a later stage.
+fn queue_shell_inputs(parser: *Parser, source: Source) Error!InputPlan {
+    const empty: InputPlan = .{ .tokens = &.{} };
+    const text = source.text;
+    if (std.mem.find(u8, text, "<<") == null and std.mem.find(u8, text, "<(") == null and
+        std.mem.find(u8, text, ">(") == null) return empty;
+    const plan = InputPlan.build(parser.arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FlowLimit => {
+            parser.lock("command too long to check");
+            return empty;
+        },
+    };
+    if (plan.unresolved()) parser.lock("command nested too deep to check");
+    for (plan.tokens, 0..) |token, i| switch (token.op) {
+        .body, .odd_body, .open_body => if (plan.reads(token.redirect_start)) {
+            try parser.push_source(text[token.start..token.end], source.depth + 1);
+        },
+        .herestring => if (plan.reads(token.start) and i + 1 < plan.tokens.len) {
+            const target = plan.tokens[i + 1];
+            if (target.op == .word) try parser.push_source(target.word, source.depth + 1);
+        },
+        else => {},
+    };
+    return plan;
 }
 
 /// Does `find` act on what it finds (`-exec`, `-delete`, ...), not only list it?

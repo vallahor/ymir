@@ -1361,7 +1361,6 @@ test "one check: the shared walk keeps the stricter rule of the lock and inline-
         "cat <<EOF\n`sudo x`\nEOF",
         "bash <<EOF\nsudo x\nEOF",
         "cat <<EOF | bash\nsudo x\nEOF",
-        "printf '%s' bash <<'EOF'\nsudo x\nEOF",
         "cat <<1\nsudo x\n1",
         "cat <<EOF\nsudo x",
         "printf '%s' '<<EOF'\nsudo x\nEOF",
@@ -1379,6 +1378,8 @@ test "one check: the shared walk keeps the stricter rule of the lock and inline-
         "cat <<'EOF'\n$(sudo x)\nEOF",
         "cat <<EOF > notes.md\nrun sudo x and rm -rf /\nEOF",
         "eval eval eval eval true",
+        // A shell name passed as data does not consume the redirect.
+        "printf '%s' bash <<'EOF'\nsudo x\nEOF",
         "cat <<EOF\n~/.ssh/x\nEOF",
         "python3 -c 'print(1)'",
     }, false, &out);

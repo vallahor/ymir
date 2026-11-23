@@ -7,8 +7,8 @@
 //! The command is read by a walk over the shell text that keeps the bash parse's rules
 //! (`bash.zig`: its word breaks, wrappers, shells, assignments and depth limit) and also keeps
 //! what that parse drops: comments, here-doc bodies and the commands that only a lenient reading
-//! finds. Those loose commands (in a comment, `sh x.sh -c '...'`, a here-doc on a line that names
-//! a shell, `command -v name`, the words after `env -S`'s string) are not refused here. Inline
+//! finds. Those loose commands (in a comment, `sh x.sh -c '...'`, `command -v name`, or the
+//! words after `env -S`'s string) are not refused here. Inline
 //! code in the project's own language (a marker of that language in the working folder or above
 //! it, up to the repository root) checks the project's code and is allowed.
 
@@ -543,327 +543,8 @@ fn string_list(arena: std.mem.Allocator, json: []const u8) Error![]const []const
 
 // ---- the walk ----------------------------------------------------------------------------
 
-const Op = enum {
-    word,
-    comment,
-    newline,
-    semicolon,
-    case_end,
-    and_and,
-    or_or,
-    pipe,
-    pipe_all,
-    background,
-    open,
-    close,
-    process_out,
-    process_in,
-    read,
-    write,
-    append,
-    clobber,
-    write_all,
-    append_all,
-    write_dup,
-    read_dup,
-    read_write,
-    heredoc,
-    heredoc_tabs,
-    herestring,
-    /// A here-doc body up to its terminator line.
-    body,
-    /// A here-doc body whose delimiter is odd (`<<$(x)`, `<<1`): read as loose commands.
-    odd_body,
-    /// A here-doc body with no terminator line: the rest of the text, read as loose commands.
-    open_body,
-};
-
-const Token = struct {
-    op: Op,
-    /// A word with its quotes removed; `$(...)` and backticks stay as written.
-    word: []const u8 = "",
-    /// A word with no quote or escape (a file descriptor number), or a here-doc body that the
-    /// shell expands.
-    bare: bool = false,
-    start: u32,
-    end: u32,
-};
-
-/// The operators of two or three bytes, longest first; another operator is its one byte.
-const OPERATORS = [_]struct { text: []const u8, op: Op }{
-    .{ .text = "&>>", .op = .append_all },
-    .{ .text = "<<<", .op = .herestring },
-    .{ .text = "<<-", .op = .heredoc_tabs },
-    .{ .text = ";;", .op = .case_end },
-    .{ .text = "&&", .op = .and_and },
-    .{ .text = "||", .op = .or_or },
-    .{ .text = "|&", .op = .pipe_all },
-    .{ .text = "&>", .op = .write_all },
-    .{ .text = ">>", .op = .append },
-    .{ .text = ">&", .op = .write_dup },
-    .{ .text = ">|", .op = .clobber },
-    .{ .text = ">(", .op = .process_out },
-    .{ .text = "<<", .op = .heredoc },
-    .{ .text = "<&", .op = .read_dup },
-    .{ .text = "<>", .op = .read_write },
-    .{ .text = "<(", .op = .process_in },
-};
-
-fn operator_at(rest: []const u8) struct { Op, usize } {
-    for (OPERATORS) |operator| {
-        if (std.mem.startsWith(u8, rest, operator.text)) return .{ operator.op, operator.text.len };
-    }
-    const op: Op = switch (rest[0]) {
-        '\n' => .newline,
-        ';' => .semicolon,
-        '&' => .background,
-        '|' => .pipe,
-        '(' => .open,
-        ')' => .close,
-        '<' => .read,
-        '>' => .write,
-        else => unreachable,
-    };
-    return .{ op, 1 };
-}
-
-const Heredoc = struct {
-    /// The terminator, its quotes removed, and its word as written.
-    delimiter: []const u8,
-    raw: []const u8,
-    /// `<<-` strips leading tabs.
-    tabs: bool,
-    /// A quoted delimiter turns off expansion in the body.
-    quoted: bool,
-};
-
-fn offset(at: usize) u32 {
-    return @intCast(at);
-}
-
-/// The tokens of `text`, lenient (any text lexes): here-doc bodies and comments are tokens.
-fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
-    var tokens: std.ArrayList(Token) = .empty;
-    var pending: std.ArrayList(Heredoc) = .empty;
-    var at: usize = 0;
-    var steps: usize = 0;
-    while (at < text.len) : (steps += 1) {
-        // Each step takes at least one byte.
-        assert(steps < text.len);
-        switch (text[at]) {
-            ' ', '\t', '\r' => {
-                at += 1;
-                continue;
-            },
-            '\n', ';', '&', '|', '(', ')', '<', '>' => {
-                const op, const size = operator_at(text[at..]);
-                const end = offset(at + size);
-                try tokens.append(arena, .{ .op = op, .start = offset(at), .end = end });
-                at += size;
-                if (op == .newline and pending.items.len > 0) {
-                    at = try heredoc_bodies(arena, text, at, &pending, &tokens);
-                }
-                continue;
-            },
-            // A line continuation between words.
-            '\\' => if (at + 1 < text.len and text[at + 1] == '\n') {
-                at += 2;
-                continue;
-            },
-            '#' => {
-                const end = std.mem.findScalarPos(u8, text, at, '\n') orelse text.len;
-                const span_end = offset(end);
-                try tokens.append(arena, .{ .op = .comment, .start = offset(at), .end = span_end });
-                at = end;
-                continue;
-            },
-            else => {},
-        }
-        const start = at;
-        var out: std.ArrayList(u8) = .empty;
-        var bare = true;
-        while (at < text.len and !ends_word(text[at])) {
-            switch (text[at]) {
-                '\'' => {
-                    bare = false;
-                    const close = std.mem.findScalarPos(u8, text, at + 1, '\'') orelse text.len;
-                    try out.appendSlice(arena, text[at + 1 .. close]);
-                    at = @min(close + 1, text.len);
-                },
-                '"' => {
-                    bare = false;
-                    at += 1;
-                    while (at < text.len) {
-                        const byte = text[at];
-                        if (byte == '"') {
-                            at += 1;
-                            break;
-                        }
-                        if (byte == '\\' and at + 1 < text.len) {
-                            const next = text[at + 1];
-                            if (next == '\n') {
-                                at += 2;
-                            } else if (std.mem.findScalar(u8, "$`\"\\", next) != null) {
-                                try out.append(arena, next);
-                                at += 2;
-                            } else {
-                                try out.append(arena, '\\');
-                                at += 1;
-                            }
-                            continue;
-                        }
-                        if (byte == '$' or byte == '`') {
-                            const end = substitution_end(text, at);
-                            try out.appendSlice(arena, text[at..end]);
-                            at = end;
-                            continue;
-                        }
-                        try out.append(arena, byte);
-                        at += 1;
-                    }
-                },
-                '\\' => {
-                    bare = false;
-                    if (at + 1 >= text.len) {
-                        try out.append(arena, '\\');
-                        at += 1;
-                    } else if (text[at + 1] == '\n') {
-                        at += 2;
-                    } else {
-                        try out.append(arena, text[at + 1]);
-                        at += 2;
-                    }
-                },
-                '$', '`' => {
-                    const end = substitution_end(text, at);
-                    try out.appendSlice(arena, text[at..end]);
-                    at = end;
-                },
-                else => |byte| {
-                    try out.append(arena, byte);
-                    at += 1;
-                },
-            }
-        }
-        try tokens.append(arena, .{
-            .op = .word,
-            .word = out.items,
-            .bare = bare,
-            .start = offset(start),
-            .end = offset(at),
-        });
-        const count = tokens.items.len;
-        if (count >= 2) switch (tokens.items[count - 2].op) {
-            .heredoc, .heredoc_tabs => |op| try pending.append(arena, .{
-                .delimiter = out.items,
-                .raw = text[start..at],
-                .tabs = op == .heredoc_tabs,
-                .quoted = !bare,
-            }),
-            else => {},
-        };
-    }
-    return tokens.items;
-}
-
-/// The bodies of the pending here-docs from `text[from..]` (the line after their header), one
-/// token each. Returns where lexing goes on: the newline that ends the last terminator line.
-fn heredoc_bodies(
-    arena: std.mem.Allocator,
-    text: []const u8,
-    from: usize,
-    pending: *std.ArrayList(Heredoc),
-    tokens: *std.ArrayList(Token),
-) Error!usize {
-    defer pending.clearRetainingCapacity();
-    var line_start = from;
-    var resume_at = from;
-    for (pending.items) |heredoc| {
-        const start = @min(line_start, text.len);
-        while (true) {
-            if (line_start >= text.len) {
-                try tokens.append(arena, .{
-                    .op = .open_body,
-                    .start = offset(start),
-                    .end = offset(text.len),
-                    .bare = !heredoc.quoted,
-                });
-                return text.len;
-            }
-            const line_end = std.mem.findScalarPos(u8, text, line_start, '\n') orelse text.len;
-            const line = text[line_start..line_end];
-            const trimmed = if (heredoc.tabs) std.mem.trimStart(u8, line, "\t") else line;
-            if (std.mem.eql(u8, trimmed, heredoc.delimiter)) {
-                const tag = delimiter_tag(heredoc.raw);
-                const closed = tag.len > 0 and std.mem.eql(u8, tag, heredoc.delimiter);
-                const op: Op = if (closed) .body else .odd_body;
-                try tokens.append(arena, .{
-                    .op = op,
-                    .start = offset(start),
-                    .end = offset(line_start),
-                    .bare = !heredoc.quoted,
-                });
-                resume_at = line_end;
-                line_start = line_end + 1;
-                break;
-            }
-            line_start = line_end + 1;
-        }
-    }
-    return resume_at;
-}
-
-/// Where a word ends: a blank or an operator byte. A carriage return inside a word stays in it.
-fn ends_word(byte: u8) bool {
-    return switch (byte) {
-        ' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>' => true,
-        else => false,
-    };
-}
-
-fn is_word_byte(byte: u8) bool {
-    return byte == '_' or std.ascii.isAlphanumeric(byte);
-}
-
-/// The terminator a plain delimiter word gives: a quoted word, or a name; empty: none.
-fn delimiter_tag(raw: []const u8) []const u8 {
-    if (raw.len == 0) return "";
-    if (raw[0] == '\'' or raw[0] == '"') {
-        const close = std.mem.findScalar(u8, raw[1..], raw[0]) orelse return "";
-        return raw[1 .. 1 + close];
-    }
-    const rest = if (raw[0] == '\\') raw[1..] else raw;
-    if (rest.len == 0 or !is_word_byte(rest[0]) or std.ascii.isDigit(rest[0])) return "";
-    var end: usize = 0;
-    while (end < rest.len and is_word_byte(rest[end])) end += 1;
-    return rest[0..end];
-}
-
-/// The end of the expansion at `text[at]` (`$(...)`, backticks, `${...}` or `$name`): the
-/// index just after it.
-fn substitution_end(text: []const u8, at: usize) usize {
-    assert(text[at] == '$' or text[at] == '`');
-    if (text[at] == '`') {
-        const close = std.mem.findScalarPos(u8, text, at + 1, '`') orelse return text.len;
-        return close + 1;
-    }
-    if (at + 1 < text.len and (text[at + 1] == '(' or text[at + 1] == '{')) {
-        const open = text[at + 1];
-        const close: u8 = if (open == '(') ')' else '}';
-        var depth: u32 = 1;
-        for (text[at + 2 ..], at + 2..) |byte, position| {
-            if (byte == open) {
-                depth += 1;
-            } else if (byte == close) {
-                depth -= 1;
-                if (depth == 0) return position + 1;
-            }
-        }
-        return text.len;
-    }
-    // `$` alone or `$name`: the name's bytes are plain.
-    return at + 1;
-}
+const Plan = @import("shell_flow.zig").Plan;
+const substitution_end = @import("shell_tokens.zig").substitution_end;
 
 /// One simple command the walk found.
 const Command = struct {
@@ -876,13 +557,10 @@ const Command = struct {
     loose: bool,
 };
 
-/// The words of a header line that make its here-doc bodies loose commands.
-const ShellWord = enum { sh, bash, zsh, dash, ksh, eval, source };
-
 /// Every simple command of a text, with the commands inside `sh -c '...'`, `eval ...`,
 /// `env -S '...'`, `$(...)`, backticks and here-doc bodies fed to a shell. Here-doc bodies:
-/// commands when their command is a shell that reads its script from stdin; loose commands
-/// when their header line holds a shell word (`cat <<EOF | sh`), their delimiter is odd
+/// commands when their input reaches a shell that reads it as script; loose commands
+/// when their delimiter is odd
 /// (`<<$(x)`, `<<1`) or no terminator line follows; else data, with its `$(...)` and
 /// backticks walked when the delimiter is not quoted (the shell expands them). Loose too:
 /// `$(...)` in comments and in here-doc delimiters, a `-c` script after a shell's operand
@@ -905,16 +583,22 @@ const Walk = struct {
         }
         walker.walks += 1;
         const arena = walker.arena;
-        const tokens = try lex(arena, text);
+        const plan = Plan.build(arena, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FlowLimit => {
+                walker.overflow = true;
+                return;
+            },
+        };
+        if (plan.unresolved()) {
+            walker.overflow = true;
+            return;
+        }
+        const tokens = plan.tokens;
         var words: std.ArrayList([]const u8) = .empty;
-        // Per here-doc, in order: its command is a shell that reads the body as its script.
-        var owners: std.ArrayList(bool) = .empty;
         // This command's `>`, `>>`, `>|`, `&>` and `&>>` targets.
         var targets: std.ArrayList([]const u8) = .empty;
-        var next_owner: usize = 0;
         var heredocs: u32 = 0;
-        var line: usize = 0;
-        var header: []const u8 = "";
         var index: usize = 0;
         while (index < tokens.len) : (index += 1) {
             if (walker.overflow) return;
@@ -931,12 +615,9 @@ const Walk = struct {
                 .comment => try walker.scan(text[token.start..token.end], depth, true),
                 .body, .odd_body, .open_body => {
                     const body = text[token.start..token.end];
-                    const owner = next_owner < owners.items.len and owners.items[next_owner];
-                    next_owner += 1;
-                    line = token.end;
-                    if (owner) {
+                    if (plan.reads(token.redirect_start)) {
                         try walker.walk(body, depth + 1, loose);
-                    } else if (token.op != .body or shell_line(header)) {
+                    } else if (token.op != .body) {
                         try walker.walk(body, depth + 1, true);
                     } else if (token.bare) {
                         try walker.scan(body, depth, loose);
@@ -977,6 +658,9 @@ const Walk = struct {
                             => try targets.append(arena, target.word),
                             else => {},
                         }
+                        if (token.op == .herestring and plan.reads(token.start)) {
+                            try walker.walk(target.word, depth + 1, loose);
+                        }
                         // A here-doc delimiter is not expanded.
                         try walker.scan(text[target.start..target.end], depth, loose or heredoc);
                     }
@@ -991,34 +675,30 @@ const Walk = struct {
                 .background,
                 .open,
                 .close,
+                .group_open,
+                .group_close,
                 .process_out,
                 .process_in,
                 => {
-                    const stdin = try walker.command(words.items, depth, loose);
-                    for (0..heredocs) |_| try owners.append(arena, stdin);
+                    try walker.command(words.items, depth, loose);
                     if (heredocs > 0) try walker.heredoc_files.appendSlice(arena, targets.items);
                     words = .empty;
                     targets.clearRetainingCapacity();
                     heredocs = 0;
-                    if (token.op == .newline) {
-                        header = text[@min(line, token.start)..token.start];
-                        line = token.end;
-                    }
                 },
             }
         }
-        _ = try walker.command(words.items, depth, loose);
+        try walker.command(words.items, depth, loose);
         if (heredocs > 0) try walker.heredoc_files.appendSlice(arena, targets.items);
     }
 
     /// Records one simple command and walks what it runs: `env -S`'s string, `eval`'s words,
-    /// a shell's `-c` script. True for a shell that reads its script from stdin (no `-c`, no
-    /// operand).
-    fn command(walker: *Walk, words: []const []const u8, depth: u32, loose: bool) Error!bool {
-        if (words.len == 0) return false;
+    /// a shell's `-c` script.
+    fn command(walker: *Walk, words: []const []const u8, depth: u32, loose: bool) Error!void {
+        if (words.len == 0) return;
         if (walker.commands.items.len >= COMMANDS_MAX) {
             walker.overflow = true;
-            return false;
+            return;
         }
         const head = try bash.command_head(walker.arena, words);
         if (head.split) |split| {
@@ -1026,7 +706,7 @@ const Walk = struct {
             // The nested walk can consume the last command slot.
             if (walker.commands.items.len >= COMMANDS_MAX) {
                 walker.overflow = true;
-                return false;
+                return;
             }
         }
         try walker.commands.append(walker.arena, .{
@@ -1034,23 +714,23 @@ const Walk = struct {
             .at = @intCast(head.at),
             .loose = loose or head.lookup or head.split != null,
         });
-        if (head.at >= words.len) return false;
+        if (head.at >= words.len) return;
         const args = words[head.at + 1 ..];
-        const program = bash.Program.of(bash.basename(words[head.at])) orelse return false;
+        const program = bash.Program.of(bash.basename(words[head.at])) orelse return;
         switch (program) {
             .eval => {
                 try walker.walk(try std.mem.join(walker.arena, " ", args), depth + 1, loose);
-                return false;
+                return;
             },
             .sh, .bash, .zsh, .dash, .ksh => {},
-            else => return false,
+            else => return,
         }
         switch (bash.shell_input(args)) {
-            .stdin => return true,
-            .operand => return false,
+            .stdin => return,
+            .operand => return,
             .command => |c| {
                 if (c.script) |script| try walker.walk(script, depth + 1, loose or c.after_operand);
-                return false;
+                return;
             },
         }
     }
@@ -1092,22 +772,6 @@ const Walk = struct {
     }
 };
 
-/// A header line that holds a shell word: its here-doc bodies are loose commands.
-fn shell_line(line: []const u8) bool {
-    var at: usize = 0;
-    while (at < line.len) {
-        var end = at;
-        while (end < line.len and is_word_byte(line[end])) end += 1;
-        if (end == at) {
-            at += 1;
-            continue;
-        }
-        if (std.meta.stringToEnum(ShellWord, line[at..end]) != null) return true;
-        at = end;
-    }
-    return false;
-}
-
 const testing = std.testing;
 
 /// A working folder with no marker and no repository above it.
@@ -1148,6 +812,50 @@ fn expect_walk_limit(prefix: []const u8, unit: []const u8, count: u32) !void {
     try testing.expectEqual(null, try refusal(arena, context, input.items));
     try input.appendSlice(arena, unit);
     try testing.expect((try refusal(arena, context, input.items)) != null);
+}
+
+test "inline code: shell input routes agree with the hard-lock parser" {
+    // These are parser inputs. No shell, interpreter or filesystem operation runs.
+    const Case = struct { text: []const u8, script: bool = true };
+    const cases = [_]Case{
+        .{ .text = "cat <<E | b\\ash\nMARK\nE" },
+        .{ .text = "cat <<E | cat | b''ash\nMARK\nE" },
+        .{ .text = "( b\\ash ) <<E\nMARK\nE" },
+        .{ .text = "{ b''ash; } <<E\nMARK\nE" },
+        .{ .text = "cat <<E | { ( b''ash ); }\nMARK\nE" },
+        .{ .text = "b\\ash <<<'MARK'" },
+        .{ .text = "b''ash <(cat <<E\nMARK\nE\n)" },
+        .{ .text = "exec b\\ash <<E\nMARK\nE" },
+        .{ .text = "cat <<E | bash -s -- arg\nMARK\nE" },
+        .{ .text = "cat <<E | bash --\nMARK\nE" },
+        .{ .text = "! { b''ash; } <<E\nMARK\nE" },
+        .{ .text = "cat <<E | grep x\nMARK\nE", .script = false },
+        .{ .text = "cat <<E | grep bash\nMARK\nE", .script = false },
+        .{ .text = "cat <<E; bash -V\nMARK\nE", .script = false },
+        .{ .text = "bash | cat <<E\nMARK\nE", .script = false },
+        .{ .text = "{ cat; } <<E\nMARK\nE", .script = false },
+        .{ .text = "cat <<<'MARK'", .script = false },
+        .{ .text = "cat <(cat <<E\nMARK\nE\n)", .script = false },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const context: Context = .{ .io = testing.io, .cwd = NO_PROJECT };
+    var mismatches: usize = 0;
+    for (cases, 1..) |case, n| {
+        const before, const after = std.mem.cut(u8, case.text, "MARK").?;
+        const inline_input = try std.mem.concat(arena, u8, &.{ before, "python3 -", after });
+        const inline_refused = (try refusal(arena, context, inline_input)) != null;
+        const lock_input = try std.mem.concat(arena, u8, &.{ before, "git clean -n -f", after });
+        const lock = try bash.parse(arena, lock_input, .{ .cwd = NO_PROJECT });
+        if (inline_refused != case.script or (lock.hard_lock != null) != case.script) {
+            std.debug.print("route {d}: inline={}, hard lock={}, expected={}\n", .{
+                n, inline_refused, lock.hard_lock != null, case.script,
+            });
+            mismatches += 1;
+        }
+    }
+    try testing.expectEqual(0, mismatches);
 }
 
 test "inline code: walk limit for commands" {
