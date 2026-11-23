@@ -49,6 +49,12 @@ pub const tabs = @import("tabs.zig").tabs;
 pub const TabsOptions = @import("tabs.zig").TabsOptions;
 pub const tab_panel_begin = @import("tabs.zig").tab_panel_begin;
 pub const tab_panel_end = @import("tabs.zig").tab_panel_end;
+pub const collapsible = @import("collapsible.zig");
+pub const card = @import("card.zig");
+pub const alert = @import("alert.zig").alert;
+pub const AlertOptions = @import("alert.zig").AlertOptions;
+pub const scroll_area = @import("scroll_area.zig");
+pub const split = @import("split.zig");
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
@@ -209,4 +215,9 @@ test {
     _ = @import("input_group_test.zig");
     _ = @import("form_test.zig");
     _ = @import("tabs_test.zig");
+    _ = @import("collapsible_test.zig");
+    _ = @import("card_test.zig");
+    _ = @import("alert_test.zig");
+    _ = @import("scroll_area_test.zig");
+    _ = @import("split_test.zig");
 }
