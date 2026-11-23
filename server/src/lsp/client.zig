@@ -959,13 +959,20 @@ pub const Client = struct {
             .rejected => |message| {
                 client.drop(index);
                 notes.reason = try arena.print("{s} did not start: initialize: {s}", .{ config.server, message });
-                try notes.text.print(arena, "lsp: {s}", .{notes.reason});
-                return null;
+            },
+            .input_closed, .notify_failed => {
+                client.drop(index);
+                notes.reason = if (initialized == .input_closed)
+                    "the server ended (cannot send initialized notification)"
+                else
+                    "cannot send initialized notification";
             },
         }
+        try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+        return null;
     }
 
-    const Initialize = union(enum) { accepted, rejected: []const u8 };
+    const Initialize = union(enum) { accepted, rejected: []const u8, input_closed, notify_failed };
 
     fn initialize(
         client: *Client,
@@ -997,7 +1004,11 @@ pub const Client = struct {
                     else => true,
                 };
         }
-        try client.notify(arena, index, "initialized", "{}", deadline);
+        client.notify(arena, index, "initialized", "{}", deadline) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Closed => .input_closed,
+            else => .notify_failed,
+        };
         return .accepted;
     }
 

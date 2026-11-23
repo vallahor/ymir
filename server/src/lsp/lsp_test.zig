@@ -697,12 +697,7 @@ test "lsp tool E02: a rejected initialize stops startup" {
     var fixture: Fixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
-    const arena = fixture.arena_state.allocator();
-    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
-    fixture.table = try languages.merge(arena, &.{try arena.print(
-        \\[{{"id":"failure-fixture","extensions":[".fki"],"lsp":{{"command":[{f},"reject_init"]}}}}]
-    , .{std.json.fmt(executable, .{})})});
-    try fixture.write("ws/init.fki", SOURCE);
+    try set_startup_fixture(&fixture, "reject_init");
     const expected = "lsp: failure-fixture did not start: initialize: fixture failure";
     try fixture.expect_tool_failure(
         \\{"action":"symbols","path":"init.fki"}
@@ -712,6 +707,64 @@ test "lsp tool E02: a rejected initialize stops startup" {
         \\{"action":"diagnostics","path":"init.fki"}
     , expected);
     try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+test "lsp tool E03: a failed initialized notification stops startup" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try set_startup_fixture(&fixture, "close_after_init");
+    var exit_clock: ExitAfterInit = .{ .fixture = &fixture };
+    fixture.client.options.clock = .{ .context = &exit_clock, .vtable = &.{
+        .monotonic_ns = ExitAfterInit.monotonic,
+        .wall_ms = ExitAfterInit.wall,
+    } };
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"init.fki"}
+    , "lsp: the server ended (cannot send initialized notification)");
+    try testing.expect(exit_clock.clean_exit);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+const ExitAfterInit = struct {
+    fixture: *Fixture,
+    clean_exit: bool = false,
+    waited: bool = false,
+
+    fn monotonic(context: *anyopaque) u64 {
+        const clock: *ExitAfterInit = @ptrCast(@alignCast(context));
+        const fixture = clock.fixture;
+        if (!clock.waited) clock.wait_for_exit();
+        return fixture.system.clock().monotonic_ns();
+    }
+
+    fn wait_for_exit(clock: *ExitAfterInit) void {
+        const fixture = clock.fixture;
+        if (fixture.client.sessions.items.len != 1) return;
+        fixture.tmp.dir.access(testing.io, "ws/init-response", .{}) catch return;
+        // The server queues the reply and exits before the client's next write.
+        clock.waited = true;
+        const end = fixture.servers.wait_end(fixture.client.sessions.items[0].id, .{ .duration = .{
+            .raw = .fromMilliseconds(WAIT_MS_MAX),
+            .clock = .awake,
+        } }) orelse return;
+        clock.clean_exit = end == .exited and end.exited == 0;
+    }
+
+    fn wall(context: *anyopaque) i64 {
+        const clock: *ExitAfterInit = @ptrCast(@alignCast(context));
+        return clock.fixture.system.clock().wall_ms();
+    }
+};
+
+fn set_startup_fixture(fixture: *Fixture, mode: []const u8) !void {
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    fixture.table = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"failure-fixture","extensions":[".fki"],"lsp":{{"command":[{f},{f}]}}}}]
+    , .{ std.json.fmt(executable, .{}), std.json.fmt(mode, .{}) })});
+    try fixture.write("ws/init.fki", SOURCE);
 }
 
 test "lsp tool E08: a silent server reports the method wait and is stopped" {
