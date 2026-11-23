@@ -99,7 +99,7 @@ pub const Preset = struct {
     reach: Reach = .all,
     source: command.ColorSource = .rgb,
     panel_fill: ColorToken = .surface,
-    title_fill: ColorToken = .background,
+    title_fill: ColorToken = .code,
     diff_selection_gutter: ?Rgba = null,
     colors: Colors,
     code: Code,
@@ -370,8 +370,6 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
-    .panel_fill = .background,
-    .title_fill = .surface, // title_bar.background #191319
     .diff_selection_gutter = hex("#3c2e3c"),
     .colors = semantic_colors(.{
         .none = Rgba{},
