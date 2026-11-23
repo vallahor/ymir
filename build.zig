@@ -569,6 +569,17 @@ fn add_gui(
             gui.linkFramework(framework, .{});
     }
     gui.linkLibrary(rasterizer);
+    const ghostty = b.dependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+        .simd = false,
+    });
+    const wuffs = ghostty.builder.lazyDependency("wuffs", .{
+        .target = target,
+        .optimize = optimize,
+    }) orelse return;
+    const wuffs_c = wuffs.module("wuffs").import_table.get("wuffs_c") orelse return;
+    gui.addImport("wuffs_c", wuffs_c);
     // The tests use the SDL types and constants only: no window, and no SDL library to link.
     // They link the rasterizer: the font tests draw glyphs.
     const gui_test = b.addTest(.{ .root_module = gui, .filters = test_filters });
