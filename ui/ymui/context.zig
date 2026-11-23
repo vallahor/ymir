@@ -188,6 +188,7 @@ pub const Match = enum(u8) {
 pub const Target = struct {
     id: Id,
     box: Rect,
+    /// The visible part of the box after clipping, or null if there is no clip.
     clip: ?Rect = null,
     layer: Layer = .page,
 };
@@ -228,6 +229,10 @@ pub const Declaration = struct {
     parent: Id,
     layout_id: u32,
     layer: Layer,
+    // Layout ancestry can differ from id ancestry (for example, for tabs and popups).
+    clip_parent: Id = .none,
+    clip_x: bool = false,
+    clip_y: bool = false,
 };
 
 const PendingSurface = struct { rectangle: u32, clip: u32 };
@@ -278,6 +283,7 @@ pub const Context = struct {
     surfaces: []PendingSurface,
     surface_clips: []u32,
     ids: std.AutoHashMapUnmanaged(Id, Declaration),
+    previous_ids: std.AutoHashMapUnmanaged(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
     build_zones: zones_file.Table = .{},
@@ -343,6 +349,9 @@ pub const Context = struct {
         var ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
         try ids.ensureTotalCapacity(gpa, options.elements_max);
         errdefer ids.deinit(gpa);
+        var previous_ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
+        try previous_ids.ensureTotalCapacity(gpa, options.elements_max);
+        errdefer previous_ids.deinit(gpa);
         var scope: std.ArrayList(Id) = try .initCapacity(gpa, options.depth_max);
         errdefer scope.deinit(gpa);
         var store: state_file.Store = try .init(gpa, options.state_slots_max, options.state_keep_frames);
@@ -387,6 +396,7 @@ pub const Context = struct {
             .surfaces = surfaces,
             .surface_clips = surface_clips,
             .ids = ids,
+            .previous_ids = previous_ids,
             .scope = scope,
             .store = store,
             .tabs = tabs,
@@ -412,6 +422,7 @@ pub const Context = struct {
         ctx.tabs.deinit(gpa);
         ctx.store.deinit(gpa);
         ctx.scope.deinit(gpa);
+        ctx.previous_ids.deinit(gpa);
         ctx.ids.deinit(gpa);
         gpa.free(ctx.surface_clips);
         gpa.free(ctx.surfaces);
@@ -472,6 +483,18 @@ pub const Context = struct {
         const clay_id = id.clay_id();
         clay.Clay__OpenElementWithId(.{ .id = clay_id.id, .base_id = clay_id.id });
         clay.Clay__ConfigureOpenElementPtr(&element);
+        if (ctx.ids.getPtr(id)) |decl| {
+            decl.clip_parent = switch (declaration.floating.attach_to) {
+                .none => ctx.scope.getLastOrNull() orelse .none,
+                .parent => if (declaration.floating.clip_to == .attached_parent)
+                    ctx.scope.getLastOrNull() orelse .none
+                else
+                    .none,
+                .root, .element_with_id => .none,
+            };
+            decl.clip_x = declaration.clip.horizontal;
+            decl.clip_y = declaration.clip.vertical;
+        }
         ctx.scope.appendAssumeCapacity(id);
     }
 
@@ -505,7 +528,9 @@ pub const Context = struct {
             (@as(u16, @backingInt(data.type_style)) << 11) |
             (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         if (data.text_width == .advance) text_config.font_id |= 1 << 15;
-        ctx.ids.getPtr(id).?.layout_id = clay.ymui_open_text(.{
+        const decl = ctx.ids.getPtr(id).?;
+        decl.clip_parent = ctx.scope.getLastOrNull() orelse .none;
+        decl.layout_id = clay.ymui_open_text(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
         }, text_config);
@@ -586,6 +611,10 @@ pub const Context = struct {
 
     pub fn clay_box(ctx: *const Context, id: Id) ?Rect {
         const layout_id = if (ctx.ids.getPtr(id)) |decl| decl.layout_id else id.clay_id().id;
+        return layout_box(layout_id);
+    }
+
+    fn layout_box(layout_id: u32) ?Rect {
         const data = clay.Clay_GetElementData(.{ .id = layout_id });
         if (!data.found) return null;
         const box = data.bounding_box;
@@ -711,10 +740,42 @@ pub const Context = struct {
         if (ctx.capture == id) ctx.capture = .none;
     }
 
-    /// The target of an element in the current layer, with its box from the last layout.
+    /// The target of an element in the current layer, with its box and clip from the last layout.
     pub fn target_of(ctx: *const Context, id: Id) ?Target {
-        const box = ctx.box_of(id) orelse return null;
-        return .{ .id = id, .box = box, .layer = ctx.layer };
+        assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
+        const ids = if (ctx.in_frame) &ctx.previous_ids else &ctx.ids;
+        const decl = ids.getPtr(id) orelse {
+            const box = ctx.box_of(id) orelse return null;
+            return .{ .id = id, .box = box, .layer = ctx.layer };
+        };
+        const box = ctx.views.boxes.get(id) orelse layout_box(decl.layout_id) orelse return null;
+        var target: Target = .{ .id = id, .box = box, .layer = ctx.layer };
+        var parent = decl.clip_parent;
+        for (0..ctx.options.depth_max) |_| {
+            if (parent == .none) break;
+            const ancestor = ids.getPtr(parent) orelse break;
+            if (ancestor.clip_x or ancestor.clip_y) {
+                const clip = ctx.views.boxes.get(parent) orelse layout_box(ancestor.layout_id) orelse {
+                    target.clip = .{};
+                    return target;
+                };
+                var visible = target.clip orelse box;
+                if (ancestor.clip_x) {
+                    const right = @min(visible.x + visible.width, clip.x + clip.width);
+                    visible.x = @max(visible.x, clip.x);
+                    visible.width = @max(0, right - visible.x);
+                }
+                if (ancestor.clip_y) {
+                    const bottom = @min(visible.y + visible.height, clip.y + clip.height);
+                    visible.y = @max(visible.y, clip.y);
+                    visible.height = @max(0, bottom - visible.y);
+                }
+                target.clip = visible;
+            }
+            parent = ancestor.clip_parent;
+        }
+        assert(parent == .none or !ids.contains(parent));
+        return target;
     }
 
     /// Adds `id` as a tab stop and answers its focus. A stop takes an unused Enter or Space
@@ -959,7 +1020,6 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.data.clearRetainingCapacity();
     ctx.commands.clearRetainingCapacity();
     ctx.canvas.reset();
-    ctx.ids.clearRetainingCapacity();
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
     ctx.build_zones.len = 0;
@@ -1009,6 +1069,9 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         }
     }
 
+    // Keep the layout ancestry available even before this frame opens the target.
+    std.mem.swap(@TypeOf(ctx.ids), &ctx.ids, &ctx.previous_ids);
+    ctx.ids.clearRetainingCapacity();
     ctx.views.begin_frame(ctx, &input);
     ctx.metrics = input.metrics;
     ctx.support_hover = input.support_hover;
