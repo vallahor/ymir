@@ -82,6 +82,7 @@ and stdx 1 to 3.
 | `std.Thread.sleep(ns)` | `try io.sleep(.fromMilliseconds(1), .awake)` |
 | `std.net`, `crypto.random` | `std.Io.net` (needs `io`); `io.random(&b)`, `io.randomSecure(&b)` |
 | `@setCold(true)` | `@branchHint(.cold)` as the first statement of the block |
+| `@cImport(@cInclude("x.h"))` | `b.addTranslateC` in build.zig, `@import("x")` (build-test.md) |
 | `DebugAllocator` †, `GeneralPurposeAllocator` | `init.gpa` (main); `std.heap.SafeAllocator` |
 | `argsAlloc`, `getenv` | `init.minimal.args.toSlice(arena)`, `init.environ_map.get(k)` |
 | `builtin.mode == .Debug` (compile error) | `.debug`, `.safe`, `.fast`, `.small` |

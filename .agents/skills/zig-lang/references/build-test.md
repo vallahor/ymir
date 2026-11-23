@@ -60,6 +60,10 @@ pub fn build(b: *std.Build) void {
 - C code and libraries are module calls: `mod.addCSourceFiles(.{ .files = &.{"src/x.c"},
   .flags = &.{"-std=c11"} })`, `mod.addIncludePath(b.path("include"))`,
   `mod.linkSystemLibrary("z", .{})`, and `.link_libc = true` in the module options.
+- A C header becomes a module in the build, because `@cImport` and `@cInclude` are removed:
+  `const header = b.addTranslateC(.{ .root_source_file = b.path("include/x.h"), .target =
+  target, .optimize = optimize });`, `header.addIncludePath(b.path("include"));`, then
+  `mod.addImport("x_h", header.createModule());`. Code reads `@import("x_h")`.
 - Library: `const lib = b.addLibrary(.{ .name = "x", .linkage = .static, .root_module = mod
   });`, `lib.installHeader(b.path("include/x.h"), "x.h");`, `b.installArtifact(lib);`. The
   rules for the exported API are in [c-abi.md](c-abi.md).
