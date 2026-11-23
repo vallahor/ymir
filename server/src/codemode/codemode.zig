@@ -1226,6 +1226,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.checks,
         runner.options.log_dir,
         runner.options.coordination,
+        if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,
     );
     try entry_helpers(ev, table);

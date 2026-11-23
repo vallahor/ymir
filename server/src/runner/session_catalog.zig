@@ -43,6 +43,8 @@ const Registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig");
 const Stream = @import("../codemode/stream.zig");
 const checks_config = @import("../codemode/checks_config.zig");
+const Check = @import("../checks/Check.zig");
+const CheckCatalog = @import("CheckCatalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const prompt = @import("../agent/prompt.zig");
@@ -114,6 +116,8 @@ pub const SessionCatalog = struct {
     client: lsp_client.Client,
     lsp: lsp_tool.LspTool,
     lsp_catalog: lsp_tool.LspCatalog,
+    check: Check,
+    check_catalog: CheckCatalog,
     mcp_catalog: McpCatalog,
     plugin_catalog: PluginCatalog,
     codemode: AgentTool,
@@ -208,7 +212,21 @@ pub const SessionCatalog = struct {
         errdefer session.scout_catalog.deinit();
         session.lsp_catalog = try .init(gpa, session.scout_catalog.catalog(), &session.lsp);
         errdefer session.lsp_catalog.deinit();
-        session.mcp_catalog = try .init(gpa, session.lsp_catalog.catalog(), inputs.mcp_set);
+        session.check = .{
+            .io = io,
+            .clock = inputs.clock,
+            .root = inputs.root,
+            .env = inputs.env,
+            .path_env = inputs.path_env,
+            .guard = inputs.guard,
+            .profile = inputs.profile,
+            .gate = inputs.gate,
+            .files = inputs.checks.files,
+            .lsp_tool = &session.lsp,
+        };
+        session.check_catalog = try .init(gpa, session.lsp_catalog.catalog(), &session.check);
+        errdefer session.check_catalog.deinit();
+        session.mcp_catalog = try .init(gpa, session.check_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
         assert(inputs.mcp_set.entries.len <= mcp.tools.TOTAL_TOOLS_MAX);
         const mcp_count: u32 = @intCast(inputs.mcp_set.entries.len);
@@ -267,6 +285,7 @@ pub const SessionCatalog = struct {
         session.codemode.deinit();
         session.plugin_catalog.deinit();
         session.mcp_catalog.deinit();
+        session.check_catalog.deinit();
         session.lsp_catalog.deinit();
         session.scout_catalog.deinit();
         session.harness_view.deinit(session.gpa);
@@ -1019,6 +1038,7 @@ test "session catalog: each catalog layer marks its call ids with its own bit" {
         MCP_BIT,
         PLUGIN_BIT,
         lsp_tool.LSP_BIT,
+        CheckCatalog.CHECK_BIT,
         @import("../workers/tools.zig").COORD_BIT,
     };
     var seen: u32 = 0;

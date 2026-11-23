@@ -87,7 +87,7 @@ fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
 
 /// Runs one case's code as the one codemode call of a batch and returns the text of the tool
 /// result message, normalized.
-fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
+fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_env: []const u8) !Got {
     const io = testing.io;
     const gpa = testing.allocator;
     var system_clock: SystemClock = .init(io);
@@ -111,7 +111,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
 
     const env = try arena.dupe(
         []const u8,
-        &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try arena.print("HOME={s}", .{home}) },
+        &.{ try arena.print("PATH={s}", .{path_env}), try arena.print("HOME={s}", .{home}) },
     );
     var harness: Harness = undefined;
     try harness.init(.{
@@ -138,12 +138,15 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", "grammars" }),
         .env = env,
-        .path_env = "/usr/bin:/bin",
+        .path_env = path_env,
         .guard = .{ .kind = .passthrough, .available = false },
         .profile = null,
         .session = "s_golden",
+        .checks = .{ .files = &.{try std.fs.path.join(arena, &.{ clean_root, ".ymir/checks.json" })} },
     });
     defer session_catalog.deinit();
+    const table = try @import("../settings/languages.zig").merge(arena, &.{});
+    session_catalog.set_table(&table);
 
     var args: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(.{ .language = "lua", .code = code }, .{}, &args.writer);
@@ -239,6 +242,97 @@ fn escaped(buffer: []u8, text: []const u8) []const u8 {
     return writer.buffered();
 }
 
+test "codemode check: the fake provider gets the report from a configured checker" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{".ymir/checks.json":"{checks:[{id:'fixture', include:['*.ts'], run:['cat','report'], per:'root', markers:['tsconfig.json']}]}",
+        \\ "pkg/tsconfig.json":"{}","pkg/src/a.ts":"let value: string;\nvalue = 1;\n",
+        \\ "pkg/report":"src/a.ts(2,1): error TS2322: Type 'number' is not assignable to type 'string'.\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\local ok, report, items = check{paths={"pkg/src/a.ts"}}
+        \\text(tostring(ok)); text(report); text(#items)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try expect_check_report(got.text,
+        \\false
+        \\fixture pkg: 1 errors, 0 warnings, 0 other (exit 0, <seconds> s)
+        \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
+        \\1
+    );
+    var clean_tree = fixture.object;
+    try clean_tree.put(arena, "pkg/report", .{ .string = "" });
+    const clean = try run_case(arena, clean_tree,
+        \\local ok, report, items = check{"pkg/src/a.ts"}
+        \\text(tostring(ok)); text(report); text(#items)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!clean.is_error);
+    try expect_check_report(clean.text,
+        \\true
+        \\fixture pkg: no problems (<seconds> s)
+        \\0
+    );
+}
+
+test "codemode check: the fake provider gets a TypeScript error and a clean report" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    const path_env = env.get("PATH") orelse "";
+    const lsp_config = @import("../lsp/config.zig");
+    if (try lsp_config.find_program(arena, testing.io, path_env, "tsc") == null) {
+        std.debug.print("codemode check: skip TypeScript fixture because tsc is not on PATH\n", .{});
+        return error.SkipZigTest;
+    }
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"pkg/tsconfig.json":"{\"compilerOptions\":{\"strict\":true},\"files\":[\"src/a.ts\"]}",
+        \\ "pkg/src/a.ts":"let value: string;\nvalue = 1;\n"}
+    , .{});
+    var tree = fixture.object;
+    const code =
+        \\local ok, report, items = check{paths={"pkg/src/a.ts"}}
+        \\text(tostring(ok)); text(report); text(#items)
+    ;
+    const bad = try run_case(arena, tree, code, path_env);
+    try testing.expect(!bad.is_error);
+    try expect_check_report(bad.text,
+        \\false
+        \\typescript pkg: 1 errors, 0 warnings, 0 other (exit 2, <seconds> s)
+        \\pkg/src/a.ts:2:1: error: error TS2322: Type 'number' is not assignable to type 'string'.
+        \\1
+    );
+    try tree.put(arena, "pkg/src/a.ts", .{ .string = "const value: string = 'ok';\n" });
+    const clean = try run_case(arena, tree, code, path_env);
+    try testing.expect(!clean.is_error);
+    try expect_check_report(clean.text,
+        \\true
+        \\typescript pkg: no problems (<seconds> s)
+        \\0
+    );
+}
+
+// Wall-clock time is the only variable in the reference report.
+fn expect_check_report(actual: []const u8, expected: []const u8) !void {
+    const prefix, const suffix = std.mem.cut(u8, expected, "<seconds>").?;
+    const tail = (std.mem.cut(u8, actual, prefix) orelse {
+        try testing.expectEqualStrings(expected, actual);
+        return;
+    })[1];
+    const seconds, const rest = std.mem.cut(u8, tail, " s)") orelse return error.MissingDuration;
+    const whole, const fraction = std.mem.cutScalar(u8, seconds, '.') orelse
+        return error.MissingDuration;
+    _ = try std.fmt.parseInt(u32, whole, 10);
+    try testing.expect(fraction.len == 1 and std.ascii.isDigit(fraction[0]));
+    const end = rest[0..(std.mem.find(u8, rest, "\n\n") orelse rest.len)];
+    try testing.expectEqualStrings(suffix[" s)".len..], end);
+}
+
 fn window(text: []const u8, at: usize) []const u8 {
     const from = @min(at -| 40, text.len);
     return text[from..@min(text.len, at + 120)];
@@ -267,7 +361,7 @@ test "codemode text golden: each case gives the recorded provider text and is_er
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const case = try std.json.parseFromSliceLeaky(Case, arena, line, .{});
-        const got = try run_case(arena, head.tree.object, case.code);
+        const got = try run_case(arena, head.tree.object, case.code, "/usr/bin:/bin:/usr/sbin:/sbin");
         const gap = LATER.get(case.name);
         const same_error = got.is_error == case.is_error;
         const diff = std.mem.findDiff(u8, case.text, got.text);
