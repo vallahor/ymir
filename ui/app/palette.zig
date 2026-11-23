@@ -1501,6 +1501,30 @@ test "palette: new settings keep a setting's level on its key; with no such key 
     try testing.expectEqual(0, palette.depth);
 }
 
+test "palette: the model chip opens the models level; it lists the models with no key set" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    // A fresh project: no model, no key; model/list gives the published models.
+    const models: wire.ModelListResult = .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus-4-7", .name = "Claude Opus 4.7" },
+        .{ .provider = "zai", .id = "glm-5.3", .name = "GLM 5.3" },
+    } };
+    try palette.fill(gpa, .{}, models, &.{});
+    palette.open_footer(.model);
+    try testing.expect(palette.shown);
+    try testing.expect(palette.from_footer);
+    try testing.expectEqual(Level.models, palette.level);
+    var buffer: [ROWS_MAX]Row = undefined;
+    const listed = palette.rows(&status, &buffer);
+    try labels_equal(&.{ "anthropic/claude-opus-4-7", "zai/glm-5.3" }, listed);
+    try testing.expectEqualStrings("GLM 5.3", listed[1].detail);
+    const write = palette.write_of(listed[1].action.chosen).?;
+    try testing.expectEqualStrings("model", write.key);
+    try testing.expectEqualStrings("zai/glm-5.3", write.value.string);
+}
+
 test "palette: a typed provider/id that the list does not hold is a row; a listed one or a word is not" {
     const gpa = testing.allocator;
     var palette: Palette = .{};

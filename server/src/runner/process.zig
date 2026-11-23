@@ -1089,6 +1089,9 @@ fn no_model_of(full: []const u8, found: ?ModelConfig) NoModel {
     return .no_provider;
 }
 
+/// Where a client chooses a model: the model chip under the prompt lists the models.
+const NO_MODEL_HINT = "click the model chip under the prompt and pick one.";
+
 /// The failure text of a turn that no model can run: why, and the next step. `key_env`: the
 /// variable of the provider's key (`no_key`). Short lines: a client shows each line of an error
 /// and clips a long one.
@@ -1099,7 +1102,7 @@ fn no_model_text(
     key_env: []const u8,
     env: *const std.process.Environ.Map,
 ) error{OutOfMemory}![]const u8 {
-    const palette = "type /, choose model, type provider/id, press Enter.";
+    const palette = NO_MODEL_HINT;
     var text: std.Io.Writer.Allocating = .init(arena);
     const w = &text.writer;
     switch (reason) {
@@ -1184,6 +1187,25 @@ fn custom_models(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
         }
     }.less);
     return list.items;
+}
+
+/// The models that `model/list` shows: the custom providers' models, then the published
+/// models of the built-in providers. A built-in model shows also when its key is not set: a
+/// client offers it and leads to the key; a turn on it gets the guide that names the key.
+fn listed_models(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}![]const agent_module.Model {
+    const custom = try custom_models(arena, env);
+    const list = try arena.alloc(agent_module.Model, custom.len + descriptor_module.CATALOG.len);
+    @memcpy(list[0..custom.len], custom);
+    for (descriptor_module.CATALOG, list[custom.len..]) |model, *out| out.* = .{
+        .provider = model.provider,
+        .id = model.id,
+        .name = model.name,
+        .context_window = model.window,
+    };
+    return list;
 }
 
 /// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
@@ -1710,7 +1732,7 @@ const Models = struct {
     }
 
     fn vt_models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
-        return custom_models(arena, from(context).env);
+        return listed_models(arena, from(context).env);
     }
 
     fn vt_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
@@ -2566,7 +2588,7 @@ test "runner process: a turn with no usable model fails with the next step, and 
     // No model and no key: the guide names the palette, the setting, the variable and a key.
     try agent.select_model("");
     const unset = try guide_of(&models);
-    const palette = "type /, choose model, type provider/id, press Enter.";
+    const palette = NO_MODEL_HINT;
     const no_model = "No model is set.\nTo choose one: " ++ palette ++ "\n";
     try testing.expect(std.mem.startsWith(u8, unset, no_model));
     try testing.expect(std.mem.find(u8, unset, "the model setting or YMIR_MODEL") != null);
@@ -2643,6 +2665,12 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqualStrings("fake", list[0].provider);
     try testing.expectEqualStrings("m", list[0].id);
     try testing.expectEqualStrings("m2", list[1].id);
+    // model/list: the custom models first, then the built-in catalog, with no key set.
+    const shown = try listed_models(arena, &env);
+    try testing.expectEqual(2 + descriptor_module.CATALOG.len, shown.len);
+    try testing.expectEqualStrings("m2", shown[1].id);
+    try testing.expectEqualStrings(descriptor_module.CATALOG[0].provider, shown[2].provider);
+    try testing.expectEqualStrings(descriptor_module.CATALOG[0].name, shown[2].name);
     // A provider with a list runs its listed models only.
     try testing.expect(try model_usable(arena, "fake/m", &env, &.{}));
     try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}));

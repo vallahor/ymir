@@ -144,6 +144,37 @@ fn glm(id: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {
     };
 }
 
+/// A published model of a built-in provider.
+pub const Listed = struct {
+    /// The `id` of a built-in descriptor.
+    provider: []const u8,
+    id: []const u8,
+    name: []const u8,
+    window: u32,
+};
+
+/// The published models of the built-in providers. `model/list` shows them also when the key
+/// is not set, so that a client can offer them and lead to the key. Not an entitlement check:
+/// the provider checks access at the first request.
+pub const CATALOG = [_]Listed{
+    listed("anthropic", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
+    listed("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
+    listed("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
+    listed("anthropic", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
+    listed("anthropic", "claude-opus-4-7", "Claude Opus 4.7", 1_000_000),
+    listed("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000),
+    listed("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
+    listed("openai-chatgpt", "gpt-5", "GPT-5 (ChatGPT)", 272_000),
+    listed("openai", "gpt-5", "GPT-5", 272_000),
+    listed("openai", "gpt-5-codex", "GPT-5 Codex", 272_000),
+    listed("zai", "glm-5.3", "GLM 5.3", 1_000_000),
+    listed("zai-api", "glm-5.3", "GLM 5.3", 1_000_000),
+};
+
+fn listed(provider: []const u8, id: []const u8, name: []const u8, window: u32) Listed {
+    return .{ .provider = provider, .id = id, .name = name, .window = window };
+}
+
 /// The built-in descriptor with this id.
 pub fn find(id: []const u8) ?*const Descriptor {
     for (&BUILT_IN) |*descriptor| {
@@ -203,6 +234,14 @@ test "providers descriptor: built-ins are valid and unique" {
     for (BUILT_IN) |descriptor| if (descriptor.flags.keepwarm) try testing.expectEqual(Wire.anthropic, descriptor.wire);
     try testing.expect(find("claude-subscription") == null);
     try testing.expect(find("openai-codex") == null);
+}
+
+test "providers descriptor: each catalog model names a built-in provider" {
+    for (CATALOG) |model| {
+        try std.testing.expect(find(model.provider) != null);
+        try std.testing.expect(model.id.len > 0);
+        try std.testing.expect(model.window > 0);
+    }
 }
 
 test "providers descriptor: the JSON form" {
