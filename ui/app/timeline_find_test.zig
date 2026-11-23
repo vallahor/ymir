@@ -83,6 +83,52 @@ const Screen = struct {
     }
 };
 
+/// Get the pointer coordinate from the drawn glyph run, independently of the view's hit map.
+fn text_point(s: *const Screen, bytes: []const u8, advance: f32) !ymui.event.Point {
+    for (s.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        const span = cmd.kind.text.text;
+        const shown = s.ctx.text.items[span.start..][0..span.len];
+        if (std.mem.eql(u8, shown, bytes)) {
+            return .{ .x = cmd.box.x + advance, .y = cmd.box.y + cmd.box.height / 2 };
+        }
+    }
+    return error.TextRunNotFound;
+}
+
+test "timeline selection: drag across two pixel messages and copy the Unicode range" {
+    var s: Screen = undefined;
+    const rows =
+        \\{"id":"a","kind":"user_message","status":"completed","data":{"text":"go café"}},
+        \\{"id":"b","kind":"user_message","status":"completed","data":{"text":"🙂猫 stop"}}
+    ;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    const from = try text_point(&s, "go café", s.renderer.measure_text(.ui, "go ").width);
+    const to = try text_point(&s, "🙂猫 stop", s.renderer.measure_text(.ui, "🙂猫").width);
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try s.frame();
+    try s.renderer.push(.{ .motion = .{ .button = .left, .position = to } });
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = to } });
+    try s.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    _ = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    try t.expectEqualStrings("café\n\n🙂猫", s.renderer.clipboard_text());
+    for (s.ctx.events.items) |event| try t.expect(event.handled);
+    try t.expectEqual(.none, s.ctx.capture);
+    try s.renderer.press_key(.escape, .{});
+    _ = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    try t.expect(s.ctx.events.items[0].handled);
+    try t.expect(s.app.view.selection.anchor == null);
+    const next = try ymui.renderer.run_frame(s.ctx, &s.renderer, &s.app);
+    try t.expect(next.extras.clipboard == null);
+    try t.expectEqual(0, s.ctx.events.items.len);
+    try t.expectEqualStrings("", s.app.composer.text());
+}
+
 test "timeline find: Cmd F directs typed text to the query and leaves the shell regions" {
     for ([_]ymui.Metrics{ cells, pixels }) |metrics| {
         var s: Screen = undefined;

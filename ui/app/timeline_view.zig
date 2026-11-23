@@ -194,6 +194,7 @@ const CHECK_NONE: u32 = std.math.maxInt(u32);
 
 pub const View = struct {
     find: Find = .{},
+    selection: @import("timeline_selection.zig") = .{},
     /// The row under the cursor; null: the view follows the end.
     cursor: ?u32 = null,
     /// The rows whose output shows; `set_open` changes it.
@@ -269,6 +270,7 @@ pub const View = struct {
 
     pub fn reset(view: *View) void {
         view.find = .{};
+        view.selection.reset();
         view.cursor = null;
         view.unwrapped.clearRetainingCapacity();
         view.open = .empty;
@@ -1279,6 +1281,7 @@ fn vertical_gap(ctx: *Context, src: std.lang.SourceLocation, index: u32, height:
 
 pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Context, options: DrawOptions) Error!void {
     assert(options.lines > 0);
+    view.selection.begin(ctx);
     const cells = ctx.metrics.unit == .cell;
     const inset = @min(options.width / 8, if (cells) @as(f32, 1) else ctx.metrics.line * 1.2);
     const width = @max(1, options.width - 2 * inset);
@@ -1427,6 +1430,8 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (cells) {
                 try cell_bubble(Marks.of(&view.find, row), ctx, row, lines, inset);
             } else try bubble(
+                &view.selection,
+                timeline.row_revision(row.index),
                 Marks.of(&view.find, row),
                 ctx,
                 row,
@@ -2048,6 +2053,8 @@ fn bubble_edge(ctx: *const Context, padded: bool) f32 {
 }
 
 fn bubble(
+    selection: *@import("timeline_selection.zig"),
+    revision: u32,
     marks: Marks,
     ctx: *Context,
     row: RowView,
@@ -2077,10 +2084,17 @@ fn bubble(
     try vertical_gap(ctx, @src(), row.index, top - border);
     const body = ctx.metrics.chat.body_line;
     for (lines, 0..) |line, at| {
-        _ = try ymui.row_begin(ctx, @src(), .{
+        const box = try ymui.row_begin(ctx, @src(), .{
             .key = .{ .number = at },
             .height = .{ .fixed = body },
         });
+        selection.run(
+            box,
+            row.index,
+            revision,
+            line.start + line.piece_start,
+            line.start + line.piece_end,
+        );
         try marks.label(ctx, @src(), piece_of(part_of(line, row), line), .{
             .color = .strong,
             .wrap = .none,
