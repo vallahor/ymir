@@ -79,7 +79,7 @@ pub fn main(init: std.process.Init) !u8 {
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
-            var screen: ymui.gallery.Gallery = .{};
+            var screen: ymui.gallery.Gallery = .{ .inspection_clock = init.io };
             return show(gpa, init.io, err_out, out, &screen, options, &memory);
         },
         .fixture => {

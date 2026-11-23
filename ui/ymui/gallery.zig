@@ -7,6 +7,8 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
 const layer = @import("layer.zig");
+const measured_list = @import("measured_list.zig");
+const view = @import("view.zig");
 const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
 
@@ -33,6 +35,7 @@ pub const Action = enum(u8) {
     mode,
     name,
     notes,
+    switch_rows,
 };
 
 pub const actions_max = 64;
@@ -44,10 +47,14 @@ pub const Gallery = struct {
     compact: bool = false,
     mode: u32 = 0,
     selected: u32 = 0,
+    retained_rows: bool = false,
+    row_layouts: measured_list.LayoutCache(8) = .{},
     menu_open: bool = false,
     drag_demo: bool = false,
     copied: bool = false,
     modal_open: bool = false,
+    inspection_open: bool = false,
+    inspection_clock: ?std.Io = null,
     toast: bool = true,
     name_bytes: [64]u8 = undefined,
     name_len: u32 = 0,
@@ -68,6 +75,11 @@ pub const Gallery = struct {
     }
 
     pub fn run(gallery: *Gallery, ctx: *Context) Error!void {
+        const clock = ctx.options.zone_io;
+        if (gallery.inspection_open and clock == null) {
+            ctx.options.zone_io = gallery.inspection_clock;
+        }
+        defer ctx.options.zone_io = clock;
         _ = try component.column_begin(ctx, @src(), .{
             .tag = "gallery",
             .width = .grow,
@@ -88,9 +100,53 @@ pub const Gallery = struct {
         component.row_end(ctx);
         if (try component.segmented(ctx, @src(), &modes, &gallery.mode, .{ .tag = "mode" })) gallery.act(.mode);
         try gallery.inputs(ctx);
-        try gallery.items(ctx);
+        if (gallery.retained_rows) try gallery.measured_items(ctx) else try gallery.items(ctx);
+        gallery.row_layouts.end_frame();
         component.column_end(ctx);
         try gallery.layers(ctx);
+        if (gallery.inspection_open) try gallery.inspection(ctx);
+    }
+
+    /// A small tree for capture and diff: a typed counter, named controls and a text leaf.
+    fn inspection(gallery: *Gallery, ctx: *Context) Error!void {
+        const card = try layer.layer_begin(ctx, @src(), .{
+            .layer = .modal,
+            .placement = .center,
+            .backdrop = true,
+            .card = .{
+                .semantic = .group,
+                .accessible_label = "Inspection",
+                .tag = "inspection",
+                .direction = .column,
+                .padding = .sm,
+                .fill = .raised,
+            },
+        });
+        const count = try ctx.state(u32, card, 0, 0);
+        _ = try element.label(ctx, @src(), "Element inspection", .{ .role = .h2 });
+        if (try element.button(ctx, @src(), "Increment", .{ .tag = "increment" })) {
+            count.* +|= 1;
+        }
+        var bytes: [32]u8 = undefined;
+        const value = std.mem.print(&bytes, "Count: {d}", .{count.*}) catch unreachable;
+        _ = try element.label(ctx, @src(), value, .{ .tag = "count" });
+        if (try component.toggle(ctx, @src(), "Log refresh", &ctx.options.log_refresh, .{})) {
+            ctx.refresh(@src());
+        }
+        _ = try component.toggle(ctx, @src(), "Log match refusals", &ctx.options.log_match, .{});
+        for (ctx.build_zones.rows(), 0..) |zone, i| {
+            var line: [128]u8 = undefined;
+            const src = zone.source;
+            const text = std.mem.print(&line, "{s}:{d}:{d}  {d} ns", .{
+                src.fn_name, src.line, src.column, zone.ns,
+            }) catch "Build zone";
+            _ = try element.label(ctx, @src(), text, .{ .key = .{ .number = i } });
+        }
+        if (try element.button(ctx, @src(), "Close", .{ .tag = "inspect_close" })) {
+            gallery.inspection_open = false;
+            ctx.refresh(@src());
+        }
+        layer.layer_end(ctx);
     }
 
     fn title_row(gallery: *Gallery, ctx: *Context) Error!void {
@@ -120,6 +176,18 @@ pub const Gallery = struct {
                 gallery.menu_open = false;
                 gallery.drag_demo = !gallery.drag_demo;
             }
+            const rows_label = if (gallery.retained_rows) "Item list" else "Retained rows";
+            if (try component.list_item(ctx, @src(), rows_label, .{ .tag = "switch_rows" })) {
+                gallery.menu_open = false;
+                gallery.retained_rows = !gallery.retained_rows;
+                gallery.act(.switch_rows);
+            }
+            if (try component.list_item(ctx, @src(), "Inspect", .{ .tag = "inspect" })) {
+                gallery.menu_open = false;
+                gallery.inspection_open = true;
+                // The menu is already in this layout. Drop it before the inspector settles.
+                ctx.refresh(@src());
+            }
             layer.layer_end(ctx);
         }
         element.box_end(ctx);
@@ -128,6 +196,8 @@ pub const Gallery = struct {
     }
 
     fn buttons(gallery: *Gallery, ctx: *Context) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
         _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
         if (try element.button(ctx, @src(), "Save", .{ .tag = "save" })) {
             gallery.toast = true;
@@ -190,6 +260,8 @@ pub const Gallery = struct {
     }
 
     fn items(gallery: *Gallery, ctx: *Context) Error!void {
+        const zone = ctx.zone_begin(@src());
+        defer ctx.zone_end(zone);
         const window = try scroll.scroll_list_begin(ctx, @src(), items_count, .{ .tag = "items", .rows = 4 });
         for (window.first..window.end) |index| {
             var text_bytes: [16]u8 = undefined;
@@ -207,6 +279,60 @@ pub const Gallery = struct {
             }
         }
         scroll.scroll_list_end(ctx);
+    }
+
+    fn measured_items(gallery: *Gallery, ctx: *Context) Error!void {
+        const count = 300;
+        const lines = 4;
+        const scroll_window = try scroll.scroll_list_begin(ctx, @src(), count, .{
+            .tag = "retained_rows",
+            .rows = lines,
+            // In expanded mode the last pair takes three lines; its predecessor takes two.
+            .measured = .{
+                .last_first = count - @as(u32, if (gallery.compact) lines else 2),
+                .reveal_first = 0,
+            },
+        });
+        defer scroll.scroll_list_end(ctx);
+        var model: RowModel = .{
+            .view_id = scroll_window.id,
+            .line = ctx.metrics.line,
+            .compact = gallery.compact,
+        };
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        var heights: [lines]f32 = undefined;
+        const window = gallery.row_layouts.visible(.{
+            .first = scroll_window.first,
+            .count = count,
+            .height = lines * model.line,
+            .width = @max(0, ctx.metrics.size.width - 2 * padding),
+        }, &heights, &model.rows) catch |err| switch (err) {
+            // Each row takes at least one of four lines and the cache has eight slots.
+            error.CacheFull, error.WindowFull => unreachable,
+            // An invalid viewport cannot show rows.
+            error.InvalidWidth, error.InvalidHeight => return,
+        };
+        for (window.first..window.end, heights[0 .. window.end - window.first]) |index, height| {
+            _ = try component.column_begin(ctx, @src(), .{
+                .key = .{ .number = index },
+                .width = .grow,
+                .height = .{ .fixed = height },
+            });
+            if (try view.begin(ctx, @src(), model.generation(@intCast(index)))) {
+                defer view.end(ctx);
+                var bytes: [32]u8 = undefined;
+                const title = std.mem.print(&bytes, "Retained row {d}", .{index + 1}) catch
+                    unreachable;
+                _ = try element.label(ctx, @src(), title, .{ .wrap = .none });
+                if (model.detail(@intCast(index))) {
+                    _ = try element.label(ctx, @src(), "Row detail", .{
+                        .color = .muted,
+                        .wrap = .none,
+                    });
+                }
+            }
+            component.column_end(ctx);
+        }
     }
 
     fn layers(gallery: *Gallery, ctx: *Context) Error!void {
@@ -244,6 +370,32 @@ pub const Gallery = struct {
             component.row_end(ctx);
             layer.layer_end(ctx);
         }
+    }
+};
+
+const RowModel = struct {
+    rows: measured_list.Model = .{ .key = key, .measure = measure },
+    view_id: @import("id.zig").Id,
+    line: f32,
+    compact: bool,
+
+    fn detail(model: RowModel, row: u32) bool {
+        return !model.compact and row % 2 == 1;
+    }
+
+    fn generation(model: RowModel, row: u32) u64 {
+        const line_bits: u32 = @bitCast(model.line);
+        return (@as(u64, line_bits) << 1) | @intFromBool(model.detail(row));
+    }
+
+    fn key(rows: *measured_list.Model, row: u32) measured_list.RowKey {
+        const model: *RowModel = @fieldParentPtr("rows", rows);
+        return .{ .view_id = model.view_id, .row_id = row, .generation = model.generation(row) };
+    }
+
+    fn measure(rows: *measured_list.Model, row: u32, _: f32) f32 {
+        const model: *RowModel = @fieldParentPtr("rows", rows);
+        return if (model.detail(row)) 2 * model.line else model.line;
     }
 };
 

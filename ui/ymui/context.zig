@@ -15,7 +15,9 @@ const command = @import("command.zig");
 const id_file = @import("id.zig");
 const state_file = @import("state.zig");
 const focus_file = @import("focus.zig");
+const zones_file = @import("zones.zig");
 const Layer = @import("layer.zig").Layer;
+const view = @import("view.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -59,6 +61,10 @@ pub const Options = struct {
     log_refresh: bool = false,
     /// Log drag transitions at their caller, under the ymui_drag scope.
     log_drag: bool = false,
+    view_compare: bool = false,
+    log_match: bool = false,
+    /// Supply a clock to time explicit build zones by call site.
+    zone_io: ?std.Io = null,
 };
 
 /// The renderer's text measure in the frame's unit. It is the Clay measure callback, so the
@@ -101,6 +107,7 @@ pub const Error = error{
     CommandsFull,
     TooDeep,
     LayersFull,
+    ViewsFull,
 } || state_file.Error;
 
 /// Why an event does not go to an element (G2). `yes` is a match.
@@ -144,9 +151,26 @@ const PointerFocus = struct {
     handled: bool = false,
 };
 
+const TagId = enum(u64) {
+    _,
+
+    fn from_text(tag: []const u8) TagId {
+        return @fromBackingInt(std.hash.Wyhash.hash(0, tag));
+    }
+};
+
 const Tagged = struct {
+    key: TagId,
     id: Id,
     tag: Span,
+};
+
+/// The declaration tree, including elements with no paint commands.
+pub const Declaration = struct {
+    source: SourceLocation,
+    parent: Id,
+    layout_id: u32,
+    layer: Layer,
 };
 
 const LayerEntry = struct {
@@ -170,6 +194,7 @@ pub const composition_bytes_max = 512;
 
 pub const Context = struct {
     options: Options,
+    views: view.Store,
     clay_memory: []align(64) u8,
     clay_context: *clay.Context,
     clay_error: ?clay.ErrorType = null,
@@ -188,9 +213,10 @@ pub const Context = struct {
     text: std.ArrayList(u8),
     data: std.ArrayList(UserData),
     commands: std.ArrayList(Command),
-    ids: std.AutoHashMapUnmanaged(Id, void),
+    ids: std.AutoHashMapUnmanaged(Id, Declaration),
     /// Ids that came twice in the frame: a call in a loop without a key (G1).
     duplicate_ids: u32 = 0,
+    build_zones: zones_file.Table = .{},
     scope: std.ArrayList(Id),
 
     focus: Id = .none,
@@ -243,7 +269,7 @@ pub const Context = struct {
         errdefer data.deinit(gpa);
         var commands: std.ArrayList(Command) = try .initCapacity(gpa, options.commands_max);
         errdefer commands.deinit(gpa);
-        var ids: std.AutoHashMapUnmanaged(Id, void) = .empty;
+        var ids: std.AutoHashMapUnmanaged(Id, Declaration) = .empty;
         try ids.ensureTotalCapacity(gpa, options.elements_max);
         errdefer ids.deinit(gpa);
         var scope: std.ArrayList(Id) = try .initCapacity(gpa, options.depth_max);
@@ -263,6 +289,9 @@ pub const Context = struct {
         var occluders: std.ArrayList(Occluder) = try .initCapacity(gpa, options.layers_max);
         errdefer occluders.deinit(gpa);
 
+        var views = try view.Store.init(gpa);
+        errdefer views.deinit(gpa);
+
         // Clay can call the error handler from `Clay_Initialize`.
         ctx.clay_error = null;
         ctx.clay_error_count = 0;
@@ -276,6 +305,7 @@ pub const Context = struct {
         if (previous != null) clay.Clay_SetCurrentContext(previous);
         ctx.* = .{
             .options = options,
+            .views = views,
             .clay_memory = clay_memory,
             .clay_context = clay_context,
             .events = events,
@@ -299,6 +329,7 @@ pub const Context = struct {
     pub fn destroy(ctx: *Context, gpa: std.mem.Allocator) void {
         assert(!ctx.in_frame);
         if (clay.Clay_GetCurrentContext() == ctx.clay_context) clay.Clay_SetCurrentContext(null);
+        ctx.views.deinit(gpa);
         ctx.occluders.deinit(gpa);
         ctx.layer_ids.deinit(gpa);
         ctx.layer_stack.deinit(gpa);
@@ -332,7 +363,12 @@ pub const Context = struct {
                 id = id_file.make(id, src, .{ .number = attempt });
             }
         }
-        ctx.ids.putAssumeCapacityNoClobber(id, {});
+        ctx.ids.putAssumeCapacityNoClobber(id, .{
+            .source = src,
+            .parent = parent,
+            .layout_id = id.clay_id().id,
+            .layer = ctx.layer,
+        });
         return id;
     }
 
@@ -363,8 +399,9 @@ pub const Context = struct {
     pub fn close(ctx: *Context) void {
         assert(ctx.in_frame);
         assert(ctx.scope.items.len > 0);
-        _ = ctx.scope.pop();
+        const id = ctx.scope.pop().?;
         clay.Clay__CloseElement();
+        view.closed(ctx, id);
     }
 
     /// A text in the open element. The bytes are copied into the frame's text.
@@ -380,13 +417,14 @@ pub const Context = struct {
         var with_data = data;
         with_data.id = id;
         with_data.contents = span;
+        if (with_data.label.len == 0) with_data.label = span;
         const index = try ctx.add_data(with_data);
         var text_config = config;
         text_config.user_data = encode(index);
         // Keep differently sized labels apart in Clay's measurement cache.
         text_config.font_id = (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         if (data.text_width == .advance) text_config.font_id |= 1 << 15;
-        clay.Clay__OpenTextElement(.{
+        ctx.ids.getPtr(id).?.layout_id = clay.ymui_open_text(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
         }, text_config);
@@ -447,7 +485,12 @@ pub const Context = struct {
     /// The box of an element in the last layout, or null when it was not in it.
     pub fn box_of(ctx: *const Context, id: Id) ?Rect {
         assert(clay.Clay_GetCurrentContext() == ctx.clay_context);
-        const data = clay.Clay_GetElementData(id.clay_id());
+        return ctx.views.boxes.get(id) orelse ctx.clay_box(id);
+    }
+
+    pub fn clay_box(ctx: *const Context, id: Id) ?Rect {
+        const layout_id = if (ctx.ids.getPtr(id)) |decl| decl.layout_id else id.clay_id().id;
+        const data = clay.Clay_GetElementData(.{ .id = layout_id });
         if (!data.found) return null;
         const box = data.bounding_box;
         return .{ .x = box.x, .y = box.y, .width = box.width, .height = box.height };
@@ -485,7 +528,22 @@ pub const Context = struct {
 
     /// Whether `event` goes to `target` (G2). The holder of the capture gets every pointer
     /// event but the wheel, also outside its box.
-    pub fn match(ctx: *const Context, event: *const Event, target: Target) Match {
+    pub fn match(
+        ctx: *const Context,
+        event: *const Event,
+        target: Target,
+        src: SourceLocation,
+    ) Match {
+        const reason = ctx.match_event(event, target);
+        if (ctx.options.log_match and reason != .yes) {
+            log.info("{s}:{d}:{d}: {t} refused by {x}: {t}", .{
+                src.file, src.line, src.column, event.data, @backingInt(target.id), reason,
+            });
+        }
+        return reason;
+    }
+
+    fn match_event(ctx: *const Context, event: *const Event, target: Target) Match {
         if (event.handled) return .handled;
         const position: Point = switch (event.data) {
             .key, .paste, .compose => return if (ctx.focus == target.id) .yes else .not_focused,
@@ -603,14 +661,24 @@ pub const Context = struct {
         if (tag.len == 0) return .empty;
         if (ctx.tags.items.len >= ctx.tags.capacity) return error.ElementsFull;
         const span = try ctx.add_text(tag);
-        ctx.tags.appendAssumeCapacity(.{ .id = id, .tag = span });
+        ctx.record_tag(id, span);
         return span;
+    }
+
+    pub fn record_tag(ctx: *Context, id: Id, span: Span) void {
+        ctx.tags.appendAssumeCapacity(.{
+            .id = id,
+            .key = .from_text(ctx.event_text(span)),
+            .tag = span,
+        });
     }
 
     /// The element with `tag` in the last frame.
     pub fn find_tag(ctx: *const Context, tag: []const u8) ?Id {
+        if (tag.len > ctx.options.text_bytes_max) return null;
+        const key: TagId = .from_text(tag);
         for (ctx.tags.items) |item| {
-            if (std.mem.eql(u8, ctx.event_text(item.tag), tag)) return item.id;
+            if (item.key == key) return item.id;
         }
         return null;
     }
@@ -634,11 +702,16 @@ pub const Context = struct {
         mode: Occlusion,
     ) Error!void {
         assert(closes > 0);
+        ctx.views.mark_live();
         if (ctx.layer_stack.items.len >= layer_depth_max) return error.TooDeep;
         if (ctx.layer_ids.items.len >= ctx.layer_ids.capacity) return error.LayersFull;
         ctx.layer_ids.appendAssumeCapacity(.{ .id = id, .layer = layer, .mode = mode });
         ctx.layer_stack.appendAssumeCapacity(.{ .previous = ctx.layer, .closes = closes, .trap = trap });
         ctx.layer = layer;
+        // The card (and optional backdrop) opened before the push.
+        for (ctx.scope.items[ctx.scope.items.len - closes ..]) |root| {
+            ctx.ids.getPtr(root).?.layer = layer;
+        }
         if (trap) ctx.tabs.group_begin(0, true);
     }
 
@@ -675,12 +748,19 @@ pub const Context = struct {
 
     /// Asks for one more frame after this one (G5).
     pub fn refresh(ctx: *Context, src: SourceLocation) void {
-        if (ctx.options.log_refresh) refresh_log.info("refresh from {s}:{d}", .{ src.file, src.line });
+        ctx.views.mark_live();
+        if (ctx.options.log_refresh) refresh_log.info("frame {d} refresh from {s}:{d}:{d}", .{
+            ctx.frame_index,
+            src.file,
+            src.line,
+            src.column,
+        });
         if (ctx.refresh_source == null) ctx.refresh_source = src;
     }
 
     /// Asks for a frame at `time_ms` on the renderer's clock (G5).
     pub fn wake_at(ctx: *Context, time_ms: u64, src: SourceLocation) void {
+        ctx.views.wake_at(time_ms, src);
         if (ctx.options.log_refresh) {
             refresh_log.info("wake at {d} ms from {s}:{d}", .{ time_ms, src.file, src.line });
         }
@@ -690,8 +770,18 @@ pub const Context = struct {
         ctx.wake_at_ms = time_ms;
     }
 
+    /// Use `defer ctx.zone_end(start)` in the same frame and clock scope.
+    pub fn zone_begin(ctx: *const Context, comptime src: SourceLocation) ?zones_file.Start {
+        return zones_file.begin(ctx.options.zone_io, src);
+    }
+
+    pub fn zone_end(ctx: *Context, start: ?zones_file.Start) void {
+        ctx.build_zones.end(ctx.options.zone_io, start);
+    }
+
     /// The retained value of `T` for an element (G8).
     pub fn state(ctx: *Context, comptime T: type, id: Id, slot: u32, initial: T) Error!*T {
+        ctx.views.mark_live();
         return ctx.store.get(T, .{ .id = id, .slot = slot }, initial);
     }
 
@@ -778,6 +868,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.ids.clearRetainingCapacity();
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
+    ctx.build_zones.len = 0;
+    ctx.build_zones.dropped = 0;
     ctx.extras = .{};
     ctx.caret_owner = .none;
     ctx.refresh_source = null;
@@ -822,6 +914,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
         }
     }
 
+    ctx.views.begin_frame(ctx, &input);
     ctx.metrics = input.metrics;
     ctx.measure = input.measure;
     ctx.now_ms = input.now_ms;
@@ -857,8 +950,10 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     ctx.measure = null;
     ctx.store.sweep();
     ctx.frame_index += 1;
+    errdefer ctx.views.cancel();
     if (ctx.clay_error_count > 0) return error.LayoutFailed;
 
+    ctx.views.boxes.clearRetainingCapacity();
     ctx.occluders.clearRetainingCapacity();
     for (ctx.layer_ids.items) |entry| {
         const box = ctx.box_of(entry.id) orelse continue;
@@ -875,6 +970,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     if (length > ctx.options.commands_max) return error.CommandsFull;
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
+        if (try view.draw_marker(ctx, source)) continue;
         const item = convert(ctx, source) orelse continue;
         if (item.kind == .rectangle and item.data != .none and
             ctx.data.items[@backingInt(item.data)].popup_shadow)
@@ -907,6 +1003,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
             ctx.commands.appendAssumeCapacity(overlay);
         }
     }
+    try view.finish_frame(ctx);
     return .{
         .metrics = ctx.metrics,
         .commands = ctx.commands.items,
@@ -976,6 +1073,7 @@ fn end_focus(ctx: *Context) void {
 /// the layout.
 pub fn cancel(ctx: *Context) void {
     assert(ctx.in_frame);
+    ctx.views.cancel();
     ctx.layer_stack.clearRetainingCapacity();
     ctx.layer = .page;
     while (ctx.scope.items.len > 0) ctx.close();

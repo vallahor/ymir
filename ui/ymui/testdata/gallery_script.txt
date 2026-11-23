@@ -756,6 +756,8 @@ step 31 click focus=menu ring=false
 "Copy"
 "Open modal"
 "Drag and drop"
+"Retained rows"
+"Inspect"
 step 32 click focus= ring=false
 "Gallery"
 "≡"

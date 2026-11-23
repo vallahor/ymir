@@ -114,7 +114,7 @@ pub fn scroll_list_begin(ctx: *Context, src: SourceLocation, count: u32, options
                 .wheel => |wheel| wheel,
                 else => continue,
             };
-            if (ctx.match(event, target) != .yes) continue;
+            if (ctx.match(event, target, @src()) != .yes) continue;
             ctx.handle(event, src);
             const down, const right = wheel_axes(wheel);
             // A NaN or an infinite delta moves nothing sideways; `wheel_rows` clamps it.

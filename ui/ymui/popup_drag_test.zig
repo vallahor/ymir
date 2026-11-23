@@ -76,15 +76,15 @@ test "popup drag: only the wheel passes through an except-scroll card" {
             .box = .{ .width = 64, .height = 32 },
         };
         const motion: ui.Event = .{ .data = .{ .motion = .{ .position = point } } };
-        try equal(ui.context.Match.occluded, ctx.match(&motion, target));
+        try equal(ui.context.Match.occluded, ctx.match(&motion, target, @src()));
         const wheel: ui.Event = .{ .data = .{ .wheel = .{
             .position = point,
             .delta = .{ .x = 0, .y = 1 },
         } } };
         ctx.capture_set(@fromBackingInt(2));
         const expected: ui.context.Match = if (mode == .block) .occluded else .yes;
-        try equal(expected, ctx.match(&wheel, target));
-        try equal(ui.context.Match.captured, ctx.match(&motion, target));
+        try equal(expected, ctx.match(&wheel, target, @src()));
+        try equal(ui.context.Match.captured, ctx.match(&motion, target, @src()));
         ctx.capture_release(@fromBackingInt(2));
     }
 }

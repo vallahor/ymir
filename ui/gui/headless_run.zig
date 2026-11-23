@@ -1662,7 +1662,10 @@ pub fn run(
         .display = options.display,
     });
     defer screen.deinit();
-    const ctx = try ymui.Context.create(gpa, options.display.context_options());
+    var context_options = options.display.context_options();
+    const compare = options.environ_map.get("YMIR_VIEW_COMPARE") orelse "";
+    context_options.view_compare = std.mem.eql(u8, compare, "1");
+    const ctx = try ymui.Context.create(gpa, context_options);
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
     defer app.deinit();
@@ -1757,6 +1760,7 @@ pub fn run(
         runner.exec(command) catch |err| switch (err) {
             error.Failed => {
                 try out.flush();
+                if (context_options.view_compare) try report_views(out, ctx.views.total);
                 const message = runner.message[0..runner.message_len];
                 try err_out.print("FAIL {s}:{d}: {s}\n", .{ options.script, line, message });
                 try err_out.flush();
@@ -1768,5 +1772,16 @@ pub fn run(
         if (runner.quit) break;
     }
     persistence.save_on_exit(io, gpa, &app, project_root);
+    if (context_options.view_compare) {
+        try report_views(out, ctx.views.total);
+        if (ctx.views.total.mismatches != 0) return 1;
+    }
     return 0;
+}
+
+fn report_views(out: *Writer, counts: ymui.view.Counts) Writer.Error!void {
+    try out.print("views: {d} builds, {d} replays, {d} compares, {d} mismatches\n", .{
+        counts.builds, counts.replays, counts.compares, counts.mismatches,
+    });
+    try out.flush();
 }

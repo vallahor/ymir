@@ -35,6 +35,57 @@ test "ymui gallery: the golden frame in pixels" {
     try expect_golden(pixel_metrics, @embedFile("testdata/gallery_pixels.txt"));
 }
 
+fn expect_measured_rows(frame_metrics: Metrics, compare: bool) !void {
+    const ctx = try Context.create(gpa, .{ .view_compare = compare });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, frame_metrics);
+    defer t.deinit();
+    var gallery: Gallery = .{};
+    _ = try t.settle(ctx, &gallery);
+    try t.click_tag(ctx, "menu");
+    _ = try t.settle(ctx, &gallery);
+    try t.click_tag(ctx, "switch_rows");
+    _ = try t.settle(ctx, &gallery);
+    try std.testing.expect(gallery.retained_rows);
+
+    // The click frame can still contain the menu that delivered the click.
+    _ = try t.settle(ctx, &gallery);
+    const built = try gpa.dupe(u8, t.recorded());
+    defer gpa.free(built);
+    const before = ctx.views.total;
+    _ = try t.settle(ctx, &gallery);
+    try std.testing.expectEqualStrings(built, t.recorded());
+    if (compare) {
+        try std.testing.expect(ctx.views.total.compares > before.compares);
+    } else {
+        try std.testing.expect(ctx.views.total.replays > before.replays);
+    }
+    try std.testing.expectEqual(3, gallery.row_layouts.last_hits);
+    try std.testing.expectEqual(0, gallery.row_layouts.last_measures);
+    try std.testing.expect(std.mem.find(u8, built, "\"Retained row 3\"") != null);
+    try std.testing.expect(std.mem.find(u8, built, "\"Retained row 4\"") == null);
+
+    try t.push(.{ .wheel = .{
+        .position = try Testing.center_of(ctx, "retained_rows"),
+        .delta = .{ .x = 0, .y = 2 },
+    } });
+    _ = try t.settle(ctx, &gallery);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"Retained row 1\"") == null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"Retained row 5\"") != null);
+    try t.click_tag(ctx, "compact");
+    _ = try t.settle(ctx, &gallery);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"Row detail\"") == null);
+    try std.testing.expect(std.mem.find(u8, t.recorded(), "\"Retained row 6\"") != null);
+    try std.testing.expectEqual(0, ctx.views.total.mismatches);
+}
+
+test "ymui gallery: measure and replay visible rows in cells and pixels" {
+    for ([_]Metrics{ cell_metrics, pixel_metrics }) |frame_metrics| {
+        try expect_measured_rows(frame_metrics, false);
+        try expect_measured_rows(frame_metrics, true);
+    }
+}
+
 /// What a run of the script shows; equal for both metric sets.
 const Trace = struct {
     text: std.Io.Writer.Allocating,
