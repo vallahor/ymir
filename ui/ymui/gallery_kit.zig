@@ -22,7 +22,18 @@ const Context = context.Context;
 const Error = context.Error;
 
 /// The pages; `none` shows the main gallery screen.
-pub const Page = enum(u8) { none, forms, values, choices, actions, canvas, tables, charts, plots };
+pub const Page = enum(u8) {
+    none,
+    forms,
+    values,
+    choices,
+    actions,
+    canvas,
+    tables,
+    charts,
+    plots,
+    themes,
+};
 
 page: Page = .none,
 
@@ -71,8 +82,14 @@ tables_selected: ?u32 = null,
 
 // charts and plots: the kit keeps the hover cursor and scroll state.
 
+// themes: the selected preset and the state of the preview controls.
+themes_active: theme_presets.ThemeId = theme_presets.default_of(.window),
+themes_checked: bool = true,
+themes_progress: f32 = 0.4,
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
+    if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
     _ = try component.column_begin(ctx, @src(), .{
         .tag = "gallery_kit",
         .width = .grow,
@@ -97,6 +114,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .tables => try kit.tables(ctx),
         .charts => try chart_gallery(ctx, &CHART_EXAMPLES),
         .plots => try chart_gallery(ctx, &PLOT_EXAMPLES),
+        .themes => try kit.themes_page(ctx),
     }
     component.column_end(ctx);
 }
@@ -640,4 +658,126 @@ fn gallery_chart(ctx: *Context, data: chart.Data, options: chart.Options) Error!
         => unreachable,
         else => |context_error| return context_error,
     };
+}
+
+const theme_presets = @import("themes.zig");
+const theme_scroll = @import("scroll.zig");
+const ColorToken = @import("command.zig").ColorToken;
+const THEME_SWATCHES = [_]ColorToken{
+    .background, .surface, .text, .accent, .success, .warning, .danger,
+};
+const WINDOW_PRESETS = window_presets: {
+    const ids = std.enums.values(theme_presets.ThemeId);
+    var visible: [ids.len - 1]theme_presets.ThemeId = undefined;
+    var count: u32 = 0;
+    for (ids) |id| {
+        if (!theme_presets.listed(id, .window)) continue;
+        std.debug.assert(count < visible.len);
+        visible[count] = id;
+        count += 1;
+    }
+    std.debug.assert(count == visible.len);
+    break :window_presets visible;
+};
+
+fn themes_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    try kit.themes_preview(ctx);
+    _ = try element.label(ctx, @src(), "Canvas, surface, text, accent, success, warning, danger", .{
+        .role = .small,
+        .color = .muted,
+    });
+    const line = ctx.metrics.line;
+    const gap = ctx.metrics.gap(.md);
+    const card_width = ctx.text_size(.ui, "00000000000000000000").width + 3 * gap;
+    const columns: u32 = @intFromFloat(std.math.clamp(
+        @floor(ctx.metrics.size.width / (card_width + gap)),
+        1,
+        4,
+    ));
+    const total_rows = @divCeil(@as(u32, WINDOW_PRESETS.len), columns);
+    const row_height = 4 * line + gap;
+    const rows: u16 = @intFromFloat(std.math.clamp(
+        @floor((ctx.metrics.size.height - 9 * line - 5 * gap) / (row_height + gap)),
+        1,
+        @as(f32, @floatFromInt(total_rows)),
+    ));
+    const window = try theme_scroll.scroll_list_begin(ctx, @src(), total_rows, .{
+        .rows = rows,
+        .row_height = row_height,
+        .gap = .md,
+    });
+    defer theme_scroll.scroll_list_end(ctx);
+    std.debug.assert(window.end <= total_rows);
+    for (window.first..window.end) |row| {
+        _ = try component.row_begin(ctx, @src(), .{
+            .key = .{ .number = row },
+            .width = .grow,
+            .height = .{ .fixed = row_height },
+            .gap = .md,
+        });
+        defer component.row_end(ctx);
+        const first = row * columns;
+        for (WINDOW_PRESETS[first..@min(WINDOW_PRESETS.len, first + columns)]) |id| {
+            try kit.theme_card(ctx, id);
+        }
+    }
+}
+
+fn themes_preview(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try component.column_begin(ctx, @src(), .{
+        .tag = "theme_preview",
+        .width = .grow,
+        .padding = .sm,
+        .gap = .sm,
+        .fill = .surface,
+        .radius = .card,
+    });
+    defer component.column_end(ctx);
+    _ = try element.label(ctx, @src(), theme_presets.preset(kit.themes_active).name, .{
+        .role = .h3,
+        .tag = "theme_active",
+    });
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
+    defer component.row_end(ctx);
+    if (try buttons.button(ctx, @src(), "Advance", .{})) {
+        const current = kit.themes_progress;
+        kit.themes_progress = if (current >= 1) 0 else @min(1, current + 0.2);
+    }
+    _ = try checkbox_file.checkbox(ctx, @src(), "Ready", &kit.themes_checked, .{});
+    try badges.badge(ctx, @src(), "Preview", .{ .tone = .success });
+    try progress.progress_bar(ctx, @src(), kit.themes_progress, .{});
+}
+
+fn theme_card(kit: *GalleryKit, ctx: *Context, id: theme_presets.ThemeId) Error!void {
+    const preset = theme_presets.preset(id);
+    _ = try component.column_begin(ctx, @src(), .{
+        .key = .{ .number = @backingInt(id) },
+        .width = .grow,
+        .padding = .sm,
+        .gap = .sm,
+        .fill = .surface,
+        .radius = .card,
+    });
+    defer component.column_end(ctx);
+    if (try buttons.button(ctx, @src(), preset.name, .{
+        .tag = theme_presets.id_name(id),
+        .on = kit.themes_active == id,
+        .full_width = true,
+        .size = .compact,
+    })) {
+        kit.themes_active = id;
+        ctx.refresh(@src());
+    }
+    _ = try component.row_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .{ .fixed = ctx.metrics.line },
+    });
+    defer component.row_end(ctx);
+    for (THEME_SWATCHES) |token| {
+        const chip_id = try ctx.make_id(@src(), .{ .number = @backingInt(token) });
+        const chip = element.box_declaration(ctx, .{ .width = .grow, .height = .grow, .fill = .surface });
+        // The card has its own colors; the preview theme controls the rest of the frame.
+        try ctx.open(chip_id, chip, .{ .fill_override = preset.colors.get(token) });
+        ctx.close();
+    }
 }
