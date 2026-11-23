@@ -16,7 +16,7 @@ const seam = @import("../runner/agent.zig");
 const codemode = @import("codemode.zig");
 const helpers = @import("helpers.zig");
 const catalog_module = @import("catalog.zig");
-const stream_module = @import("stream.zig");
+const Stream = @import("stream.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const checks_config = @import("checks_config.zig");
 const trace_module = @import("trace.zig");
@@ -33,9 +33,9 @@ catalog: catalog_module.Catalog,
 gate: seam.Gate = .none,
 prerun: ?codemode.Prerun = null,
 /// What runs while the arguments stream (setting `codemode_stream`).
-mode: stream_module.Mode = .on,
+mode: Stream.Mode = .on,
 /// Says whether a policy layer is set; null: none.
-probe: ?stream_module.Probe = null,
+probe: ?Stream.Probe = null,
 /// The coordination helpers of the run's caller; null: they raise "not available".
 coordination: ?helpers.Coordination = null,
 /// The test runners and the gate of checks.json; the strings outlive the tool.
@@ -99,7 +99,7 @@ const REQUEST_BYTES_MAX: usize = 16 << 10;
 const SPILL_NAME_MAX: u32 = 64;
 
 const Streaming = struct {
-    stream: ?*stream_module.Stream = null,
+    stream: ?*Stream = null,
     id: [CALL_ID_MAX]u8 = undefined,
     id_len: u32 = 0,
     serial: u32 = 0,
@@ -229,7 +229,7 @@ fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
         if (slot.serial < pick.serial) pick = slot;
     }
     tool.end_stream(pick);
-    const config: stream_module.Config = .{
+    const config: Stream.Config = .{
         .mode = tool.mode,
         .gate = .{ .context = tool, .check = gate_check },
         .prerun = tool.prerun,
@@ -245,7 +245,7 @@ fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
         .outcome = tool.outcome,
     };
     // No memory for the early reads: the call still runs whole at its end.
-    pick.stream = stream_module.Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
+    pick.stream = Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
     @memcpy(pick.id[0..id.len], id);
