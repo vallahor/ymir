@@ -205,10 +205,17 @@ test "ymui progress: reduce motion keeps the band still at the center" {
 
 const Spinners = struct {
     size: metrics.ControlSize = .default,
+    icon: command.Icon = .loader_circle,
+    period_ms: u32 = progress.spin_period_ms,
 
     pub fn run(screen: Spinners, ctx: *Context) Error!void {
         _ = try element.box_begin(ctx, @src(), .{ .padding = .sm });
-        try progress.spinner(ctx, @src(), .{ .tag = "spinner", .size = screen.size });
+        try progress.spinner(ctx, @src(), .{
+            .tag = "spinner",
+            .size = screen.size,
+            .icon = screen.icon,
+            .period_ms = screen.period_ms,
+        });
         element.box_end(ctx);
     }
 };
@@ -265,4 +272,27 @@ test "ymui progress: no click, no focus and no tab stop" {
     _ = try probe.settle(screen);
     try std.testing.expectEqual(Id.none, probe.ctx.focus);
     try std.testing.expect(!probe.ring_shown());
+}
+
+test "ymui wave8 spinner: a custom icon turns at the chosen period in pixels only" {
+    const screen: Spinners = .{ .icon = .refresh, .period_ms = 800 };
+    for ([_]Metrics{ cells, pixels }) |measure| {
+        var probe: Probe(Spinners) = try .init(measure, .{});
+        defer probe.deinit();
+        _ = try probe.frame_at(0, screen);
+        const frame = try probe.frame_at(200, screen);
+        try std.testing.expect(probe.recorded_has("icon=refresh"));
+        var turns: u32 = 0;
+        for (frame.commands) |item| {
+            if (item.kind != .text) continue;
+            const data = frame.user_data(&item) orelse continue;
+            if (data.icon != .refresh) continue;
+            turns += 1;
+            // At 200 ms the clock has completed six 33 ms paint intervals.
+            const expected: f32 = if (measure.unit == .cell) 0 else 2 * std.math.pi * (198.0 / 800.0);
+            try std.testing.expectApproxEqAbs(expected, data.rotation, 0.001);
+        }
+        try std.testing.expectEqual(1, turns);
+        try std.testing.expectEqual(measure.unit == .pixel, frame.wake_at_ms != null);
+    }
 }

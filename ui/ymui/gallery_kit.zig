@@ -66,6 +66,7 @@ values_steps: i32 = 3,
 values_low: f32 = 0.2,
 values_high: f32 = 0.7,
 values_frozen: f32 = 0.5,
+values_gain: f32 = 10,
 values_count: f64 = 42,
 values_ratio: f64 = 0.25,
 values_frozen_count: f64 = 7,
@@ -383,6 +384,24 @@ fn values(kit: *GalleryKit, ctx: *Context) Error!void {
         .disabled = true,
     });
     component.row_end(ctx);
+    try kit.values_gain_slider(ctx);
+}
+
+fn values_gain_slider(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try component.row_begin(ctx, @src(), .{ .align_y = .center, .gap = .md });
+    defer component.row_end(ctx);
+    _ = try @import("slider.zig").slider(ctx, @src(), &kit.values_gain, .{
+        .tag = "values_gain",
+        .accessible_label = "Logarithmic gain",
+        .orientation = .vertical,
+        .scale = .logarithmic,
+        .min = 1,
+        .max = 100,
+        .height = .{ .fixed = 5 * ctx.metrics.line },
+    });
+    var bytes: [48]u8 = undefined;
+    const label = std.mem.print(&bytes, "Logarithmic gain: {d:.1}", .{kit.values_gain});
+    _ = try element.label(ctx, @src(), label catch unreachable, .{});
 }
 
 /// Checkboxes, radio groups, selects and comboboxes.
@@ -650,6 +669,32 @@ const SLICE_NAMES: plot.Scale = .{ .category = &.{ "Active", "Idle", "Queued" } 
 const SLICES: chart.Series = .{ .y = &.{ 7, 4, 3 } };
 
 const CHART_EXAMPLES = [_]ChartExample{
+    .{ .data = .{ .radar = .{
+        .axes = &.{ "Speed", "Quality", "Cost", "Reach", "Uptime" },
+        .series = &.{
+            .{ .name = "Plan A", .y = &.{ 0.9, 0.7, 0.5, 0.8, 0.6 } },
+            .{ .name = "Plan B", .y = &.{ 0.5, 0.9, 0.8, 0.6, 0.9 } },
+        },
+    } }, .options = .{ .title = "Radar" } },
+    .{ .data = .{ .candlestick = &.{
+        .{ .x = 1, .open = 2, .high = 5, .low = 1, .close = 4 },
+        .{ .x = 2, .open = 4, .high = 7, .low = 2, .close = 3 },
+        .{ .x = 3, .open = 3, .high = 8, .low = 2, .close = 6 },
+        .{ .x = 4, .open = 6, .high = 9, .low = 5, .close = 8 },
+    } }, .options = .{ .title = "Candlestick" } },
+    .{ .data = .{ .sankey = .{
+        .nodes = &.{
+            .{ .name = "Site", .column = 0 },
+            .{ .name = "Mail", .column = 0 },
+            .{ .name = "Trial", .column = 1 },
+            .{ .name = "Buy", .column = 1 },
+        },
+        .links = &.{
+            .{ .source = @fromBackingInt(0), .target = @fromBackingInt(2), .value = 4 },
+            .{ .source = @fromBackingInt(0), .target = @fromBackingInt(3), .value = 3 },
+            .{ .source = @fromBackingInt(1), .target = @fromBackingInt(2), .value = 2 },
+        },
+    } }, .options = .{ .title = "Sankey" } },
     .{ .data = .{ .line = SERIES }, .options = .{ .title = "Smooth line", .smooth = true } },
     .{ .data = .{ .area = SERIES }, .options = .{ .title = "Stacked area", .stacked = true } },
     .{ .data = .{ .bar = SERIES }, .options = .{ .title = "Grouped bars" } },
@@ -1398,6 +1443,13 @@ fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     _ = try images.image(ctx, @src(), .{ .loading = true });
     _ = try images.image(ctx, @src(), .{ .alt = "No preview" });
+    _ = try element.label(ctx, @src(), "Round photo", .{ .role = .h3 });
+    try @import("avatar.zig").avatar(ctx, @src(), .{
+        .initials = "CB",
+        .name = "Color bands",
+        .photo = kit.image_source,
+        .photo_size = kit.image_size,
+    }, .{ .size = .lg, .tag = "round-photo" });
 }
 
 fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {

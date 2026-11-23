@@ -12,6 +12,7 @@ const Screen = struct {
     open: bool = false,
     changed: bool = false,
     disabled: bool = false,
+    icons: ?disclosure.Icons = null,
     mode: ?disclosure.Mode = null,
     flags: [2]bool = .{ true, false },
     toggled: ?u32 = null,
@@ -20,6 +21,7 @@ const Screen = struct {
         if (screen.mode) |mode| {
             const group = try disclosure.accordion_begin(ctx, @src(), &screen.flags, .{
                 .mode = mode,
+                .icons = screen.icons,
             });
             if (group.toggled) |index| screen.toggled = index;
             const tags = [_][]const u8{ "first", "second" };
@@ -44,6 +46,7 @@ const Screen = struct {
         const result = try disclosure.collapsible_begin(ctx, @src(), "Details", &screen.open, .{
             .tag = "header",
             .disabled = screen.disabled,
+            .icons = screen.icons,
         });
         if (result.changed) screen.changed = true;
         if (result.open) {
@@ -115,4 +118,24 @@ test "ymui collapsible: single-open and multiple-open accordions share caller fl
     try equal(@as([2]bool, .{ true, true }), screen.flags);
     try expect(ctx.find_tag("body_one") != null);
     try expect(ctx.find_tag("body_two") != null);
+}
+
+test "ymui wave8 disclosure: custom icons follow each accordion header" {
+    const ctx = try context.Context.create(gpa, .{ .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    var recorder: Testing = .init(gpa, .cells(24, 10));
+    defer recorder.deinit();
+    var screen: Screen = .{
+        .mode = .single,
+        .icons = .{ .closed = .folder, .open = .expand_all },
+    };
+    _ = try recorder.settle(ctx, &screen);
+    const closed = "icon=folder";
+    const open = "icon=expand_all";
+    try expect(std.mem.find(u8, recorder.recorded(), open).? <
+        std.mem.find(u8, recorder.recorded(), closed).?);
+    try recorder.click_tag(ctx, "second");
+    _ = try recorder.settle(ctx, &screen);
+    try expect(std.mem.find(u8, recorder.recorded(), closed).? <
+        std.mem.find(u8, recorder.recorded(), open).?);
 }
