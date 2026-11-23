@@ -1472,14 +1472,55 @@ fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
     }
 }
 
+fn structure_tab_folder(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+    const icon: @import("command.zig").Icon = .folder;
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .color = slot.color,
+        .icon = icon,
+        .icon_size = .small,
+        .wrap = .none,
+    });
+}
+
+fn structure_tab_changes(ctx: *Context, slot: structure_tabs.SlotContext) Error!void {
+    const pixel = ctx.metrics.unit == .pixel;
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .align_x = .center,
+        .fill = if (pixel) .selection else .none,
+        .radius = .pill,
+    });
+    defer ctx.close();
+    _ = try element.label(ctx, @src(), "3", .{
+        .role = .small,
+        .color = slot.color,
+        .wrap = .none,
+    });
+}
+
 fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
     const names = [_][]const u8{ "Overview", "Notes", "Activity", "Draft" };
     std.debug.assert(kit.structure_tabs_count <= names.len);
     const count = kit.structure_tabs_count;
+    const pixel = ctx.metrics.unit == .pixel;
+    const scale = ctx.metrics.line / 20;
+    const folder: structure_tabs.Slot = .{
+        .width = if (pixel) 12 * scale else 1,
+        .draw = structure_tab_folder,
+    };
+    const changes: structure_tabs.Slot = .{
+        .width = if (pixel) 18 * scale else 1,
+        .draw = structure_tab_changes,
+    };
+    const content = [_]structure_tabs.Content{
+        .{ .prefix = folder },                    .{}, .{ .suffix = changes },
+        .{ .prefix = folder, .suffix = changes },
+    };
     const response = try structure_tabs.tabs(ctx, @src(), &kit.structure_tab, names[0..count], .{
         .tag = "structure_tabs",
         .disabled_items = (&[_]bool{ false, true, false, false })[0..count],
         .closable_items = (&[_]bool{ false, false, false, true })[0..count],
+        .content = content[0..count],
     });
     if (response.closed != null) {
         kit.structure_tabs_count = 3;
