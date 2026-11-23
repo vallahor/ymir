@@ -556,8 +556,8 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
 }
 
 /// Takes the left presses and releases of `target` in time order; true when a release ends a
-/// press of the target inside its box. The press takes the capture (G4); the focus comes from
-/// the focus event before it (G3).
+/// press inside the target's visible box. The press takes the capture (G4); the focus comes
+/// from the focus event before it (G3).
 pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool {
     return click_modifiers(ctx, src, target) != null;
 }
@@ -580,10 +580,12 @@ fn click_modifiers(
         switch (mouse.action) {
             .press => ctx.capture_set(target.id),
             .release => {
-                if (ctx.capture == target.id) {
-                    ctx.capture_release(target.id);
-                    if (target.box.contains(mouse.position)) result = mouse.mods;
+                ctx.capture_release(target.id);
+                if (!target.box.contains(mouse.position)) continue;
+                if (target.clip) |clip| {
+                    if (!clip.contains(mouse.position)) continue;
                 }
+                result = mouse.mods;
             },
         }
     }

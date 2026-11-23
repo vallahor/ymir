@@ -3,6 +3,7 @@ const area = @import("scroll_area.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const buttons = @import("buttons.zig");
+const layer = @import("layer.zig");
 const metrics = @import("metrics.zig");
 const event = @import("event.zig");
 const Testing = @import("testing.zig").Testing;
@@ -16,15 +17,17 @@ const Screen = struct {
     fits: bool = false,
     offset: metrics.Point = .{ .x = 0, .y = 0 },
     clip: ?metrics.Rect = null,
-    add_button: bool = false,
+    button: enum { none, content, popup } = .none,
     fired: bool = false,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
         const pixel = ctx.metrics.unit == .pixel;
-        if (screen.add_button) {
-            _ = try element.box_begin(ctx, @src(), .{ .padding_left = .lg });
+        if (screen.button != .none) {
+            _ = try element.box_begin(ctx, @src(), .{});
+            _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = 12 } });
+            ctx.close();
         }
-        defer if (screen.add_button) ctx.close();
+        defer if (screen.button != .none) ctx.close();
         const result = try area.scroll_area_begin(ctx, @src(), .{
             .tag = "area",
             .horizontal_tag = "horizontal",
@@ -41,13 +44,21 @@ const Screen = struct {
         });
         screen.offset = result.offset;
         screen.clip = result.clip;
-        if (screen.add_button) {
-            const fired = try buttons.button(ctx, @src(), "Hidden", .{ .tag = "hidden" });
-            screen.fired = screen.fired or fired;
-        } else {
-            _ = try element.label(ctx, @src(), "Marker", .{ .tag = "marker" });
+        switch (screen.button) {
+            .none => _ = try element.label(ctx, @src(), "Marker", .{ .tag = "marker" }),
+            .content => try screen.draw_button(ctx),
+            .popup => {
+                _ = try layer.layer_begin(ctx, @src(), .{ .placement = .below, .card = .{} });
+                try screen.draw_button(ctx);
+                layer.layer_end(ctx);
+            },
         }
         area.scroll_area_end(ctx);
+    }
+
+    fn draw_button(screen: *Screen, ctx: *context.Context) context.Error!void {
+        const fired = try buttons.button(ctx, @src(), "Hidden", .{ .tag = "hidden" });
+        screen.fired = screen.fired or fired;
     }
 };
 
@@ -87,21 +98,20 @@ const Probe = struct {
         try probe.settle();
     }
 
-    fn drag(probe: *Probe, start: metrics.Point, end: metrics.Point) !void {
+    fn mouse(probe: *Probe, position: metrics.Point, action: event.ButtonAction) !void {
         try probe.recorder.push(.{ .mouse = .{
-            .position = start,
-            .action = .press,
+            .position = position,
+            .action = action,
             .button = .left,
         } });
         try probe.settle();
+    }
+
+    fn drag(probe: *Probe, start: metrics.Point, end: metrics.Point) !void {
+        try probe.mouse(start, .press);
         try probe.recorder.push(.{ .motion = .{ .position = end } });
         try probe.settle();
-        try probe.recorder.push(.{ .mouse = .{
-            .position = end,
-            .action = .release,
-            .button = .left,
-        } });
-        try probe.settle();
+        try probe.mouse(end, .release);
     }
 };
 
@@ -179,16 +189,91 @@ test "ymui scroll_area: keys scroll only with focus; disabled and fitted content
 test "ymui scroll_area: clipped built-in buttons must reject presses outside the viewport" {
     var probe: Probe = try .init(.cells(40, 30));
     defer probe.deinit();
-    probe.screen.add_button = true;
+    probe.screen.button = .content;
     try probe.settle();
-    try probe.wheel(1, 0, false);
-    const clipped = probe.box("hidden");
-    const point: metrics.Point = .{ .x = clipped.x, .y = clipped.y };
-    try expect(point.x >= 0);
-    try expect(!probe.screen.clip.?.contains(point));
-    try probe.recorder.click(point);
-    try probe.settle();
-    // This test becomes a normal pass when Context.target_of uses ancestor clips.
-    if (probe.screen.fired) return error.SkipZigTest;
+    try probe.wheel(probe.box("hidden").width, 0, false);
+    const button = probe.box("hidden");
+    const clip = probe.screen.clip.?;
+    try expect(button.x >= 0);
+    try expect(button.x + button.width <= clip.x);
+    try probe.mouse(button.center(), .press);
+    try equal(.none, probe.ctx.capture);
+    try probe.mouse(button.center(), .release);
     try expect(!probe.screen.fired);
+}
+
+test "ymui scroll_area: a partial button accepts a press and release only in the clip" {
+    var probe: Probe = try .init(.cells(40, 30));
+    defer probe.deinit();
+    probe.screen.button = .content;
+    try probe.settle();
+    try probe.wheel(@floor(probe.box("hidden").width / 2), 0, false);
+    const button = probe.box("hidden");
+    const clip = probe.screen.clip.?;
+    const hidden: metrics.Point = .{ .x = button.x, .y = button.y };
+    const visible: metrics.Point = .{ .x = clip.x, .y = button.y };
+    try expect(button.contains(hidden));
+    try expect(!clip.contains(hidden));
+    try expect(button.contains(visible));
+    try expect(clip.contains(visible));
+    try probe.mouse(hidden, .press);
+    try equal(.none, probe.ctx.capture);
+    try probe.mouse(hidden, .release);
+    try expect(!probe.screen.fired);
+
+    try probe.mouse(visible, .press);
+    try equal(probe.ctx.find_tag("hidden").?, probe.ctx.capture);
+    try probe.mouse(hidden, .release);
+    try equal(.none, probe.ctx.capture);
+    try expect(!probe.screen.fired);
+
+    try probe.recorder.click(visible);
+    try probe.settle();
+    try expect(probe.screen.fired);
+}
+
+const Nested = struct {
+    pub fn run(_: Nested, ctx: *context.Context) context.Error!void {
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = 30 },
+            .height = .{ .fixed = 5 },
+            .clip_x = true,
+        });
+        defer ctx.close();
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .{ .fixed = 100 },
+            .height = .{ .fixed = 14 },
+            .clip_y = true,
+        });
+        defer ctx.close();
+        _ = try buttons.button(ctx, @src(), "Nested", .{ .tag = "nested" });
+    }
+};
+
+test "ymui scroll_area: nested clips intersect on their clipped axes" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var recorder: Testing = .init(gpa, PIXELS);
+    defer recorder.deinit();
+    _ = try recorder.settle(ctx, Nested{});
+    const target = ctx.target_of(ctx.find_tag("nested").?).?;
+    try expect(target.box.width > 30);
+    try expect(target.box.height > 14);
+    try equal(metrics.Rect{ .width = 30, .height = 14 }, target.clip.?);
+    try equal(.yes, ctx.match_point(.{ .x = 29, .y = 13 }, target));
+    try equal(.clipped, ctx.match_point(.{ .x = 30, .y = 13 }, target));
+    try equal(.clipped, ctx.match_point(.{ .x = 29, .y = 14 }, target));
+}
+
+test "ymui scroll_area: a popup anchored inside the viewport takes presses outside it" {
+    var probe: Probe = try .init(.cells(40, 30));
+    defer probe.deinit();
+    probe.screen.button = .popup;
+    try probe.settle();
+    const point = probe.box("hidden").center();
+    try expect(!probe.screen.clip.?.contains(point));
+    try probe.mouse(point, .press);
+    try equal(probe.ctx.find_tag("hidden").?, probe.ctx.capture);
+    try probe.mouse(point, .release);
+    try expect(probe.screen.fired);
 }
