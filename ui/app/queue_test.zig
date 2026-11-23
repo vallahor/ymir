@@ -121,7 +121,8 @@ const Screen = struct {
             s.client.served.remove(method);
         const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":10}";
         try s.reply(0, try s.arena.allocator().print("{s}{s}{s}", .{
-            "\"result\":{\"last_seq\":10,\"snapshot\":{\"snapshot_seq\":10,\"session\":" ++ session ++ ",\"items\":[",
+            "\"result\":{\"last_seq\":10,\"snapshot\":{\"snapshot_seq\":10,\"session\":" ++
+                session ++ ",\"items\":[",
             items,
             "]}}",
         }));
@@ -364,14 +365,22 @@ test "queue controls: Review and Restore require a gesture in the owning session
         }
         try s.frame();
         const button = s.ctx.find_tag(tag).?;
-        try s.view.push(.{ .mouse = .{ .action = .press, .button = .left, .position = try Testing.center_of(s.ctx, tag) } });
+        try s.view.push(.{ .mouse = .{
+            .action = .press,
+            .button = .left,
+            .position = try Testing.center_of(s.ctx, tag),
+        } });
         try s.frame();
         try t.expectEqual(button, s.ctx.capture);
         try s.app.set_current("s_2");
         s.app.composer.set_text("B draft");
         try s.frame();
         try t.expect(button != s.ctx.find_tag(tag).?);
-        try s.view.push(.{ .mouse = .{ .action = .release, .button = .left, .position = try Testing.center_of(s.ctx, tag) } });
+        try s.view.push(.{ .mouse = .{
+            .action = .release,
+            .button = .left,
+            .position = try Testing.center_of(s.ctx, tag),
+        } });
         try s.dispatch();
         try t.expectEqualStrings("B draft", s.app.composer.text());
         try s.click(tag);
@@ -475,7 +484,8 @@ test "queue controls: commit followed by host internal error cannot make a promp
     var writer = s.peer.writer(io, &.{});
     try writer.interface.writeAll(
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","seq":6,
-    ++ "\"type\":\"item.completed\",\"item\":\"u\",\"data\":{\"id\":\"u\",\"kind\":\"user_message\"," ++
+    ++ "\"type\":\"item.completed\",\"item\":\"u\"," ++
+        "\"data\":{\"id\":\"u\",\"kind\":\"user_message\"," ++
         "\"status\":\"completed\",\"data\":{\"text\":\"committed\"}}}}\n");
     try writer.interface.flush();
     try s.reply(0, INTERNAL);
@@ -524,7 +534,8 @@ test "queue controls: item delivery before the shorter list prevents duplicate e
     try s.pending();
     _ = try s.event(
         \\{"session":"s_1","seq":6,"type":"item.started","item":"u_42",
-        \\"data":{"id":"u_42","kind":"user_message","status":"completed","data":{"text":"steer text"}}}
+        \\"data":{"id":"u_42","kind":"user_message","status":"completed",
+        \\"data":{"text":"steer text"}}}
     );
     _ = try s.event(EXIT);
     try t.expect(!s.app.turn_running());
@@ -589,7 +600,8 @@ test "queue controls: the reopened shell owner advances only after its command c
     try s.enqueue("after command");
     try s.app.set_current("s_2");
     try t.expectEqualStrings("", s.app.shell_item());
-    try s.reopen_a("{\"id\":\"cmd\",\"kind\":\"command\",\"status\":\"running\",\"data\":{\"command\":\"pwd\"}}");
+    try s.reopen_a("{\"id\":\"cmd\",\"kind\":\"command\",\"status\":\"running\"," ++
+        "\"data\":{\"command\":\"pwd\"}}");
     try t.expect(s.app.command_running());
     const before = s.client.next_id;
     try s.dispatch();
@@ -601,7 +613,12 @@ test "queue controls: the reopened shell owner advances only after its command c
     try s.reply(0, "\"result\":{\"item\":\"u\",\"queued\":false,\"seq\":12}");
     try s.dispatch();
     try t.expectEqual(0, s.app.local_queue().?.count);
-    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/read"}, &.{"session/unsubscribe"}, &.{ "turn/start", "s_1", "after command" } });
+    try s.requests(&.{
+        &.{"session/subscribe"},
+        &.{"session/read"},
+        &.{"session/unsubscribe"},
+        &.{ "turn/start", "s_1", "after command" },
+    });
 }
 
 test "queue controls: a recovery continuation does not insert a paragraph inside a prompt" {
@@ -662,7 +679,13 @@ test "queue controls: a parked resync blocks replay until the owner gets a full 
     try s.reply(0, "\"result\":{\"item\":\"u\",\"queued\":false,\"seq\":11}");
     try s.dispatch();
     try t.expectEqual(0, s.app.local_queue().?.count);
-    try s.requests(&.{ &.{"session/subscribe"}, &.{"session/subscribe"}, &.{"session/read"}, &.{ "session/unsubscribe", "s_2" }, &.{ "turn/start", "s_1", "from A" } });
+    try s.requests(&.{
+        &.{"session/subscribe"},
+        &.{"session/subscribe"},
+        &.{"session/read"},
+        &.{ "session/unsubscribe", "s_2" },
+        &.{ "turn/start", "s_1", "from A" },
+    });
 }
 
 test "queue controls: missing pending text after a resync is for review, not delivery" {
@@ -696,25 +719,35 @@ fn serve_reconnect(server: *std.Io.net.Server) !void {
     const results = [_][]const u8{
         "{\"protocol_version\":1,\"server_info\":{\"name\":\"test\",\"version\":\"1\"}," ++
             "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
-            "\"capabilities\":{\"methods\":[\"initialize\",\"session/subscribe\",\"session/read\"]}}",
+            "\"capabilities\":{\"methods\":" ++
+            "[\"initialize\",\"session/subscribe\",\"session/read\"]}}",
         \\{"last_seq":12}
         ,
         "{\"last_seq\":12,\"snapshot\":{\"session\":" ++ session ++ ",\"snapshot_seq\":12," ++
-            "\"items\":[{\"id\":\"delivered\",\"kind\":\"user_message\",\"status\":\"completed\",\"data\":{\"text\":\"seen\"}}]," ++
+            "\"items\":[{\"id\":\"delivered\",\"kind\":\"user_message\"," ++
+            "\"status\":\"completed\",\"data\":{\"text\":\"seen\"}}]," ++
             \\"queue":[{"id":"waiting","mode":"steer","text":"still pending"}]}}
         ,
         "{\"session\":" ++ session ++ "}",
     };
     var writer = peer.writer(io, &.{});
     for (results, 3..) |result, id| {
-        try writer.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ id, result });
+        const reply = "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n";
+        try writer.interface.print(reply, .{ id, result });
     }
     try writer.interface.flush();
     var buf: [4096]u8 = undefined;
     var reader = peer.reader(io, &buf);
-    const expected = [_][]const u8{ "\"initialize\"", "\"initialized\"", "\"snapshot\":\"none\"", "\"snapshot\":\"full\"", "\"session/read\"" };
+    const expected = [_][]const u8{
+        "\"initialize\"",
+        "\"initialized\"",
+        "\"snapshot\":\"none\"",
+        "\"snapshot\":\"full\"",
+        "\"session/read\"",
+    };
     for (expected) |field| {
-        const line = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+        const line = (try reader.interface.takeDelimiter('\n')) orelse
+            return error.TestUnexpectedResult;
         try t.expect(std.mem.find(u8, line, field) != null);
     }
     try t.expectEqual(null, try reader.interface.takeDelimiter('\n'));
@@ -789,7 +822,8 @@ test "queue controls: a full session store does not end the frame loop or lose e
     // Fifty pinned queues cannot take the recovery space of the session we open next.
     try s.app.set_current("s_1");
     try s.pending();
-    try t.expectError(error.QueueSessionsFull, link.open(&s.app, &s.client, s.arena.allocator(), "s_52"));
+    const opened = link.open(&s.app, &s.client, s.arena.allocator(), "s_52");
+    try t.expectError(error.QueueSessionsFull, opened);
     try t.expectEqualStrings("s_1", s.app.current().?);
     s.app.composer.set_text("draft");
     _ = try s.event(EXIT);

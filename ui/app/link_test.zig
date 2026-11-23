@@ -92,7 +92,7 @@ test "paste origin: native paste and field paste both submit a prompt" {
         try testing.expect(ctx.find_tag("shell_tag") == null);
         try t.press_key(.enter, .{});
         _ = try t.settle(ctx, &app);
-        try testing.expectEqual(app_file.Intent.submit, app.intent);
+        try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.intent);
         try writer.interface.print(
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":" ++
                 "{{\"item\":\"i\",\"seq\":1,\"queued\":true}}}}\n",
@@ -156,7 +156,7 @@ test "shell exclusion: each client sends independent route and context flags" {
                 try testing.expectEqual(exclude, app.composer.exclude);
                 try t.press_key(.enter, .{});
                 _ = try t.settle(ctx, &app);
-                try testing.expectEqual(app_file.Intent.submit, app.intent);
+                try testing.expectEqual(app_file.Intent{ .submit = .queue }, app.intent);
                 id += 1;
                 try writer.interface.print(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"item\":\"i\",\"seq\":1}}}}\n",
