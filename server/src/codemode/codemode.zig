@@ -1426,6 +1426,12 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         // After an outcome stop only the statements that hold always=true run.
         const stmts = runner.statements;
         if (k >= stmts.len or !stmts[k].always) {
+            // Keep the first blocked statement and its locals for resume when no cleanup ran
+            // or can still run. A stream can still get cleanup in its next batch.
+            if (!runner.streamed and runner.always_line == 0 and !always_after(stmts, k)) {
+                ev.unsupported = true;
+                return eval.throw(ev, runner.gate_err);
+            }
             ev.skip_stmt = true;
             return;
         }
