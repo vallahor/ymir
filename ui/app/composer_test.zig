@@ -133,6 +133,54 @@ test "file preview: a path click requests the file and draws its received text" 
     try testing.expect(screen.ctx.find_tag("file_source") == null);
 }
 
+test "Files pane inset: the title, gutter and source use their own font space" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const frame_metrics = Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        var screen: Screen = .{};
+        try screen.init(frame_metrics.with_density(density));
+        defer screen.deinit();
+        const app = &screen.app;
+        const ctx = screen.ctx;
+        app.diff.surface = .files;
+        try testing.expect(app.files.open(.{ .path = "notes/plain-file.txt" }));
+        const text = "Pane source text";
+        try app.files.receive_source(gpa, text, text.len);
+        try screen.settle();
+        const frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+        const tab = try pane_box(ctx, "open_file_tab");
+        const code = try pane_box(ctx, "file_source");
+        const body = try pane_box(ctx, "files_view");
+        const title = try pane_text(&frame, "plain-file.txt");
+        const line_number = try pane_text(&frame, "1");
+        const content = try pane_text(&frame, text);
+        const folder = try pane_text(&frame, "notes/");
+        const cell = screen.t.measure_text(.mono, " ").width;
+        try testing.expect(title.x - tab.x >= screen.t.measure_text(.small, " ").width);
+        try testing.expect(line_number.x - code.x >= cell);
+        try testing.expect(content.x - (line_number.x + line_number.width) >= cell - 0.5);
+        try testing.expect(folder.x - body.x >= screen.t.measure_text(.ui, " ").width);
+        app.files.open_len = 0;
+        app.files.result = .{ .ready = 0 };
+        try screen.settle();
+        const empty_frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+        const empty = try pane_text(&empty_frame, "No project files found");
+        try testing.expect(empty.x - body.x >= screen.t.measure_text(.ui, " ").width);
+    }
+}
+
+fn pane_box(ctx: *const Context, tag: []const u8) error{MissingPane}!ymui.metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.MissingPane;
+    return ctx.box_of(id) orelse error.MissingPane;
+}
+
+fn pane_text(frame: *const ymui.Frame, text: []const u8) error{MissingText}!ymui.metrics.Rect {
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        if (std.mem.eql(u8, frame.bytes(command.kind.text.text), text)) return command.box;
+    }
+    return error.MissingText;
+}
+
 test "file preview: a chat chip reveals the requested line without a tree listing" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
