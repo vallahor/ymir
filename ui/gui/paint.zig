@@ -554,11 +554,36 @@ pub fn Painter(comptime Backend: type) type {
             item: *const Command,
             effect: @FieldType(Command.Kind, "custom"),
         ) Error!void {
-            switch (effect) {
-                .color => {}, // Clay can emit a custom color with no drawing operation.
-                .shimmer => |shine| try shine.draw(p, frame, item),
-                .popup_shadow => |shadow| try popup_shadow.paint(p, frame, item, shadow),
-            }
+            var storage: ymui.command.PaintBands = undefined;
+            const bands = switch (effect) {
+                .color => return, // Clay can emit a custom color with no drawing operation.
+                .shimmer => |shine| shine.bands(item.box, &storage),
+                .popup_shadow => |shadow| popup_shadow.bands(item.box, shadow, &storage),
+            };
+            for (bands) |part| switch (part) {
+                .fill => |fill| {
+                    var rect = item.*;
+                    rect.box = fill.box;
+                    rect.kind = .{ .rectangle = fill.ink };
+                    try p.rectangle(frame, &rect, fill.ink);
+                },
+                .label => |label| {
+                    const axes: @FieldType(Command.Kind, "scissor_start") = .{
+                        .horizontal = true,
+                        .vertical = true,
+                    };
+                    var clip: Command = .{ .box = label.clip, .kind = .{ .scissor_start = axes } };
+                    try p.scissor_start(frame, &clip, axes);
+                    const text_command: Command = .{
+                        .box = label.box,
+                        .data = item.data,
+                        .kind = .{ .text = label.ink },
+                    };
+                    try p.text(frame, &text_command, label.ink);
+                    clip.kind = .scissor_end;
+                    try p.scissor_end(frame, &clip, {});
+                },
+            };
         }
     };
 }
