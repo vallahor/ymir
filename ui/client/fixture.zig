@@ -169,8 +169,9 @@ fn end_host(host: *discover.Host, io: std.Io) void {
         std.log.warn("client test: no stop watchdog: {t}", .{err});
         break :blk null;
     };
+    const Term = std.process.Child.Term;
     const term = host.stop(io) catch |err| switch (err) {
-        error.AccessDenied, error.Canceled, error.Unexpected => std.process.Child.Term{ .unknown = 0 },
+        error.AccessDenied, error.Canceled, error.Unexpected => Term{ .unknown = 0 },
     };
     ended.store(true, .release);
     if (watchdog) |thread| thread.join();

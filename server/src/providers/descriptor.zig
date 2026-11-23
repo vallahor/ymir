@@ -170,7 +170,16 @@ fn chat(
     key_env: []const u8,
     quirks: Quirks,
 ) Descriptor {
-    return .{ .id = id, .name = name, .base_url = base_url, .auth = .bearer, .wire = .chat, .key_env = key_env, .quirks = quirks, .flags = CHAT_FLAGS };
+    return .{
+        .id = id,
+        .name = name,
+        .base_url = base_url,
+        .auth = .bearer,
+        .wire = .chat,
+        .key_env = key_env,
+        .quirks = quirks,
+        .flags = CHAT_FLAGS,
+    };
 }
 
 fn glm(id: []const u8, name: []const u8, base_url: []const u8, key_env: []const u8) Descriptor {

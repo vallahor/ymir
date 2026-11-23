@@ -247,11 +247,15 @@ test "fixture: stop ends the host, its runners and the fake provider during a tu
     const host_pid: std.posix.pid_t = @intCast(hello.server_info.pid);
     try testing.expectEqual(fixture.host.?.child.id.?, host_pid);
     const fake_pid = fixture.fake.?.id.?;
-    const session = (try client.call(arena, .@"session/create", .{ .root = fixture.project() })).session.id;
+    const create: wire.SessionCreateParams = .{ .root = fixture.project() };
+    const session = (try client.call(arena, .@"session/create", create)).session.id;
     var timeline: timeline_module.Timeline = .init(gpa);
     defer timeline.deinit();
     _ = try client.subscribe(arena, .{ .session = session, .snapshot = .none });
-    _ = try client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = "hello" } });
+    _ = try client.call(arena, .@"turn/start", .{
+        .session = session,
+        .input = .{ .text = "hello" },
+    });
     // Deltas come: a runner runs the turn, in the host's process group.
     var seen: TurnSeen = .{};
     try seen.read(&client, arena, &timeline, 2);

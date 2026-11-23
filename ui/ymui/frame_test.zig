@@ -300,9 +300,17 @@ test "ymui frame: rule 5 and G2, a press and its release in one frame are one cl
     // The first frame lays the button out: 2 cells of text with no frame, at 0,0 to 2,1.
     _ = try renderer.run_frame(ctx, &t, screen);
     try t.type_char('a');
-    try t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = .{ .x = 0, .y = 0 } } });
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = .{ .x = 0, .y = 0 },
+    } });
     try t.type_char('b');
-    try t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = .{ .x = 1, .y = 0 } } });
+    try t.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = .{ .x = 1, .y = 0 },
+    } });
     try t.type_char('c');
     _ = try renderer.run_frame(ctx, &t, screen);
     try std.testing.expectEqual(1, clicks);
