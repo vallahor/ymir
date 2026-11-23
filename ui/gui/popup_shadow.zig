@@ -1,4 +1,5 @@
 //! Composite a soft, rounded card shadow with the painter's normal clipped fills.
+const std = @import("std");
 const ymui = @import("ymui");
 
 pub fn bands(

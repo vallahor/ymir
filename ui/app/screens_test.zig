@@ -1510,7 +1510,7 @@ fn expect_diff_ink(
     return error.MissingDiffInk;
 }
 
-test "app Diff pixels: open rows use the panel, line fills, gutters and ink" {
+test "app Diff pixels: one change tint under the gutter divider" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
@@ -1537,8 +1537,11 @@ test "app Diff pixels: open rows use the panel, line fills, gutters and ink" {
             theme.rgba(.faint_text);
         const numbers = [_][]const u8{ "1", "2", "2" };
         const inks = [_]ymui.command.Rgba{ context_ink, theme.rgba(.danger), theme.rgba(.success) };
+        var previous_end: ?f32 = null;
         for (tags, kinds, numbers, inks) |tag, kind, number, ink| {
             const row = try box_of(ctx, tag);
+            if (previous_end) |end| try testing.expectEqual(end, row.y);
+            previous_end = row.y + row.height;
             try expect_diff_ink(&frame, row, number, ink, .none);
             try record.writer.writeAll(kind);
             try record_diff_row(&record.writer, &frame, row);
@@ -1547,6 +1550,58 @@ test "app Diff pixels: open rows use the panel, line fills, gutters and ink" {
         try expect_diff_ink(&frame, added, "new", theme.code.get(.keyword), .keyword);
     }
     try expect_golden("diff_open_pixels.txt", record.written());
+}
+
+test "app Diff gap centers three dots above the bottom border in each theme" {
+    var app: App = undefined;
+    try frame_app(&app);
+    defer app.deinit();
+    try app.diff.load_ordered(&.{.{
+        .path = "src/x.lua",
+        .add = 2,
+        .del = 1,
+        .patch = sample_patch ++ "@@ -5 +5,2 @@\n tail\n+last\n",
+    }}, "feat", "main");
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    for ([_][]const u8{ "targino", "catppuccin_mocha", "github_light" }) |name| {
+        app.take_setting(.{ .key = "theme", .value = .{ .string = name } });
+        _ = try t.settle(ctx, &app);
+        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
+        const gap = try box_of(ctx, "diff_line_3");
+        const theme = &ctx.options.theme;
+        const fill = try surface_color(ctx, &frame, "diff_line_3");
+        try testing.expectEqual(theme.rgba(.code), fill);
+        const rule_height: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        const rule_y = gap.y + gap.height - rule_height;
+        var ink_count: u32 = 0;
+        var rule_count: u32 = 0;
+        for (frame.commands) |command| switch (command.kind) {
+            .text => |ink| {
+                if (command.box.y < gap.y or command.box.y >= rule_y) continue;
+                if (!std.mem.eql(u8, "⋯", frame.bytes(ink.text))) continue;
+                try testing.expectEqual(theme.rgba(.faint_text), ink.color);
+                try testing.expect(!std.meta.eql(fill, ink.color));
+                try testing.expectApproxEqAbs(gap.center().x, command.box.center().x, 0.5);
+                try testing.expect(command.box.y >= gap.y);
+                try testing.expect(command.box.y + command.box.height <= rule_y);
+                ink_count += 1;
+            },
+            .rectangle => |rect| {
+                if (command.box.y != rule_y or command.box.x != gap.x) continue;
+                try testing.expectEqual(gap.width, command.box.width);
+                try testing.expectEqual(rule_height, command.box.height);
+                try testing.expectEqual(theme.rgba(.border), rect.color);
+                rule_count += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(1, ink_count);
+        try testing.expectEqual(1, rule_count);
+        try testing.expectEqual(gap.y + gap.height, (try box_of(ctx, "diff_line_4")).y);
+    }
 }
 
 test "app right pane: mono geometry, semantic colors and stable disclosure" {
@@ -2055,7 +2110,12 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
             try testing.expect(next.kind == .rectangle);
             try testing.expectEqual(item.box, next.box);
             try testing.expectEqual(36, next.box.height);
-            try testing.expectEqual(8, item.kind.custom.popup_shadow.radius);
+            const shadow = item.kind.custom.popup_shadow;
+            try testing.expectEqual(ymui.layer.Layer.toast.z(), item.z);
+            try testing.expectEqual(ymui.command.Rgba{ .a = 64 }, shadow.color);
+            try testing.expectEqual(8, shadow.radius);
+            try testing.expectEqual(4, shadow.blur);
+            try testing.expectEqual(2, shadow.offset_y);
             shadows += 1;
         }
         if (item.kind != .border) continue;

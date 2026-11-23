@@ -184,6 +184,7 @@ pub fn theme(id: ThemeId) Theme {
         .colors = chosen.colors,
         .code = chosen.code,
         .source = chosen.source,
+        .tone = chosen.tone,
         .panel_fill = chosen.panel_fill,
         .title_fill = chosen.title_fill,
         .diff_add_gutter = chosen.diff_add_gutter,
