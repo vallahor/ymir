@@ -204,6 +204,7 @@ pub fn await_reply(
     return Bell.await_row(
         db_module.Mail,
         db_module.Error,
+        *const ReplyWait,
         io,
         bell,
         timeout_ms,

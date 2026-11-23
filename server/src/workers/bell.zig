@@ -65,11 +65,12 @@ pub fn ring(bell: *const Bell, io: std.Io, to_port: u16) void {
 pub fn await_row(
     comptime T: type,
     comptime E: type,
+    comptime Context: type,
     io: std.Io,
     bell: *Bell,
     timeout_ms: i64,
-    context: anytype,
-    comptime found: fn (@TypeOf(context)) E!?T,
+    context: Context,
+    comptime found: fn (Context) E!?T,
 ) E!?T {
     const start = std.Io.Timestamp.now(io, .awake);
     const rounds_max: u64 = @intCast(@divFloor(@max(timeout_ms, 0), 1) + 2);
@@ -123,9 +124,10 @@ test "workers bell: await_row returns the row after a ring, null after the timeo
     var bell = try Bell.open(io);
     defer bell.close(io);
     var box: Box = .{};
-    try testing.expectEqual(@as(?u32, null), try await_row(u32, error{}, io, &bell, 20, &box, Box.get));
+    const missing = try await_row(u32, error{}, *Box, io, &bell, 20, &box, Box.get);
+    try testing.expectEqual(@as(?u32, null), missing);
     const thread = try std.Thread.spawn(.{}, set_and_ring, .{ &box, bell.port() });
-    const got = try await_row(u32, error{}, io, &bell, 5000, &box, Box.get);
+    const got = try await_row(u32, error{}, *Box, io, &bell, 5000, &box, Box.get);
     thread.join();
     try testing.expectEqual(@as(?u32, 7), got);
 }

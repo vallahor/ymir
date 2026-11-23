@@ -62,7 +62,7 @@ pub fn parse_usage(line: []const u8) ?run_module.Usage {
 /// The other complete lines move to the front of `data`, then the last line that has no LF
 /// yet. `skip`: the first complete line is the end of a line too long to keep; it is dropped.
 /// Returns the length of the bytes kept.
-pub fn take_usage(data: []u8, skip: *bool, sink: anytype) usize {
+pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usize {
     const complete = if (std.mem.findScalarLast(u8, data, '\n')) |last| last + 1 else 0;
     var kept: usize = 0;
     var at: usize = 0;
@@ -148,7 +148,7 @@ test "workers wire: usage lines go to the sink in order; other lines and a parti
     var sink: Sink = .{};
     var skip = false;
     const data = buffer.written();
-    const kept = take_usage(data, &skip, &sink);
+    const kept = take_usage(*Sink, data, &skip, &sink);
     try testing.expectEqual(@as(u32, 2), sink.count);
     try testing.expectEqual(run_module.Usage{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 }, sink.calls[0]);
     try testing.expectEqual(run_module.Usage{ .input = 20, .cache_read = 4, .calls = 2 }, sink.calls[1]);
@@ -156,7 +156,7 @@ test "workers wire: usage lines go to the sink in order; other lines and a parti
     // The rest of a line too long to keep is dropped up to its LF.
     var rest = "ge\":{}}\nnext\n".*;
     skip = true;
-    try testing.expectEqualStrings("next\n", rest[0..take_usage(&rest, &skip, &sink)]);
+    try testing.expectEqualStrings("next\n", rest[0..take_usage(*Sink, &rest, &skip, &sink)]);
     try testing.expect(!skip);
     try testing.expectEqual(@as(u32, 2), sink.count);
 }

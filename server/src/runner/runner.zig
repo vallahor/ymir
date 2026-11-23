@@ -1137,7 +1137,9 @@ fn publish(
     turn: ?[]const u8,
     item_id: ?[]const u8,
     author: ?protocol.Author,
+    // TODO: Event payloads vary by type; derive the payload type from the event tag.
     data: anytype,
+    // TODO: Items vary by kind or are absent; use typed item envelopes.
     item: anytype,
 ) !i64 {
     var time_buffer: [24]u8 = undefined;
@@ -2220,7 +2222,12 @@ fn worker_updated(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     _ = try runner.publish(.@"worker.updated", null, null, null, note.data, null);
 }
 
-fn reply(runner: *Runner, id: codec.Raw, result: anytype) !void {
+fn reply(
+    runner: *Runner,
+    id: codec.Raw,
+    // TODO: Result types vary by RPC; derive the type from the method tag.
+    result: anytype,
+) !void {
     try event.write_result(runner.out, id, result);
     try runner.out.writeByte('\n');
 }

@@ -70,7 +70,9 @@ const codec = @import("../wire/codec.zig");
 const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
-const WorkerRun = @import("../workers/run.zig").Run;
+const worker_run_module = @import("../workers/run.zig");
+const WorkerRun = worker_run_module.Run;
+const WorkerAgent = worker_run_module.Agent;
 const Status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
@@ -174,7 +176,7 @@ fn has_worker_flag(args: []const []const u8) bool {
 }
 
 /// The policy role of a run's agent kind.
-fn role_of(agent: anytype) policy_layers.Role {
+fn role_of(agent: WorkerAgent) policy_layers.Role {
     return switch (agent) {
         .worker => .worker,
         .reviewer => .reviewer,
@@ -184,7 +186,7 @@ fn role_of(agent: anytype) policy_layers.Role {
 
 /// The coordination role of a run's agent kind: it decides which coordination tools the run
 /// may use.
-fn caller_role_of(agent: anytype) Coordinator.Role {
+fn caller_role_of(agent: WorkerAgent) Coordinator.Role {
     return switch (agent) {
         .worker => .worker,
         .reviewer => .reviewer,
@@ -240,7 +242,7 @@ fn open_asker_db(arena: std.mem.Allocator, root: []const u8) ?store.Db {
 }
 
 /// The focus role of a run's agent kind: a consultant answers one question and has none.
-fn focus_role_of(agent: anytype) Focus.Role {
+fn focus_role_of(agent: WorkerAgent) Focus.Role {
     return switch (agent) {
         .worker => .worker,
         .reviewer => .reviewer,

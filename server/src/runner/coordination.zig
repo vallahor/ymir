@@ -298,13 +298,68 @@ fn bad_args(arena: Allocator, helper: helpers_module.Helper, err: ArgsError) All
     return .{ .text = try arena.print("{t} refused: bad arguments ({t}); {s}", .{ helper, err, helpers_module.SPECS.get(helper).usage }), .failed = true };
 }
 
+const ForwardArgs = union(enum) {
+    consult: struct {
+        question: []const u8,
+        handoff: []const u8,
+        context: []const u8,
+        model: []const u8,
+    },
+    start: struct {
+        task: []const u8,
+        step: u32,
+        of: []const u8,
+        scout: ?std.json.Value,
+        scout_skip: []const u8,
+        name: []const u8,
+        model: []const u8,
+        worktree: bool,
+        lessons: []const u8,
+    },
+    plan_create: struct { title: []const u8, summary: []const u8, steps: []const StepOut },
+    plan_step: struct { step: u32, state: []const u8, brief: []const u8 },
+    plan_show: struct {},
+    close: struct { step: u32, checks: []const CheckOut },
+    review: struct { verdict: Verdict, text: []const u8, step: u32 },
+    query: struct { from: []const u8, limit: u32 },
+
+    fn name(args: ForwardArgs) Coordinator.Name {
+        return switch (args) {
+            .plan_create, .plan_step, .plan_show => .plan,
+            inline else => |_, tag| @field(Coordinator.Name, @tagName(tag)),
+        };
+    }
+};
+
 /// A call of the coordinator; its text joins its details, the helper's result table.
-fn forward(coordination: *Coordination, arena: Allocator, name: Coordinator.Name, args: anytype) Allocator.Error!catalog_module.Result {
-    return coordination.coordinator.call(arena, name, try std.json.Stringify.valueAlloc(arena, args, .{}));
+fn forward(
+    coordination: *Coordination,
+    arena: Allocator,
+    args: ForwardArgs,
+) Allocator.Error!catalog_module.Result {
+    const json = switch (args) {
+        inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
+    };
+    return coordination.coordinator.call(arena, args.name(), json);
 }
 
-fn with_text(arena: Allocator, result: catalog_module.Result, details: anytype) Allocator.Error!catalog_module.Result {
-    return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}) };
+const ForwardDetails = union(enum) {
+    started: struct { run: []const u8, text: []const u8 },
+    plan: struct { plan: i64, text: []const u8 },
+    text: struct { text: []const u8 },
+    closed: struct { plan: i64, ended: bool, text: []const u8 },
+    reviewed: struct { verdict: Verdict, text: []const u8 },
+};
+
+fn with_text(
+    arena: Allocator,
+    result: catalog_module.Result,
+    details: ForwardDetails,
+) Allocator.Error!catalog_module.Result {
+    const json = switch (details) {
+        inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
+    };
+    return .{ .text = result.text, .details_json = json };
 }
 
 const ConsultArgs = struct { question: ?[]const u8 = null, handoff: []const u8 = "", context: []const u8 = "", model: []const u8 = "" };
@@ -317,7 +372,12 @@ fn consult(coordination: *Coordination, arena: Allocator, args_json: []const u8,
     const before = coordination.coordinator.stop;
     coordination.coordinator.stop = stop;
     defer coordination.coordinator.stop = before;
-    return coordination.forward(arena, .consult, .{ .question = question, .handoff = args.handoff, .context = args.context, .model = args.model });
+    return coordination.forward(arena, .{ .consult = .{
+        .question = question,
+        .handoff = args.handoff,
+        .context = args.context,
+        .model = args.model,
+    } });
 }
 
 /// A reviewer's run reviews: it starts no workers (the policy's spawn rule of a reviewer).
@@ -345,10 +405,20 @@ fn start(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
     if (args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
         return .{ .text = "start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}", .failed = true };
     if (args.step != 0) coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
-    const result = try coordination.forward(arena, .start, .{ .task = task, .step = args.step, .of = args.of, .scout = args.scout, .scout_skip = args.scout_skip, .name = args.name, .model = args.model, .worktree = args.worktree, .lessons = args.lessons });
+    const result = try coordination.forward(arena, .{ .start = .{
+        .task = task,
+        .step = args.step,
+        .of = args.of,
+        .scout = args.scout,
+        .scout_skip = args.scout_skip,
+        .name = args.name,
+        .model = args.model,
+        .worktree = args.worktree,
+        .lessons = args.lessons,
+    } });
     if (result.failed) return result;
     const started = try read_details(Started, arena, result.details_json) orelse return result;
-    return with_text(arena, result, .{ .run = started.run, .text = result.text });
+    return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
 }
 
 const StepIn = struct { title: []const u8 = "", summary: []const u8 = "", accept: ?std.json.Value = null, needs: []const u32 = &.{}, task: []const u8 = "", name: []const u8 = "" };
@@ -379,21 +449,32 @@ fn plan(coordination: *Coordination, arena: Allocator, args_json: []const u8) Al
                 else => return .{ .text = "plan: each accept is a text: accept={\"it builds\", \"tests pass\"}", .failed = true },
             };
         }
-        const result = try coordination.forward(arena, .plan, .{ .title = title, .summary = args.summary, .steps = steps });
+        const result = try coordination.forward(arena, .{ .plan_create = .{
+            .title = title,
+            .summary = args.summary,
+            .steps = steps,
+        } });
         if (result.failed) return result;
-        return with_text(arena, result, .{ .plan = coordination.coordinator.caller.plan, .text = result.text });
+        return with_text(arena, result, .{ .plan = .{
+            .plan = coordination.coordinator.caller.plan,
+            .text = result.text,
+        } });
     }
     coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
     if (args.step != 0) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
             return .{ .text = try arena.print("plan: a step closes with close{{step={d}, checks={{{{n=1, pass=true}}}}}}, not state=\"done\".", .{args.step}), .failed = true };
-        const result = try coordination.forward(arena, .plan, .{ .step = args.step, .state = args.state, .brief = args.brief });
+        const result = try coordination.forward(arena, .{ .plan_step = .{
+            .step = args.step,
+            .state = args.state,
+            .brief = args.brief,
+        } });
         if (result.failed) return result;
-        return with_text(arena, result, .{ .text = result.text });
+        return with_text(arena, result, .{ .text = .{ .text = result.text } });
     }
-    const result = try coordination.forward(arena, .plan, struct {}{});
+    const result = try coordination.forward(arena, .{ .plan_show = .{} });
     if (result.failed) return result;
-    return with_text(arena, result, .{ .text = result.text });
+    return with_text(arena, result, .{ .text = .{ .text = result.text } });
 }
 
 const CheckIn = struct { n: u32 = 0, pass: bool = false, note: []const u8 = "", cmd: []const u8 = "", exit: ?i64 = null };
@@ -439,9 +520,16 @@ fn close(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
             else => {},
         };
     };
-    const result = try coordination.forward(arena, .close, .{ .step = n, .checks = checks.items });
+    const result = try coordination.forward(arena, .{ .close = .{
+        .step = n,
+        .checks = checks.items,
+    } });
     if (result.failed) return result;
-    return with_text(arena, result, .{ .plan = id, .ended = std.mem.endsWith(u8, result.text, "the plan ended"), .text = result.text });
+    return with_text(arena, result, .{ .closed = .{
+        .plan = id,
+        .ended = std.mem.endsWith(u8, result.text, "the plan ended"),
+        .text = result.text,
+    } });
 }
 
 /// The refusal that names the step's criteria: what checks= has to give.
@@ -465,13 +553,20 @@ fn review(coordination: *Coordination, arena: Allocator, args_json: []const u8) 
     const args = parse_args(ReviewArgs, arena, args_json) catch |err| return bad_args(arena, .review, err);
     const verdict = std.meta.stringToEnum(Verdict, args.verdict) orelse return .{ .text = "review: verdict is \"approve\" or \"changes\": review{verdict=\"approve\", text=\"...\", step=N}", .failed = true };
     coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
-    var result = try coordination.forward(arena, .review, .{ .verdict = verdict, .text = args.text, .step = args.step });
+    var result = try coordination.forward(arena, .{ .review = .{
+        .verdict = verdict,
+        .text = args.text,
+        .step = args.step,
+    } });
     if (result.failed) return result;
     switch (verdict) {
         .approve => result.text = try arena.print("{s}\nApprove records the verdict; it does not close the step: its owner closes it with close{{step={d}}}.", .{ result.text, args.step }),
         .changes => {},
     }
-    return with_text(arena, result, .{ .verdict = verdict, .text = result.text });
+    return with_text(arena, result, .{ .reviewed = .{
+        .verdict = verdict,
+        .text = result.text,
+    } });
 }
 
 const WAIT_DEFAULT_MS = helpers_module.WAIT_DEFAULT_MS;
@@ -546,7 +641,7 @@ fn query(coordination: *Coordination, arena: Allocator, args_json: []const u8) A
     inline for (.{ "where", "select", "order", "count", "group", "of" }) |name| {
         if (@field(args, name) != null) return .{ .text = "query: " ++ name ++ " is not built in this server yet; fields: from, limit", .failed = true };
     }
-    return coordination.forward(arena, .query, .{ .from = args.from, .limit = args.limit });
+    return coordination.forward(arena, .{ .query = .{ .from = args.from, .limit = args.limit } });
 }
 
 /// me(), parent(), children(), siblings(): the caller's run, its parent run (each a
