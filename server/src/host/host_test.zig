@@ -73,7 +73,7 @@ const LineIn = struct {
     }
 };
 
-/// Starts no process: the runner is the test's end of a socket pair, ready at once.
+/// Uses a socket pair for the runner wire. A child gate adds a real exit callback.
 const StubStarter = struct {
     runner_fd: std.atomic.Value(c.fd_t) = .init(-1),
     starts: std.atomic.Value(u32) = .init(0),
@@ -82,6 +82,7 @@ const StubStarter = struct {
     session_len: usize = 0,
 
     exit_status: ?host.Exit = null,
+    child_gate: ?c.fd_t = null,
 
     const vtable: host.Starter.VTable = .{ .start = start, .exit = exit };
 
@@ -96,10 +97,20 @@ const StubStarter = struct {
 
     fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
         const self: *StubStarter = @ptrCast(@alignCast(context));
-        var pair: [2]c.fd_t = undefined;
-        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
-        host.fd_module.set_nonblock(pair[0]) catch return null;
-        host.fd_module.set_cloexec(pair[0]) catch return null;
+        const pair = host.runners.socket_pair() orelse return null;
+        if (self.child_gate) |gate| {
+            request.child.start(request.gpa, request.loop, .{
+                .argv = &.{"/bin/cat"},
+                .env = &.{},
+                .cwd = request.root,
+                .stdio = .{ .in_out = gate },
+            }, request.token_base);
+            if (request.child.end != null) {
+                request.child.deinit();
+                host.fd_module.close_pair(pair);
+                return null;
+            }
+        }
         const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
             "{\"session\":\"s_1\",\"last_seq\":0}}\n";
         _ = c.write(pair[1], ready, ready.len);
@@ -108,7 +119,7 @@ const StubStarter = struct {
         self.session_len = length;
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
-        return .{ .fd = pair[0], .process = false };
+        return .{ .fd = pair[0], .process = self.child_gate != null };
     }
 };
 
@@ -137,21 +148,24 @@ test "host: the wire id is the app's wire id" {
 }
 
 test "host: handshake, forwarding, an ask, raw fan-out and runner exit through the socket" {
+    try handshake_and_exit(.stub);
+}
+
+test "host: the child exit callback sends one byte-equal notice to the subscriber" {
+    try handshake_and_exit(.child);
+}
+
+const ExitSource = enum { stub, child };
+
+fn handshake_and_exit(source: ExitSource) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
 
-    // A short root: a Unix socket path holds about 100 bytes.
-    var random: [4]u8 = undefined;
-    io.random(&random);
-    var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(
-        &base_buffer,
-        "/tmp/yh_{x:0>8}",
-        .{std.mem.readInt(u32, &random, .little)},
-    );
-    try std.Io.Dir.cwd().createDirPath(io, base);
-    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
+    const base = try @import("safe_root").create_host_root(gpa, io);
+    defer gpa.free(base);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err|
+        std.log.warn("cannot remove host test folder: {t}", .{err});
     const root = try paths.real_path(gpa, io, base);
     defer gpa.free(root);
     const listen_dir = try paths.join(gpa, .native, &.{ root, "l" });
@@ -169,15 +183,24 @@ test "host: handshake, forwarding, an ask, raw fan-out and runner exit through t
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
 
-    var stub: StubStarter = .{ .exit_status = .{ .code = 7, .signal = 0 } };
+    const gate = if (source == .child)
+        host.runners.socket_pair() orelse return error.NoSocketPair
+    else
+        null;
+    defer if (gate) |pair| host.fd_module.close_pair(pair);
+    var stub: StubStarter = .{
+        .exit_status = if (source == .stub) .{ .code = 7, .signal = 0 } else null,
+        .child_gate = if (gate) |pair| pair[1] else null,
+    };
     var ready: Ready = .{};
     var system_clock: SystemClock = .init(io);
+    var fake_clock: @import("../clock.zig").FakeClock = .{ .wall = 1000 };
     var code: u8 = 99;
     const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
         .listen_dir = listen_dir,
         .projects = &.{.{ .id = &resolved.id, .root = root }},
         .starter = stub.starter(),
-        .clock = system_clock.clock(),
+        .clock = if (source == .child) fake_clock.clock() else system_clock.clock(),
         .build = "test",
         .ready = Ready.on_ready,
         .ready_context = &ready,
@@ -381,13 +404,31 @@ test "host: handshake, forwarding, an ask, raw fan-out and runner exit through t
             "\"the session runner exited\",\"data\":{\"kind\":\"internal\"}}}",
         try client.expect("\"id\":90,"),
     );
+    // The failed request proves the host saw the socket close while the child was live.
+    if (gate) |pair| try testing.expectEqual(0, c.shutdown(pair[0], c.SHUT.WR));
     const status = try client.expect("\"type\":\"status.updated\"");
-    const data_at = std.mem.find(u8, status, "\"data\":") orelse return error.NoStatusData;
-    try testing.expectEqualStrings(
-        "\"data\":{\"busy\":false,\"status_line\":\"the session runner exited\"," ++
-            "\"x-ymir/exit\":{\"code\":7,\"signal\":0}}}}",
-        status[data_at..],
-    );
+    const notice = "\"data\":{\"busy\":false,\"status_line\":\"the session runner exited\",";
+    switch (source) {
+        .stub => {
+            const at = std.mem.find(u8, status, "\"data\":") orelse return error.NoStatusData;
+            try testing.expectEqualStrings(
+                notice ++ "\"x-ymir/exit\":{\"code\":7,\"signal\":0}}}}",
+                status[at..],
+            );
+        },
+        .child => {
+            try testing.expectEqualStrings(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\"," ++
+                    "\"type\":\"status.updated\",\"at\":\"1970-01-01T00:00:01.000Z\"," ++
+                    notice ++ "\"x-ymir/exit\":{\"code\":0,\"signal\":0}}}}",
+                status,
+            );
+            try testing.expectEqual(client.len, client.start);
+            var poll_fd = [1]c.pollfd{.{ .fd = client.fd, .events = c.POLL.IN, .revents = 0 }};
+            // Wait past the exit fallback timer. It must not send the notice again.
+            try testing.expectEqual(0, c.poll(&poll_fd, 1, 250));
+        },
+    }
 
     host.request_stop();
     thread.join();
