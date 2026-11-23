@@ -22,6 +22,9 @@ pub fn build(b: *std.Build) void {
     // `zig build` and `check` do not build them. The exe and check module get the same names
     // with empty paths, so the test code type checks.
     const fixture_options = b.addOptions();
+    const timing_help = "Print memory fixture timings";
+    const memory_timing = b.option(bool, "memory_timing", timing_help) orelse false;
+    options.addOption(bool, "memory_timing", memory_timing);
     const no_fixture_options = b.addOptions();
     for (FIXTURE_NAMES) |name| no_fixture_options.addOption([]const u8, name, "");
     // The fake language server the lsp client tests start (server/src/lsp/lsp_test.zig).

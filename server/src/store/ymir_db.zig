@@ -1108,25 +1108,30 @@ test "ymir db: memory fixture measurement: 20 bounded previews over 2001 rows" {
         .answer = giant,
     }, "s");
     try db.commit();
-    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const measure = @import("build_options").memory_timing;
+    const start = if (measure) std.Io.Timestamp.now(testing.io, .awake);
     const found = try memory_find(db, arena, "/bench", "", 20);
-    const elapsed = start.untilNow(testing.io, .awake);
+    const elapsed = if (measure) start.untilNow(testing.io, .awake);
     var bytes: usize = 0;
     for (found.entries) |entry| bytes += entry.question.len + entry.answer.len;
     try testing.expectEqual(@as(usize, 20), found.entries.len);
     try testing.expect(bytes < 20480);
-    const legacy_start = std.Io.Timestamp.now(testing.io, .awake);
+    const legacy_start = if (measure) std.Io.Timestamp.now(testing.io, .awake);
     const legacy = try ask_log_find(db, arena, "/bench", "", 20);
-    const legacy_elapsed = legacy_start.untilNow(testing.io, .awake);
+    const legacy_elapsed = if (measure) legacy_start.untilNow(testing.io, .awake);
     var legacy_bytes: usize = 0;
     for (legacy) |entry| legacy_bytes += entry.question.len + entry.answer.len;
-    std.debug.print(
-        "MEMORY_FIXTURE rows=2001 scanned={d} returned={d} " ++
-            "preview_payload_bytes={d} latency_us={d} giant_bytes={d}\n",
-        .{ found.scanned, found.entries.len, bytes, elapsed.toMicroseconds(), giant.len },
-    );
-    std.debug.print(
-        "LEGACY_FIXTURE returned={d} payload_bytes={d} latency_us={d}\n",
-        .{ legacy.len, legacy_bytes, legacy_elapsed.toMicroseconds() },
-    );
+    try testing.expectEqual(@as(usize, 20), legacy.len);
+    try testing.expect(legacy_bytes >= giant.len);
+    if (measure) {
+        std.debug.print(
+            "MEMORY_FIXTURE rows=2001 scanned={d} returned={d} " ++
+                "preview_payload_bytes={d} latency_us={d} giant_bytes={d}\n",
+            .{ found.scanned, found.entries.len, bytes, elapsed.toMicroseconds(), giant.len },
+        );
+        std.debug.print(
+            "LEGACY_FIXTURE returned={d} payload_bytes={d} latency_us={d}\n",
+            .{ legacy.len, legacy_bytes, legacy_elapsed.toMicroseconds() },
+        );
+    }
 }

@@ -610,22 +610,21 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             else => |refusal| std.log.warn("plugins: no plugin loads: {s}", .{try plugin.host.describe(scratch.allocator(), refusal, refused)}),
         };
     }
-    // ymir.db's model_price prices a call whose provider reports no cost; with no file the
-    // cost of such a call stays unknown.
-    var price_refusal: store.Refusal = .{};
-    var price_db: ?store.Db = ymir_db.open(
+    // Without global state, prices are unknown and prefix pins stay in memory.
+    var global_refusal: store.Refusal = .{};
+    var global_db: ?store.Db = ymir_db.open(
         io,
         gpa,
         os,
         &layout,
-        &price_refusal,
-    ) catch |err| no_prices: {
-        std.log.warn("prices: ymir.db did not open: {t}", .{err});
-        break :no_prices null;
+        &global_refusal,
+    ) catch |err| no_global: {
+        std.log.warn("runner: ymir.db did not open: {t}", .{err});
+        break :no_global null;
     };
-    defer if (price_db) |*db| db.close();
+    defer if (global_db) |*db| db.close();
     var db_pricer: prices.DbPricer = undefined;
-    if (price_db) |db| db_pricer = .{ .db = db, .gpa = gpa };
+    if (global_db) |db| db_pricer = .{ .db = db, .gpa = gpa };
     var date_buffer: [24]u8 = undefined;
     const section_on = policy_section.enabled(init.environ_map.get("YMIR_POLICY_SECTION"));
     gate.guide_on = section_on;
@@ -656,7 +655,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         },
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
-        .pricer = if (price_db != null) db_pricer.pricer() else .none,
+        .pricer = if (global_db != null) db_pricer.pricer() else .none,
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
@@ -803,8 +802,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
             .outcome = outcome,
         });
     }
-    var pin_kv: PinKv = .{ .db = runner.writer.db };
-    models.set_pins(pin_kv.store());
+    var pin_kv: PinKv = undefined;
+    if (global_db) |db| {
+        pin_kv = .{ .db = db, .clock = system_clock.clock() };
+        models.set_pins(pin_kv.store());
+    }
     // The native agent reads its history from session.db at its first prompt. The table is
     // made here, on first use: without it no row is kept, and an oracle has no capture.
     {
@@ -2165,9 +2167,10 @@ const ClaudeSession = struct {
     }
 };
 
-/// The pin record in the session database's kv table.
+/// The per-session prefix pin lives in the global ymir.db, keyed by session id.
 const PinKv = struct {
     db: sqlite.Db,
+    clock: Clock,
 
     fn store(kv: *PinKv) native_module.PinStore {
         return .{ .context = kv, .get_fn = get, .put_fn = put };
@@ -2176,26 +2179,15 @@ const PinKv = struct {
     /// Null: no record. A failed read is a miss too: the next request is a cold prefix.
     fn get(context: ?*anyopaque, gpa: std.mem.Allocator, key: []const u8) ?[]u8 {
         const kv: *PinKv = @ptrCast(@alignCast(context.?));
-        var statement = kv.db.prepare("SELECT value FROM kv WHERE key = ?") catch return null;
-        defer statement.finalize();
-        statement.bind_text(1, key) catch return null;
-        const row = statement.step() catch return null;
-        if (!row) return null;
-        return gpa.dupe(u8, statement.column_text(0)) catch null;
+        return ymir_db.kv_get(kv.db, gpa, key) catch null;
     }
 
     /// Best effort: a lost record costs one cold prefix in the next process.
     fn put(context: ?*anyopaque, key: []const u8, value: []const u8) void {
         const kv: *PinKv = @ptrCast(@alignCast(context.?));
-        kv.write(key, value) catch |err| std.log.warn("runner: the pin record was not stored: {t}", .{err});
-    }
-
-    fn write(kv: *PinKv, key: []const u8, value: []const u8) sqlite.Error!void {
-        var statement = try kv.db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value");
-        defer statement.finalize();
-        try statement.bind_text(1, key);
-        try statement.bind_text(2, value);
-        _ = try statement.step();
+        ymir_db.kv_put(kv.db, key, value, kv.clock.wall_ms()) catch |err| {
+            std.log.warn("runner: the pin record was not stored: {t}", .{err});
+        };
     }
 };
 
@@ -3601,6 +3593,14 @@ test "runner process: done{} in a worker's codemode call checks the result as re
 }
 
 test "runner process: the runner reads and writes the client ymir.db at version 4" {
+    try test_client_turn(false);
+}
+
+test "runner process: a failed prefix pin write reports the error and does not stop the turn" {
+    try test_client_turn(true);
+}
+
+fn test_client_turn(refuse_pin: bool) !void {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -3628,6 +3628,10 @@ test "runner process: the runner reads and writes the client ymir.db at version 
         defer project.close();
         var client = try store.open(.ymir, path, .read_write, &refusal);
         defer client.close();
+        if (refuse_pin) try client.exec(
+            "CREATE TRIGGER refuse_pin BEFORE INSERT ON kv WHEN NEW.key = 'prefix_pin:s_colour' " ++
+                "BEGIN SELECT RAISE(ABORT, 'refused test pin'); END",
+        );
         try client.exec(
             "INSERT INTO ask_log VALUES (1, '', 's_seed', 'colour', 'Colour?', 'cobalt')",
         );
@@ -3657,6 +3661,8 @@ test "runner process: the runner reads and writes the client ymir.db at version 
     try env.put("YMIR_MODEL", "fake/m");
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
     try env.put("YMIR_TRUST_ROOTS", root);
+    const diagnostics = try tmp.dir.createFile(io, "runner.stderr", .{});
+    defer diagnostics.close(io);
     var child = try std.process.spawn(io, .{
         .argv = &.{
             try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
@@ -3670,7 +3676,7 @@ test "runner process: the runner reads and writes the client ymir.db at version 
         .cwd = .{ .path = root },
         .stdin = .pipe,
         .stdout = .pipe,
-        .stderr = .inherit,
+        .stderr = .{ .file = diagnostics },
     });
     defer child.kill(io);
     try child.stdin.?.writeStreamingAll(
@@ -3734,6 +3740,31 @@ test "runner process: the runner reads and writes the client ymir.db at version 
     var client = try sqlite.Db.open(path, .read_only);
     defer client.close();
     try testing.expectEqual(4, try client.user_version());
+    const log_text = try tmp.dir.readFileAlloc(io, "runner.stderr", arena, .limited(64 * 1024));
+    var clock: SystemClock = .init(io);
+    var kv: PinKv = .{ .db = client, .clock = clock.clock() };
+    const pins = kv.store();
+    const record = pins.get_fn.?(pins.context, arena, "prefix_pin:s_colour");
+    var lines = std.mem.tokenizeAny(u8, log_text, "\r\n");
+    var reported: usize = 0;
+    while (lines.next()) |line| {
+        // The optional search library is not installed beside the test binary.
+        if (std.mem.startsWith(u8, line, "debug: fff: ")) continue;
+        try testing.expectEqualStrings(
+            "warning: runner: the pin record was not stored: Constraint",
+            line,
+        );
+        reported += 1;
+    }
+    try testing.expectEqual(@intFromBool(refuse_pin), reported);
+    if (refuse_pin) {
+        try testing.expect(record == null);
+    } else {
+        var pin = (try prompt.Pin.of_record(gpa, record orelse return error.NoPin)) orelse
+            return error.InvalidPin;
+        defer pin.deinit();
+        try testing.expectEqualStrings("m", pin.model);
+    }
     var row = try client.prepare(
         "SELECT answer FROM ask_log WHERE key = 'colour' ORDER BY at DESC LIMIT 1",
     );
