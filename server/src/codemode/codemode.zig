@@ -881,6 +881,7 @@ pub fn stream_run(
             .trace = trace_of(options),
             .clock = .start(options),
             .revert = .{ .gpa = gpa, .files = options.files },
+            .streamed = true,
         },
         .hold = hold,
         .names = names,
@@ -995,10 +996,9 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try arena.print("{s}\nhint: {s}", .{ body, hint });
-    } else if (s.end.end == .failed and parsed) {
+    } else if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
-    runner.streamed = true;
     return report(runner, try gate_end(runner, s.end.end), source);
 }
 
@@ -1423,7 +1423,8 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         // After an outcome stop only the statements that hold always=true run.
         const stmts = runner.statements;
         if (k >= stmts.len or !stmts[k].always) {
-            if (!always_after(stmts, k)) {
+            // A later batch can still contain cleanup; keep accepting the source.
+            if (!runner.streamed and !always_after(stmts, k)) {
                 ev.unsupported = true;
                 return eval.throw(ev, runner.gate_err);
             }

@@ -1352,7 +1352,11 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         ) Catalog.StartError!Catalog.CallId {
             return error.UnknownTool;
         }
-        fn wait(_: *anyopaque, _: Catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!Catalog.Result {
+        fn wait(
+            _: *anyopaque,
+            _: Catalog.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!Catalog.Result {
             unreachable; // No call started.
         }
     };
@@ -1401,6 +1405,7 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         defer out.deinit();
         try h.native.agent().prompt("find the bug");
         try pull(&h.native, &out, null);
+        errdefer std.debug.print("codemode mode {t}:\n{s}", .{ mode, out.written() });
         try testing.expect(h.native.rewind.mark == .none);
         try testing.expect(h.native.rewind.rewound);
         try testing.expect(std.mem.find(u8, out.written(), "Rewound 4 messages") != null);

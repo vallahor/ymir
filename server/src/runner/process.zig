@@ -4184,7 +4184,7 @@ test "runner process: consult first input carries handoff and only full restores
     };
 
     for ([_]bool{ false, true }) |full| {
-        const run: WorkerRun = .{
+        const consultant: WorkerRun = .{
             .id = if (full) "yw_full" else "yw_handoff",
             .agent = .consultant,
             .task = if (full)
@@ -4198,7 +4198,7 @@ test "runner process: consult first input carries handoff and only full restores
             .descriptor = &descriptor,
             .credential = .{ .secret = "test" },
             .model = "m",
-            .session = run.id,
+            .session = consultant.id,
             .parts = .{ .cwd = root, .date = "2026-11-23" },
             .keepwarm = false,
             .transport = .{ .retry_max = 0 },
@@ -4208,7 +4208,7 @@ test "runner process: consult first input carries handoff and only full restores
         var discard: std.Io.Writer.Discarding = .init(&discarded);
         var runner = try Runner.open(gpa, io, &discard.writer, .{
             .root = root,
-            .session = run.id,
+            .session = consultant.id,
             .launch_folder = root,
             .settings_files = .{},
             .agent = native.agent(),
@@ -4224,15 +4224,16 @@ test "runner process: consult first input carries handoff and only full restores
         // This scope tests the task/history handoff, not workspace evidence or tools.
         var tool: AgentTool = .{ .gpa = gpa, .io = io, .catalog = undefined, .notes = false };
         defer tool.deinit();
-        const input = try worker_start_prompt(arena, root, run, &tool);
-        try testing.expectEqualStrings(run.task, input);
+        const input = try worker_start_prompt(arena, root, consultant, &tool);
+        try testing.expectEqualStrings(consultant.task, input);
         var loop = try Loop.init(gpa, io, clock.clock(), .{});
         defer loop.deinit();
         native.wake = .{ .context = &loop, .function = wake_loop };
         defer native.halt();
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        try testing.expectEqual(@as(u8, 0), try worker_turn(gpa, &runner, &loop, run.id, input, &out.writer));
+        const exit_code = try worker_turn(gpa, &runner, &loop, consultant.id, input, &out.writer);
+        try testing.expectEqual(@as(u8, 0), exit_code);
         const end = worker_wire.find_end(arena, out.written()) orelse return error.NoWorkerEnd;
         try testing.expectEqual(worker_wire.Status.completed, end.status);
         try testing.expectEqualStrings(if (full) "full answer" else "handoff answer", end.text);
@@ -4241,8 +4242,11 @@ test "runner process: consult first input carries handoff and only full restores
     try testing.expectEqual(@as(usize, 2), provider.bodies.items.len);
     for (provider.bodies.items, 0..) |body, index| {
         const full = index == 1;
-        const prompt_index = std.mem.find(u8, body, "Question:\\nWhich bell?\\n\\nHandoff from the caller:\\nCheck the runner.") orelse
-            return error.NoConsultInput;
+        const prompt_index = std.mem.find(
+            u8,
+            body,
+            "Question:\\nWhich bell?\\n\\nHandoff from the caller:\\nCheck the runner.",
+        ) orelse return error.NoConsultInput;
         try testing.expectEqual(full, std.mem.find(u8, body, "Your context above") != null);
         try testing.expect(std.mem.find(u8, body, "unpaired_consult_call") == null);
         const prior = std.mem.find(u8, body, "prior caller question");
@@ -4449,6 +4453,8 @@ const CoordinationRig = struct {
                     try io.sleep(.fromMilliseconds(1), .awake);
                 },
                 .tool_end => |end| {
+                    // Only count the script results, not its nested tool results.
+                    if (std.mem.findScalar(u8, end.call_id, '/') != null) continue;
                     if (ended == output.len) return error.UnexpectedToolEnd;
                     output[ended] = .{
                         .text = try arena.dupe(u8, end.output),

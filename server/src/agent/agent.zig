@@ -2032,7 +2032,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
-        slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
+        slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
     }
     try native.push_tool_end(slot);
