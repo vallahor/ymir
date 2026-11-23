@@ -556,23 +556,37 @@ test "tui app: an approval card opens and y answers it; the gear opens settings"
     try run.wait_for("File search backend");
     try run.write("\r");
     try run.wait_for("Where grep and find look for files first");
-    // The row's control is a segmented control on its title line: a click on "rg" writes it.
+    // The row's control is a segmented box on its description line: a click on "rg" writes it.
     const shown_row = try run.screen.terminal.plainString(testing.allocator);
     defer testing.allocator.free(shown_row);
-    const cell = cell_after(shown_row, "File search backend", "fff", "rg") orelse
+    const cell = cell_after(shown_row, "files first:", "│fff", "rg") orelse
         return error.TextNotSeen;
+    const close = cell_after(shown_row, "Settings ›", "Restore defaults", "Close") orelse
+        return error.TextNotSeen;
+    // Each click is followed by reads of the screen: a TUI with a full terminal takes no input.
     var click_buffer: [64]u8 = undefined;
     try run.write(try std.mem.print(&click_buffer, "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m", .{
         cell.column, cell.row, cell.column, cell.row,
     }));
-    try run.wait_for("search: rg for this session");
+    // The host's value is the proof of the write.
     const arena = run.arena_state.allocator();
-    const read = try run.client.call(arena, .@"settings/read", .{
-        .session = run.session,
-        .keys = &.{"search"},
-    });
-    try testing.expectEqual(1, read.settings.len);
-    try testing.expectEqualStrings("rg", read.settings[0].value.string);
+    const written = for (0..POLLS_MAX) |_| {
+        run.screen.pump(run.pty.master, &run.stream);
+        const read = try run.client.call(arena, .@"settings/read", .{
+            .session = run.session,
+            .keys = &.{"search"},
+        });
+        try testing.expectEqual(1, read.settings.len);
+        const value = read.settings[0].value;
+        if (value == .string and std.mem.eql(u8, value.string, "rg")) break true;
+        try testing.io.sleep(.fromMilliseconds(POLL_MS), .awake);
+    } else false;
+    try testing.expect(written);
+    try run.write(try std.mem.print(&click_buffer, "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m", .{
+        close.column, close.row, close.column, close.row,
+    }));
+    // The write notice is the composer's: it shows when Close gives the workspace back.
+    try run.wait_for("search: rg for this session");
     try run.quit();
 }
 
