@@ -2,7 +2,7 @@
 //! The host's bell (a UDP socket on 127.0.0.1) is a loop source: a ring makes the host read
 //! the request rows and the mail of every open project at once. A slice timer reads them
 //! too, so a lost ring costs at most `bell.SLICE_MS`. Worktree preparation, cleanup checks,
-//! the head reads of held risk reviews and the session rows backfill run on the host's pool,
+//! the head reads of held risk reviews run on the host's pool,
 //! off the request path; their end comes back through the pool's signal.
 
 const std = @import("std");
@@ -101,7 +101,6 @@ pub const Project = struct {
     prep: Prep = undefined,
     cleaner: cleanup_module.Cleaner = undefined,
     heads: risk_review.HeadReads = undefined,
-    backfill: host.session_index.BackfillJob = .{},
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
@@ -204,11 +203,6 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .cleaner = cleaner,
         .heads = heads,
     };
-    // The sessions of older servers get their rows for project/sessions, off the loop.
-    const backfill_token = host.token(.session_backfill, index, 0, 0);
-    if (!project.backfill.begin(h.gpa, h.io, .of_pool(h.pool), root, backfill_token)) {
-        std.log.warn("workers: the session rows backfill did not start", .{});
-    }
     open_plugins(h, project, root);
     project.scheduler = .init(h.gpa, db, h.config.clock, .{
         .runners = .{ .context = project, .vtable = &RUNNERS },
@@ -417,29 +411,13 @@ pub fn head_read(h: *Host, index: u32, token: host.Token) void {
     start_pending(h);
 }
 
-/// The session rows backfill of project `index` came back from the pool.
-pub fn backfilled(h: *Host, index: u32) void {
-    if (index >= h.workers.len) return;
-    const project = &h.workers[index];
-    if (!project.open or project.backfill.state != .running) return;
-    project.backfill.finish();
-}
-
-/// The host stops: each running backfill ends before its next folder.
-pub fn backfill_stop(h: *Host) void {
-    for (h.workers) |*project| {
-        if (project.open) project.backfill.stop.store(true, .release);
-    }
-}
-
-/// Answers whether a preparation, cleanup, head read or backfill job still runs on the pool.
+/// Answers whether a preparation, cleanup or head read job still runs on the pool.
 pub fn any_preparing(h: *const Host) bool {
     for (h.workers) |*project| {
         if (!project.open) continue;
         for (project.prep.jobs) |job| if (job.used) return true;
         if (project.cleaner.busy()) return true;
         if (project.heads.busy()) return true;
-        if (project.backfill.state == .running) return true;
     }
     return false;
 }
@@ -640,28 +618,72 @@ fn find_run(h: *Host, id: []const u8) ?Found {
 /// workers/list {session}: every run whose tree has `session` at its root, in start order.
 pub fn serve_list(h: *Host, ref: host.Ref, id: []const u8, session: []const u8) void {
     const arena = h.arena.allocator();
-    var list: std.ArrayList(protocol.WorkerInfo) = .empty;
-    if (project_of_session(h, session)) |index| {
-        if (open(h, index, false)) {
-            const actor = &h.workers[index].scheduler.actor;
-            for (actor.entries.items, 0..) |*entry, i| {
-                if (!std.mem.eql(u8, actor.session_of(@intCast(i)), session)) continue;
-                const run = &entry.run;
-                list.append(arena, .{
-                    .session = run.id,
-                    .state = @tagName(run.state),
-                    .plan = if (run.plan > 0) run.plan else null,
-                    .step = if (run.step > 0) run.step else null,
-                    .model = run.model,
-                    .usage = usage_of(run.usage()),
-                }) catch return host.reply_error(h, ref, id, .internal, "out of memory");
-            }
+    const list = if (project_of_session(h, session)) |index|
+        read_workers(h, arena, index, session) catch |err| {
+            std.log.warn("workers: the worker list was not read: {t}", .{err});
+            return host.reply_error(h, ref, id, .internal, "the worker list was not read");
         }
-    }
+    else
+        &.{};
     var out: std.Io.Writer.Allocating = .init(arena);
-    codec.encode(&out.writer, protocol.WorkersListResult{ .workers = list.items }) catch
+    codec.encode(&out.writer, protocol.WorkersListResult{ .workers = list }) catch
         return host.reply_error(h, ref, id, .internal, "out of memory");
     host.reply_raw(h, ref, id, .result, out.written());
+}
+
+const ReadWorkersError = paths.Error || store.OpenError || db_module.Error;
+
+/// A list needs only the persisted summary, not a run that the scheduler can restart.
+fn read_workers(
+    h: *Host,
+    arena: std.mem.Allocator,
+    index: u32,
+    session: []const u8,
+) ReadWorkersError![]const protocol.WorkerInfo {
+    const root = h.projects.items[index].root;
+    const file = try paths.project_file(arena, .native, root, .project_db);
+    const path = try arena.dupeSentinel(u8, file, 0);
+    var refusal: store.Refusal = .{};
+    var db = store.open(.project, path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return &.{},
+        else => |other| return other,
+    };
+    defer db.close();
+    var statement = try db.prepare(
+        \\SELECT id, state, json_extract(data, '$.plan'), json_extract(data, '$.step'),
+        \\ json_extract(data, '$.model'), json_extract(data, '$.input'),
+        \\ json_extract(data, '$.output'), json_extract(data, '$.cache_read'),
+        \\ json_extract(data, '$.cache_write'), json_extract(data, '$.cost'),
+        \\ json_extract(data, '$.calls') FROM run
+        \\ WHERE supervisor IN (?1, 'sup:' || ?1) AND json_valid(data)
+        \\ ORDER BY created, id LIMIT ?2
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, session);
+    try statement.bind_int(2, db_module.ROWS_MAX);
+    var rows: std.ArrayList(protocol.WorkerInfo) = .empty;
+    while (try statement.step()) {
+        const state = std.meta.stringToEnum(run_module.State, statement.column_text(1)) orelse
+            continue;
+        const plan = statement.column_int(2);
+        const step = statement.column_int(3);
+        try rows.append(arena, .{
+            .session = try arena.dupe(u8, statement.column_text(0)),
+            .state = @tagName(state),
+            .plan = if (plan > 0) plan else null,
+            .step = if (step > 0) step else null,
+            .model = try arena.dupe(u8, statement.column_text(4)),
+            .usage = usage_of(.{
+                .input = statement.column_int(5),
+                .output = statement.column_int(6),
+                .cache_read = statement.column_int(7),
+                .cache_write = statement.column_int(8),
+                .cost = statement.column_float(9),
+                .calls = std.math.cast(u32, statement.column_int(10)) orelse 0,
+            }),
+        });
+    }
+    return rows.items;
 }
 
 /// workers/cancel, pause, resume or discard {session}: `session` is the worker's own session

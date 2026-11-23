@@ -40,6 +40,7 @@ pub const work = @import("work.zig");
 pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
+const plans = @import("plans.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -108,8 +109,6 @@ pub const Kind = enum(u5) {
     worker_clean,
     /// A git head read of a held risk review; the slot is the project, the part the read.
     worker_head,
-    /// The session rows backfill of a project; the slot is the project.
-    session_backfill,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -490,7 +489,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         if (entry.state == .live) runners.gone(&h, @intCast(slot), "the host stopped", false);
     }
     work.cancel_all(&h);
-    workers.backfill_stop(&h);
     const deadline = loop.now_ns() +| CLOSE_DEADLINE_NS;
     var rounds: u32 = 0;
     while (runners.any_process(&h) and rounds < 10_000) : (rounds += 1) {
@@ -987,6 +985,7 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
     }
     if (index == .@"session/create") return create_session(h, ref, id, params, known);
     if (index == .@"project/sessions") return session_index.serve(h, ref, id, params, known);
+    if (index == .@"plan/read") return plans.serve(h, ref, id, params, known);
     const session = string_member(h, params, "session") orelse {
         reply_error(h, ref, id, .method_not_found, method);
         return;
@@ -1302,6 +1301,14 @@ fn register_root(h: *Host, root: []const u8) ?u32 {
     if (h.projects.items.len >= PROJECTS_MAX) return null;
     add_project(h, &resolved.id, resolved.root) catch return null;
     return @intCast(h.projects.items.len - 1);
+}
+
+/// The index of a registered project, by the id the host reports at initialize.
+pub fn project_of_id(h: *const Host, id: []const u8) ?u32 {
+    for (h.projects.items, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.id, id)) return @intCast(index);
+    }
+    return null;
 }
 
 pub fn valid_session_id(id: []const u8) bool {
