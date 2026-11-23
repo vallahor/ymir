@@ -24,12 +24,13 @@ const TextRole = ymui.metrics.TextRole;
 pub const Face = enum(u8) {
     sans,
     sans_bold,
+    sans_medium,
     mono,
 
     /// The proportional faces kern their pairs; the code face is monospace.
     pub fn kerns(face: Face) bool {
         return switch (face) {
-            .sans, .sans_bold => true,
+            .sans, .sans_medium, .sans_bold => true,
             .mono => false,
         };
     }
@@ -44,6 +45,7 @@ pub const RoleFont = struct {
 /// The font of each text role. A theme can give its own table (`Fonts.roles`).
 pub const ROLES_DEFAULT: std.EnumArray(TextRole, RoleFont) = .init(.{
     .ui = .{ .face = .sans, .size = 14 },
+    .medium = .{ .face = .sans_medium, .size = 14 },
     .mono = .{ .face = .mono, .size = 13 },
     .small = .{ .face = .sans, .size = 12 },
     .bold = .{ .face = .sans_bold, .size = 14 },
@@ -223,6 +225,7 @@ pub const Fonts = struct {
         const role: TextRole = switch (face) {
             .sans => .ui,
             .sans_bold => .bold,
+            .sans_medium => .medium,
             .mono => .mono,
         };
         if (system.available) if (fonts.native) |set| {
@@ -312,13 +315,14 @@ fn native_kind(face: Face) u32 {
         .sans => 1,
         .sans_bold => 2,
         .mono => 3,
+        .sans_medium => 4,
     };
 }
 
 fn face_data(face: Face) []const u8 {
     return switch (face) {
         .sans => fonts_data.sans,
-        .sans_bold => fonts_data.sans_bold,
+        .sans_bold, .sans_medium => fonts_data.sans_bold,
         .mono => fonts_data.mono,
     };
 }

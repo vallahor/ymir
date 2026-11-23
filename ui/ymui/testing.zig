@@ -237,7 +237,7 @@ pub const Testing = struct {
             .cell => .{ .width = count, .height = 1 },
             .pixel => {
                 const advance: f32 = switch (role) {
-                    .ui, .mono, .bold => 8,
+                    .ui, .medium, .mono, .bold => 8,
                     .small => 7,
                     .h1 => 12,
                     .h2 => 10,
