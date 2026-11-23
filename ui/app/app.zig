@@ -837,10 +837,10 @@ pub const App = struct {
         return intent;
     }
 
-    /// A turn of the open session runs.
+    /// The open session runs a turn or compacts its context.
     pub fn turn_running(app: *const App) bool {
         if (app.current() == null) return false;
-        return app.timeline.turn_status == .running;
+        return app.timeline.busy();
     }
 
     /// The sidebar shows in a frame of `frame_metrics`.
