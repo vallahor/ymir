@@ -249,15 +249,8 @@ const Job = struct {
 fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.ArrayList(u8), state: *report.State, outcome: *Outcome) Failure!void {
     var storage: [UNITS_AT_ONCE]Job = @splat(.{});
     const jobs = storage[0..batch.units.len];
-    defer for (jobs) |*job| {
-        if (job.future) |*future| if (future.any_future != null) {
-            // A started process must settle before its arena goes away, even on an error.
-            _ = future.await(check.io) catch |err| switch (err) {
-                error.OutOfMemory => {},
-            };
-        };
-        job.memory.deinit();
-    };
+    defer for (jobs) |*job| job.memory.deinit();
+    // Finish fallible admission before a checker can start and write files.
     for (batch.units, jobs) |unit, *job| {
         const checker = &batch.checkers[unit.checker];
         job.argv = try config.fill(arena, checker.run, unit.files.items, unit.dir, unit.root);
@@ -278,9 +271,30 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             outcome.* = .failed;
             continue;
         }
+    }
+    for (batch.units, jobs) |unit, *job| {
+        if (job.argv.len == 0 or job.refusal != null) continue;
+        if (batch.stop.load(.acquire)) {
+            outcome.* = .cancelled;
+            job.refusal = "not started: an earlier check was interrupted";
+            continue;
+        }
+        if (remaining(check.io, batch.began) == 0) {
+            if (outcome.* != .cancelled) outcome.* = .timeout;
+            job.refusal = "not started: an earlier check timed out";
+            continue;
+        }
         const args = .{ check, job.memory.allocator(), job.argv, unit.root, batch.began, batch.stop };
         job.future = check.io.concurrent(timed_exec, args) catch check.io.async(timed_exec, args);
     }
+    errdefer for (jobs) |*job| {
+        // Reap the jobs whose results we have not taken before their arenas go away.
+        if (job.future) |*future| {
+            _ = future.await(check.io) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
+        }
+    };
     for (batch.units, jobs) |unit, *job| {
         if (job.refusal) |why| {
             try report.not_ran(arena, writer, job.label, job.argv, why, "");
@@ -288,7 +302,9 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             continue;
         }
         const future = if (job.future) |*item| item else continue;
-        const completed = try future.await(check.io);
+        const pending_result = future.await(check.io);
+        job.future = null;
+        const completed = try pending_result;
         const execution = completed.execution;
         if (execution.failure) |why| {
             try report.not_ran(arena, writer, job.label, job.argv, why, execution.text);
@@ -313,6 +329,7 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             .gate = check.gate,
         });
     }
+    errdefer comptime unreachable;
 }
 
 const TimedExecution = struct { execution: Execution, seconds: f64 };
