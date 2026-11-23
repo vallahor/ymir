@@ -8,7 +8,36 @@ comptime {
     std.debug.assert(ID_MAX <= std.math.maxInt(u8));
 }
 const Worker = enum(u16) { _ };
-const State = enum { queued, running, sleeping, done, failed, cancelled, died };
+pub const State = enum(u8) {
+    queued,
+    running,
+    sleeping,
+    done,
+    failed,
+    cancelled,
+    died,
+
+    pub fn caption(state: State) []const u8 {
+        return switch (state) {
+            .queued => "Queued",
+            .running => "Running",
+            .sleeping => "Waiting",
+            .done => "Done",
+            .failed => "Failed",
+            .cancelled => "Cancelled",
+            .died => "Died",
+        };
+    }
+
+    pub fn color(state: State) @import("ymui").command.ColorToken {
+        return switch (state) {
+            .running => .success,
+            .done => .accent,
+            .failed, .died => .danger,
+            .queued, .sleeping, .cancelled => .faint,
+        };
+    }
+};
 pub const Error = error{ TooManyWorkers, InvalidWorker };
 
 const TITLE_BYTES_MAX = @import("app.zig").TITLE_BYTES_MAX;
@@ -40,6 +69,62 @@ fn display_text(value: wire.Value) []const u8 {
     };
     return field.string;
 }
+pub const RunId = struct {
+    bytes: [ID_MAX]u8 = undefined,
+    len: u8,
+
+    fn from(id: []const u8) Error!RunId {
+        if (id.len == 0 or id.len > ID_MAX) return error.InvalidWorker;
+        var result: RunId = .{ .len = @intCast(id.len) };
+        @memcpy(result.bytes[0..id.len], id);
+        return result;
+    }
+
+    pub fn get(id: *const RunId) []const u8 {
+        return id.bytes[0..id.len];
+    }
+};
+
+pub const Range = struct { start: u32 = 0, count: u32 = 0 };
+
+/// One page of sidebar rosters. Only the open owner has tabs and a live subscription.
+/// Resolve a background run again after opening the owner: a list index is not an identity.
+pub const Background = struct {
+    pub const OWNERS_MAX = @import("sidebar.zig").PROJECT_ROWS;
+    owners: [OWNERS_MAX]RunId = undefined,
+    ranges: [OWNERS_MAX]Range = undefined,
+    owner_count: u32 = 0,
+    ids: [WORKERS_MAX]RunId = undefined,
+    states: [WORKERS_MAX]State = undefined,
+    count: u32 = 0,
+
+    pub fn range(self: *const Background, owner: []const u8) Range {
+        for (self.owners[0..self.owner_count], self.ranges[0..self.owner_count]) |*id, rows| {
+            if (std.mem.eql(u8, owner, id.get())) return rows;
+        }
+        return .{};
+    }
+
+    pub fn append(self: *Background, owner: []const u8, list: []const wire.WorkerInfo) Error!void {
+        if (list.len == 0) return;
+        if (self.owner_count == OWNERS_MAX or list.len > WORKERS_MAX - self.count) {
+            return error.TooManyWorkers;
+        }
+        const start = self.count;
+        const owner_id = try RunId.from(owner);
+        errdefer self.count = start;
+        for (list) |entry| {
+            const state = std.meta.stringToEnum(State, entry.state) orelse
+                return error.InvalidWorker;
+            self.ids[self.count] = try RunId.from(entry.session);
+            self.states[self.count] = state;
+            self.count += 1;
+        }
+        self.owners[self.owner_count] = owner_id;
+        self.ranges[self.owner_count] = .{ .start = start, .count = self.count - start };
+        self.owner_count += 1;
+    }
+};
 
 pub const Tabs = struct {
     ids: [WORKERS_MAX][ID_MAX]u8 = undefined,
@@ -78,12 +163,7 @@ pub const Tabs = struct {
     }
 
     pub fn icon_color(self: *const Tabs, tab: u32) @import("ymui").command.ColorToken {
-        return switch (self.states[self.index_at(tab)]) {
-            .running => .success,
-            .done => .accent,
-            .failed, .died => .danger,
-            .queued, .sleeping, .cancelled => .faint,
-        };
+        return self.states[self.index_at(tab)].color();
     }
 
     pub fn set_name(self: *Tabs, worker: Worker, title: []const u8) void {

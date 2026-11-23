@@ -63,6 +63,18 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
     };
     const listed = try client.call(arena, .@"project/sessions", params);
     try app.set_sessions(listed.sessions);
+    app.side.background = .{};
+    app.side.folded_workers = @splat(false);
+    if (!client.serves(.@"workers/list")) return;
+    // Fetch the initial page when the session list changes, never from a draw call.
+    const limit = @min(listed.sessions.len, @TypeOf(app.side.background).OWNERS_MAX);
+    for (listed.sessions[0..limit]) |summary| {
+        const rows = client.call(arena, .@"workers/list", .{ .session = summary.id }) catch |err|
+            return report(app, client, "workers/list", err);
+        app.side.background.append(summary.id, rows.workers) catch {
+            app.composer.set_notice(.info, "Worker list is partial", .{});
+        };
+    }
 }
 
 /// The first page of the sessions when the app starts. A failure shows as a notice and the
@@ -172,9 +184,14 @@ fn perform_intent(
     switch (intent) {
         .none => {},
         .open => |index| {
+            const pending = app.side.pending;
+            app.side.pending = null;
             if (index >= app.session_count()) return;
             const id = try arena.dupe(u8, app.session_id(index));
             try open(app, client, arena, id);
+            if (pending) |run| {
+                if (app.workers.find(run.get())) |worker| app.open_worker(@backingInt(worker));
+            }
         },
         .worker_read => {
             const tab = app.active_worker_tab() orelse return;
