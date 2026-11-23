@@ -125,6 +125,9 @@ test "ymui view: a changed input rebuilds once and replays the new output" {
 }
 
 test "ymui view: compare detects a missed input generation" {
+    const saved = std.testing.log_level;
+    defer std.testing.log_level = saved;
+    std.testing.log_level = .err;
     var p = try Probe.init(.{ .view_compare = true });
     defer p.deinit();
     var row: Row = .{};
