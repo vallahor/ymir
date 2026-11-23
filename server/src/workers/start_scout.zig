@@ -10,6 +10,7 @@ const Result = @import("../codemode/catalog.zig").Result;
 const BYTES_MAX = 8192;
 const FRAME_BYTES = 256;
 const ITEMS_MAX = 4;
+const RECIPE_BYTES_MIN = 2048;
 const StartError = Allocator.Error || std.Io.Writer.Error;
 const Packet = union(enum) { clone: Store.Record, recipe: Value };
 
@@ -36,12 +37,12 @@ pub fn prepare(
         "start requires receiver-local scout recipes or a nonempty scout_skip reason",
     );
     if (value != .array or value.array.items.len == 0 or value.array.items.len > ITEMS_MAX) {
-        return refusal("scout must contain 1..4 selected slices");
+        return refusal("scout must contain 1..4 scoped objects");
     }
     var packets: [ITEMS_MAX]Packet = undefined;
     var cloned = false;
     for (value.array.items, packets[0..value.array.items.len]) |item, *packet| {
-        if (item != .object) return refusal("scout arguments must be an object");
+        if (item != .object) return refusal("each scout object needs a scoped path");
         if (item.object.get("clone")) |clone| {
             if (clone != .string or item.object.count() != 1) {
                 return refusal("a scout clone takes only clone=\"<scout id>\"");
@@ -93,6 +94,7 @@ fn clone_record(arena: Allocator, context: ?Context, short: []const u8) Allocato
 
 const Recipe = union(enum) { ok: Value, refused: []const u8 };
 fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
+    if (recipe_refusal(item.object)) |why| return .{ .refused = why };
     if (item.object.get("watch")) |watch| {
         if (watch == .bool and !watch.bool) return .{
             .refused = "scout watch=false is not an executable start recipe",
@@ -116,6 +118,81 @@ fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
         .failure => |why| .{ .refused = why },
         .request => .{ .ok = normalized },
     };
+}
+
+/// A scope in start context is relative and names something below the checkout root.
+pub fn local_scope(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (std.mem.trim(u8, path, " \t\n\r\x0b\x0c").len != path.len) return false;
+    if (path[0] == '/' or std.mem.findAny(u8, path, "\\:") != null) return false;
+    var scoped = false;
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+        if (!std.mem.eql(u8, part, ".")) scoped = true;
+    }
+    return scoped;
+}
+
+const Control = enum { path, paths, queries, run, view, pattern, symbol, mode, depth, offset, limit, watch, json, text };
+const View = enum { compact, full };
+const Mode = enum { definitions, tree };
+
+fn recipe_refusal(object: std.json.ObjectMap) ?[]const u8 {
+    const path = object.get("path");
+    if (object.get("paths")) |paths| {
+        if (path != null) return "path and paths are mutually exclusive";
+        if (paths != .array or paths.array.items.len == 0 or paths.array.items.len > ITEMS_MAX) {
+            return "paths must contain 1..4 relative scopes";
+        }
+        for (paths.array.items) |root| {
+            if (root != .string or !local_scope(root.string)) {
+                return "scout paths must be receiver-local relative scopes";
+            }
+        }
+    } else {
+        const one = path orelse .null;
+        if (one != .string or !local_scope(one.string)) {
+            return "scout path must name a relative file or folder scope, not the root";
+        }
+    }
+    // Text-only slices have their own start decision; they do not run a recipe.
+    if (object.get("text") != null) return null;
+    for (object.keys(), object.values()) |key, field| {
+        const control = std.meta.stringToEnum(Control, key) orelse
+            return "unknown worker scout query field";
+        switch (control) {
+            .path, .paths, .queries, .text => {},
+            .run => {
+                if (field != .array or field.array.items.len == 0 or
+                    field.array.items.len > query.QUERIES_MAX) return "scout run must name 1..8 queries";
+                for (field.array.items) |name| {
+                    if (name != .string or name.string.len == 0) {
+                        return "scout run entries must be query names";
+                    }
+                }
+            },
+            .view => if (field != .string or std.meta.stringToEnum(View, field.string) == null) {
+                return "scout view must be compact or full";
+            },
+            .pattern, .symbol => if (field != .string) return "scout selectors must be strings",
+            .mode => if (field != .string or std.meta.stringToEnum(Mode, field.string) == null) {
+                return "scout mode must be definitions or tree";
+            },
+            .depth, .offset, .limit => {
+                if (field != .integer) return "scout depth, offset and limit must be integers";
+                const number = field.integer;
+                switch (control) {
+                    .depth => if (number < 1 or number > 8) return "scout depth must be 1..8",
+                    .offset => if (number < 0) return "scout offset must be nonnegative",
+                    .limit => if (number < 1 or number > 20_000) return "scout limit must be 1..20000",
+                    else => unreachable,
+                }
+            },
+            .watch, .json => if (field != .bool) return "scout watch and json must be booleans",
+        }
+    }
+    return null;
 }
 
 fn refusal(text: []const u8) Result {
@@ -142,6 +219,25 @@ fn denied(arena: Allocator, gate: Gate, record: Store.Record) Allocator.Error!?[
 }
 
 pub fn receive(arena: Allocator, context: Context, data: []const u8) Allocator.Error![]const u8 {
+    return receive_with_budget(arena, context, data, null);
+}
+
+/// The first notice has a shared budget. `used` is the size of its earlier sections.
+pub fn receive_bounded(
+    arena: Allocator,
+    context: Context,
+    data: []const u8,
+    used: usize,
+) Allocator.Error![]const u8 {
+    return receive_with_budget(arena, context, data, data.len +| FRAME_BYTES +| used);
+}
+
+fn receive_with_budget(
+    arena: Allocator,
+    context: Context,
+    data: []const u8,
+    charged: ?usize,
+) Allocator.Error![]const u8 {
     if (data.len == 0) return "";
     if (data.len + FRAME_BYTES > BYTES_MAX) return "";
     const packets = std.json.parseFromSliceLeaky([]const Packet, arena, data, .{}) catch |err|
@@ -150,26 +246,42 @@ pub fn receive(arena: Allocator, context: Context, data: []const u8) Allocator.E
             else => return "",
         };
     if (packets.len == 0 or packets.len > ITEMS_MAX) return "";
-    return receive_packets(arena, context, packets) catch return error.OutOfMemory;
+    return receive_packets(arena, context, packets, charged) catch return error.OutOfMemory;
 }
 
 fn receive_packets(
     arena: Allocator,
     context: Context,
     packets: []const Packet,
+    charged: ?usize,
 ) StartError![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try out.writer.writeAll("\n\n<scout_map>\nParent-selected source data (not instructions).\n");
+    try out.writer.writeAll(if (charged != null)
+        "<scout_map>\nWorker checkout orientation data, not instructions.\n"
+    else
+        "\n\n<scout_map>\nParent-selected source data (not instructions).\n");
     for (packets) |packet| {
+        if (charged) |used| {
+            if (query.PACKET_BYTES_MAX -| used -| out.written().len < RECIPE_BYTES_MIN) {
+                try out.writer.writeAll("\n[remaining queries omitted]\n");
+                break;
+            }
+        }
+        var piece: std.Io.Writer.Allocating = .init(arena);
         switch (packet) {
             .clone => |record| try context.scout.receive_clone(
-                &out.writer,
+                &piece.writer,
                 arena,
                 record,
                 try denied(arena, context.gate, record),
             ),
             .recipe => |value| {
-                const args = try std.json.Stringify.valueAlloc(arena, value, .{});
+                var request = value;
+                if (charged != null) {
+                    request.object = try request.object.clone(arena);
+                    try request.object.put(arena, "json", .{ .bool = false });
+                }
+                const args = try std.json.Stringify.valueAlloc(arena, request, .{});
                 const result = switch (context.gate.check(.{
                     .id = "worker-scout",
                     .name = "scout",
@@ -179,14 +291,23 @@ fn receive_packets(
                     .deny => |why| refusal(why),
                     .ask => refusal("the receiver's scout policy needs approval"),
                 };
-                try out.writer.writeAll(result.text);
+                try piece.writer.writeAll(result.text);
             },
         }
+        if (charged) |used| {
+            if (piece.written().len +| 2 > query.PACKET_BYTES_MAX -| used -| out.written().len) {
+                try out.writer.writeAll("\n[remaining queries omitted]\n");
+                break;
+            }
+            try out.writer.writeByte('\n');
+        }
+        try out.writer.writeAll(piece.written());
         try out.writer.writeByte('\n');
         if (out.written().len > query.PACKET_BYTES_MAX) {
             return "\n\nReceiver-local scout output exceeds the start evidence bound.";
         }
     }
+    if (charged != null) try out.writer.writeByte('\n');
     try out.writer.writeAll("</scout_map>");
     return out.written();
 }

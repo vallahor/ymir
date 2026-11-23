@@ -160,6 +160,18 @@ pub fn start_evidence(
     return explore_module.start_section(arena, body, mapped);
 }
 
+/// Selects the block from the brief, without putting the notice in the brief itself.
+pub fn worker_evidence(
+    tool: *AgentTool,
+    arena: Allocator,
+    brief: []const u8,
+    mapped: bool,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error![]const u8 {
+    tool.set_request(brief);
+    return tool.start_evidence(arena, mapped, stop);
+}
+
 /// A worker's start notice: `prompt` (its brief and mail), its `scout_map` (the parent's
 /// selection read in this checkout, "" for none) and, after one blank line, its
 /// `<start_evidence>` section. The brief alone selects the block. The notice becomes the

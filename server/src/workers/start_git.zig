@@ -85,7 +85,7 @@ fn write_notice(
 }
 
 /// Replace controls and invalid UTF-8 before clipping to a complete code point.
-fn write_line(writer: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+pub fn write_line(writer: *Io.Writer, text: []const u8) Io.Writer.Error!void {
     var at: usize = 0;
     var written: u32 = 0;
     while (at < text.len) {
