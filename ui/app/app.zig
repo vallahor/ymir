@@ -195,7 +195,8 @@ pub const App = struct {
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
     contrast: i32 = 100,
-    theme_shown: ?struct { id: ymui.themes.ThemeId, contrast: i32 } = null,
+    theme_shown: ?ymui.themes.ThemeId = null,
+    contrast_shown: i32 = 100,
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
     /// in the last layout and keeps the presses from the panes under it.
     modal_shown: bool = false,
@@ -640,9 +641,10 @@ pub const App = struct {
     fn show_theme(app: *App, ctx: *Context) void {
         const wanted = app.palette.preview(&app.status) orelse app.status.theme();
         if (app.theme_shown) |shown| {
-            if (shown.id == wanted and shown.contrast == app.contrast) return;
+            if (shown == wanted and app.contrast_shown == app.contrast) return;
         }
-        app.theme_shown = .{ .id = wanted, .contrast = app.contrast };
+        app.theme_shown = wanted;
+        app.contrast_shown = app.contrast;
         const chosen = ymui.themes.theme_at_contrast(wanted, app.contrast);
         const theme = &ctx.options.theme;
         theme.colors = chosen.colors;
@@ -775,6 +777,7 @@ pub const App = struct {
         const card_opens = (card_row != null or grammars_shown) and
             app.popup_style == .modal and !app.modal_shown;
         if (worker_view or card_row != null or grammars_shown or app.palette.shown) {
+            if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         } else if (app.status.more.card != .none) {
             switch (app.status.more.take_input(ctx, app.skills_button() != null, app.skills.shown)) {
@@ -925,11 +928,26 @@ pub const App = struct {
             if (frame_metrics.unit == .pixel) ymui.column_end(ctx);
             frame_layout.card_end(ctx);
         }
+        const timeline_height = @max(0, available - prompt_height - status_height);
+        var ink_adjust: f32 = 0;
+        if (pixels and status_lines > 0 and cards.center > 0) {
+            const flow_height = @as(f32, @floatFromInt(flow_lines)) * frame_metrics.line;
+            const row_y = frame_metrics.size.height - sizes.gap - bottom - prompt_height -
+                status_height - flow_height;
+            // The row stays against the prompt (or the card below it). Only its upper gap
+            // changes. Without fonts use the entire slot: the adjustment is zero.
+            if (ctx.cap_ink(.small, .{
+                .x = 0,
+                .y = row_y,
+                .width = width,
+                .height = status_height,
+            })) |ink| ink_adjust = ink.top - (status_height - ink.bottom);
+        }
         if (cards.center > 0) try app.draw_center(ctx, .{
             .width = cards.center,
             .cell_tab = cell_tab,
             .timeline_lines = frame_metrics.lines_in(available - prompt_height - status_height),
-            .timeline_height = available - prompt_height - status_height,
+            .timeline_height = @max(0, timeline_height + ink_adjust),
             .prompt_height = prompt_height,
             .visible_lines = prompt.visible_lines,
             .status_lines = status_lines,
@@ -979,6 +997,7 @@ pub const App = struct {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
         if (cards.center <= 0 or status_lines == 0 or app.active_worker_tab() != null) {
+            if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         }
         if (app.diff.launcher != .closed) {
@@ -1180,9 +1199,9 @@ pub const App = struct {
         if (timeline_lines > 0) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
-                .height = if (pixels) center.timeline_height -
+                .height = if (pixels) @max(0, center.timeline_height -
                     @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
-                        ctx.metrics.line else null,
+                        ctx.metrics.line) else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,

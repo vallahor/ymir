@@ -10,6 +10,7 @@ const Error = ymui.context.Error;
 opener: ymui.Id = .none,
 card: ymui.Id = .none,
 list: ymui.Id = .none,
+viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
 pub const Action = enum { none, opened, closed, skills };
 pub const Skills = enum { loading, empty, ready };
@@ -89,6 +90,7 @@ pub fn draw(
     });
     defer ymui.row_end(ctx);
     _ = try ymui.row_begin(ctx, @src(), .{
+        .tag = "more_slot",
         .width = .{ .fixed = slot },
         .height = .{ .fixed = ctx.metrics.line },
         .align_x = .center,
@@ -151,8 +153,7 @@ pub fn draw(
 
 const Tab = enum { skills, plugins, payload, profiler };
 
-/// Only commands/list supplies a catalog to this client. Never dispatch a fabricated request
-/// for the plugin manager, last request payload, or profiler.
+/// Skills uses the session command catalog. Other tabs describe a client limitation.
 pub fn draw_bar(
     menu: *StatusMore,
     ctx: *Context,
@@ -161,7 +162,12 @@ pub fn draw_bar(
     loaded: u32,
     picker: *skills_menu.SkillsMenu,
     palette: *const Palette,
-) Error!?skills_menu.Choice {
+) (Error || std.mem.Allocator.Error)!?skills_menu.Choice {
+    // Absolute layer origins use solved boxes. A resize needs the new opener box.
+    if (!std.meta.eql(menu.viewport, ctx.metrics.size)) {
+        menu.viewport = ctx.metrics.size;
+        ctx.refresh(@src());
+    }
     const row = ctx.box_of(row_id) orelse return null;
     const anchor = ctx.box_of(menu.opener) orelse return null;
     const scale = ctx.metrics.line / 20;

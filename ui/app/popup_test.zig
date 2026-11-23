@@ -1027,6 +1027,9 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     const face_tag = if (plain) "more_plain" else "more_tab";
     const face_id = ctx.find_tag(face_tag) orelse return error.WrongMoreShape;
     const face = ctx.box_of(face_id).?;
+    const slot = ctx.box_of(ctx.find_tag("more_slot").?).?;
+    try testing.expectEqual(56 * scale, slot.width);
+    try testing.expectApproxEqAbs(hit.center().x, slot.center().x, 0.01);
     const width: f32 = if (plain) 24 else 32;
     try testing.expectApproxEqAbs(width * scale, hit.width, 0.01);
     try testing.expectApproxEqAbs(hit.center().x, face.center().x, 0.01);
@@ -1153,6 +1156,8 @@ fn more_composition(width: f32, density: f32) !void {
     metrics.density = density;
     try more_screen(&screen, metrics, &.{});
     defer screen.deinit();
+    // Hold pane state constant: 1200 with both sides visible is not a wide composer.
+    screen.app.panels.hidden = .initFill(true);
     screen.app.status.set_stats(.{
         .input = 12345,
         .output = 1234,
@@ -1164,7 +1169,9 @@ fn more_composition(width: f32, density: f32) !void {
     const ctx = screen.ctx;
     const prompt = ctx.box_of(ctx.find_tag("prompt_card").?).?;
     const row = ctx.box_of(ctx.find_tag("status").?).?;
-    if (width == 490) try testing.expectEqual(470, prompt.width);
+    if (width == 490) {
+        try testing.expectEqual(470, prompt.width);
+    } else try testing.expect(prompt.width > 470);
     try testing.expectEqual(prompt.x + 12, row.x);
     try testing.expectEqual(prompt.width - 24, row.width);
     const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
