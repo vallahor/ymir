@@ -30,7 +30,7 @@ const fold = @import("fold.zig");
 const prompt = @import("prompt.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
-const keepwarm_module = @import("keepwarm.zig");
+const Keepwarm = @import("keepwarm.zig");
 const guide_module = @import("guide.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
@@ -329,7 +329,7 @@ pub const Native = struct {
     capture_row: std.atomic.Value(i64) = .init(0),
     /// The tokens of the last request and its answer.
     context_tokens: u64 = 0,
-    keepwarm: keepwarm_module.Keepwarm = .{},
+    keepwarm: Keepwarm = .{},
     guide: guide_module.Guide,
     effort: effort_escalate.State,
     /// The thinking level and the tools mode in force: a settings change sets them from the
