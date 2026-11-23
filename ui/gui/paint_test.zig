@@ -178,7 +178,7 @@ test "gui paint: each command kind at density 2, in the frame's order" {
         \\clip 0,0 100x100
         \\clip none
         \\fill 4,4 6x6 #ff0000ff
-        \\fill 10,15 2x10 #ff0000ff
+        \\fill 10,10 2x20 #ff0000ff
         \\
     , recorder.written());
     try std.testing.expectEqual(5, recorder.image_count);
@@ -188,32 +188,34 @@ test "gui paint: each command kind at density 2, in the frame's order" {
     try std.testing.expectEqual(bold.y, bold_again.y);
 }
 
-test "gui paint: the bar caret excludes leading but preserves its logical anchor" {
-    const anchor: ymui.metrics.Rect = .{ .x = 8.25, .y = 4.5, .width = 1, .height = 22 };
-    const frame: Frame = .{
-        .metrics = .pixels(.{ .width = 400, .height = 300 }, 1),
-        .commands = &.{
-            .{ .box = .{ .x = 4, .y = 3, .width = 80, .height = 30 }, .kind = .{
-                .scissor_start = .{ .horizontal = true, .vertical = true },
-            } },
-            .{ .box = .{}, .kind = .scissor_end },
-        },
-        .data = &.{},
-        .text = "",
-        .extras = .{ .caret = .{ .box = anchor } },
-    };
-    var fixture: Fixture = try .init();
-    defer fixture.deinit();
-    const traces = [_][]const u8{
-        "clip 4,3 80x30\nclip none\nfill 8,7 2x17 #ffffffff\n",
-        "clip 8,6 160x60\nclip none\nfill 17,14 2x34 #ffffffff\n",
-    };
-    for ([_]f32{ 1, 2 }, traces) |density, trace| {
-        var recorder: Recorder = .init();
-        defer recorder.deinit();
-        try paint.paint(&frame, &recorder, fixture.resources(), scale_of(density), WHITE);
-        try std.testing.expectEqualStrings(trace, recorder.written());
-        try std.testing.expectEqual(anchor, frame.extras.caret.?.box);
+test "gui paint: a two-device-pixel bar uses its field font inside the full IME slot" {
+    const slot: ymui.metrics.Rect = .{ .x = 8.25, .y = 4.5, .width = 1, .height = 40 };
+    var f: Fixture = try .init();
+    defer f.deinit();
+    for ([_]f32{ 1, 2 }) |d| {
+        for ([_]ymui.metrics.TextRole{ .ui, .small, .mono, .h1 }) |role| {
+            const frame: Frame = .{
+                .metrics = .pixels(.{ .width = 200, .height = 100 }, 1),
+                .commands = &.{},
+                .data = &.{},
+                .text = "",
+                .extras = .{ .caret = .{ .box = slot, .role = role } },
+            };
+            const height = @ceil(f.fonts.sized(role, d).line);
+            var expected: Recorder = .init();
+            defer expected.deinit();
+            try expected.fill(.{
+                .x = @intFromFloat(@round(slot.x * d)),
+                .y = @intFromFloat(@round((slot.y + slot.height / 2) * d - height / 2)),
+                .width = 2,
+                .height = @intFromFloat(height),
+            }, WHITE);
+            var r: Recorder = .init();
+            defer r.deinit();
+            try paint.paint(&frame, &r, f.resources(), scale_of(d), WHITE);
+            try std.testing.expectEqualStrings(expected.written(), r.written());
+            try std.testing.expectEqual(slot, frame.extras.caret.?.box);
+        }
     }
 }
 

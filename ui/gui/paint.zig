@@ -26,7 +26,6 @@ const Area = font.Area;
 pub const CLIP_DEPTH_MAX = 32;
 /// The height of an underline caret, in logical pixels.
 pub const CARET_PIXELS: f32 = 2;
-const BAR_WIDTH_PX = 2;
 const UI_LEADING_POINTS: f32 = 5;
 /// A coordinate past this many physical pixels is cut: Clay gives finite boxes, so this only
 /// guards the cast.
@@ -196,19 +195,20 @@ pub fn paint(
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
-    if (frame.extras.caret) |caret| try paint_caret(backend, caret, scale, caret_color);
+    if (frame.extras.caret) |caret| try paint_caret(backend, resources.fonts, caret, scale, caret_color);
 }
 
-fn paint_caret(backend: anytype, caret: Caret, scale: Scale, color: Rgba) !void {
+fn paint_caret(backend: anytype, fonts: *const font.Fonts, caret: Caret, scale: Scale, color: Rgba) !void {
     const box = pixel_rect(caret.box, scale.density);
     const thickness: i32 = @max(1, to_pixel(CARET_PIXELS, scale.density));
     const rect: PixelRect = switch (caret.shape) {
         .bar => bar: {
-            // The full line slot anchors the IME and popups. Only its ink excludes the leading.
-            const inset = UI_LEADING_POINTS * scale.ui / 2;
-            const top = to_pixel(caret.box.y + inset, scale.density);
-            const bottom = to_pixel(caret.box.y + caret.box.height - inset, scale.density);
-            break :bar .{ .x = box.x, .y = top, .width = BAR_WIDTH_PX, .height = bottom - top };
+            // The input method uses the full slot. Center only the visible ink on that slot.
+            const sized = fonts.sized_scaled(caret.role, scale.ui, scale.density);
+            const height: i32 = @min(box.height, @as(i32, @intFromFloat(@ceil(sized.line))));
+            const logical = @as(f32, @floatFromInt(height)) / scale.density;
+            const y = to_pixel(caret.box.y + (caret.box.height - logical) / 2, scale.density);
+            break :bar .{ .x = box.x, .y = y, .width = 2, .height = height };
         },
         .block => box,
         .underline => .{
