@@ -310,6 +310,8 @@ pub const Config = struct {
     /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
     /// this file. Empty: off.
     run_stats: []const u8 = "",
+    /// The planner of this session, if a rewind can save its brief.
+    rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
     thinking: thinking_module.Level = .adaptive,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
@@ -2550,8 +2552,17 @@ fn rewind_after(native: *Native) TurnError!void {
             state.force,
         ) else rewind_module.FILES_OFF;
         const report = try arena.dupe(u8, state.report.items);
+        const step = if (native.config.rewind_plan) |plan|
+            plan.apply(arena, state, native.clock.wall_ms()) catch |err| no_brief: {
+                std.log.warn("rewind: the step brief was not saved: {t}", .{err});
+                break :no_brief "";
+            }
+        else
+            "";
         const mark = state.mark;
         state.report.clearRetainingCapacity();
+        state.brief.clearRetainingCapacity();
+        state.step_done = false;
         state.mark = .none;
         state.rewound = true;
         state.files = false;
@@ -2582,14 +2593,16 @@ fn rewind_after(native: *Native) TurnError!void {
             native.rewritten = true;
             native.context_tokens = 0;
             try native.append_rewind_reminder(
-                try rewind_module.note(arena, dropped_count, report, files),
+                try rewind_module.note(arena, dropped_count, report, files, step),
             );
             try native.push_text(.notice, said);
             native.run_stats.rewinds += 1;
             native.run_stats.rewound_messages += @intCast(dropped_count);
         } else {
             // No mark, or a fold after the checkpoint: the messages stay, the report too.
-            try native.append_rewind_reminder(try rewind_module.note(arena, null, report, files));
+            try native.append_rewind_reminder(
+                try rewind_module.note(arena, null, report, files, step),
+            );
         }
     }
     if (state.pending) {

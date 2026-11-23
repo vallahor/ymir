@@ -1013,6 +1013,21 @@ pub fn run(
             run_thinking,
         ),
         .outcome = outcome,
+        .rewind_plan = if (coordinated and !std.mem.eql(u8, init.environ_map.get("YMIR_CP_PLAN") orelse "1", "0"))
+            switch (coordination.coordinator.caller.role) {
+                .main => .{ .db = coordination.planner_db, .target = .{ .main = .{
+                    .cwd = root,
+                    .session = session_id,
+                } } },
+                .worker => .{ .db = coordination.planner_db, .target = .{ .worker = .{
+                    .id = worker_run.?.id,
+                    .plan = worker_run.?.plan,
+                    .step = worker_run.?.step,
+                } } },
+                .reviewer, .consultant, .oracle => null,
+            }
+        else
+            null,
     });
     defer models.deinit();
     models.put_tools_settings(try models.tools_settings_of(&loaded.stack));
