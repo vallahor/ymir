@@ -223,6 +223,9 @@ pub const View = struct {
     pieces: std.ArrayList(text_wrap.Piece) = .empty,
     /// `c` came: the next frame copies the cursor's row.
     copy_pending: bool = false,
+    link_epoch: u64 = 0,
+    web_bytes: [markdown.WebUrl.BYTES_MAX + 1]u8 = undefined,
+    web_len: u16 = 0,
     copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
     stats: FrameStats = .{},
     working_since_ms: ?u64 = null,
@@ -241,6 +244,14 @@ pub const View = struct {
     shift: u32 = 0,
     /// The part of a column that the sideways wheel moved but that made no whole column yet.
     shift_remainder: f32 = 0,
+
+    /// Consume once after the frame. The view owns the bytes until the next activation.
+    pub fn take_web_url(view: *View) ?[:0]const u8 {
+        const len = view.web_len;
+        if (len == 0) return null;
+        view.web_len = 0;
+        return view.web_bytes[0..len :0];
+    }
 
     pub fn deinit(view: *View, gpa: Allocator) void {
         view.unwrapped.deinit(gpa);
@@ -261,6 +272,8 @@ pub const View = struct {
         view.follow_requested = false;
         view.copy_pending = false;
         view.copied_fence = null;
+        view.link_epoch +%= 1;
+        view.web_len = 0;
         view.shift = 0;
         view.forget();
     }
@@ -1872,7 +1885,7 @@ fn draw_grid(
         });
         const cells = markdown.table_cells(part_of(view.line_at(@intCast(i)), row));
         for (cells.values[0..cells.count], 0..) |cell, j| {
-            _ = try ymui.row_begin(ctx, @src(), .{
+            const column = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = j },
                 .width = .{ .fixed = grid.widths[j] },
                 .height = .grow,
@@ -1886,7 +1899,10 @@ fn draw_grid(
                     .wrap = .none,
                     .text_width = .advance,
                 });
-            } else try draw_inline(ctx, diff, clip(cell), 0, @intCast(clip(cell).len));
+            } else {
+                const site: LinkSite = .{ .view = view, .row = &row, .column = column };
+                try draw_inline(ctx, site, diff, clip(cell), 0, @intCast(clip(cell).len));
+            }
             ymui.row_end(ctx);
         }
         ymui.row_end(ctx);
@@ -2078,6 +2094,7 @@ fn draw_line(
 ) Error!void {
     const part = part_of(line, row);
     const visible = cut(ctx, block_role(line.kind), clip(part), offset);
+    const site: LinkSite = .{ .view = view, .row = &row };
     switch (line.kind) {
         .blank => {},
         .rule => try ymui.divider(ctx, @src(), .{}),
@@ -2109,7 +2126,7 @@ fn draw_line(
         .user => unreachable, // A bubble holds all its visible lines.
         .quote => {
             _ = try ymui.label(ctx, @src(), "│ ", .{ .color = .faint, .wrap = .none });
-            try draw_inline(ctx, diff, part, line.piece_start, line.piece_end);
+            try draw_inline(ctx, site, diff, part, line.piece_start, line.piece_end);
         },
         .language => {
             try file_icon_label(ctx, @src(), line.fence_icon);
@@ -2133,11 +2150,11 @@ fn draw_line(
                 try app_file.blank(ctx, @src(), " ");
                 if (line.kind == .table_head) {
                     _ = try ymui.label(ctx, @src(), clip(cell), .{ .role = .bold, .wrap = .none });
-                } else try draw_inline(ctx, diff, clip(cell), 0, @intCast(clip(cell).len));
+                } else try draw_inline(ctx, site, diff, clip(cell), 0, @intCast(clip(cell).len));
                 ymui.row_end(ctx);
             }
         },
-        .text => try draw_inline(ctx, diff, part, line.piece_start, line.piece_end),
+        .text => try draw_inline(ctx, site, diff, part, line.piece_start, line.piece_end),
         .heading => {
             const heading = markdown.heading_of(part).?;
             const options: ymui.element.LabelOptions = .{
@@ -2179,6 +2196,7 @@ fn draw_line(
             }
             try draw_inline_color(
                 ctx,
+                site,
                 diff,
                 item.content,
                 line.piece_start,
@@ -2488,14 +2506,74 @@ fn chip_begin(ctx: *Context, count: u32, file: bool) Error!ymui.Id {
     return id;
 }
 
+/// Geometry comes from the last visible layout. A changed session, row, source span or
+/// destination gets a different capture id, even if the new link occupies the same box.
+const LinkSite = struct {
+    view: *View,
+    row: *const RowView,
+    column: ymui.Id = .none,
+
+    fn link(
+        site: LinkSite,
+        ctx: *Context,
+        shown: []const u8,
+        url: markdown.WebUrl,
+        options: ymui.element.LabelOptions,
+    ) Error!void {
+        const hash = std.hash.Wyhash.hash;
+        const row_key = hash(site.view.link_epoch, site.row.id);
+        const offset: u32 = @intCast(shown.ptr - site.row.body.ptr);
+        const key = hash(hash(hash(row_key, std.mem.asBytes(&offset)), shown), url.bytes);
+        const id = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = key } });
+        _ = try ymui.label(ctx, @src(), shown, options);
+        ymui.row_end(ctx);
+        var target = ctx.target_of(id) orelse return;
+        target.clip = ctx.box_of(site.view.last_list) orelse return;
+        if (site.column != .none) {
+            const column = ctx.box_of(site.column) orelse return;
+            const left = @max(column.x, target.box.x);
+            const right = @min(column.x + column.width, target.box.x + target.box.width);
+            target.box.x = left;
+            target.box.width = @max(0, right - left);
+        }
+        for (ctx.frame_events()) |*event| {
+            if (event.data != .mouse) continue;
+            const mouse = event.data.mouse;
+            if (mouse.button != .left or ctx.match(event, target) != .yes) continue;
+            switch (mouse.action) {
+                .press => ctx.capture_set(id),
+                .release => {
+                    if (ctx.capture != id) continue;
+                    ctx.capture_release(id);
+                    if (ctx.match_point(mouse.position, target) == .yes) {
+                        const view = site.view;
+                        @memcpy(view.web_bytes[0..url.bytes.len], url.bytes);
+                        view.web_bytes[url.bytes.len] = 0;
+                        view.web_len = @intCast(url.bytes.len);
+                    }
+                },
+            }
+            ctx.handle(event, @src());
+        }
+    }
+};
+
 /// The inline parts of a markdown line in `[from, to)` (a piece of its wrap) as labels side by
 /// side: code in mono, bold text in bold, a link underlined with its target.
-fn draw_inline(ctx: *Context, diff: ?*DiffView, bytes: []const u8, from: u32, to: u32) Error!void {
-    try draw_inline_color(ctx, diff, bytes, from, to, .text);
+fn draw_inline(
+    ctx: *Context,
+    site: LinkSite,
+    diff: ?*DiffView,
+    bytes: []const u8,
+    from: u32,
+    to: u32,
+) Error!void {
+    try draw_inline_color(ctx, site, diff, bytes, from, to, .text);
 }
 
 fn draw_inline_color(
     ctx: *Context,
+    site: LinkSite,
     diff: ?*DiffView,
     bytes: []const u8,
     from: u32,
@@ -2578,7 +2656,14 @@ fn draw_inline_color(
             .link => {
                 if (color == .text) options.color = .accent;
                 options.mods = .{ .underline = true };
-                options.link = parts.url(span);
+                const image = start > 0 and bytes[start - 1] == '!';
+                if (!image) if (markdown.WebUrl.parse(parts.url(span))) |url| {
+                    options.link = url.bytes;
+                    if (ctx.metrics.unit == .pixel) {
+                        try site.link(ctx, shown, url, options);
+                        continue;
+                    }
+                };
             },
         }
         const body = if (ctx.metrics.unit == .pixel and span.kind == .text)
