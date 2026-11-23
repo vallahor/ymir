@@ -184,7 +184,7 @@ pub fn show(ev: *Eval, v: Value, buf: *[value.NUMBER_TEXT_MAX]u8) Error![]const 
 }
 
 /// The deepest nesting the TOON shape check follows.
-const TOON_DEPTH_MAX = 256;
+pub const TOON_DEPTH_MAX = 256;
 
 const JsonKind = enum { primitive, array, object };
 
