@@ -146,6 +146,7 @@ data_list_selection: @import("list.zig").Selection = .{},
 data_tree_state: @import("tree.zig").State = .{},
 data_table_state: @import("data_table.zig").State = .{},
 data_sort: ?@import("data_table.zig").Sort = null,
+data_columns_reversed: bool = false,
 data_palette_open: bool = false,
 data_palette_state: @import("command_palette.zig").State = .{},
 data_command: ?u32 = null,
@@ -1535,10 +1536,25 @@ fn data_tree(kit: *GalleryKit, ctx: *Context) Error!void {
 
 fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
     const DataTable = @import("data_table.zig");
-    const columns: []const DataTable.Column = &.{
-        .{ .heading = "Name", .sort_tag = "data_sort", .resize_tag = "data_resize" },
-        .{ .heading = "Count", .sortable = false, .alignment = .right },
+    const name: DataTable.Column = .{
+        .heading = "Name",
+        .sort_tag = "data_sort",
+        .resize_tag = "data_resize",
+        .move_tag = "data_move_name",
     };
+    const count: DataTable.Column = .{
+        .heading = "Count",
+        .sortable = false,
+        .alignment = .right,
+        .move_tag = "data_move_count",
+    };
+    const columns: [2]DataTable.Column = if (kit.data_columns_reversed) .{ count, name } else .{
+        name, count,
+    };
+    _ = try element.label(ctx, @src(), "Select a cell or drag ⋮ to move a column", .{
+        .role = .small,
+        .color = .muted,
+    });
     const ascending: []const @import("list.zig").Row = &.{
         .{ .label = "Amber" }, .{ .label = "Jade" }, .{ .label = "Quartz" },
     };
@@ -1549,21 +1565,33 @@ fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
     const rows = if (reverse) descending else ascending;
     const counts = [_][]const u8{ "12", "5", "48" };
     var grid: DataTable = undefined;
-    try DataTable.data_table_begin(ctx, @src(), &grid, columns, rows, &kit.data_table_state, .{
+    try DataTable.data_table_begin(ctx, @src(), &grid, &columns, rows, &kit.data_table_state, .{
         .tag = "data_grid",
         .visible_rows = 3,
         .sort = kit.data_sort,
+        .selection_mode = .cell,
+        .movable_columns = true,
     });
     for (grid.first..grid.end) |index| {
         try grid.row_begin(ctx, rows, @intCast(index), &kit.data_table_state);
         defer grid.row_end(ctx);
-        try grid.cell(ctx, rows[index].label, .{});
-        try grid.cell(ctx, counts[if (reverse) counts.len - 1 - index else index], .{});
+        const value = counts[if (reverse) counts.len - 1 - index else index];
+        const label = rows[index].label;
+        try grid.cell(ctx, if (kit.data_columns_reversed) value else label, .{});
+        try grid.cell(ctx, if (kit.data_columns_reversed) label else value, .{});
     }
     const result = try grid.data_table_end(ctx);
     if (result.sort) |sort| {
         kit.data_sort = sort;
-        kit.data_table_state.selection = .{};
+        kit.data_table_state.selected_cell = null;
+    }
+    if (result.moved) |move| {
+        kit.data_columns_reversed = !kit.data_columns_reversed;
+        kit.data_table_state.move_column(move);
+        if (kit.data_sort) |*sort| {
+            const column: DataTable.ColumnIndex = @fromBackingInt(sort.column);
+            sort.column = @backingInt(move.remap(column));
+        }
     }
 }
 

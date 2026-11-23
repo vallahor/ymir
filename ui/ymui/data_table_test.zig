@@ -30,32 +30,40 @@ const Screen = struct {
     row_count: u32 = ROWS.len,
     more: bool = false,
     requests: u32 = 0,
+    cell_mode: bool = false,
+    movable: bool = false,
+    reversed: bool = false,
+    moved: ?DataTable.ColumnMove = null,
+    active_cell: ?DataTable.Cell = null,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
         const pixels = ctx.metrics.unit == .pixel;
-        const columns: []const DataTable.Column = &.{
+        var columns = [_]DataTable.Column{
             .{
                 .heading = "Name",
                 .sort_tag = "sort_name",
                 .resize_tag = "resize_name",
+                .move_tag = "move_name",
                 .width = if (pixels) 100 else 10,
                 .min_width = if (pixels) 44 else 5,
             },
             .{
                 .heading = "Value",
                 .sort_tag = "sort_value",
+                .move_tag = "move_value",
                 .sortable = false,
                 .width = if (pixels) 80 else 8,
                 .resizable = false,
             },
         };
+        if (screen.reversed) std.mem.swap(DataTable.Column, &columns[0], &columns[1]);
         var buffer: @import("text_input.zig").TextBuffer = .{
             .bytes = &screen.filter_bytes,
             .len = screen.filter_len,
         };
         var frame: DataTable = undefined;
         const rows = ROWS[0..screen.row_count];
-        try DataTable.data_table_begin(ctx, @src(), &frame, columns, rows, &screen.state, .{
+        try DataTable.data_table_begin(ctx, @src(), &frame, &columns, rows, &screen.state, .{
             .tag = "data_table",
             .visible_rows = 4,
             .sort = screen.applied,
@@ -63,12 +71,26 @@ const Screen = struct {
             .filter_tag = "filter",
             .disabled = screen.disabled,
             .has_more = screen.more,
+            .selection_mode = if (screen.cell_mode) .cell else .rows,
+            .movable_columns = screen.movable,
         });
         for (frame.first..frame.end) |index| {
             try frame.row_begin(ctx, rows, @intCast(index), &screen.state);
             defer frame.row_end(ctx);
-            try frame.cell(ctx, ROWS[index].label, .{});
-            try frame.cell(ctx, "1", .{ .tag = if (index == 0) "cell_value" else "" });
+            const label = ROWS[index].label;
+            const name: @import("table.zig").CellOptions = .{
+                .tag = if (index == 0) "cell_name" else "",
+            };
+            const value: @import("table.zig").CellOptions = .{
+                .tag = if (index == 0) "cell_value" else "",
+            };
+            if (screen.reversed) {
+                try frame.cell(ctx, "1", value);
+                try frame.cell(ctx, label, name);
+            } else {
+                try frame.cell(ctx, label, name);
+                try frame.cell(ctx, "1", value);
+            }
         }
         const result = try frame.data_table_end(ctx);
         if (result.sort) |sort| screen.request = sort;
@@ -76,6 +98,12 @@ const Screen = struct {
         if (result.activated) |index| screen.active = index;
         if (result.filter_changed) screen.filter_len = buffer.len;
         if (result.load_more) screen.requests += 1;
+        if (result.activated_cell) |address| screen.active_cell = address;
+        if (result.moved) |move| {
+            screen.moved = move;
+            screen.reversed = !screen.reversed;
+            screen.state.move_column(move);
+        }
     }
 };
 
@@ -215,6 +243,72 @@ test "ymui data_table: range, toggle, roving keys, and disabled rows" {
     try probe.settle();
     try probe.key(.home, .{});
     try equal(4, selected.cursor.?);
+}
+
+test "ymui data_table: select and activate a single cell with the pointer or keys" {
+    var probe: Probe = try .init(.cells(30, 12));
+    defer probe.deinit();
+    probe.screen.cell_mode = true;
+    try probe.settle();
+    try probe.click("cell_value", .{});
+    const selected = &probe.screen.state.selected_cell;
+    const first_value: DataTable.Cell = .{
+        .row = @fromBackingInt(0),
+        .column = @fromBackingInt(1),
+    };
+    try equal(first_value, selected.*.?);
+    try equal(null, probe.screen.state.selection.cursor);
+    try probe.click("b", .{});
+    try equal(first_value, selected.*.?);
+    // A click on a disabled row clears keyboard focus, but not the selected cell.
+    try probe.click("cell_value", .{});
+    try probe.key(.down, .{});
+    try equal(2, @backingInt(selected.*.?.row));
+    try equal(1, @backingInt(selected.*.?.column));
+    try probe.key(.left, .{});
+    try equal(0, @backingInt(selected.*.?.column));
+    try probe.key(.enter, .{});
+    try equal(selected.*, probe.screen.active_cell);
+    try probe.key(.escape, .{});
+    try equal(null, selected.*);
+    probe.screen.disabled = true;
+    try probe.settle();
+    try probe.click("cell_name", .{});
+    try equal(null, selected.*);
+}
+
+test "ymui data_table: drag requests a column move and preserves width and selected cell" {
+    var probe: Probe = try .init(.pixels(.{ .width = 300, .height = 200 }, 1));
+    defer probe.deinit();
+    probe.screen.cell_mode = true;
+    probe.screen.movable = true;
+    probe.screen.state.widths[0] = 110;
+    try probe.settle();
+    try probe.click("cell_name", .{});
+    const source = probe.box("move_name").center();
+    const destination = probe.box("move_value").center();
+    try probe.pointer(source, .press, .{});
+    try probe.settle();
+    try probe.pointer(source, .release, .{});
+    try probe.settle();
+    try equal(null, probe.screen.moved);
+    try probe.pointer(source, .press, .{});
+    try probe.settle();
+    try probe.pointer(.{ .x = destination.x, .y = 100 }, .release, .{});
+    try probe.settle();
+    try equal(null, probe.screen.moved);
+    try probe.pointer(source, .press, .{});
+    try probe.settle();
+    try probe.pointer(destination, .release, .{});
+    try probe.settle();
+    const move = probe.screen.moved.?;
+    try equal(0, @backingInt(move.from));
+    try equal(1, @backingInt(move.to));
+    try equal(0, @backingInt(move.remap(@fromBackingInt(1))));
+    try equal(80, probe.box("cell_name").x);
+    try equal(110, probe.box("cell_name").width);
+    try equal(1, @backingInt(probe.screen.state.selected_cell.?.column));
+    try equal(null, probe.screen.request);
 }
 
 test "ymui wave8 data table: reaching the end requests one load per row count" {
