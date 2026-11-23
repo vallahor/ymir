@@ -69,6 +69,7 @@ const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const SUBSCRIPTION_PROVIDER = @import("claude_login.zig").PROVIDER;
 const grammars = @import("../syntax/grammars.zig");
 const Store = @import("../syntax/installer.zig");
 const Undo = @import("../agent/file_undo.zig");
@@ -91,6 +92,7 @@ agent: Agent,
 grants: agent_module.GrantSink,
 policy: agent_module.PolicySink,
 trust: agent_module.TrustSink,
+backend_sink: agent_module.BackendSink,
 writer: session.Writer,
 project_db: store.Db,
 session_id: []u8,
@@ -421,6 +423,9 @@ pub const Options = struct {
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
+    /// Where a claude-code session moves to ymir's agent before its first turn; none: it
+    /// keeps its backend.
+    backend_sink: agent_module.BackendSink = .none,
     /// The user's home folder: commands/list lists its skills too. Empty: none.
     home: []const u8 = "",
     /// The limit asked after each model call of the session; null: none (a worker run, whose
@@ -677,6 +682,7 @@ pub fn open(
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
+        .backend_sink = options.backend_sink,
         .writer = writer,
         .project_db = project_db,
         .session_id = session_id,
@@ -5254,10 +5260,13 @@ fn settings_write(
     }
     switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-        .seq => |seq| return runner.reply(
-            message.id,
-            protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
-        ),
+        .seq => |seq| {
+            try runner.move_on_pick(arena, params.scope, pairs.items);
+            return runner.reply(
+                message.id,
+                protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
+            );
+        },
     }
 }
 
@@ -5364,6 +5373,48 @@ fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
     try runner.agent.select_model(try runner.model_in_force(arena));
 }
 
+/// A claude-code session that no turn has started yet, with a sink to move it: it can still
+/// move to ymir's agent.
+fn cold_claude(runner: *const Runner) bool {
+    if (runner.backend != .@"claude-code") return false;
+    if (runner.turns > 0) return false;
+    return runner.backend_sink.can_move();
+}
+
+/// `value` (a setting's JSON text; null: removed) names a model of the Claude subscription's
+/// published list.
+fn subscription_model(value: ?[]const u8) bool {
+    const text = value orelse return false;
+    const model = layers.plain_string(text) orelse return false;
+    const id = std.mem.cutPrefix(u8, model, SUBSCRIPTION_PROVIDER ++ "/") orelse return false;
+    for (descriptor_module.CATALOG) |listed| {
+        if (!std.mem.eql(u8, listed.provider, SUBSCRIPTION_PROVIDER)) continue;
+        if (std.mem.eql(u8, listed.id, id)) return true;
+    }
+    return false;
+}
+
+/// After a stored settings/write: the user's own pick of a Claude subscription model (the
+/// session's `model`) in a cold claude-code session moves the session to ymir's agent. The
+/// stored backend row becomes ymir, so a reopen and a fork keep the move; the idle claude
+/// child ends and Claude Code never gets the model. Reads, an inherited value and a model
+/// that the subscription does not list move nothing; after the first turn nothing moves.
+fn move_on_pick(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    scope: protocol.WriteScope,
+    pairs: []const files.Pair,
+) !void {
+    if (scope != .session or !runner.cold_claude()) return;
+    const picked = for (pairs) |pair| {
+        if (std.mem.eql(u8, pair.key, "model")) break subscription_model(pair.value);
+    } else false;
+    if (!picked) return;
+    try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
+    runner.backend = .ymir;
+    runner.backend_sink.to_ymir();
+}
+
 /// model/list: the models that the agent lists, and the model that it runs.
 fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
@@ -5377,6 +5428,19 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .name = model.name,
             .context_window = model.context_window,
         });
+    }
+    // A cold claude-code session lists the Claude subscription's models too: a pick of one
+    // moves it to ymir's agent (`move_on_pick`).
+    if (runner.cold_claude()) {
+        for (descriptor_module.CATALOG) |model| {
+            if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
+            try models.append(arena, .{
+                .provider = model.provider,
+                .id = model.id,
+                .name = model.name,
+                .context_window = model.window,
+            });
+        }
     }
     const of = runner.agent.stats();
     if (of.provider.len > 0 and of.model.len > 0) {
