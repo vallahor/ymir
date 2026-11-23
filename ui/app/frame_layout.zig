@@ -325,6 +325,10 @@ pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
         .height = .grow,
         .fill = .surface,
         .radius = .card,
+        // Pane outlines are optional. Do not move the tab strip or the body contents.
+        .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,
+        .border_color = .pane_border,
+        .overlay_border = true,
     });
 }
 

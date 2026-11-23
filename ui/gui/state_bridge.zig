@@ -13,6 +13,7 @@ fn valid_id(bytes: []const u8) bool {
 /// Call once on a new App. The App owns its copy; no parsed JSON escapes.
 pub fn restore(app: *App, state: *const State, project_root: []const u8) Allocator.Error!void {
     std.debug.assert(app.current() == null and app.views.items.len == 0);
+    app.contrast = state.settings.contrast;
     app.panels.sidebar_w = state.layout.sidebar_w;
     app.panels.right_w = state.layout.right_w;
     app.panels.hidden.set(.left, state.layout.sidebar_hidden);
