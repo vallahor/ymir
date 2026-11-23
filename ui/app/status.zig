@@ -20,6 +20,8 @@ const assert = std.debug.assert;
 
 /// A longer model name shows its start.
 pub const MODEL_BYTES_MAX = 128;
+/// A longer root of an untrusted working tree shows its start.
+pub const TRUST_ROOT_BYTES_MAX = 512;
 /// The bytes of one text of the row.
 const PART_BYTES_MAX = 64;
 /// One spinner glyph per SPIN_MS.
@@ -222,6 +224,11 @@ pub const Status = struct {
     model_len: u8 = 0,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
     no_key: bool = false,
+    /// The session's working tree is not trusted: `x-ymir/state` gives `workspaceTrust` with
+    /// `"trusted": false`. Its files do not reach the agent, and its Git diff is not read.
+    untrusted: bool = false,
+    trust_root_bytes: [TRUST_ROOT_BYTES_MAX]u8 = undefined,
+    trust_root_len: u16 = 0,
     /// The value in force of each of SETTINGS, as an index in its values; null: unknown.
     current: [SETTINGS.len]?u8 = @splat(null),
     thinking_scope: ?wire.SettingLayer = null,
@@ -279,6 +286,33 @@ pub const Status = struct {
         return status.model_bytes[0..status.model_len];
     }
 
+    /// The root of the untrusted working tree; empty when the agent did not name it.
+    pub fn trust_root(status: *const Status) []const u8 {
+        return status.trust_root_bytes[0..status.trust_root_len];
+    }
+
+    /// The `workspaceTrust` of an `x-ymir/state` value. A state without it changes nothing.
+    fn take_trust(status: *Status, state: wire.Value) void {
+        const fields = switch (state) {
+            .object => |object| object,
+            else => return,
+        };
+        const trust = switch (fields.get("workspaceTrust") orelse return) {
+            .object => |object| object,
+            else => return,
+        };
+        status.untrusted = switch (trust.get("trusted") orelse return) {
+            .bool => |trusted| !trusted,
+            else => return,
+        };
+        const root = switch (trust.get("root") orelse .null) {
+            .string => |text| markdown.clip_utf8(text, TRUST_ROOT_BYTES_MAX),
+            else => "",
+        };
+        @memcpy(status.trust_root_bytes[0..root.len], root);
+        status.trust_root_len = @intCast(root.len);
+    }
+
     /// The value in force of the setting at `index`, or null.
     pub fn value_name(status: *const Status, index: u8) ?[]const u8 {
         const value = status.current[index] orelse return null;
@@ -301,6 +335,7 @@ pub const Status = struct {
         }
         if (std.mem.eql(u8, key, "x-ymir/state")) {
             status.no_key = !model_usable(value);
+            status.take_trust(value);
             return;
         }
         const index = setting_index(key) orelse return;
@@ -435,7 +470,8 @@ pub const Status = struct {
         for (0..count + 1) |i| {
             if (i == insert_at) {
                 if (more_skills != null) {
-                    action = try status.more.draw(ctx, width, leading);
+                    const trust = if (status.untrusted) status.trust_root() else null;
+                    action = try status.more.draw(ctx, width, leading, trust);
                 } else {
                     status.more = .{};
                     if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
