@@ -2071,6 +2071,71 @@ test "codemode helpers: git case 43 reads one private repository through public 
     }
 }
 
+test "codemode helpers: git files bounds commit file lists" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const commit = "git -c user.name=test -c user.email=test@example.org commit -qm ";
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && touch original && git add original && " ++ commit ++
+            "first && git branch base && " ++
+            "touch f01 f02 f03 f04 f05 f06 f07 f08 f09 f10 f11 f12 f13 && " ++
+            "git add -- f* && " ++ commit ++ "second",
+    );
+    try testing.expect(!init.failed);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{
+            .source = "local l=git_data{files=true,log=1}.log; local c=l.items[1]; " ++
+                "return c.total_files..':'..#c.files..':'..c.files[12]..':'..tostring(l.more)",
+            .text = "13:12:f12:true",
+        },
+        .{
+            .source = "local s=git{files=true,log=1}; return " ++
+                "s:find('shown: 1 newest (log=2 shows more)',1,true) ~= nil and " ++
+                "s:find('commits[1]{hash,subject,files}:',1,true) ~= nil and " ++
+                "s:find('f12 … 1 more',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local l=git_data{files=true,base='base',paths={'f13'}}.log; " ++
+                "return l.items[1].total_files..':'..l.items[1].files[1]..':'..tostring(l.more)",
+            .text = "1:f13:false",
+        },
+        .{
+            .source = "return git_data{files=true,range='base..HEAD'}.log.items[1].files[1]",
+            .text = "f01",
+        },
+        .{
+            .source = "return git{files=true,range='base..HEAD'}:" ++
+                "find('commits[1]{hash,subject,files}:',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "return #git_data{files=true,rev='HEAD'}.log.items",
+            .text = "0",
+        },
+    }, 1..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i, fake.results.items.len);
+    }
+}
+
 test "codemode helpers: git rejects invalid fields before bash" {
     const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
         "log, files, context, blame, audit, symbols";

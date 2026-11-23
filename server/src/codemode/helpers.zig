@@ -5037,6 +5037,7 @@ fn git_incomplete(c: Call) LuaFailure {
 const GitRows = struct {
     status: []const u8,
     log: []const u8,
+    file_log: ?git_report.CommitLog = null,
     diff: []const u8,
     check: []const u8,
 };
@@ -5058,26 +5059,7 @@ fn git_data_rows(c: Call, out: TableId, rows: GitRows, from: []const u8, log: i6
     const status_result = try git_section(c, out, "status", status_items);
     try put(ev, status_result, "total", value.int_value(status_count));
 
-    const log_items = try new_list(ev);
-    var commits = std.mem.tokenizeScalar(u8, rows.log, '\n');
-    var commit_count: i64 = 0;
-    var more = false;
-    while (commits.next()) |line| {
-        if (commit_count == log) {
-            more = true;
-            break;
-        }
-        const hash, const subject = std.mem.cutScalar(u8, line, '\t') orelse
-            return git_incomplete(c);
-        const row = try new_table(ev);
-        try put_text(ev, row, "hash", hash);
-        try put_text(ev, row, "subject", subject);
-        try put(ev, row, "files", value.table_value(try new_list(ev)));
-        commit_count += 1;
-        try set_at(ev, log_items, commit_count, value.table_value(row));
-    }
-    const log_result = try git_section(c, out, "log", log_items);
-    try put(ev, log_result, "more", bool_value(more));
+    try git_data_log(c, out, rows, log);
 
     try git_data_diff(c, out, rows.diff, from);
     const check_rows = try new_list(ev);
@@ -5090,6 +5072,56 @@ fn git_data_rows(c: Call, out: TableId, rows: GitRows, from: []const u8, log: i6
     }
     const check_result = try git_section(c, out, "check", check_rows);
     try put(ev, check_result, "total", value.int_value(check_count));
+}
+
+fn git_data_log(c: Call, out: TableId, rows: GitRows, limit: i64) LuaFailure!void {
+    const ev = c.ev;
+    const items = try new_list(ev);
+    var more = false;
+    if (rows.file_log) |log| {
+        more = log.more;
+        for (log.commits, 1..) |*commit, i| {
+            const row = try git_commit_row(ev, commit.hash, commit.subject, .{
+                .files = commit.files[0..@min(git_report.FILES_MAX, commit.total_files)],
+                .total = commit.total_files,
+            });
+            try set_at(ev, items, @intCast(i), value.table_value(row));
+        }
+    } else {
+        var commits = std.mem.tokenizeScalar(u8, rows.log, '\n');
+        var count: i64 = 0;
+        while (commits.next()) |line| {
+            if (count == limit) {
+                more = true;
+                break;
+            }
+            const hash, const subject = std.mem.cutScalar(u8, line, '\t') orelse
+                return git_incomplete(c);
+            const row = try git_commit_row(ev, hash, subject, .{});
+            count += 1;
+            try set_at(ev, items, count, value.table_value(row));
+        }
+    }
+    const section = try git_section(c, out, "log", items);
+    try put(ev, section, "more", bool_value(more));
+}
+
+fn git_commit_row(
+    ev: *Eval,
+    hash: []const u8,
+    subject: []const u8,
+    paths: struct { files: []const []const u8 = &.{}, total: u32 = 0 },
+) LuaFailure!TableId {
+    const row = try new_table(ev);
+    try put_text(ev, row, "hash", hash);
+    try put_text(ev, row, "subject", subject);
+    const files = try new_list(ev);
+    for (paths.files, 1..) |path, i| {
+        try set_at(ev, files, @intCast(i), try value.str_copy(&ev.o, ev.arena, path));
+    }
+    try put(ev, row, "files", value.table_value(files));
+    try put(ev, row, "total_files", value.int_value(paths.total));
+    return row;
 }
 
 fn git_data_diff(c: Call, out: TableId, stats: []const u8, from: []const u8) LuaFailure!void {
@@ -5150,6 +5182,7 @@ fn git_worktree(
     log: i64,
     context: i64,
     hunks: bool,
+    files: bool,
 ) Allocator.Error![]const u8 {
     var cmd: std.ArrayList(u8) = .empty;
     try cmd.print(
@@ -5171,8 +5204,11 @@ fn git_worktree(
     try cmd.print(
         arena,
         "{s}{s} status --porcelain=v1{s}" ++
-            "{s}{s} log --format='%h%x09%s' -n {d}{s}{s}",
-        .{ sep, g, scope, sep, g, log, if (base != null) " \"$fork\"..HEAD" else "", scope },
+            "{s}{s} log {s} -n {d}{s}{s}",
+        .{
+            sep,                                          g,     scope, sep, g, git_log_format(files), log,
+            if (base != null) " \"$fork\"..HEAD" else "", scope,
+        },
     );
     try cmd.print(
         arena,
@@ -5223,7 +5259,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         "{s}: audit takes base= or nothing (the worktree), not rev=",
         .{c.name()},
     );
-    for ([_][]const u8{ "files", "audit", "symbols" }) |field| {
+    for ([_][]const u8{ "audit", "symbols" }) |field| {
         if (value.truthy(get(ev, t, field))) return c.failf(
             "{s}: {s}= is not available in this server yet",
             .{ c.name(), field },
@@ -5248,7 +5284,9 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             );
         }
     }
-    const log = try git_count(c, t, "log", 5);
+    const files = value.truthy(get(ev, t, "files"));
+    if (files and scope.items.len == 0) try scope.appendSlice(arena, " --");
+    const log = try git_log_limit(c, t, files);
     const context = try git_count(c, t, "context", 3);
     const hunks = value.truthy(get(ev, t, "hunks")) or filtered;
     const show = get(ev, t, "show");
@@ -5335,12 +5373,15 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             g, context, scope.items,
         });
     } else if (range.kind == .string) {
-        const r = try quote(arena, value.as_str(&ev.o, range));
-        try command.print(
-            arena,
-            "{s} log --oneline -n {d} {s}{s} && {s} diff --stat {s}{s}",
-            .{ g, log, r, scope.items, g, r, scope.items },
-        );
+        const range_text = value.as_str(&ev.o, range);
+        if (files and std.mem.startsWith(u8, range_text, "-")) {
+            return c.failf("{s}: bad range", .{c.name()});
+        }
+        const r = try quote(arena, range_text);
+        if (!files) try command.print(arena, "{s} log --oneline -n {d} {s}{s} && ", .{
+            g, log, r, scope.items,
+        });
+        try command.print(arena, "{s} diff --stat {s}{s}", .{ g, r, scope.items });
         source = r;
         patch_of = try arena.print("{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
     } else return git_worktree(
@@ -5348,20 +5389,22 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         g,
         scope.items,
         if (base.kind == .string) value.as_str(&ev.o, base) else null,
-        log + @as(i64, @intFromBool(c.helper == .git_data)),
+        log + @as(i64, @intFromBool(c.helper == .git_data or files)),
         context,
         hunks,
+        files,
     );
-    if (c.helper == .git_data) {
+    if (c.helper == .git_data or files) {
         try git_history_records(arena, &command, .{
             .git = g,
             .source = source,
             .scope = scope.items,
             .single = rev.kind == .string,
             .log = log,
+            .files = files,
         });
     }
-    if (c.helper == .git_data or filtered) {
+    if (c.helper == .git_data or filtered or files) {
         if (hunks) {
             try command.print(arena, "{s}{{ {s}{s}; }} | head -n {d} | head -c {d}", .{
                 git_report.NEXT,
@@ -5383,7 +5426,18 @@ const GitHistory = struct {
     scope: []const u8,
     single: bool,
     log: i64,
+    files: bool,
 };
+
+fn git_log_format(files: bool) []const u8 {
+    return if (files) git_report.FILE_LOG_FORMAT else "--format='%h%x09%s'";
+}
+
+fn git_log_limit(c: Call, t: TableId, files: bool) LuaFailure!i64 {
+    const limit = try git_count(c, t, "log", 5);
+    if (!files) return limit;
+    return if (limit == 0) 5 else @min(limit, git_report.LOG_MAX);
+}
 
 fn git_history_records(
     arena: Allocator,
@@ -5398,9 +5452,15 @@ fn git_history_records(
     if (history.single) {
         try command.print(arena, "{s}{s} show -s --format='%B' {s}", .{ sep, g, src });
     }
-    try command.print(arena, "{s}{s} log --format='%h%x09%s' -n {d} {s}{s}", .{
-        sep, g, if (history.single) 1 else history.log + 1, src, scope,
-    });
+    if (history.single and history.files) {
+        // A single revision shows its message and diff, not a commit list.
+        try command.appendSlice(arena, sep ++ ":");
+    } else {
+        try command.print(arena, "{s}{s} log {s} -n {d} {s}{s}", .{
+            sep,                                        g,   git_log_format(history.files),
+            if (history.single) 1 else history.log + 1, src, scope,
+        });
+    }
     try command.print(arena, "{s}{s} {s} --numstat {s}{s}", .{ sep, g, diff, src, scope });
     try command.print(arena, "{s}{{ {s} {s} --check {s}{s} || test $? -eq 2; }}", .{
         sep, g, diff, src, scope,
@@ -5591,9 +5651,10 @@ fn git_answer(
     const worktree = get(ev, t, "rev").kind != .string and
         get(ev, t, "range").kind != .string;
     const patch = value.truthy(get(ev, t, "hunks")) or names.len > 0;
-    if (out == null and names.len == 0) {
+    const files = value.truthy(get(ev, t, "files"));
+    if (out == null and names.len == 0 and !files) {
         if (!worktree) return output;
-        return git_worktree_text(c, output, base, patch);
+        return git_worktree_text(c, output, base, patch, null);
     }
     const end = "\n__ymir_git_end__";
     const complete = std.mem.trimEnd(u8, output, "\r\n");
@@ -5608,12 +5669,14 @@ fn git_answer(
         const commits = sections.next() orelse return git_incomplete(c);
         const diff = sections.next() orelse return git_incomplete(c);
         const check = sections.next() orelse return git_incomplete(c);
-        const log = try git_count(c, t, "log", 5);
+        const log = try git_log_limit(c, t, files);
+        const file_log = if (files) try git_file_log(c, commits, log) else null;
         if (out) |table| {
             const from = try git_data_header(c, table, header, base);
             try git_data_rows(c, table, .{
                 .status = status,
                 .log = commits,
+                .file_log = file_log,
                 .diff = diff,
                 .check = check,
             }, from, log);
@@ -5628,25 +5691,40 @@ fn git_answer(
             commits.len;
         const sep = git_report.BREAK;
         const work = try std.mem.concat(ev.arena, u8, &.{
-            header, sep, status, sep, commits[0..log_end], sep, diff, sep, check, end,
+            header, sep,  status, sep,   if (files) "" else commits[0..log_end],
+            sep,    diff, sep,    check, end,
         });
-        report = try git_worktree_text(c, work, base, false);
-    } else if (out) |table| {
+        report = try git_worktree_text(c, work, base, false, file_log);
+    } else if (out != null or files) {
         if (rev.len > 0) {
             const message = sections.next() orelse return git_incomplete(c);
-            try put_text(ev, table, "rev", rev);
-            try put_text(ev, table, "message", std.mem.trim(u8, message, "\n"));
+            if (out) |table| {
+                try put_text(ev, table, "rev", rev);
+                try put_text(ev, table, "message", std.mem.trim(u8, message, "\n"));
+            }
         }
         const commits = sections.next() orelse return git_incomplete(c);
         const diff = sections.next() orelse return git_incomplete(c);
         const check = sections.next() orelse return git_incomplete(c);
-        const log = if (rev.len > 0) 1 else try git_count(c, t, "log", 5);
-        try git_data_rows(c, table, .{
+        const log = if (rev.len > 0) 1 else try git_log_limit(c, t, files);
+        const file_log = if (files) try git_file_log(c, commits, log) else null;
+        if (out) |table| try git_data_rows(c, table, .{
             .status = "",
             .log = commits,
+            .file_log = file_log,
             .diff = diff,
             .check = check,
         }, if (rev.len > 0) rev else range, log);
+        if (file_log) |records_log| {
+            var summary: std.ArrayList(u8) = .empty;
+            try git_report.append_file_log(ev.arena, &summary, records_log);
+            const summary_text = std.mem.trimStart(u8, summary.items, "\n");
+            const diff_text = std.mem.trim(u8, header, "\n");
+            report = if (summary_text.len == 0) diff_text else if (diff_text.len == 0)
+                summary_text
+            else
+                try std.mem.concat(ev.arena, u8, &.{ summary_text, "\n", diff_text });
+        }
     }
     const hunks: []const GitHunk = if (patch) blk: {
         const body = sections.next() orelse return git_incomplete(c);
@@ -5658,13 +5736,23 @@ fn git_answer(
     return report;
 }
 
+fn git_file_log(c: Call, commits: []const u8, limit: i64) LuaFailure!git_report.CommitLog {
+    return git_report.parse_file_log(c.ev.arena, commits, @intCast(limit)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return git_incomplete(c),
+        };
+}
+
 fn git_worktree_text(
     c: Call,
     bytes: []const u8,
     base: []const u8,
     patch: bool,
+    file_log: ?git_report.CommitLog,
 ) LuaFailure![]const u8 {
-    return git_report.render(c.ev.arena, bytes, if (base.len > 0) base else null, patch) catch |err|
+    const name = if (base.len > 0) base else null;
+    return git_report.render(c.ev.arena, bytes, name, patch, file_log) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return git_incomplete(c),
