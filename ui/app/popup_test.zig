@@ -1163,7 +1163,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     screen.app.status.input = 30;
     screen.app.status.output = 20;
     screen.app.status.cost = 1;
-    screen.app.status.weekly_percent = 42;
+    try @import("usage_test_fixture.zig").weekly(&screen.app.status.usage, "0.42");
     try screen.settle();
     try open_more(&screen);
     const wide = try Testing.center_of(screen.ctx, "status_more");
@@ -1339,7 +1339,7 @@ fn more_pixels(scale: f32) !void {
     screen.app.status.input = 123456;
     screen.app.status.output = 123456;
     screen.app.status.cost = 1234567.89;
-    screen.app.status.weekly_percent = 42;
+    try @import("usage_test_fixture.zig").weekly(&screen.app.status.usage, "0.42");
     try screen.settle();
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();

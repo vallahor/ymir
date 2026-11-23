@@ -431,6 +431,9 @@ pub const CommandKind = enum(u8) {
     @"host-build",
     window,
     @"wait-session",
+    @"usage-host",
+    @"usage-reply",
+    @"expect-usage-meter",
     // The reference runner's commands that this GUI does not serve.
     @"stats-reset",
     mem,
@@ -530,6 +533,9 @@ pub const Command = union(enum) {
     /// empty: its real one.
     host_build: Span,
     window: WindowAction,
+    usage_host: struct { unix_ms: i64, methods: Span },
+    usage_reply: Span,
+    expect_usage_meter: struct { used: u8, tick: u8 },
     unsupported: Unsupported,
 };
 
@@ -1264,6 +1270,15 @@ fn decode(
             for (args) |token| try script.spans.append(gpa, try script.add_text(gpa, token.text));
             break :drop .{ .drop = .{ .start = start, .len = @intCast(args.len) } };
         },
+        .@"usage-host" => .{ .usage_host = .{
+            .unix_ms = try number_of(i64, argument(args, 0)),
+            .methods = try script.add_text(gpa, argument(args, 1)),
+        } },
+        .@"usage-reply" => .{ .usage_reply = try script.add_text(gpa, argument(args, 0)) },
+        .@"expect-usage-meter" => .{ .expect_usage_meter = .{
+            .used = try number_of(u8, argument(args, 0)),
+            .tick = try number_of(u8, argument(args, 1)),
+        } },
         .@"expect-notdef" => .{ .expect_notdef = try number_or(u32, args, 0, 0) },
         .@"host-build" => .{ .host_build = try script.add_text(gpa, argument(args, 0)) },
         .window => .{

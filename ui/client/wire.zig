@@ -128,6 +128,7 @@ pub const Method = enum {
     @"x-ymir/symbols/find",
     @"x-ymir/grammars/status",
     @"x-ymir/grammars/install",
+    @"x-ymir/usage",
     @"x-ymir/providers/list",
     @"x-ymir/providers/key",
     @"x-ymir/providers/signin",
@@ -774,7 +775,7 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
-        .@"x-ymir/providers/list" => SessionParams,
+        .@"x-ymir/usage", .@"x-ymir/providers/list" => SessionParams,
         .@"x-ymir/providers/key" => ProviderKeyParams,
         .@"x-ymir/providers/signin" => ProviderSigninParams,
     };
@@ -811,6 +812,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
         .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
+        .@"x-ymir/usage" => struct { value: Value },
     };
 }
 

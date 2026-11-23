@@ -456,7 +456,6 @@ const Fixture = struct {
     draft_image: ?[]const u8 = null,
     settings: []const wire.SettingValue = &.{},
     stats: ?wire.SessionStats = null,
-    weekly_percent: ?u8 = null,
     commands: wire.CommandsListResult = .{},
     models: wire.ModelListResult = .{},
     sessions: []const wire.SessionSummary = &.{},
@@ -492,10 +491,6 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
     for (fixture.settings) |setting| app.take_setting(setting);
     if (fixture.stats) |stats| app.status.set_stats(stats);
-    if (fixture.weekly_percent) |pct| {
-        if (pct > 100) return error.InvalidQuota;
-        app.status.weekly_percent = pct;
-    }
     try app.palette.fill(app.gpa, fixture.commands, fixture.models, &.{});
     if (fixture.focus) |pane| app.focus = pane;
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
@@ -798,6 +793,8 @@ fn app_loop(
         }
         app.toasts.live_ms = renderer.now_ms();
         if (try link.read_host(app, client, arena, project)) pending = .host;
+        const clock = ymir_app.ProviderUsage.Clock.read(client.io);
+        if (try link.update_usage(app, client, arena, project, clock)) pending = .host;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (comptime WATCH_HOST) {
@@ -806,7 +803,10 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        const timeout_ms = renderer.frame_delay(schedule, pending != null);
+        var timeout_ms = renderer.frame_delay(schedule, pending != null);
+        if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
+            timeout_ms = @min(timeout_ms orelse delay, delay);
+        };
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);

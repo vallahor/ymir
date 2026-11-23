@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const usage = @import("provider_usage.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -126,6 +127,11 @@ const Reply = struct {
     @"error": ?ErrorObject = null,
 };
 
+fn integer_id(head: Head) ?i64 {
+    const value = head.id orelse return null;
+    return if (value == .integer) value.integer else null;
+}
+
 const Notification = struct {
     id: ?wire.Value = null,
     method: []const u8,
@@ -133,10 +139,13 @@ const Notification = struct {
 };
 
 /// The methods of `capabilities.methods` this client knows; `initialize` always. An empty
-/// list (a host that does not list them) is every method. Names this client does not call
-/// are skipped.
+/// list serves the legacy methods only. Experimental account views require explicit opt-in.
 fn served_of(names: []const []const u8) std.EnumSet(wire.Method) {
-    if (names.len == 0) return .full;
+    if (names.len == 0) {
+        var legacy: std.EnumSet(wire.Method) = .full;
+        legacy.remove(usage.METHOD);
+        return legacy;
+    }
     var served: std.EnumSet(wire.Method) = .initOne(.initialize);
     for (names) |name| {
         if (std.meta.stringToEnum(wire.Method, name)) |method| served.insert(method);
@@ -172,10 +181,10 @@ pub const Client = struct {
     pending_head: u32 = 0,
     subscriptions: [SUBSCRIPTIONS_MAX]Subscription = undefined,
     subscription_count: u32 = 0,
+    provider_usage: usage.Request = .{},
     last_error: RemoteError = .{},
-    /// The methods of `capabilities.methods` of the last `initialize`. A host that lists no
-    /// method serves all of them.
-    served: std.EnumSet(wire.Method) = .full,
+    /// Before the handshake assume legacy support. Experimental methods require opt-in.
+    served: std.EnumSet(wire.Method) = served_of(&.{}),
 
     pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
         const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
@@ -231,6 +240,7 @@ pub const Client = struct {
 
     /// Ends the link; the subscriptions stay for `reconnect`.
     pub fn close_link(client: *Client) void {
+        client.provider_usage = .{};
         const stream = client.stream orelse return;
         stream.close(client.io);
         client.stream = null;
@@ -245,6 +255,17 @@ pub const Client = struct {
         try client.send_line("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n");
         client.served = served_of(result.capabilities.methods);
         return result;
+    }
+
+    /// Send one account view request. The regular readers collect its result without waiting.
+    pub fn begin_provider_usage(client: *Client, session: []const u8) Error!void {
+        assert(client.serves(usage.METHOD));
+        assert(session.len > 0 and session.len <= SESSION_ID_BYTES_MAX);
+        const id = client.next_id;
+        client.next_id += 1;
+        const params: wire.Params(usage.METHOD) = .{ .session = session };
+        try client.send_request(@tagName(usage.METHOD), id, params);
+        client.provider_usage.begin(id);
     }
 
     /// The host lists `method` in its capabilities.
@@ -338,10 +359,10 @@ pub const Client = struct {
                 try client.push_pending(line);
                 continue;
             }
-            const reply_id = if (head.id) |value| switch (value) {
-                .integer => |number| number,
-                else => null,
-            } else null;
+            const reply_id = integer_id(head);
+            if (client.provider_usage.receive(reply_id, client.scratch.allocator(), line)) {
+                continue;
+            }
             if (reply_id != id) {
                 stale += 1;
                 continue;
@@ -396,6 +417,13 @@ pub const Client = struct {
     /// The message of `line`, or null for a line a reader skips: a reply (no method), or a
     /// durable event at or under its session's delivered seq (sent twice across a reconnect).
     fn take_message(client: *Client, arena: Allocator, line: []const u8) Error!?Message {
+        if (client.provider_usage.id != null) {
+            const head = client.decode_head(line) catch return error.BadMessage;
+            if (head.method == null) {
+                const scratch = client.scratch.allocator();
+                if (client.provider_usage.receive(integer_id(head), scratch, line)) return null;
+            }
+        }
         const message = (try decode_message(arena, line)) orelse return null;
         switch (message) {
             .event => |event| if (event.seq) |seq| {

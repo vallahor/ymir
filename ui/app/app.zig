@@ -53,7 +53,7 @@ const THEME_NAME_BYTES_MAX = 64;
 /// A longer project name in the breadcrumb shows its start.
 pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
-pub const Error = ymui.context.Error || Allocator.Error;
+pub const Error = @import("usage_view.zig").Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{
     TooManySessions,
@@ -838,6 +838,7 @@ pub const App = struct {
         } else if (app.skills.shown) {
             app.skills_dismiss(ctx, false);
         }
+        app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
             try app.take_keys(ctx);
@@ -1060,6 +1061,7 @@ pub const App = struct {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
         if (cards.center <= 0 or status_lines == 0 or app.active_worker_tab() != null) {
+            app.status.usage_popover.dismiss(&app.status.usage);
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         }
