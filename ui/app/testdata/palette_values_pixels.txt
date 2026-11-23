@@ -16,16 +16,18 @@ text 159,43 14x14 role=ui color=muted "◉" icon=eye
 text 193,43 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 227,43 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,72 240x382
-rectangle 10,72 240x66 color=surface radius=card
+rectangle 10,72 240x66 color=hover radius=card
 text 25,81 14x14 role=ui color=muted "▱" icon=oct_folder
-scissor_start 50,88 162x0
+scissor_start 50,80 162x16
+text 50,80 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 223,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 14,104 232x30 color=selection radius=round tag=session_0
-text 33,112 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,111 146x16
-text 58,111 112x16 role=medium color=strong "Fix the parser"
+text 32,111 8x16 role=ui color=focus "●"
+scissor_start 50,111 150x16
+text 50,111 112x16 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
+text 210,112 28x14 role=small color=faint "idle"
 scissor_end 0,0 0x0
 rectangle 10,460 32x32 color=hover radius=round tag=side_settings
 text 19,469 14x14 role=ui color=strong "⚙" icon=oct_gear

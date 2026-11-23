@@ -17,20 +17,23 @@ text 159,43 14x14 role=ui color=muted "◉" icon=eye
 text 193,43 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 227,43 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,72 240x82
-rectangle 10,72 240x94 color=surface radius=card
+rectangle 10,72 240x94 color=hover radius=card
 text 33,80 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,79 146x16
+scissor_start 58,79 121x16
 text 58,79 112x16 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
+text 189,80 49x14 role=small color=accent "running"
 rectangle 14,102 232x30 color=selection radius=round tag=session_1
-text 33,110 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,109 146x16
-text 58,109 48x16 role=medium color=strong "s_beta"
+text 32,109 8x16 role=ui color=focus "●"
+scissor_start 50,109 150x16
+text 50,109 48x16 role=medium color=strong "s_beta"
 scissor_end 0,0 0x0
+text 210,110 28x14 role=small color=faint "idle"
 text 33,140 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,139 146x16
-text 58,139 112x16 role=medium color=text "Write the docs"
+scissor_start 58,139 93x16
+text 58,139 88x16 role=medium color=text "Write the …"
 scissor_end 0,0 0x0
+text 161,140 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
