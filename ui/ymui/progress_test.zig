@@ -297,3 +297,64 @@ test "ymui wave8 spinner: a custom icon turns at the chosen period in pixels onl
         try std.testing.expectEqual(measure.unit == .pixel, frame.wake_at_ms != null);
     }
 }
+const Ring = struct {
+    value: f32 = 0.75,
+    name: []const u8 = "Upload status",
+
+    pub fn run(ring: *const Ring, ctx: *Context) @import("canvas.zig").Error!void {
+        try progress.progress_ring_begin(ctx, @src(), ring.value, .{
+            .tag = "progress_ring",
+            .tone = .success,
+            .accessible_label = ring.name,
+        });
+        defer progress.progress_ring_end(ctx);
+        _ = try element.label(ctx, @src(), "75%", .{ .tag = "progress_inner", .wrap = .none });
+    }
+};
+
+fn has_progress_name(frame: *const command.Frame, id: Id, name: []const u8) bool {
+    for (frame.data) |data| {
+        if (data.id != id or data.semantic != .progress) continue;
+        if (std.mem.eql(u8, name, frame.bytes(data.label))) return true;
+    }
+    return false;
+}
+
+test "ymui progress: a ring centers custom content in pixels and retains it in cells" {
+    for ([_]Metrics{ pixels, cells }) |frame_metrics| {
+        var probe = try Probe(*const Ring).init(frame_metrics, .{});
+        defer probe.deinit();
+        const ring: Ring = .{};
+        _ = try probe.settle(&ring);
+        const outer = try probe.box_of("progress_ring");
+        const content = try probe.box_of("progress_inner");
+        try std.testing.expectApproxEqAbs(outer.center().x, content.center().x, 0.01);
+        try std.testing.expectApproxEqAbs(outer.center().y, content.center().y, 0.01);
+        const frame = try probe.frame_at(0, &ring);
+        const progress_id = try probe.id_of("progress_ring");
+        try std.testing.expect(has_progress_name(&frame, progress_id, ring.name));
+        if (frame_metrics.unit == .pixel) {
+            try std.testing.expectEqual(outer.width, outer.height);
+            try std.testing.expectEqual(2, frame.shapes.len);
+            try std.testing.expectEqual(.success, frame.shapes[1].paint.fill);
+        } else {
+            try std.testing.expectEqual(0, frame.shapes.len);
+            try std.testing.expectEqual(outer, content);
+        }
+    }
+}
+
+test "ymui progress: a ring clamps the value and names a zero value without a label" {
+    var probe = try Probe(*const Ring).init(pixels, .{});
+    defer probe.deinit();
+    var ring: Ring = .{ .value = std.math.nan(f32), .name = "" };
+    _ = try probe.settle(&ring);
+    const empty = try probe.frame_at(0, &ring);
+    try std.testing.expectEqual(1, empty.shapes.len);
+    const progress_id = try probe.id_of("progress_ring");
+    try std.testing.expect(has_progress_name(&empty, progress_id, "0%"));
+    ring.value = 2;
+    const full = try probe.frame_at(16, &ring);
+    try std.testing.expectEqual(2, full.shapes.len);
+    try std.testing.expectEqual(full.shapes[0].points.len, full.shapes[1].points.len);
+}
