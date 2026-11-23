@@ -42,7 +42,7 @@ const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
 const approval_module = @import("../policy/approval.zig");
 const GRANTS_MAX = @import("../policy/check.zig").GRANTS_MAX;
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
@@ -242,7 +242,7 @@ pub const Options = struct {
     db_path: ?[]const u8 = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
-    plugins: ?*plugin_host.Host = null,
+    plugins: ?*Host = null,
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
@@ -450,7 +450,7 @@ pub const Runner = struct {
     /// How the last turn ended and the agent's last text in it (a worker's answer).
     last_status: protocol.TurnStatus = .running,
     last_text: std.ArrayList(u8) = .empty,
-    plugins: ?*plugin_host.Host,
+    plugins: ?*Host,
     limit: ?limit_module.Hook,
     shells: ?*procs_module.Procs,
     gate: agent_module.Gate,
@@ -3649,10 +3649,14 @@ pub const Runner = struct {
         _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
         const host = runner.plugins orelse return runner.reply_unsupported(message.id, message.method, "this runner has no plugins");
         if (runner.turn.items.len > 0) return runner.reply_kind(message.id, .conflict, "a plugin reload waits for an idle point: a turn runs");
-        var refused: plugin_host.Diagnostics = .{};
+        var refused: Host.Diagnostics = .{};
         host.reload(arena, &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => |refusal| return runner.reply_kind(message.id, .invalid_params, try plugin_host.describe(arena, refusal, refused)),
+            else => |refusal| return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                try Host.describe(arena, refusal, refused),
+            ),
         };
         try runner.reply(message.id, protocol.XResult{ .value = .{ .json = try host.inspect(arena) } });
     }

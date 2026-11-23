@@ -38,7 +38,7 @@ const languages = @import("../settings/languages.zig");
 const mcp = @import("../mcp/root.zig");
 const guard_module = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const plugin_registry = @import("../plugin/registry.zig");
 const Coordination = @import("coordination.zig").Coordination;
 const stream_module = @import("../codemode/stream.zig");
@@ -82,7 +82,7 @@ pub const Inputs = struct {
     auto_download: bool = false,
     session: []const u8,
     /// The session's plugins; it outlives the catalog. Null: no plugin tools.
-    plugins: ?*plugin_host.Host = null,
+    plugins: ?*Host = null,
     /// The coordination tools (start{}, msg, wait and the others), put on top of the catalog
     /// that codemode calls; it outlives the catalog. Null: none.
     coordination: ?*Coordination = null,
@@ -378,7 +378,7 @@ const AgentTools = struct {
     mcp_count: usize,
     codemode: *agent_tool.AgentTool,
     /// The session's plugins; null: no plugin tools.
-    host: ?*plugin_host.Host,
+    host: ?*Host,
     schemas: []const types.ToolSchema = &.{},
     /// Holds `schemas` and the plugin tool texts.
     memory: std.heap.ArenaAllocator,
@@ -400,7 +400,12 @@ const AgentTools = struct {
 
     const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream, .folded = folded, .request = request };
 
-    fn init(gpa: Allocator, mcp_set: *mcp.tools.Set, codemode: *agent_tool.AgentTool, host: ?*plugin_host.Host) Allocator.Error!AgentTools {
+    fn init(
+        gpa: Allocator,
+        mcp_set: *mcp.tools.Set,
+        codemode: *agent_tool.AgentTool,
+        host: ?*Host,
+    ) Allocator.Error!AgentTools {
         var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
         errdefer out.memory.deinit();
         try out.make_schemas(&.{});
@@ -674,7 +679,7 @@ const PluginCatalog = struct {
     inner: Catalog,
     /// The count of MCP tools at the end of `inner`'s list.
     mcp_count: usize,
-    host: ?*plugin_host.Host,
+    host: ?*Host,
     /// The inner harness tools, the plugin tools of `generation`, then the inner MCP tools.
     tools: []const Tool = &.{},
     /// Holds `tools` and the plugin tool names.
@@ -691,7 +696,7 @@ const PluginCatalog = struct {
 
     const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-    fn init(gpa: Allocator, inner: Catalog, mcp_count: usize, host: ?*plugin_host.Host) PluginCatalog {
+    fn init(gpa: Allocator, inner: Catalog, mcp_count: usize, host: ?*Host) PluginCatalog {
         var out: PluginCatalog = .{ .gpa = gpa, .inner = inner, .mcp_count = mcp_count, .host = host, .memory = .init(gpa), .slots = undefined };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
@@ -719,7 +724,7 @@ const PluginCatalog = struct {
         return plugin_catalog.tools;
     }
 
-    fn make_tools(plugin_catalog: *PluginCatalog, host: *plugin_host.Host) Allocator.Error![]const Tool {
+    fn make_tools(plugin_catalog: *PluginCatalog, host: *Host) Allocator.Error![]const Tool {
         var next: std.heap.ArenaAllocator = .init(plugin_catalog.gpa);
         errdefer next.deinit();
         const arena = next.allocator();
@@ -949,7 +954,7 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = base,
@@ -1006,7 +1011,7 @@ test "session catalog: the plugin tool list follows a reload" {
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = base,
@@ -1076,12 +1081,12 @@ test "session catalog: tool order: the model's tools are harness, then plugin, t
 }
 
 /// A host with the demo plugin installed, trusted, enabled and published.
-fn demo_host(tmp: *std.testing.TmpDir, arena: Allocator) !*plugin_host.Host {
+fn demo_host(tmp: *std.testing.TmpDir, arena: Allocator) !*Host {
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    const host = try arena.create(plugin_host.Host);
+    const host = try arena.create(Host);
     host.* = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
@@ -1115,7 +1120,7 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try tmp.dir.createDirPath(testing.io, "source");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = PLUGIN_MANIFEST });
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = PLUGIN_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = base,

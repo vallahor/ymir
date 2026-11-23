@@ -109,7 +109,7 @@ pub const Project = struct {
     exe_len: u32 = 0,
     /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
     /// on the starts and usage of its runs. Open only with a state folder.
-    plugins: plugin_host.Host = undefined,
+    plugins: plugin_host = undefined,
     plugins_open: bool = false,
     limit_route: limit_module.PluginsRoute = undefined,
 
@@ -433,7 +433,7 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
     for (providers_descriptor.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
     const plugins_dir = std.fs.path.join(arena, &.{ h.config.state_root, plugin_host.PLUGINS_FOLDER }) catch return;
     const store_path = std.fs.path.join(arena, &.{ h.config.state_root, plugin_consent.STORE_FILE }) catch return;
-    project.plugins = plugin_host.Host.init(h.gpa, h.io, .{
+    project.plugins = plugin_host.init(h.gpa, h.io, .{
         .plugins_dir = plugins_dir,
         .store_path = store_path,
         .root = root,

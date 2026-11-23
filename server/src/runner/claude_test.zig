@@ -14,7 +14,7 @@ const SystemClock = @import("../clock.zig").SystemClock;
 const test_options = @import("test_options");
 const plugin_descriptor = @import("../plugin/descriptor.zig");
 const plugin_registry = @import("../plugin/registry.zig");
-const plugin_host = @import("../plugin/host.zig");
+const Host = @import("../plugin/host.zig");
 const PolicyGate = @import("../policy/gate.zig").PolicyGate;
 const policy_layers = @import("../policy/layers.zig");
 const workers_db = @import("../workers/db.zig");
@@ -63,7 +63,12 @@ const Fixture = struct {
         return fixture.open_agent(fixture.claude.agent(), backend, null);
     }
 
-    fn open_agent(fixture: *Fixture, agent: agent_module.Agent, backend: claude_module.Backend, plugins: ?*plugin_host.Host) !Runner {
+    fn open_agent(
+        fixture: *Fixture,
+        agent: agent_module.Agent,
+        backend: claude_module.Backend,
+        plugins: ?*Host,
+    ) !Runner {
         return Runner.open(testing.allocator, testing.io, &fixture.out.writer, .{
             .root = fixture.root,
             .session = "s_1",
@@ -529,7 +534,7 @@ test "runner claude: route reload: a plugin reload that enables a claude-subscri
     try fixture.tmp.dir.createDirPath(testing.io, "source");
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = ROUTE_MANIFEST });
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = ROUTE_ENTRY });
-    var host: plugin_host.Host = try .init(testing.allocator, testing.io, .{
+    var host: Host = try .init(testing.allocator, testing.io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ fixture.root, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ fixture.root, "plugins.db" }),
         .root = fixture.root,

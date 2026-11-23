@@ -524,7 +524,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
     var service_http: plugin.service.HttpTransport = .init(gpa, io);
     defer service_http.deinit();
-    var plugins: plugin.host.Host = try .init(gpa, io, .{
+    var plugins: plugin.host = try .init(gpa, io, .{
         .plugins_dir = try layout.file(arena, os, plugin.host.PLUGINS_FOLDER),
         .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
         .root = root,
