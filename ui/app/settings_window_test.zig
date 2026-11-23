@@ -163,6 +163,78 @@ test "settings window: search lands on security and worker fields in their actua
     }
 }
 
+test "settings window: About shows the bundled GUI component licenses" {
+    const expected = [_][]const u8{
+        "Clay: Zlib",
+        "SDL3: Zlib",
+        "stb_truetype: MIT or public domain",
+        "Source Sans 3: OFL-1.1",
+        "Source Code Pro: OFL-1.1",
+        "Lucide icons: ISC",
+        "Feather subset: MIT",
+        "Octicons: MIT",
+        "JetBrains icons: Apache-2.0 and MIT",
+        "Catppuccin palette: MIT",
+        "Rosé Pine palette: MIT",
+        "Nord palette: MIT",
+        "Dracula palette: MIT",
+        "Kanagawa palette: MIT",
+        "Everforest palette: MIT",
+        "One Dark palette: MIT",
+        "Solarized palette: MIT",
+        "GitHub palette: MIT",
+        "Tokyo Night palette: Apache-2.0",
+        "Gruvbox palette: MIT",
+    };
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+        s.renderer.frame_metrics = metrics;
+        try s.settle();
+        try testing.expect(!s.has("about_credits"));
+        try s.click("about");
+        try testing.expect(s.shows("\"About\" tag=settings_page"));
+        try testing.expect(s.shows("\"Component licenses\""));
+        try testing.expect(!s.has("settings_rows"));
+        try testing.expect(!s.has("thinking"));
+        const bounds = try s.rect("about_credits");
+        // Read each actual text command within the scroll clip. Advance only by whole rows.
+        var seen: [expected.len]bool = @splat(false);
+        for (0..expected.len) |_| {
+            for ([_][]const u8{
+                "settings_header", "settings_search", "settings_close", "settings_nav",
+                "settings_page",   "about",           "about_credits",  "settings_content",
+            }) |tag| try s.on_screen(tag);
+            for (s.ctx.commands.items) |cmd| {
+                if (cmd.kind != .text) continue;
+                const span = cmd.kind.text.text;
+                const bytes = s.ctx.text.items[span.start..][0..span.len];
+                for (expected, &seen) |credit, *visible| {
+                    if (!std.mem.eql(u8, credit, bytes)) continue;
+                    const box = cmd.box;
+                    try testing.expect(box.width > 0 and box.height > 0);
+                    try testing.expect(box.x >= bounds.x and box.y >= bounds.y);
+                    try testing.expect(box.x + box.width <= bounds.x + bounds.width);
+                    try testing.expect(box.y + box.height <= bounds.y + bounds.height);
+                    visible.* = true;
+                }
+            }
+            if (std.mem.allEqual(bool, &seen, true)) break;
+            try s.renderer.push(.{ .wheel = .{
+                .position = bounds.center(),
+                .delta = .{ .x = 0, .y = 1 },
+            } });
+            try s.settle();
+        }
+        try testing.expect(std.mem.allEqual(bool, &seen, true));
+        try s.click("general");
+        try testing.expect(!s.has("about_credits"));
+        try testing.expect(s.has("thinking"));
+        try testing.expectEqual(.none, s.app.take_intent());
+    }
+}
+
 test "settings window: sparse schemas keep the workspace boundary and final spacer" {
     var s: Screen = undefined;
     try s.init();
