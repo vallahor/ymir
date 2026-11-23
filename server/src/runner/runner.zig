@@ -36,7 +36,6 @@ const layers = @import("../settings/layers.zig");
 const files = @import("../settings/files.zig");
 const languages = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
-const queue_module = @import("queue.zig");
 const agent_module = @import("agent.zig");
 const folders_module = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
@@ -72,8 +71,8 @@ const claude_module = @import("claude.zig");
 const ask_card_module = @import("ask_card.zig");
 const backlog_module = @import("../workers/backlog.zig");
 pub const Backend = claude_module.Backend;
-pub const Queue = queue_module.Queue;
-pub const QUEUE_MAX = queue_module.QUEUE_MAX;
+pub const Queue = @import("queue.zig");
+pub const QUEUE_MAX = Queue.QUEUE_MAX;
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
