@@ -193,8 +193,8 @@ pub const Body = struct {
         ymui.row_end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none, null);
         if (gutter_color != null) ymui.row_end(ctx);
-        const separator: Color = if (change != null and !marked) .none else .border;
-        try stripe(ctx, @src(), g.separator, g.pitch, separator, null);
+        // The border covers the row fill. Adjacent strips meet at the snapped row edge.
+        try stripe(ctx, @src(), g.separator, g.pitch, .border, null);
         try stripe(ctx, @src(), g.text_pad, g.pitch, .none, null);
         const line = store.text(i);
         const spans = store.spans(i);
