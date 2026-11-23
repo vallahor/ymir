@@ -45,6 +45,10 @@ pub const progress = @import("progress.zig");
 pub const table = @import("table.zig");
 pub const plot = @import("plot.zig");
 pub const chart = @import("chart.zig");
+pub const tabs = @import("tabs.zig").tabs;
+pub const TabsOptions = @import("tabs.zig").TabsOptions;
+pub const tab_panel_begin = @import("tabs.zig").tab_panel_begin;
+pub const tab_panel_end = @import("tabs.zig").tab_panel_end;
 
 pub const Event = event.Event;
 pub const EventList = event.EventList;
@@ -204,4 +208,5 @@ test {
     _ = @import("clipboard_test.zig");
     _ = @import("input_group_test.zig");
     _ = @import("form_test.zig");
+    _ = @import("tabs_test.zig");
 }
