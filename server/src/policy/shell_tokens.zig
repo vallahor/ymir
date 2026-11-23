@@ -1,7 +1,8 @@
 //! Decoded command words, redirect operators and here-doc bodies, with source offsets.
 const std = @import("std");
 const assert = std.debug.assert;
-const Error = std.mem.Allocator.Error;
+const Error = std.mem.Allocator.Error || error{FlowLimit};
+pub const DEPTH_MAX = 64;
 
 pub const Op = enum {
     word,
@@ -48,6 +49,8 @@ pub const Token = struct {
     /// shell expands.
     bare: bool = false,
     dynamic: bool = false,
+    flow: enum { ordinary, syntax, definition, literal_keyword } = .ordinary,
+    command_substitution: bool = false,
     /// Only a body token: the offset of its redirect in this source.
     redirect_start: u32 = 0,
     start: u32,
@@ -59,6 +62,8 @@ const OPERATORS = [_]struct { text: []const u8, op: Op }{
     .{ .text = "&>>", .op = .append_all },
     .{ .text = "<<<", .op = .herestring },
     .{ .text = "<<-", .op = .heredoc_tabs },
+    .{ .text = ";;&", .op = .case_end },
+    .{ .text = ";&", .op = .case_end },
     .{ .text = ";;", .op = .case_end },
     .{ .text = "&&", .op = .and_and },
     .{ .text = "||", .op = .or_or },
@@ -149,6 +154,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
         var out: std.ArrayList(u8) = .empty;
         var bare = true;
         var dynamic = text[at] == '~';
+        var command_substitution = false;
         while (at < text.len and !ends_word(text[at])) {
             switch (text[at]) {
                 '\'' => {
@@ -182,6 +188,8 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                         if (byte == '$' or byte == '`') {
                             dynamic = true;
                             const end = substitution_end(text, at);
+                            command_substitution = command_substitution or
+                                has_command_substitution(text[at..end]);
                             try out.appendSlice(arena, text[at..end]);
                             at = end;
                             continue;
@@ -191,12 +199,15 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                     }
                 },
                 '\\' => {
+                    // An unquoted line continuation contributes no quoted byte to the word.
+                    if (at + 1 < text.len and text[at + 1] == '\n') {
+                        at += 2;
+                        continue;
+                    }
                     bare = false;
                     if (at + 1 >= text.len) {
                         try out.append(arena, '\\');
                         at += 1;
-                    } else if (text[at + 1] == '\n') {
-                        at += 2;
                     } else {
                         try out.append(arena, text[at + 1]);
                         at += 2;
@@ -205,6 +216,8 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
                 '$', '`' => {
                     dynamic = true;
                     const end = substitution_end(text, at);
+                    command_substitution = command_substitution or
+                        has_command_substitution(text[at..end]);
                     try out.appendSlice(arena, text[at..end]);
                     at = end;
                 },
@@ -219,6 +232,7 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
             .word = out.items,
             .bare = bare,
             .dynamic = dynamic,
+            .command_substitution = command_substitution,
             .start = offset(start),
             .end = offset(at),
         });
@@ -234,58 +248,196 @@ pub fn lex(arena: std.mem.Allocator, text: []const u8) Error![]const Token {
             else => {},
         };
     }
-    classify_braces(tokens.items);
+    try classify(tokens.items);
     return tokens.items;
 }
 
-/// Braces are reserved words, not operators in arguments or redirect targets.
-fn classify_braces(tokens: []Token) void {
+const Keyword = enum {
+    @"{",
+    @"}",
+    @"!",
+    time,
+    @"if",
+    then,
+    @"else",
+    elif,
+    fi,
+    do,
+    done,
+    @"while",
+    until,
+    @"for",
+    select,
+    case,
+    in,
+    esac,
+    function,
+};
+const Compound = enum {
+    root,
+    group,
+    condition,
+    loop,
+    iterator,
+    subject,
+    case_in,
+    pattern,
+    alternative,
+    arm,
+};
+
+fn parentheses(tokens: []const Token) bool {
+    return tokens.len >= 2 and tokens[0].op == .open and tokens[1].op == .close;
+}
+
+/// Keep case patterns and declaration headers out of argv. Only a command head can
+/// introduce a compound; a quoted word, argument or redirect target cannot close one.
+fn classify(tokens: []Token) Error!void {
+    var stack: [DEPTH_MAX + 1]Compound = undefined;
+    var depth: usize = 0;
+    stack[0] = .root;
     var head = true;
     var target = false;
-    for (tokens) |*token| switch (token.op) {
-        .comment, .body, .odd_body, .open_body => {},
-        .word => {
-            if (target) {
-                target = false;
-            } else if (head and token.bare) {
-                const Keyword = enum {
-                    @"{",
-                    @"}",
-                    @"!",
-                    time,
-                    @"if",
-                    then,
-                    @"else",
-                    elif,
-                    do,
-                    @"while",
-                    until,
-                };
-                if (std.meta.stringToEnum(Keyword, token.word)) |keyword| switch (keyword) {
-                    .@"{" => token.op = .group_open,
-                    .@"}" => token.op = .group_close,
-                    else => {},
-                } else head = false;
-            } else head = false;
-        },
-        .read,
-        .write,
-        .append,
-        .clobber,
-        .write_all,
-        .append_all,
-        .write_dup,
-        .read_dup,
-        .read_write,
-        .heredoc,
-        .heredoc_tabs,
-        .herestring,
-        => target = true,
-        else => {
-            head = true;
+    var i: usize = 0;
+    while (i < tokens.len) : (i += 1) {
+        const token = &tokens[i];
+        const decoded = if (token.op == .word)
+            std.meta.stringToEnum(Keyword, token.word)
+        else
+            null;
+        const keyword = if (token.bare) decoded else null;
+        const state = &stack[depth];
+        switch (token.op) {
+            .comment, .body, .odd_body, .open_body => continue,
+            else => {},
+        }
+        if (target and token.op == .word) {
             target = false;
-        },
-    };
+            continue;
+        }
+        switch (state.*) {
+            .iterator => if (token.op == .word) {
+                if (head and keyword == .do) {
+                    state.* = .loop;
+                } else {
+                    head = false;
+                }
+                token.flow = .syntax;
+                continue;
+            },
+            .subject, .case_in => if (token.op == .word) {
+                token.flow = .syntax;
+                if (state.* == .subject) state.* = .case_in else if (keyword == .in) {
+                    state.* = .pattern;
+                }
+                continue;
+            },
+            .pattern, .alternative => {
+                if (state.* == .pattern and keyword == .esac) {
+                    state.* = .arm;
+                    head = true;
+                } else {
+                    token.flow = .syntax;
+                    if (token.op == .close) {
+                        state.* = .arm;
+                        head = true;
+                    } else if (token.op != .newline) state.* = .alternative;
+                    continue;
+                }
+            },
+            else => {},
+        }
+        switch (token.op) {
+            .word => {
+                const rest = tokens[i + 1 ..];
+                if (head and keyword == .function and rest.len > 0 and rest[0].op == .word) {
+                    token.flow = .syntax;
+                    i += 1;
+                    tokens[i].flow = .definition;
+                } else if (head and !token.dynamic and parentheses(rest)) {
+                    token.flow = .definition;
+                } else if (head and keyword != null) {
+                    const compound: ?Compound = switch (keyword.?) {
+                        .@"{" => .group,
+                        .@"if" => .condition,
+                        .@"while", .until => .loop,
+                        .@"for", .select => .iterator,
+                        .case => .subject,
+                        else => null,
+                    };
+                    if (compound) |kind| {
+                        if (depth == DEPTH_MAX) return error.FlowLimit;
+                        depth += 1;
+                        stack[depth] = kind;
+                        token.op = .group_open;
+                        head = keyword != .@"for" and keyword != .select;
+                    } else switch (keyword.?) {
+                        .@"}" => {
+                            if (state.* == .group) depth -= 1;
+                            token.op = .group_close;
+                            head = false;
+                        },
+                        .fi, .done, .esac => {
+                            const expected: Compound = switch (keyword.?) {
+                                .fi => .condition,
+                                .done => .loop,
+                                else => .arm,
+                            };
+                            if (state.* == expected) {
+                                depth -= 1;
+                                token.op = .group_close;
+                            }
+                            head = false;
+                        },
+                        .then, .@"else", .elif, .do, .@"!", .time => token.flow = .syntax,
+                        else => head = false,
+                    }
+                    continue;
+                } else {
+                    if (decoded != null) token.flow = .literal_keyword;
+                    head = false;
+                    continue;
+                }
+                if (parentheses(tokens[i + 1 ..])) {
+                    tokens[i + 1].flow = .syntax;
+                    tokens[i + 2].flow = .syntax;
+                    i += 2;
+                }
+            },
+            .read,
+            .write,
+            .append,
+            .clobber,
+            .write_all,
+            .append_all,
+            .write_dup,
+            .read_dup,
+            .read_write,
+            .heredoc,
+            .heredoc_tabs,
+            .herestring,
+            => target = true,
+            else => {
+                switch (token.op) {
+                    .open, .process_in, .process_out => {
+                        if (depth == DEPTH_MAX) return error.FlowLimit;
+                        depth += 1;
+                        stack[depth] = .group;
+                    },
+                    .close => if (state.* == .group) {
+                        depth -= 1;
+                    },
+                    .case_end => if (state.* == .arm) {
+                        state.* = .pattern;
+                    },
+                    else => {},
+                }
+                // After a subshell or process substitution, another word is not a new head.
+                head = token.op != .close;
+                target = false;
+            },
+        }
+    }
 }
 
 /// The bodies of the pending here-docs from `text[from..]` (the line after their header), one
@@ -361,6 +513,12 @@ fn delimiter_tag(raw: []const u8) []const u8 {
     var end: usize = 0;
     while (end < rest.len and is_word_byte(rest[end])) end += 1;
     return rest[0..end];
+}
+
+/// A command in an active expansion can read stdin, including inside a parameter default.
+fn has_command_substitution(expansion: []const u8) bool {
+    return std.mem.find(u8, expansion, "$(") != null or
+        std.mem.findScalar(u8, expansion, '`') != null;
 }
 
 /// The end of the expansion at `text[at]` (`$(...)`, backticks, `${...}` or `$name`): the

@@ -818,6 +818,7 @@ const CommandHead = struct {
     split: ?[]const u8 = null,
     /// `command -v name` looks the name up; it does not run it.
     lookup: bool = false,
+    bare_exec: bool = false,
 };
 
 /// The command word of a simple command: after assignments, keywords and wrappers with their
@@ -850,49 +851,117 @@ pub fn command_head(arena: std.mem.Allocator, words: []const []const u8) Error!C
             if (wrapper == .command and lookup_flag) head.lookup = true;
             at += if (VALUE_FLAGS.has(flag)) 2 else 1;
         }
+        head.bare_exec = wrapper == .exec and at >= words.len;
     }
     head.at = @min(at, words.len);
     return head;
 }
 
+const STDIN_PATHS = std.StaticStringMap(void).initComptime(.{
+    .{"/dev/stdin"},
+    .{"/dev/fd/0"},
+    .{"/proc/self/fd/0"},
+});
+
+const STDIN_LINKS_MAX = 40;
+
+/// Check the name before reading any link: the OS can map stdin to a pipe or an unrelated file.
+pub fn is_stdin_path(arena: std.mem.Allocator, context: Context, word: []const u8) Error!bool {
+    const operand = std.mem.trim(u8, word, " \t\r\n");
+    const lexical = try resolve_path(arena, context, operand);
+    if (STDIN_PATHS.has(operand) or STDIN_PATHS.has(lexical)) return true;
+    if (@import("builtin").os.tag == .windows) return false;
+
+    const io = context.io orelse return false;
+
+    // Keep .. in the filesystem walk: a directory link before it can change its parent.
+    const path = if (std.fs.path.isAbsolutePosix(operand))
+        operand
+    else if (std.mem.startsWith(u8, operand, "~/"))
+        try std.fs.path.join(arena, &.{ context.home, operand[2..] })
+    else if (std.mem.eql(u8, operand, "~"))
+        context.home
+    else
+        try std.fs.path.join(arena, &.{ context.cwd, operand });
+    if (!std.fs.path.isAbsolutePosix(path)) return false;
+    var pending = path;
+    var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (0..STDIN_LINKS_MAX + 1) |links| {
+        if (pending.len > std.Io.Dir.max_path_bytes) return false;
+        var it = std.mem.tokenizeScalar(u8, pending, '/');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) continue;
+            const prefix = pending[0..it.index];
+            // A device cannot supply a directory component. Never inspect its link target.
+            if (std.mem.eql(u8, part, "stdin") or std.mem.eql(u8, part, "0")) {
+                const name = try std.fs.path.resolveAllocPosix(arena, &.{prefix});
+                if (STDIN_PATHS.has(name)) return it.rest().len == 0;
+            }
+            const link = std.Io.Dir.readLinkAbsolute(io, prefix, &target);
+            const len = link catch |err| switch (err) {
+                error.NotLink => continue,
+                else => return false,
+            };
+            if (links == STDIN_LINKS_MAX) return false;
+            const base = if (std.fs.path.isAbsolutePosix(target[0..len]))
+                "/"
+            else
+                std.fs.path.dirnamePosix(prefix).?;
+            pending = try std.fs.path.join(arena, &.{ base, target[0..len], it.rest() });
+            const normalized = try std.fs.path.resolveAllocPosix(arena, &.{pending});
+            if (STDIN_PATHS.has(normalized)) return true;
+            break;
+        } else return false;
+    }
+    unreachable;
+}
+
 const ShellInput = union(enum) {
     stdin,
-    operand,
-    command: struct { script: ?[]const u8, after_operand: bool },
+    operand: []const u8,
+    command: struct { script: ?[]const u8, operand: ?[]const u8 },
 };
 
 /// Both policy passes use the same test for a shell that takes its script from stdin.
 pub fn shell_input(args: []const []const u8) ShellInput {
-    var operand = false;
+    var operand: ?[]const u8 = null;
     var stdin_mode = false;
     var at: usize = 0;
     while (at < args.len) : (at += 1) {
         const arg = args[at];
-        const set_option = arg.len == 2 and (arg[0] == '-' or arg[0] == '+') and
-            (arg[1] == 'o' or arg[1] == 'O');
+        const cluster = arg.len > 1 and (arg[0] == '-' or arg[0] == '+') and arg[1] != '-';
+        const set_option = cluster and (arg[arg.len - 1] == 'o' or arg[arg.len - 1] == 'O');
+        const file_option = std.meta.stringToEnum(enum { @"--rcfile", @"--init-file" }, arg);
+        if (operand == null and file_option != null and at + 1 < args.len) {
+            at += 1;
+            continue;
+        }
+        if (operand == null and (option_of(arg) == .@"--" or std.mem.eql(u8, arg, "-"))) {
+            // After -s, the remaining operands are script parameters, not a script path.
+            if (stdin_mode or at + 1 == args.len) return .stdin;
+            return .{ .operand = args[at + 1] };
+        }
+        const short = arg.len > 1 and arg[0] == '-' and arg[1] != '-';
+        if (operand == null and short and std.mem.findScalar(u8, arg, 's') != null) {
+            stdin_mode = true;
+        }
+        if (short and std.mem.findScalar(u8, arg, 'c') != null) {
+            return .{ .command = .{
+                .script = if (at + 1 < args.len) args[at + 1] else null,
+                .operand = operand,
+            } };
+        }
         if (set_option and at + 1 < args.len and !std.mem.startsWith(u8, args[at + 1], "-")) {
             at += 1;
             continue;
         }
-        if (!operand and (option_of(arg) == .@"--" or std.mem.eql(u8, arg, "-"))) {
-            // After -s, the remaining operands are script parameters, not a script path.
-            return if (stdin_mode or at + 1 == args.len) .stdin else .operand;
-        }
-        const short = arg.len > 1 and arg[0] == '-' and arg[1] != '-';
-        if (!operand and short and std.mem.findScalar(u8, arg, 's') != null) stdin_mode = true;
-        if (short and std.mem.findScalar(u8, arg, 'c') != null) {
-            return .{ .command = .{
-                .script = if (at + 1 < args.len) args[at + 1] else null,
-                .after_operand = operand,
-            } };
-        }
         const word = arg.len == 0 or (arg[0] != '-' and arg[0] != '+');
         if (word) {
             if (stdin_mode) return .stdin;
-            operand = true;
+            if (operand == null) operand = arg;
         }
     }
-    return if (operand) .operand else .stdin;
+    return if (operand) |path| .{ .operand = path } else .stdin;
 }
 
 /// The plan matches decoded redirects to consumers even if the body precedes a later stage.
@@ -901,7 +970,7 @@ fn queue_shell_inputs(parser: *Parser, source: Source) Error!InputPlan {
     const text = source.text;
     if (std.mem.find(u8, text, "<<") == null and std.mem.find(u8, text, "<(") == null and
         std.mem.find(u8, text, ">(") == null) return empty;
-    const plan = InputPlan.build(parser.arena, text) catch |err| switch (err) {
+    const plan = InputPlan.build(parser.arena, parser.context, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FlowLimit => {
             parser.lock("command too long to check");

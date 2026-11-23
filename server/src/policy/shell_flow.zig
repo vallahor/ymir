@@ -6,7 +6,7 @@ const shell_tokens = @import("shell_tokens.zig");
 
 const Error = std.mem.Allocator.Error || error{FlowLimit};
 const TOKENS_MAX = 8192;
-const DEPTH_MAX = 64;
+const DEPTH_MAX = shell_tokens.DEPTH_MAX;
 const Node = enum(u32) { none = std.math.maxInt(u32), _ };
 const Link = enum(u32) { none = std.math.maxInt(u32), _ };
 const Ports = struct { input: Node = .none, output: Node = .none };
@@ -16,9 +16,17 @@ const Frame = struct {
     upstream: Node = .none,
     words_start: usize,
     process_arg: bool = false,
+    redirected: bool = false,
+    persistent_input: Node = .none,
 };
 
 const Graph = struct {
+    tokens: []const shell_tokens.Token,
+    computed_command: bool = false,
+    functions: std.StringHashMapUnmanaged(void) = .empty,
+    words: std.ArrayList(u32) = .empty,
+    argv: std.ArrayList([]const u8) = .empty,
+    context: bash.Context,
     heads: std.ArrayList(Link) = .empty,
     edges: std.MultiArrayList(struct { source: Node, next: Link }) = .empty,
     sinks: std.ArrayList(Node) = .empty,
@@ -43,6 +51,7 @@ const Graph = struct {
         const ports: Ports = .{ .input = try graph.node(arena), .output = try graph.node(arena) };
         try graph.connect(arena, ports.input, ports.output);
         try graph.connect(arena, frame.upstream, ports.input);
+        try graph.connect(arena, frame.persistent_input, ports.input);
         try graph.connect(arena, frame.enclosing.input, ports.input);
         try graph.connect(arena, ports.output, frame.enclosing.output);
         frame.upstream = .none;
@@ -54,25 +63,66 @@ const Graph = struct {
         graph: *Graph,
         arena: std.mem.Allocator,
         frame: *Frame,
-        words: *std.ArrayList([]const u8),
     ) Error!void {
-        const argv = words.items[frame.words_start..];
-        defer words.shrinkRetainingCapacity(frame.words_start);
+        const indices = graph.words.items[frame.words_start..];
+        defer graph.words.shrinkRetainingCapacity(frame.words_start);
         defer frame.stage = .{};
         defer frame.process_arg = false;
-        if (argv.len == 0) return;
+        defer frame.redirected = false;
+        if (indices.len == 0) return;
+        try graph.argv.resize(arena, indices.len);
+        const argv = graph.argv.items;
+        for (indices, argv) |index, *arg| {
+            const token = graph.tokens[index];
+            // command_head skips reserved words and wrappers. Neither a quoted keyword
+            // nor a locally defined command should be skipped as a prefix.
+            arg.* = if (token.flow == .literal_keyword or graph.functions.contains(token.word))
+                ""
+            else
+                token.word;
+        }
         const head = try bash.command_head(arena, argv);
         if (head.lookup) return;
+        for (indices, argv) |index, *arg| arg.* = graph.tokens[index].word;
+        // Keep every possible descriptor input: a later command may duplicate one onto fd 0.
+        if (head.bare_exec and frame.redirected) frame.persistent_input = frame.stage.input;
         // env's split string names another command. Do not exclude a possible reader.
         if (head.split == null) {
             if (head.at == argv.len) return;
+            // A substitution can produce the command itself, not just feed its stdin.
+            if (substituted_input(graph.tokens[indices[head.at]])) graph.computed_command = true;
+            if (graph.functions.contains(argv[head.at])) {
+                try graph.sinks.append(arena, frame.stage.input);
+                return;
+            }
             const program = bash.Program.of(bash.basename(argv[head.at])) orelse return;
-            switch (program) {
-                .sh, .bash, .zsh, .dash, .ksh => switch (bash.shell_input(argv[head.at + 1 ..])) {
-                    .stdin => {},
-                    .operand, .command => if (!frame.process_arg) return,
+            const args = argv[head.at + 1 ..];
+            const path: ?[]const u8 = switch (program) {
+                .eval => script: {
+                    for (indices[head.at + 1 ..]) |index| {
+                        if (substituted_input(graph.tokens[index])) graph.computed_command = true;
+                    }
+                    break :script null;
+                },
+                .source, .@"." => path: {
+                    const at: usize = @intFromBool(args.len > 0 and std.mem.eql(u8, args[0], "--"));
+                    if (at == args.len and !frame.process_arg) return;
+                    break :path if (at < args.len) args[at] else null;
+                },
+                .sh, .bash, .zsh, .dash, .ksh => switch (bash.shell_input(args)) {
+                    .stdin => null,
+                    .operand => |operand| operand,
+                    .command => |c| path: {
+                        if (c.operand == null and !frame.process_arg) return;
+                        break :path c.operand;
+                    },
                 },
                 else => return,
+            };
+            if (path) |operand| {
+                if (!frame.process_arg and !try bash.is_stdin_path(arena, graph.context, operand)) {
+                    return;
+                }
             }
         }
         try graph.sinks.append(arena, frame.stage.input);
@@ -96,6 +146,11 @@ const Graph = struct {
         return seen;
     }
 };
+
+/// The output is not static script text if an active substitution can contain a here-input.
+fn substituted_input(token: shell_tokens.Token) bool {
+    return token.command_substitution and std.mem.find(u8, token.word, "<<") != null;
+}
 
 fn redirect(op: shell_tokens.Op) bool {
     return switch (op) {
@@ -131,24 +186,28 @@ pub const Plan = struct {
         return plan.unknown;
     }
 
-    pub fn build(arena: std.mem.Allocator, text: []const u8) Error!Plan {
+    pub fn build(arena: std.mem.Allocator, context: bash.Context, text: []const u8) Error!Plan {
         if (text.len > bash.COMMAND_BYTES_MAX) return error.FlowLimit;
         const tokens = try shell_tokens.lex(arena, text);
         for (tokens) |token| switch (token.op) {
             .heredoc, .heredoc_tabs, .herestring, .process_in, .process_out => break,
+            .word => if (substituted_input(token)) break,
             else => {},
         } else return .{ .tokens = tokens };
         if (tokens.len > TOKENS_MAX) return error.FlowLimit;
 
-        var graph: Graph = .{};
+        var graph: Graph = .{ .tokens = tokens, .context = context };
+        for (tokens) |token| {
+            if (token.flow == .definition) try graph.functions.put(arena, token.word, {});
+        }
         var sources: std.MultiArrayList(struct { offset: u32, node: Node }) = .empty;
-        var words: std.ArrayList([]const u8) = .empty;
         var stack: [DEPTH_MAX + 1]Frame = undefined;
         stack[0] = .{ .words_start = 0 };
         var depth: usize = 0;
         var index: usize = 0;
         while (index < tokens.len) : (index += 1) {
             const token = tokens[index];
+            if (token.flow == .syntax or token.flow == .definition) continue;
             const next = if (index + 1 < tokens.len) tokens[index + 1] else null;
             const frame = &stack[depth];
             switch (token.op) {
@@ -159,11 +218,12 @@ pub const Plan = struct {
                         if (adjacent and token.bare and
                             std.mem.trimStart(u8, token.word, "0123456789").len == 0) continue;
                     }
-                    _ = try graph.stage(arena, frame);
-                    if (words.items.len - frame.words_start == bash.WORDS_MAX) {
+                    const ports = try graph.stage(arena, frame);
+                    if (token.command_substitution) try graph.sinks.append(arena, ports.input);
+                    if (graph.words.items.len - frame.words_start == bash.WORDS_MAX) {
                         return error.FlowLimit;
                     }
-                    try words.append(arena, token.word);
+                    try graph.words.append(arena, @intCast(index));
                 },
                 .newline,
                 .semicolon,
@@ -179,7 +239,7 @@ pub const Plan = struct {
                         .pipe, .pipe_all => frame.stage.output,
                         else => .none,
                     };
-                    try graph.finish(arena, frame, &words);
+                    try graph.finish(arena, frame);
                 },
                 .open, .group_open, .process_in, .process_out => {
                     if (depth == DEPTH_MAX) return error.FlowLimit;
@@ -196,17 +256,26 @@ pub const Plan = struct {
                         else => parent_ports,
                     };
                     depth += 1;
-                    stack[depth] = .{ .words_start = words.items.len, .enclosing = enclosing };
+                    stack[depth] = .{
+                        .words_start = graph.words.items.len,
+                        .enclosing = enclosing,
+                    };
                 },
                 .close, .group_close => {
-                    try graph.finish(arena, frame, &words);
+                    try graph.finish(arena, frame);
                     if (depth > 0) depth -= 1;
                 },
                 else => {
                     std.debug.assert(redirect(token.op));
                     const ports = try graph.stage(arena, frame);
                     const target = if (next != null and next.?.op == .word) next else null;
-                    if (target != null) index += 1;
+                    frame.redirected = true;
+                    if (target) |word| {
+                        index += 1;
+                        // A here-doc delimiter is not expanded.
+                        if (word.command_substitution and token.op != .heredoc and
+                            token.op != .heredoc_tabs) try graph.sinks.append(arena, ports.input);
+                    }
                     switch (token.op) {
                         .heredoc, .heredoc_tabs, .herestring => {
                             try sources.append(arena, .{
@@ -223,7 +292,7 @@ pub const Plan = struct {
             }
         }
         while (true) {
-            try graph.finish(arena, &stack[depth], &words);
+            try graph.finish(arena, &stack[depth]);
             if (depth == 0) break;
             depth -= 1;
         }
@@ -234,9 +303,10 @@ pub const Plan = struct {
         for (entries.items(.offset), entries.items(.node)) |offset, node| {
             owned[offset] = seen[@backingInt(node)];
         }
+        @import("shell_header.zig").mark(text, tokens, owned);
         const unknown = for (graph.dynamic.items) |node_id| {
             if (seen[@backingInt(node_id)]) break true;
         } else false;
-        return .{ .tokens = tokens, .owned = owned, .unknown = unknown };
+        return .{ .tokens = tokens, .owned = owned, .unknown = unknown or graph.computed_command };
     }
 };

@@ -933,6 +933,48 @@ test "one check: a worker's ask is a deny with the rule's reason" {
     try testing.expectEqualStrings("exec npm publish", row.action);
 }
 
+test "one check: the data-only here-doc forms keep the other command rules" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const paths: layers.Roots = .{ .workspace = "/p" };
+    var allowed = try Policy.load(arena, &.{"{\"rules\":[{\"allow\":\"exec *\"}]}"}, paths);
+    defer allowed.deinit();
+    const body = "\nsudo --version\nE";
+    const cases = [_]struct { header: []const u8, subject: []const u8 }{
+        .{ .header = "printf '%s' bash <<E", .subject = "printf" },
+        .{ .header = "grep bash <<E", .subject = "grep" },
+        .{ .header = "cat <<E; bash -V", .subject = "bash" },
+        .{ .header = "bash | cat <<E", .subject = "bash" },
+    };
+    for (cases) |case| {
+        const input = try std.mem.concat(arena, u8, &.{ case.header, body });
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = input }, .{});
+        const call: Call = .{ .tool = "bash", .args = args };
+        const pass = try check(arena, &allowed, call, .main, .{}, .{});
+        try testing.expectEqual(Decision.allow, pass.decision);
+        // Deny the very same invocation, without changing its header or the body.
+        const target = try std.mem.concat(arena, u8, &.{ "exec ", case.subject, " *" });
+        const layer = try std.json.Stringify.valueAlloc(arena, .{
+            .rules = .{ .{ .deny = target }, .{ .allow = "exec *" } },
+        }, .{});
+        var restricted = try Policy.load(arena, &.{layer}, paths);
+        defer restricted.deinit();
+        const denied = try check(arena, &restricted, call, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, denied.decision);
+        const rule = try std.mem.concat(arena, u8, &.{ "deny ", target });
+        try testing.expectEqualStrings(rule, denied.verdict.rule);
+    }
+    for ([_][]const u8{ "awk bash <<E", "bash -V; bash <<E" }) |header| {
+        const input = try std.mem.concat(arena, u8, &.{ header, body });
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = input }, .{});
+        const call: Call = .{ .tool = "bash", .args = args };
+        const locked = try check(arena, &allowed, call, .main, .{}, .{});
+        try testing.expectEqual(Decision.deny, locked.decision);
+        try testing.expectEqualStrings("sudo", locked.verdict.lock);
+    }
+}
+
 test "one check: the chain names every refused action" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

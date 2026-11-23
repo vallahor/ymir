@@ -51,6 +51,10 @@ pub const Context = struct {
     home: []const u8 = "",
     /// The language table in force; null: the built-in table.
     languages: ?*const languages.Table = null,
+
+    fn path_context(context: Context) bash.Context {
+        return .{ .io = context.io, .cwd = context.cwd, .home = context.home };
+    }
 };
 
 /// The interpreters this policy knows. A new language: a tag here, its name in
@@ -126,7 +130,7 @@ pub fn refusal(arena: std.mem.Allocator, context: Context, command: []const u8) 
     // A longer command is a hard lock of the bash parse.
     if (command.len > bash.COMMAND_BYTES_MAX) return null;
     if (!names(command)) return null;
-    var walker: Walk = .{ .arena = arena };
+    var walker: Walk = .{ .arena = arena, .context = context.path_context() };
     try walker.walk(command, 0, false);
     for (walker.commands.items) |found| {
         if (found.loose or found.at >= found.words.len) continue;
@@ -368,12 +372,6 @@ const PYTHON_LONG = std.StaticStringMap(PythonLong).initComptime(.{
     .{ "--check-hash-based-pycs", .value },
 });
 
-const STDIN_PATHS = std.StaticStringMap(void).initComptime(.{
-    .{"/dev/stdin"},
-    .{"/dev/fd/0"},
-    .{"/proc/self/fd/0"},
-});
-
 /// Null means an explicit script or module, or a help or version option: not a promise about
 /// what the script does.
 fn python_arguments(
@@ -425,56 +423,8 @@ fn python_arguments(
     return stdin_why;
 }
 
-const STDIN_LINKS_MAX = 40;
-
-/// Check the name before reading any link: the OS can map stdin to a pipe or an unrelated file.
 fn is_stdin_path(arena: std.mem.Allocator, context: Context, word: []const u8) Error!bool {
-    const operand = std.mem.trim(u8, word, " \t\r\n");
-    const base_context: bash.Context = .{ .cwd = context.cwd, .home = context.home };
-    const lexical = try bash.resolve_path(arena, base_context, operand);
-    if (STDIN_PATHS.has(operand) or STDIN_PATHS.has(lexical)) return true;
-    if (@import("builtin").os.tag == .windows) return false;
-
-    // Keep .. in the filesystem walk: a directory link before it can change its parent.
-    const path = if (std.fs.path.isAbsolutePosix(operand))
-        operand
-    else if (std.mem.startsWith(u8, operand, "~/"))
-        try std.fs.path.join(arena, &.{ context.home, operand[2..] })
-    else if (std.mem.eql(u8, operand, "~"))
-        context.home
-    else
-        try std.fs.path.join(arena, &.{ context.cwd, operand });
-    if (!std.fs.path.isAbsolutePosix(path)) return false;
-    var pending = path;
-    var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    for (0..STDIN_LINKS_MAX + 1) |links| {
-        if (pending.len > std.Io.Dir.max_path_bytes) return false;
-        var it = std.mem.tokenizeScalar(u8, pending, '/');
-        while (it.next()) |part| {
-            if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) continue;
-            const prefix = pending[0..it.index];
-            // A device cannot supply a directory component. Never inspect its link target.
-            if (std.mem.eql(u8, part, "stdin") or std.mem.eql(u8, part, "0")) {
-                const name = try std.fs.path.resolveAllocPosix(arena, &.{prefix});
-                if (STDIN_PATHS.has(name)) return it.rest().len == 0;
-            }
-            const link = std.Io.Dir.readLinkAbsolute(context.io, prefix, &target);
-            const len = link catch |err| switch (err) {
-                error.NotLink => continue,
-                else => return false,
-            };
-            if (links == STDIN_LINKS_MAX) return false;
-            const base = if (std.fs.path.isAbsolutePosix(target[0..len]))
-                "/"
-            else
-                std.fs.path.dirnamePosix(prefix).?;
-            pending = try std.fs.path.join(arena, &.{ base, target[0..len], it.rest() });
-            const normalized = try std.fs.path.resolveAllocPosix(arena, &.{pending});
-            if (STDIN_PATHS.has(normalized)) return true;
-            break;
-        } else return false;
-    }
-    unreachable;
+    return bash.is_stdin_path(arena, context.path_context(), word);
 }
 
 /// Is the project at the working folder written in the interpreter's language? One of its
@@ -566,6 +516,7 @@ const Command = struct {
 /// `$(...)` in comments and in here-doc delimiters, a `-c` script after a shell's operand
 /// (`sh x.sh -c '...'`), the words after `env -S`'s string, `command -v name`.
 const Walk = struct {
+    context: bash.Context,
     arena: std.mem.Allocator,
     commands: std.ArrayList(Command) = .empty,
     /// The redirect targets of a command with a here-doc (`cat > f.pl <<'EOF'`): files that
@@ -583,7 +534,7 @@ const Walk = struct {
         }
         walker.walks += 1;
         const arena = walker.arena;
-        const plan = Plan.build(arena, text) catch |err| switch (err) {
+        const plan = Plan.build(arena, walker.context, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FlowLimit => {
                 walker.overflow = true;
@@ -729,7 +680,9 @@ const Walk = struct {
             .stdin => return,
             .operand => return,
             .command => |c| {
-                if (c.script) |script| try walker.walk(script, depth + 1, loose or c.after_operand);
+                if (c.script) |script| {
+                    try walker.walk(script, depth + 1, loose or c.operand != null);
+                }
                 return;
             },
         }
@@ -856,6 +809,19 @@ test "inline code: shell input routes agree with the hard-lock parser" {
         }
     }
     try testing.expectEqual(0, mismatches);
+}
+
+test "inline code: unclassified here-doc headers retain the conservative input check" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A raw shell word, even in a comment, is the conservative rule. Do not let a
+    // partially classified header opt out because it resembles an allowed data route.
+    const header = "cat <<E | grep bash # another shell word: source\n";
+    const context: Context = .{ .io = testing.io, .cwd = NO_PROJECT };
+    try testing.expect(try refusal(arena, context, header ++ "python3 -\nE") != null);
+    const lock = try bash.parse(arena, header ++ "git clean -n -f\nE", .{ .cwd = NO_PROJECT });
+    try testing.expectEqualStrings("git clean -f", lock.hard_lock orelse "");
 }
 
 test "inline code: walk limit for commands" {
