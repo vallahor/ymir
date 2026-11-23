@@ -44,7 +44,7 @@ const LOG_LINE_BYTES_MAX = 1024;
 /// The log can hold what the host and its sessions log: the owner reads it, no other user.
 const LOG_PERMISSIONS: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
 
-const USAGE = "usage: ymir-tui [FOLDER]\n" ++
+const USAGE = "usage: ymir-tui [--no-rich-blocks] [FOLDER]\n" ++
     "       ymir-tui (--inspect-events | --gallery | --bench | -p PROMPT ...)\n" ++
     "FOLDER: the project folder; the working folder by default.\n";
 const READ_BYTES_MAX = 4096;
@@ -57,9 +57,8 @@ const BENCH_ROWS = 60;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len == 1) return app_screen(init, ".");
     if (tui.oneshot.wanted(args[1..])) return tui.oneshot.main_run(init, args[1..]);
-    if (args.len == 2 and !std.mem.startsWith(u8, args[1], "-")) return app_screen(init, args[1]);
+    if (interactive_of(args[1..])) |options| return app_screen(init, options);
     if (args.len == 2 and std.mem.eql(u8, args[1], "--inspect-events")) {
         try inspect_events(init.gpa, init.io);
         return 0;
@@ -79,9 +78,30 @@ pub fn main(init: std.process.Init) !u8 {
     return 2;
 }
 
+const Interactive = struct {
+    folder: []const u8 = ".",
+    chat_rich_blocks: bool = true,
+};
+
+fn interactive_of(args: []const []const u8) ?Interactive {
+    if (args.len > 2) return null;
+    var options: Interactive = .{};
+    var folder_given = false;
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--no-rich-blocks") and options.chat_rich_blocks) {
+            options.chat_rich_blocks = false;
+        } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
+            options.folder = arg;
+            folder_given = true;
+        } else return null;
+    }
+    return options;
+}
+
 /// The app screen until Ctrl+C or the end of the terminal. It connects to the host of the state
 /// folder, or starts one that serves `folder`.
-fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
+fn app_screen(init: std.process.Init, options: Interactive) !u8 {
+    const folder = options.folder;
     const gpa = init.gpa;
     const io = init.io;
     var stderr_buffer: [1024]u8 = undefined;
@@ -120,6 +140,7 @@ fn app_screen(init: std.process.Init, folder: []const u8) !u8 {
         .{ .root = cwd };
     var app: App = .init(gpa);
     defer app.deinit();
+    app.view.chat_rich_blocks = options.chat_rich_blocks;
     app.set_project(std.fs.path.basename(cwd));
     app.status.host = .terminal;
     link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);

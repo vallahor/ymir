@@ -80,7 +80,11 @@ pub const Lines = struct {
         var end = scan.position;
         for (0..line_limit) |_| {
             const line = scan.next() orelse return null;
-            if (!scan.in_code) return .{ .end = end, .after = scan };
+            if (!scan.in_code) {
+                const closing = std.mem.trim(u8, scan.bytes(line), " \t");
+                if (std.mem.trim(u8, closing, "`").len != 0) return null;
+                return .{ .end = end, .after = scan };
+            }
             end = line.start + line.len;
         }
         return null;

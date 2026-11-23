@@ -56,6 +56,7 @@ const USAGE =
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
     \\-c, --continue: open the most recent session in FOLDER, if one exists.
     \\DISPLAY: [--reduce-motion] [--hover-fades] [--font-scale PERCENT]
+    \\         [--no-rich-blocks]
     \\
 ;
 /// The project folder and the server binary's path.
@@ -283,6 +284,8 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
             options.paint_mode = .full;
         } else if (std.mem.eql(u8, arg, "--hover-fades")) {
             options.display.hover_fades = true;
+        } else if (std.mem.eql(u8, arg, "--no-rich-blocks")) {
+            options.display.chat_rich_blocks = false;
         } else if (std.mem.eql(u8, arg, "--reduce-motion")) {
             options.display.reduce_motion = true;
         } else if (!folder_given and !std.mem.startsWith(u8, arg, "-")) {
@@ -634,6 +637,7 @@ fn app_screen(
         .{ .root = project_folder };
     var app: App = .init(gpa);
     defer app.deinit();
+    app.view.chat_rich_blocks = options.display.chat_rich_blocks;
     app.set_project(std.fs.path.basename(project_folder));
     link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     // The window starts with the keys in the prompt; its skills have their own menu.
