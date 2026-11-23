@@ -1231,6 +1231,7 @@ pub const App = struct {
                 .close => app.toggle_side(.right),
                 .maximize => app.panel_maxed = true,
                 .restore => app.panel_maxed = false,
+                .add_selection => try app.add_diff_selection(ctx),
             }
             frame_layout.card_end(ctx);
         } else app.files.owner = null;
@@ -1609,7 +1610,8 @@ pub const App = struct {
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
             .focused = !app.view.find.shown and app.focus == .composer and
-                !app.status.more.focused(ctx) and app.status.more.card == .none and
+                !app.diff.body.comment_open and !app.status.more.focused(ctx) and
+                app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette)),
             .timeline = &app.timeline,
             .height = center.prompt_height,
@@ -2064,6 +2066,33 @@ pub const App = struct {
             ctx.refresh(@src());
             return;
         }
+    }
+
+    fn add_diff_selection(app: *App, ctx: *Context) Error!void {
+        const selection = app.diff.body.selection orelse return;
+        const added = app.composer.append_diff(
+            app.gpa,
+            &app.diff.rows,
+            selection,
+            app.diff.path(selection.file),
+            app.diff.body.comment(),
+            ctx.now_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteFailed => {
+                app.composer.set_notice(.failure, "Cannot add selected lines", .{});
+                return;
+            },
+        };
+        if (added) {
+            app.diff.body.clear_selection();
+            app.panel_maxed = false;
+            app.focus = .composer;
+            ctx.focus = .none;
+        } else {
+            app.composer.set_notice(.info, "Make room in the draft to add these lines", .{});
+        }
+        ctx.refresh(@src());
     }
 
     /// The keys no element took: Shift+Escape expands the right pane over the frame or gives

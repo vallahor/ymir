@@ -62,6 +62,50 @@ const Screen = struct {
     }
 };
 
+test "diff selection: Add to prompt puts the exact selected lines in the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.composer.set_text("Keep this");
+    const source = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
+    try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = source }}, "feat", "main");
+    try screen.settle();
+
+    const first = screen.ctx.box_of(screen.ctx.find_tag("diff_line_1") orelse
+        return error.MissingDiffRow) orelse return error.MissingDiffRow;
+    try screen.t.click(.{ .x = first.x + 5, .y = first.center().y });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "diff_selection_add");
+    try screen.settle();
+    try screen.t.write_text("  explain this  ");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{ .super = true });
+    try screen.settle();
+
+    try testing.expect(!screen.app.diff.body.comment_open);
+    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    const mention = @import("mention.zig");
+    try testing.expectEqualStrings(
+        "Keep this " ++ mention.TOK_PAD ++ "entry.zig L2 (old)" ++ mention.TOK_END ++
+            " explain this ",
+        screen.app.composer.text(),
+    );
+    try screen.t.write_text("and this");
+    try screen.settle();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const expanded = try screen.app.composer.send_text(scratch.allocator());
+    const envelope = "<diff-ref file=\"src/entry.zig\" lines=\"old 2-2\">\n-\told\n</diff-ref>";
+    const expected = try scratch.allocator().print(
+        "Keep this [Context #1] explain this and this" ++ mention.CONTEXT_HEADER ++
+            "context[1]{{ref,label,bytes,at}}:\n" ++
+            "  1,entry.zig L2 (old),{d},10\nref 1 diff src/entry.zig 2-2 old:\n{s}\n",
+        .{ envelope.len, envelope },
+    );
+    try testing.expectEqualStrings(expected, expanded);
+}
+
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;
