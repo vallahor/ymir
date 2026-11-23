@@ -1254,9 +1254,10 @@ const DeleteReceiver = struct {
     // Capture the Lua return or the caught error, without a codemode report heading.
     fn tool_call(runner: *Coordination, arena: std.mem.Allocator, input: []const u8) !Answer {
         const stop_flag: std.atomic.Value(bool) = .init(false);
-        const script = try arena.print("local ok, result = pcall(tools.worker, {s}); " ++
-            "if type(result) == 'table' then result = result.text end; " ++
-            "return (ok and 'ok:' or 'error:') .. result", .{input});
+        const script = try arena.print("local args = {s}; local ok, result = pcall(tools.worker, args); " ++
+            "if ok and not args.action then " ++
+            "assert(type(result) == 'table' and result.id == args.id and result.state == 'done'); " ++
+            "result = result.text end; return (ok and 'ok:' or 'error:') .. result", .{input});
         const result = try codemode.run(gpa, arena, .{
             .context = runner,
             .vtable = &.{ .list = no_tools, .start = no_call, .wait = no_wait },
@@ -1485,6 +1486,37 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try fixture.seed("yw_delete", tree, "ymir/w", .none);
     try fixture.seed("yw_missing", "", "ymir/missing", .none);
 
+    // With no worktree, a failed ref deletion still records the reason and keeps the ref.
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "branch", "ymir/branch-only", "main" });
+    const branch_head = try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" });
+    try fixture.seed("yw_branch", "", "ymir/branch-only", .none);
+    const branch_prefix = try arena.print(
+        "0 deleted.\nyw_branch · done · branch ymir/branch-only merged (ahead 0 of main)" ++
+            " · head {s} · 0 min · \"init\" → refused: ",
+        .{branch_head[0..12]},
+    );
+    const delete_branch = "{action='delete', id='yw_branch', discard=true}";
+    const other_tree = try std.fs.path.join(arena, &.{ root, "branch-tree" });
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "add", other_tree, "ymir/branch-only" });
+    try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), try arena.print("{s}its branch is checked out in {s}", .{ branch_prefix, other_tree }), false);
+    try fixture.expect_run("yw_branch", "", "", "ymir/branch-only");
+    try std.Io.Dir.cwd().access(io, other_tree, .{});
+    _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "remove", other_tree });
+
+    const lock = "repo/.git/refs/heads/ymir/branch-only.lock";
+    try tmp.dir.writeFile(io, .{ .sub_path = lock, .data = "" });
+    const branch_refusal = try arena.print(
+        "{s}the branch ymir/branch-only could not be deleted (it moved from {s}?)",
+        .{ branch_prefix, branch_head },
+    );
+    try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
+    try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
+    try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · done\n" ++
+        "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
+    try tmp.dir.deleteFile(io, lock);
+
     // A locked checkout requires two --force flags. A discard never supplies the second.
     _ = try DeleteReceiver.git_line(arena, root, &.{ "worktree", "lock", tree });
     const refusal = try DeleteReceiver.row(arena, tree, head, try arena.print(" · 0 min · \"two\" → refused: git could not remove the worktree {s}", .{tree}));
@@ -1506,7 +1538,7 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
 
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
     try fixture.expect_run("yw_missing", "deleted", "", "");
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{action='status', id='yw_missing'}"), "yw_missing · done\n" ++
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · done\n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
         "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
 }

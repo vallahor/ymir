@@ -794,7 +794,11 @@ fn remove_row(
         if (!unused or (try git(arena, repo.io, repo.root, &.{
             "update-ref", "--no-deref", "-d", ref, row.head,
         })) == null) {
-            if (row.state != null and note.len != 0) try mark(arena, scheduler, runs, caller.id, row.*, note, false, now);
+            // Record a failed compare-and-delete even without a worktree removal.
+            // If the guard skipped Git, record only a removal that already happened.
+            if (row.state != null and (unused or note.len != 0)) {
+                try mark(arena, scheduler, runs, caller.id, row.*, note, false, now);
+            }
             row.action = .refused;
             row.why = try branch_moved(arena, row.*, note);
             return;

@@ -1044,10 +1044,8 @@ const WorkerArgs = struct {
     effort: ?[]const u8 = null,
     brief: bool = false,
     steer: ?[]const u8 = null,
-    action: ?WorkerAction = null,
+    action: ?housekeeping.Action = null,
 };
-
-const WorkerAction = enum { find, orphans, delete, status };
 
 fn worker_facts(
     coordination: *Coordination,
@@ -1101,10 +1099,7 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
-    if (args.action) |action| switch (action) {
-        .find, .orphans, .delete => return coordination.worker_facts(arena, .worker, args_json),
-        .status => {},
-    };
+    if (args.action != null) return coordination.worker_facts(arena, .worker, args_json);
     if (args.steer) |body| return coordination.steer_worker(arena, args.id, body);
     if (args.id.len == 0) return .{
         .text = "worker: id is required: worker{id=\"yw_...\", cancel=true}",
