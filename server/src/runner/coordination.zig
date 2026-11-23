@@ -1413,7 +1413,9 @@ const TestHost = struct {
                     host.scheduler.send(.{ .turn_ended = .{ .run = @intCast(index), .end = .{ .done = host.answer } } }) catch |err| std.log.debug("test host: send: {t}", .{err});
                 }
             }
-            _ = host.bell.wait(testing.io, 1);
+            // std rounds the time left down to whole ms: a 1 ms wait polls 0 ms and returns
+            // at once, so 20_000 rounds could end in under a second. 2 ms waits at least 1 ms.
+            _ = host.bell.wait(testing.io, 2);
         }
     }
 };

@@ -248,7 +248,7 @@ pub const Server = struct {
             const body = if (body_reader(&request, &body_buffer)) |input|
                 try input.allocRemaining(gpa, .limited(REQUEST_BYTES_MAX))
             else
-                &.{};
+                try gpa.alloc(u8, 0);
             const has_result = std.mem.find(u8, body, "\"role\":\"tool\"") != null;
             const index = (try server.claim(io, gpa, body)) orelse return;
             defer server.responded(io);
