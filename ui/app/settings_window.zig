@@ -18,6 +18,7 @@ const Page = index.Page;
 const Catalog = index.Catalog;
 const Location = index.Location;
 const Entry = schema_file.Entry;
+const FieldMenu = @import("field_menu.zig").Menu;
 const Source = std.lang.SourceLocation;
 const wire = @import("ymir_client").wire;
 
@@ -41,6 +42,10 @@ const REOPEN_NOTE = "On: a session goes on with the model picked in it. Off: eve
 /// The keys of the Models rows that have no schema entry of their own, after the row keys.
 const PROJECT_MODEL_KEY = 0x100;
 const REOPEN_KEY = 0x101;
+const FFF_KEY = 0x102;
+const FFF_TITLE = "fff library";
+const FFF_NOTE = "The version the server searches with. Not available yet: the server does " ++
+    "not report its fff library or check for updates.";
 
 const Sizes = struct {
     header: f32,
@@ -89,6 +94,8 @@ pub const Window = struct {
     bytes: [palette_file.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     cursor: u32 = 0,
+    /// The search field's edit menu: Cut, Copy, Paste, Select All.
+    field_menu: FieldMenu = .{ .prompt = false },
 
     pub fn shortcut(key: ymui.event.Key) bool {
         const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
@@ -157,6 +164,8 @@ pub const Window = struct {
         defer ymui.column_end(ctx);
         ctx.tab_group_begin(0, true);
         defer ctx.tab_group_end();
+        // The menu takes its presses and keys before the rows under it.
+        _ = window.field_menu.take_input(ctx, !palette.shown);
         const restore = try window.title_bar(ctx, palette, sizes, editing);
         if (!window.shown) return null;
         if (restore) window.restoring = 0;
@@ -302,9 +311,11 @@ pub const Window = struct {
         return null;
     }
 
+    /// The query field: a text input with its edit menu. Escape, the arrows and Enter act on
+    /// the results; `/` gives it the focus.
     fn search_field(window: *Window, ctx: *Context, palette: *Palette, sizes: Sizes) Error!void {
-        const id = try ctx.make_id(@src(), .none);
-        _ = try ymui.element.interact(ctx, @src(), id, .{ .tab = .field });
+        // The input's id from the last frame: its keys come before the input sees them.
+        const id = window.field_menu.field;
         for (ctx.frame_events()) |*event| {
             if (event.handled or !window.shown) continue;
             switch (event.data) {
@@ -315,7 +326,7 @@ pub const Window = struct {
                         continue;
                     }
                     if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
-                    const focused = ctx.focus == id;
+                    const focused = id != .none and ctx.focus == id;
                     switch (key.code) {
                         // An open list takes its own Escape.
                         .escape => if (window.select.open != .none) {
@@ -326,18 +337,8 @@ pub const Window = struct {
                         } else if (focused) {
                             ctx.focus = .none;
                         } else window.close(ctx, palette),
-                        .codepoint => if (!focused and key.codepoint == '/') {
+                        .codepoint => if (!focused and key.codepoint == '/' and id != .none) {
                             ctx.focus_from_keyboard(id, @src());
-                        } else if (focused) {
-                            window.append(ctx.event_text(key.text));
-                        } else continue,
-                        .backspace => if (focused) {
-                            if (window.len > 0) {
-                                window.len -= 1;
-                                while (window.len > 0 and window.bytes[window.len] & 0xc0 == 0x80)
-                                    window.len -= 1;
-                            }
-                            window.cursor = 0;
                         } else continue,
                         .up, .down, .enter => if (focused) {
                             if (window.len > 0) window.result_key(ctx, palette, key.code);
@@ -345,53 +346,34 @@ pub const Window = struct {
                         else => continue,
                     }
                 },
-                .paste => |paste| if (ctx.focus == id) {
-                    const raw = ctx.event_text(paste.text);
-                    window.append(raw[0 .. std.mem.findAny(u8, raw, "\r\n") orelse raw.len]);
-                } else continue,
                 else => continue,
             }
             ctx.handle(event, @src());
             ctx.refresh(@src());
         }
-        const focused = ctx.focus == id;
-        try ymui.element.box_open(ctx, id, .{
+        _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_search",
-            .semantic = .text_field,
             .width = .grow,
             .height = .{ .fixed = sizes.row },
             .align_y = .center,
             .padding_x = .sm,
             .fill = .surface,
             .border = .thin,
-            .border_color = if (focused) .focus else .border,
+            .border_color = if (id != .none and ctx.focus == id) .focus else .border,
             .clip_x = true,
             .radius = .inner,
         });
-        defer ymui.box_end(ctx);
-        const query = window.bytes[0..window.len];
-        const label = if (query.len > 0) query else "Search settings";
-        _ = try ymui.label(ctx, @src(), label, .{
-            .color = if (query.len == 0) .muted else .strong,
-            .wrap = .none,
+        defer ymui.row_end(ctx);
+        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
+        const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
+            .tag = "settings_search_input",
+            .accessible_label = "Search settings",
+            .placeholder = "Search settings",
+            .embedded = true,
+            .height = .grow,
         });
-        if (focused) {
-            const inset: f32 = @floatFromInt(ctx.metrics.space(.sm));
-            const width = if (ctx.box_of(id)) |box| box.width else sizes.rail;
-            ctx.set_caret(id, .{ .box = .{
-                .x = @max(inset, @min(width - inset, inset + ctx.text_size(.ui, query).width)),
-                .y = (sizes.row - ctx.metrics.line) / 2,
-                .width = @floatFromInt(ctx.metrics.border(.thin)),
-                .height = ctx.metrics.line,
-            } });
-        }
-    }
-
-    fn append(window: *Window, bytes: []const u8) void {
-        const kept = @import("markdown.zig").clip_utf8(bytes, window.bytes.len - window.len);
-        @memcpy(window.bytes[window.len..][0..kept.len], kept);
-        window.len += @intCast(kept.len);
-        window.cursor = 0;
+        window.len = buffer.len;
+        if (typed.changed) window.cursor = 0;
     }
 
     fn result_key(
@@ -610,6 +592,7 @@ pub const Window = struct {
                 .row => |row| {
                     const action = try window.schema_row(ctx, palette, status, row, anchored);
                     if (chosen == null) chosen = action;
+                    if (palette.catalog.field_of(row) == .search) try fff_row(ctx);
                 },
             }
         }
@@ -705,6 +688,18 @@ pub const Window = struct {
         }
     }
 
+    /// The row of the search library under "Search with". The server has no key or method for
+    /// it: the title and an honest note, no control.
+    fn fff_row(ctx: *Context) Error!void {
+        _ = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = FFF_KEY },
+            .tag = "settings_row",
+            .title = FFF_TITLE,
+            .description = FFF_NOTE,
+        });
+        controls.settings_row_end(ctx);
+    }
+
     /// A closed set: a switch for on and off, a segmented control for a few values, else a
     /// select.
     fn choices(
@@ -714,6 +709,7 @@ pub const Window = struct {
         status: *const Status,
     ) Error!?Action {
         const values = status_file.SETTINGS[entry.known].values;
+        const labels = status_file.SETTINGS[entry.known].labels orelse values;
         const known = entry.known;
         var current: ?u32 = value_index(values, entry.value());
         if (current == null) if (status.current[known]) |at| {
@@ -728,13 +724,13 @@ pub const Window = struct {
         }
         if (values.len <= SEGMENTED_MAX and current != null) {
             var chosen = current.?;
-            if (!try controls.segmented(ctx, @src(), values, &chosen, .{
+            if (!try controls.segmented(ctx, @src(), labels, &chosen, .{
                 .tag = entry.key(),
                 .accessible_label = entry.key(),
             })) return null;
             return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(chosen) } } };
         }
-        const at = try controls.select(ctx, @src(), &window.select, values, current, .{
+        const at = try controls.select(ctx, @src(), &window.select, labels, current, .{
             .tag = entry.key(),
             .text = if (current == null) entry.value() orelse "unset" else "",
         }) orelse return null;

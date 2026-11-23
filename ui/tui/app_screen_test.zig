@@ -553,13 +553,14 @@ test "tui app: an approval card opens and y answers it; the gear opens settings"
     // The gear opens the Settings window. `/` goes to its search; Enter jumps to the first hit.
     try run.wait_for("Search settings");
     try run.write("/search");
-    try run.wait_for("File search backend");
+    try run.wait_for("Search with");
     try run.write("\r");
-    try run.wait_for("Where grep and find look for files first");
-    // The row's control is a segmented box on its description line: a click on "rg" writes it.
+    try run.wait_for("What ymir's agent");
+    // The row's control is a segmented box on its description line: a click on "ripgrep" writes
+    // rg.
     const shown_row = try run.screen.terminal.plainString(testing.allocator);
     defer testing.allocator.free(shown_row);
-    const cell = cell_after(shown_row, "files first:", "│fff", "rg") orelse
+    const cell = cell_after(shown_row, "What ymir's agent", "│fff", "ripgrep") orelse
         return error.TextNotSeen;
     const close = cell_after(shown_row, "Settings ›", "Restore defaults", "Close") orelse
         return error.TextNotSeen;

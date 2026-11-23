@@ -2,8 +2,8 @@
 //! boolean, a number or a string), how it sets each one, the scope it writes at and the value
 //! in force as a text. The wire gives a key's JSON type and layers but no list of its values,
 //! so the closed sets come from status.SETTINGS; a string key with no list takes a typed text.
-//! Before the schema comes (or when the server refuses it), the list is KNOWN: the model and
-//! status.SETTINGS at the session scope.
+//! Before the schema comes (or when the server refuses it), the list is KNOWN: the model, the
+//! fallback model and status.SETTINGS at the session scope.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -186,11 +186,13 @@ pub const Schema = struct {
     }
 };
 
-/// The list before the schema comes: the model, then status.SETTINGS, at the session scope.
+/// The list before the schema comes: the model, the fallback model, then status.SETTINGS, at the
+/// session scope. Every host has both model keys, so Settings shows them before the schema.
 pub const KNOWN: Schema = known: {
     @setEvalBranchQuota(20_000);
     var schema: Schema = .{};
     _ = schema.add("model", .models, .session);
+    _ = schema.add("fallback", .text, .session);
     for (SETTINGS) |setting| {
         const wire_type: wire.SettingType = switch (setting.type) {
             .string => .string,
@@ -202,7 +204,7 @@ pub const KNOWN: Schema = known: {
 };
 
 comptime {
-    assert(SETTINGS.len + 1 <= ENTRIES_MAX);
+    assert(SETTINGS.len + 2 <= ENTRIES_MAX);
     for (SETTINGS) |setting| assert(setting.key.len <= KEY_BYTES_MAX);
 }
 
@@ -319,9 +321,10 @@ test "schema: each type gets its edit and the narrowest scope; arrays, objects a
     try testing.expectEqual(null, schema.entries[schema.find("review_timeout").?].value());
 }
 
-test "schema: the known list holds the model and every status setting" {
-    try testing.expectEqual(SETTINGS.len + 1, KNOWN.len);
+test "schema: the known list holds the model, the fallback and every status setting" {
+    try testing.expectEqual(SETTINGS.len + 2, KNOWN.len);
     try testing.expectEqual(Edit.models, KNOWN.entries[0].edit);
+    try testing.expectEqual(Edit.text, KNOWN.entries[KNOWN.find("fallback").?].edit);
     try testing.expectEqual(Edit.toggle, KNOWN.entries[KNOWN.find("codemode_preferred").?].edit);
     try testing.expectEqual(Edit.themes, KNOWN.entries[KNOWN.find("theme").?].edit);
     try testing.expectEqual(Edit.choices, KNOWN.entries[KNOWN.find("mode").?].edit);

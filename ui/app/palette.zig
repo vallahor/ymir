@@ -186,6 +186,8 @@ pub const Palette = struct {
     depth: u8 = 0,
     filter_bytes: [FILTER_BYTES_MAX]u8 = undefined,
     filter_len: u8 = 0,
+    /// ⌘A selected the whole filter: the next typed text or Backspace replaces it.
+    filter_all: bool = false,
     cursor: u32 = 0,
     /// The lists of the open session came.
     loaded: bool = false,
@@ -804,6 +806,18 @@ pub const Palette = struct {
         status: *const Status,
     ) ?Action {
         const typing = !pressed.mods.ctrl and !pressed.mods.alt and !pressed.mods.super;
+        const all = palette.filter_all;
+        palette.filter_all = false;
+        if (pressed.code == .codepoint and pressed.codepoint == 'a' and pressed.mods.is_command()) {
+            palette.filter_all = palette.filter_len > 0;
+            return null;
+        }
+        if (all and (pressed.code == .backspace or (pressed.code == .codepoint and typing))) {
+            palette.filter_len = 0;
+            palette.cursor = 0;
+            palette.note_len = 0;
+            if (pressed.code == .backspace) return null;
+        }
         switch (pressed.code) {
             .escape => palette.back(),
             .up, .down => {
@@ -950,7 +964,15 @@ pub const Palette = struct {
         // The settings rows open levels in place: Enter only.
         const clickable = palette.from_footer or palette.level == .models or
             palette.level == .command;
-        return palette.draw_list(ctx, status, clickable, ROWS_SHOWN);
+        return palette.draw_list(ctx, status, clickable, rows_in_view(ctx));
+    }
+
+    /// The rows in view: `ROWS_SHOWN`, or in a window as many as half its height holds.
+    fn rows_in_view(ctx: *const Context) u16 {
+        if (ctx.metrics.unit != .pixel or ctx.metrics.line <= 0) return ROWS_SHOWN;
+        const half = @max(0, ctx.metrics.size.height / 2);
+        const fit: u16 = @intFromFloat(@min(half / ctx.metrics.line, @as(f32, ROWS_MAX)));
+        return @max(ROWS_SHOWN, fit);
     }
 
     pub fn draw_list(
@@ -997,7 +1019,13 @@ pub const Palette = struct {
             .tag = "palette_filter",
             .wrap = .none,
         };
-        _ = try ymui.label(ctx, @src(), palette.filter(), filter_options);
+        if (palette.filter_all) {
+            _ = try ymui.box_begin(ctx, @src(), .{ .tag = "filter_all", .fill = .text_selection });
+            _ = try ymui.label(ctx, @src(), palette.filter(), filter_options);
+            ymui.box_end(ctx);
+        } else {
+            _ = try ymui.label(ctx, @src(), palette.filter(), filter_options);
+        }
         _ = try ymui.label(ctx, @src(), "▏", .{ .color = .focus, .wrap = .none });
         if (palette.level == .themes and palette.filter_len == 0) {
             const placeholder: ymui.element.LabelOptions = .{

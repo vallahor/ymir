@@ -15,14 +15,22 @@ const Row = enum(u8) {
 
     fn label(row: Row) []const u8 {
         return switch (row) {
-            .cut => "Cut selection",
-            .copy => "Copy selection",
-            .paste => "Paste clipboard",
+            .cut => "Cut",
+            .copy => "Copy",
+            .paste => "Paste",
             .select_all => "Select All",
             .attach => "Attach files…",
-            .mention => "Insert file (@)",
+            .mention => "Insert file",
             .dictate => "Dictate",
             .clear => "Clear prompt",
+        };
+    }
+
+    /// The rows only the prompt has; another field's menu has the edit rows alone.
+    fn prompt_only(row: Row) bool {
+        return switch (row) {
+            .cut, .copy, .paste, .select_all => false,
+            .attach, .mention, .dictate, .clear => true,
         };
     }
 };
@@ -31,6 +39,8 @@ pub const Menu = struct {
     field: ymui.Id = .none,
     card: ymui.Id = .none,
     open: bool = false,
+    /// The prompt's menu; false: a plain field's (Cut, Copy, Paste, Select All).
+    prompt: bool = true,
 
     /// Run before pane shortcuts so dismissal cannot send a command to the page underneath.
     pub fn take_input(menu: *Menu, ctx: *ymui.Context, available: bool) bool {
@@ -88,6 +98,7 @@ pub const Menu = struct {
         if (!menu.open) return result;
         var widest: f32 = 0;
         for (std.enums.values(Row)) |row| {
+            if (!menu.prompt and row.prompt_only()) continue;
             widest = @max(widest, ctx.text_size(.ui, row.label()).width);
         }
         const width = widest + 2 * ctx.metrics.line;
@@ -107,7 +118,8 @@ pub const Menu = struct {
         const start = @min(result.anchor, result.caret);
         const end = @max(result.anchor, result.caret);
         var picked: ?Row = null;
-        inline for (std.enums.values(Row)) |row| {
+        inline for (comptime std.enums.values(Row)) |row| {
+            const shown = menu.prompt or !row.prompt_only();
             const enabled = switch (row) {
                 .cut, .copy => start != end,
                 .paste => ctx.clipboard.available(),
@@ -115,7 +127,7 @@ pub const Menu = struct {
                 .mention => can_find_files,
                 .attach, .dictate => false,
             };
-            if (try ymui.list_item(ctx, @src(), row.label(), .{
+            if (shown and try ymui.list_item(ctx, @src(), row.label(), .{
                 .key = .{ .number = @backingInt(row) },
                 .tag = "field_" ++ @tagName(row),
                 .disabled = !enabled,

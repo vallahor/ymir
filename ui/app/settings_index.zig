@@ -149,7 +149,7 @@ const Section = enum(u8) {
             .permissions => "Permissions",
             .isolation => "Shell isolation",
             .invocation => "Tool calls",
-            .files => "Project files",
+            .files => "Search",
             .reviews => "Worker review",
             .colors => "Colors",
             .host => "Host settings",
@@ -213,7 +213,7 @@ pub const Field = enum {
             .tools_mode => "Available tools",
             .codemode_preferred => "Prefer codemode",
             .codemode_stream => "Stream codemode calls",
-            .search => "File search backend",
+            .search => "Search with",
             .session_start => "Starting folder",
             .roots_file => "Library roots file",
             .auto_download => "Download missing grammars",
@@ -249,8 +249,9 @@ pub const Field = enum {
             .codemode_stream => "What a codemode call runs while the model still writes it: " ++
                 "on runs each complete statement at once, reads starts its reads early, off " ++
                 "runs it all at the end.",
-            .search => "Where grep and find look for files first: fff, then rg, then the " ++
-                "server's own walk.",
+            .search => "What ymir's agent greps and finds with first. When it cannot run " ++
+                "here, the next one answers (fff, then ripgrep, then ymir's built-in search, " ++
+                "which always runs). Each gives the same results.",
             .session_start => "Where a new session starts: the folder where ymir was started, " ++
                 "or the project root (the first folder at or above it with a .git entry).",
             .roots_file => "The user's library roots file, in place of ~/.ymir/roots.json.",

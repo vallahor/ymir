@@ -114,7 +114,7 @@ const Screen = struct {
     }
 };
 
-test "settings window: gear replaces the workspace and keeps every shell region inside the window" {
+test "settings window: gear replaces the center column and keeps each region inside the window" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
@@ -122,13 +122,16 @@ test "settings window: gear replaces the workspace and keeps every shell region 
         s.renderer.frame_metrics = metrics;
         try s.settle();
         const root = try s.rect("settings_window");
-        try testing.expectEqual(metrics.size.width, root.width);
+        try testing.expectEqual(metrics.size.width, root.x + root.width);
         try testing.expectEqual(metrics.size.height, root.height);
         for ([_][]const u8{
             "settings_header",  "settings_close", "settings_search", "settings_nav",
             "settings_content", "settings_page",  "settings_rows",
         }) |tag| try s.on_screen(tag);
-        try testing.expect(!s.has("sidebar") and !s.has("composer") and !s.has("palette_body"));
+        try testing.expect(!s.has("composer") and !s.has("palette_body"));
+        // The sidebar stays at its left, as in the reference.
+        if (metrics.size.width == WIDE.size.width) try s.on_screen("sidebar");
+        if (s.has("sidebar")) try testing.expect(root.x > 0);
         // The card rows are taller than the narrow window: the Thinking row is below the fold.
         if (metrics.size.height == WIDE.size.height) {
             try s.on_screen("thinking");
@@ -301,7 +304,7 @@ test "settings window: slash focuses navigation search and does not edit the pro
     try s.init();
     defer s.deinit();
     try s.query("");
-    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
     try testing.expect(!s.has("settings_hits") and !s.has("menu_body"));
     try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
 }
@@ -311,12 +314,12 @@ test "settings window: Tab visits search then the first page and Shift Tab retur
     try s.init();
     defer s.deinit();
     try s.press(.tab);
-    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
     try s.press(.tab);
     try testing.expectEqual(s.ctx.find_tag("general").?, s.ctx.focus);
     try s.renderer.press_key(.tab, .{ .shift = true });
     try s.settle();
-    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
 }
 
 test "settings window: search matches page section and field titles without opening the editor" {
@@ -342,12 +345,17 @@ test "settings window: Down and Up change the selected destination and stop at e
     const first = (try s.rect("settings_hit_selected")).y;
     try s.press(.up);
     try testing.expectEqual(first, (try s.rect("settings_hit_selected")).y);
-    try s.press(.down);
-    const last = (try s.rect("settings_hit_selected")).y;
+    var last = first;
+    for (0..8) |_| {
+        try s.press(.down);
+        const y = (try s.rect("settings_hit_selected")).y;
+        if (y == last) break;
+        last = y;
+    }
     try testing.expect(last > first);
     try s.press(.down);
     try testing.expectEqual(last, (try s.rect("settings_hit_selected")).y);
-    try s.press(.up);
+    for (0..8) |_| try s.press(.up);
     try testing.expectEqual(first, (try s.rect("settings_hit_selected")).y);
     try s.press(.enter);
     try testing.expect(s.has("settings_anchor") and s.shows("Model selection"));
@@ -361,7 +369,7 @@ test "settings window: Enter or click reveals an offscreen row without writing i
     s.renderer.frame_metrics = .pixels(.{ .width = 360, .height = 175 }, 1);
     try s.settle();
     for ([_]bool{ false, true }) |click| {
-        try s.query("File search backend");
+        try s.query("Search with");
         if (click) try s.click("settings_hit_selected") else try s.press(.enter);
         try s.on_screen("search");
         try s.on_screen("settings_anchor");
@@ -406,7 +414,7 @@ test "settings window: Escape clears the query then releases focus before closin
     try s.query("theme");
     try s.press(.escape);
     try testing.expect(!s.has("settings_hits"));
-    try testing.expectEqual(s.ctx.find_tag("settings_search").?, s.ctx.focus);
+    try testing.expectEqual(s.ctx.find_tag("settings_search_input").?, s.ctx.focus);
     try s.press(.escape);
     try testing.expectEqual(.none, s.ctx.focus);
     try testing.expect(s.has("settings_window"));
@@ -647,7 +655,7 @@ test "settings window: a click on a segment writes the setting" {
         s.renderer.frame_metrics = metrics;
         s.app.palette.schema.take("search", .{ .string = "fff" });
         try s.settle();
-        try s.query("File search backend");
+        try s.query("Search with");
         try s.press(.enter);
         try s.on_screen("search");
         // The last option, at the right end of the frame.
