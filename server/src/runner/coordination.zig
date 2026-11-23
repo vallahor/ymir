@@ -162,7 +162,21 @@ pub fn catalog(
 
 /// The codemode coordination helpers (claim{}, ...) of this caller.
 pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
-    return .{ .context = coordination, .call = helper_call };
+    return .{ .context = coordination, .call = helper_call, .claims = claims_of_caller };
+}
+
+fn claims_of_caller(context: *anyopaque, arena: Allocator) Allocator.Error!?[]const []const u8 {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const bus = db_module.bus_load(coordination.db, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const caller = coordination.coordinator.caller.id;
+    var patterns: std.ArrayList([]const u8) = .empty;
+    for (bus.holds.items) |*hold| {
+        if (std.mem.eql(u8, caller, hold.who)) try patterns.append(arena, hold.pattern);
+    }
+    return patterns.items;
 }
 
 fn helper_call(

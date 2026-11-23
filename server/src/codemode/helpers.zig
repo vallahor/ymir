@@ -510,6 +510,8 @@ pub const Coordination = struct {
         args_json: []const u8,
         stop: *const std.atomic.Value(bool),
     ) Allocator.Error!catalog_module.Result,
+    /// The caller's current absolute claim patterns; null result means the read failed.
+    claims: ?*const fn (*anyopaque, Allocator) Allocator.Error!?[]const []const u8 = null,
 };
 
 // ---- the native helpers
@@ -4947,7 +4949,8 @@ fn git_alone(c: Call, t: TableId, allowed: []const []const u8, what: []const u8)
 
 const git_report = @import("git_report.zig");
 
-const GitHunk = struct { path: []const u8, head: []const u8, text: []const u8 };
+const git_audit = @import("git_audit.zig");
+const GitHunk = git_audit.Hunk;
 
 /// Keep whole hunks. Only the header and body take part in a literal search.
 fn git_hunks(c: Call, patch: []const u8, names: []const []const u8) LuaFailure![]const GitHunk {
@@ -5259,11 +5262,8 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         "{s}: audit takes base= or nothing (the worktree), not rev=",
         .{c.name()},
     );
-    for ([_][]const u8{ "audit", "symbols" }) |field| {
-        if (value.truthy(get(ev, t, field))) return c.failf(
-            "{s}: {s}= is not available in this server yet",
-            .{ c.name(), field },
-        );
+    if (value.truthy(get(ev, t, "symbols")) and !value.truthy(get(ev, t, "audit"))) {
+        return c.failf("{s}: symbols= is not available in this server yet", .{c.name()});
     }
     const dir = get(ev, t, "dir");
     const g = if (dir.kind == .string) try arena.print(
@@ -5284,6 +5284,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             );
         }
     }
+    if (value.truthy(get(ev, t, "audit"))) return git_audit_command(c, t, g, scope.items);
     const files = value.truthy(get(ev, t, "files"));
     if (files and scope.items.len == 0) try scope.appendSlice(arena, " --");
     const log = try git_log_limit(c, t, files);
@@ -5418,6 +5419,81 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     }
     if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
     return command.items;
+}
+
+fn git_audit_command(c: Call, t: TableId, g: []const u8, scoped: []const u8) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const base = try text_of(ev, get(ev, t, "base"));
+    const scope = if (scoped.len == 0) " --" else scoped;
+    const sep = git_report.NEXT;
+    const diff = "diff --no-color --no-ext-diff --no-textconv --no-renames";
+    const from = if (base.len > 0) blk: {
+        if (base[0] == '-') return c.failf("{s}: bad base", .{c.name()});
+        break :blk try ev.arena.print("from=$({s} merge-base {s} HEAD)", .{
+            g, try quote(ev.arena, base),
+        });
+    } else try ev.arena.print(
+        "from=$({s} rev-parse --verify --quiet 'HEAD^{{commit}}' || printf '%s' '{s}')",
+        .{ g, git_audit.EMPTY_TREE },
+    );
+    return ev.arena.print(
+        "{s} && {s} rev-parse --show-toplevel" ++
+            "{s}{s} {s} --name-only \"$from\"{s}" ++
+            "{s}{s} ls-files --others --exclude-standard --full-name{s}" ++
+            "{s}{{ {s} {s} -U0 \"$from\"{s}{s}; }} | head -n {d} | head -c {d}",
+        .{
+            from,              g,                              sep,                      g, diff, scope, sep, g, scope, sep, g, diff, scope,
+            git_report.FINISH, git_report.PATCH_LINES_MAX + 2, git_report.BYTES_MAX + 1,
+        },
+    );
+}
+
+fn git_audit_answer(c: Call, output: []const u8, out: ?TableId) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const end = "\n__ymir_git_end__";
+    const complete = std.mem.trimEnd(u8, output, "\r\n");
+    if (complete.len > git_report.BYTES_MAX) return git_incomplete(c);
+    if (!std.mem.endsWith(u8, complete, end)) return git_incomplete(c);
+    var sections = std.mem.splitSequence(u8, complete[0 .. complete.len - end.len], git_report.BREAK);
+    const root = std.mem.trimEnd(u8, sections.next().?, "\r\n");
+    const tracked = sections.next() orelse return git_incomplete(c);
+    const untracked = sections.next() orelse return git_incomplete(c);
+    const patch = sections.next() orelse return git_incomplete(c);
+    if (sections.next() != null) return git_incomplete(c);
+    var claims: []const []const u8 = &.{};
+    if (c.context.coordination) |coord| {
+        if (coord.claims) |load_claims| {
+            claims = try load_claims(coord.context, ev.arena) orelse
+                return c.failf("{s}: could not read claims", .{c.name()});
+        }
+    }
+    const report = try git_audit.collect(ev.arena, try git_hunks(c, patch, &.{}), .{
+        .root = root,
+        .tracked = tracked,
+        .untracked = untracked,
+        .claims = claims,
+    });
+    const items = if (out != null) try new_list(ev) else null;
+    var text: std.ArrayList(u8) = .empty;
+    for (report.items, 1..) |*item, i| {
+        const kind = @tagName(item.kind);
+        try text.print(ev.arena, "{s}:{d} {s}\n", .{ item.path, item.line, kind });
+        if (items) |list| {
+            const row = try new_table(ev);
+            try put_text(ev, row, "path", item.path);
+            try put(ev, row, "line", value.int_value(item.line));
+            try put_text(ev, row, "kind", kind);
+            try set_at(ev, list, @intCast(i), value.table_value(row));
+        }
+    }
+    if (report.total > report.items.len) {
+        try text.print(ev.arena, "… {d} more\n", .{report.total - report.items.len});
+    }
+    if (out) |table| {
+        const section = try git_section(c, table, "audit", items.?);
+        try put(ev, section, "total", value.int_value(report.total));
+    }
+    return text.items;
 }
 
 const GitHistory = struct {
@@ -5645,6 +5721,7 @@ fn git_answer(
         if (out) |table| return git_data_blame(c, table, blame.u.t, output);
         return output;
     }
+    if (value.truthy(get(ev, t, "audit"))) return git_audit_answer(c, output, out);
     const rev = try text_of(ev, get(ev, t, "rev"));
     const range = try text_of(ev, get(ev, t, "range"));
     const base = try text_of(ev, get(ev, t, "base"));

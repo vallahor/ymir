@@ -2136,6 +2136,53 @@ test "codemode helpers: git files bounds commit file lists" {
     }
 }
 
+test "codemode helpers: git audit returns classified hunks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && printf 'a\nkeep\nkeep\n// old\n' > source.zig && " ++
+            "git add source.zig && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -qm init && " ++
+            "printf ' a\nkeep\nkeep\n// new\n' > source.zig",
+    );
+    try testing.expect(!init.failed);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{
+            .source = "local a=git_data{audit=true,base='main',paths={'source.zig'}}.audit; " ++
+                "return a.total..':'..a.items[1].kind..':'..a.items[2].kind..':'..a.items[2].line",
+            .text = "2:whitespace-only:comment-only:4",
+        },
+        .{
+            .source = "return git{audit=true}:find('source.zig:1 whitespace-only',1,true) == 1",
+            .text = "true",
+        },
+        .{
+            .source = "return git{audit=true,paths={'absent'}} == ''",
+            .text = "true",
+        },
+    }, 1..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i, fake.results.items.len);
+    }
+}
+
 test "codemode helpers: git rejects invalid fields before bash" {
     const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
         "log, files, context, blame, audit, symbols";
