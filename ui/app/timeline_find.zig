@@ -32,7 +32,7 @@ pub const Marks = struct {
         return .{
             .body = item.body,
             .hits = hits[first..last],
-            .current = if (current >= first and current < last) current - first else null,
+            .current = if (current >= first and current < last) @intCast(current - first) else null,
         };
     }
 
@@ -80,7 +80,7 @@ pub const Marks = struct {
             var style = options;
             style.key = .{ .number = i };
             if (at < lo) _ = try ymui.label(ctx, @src(), bytes[at..lo], style);
-            const active = marks.current == i;
+            const active = if (marks.current) |current| current == i else false;
             _ = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = i },
                 .fill = if (active) .text_selection else .selection,
