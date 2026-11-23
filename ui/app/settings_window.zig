@@ -1,10 +1,15 @@
-//! An exclusive Settings screen. Navigation selects locations; only an explicit field action
-//! can enter the existing schema editor or produce a settings write.
+//! The Settings window: a title bar, the pages at the left (a search field, the groups, an
+//! icon each), and the page's rows in a centered column at the right. Each row is a card with
+//! its title, a wrapped description, its control and a reset. Every control returns a palette
+//! Action; the app's write intent sends it. The window never copies a value into the schema.
 const std = @import("std");
 const ymui = @import("ymui");
 const index = @import("settings_index.zig");
+const controls = @import("settings_controls.zig");
 const palette_file = @import("palette.zig");
-const Status = @import("status.zig").Status;
+const status_file = @import("status.zig");
+const schema_file = @import("schema.zig");
+const Status = status_file.Status;
 const Palette = palette_file.Palette;
 const Action = palette_file.Action;
 const Error = ymui.context.Error || std.mem.Allocator.Error;
@@ -12,28 +17,48 @@ const Context = ymui.Context;
 const Page = index.Page;
 const Catalog = index.Catalog;
 const Location = index.Location;
+const Entry = schema_file.Entry;
 const Source = std.lang.SourceLocation;
+const wire = @import("ymir_client").wire;
+
+/// A closed set with this many values or fewer shows as a segmented control, else as a select.
+const SEGMENTED_MAX = 4;
+/// The width of a text or number field (the reference's value field).
+const FIELD_WIDTH: f32 = 240;
+/// The width of a model select.
+const MODEL_WIDTH: f32 = 240;
+/// The models a model select lists; more do not show.
+const MODELS_MAX = 256;
+const MODEL_LABEL_BYTES_MAX = 96;
+/// The frames a jump keeps its row in view while the layout settles.
+const REVEAL_FRAMES = 3;
+const EMPTY_PAGE = "No settings on this page yet: the server has no keys for it.";
 
 const Sizes = struct {
     header: f32,
     row: f32,
     rail: f32,
     narrow: bool,
+    /// The search row above the body when narrow; 0 when wide.
+    search: f32,
 
     fn of(ctx: *const Context) Sizes {
         const m = &ctx.metrics;
         const inset: f32 = @floatFromInt(m.space(.sm));
         const row = m.line + 2 * inset;
+        const narrow = !m.side_panel_fits();
+        const search_padding: f32 = @floatFromInt(m.space(.xs));
         return .{
             .header = row + 2 * inset,
             .row = row,
-            .narrow = !m.side_panel_fits(),
-            .rail = if (m.side_panel_fits()) m.side_panel_width else row + inset,
+            .narrow = narrow,
+            .rail = if (narrow) row + inset else m.side_panel_width,
+            .search = if (narrow) row + 2 * search_padding else 0,
         };
     }
 
     fn rows(s: Sizes, ctx: *const Context, reserve: f32, height: f32) u16 {
-        const extent = @max(0, ctx.metrics.size.height - s.header - reserve);
+        const extent = @max(0, ctx.metrics.size.height - s.header - s.search - reserve);
         return @intFromFloat(@min(65535, @max(1, @floor(extent / height))));
     }
 };
@@ -42,9 +67,17 @@ pub const Window = struct {
     shown: bool = false,
     /// About reads local credits and has no page in the editable schema.
     schema_page: ?Page = .general,
+    /// The catalog item that a search jumped to.
     anchor: ?u32 = null,
-    reveal: bool = false,
+    /// The row of the anchor, from the last frame.
+    anchor_id: ymui.Id = .none,
+    /// Frames left to keep the anchor in view.
+    reveal: u8 = 0,
     revision: ?u32 = null,
+    /// The open list of the page's select fields.
+    select: controls.Select = .{},
+    /// Restore defaults is at work: the next schema row to look at.
+    restoring: ?u8 = null,
     bytes: [palette_file.FILTER_BYTES_MAX]u8 = undefined,
     len: u32 = 0,
     cursor: u32 = 0,
@@ -69,6 +102,7 @@ pub const Window = struct {
 
     fn close(window: *Window, ctx: *Context, palette: *Palette) void {
         window.shown = false;
+        window.select = .{};
         palette.close();
         ctx.focus = .none;
         ctx.refresh(@src());
@@ -77,7 +111,10 @@ pub const Window = struct {
     fn pick(window: *Window, ctx: *Context, catalog: *const Catalog, at: ?u32) void {
         window.schema_page = if (at) |i| catalog.page_of(catalog.items[i]) else null;
         window.anchor = at;
-        window.reveal = true;
+        window.anchor_id = .none;
+        window.reveal = REVEAL_FRAMES;
+        window.select = .{};
+        window.restoring = null;
         window.len = 0;
         window.cursor = 0;
         ctx.focus = .none;
@@ -85,7 +122,7 @@ pub const Window = struct {
     }
 
     /// The app calls this instead of building the workspace. Its normal write intent handler
-    /// consumes the returned action. The shell never copies a value into the host schema.
+    /// consumes the returned action.
     pub fn draw(
         window: *Window,
         ctx: *Context,
@@ -93,16 +130,11 @@ pub const Window = struct {
         status: *const Status,
     ) Error!?Action {
         std.debug.assert(window.shown);
-        const catalog = &palette.catalog;
         if (window.revision != palette.schema_revision) {
             window.revision = palette.schema_revision;
             window.anchor = null;
             window.cursor = 0;
-            var exists = window.schema_page == null;
-            for (catalog.items[0..catalog.count]) |item| {
-                if (item == .page and item.page == window.schema_page) exists = true;
-            }
-            if (!exists and catalog.count > 0) window.schema_page = catalog.items[0].page;
+            window.select = .{};
         }
         // A schema refresh can remove the open field and take the old list back to its root.
         if (palette.shown and palette.level == .settings) palette.close();
@@ -113,32 +145,13 @@ pub const Window = struct {
             .width = .grow,
             .height = .grow,
             .fill = .background,
-            .clip_x = true,
-            .clip_y = true,
         });
         defer ymui.column_end(ctx);
         ctx.tab_group_begin(0, true);
         defer ctx.tab_group_end();
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .tag = "settings_header",
-            .width = .grow,
-            .height = .{ .fixed = sizes.header },
-            .gap = .md,
-            .padding_x = .sm,
-            .align_y = .center,
-            .fill = .raised,
-        });
-        _ = try ymui.label(ctx, @src(), "Settings", .{ .role = .bold, .wrap = .none });
-        if (!editing) {
-            try window.search_field(ctx, palette, sizes);
-        } else try ymui.spacer(ctx, @src(), .none);
-        const closed = try ymui.button(ctx, @src(), "Close", .{
-            .tag = "settings_close",
-            .tab_index = 1,
-        });
-        ymui.row_end(ctx);
-        if (closed) window.close(ctx, palette);
+        const restore = try window.title_bar(ctx, palette, sizes, editing);
         if (!window.shown) return null;
+        if (restore) window.restoring = 0;
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
             if (palette.shown) {
@@ -147,6 +160,18 @@ pub const Window = struct {
             }
             ctx.refresh(@src());
             return keyed;
+        }
+        if (sizes.narrow) {
+            // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .{ .fixed = sizes.search },
+                .padding_x = .sm,
+                .padding_y = .xs,
+                .fill = .surface,
+            });
+            try window.search_field(ctx, palette, sizes);
+            ymui.row_end(ctx);
         }
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         defer ymui.row_end(ctx);
@@ -160,16 +185,23 @@ pub const Window = struct {
             .clip_x = true,
             .clip_y = true,
         });
+        if (!sizes.narrow) {
+            _ = try ymui.row_begin(ctx, @src(), .{
+                .width = .grow,
+                .padding_x = .sm,
+                .padding_y = .sm,
+            });
+            try window.search_field(ctx, palette, sizes);
+            ymui.row_end(ctx);
+        }
         if (searching and !sizes.narrow) {
             clipped = try window.results(ctx, palette, sizes, sizes.rail);
-        } else try window.pages(ctx, catalog, sizes);
+        } else try window.pages(ctx, sizes);
         ymui.column_end(ctx);
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "settings_content",
             .width = .grow,
             .height = .grow,
-            .clip_x = true,
-            .clip_y = true,
         });
         defer ymui.column_end(ctx);
         // A clipped hit discloses its full label in the reading area, without another popup.
@@ -181,7 +213,85 @@ pub const Window = struct {
             }
             return null;
         }
-        return window.content(ctx, palette, status, sizes, clipped != null);
+        const restored = window.restore_next(palette);
+        const chosen = try window.content(ctx, palette, status, sizes, clipped != null);
+        return restored orelse chosen;
+    }
+
+    /// "Settings > PAGE", then Restore defaults and Close. True when Restore defaults fired.
+    fn title_bar(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        sizes: Sizes,
+        editing: bool,
+    ) Error!bool {
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "settings_header",
+            .width = .grow,
+            .height = .{ .fixed = sizes.header },
+            .gap = .sm,
+            .padding_x = .md,
+            .align_y = .center,
+            .fill = .raised,
+        });
+        _ = try ymui.label(ctx, @src(), "Settings", .{ .color = .muted, .wrap = .none });
+        const chevron: ymui.command.Icon = .chevron_right;
+        _ = try ymui.label(ctx, @src(), chevron.glyph(), .{
+            .icon = chevron,
+            .icon_size = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+        const title = if (window.schema_page) |page| page.title() else "About";
+        _ = try ymui.label(ctx, @src(), title, .{
+            .tag = "settings_page",
+            .role = .bold,
+            .wrap = .none,
+        });
+        try ymui.spacer(ctx, @src(), .none);
+        var restore = false;
+        if (window.schema_page) |page| if (!editing) {
+            const disabled = !page_dirty(palette, page) or window.restoring != null;
+            restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
+                .tip = "Restore defaults",
+                .tag = "settings_restore",
+                .disabled = disabled,
+                .tab_index = 3,
+            }) else try ymui.button(ctx, @src(), "Restore defaults", .{
+                .tag = "settings_restore",
+                .disabled = disabled,
+                .tab_index = 3,
+            });
+        };
+        const closed = try ymui.button(ctx, @src(), "Close", .{
+            .tag = "settings_close",
+            .tab_index = 3,
+        });
+        ymui.row_end(ctx);
+        if (closed) window.close(ctx, palette);
+        return restore;
+    }
+
+    /// The reset of the next dirty row of the page while Restore defaults is at work; one write
+    /// per frame.
+    fn restore_next(window: *Window, palette: *const Palette) ?Action {
+        const first = window.restoring orelse return null;
+        const page = window.schema_page orelse {
+            window.restoring = null;
+            return null;
+        };
+        const schema = &palette.schema;
+        var row: u8 = first;
+        while (row < schema.len) : (row += 1) {
+            if (palette.catalog.page_of(.{ .row = row }) != page) continue;
+            const entry = &schema.entries[row];
+            if (!entry.dirty()) continue;
+            window.restoring = row + 1;
+            return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
+        }
+        window.restoring = null;
+        return null;
     }
 
     fn search_field(window: *Window, ctx: *Context, palette: *Palette, sizes: Sizes) Error!void {
@@ -199,7 +309,10 @@ pub const Window = struct {
                     if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
                     const focused = ctx.focus == id;
                     switch (key.code) {
-                        .escape => if (focused and window.len > 0) {
+                        // An open list takes its own Escape.
+                        .escape => if (window.select.open != .none) {
+                            continue;
+                        } else if (focused and window.len > 0) {
                             window.len = 0;
                             window.cursor = 0;
                         } else if (focused) {
@@ -292,27 +405,28 @@ pub const Window = struct {
         }
     }
 
-    fn pages(window: *Window, ctx: *Context, catalog: *const Catalog, sizes: Sizes) Error!void {
-        const NavLine = union(enum) { group: index.Group, page: ?u32 };
+    fn pages(window: *Window, ctx: *Context, sizes: Sizes) Error!void {
+        const NavLine = union(enum) { group: index.Group, page: ?Page };
         const capacity = std.enums.values(Page).len + std.enums.values(index.Group).len + 1;
         var storage: [capacity]NavLine = undefined;
         var lines: std.ArrayList(NavLine) = .initBuffer(&storage);
-        var previous: ?index.Group = null;
+        var previous: index.Group = .preferences;
         var selected: u32 = 0;
-        for (catalog.items[0..catalog.count], 0..) |item, at| {
-            if (item != .page) continue;
-            const page = item.page;
-            if (!sizes.narrow and previous != page.group() and page.group() != .preferences) {
+        for (std.enums.values(Page)) |page| {
+            if (!sizes.narrow and previous != page.group()) {
                 lines.appendAssumeCapacity(.{ .group = page.group() });
             }
             previous = page.group();
             if (page == window.schema_page) selected = @intCast(lines.items.len);
-            lines.appendAssumeCapacity(.{ .page = @intCast(at) });
+            lines.appendAssumeCapacity(.{ .page = page });
         }
         if (window.schema_page == null) selected = @intCast(lines.items.len);
         lines.appendAssumeCapacity(.{ .page = null });
+        // The search row at the top of the nav when wide; `Sizes.rows` counts the narrow one.
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const reserve = if (sizes.narrow) 0 else sizes.row + 2 * padding;
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(lines.items.len), .{
-            .rows = sizes.rows(ctx, 0, sizes.row),
+            .rows = sizes.rows(ctx, reserve, sizes.row),
             .row_height = sizes.row,
             .reveal = selected,
         });
@@ -323,34 +437,47 @@ pub const Window = struct {
                     .key = .{ .number = @backingInt(line.group) },
                     .width = .grow,
                     .height = .{ .fixed = sizes.row },
-                    .align_y = .center,
+                    .align_y = .end,
                     .padding_x = .sm,
                 });
                 if (line.group.heading()) |heading| _ = try ymui.label(ctx, @src(), heading, .{
                     .role = .small,
                     .color = .muted,
+                    .wrap = .none,
                 });
                 ymui.row_end(ctx);
                 continue;
             }
-            const page: ?Page = if (line.page) |at| catalog.items[at].page else null;
+            const page = line.page;
             const button = try control(
                 ctx,
                 @src(),
-                line.page orelse index.COUNT_MAX,
+                if (page) |p| @backingInt(p) else std.enums.values(Page).len,
                 if (page) |p| @tagName(p) else "about",
                 sizes.row,
                 window.schema_page == page,
             );
-            const icon: ymui.command.Icon = if (page) |p| p.icon() else .file;
-            _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .wrap = .none });
+            const icon: ymui.command.Icon = if (page) |p| p.icon() else index.ABOUT_ICON;
+            _ = try ymui.label(ctx, @src(), icon.glyph(), .{
+                .icon = icon,
+                .color = if (window.schema_page == page) .strong else .muted,
+                .wrap = .none,
+            });
             if (!sizes.narrow) {
                 const title = if (page) |p| p.title() else "About";
                 _ = try ymui.label(ctx, @src(), title, .{ .wrap = .none });
             }
             ymui.row_end(ctx);
-            if (button.fired()) window.pick(ctx, catalog, line.page);
+            if (button.fired()) window.open_nav(ctx, page);
         }
+    }
+
+    fn open_nav(window: *Window, ctx: *Context, page: ?Page) void {
+        window.schema_page = page;
+        window.anchor = null;
+        window.select = .{};
+        window.restoring = null;
+        ctx.refresh(@src());
     }
 
     fn results(
@@ -383,7 +510,7 @@ pub const Window = struct {
             const item = catalog.items[at];
             const title = catalog.title(&palette.schema, item);
             const id = try ctx.make_id(@src(), .{ .number = at });
-            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 2 });
+            const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
             try ymui.element.box_open(ctx, id, .{
                 .direction = .column,
                 .width = .grow,
@@ -416,90 +543,307 @@ pub const Window = struct {
         sizes: Sizes,
         tip: bool,
     ) Error!?Action {
-        const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
         const page = window.schema_page orelse {
+            const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
             const rows = sizes.rows(ctx, reserve, sizes.row);
-            try @import("settings_about.zig").draw(ctx, sizes.row, rows, window.reveal);
-            window.reveal = false;
+            try @import("settings_about.zig").draw(ctx, sizes.row, rows, window.reveal > 0);
+            window.reveal = 0;
             return null;
         };
-        const catalog = &palette.catalog;
-        if (catalog.count == 0) {
-            _ = try ymui.label(ctx, @src(), "No editable settings", .{});
-            return null;
+        const reveal: ?ymui.Id = if (window.reveal > 0 and window.anchor_id != .none)
+            window.anchor_id
+        else
+            null;
+        if (window.reveal > 0) {
+            window.reveal -= 1;
+            ctx.refresh(@src());
         }
-        var first: u32 = 0;
-        while (first < catalog.count and catalog.page_of(catalog.items[first]) != page)
-            first += 1;
-        std.debug.assert(first < catalog.count);
-        var end = first + 1;
-        while (end < catalog.count and catalog.page_of(catalog.items[end]) == page) end += 1;
-        _ = try ymui.row_begin(ctx, @src(), .{
-            .width = .grow,
-            .height = .{ .fixed = sizes.row },
-            .align_y = .center,
-            .padding_x = .sm,
-        });
-        _ = try ymui.label(ctx, @src(), page.title(), .{
-            .tag = "settings_page",
-            .role = .bold,
-        });
-        ymui.row_end(ctx);
-        const start = first + 1;
-        const target = window.anchor orelse first;
-        const list = try ymui.scroll.scroll_list_begin(ctx, @src(), end - start, .{
+        _ = try controls.page_column_begin(ctx, @src(), .{
             .key = .{ .number = @backingInt(page) },
             .tag = "settings_rows",
-            .rows = sizes.rows(ctx, reserve, sizes.row),
-            .row_height = sizes.row,
-            .reveal = target -| start,
-            .force_reveal = window.reveal,
+            .reveal = reveal,
         });
-        defer ymui.scroll.scroll_list_end(ctx);
-        window.reveal = false;
+        defer controls.page_column_end(ctx);
+        ctx.tab_group_begin(2, false);
+        defer ctx.tab_group_end();
+        return switch (page) {
+            .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
+            else => window.schema_rows(ctx, palette, status, page),
+        };
+    }
+
+    /// The sections and rows of the schema on `page`, or a line that says there are none.
+    fn schema_rows(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        status: *const Status,
+        page: Page,
+    ) Error!?Action {
+        const catalog = &palette.catalog;
         var chosen: ?Action = null;
-        for (start + list.first..start + list.end) |ordinal| {
+        var shown = false;
+        for (catalog.items[0..catalog.count], 0..) |item, ordinal| {
+            if (item == .page or catalog.page_of(item) != page) continue;
+            shown = true;
             const at: u32 = @intCast(ordinal);
-            const item = catalog.items[at];
-            const title = catalog.title(&palette.schema, item);
             const anchored = window.anchor == at;
-            if (item == .section) {
-                _ = try ymui.row_begin(ctx, @src(), .{
-                    .key = .{ .number = at },
-                    .width = .grow,
-                    .height = .{ .fixed = sizes.row },
-                    .fill = if (anchored) .selection else .surface,
-                    .align_y = .center,
-                    .padding_x = .sm,
-                    .tag = if (anchored) "settings_anchor" else "settings_section",
-                });
-                _ = try ymui.label(ctx, @src(), title, .{ .role = .small, .color = .accent });
-                ymui.row_end(ctx);
-                continue;
-            }
-            const row = item.row;
-            const key = palette.schema.entries[row].key();
-            const hit = try control(ctx, @src(), at, key, sizes.row, anchored);
-            _ = try ymui.label(ctx, @src(), title, .{
-                .tag = if (anchored) "settings_anchor" else "",
-                .wrap = .none,
-            });
-            try ymui.spacer(ctx, @src(), .none);
-            _ = try ymui.label(ctx, @src(), palette.value_text(row, status), .{
-                .color = .muted,
-                .wrap = .none,
-            });
-            ymui.row_end(ctx);
-            if (hit.fired() and chosen == null and !palette.shown) {
-                window.anchor = at;
-                chosen = palette.edit_field(row, status);
-                ctx.focus = .none;
-                ctx.refresh(@src());
+            switch (item) {
+                .page => unreachable,
+                .section => try controls.section_header(
+                    ctx,
+                    @src(),
+                    catalog.title(&palette.schema, item),
+                    .{
+                        .key = .{ .number = at },
+                        .tag = if (anchored) "settings_anchor" else "settings_section",
+                    },
+                ),
+                .row => |row| {
+                    const action = try window.schema_row(ctx, palette, status, row, anchored);
+                    if (chosen == null) chosen = action;
+                },
             }
         }
+        if (!shown) _ = try ymui.label(ctx, @src(), EMPTY_PAGE, .{
+            .tag = "settings_empty",
+            .color = .muted,
+        });
         return chosen;
     }
+
+    /// A card row of the schema entry at `row`: its control fits the entry's kind.
+    fn schema_row(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        status: *const Status,
+        row: u8,
+        anchored: bool,
+    ) Error!?Action {
+        const entry = &palette.schema.entries[row];
+        const field = palette.catalog.field_of(row);
+        const line = try controls.settings_row_begin(ctx, @src(), .{
+            .key = .{ .number = row },
+            .tag = "settings_row",
+            .title = palette.catalog.title(&palette.schema, .{ .row = row }),
+            .description = field.description(),
+            .dirty = entry.dirty(),
+            .lit = anchored,
+            .title_tag = if (anchored) "settings_anchor" else "",
+        });
+        defer controls.settings_row_end(ctx);
+        if (anchored) window.anchor_id = line.id;
+        const picked = switch (field) {
+            .model, .fallback, .review_model => try window.model_select(ctx, palette, row, .{}),
+            else => try window.value_control(ctx, palette, status, row),
+        };
+        if (line.reset) {
+            return .{ .chosen = .{ .reset = .{ .entry = row, .scope = reset_scope(entry) } } };
+        }
+        return picked;
+    }
+
+    /// The control of an entry by its kind: a switch, a segmented control, a select, or a
+    /// field that opens the typed value's editor.
+    fn value_control(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        status: *const Status,
+        row: u8,
+    ) Error!?Action {
+        const entry = &palette.schema.entries[row];
+        const key = entry.key();
+        switch (entry.edit) {
+            .toggle => {
+                var on = if (entry.value()) |value| std.mem.eql(u8, value, "true") else false;
+                if (try ymui.toggle(ctx, @src(), "", &on, .{ .tag = key })) {
+                    return .{ .chosen = .{ .toggle = .{ .entry = row, .on = on } } };
+                }
+                return null;
+            },
+            .choices => return window.choices(ctx, entry, status),
+            .themes => {
+                const ids = comptime std.enums.values(ymui.themes.ThemeId);
+                var names: [ids.len][]const u8 = undefined;
+                for (ids, &names) |id, *name| name.* = ymui.themes.preset(id).name;
+                const current: u32 = @backingInt(status.theme());
+                const at = try controls.select(ctx, @src(), &window.select, &names, current, .{
+                    .tag = key,
+                    .width = FIELD_WIDTH,
+                }) orelse return null;
+                const chosen: palette_file.Chosen = .{
+                    .setting = .{ .setting = entry.known, .value = @intCast(at) },
+                };
+                return .{ .chosen = chosen };
+            },
+            .models => return window.model_select(ctx, palette, row, .{}),
+            .number, .text => {
+                if (!try value_field(ctx, key, entry.value() orelse "unset")) return null;
+                ctx.focus = .none;
+                ctx.refresh(@src());
+                return palette.edit_field(row, status);
+            },
+        }
+    }
+
+    /// A closed set: a switch for on and off, a segmented control for a few values, else a
+    /// select.
+    fn choices(
+        window: *Window,
+        ctx: *Context,
+        entry: *const Entry,
+        status: *const Status,
+    ) Error!?Action {
+        const values = status_file.SETTINGS[entry.known].values;
+        const known = entry.known;
+        var current: ?u32 = value_index(values, entry.value());
+        if (current == null) if (status.current[known]) |at| {
+            current = at;
+        };
+        const on_at = value_index(values, "on");
+        if (values.len == 2 and on_at != null and current != null) {
+            var on = current.? == on_at.?;
+            if (!try ymui.toggle(ctx, @src(), "", &on, .{ .tag = entry.key() })) return null;
+            const next: u8 = @intCast(if (on) on_at.? else 1 - on_at.?);
+            return .{ .chosen = .{ .setting = .{ .setting = known, .value = next } } };
+        }
+        if (values.len <= SEGMENTED_MAX and current != null) {
+            var chosen = current.?;
+            if (!try ymui.segmented(ctx, @src(), values, &chosen, .{
+                .tag = entry.key(),
+                .accessible_label = entry.key(),
+            })) return null;
+            return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(chosen) } } };
+        }
+        const at = try controls.select(ctx, @src(), &window.select, values, current, .{
+            .tag = entry.key(),
+            .text = if (current == null) entry.value() orelse "unset" else "",
+        }) orelse return null;
+        return .{ .chosen = .{ .setting = .{ .setting = known, .value = @intCast(at) } } };
+    }
+
+    const ModelOptions = struct {
+        /// The scope of a pick; null: the entry's.
+        scope: ?wire.WriteScope = null,
+        /// The first item, that resets the key; null: by the key.
+        unset: ?[]const u8 = null,
+    };
+
+    /// A select of the session's models ("NAME · provider"), with an item first that resets
+    /// the key. A pick writes at once.
+    fn model_select(
+        window: *Window,
+        ctx: *Context,
+        palette: *const Palette,
+        row: u8,
+        options: ModelOptions,
+    ) Error!?Action {
+        const entry = &palette.schema.entries[row];
+        const scope = options.scope orelse entry.scope;
+        var bytes: [MODELS_MAX * MODEL_LABEL_BYTES_MAX]u8 = undefined;
+        var labels: [MODELS_MAX + 1][]const u8 = undefined;
+        var models: [MODELS_MAX + 1]u32 = undefined;
+        labels[0] = options.unset orelse unset_text(palette.catalog.field_of(row));
+        var count: u32 = 1;
+        const value = entry.value();
+        var current: ?u32 = if (value == null) 0 else null;
+        for (palette.entries.items, 0..) |model, at| {
+            if (model.kind != .model or count > MODELS_MAX) continue;
+            const name = palette.text(model.name);
+            const out = bytes[(count - 1) * MODEL_LABEL_BYTES_MAX ..][0..MODEL_LABEL_BYTES_MAX];
+            if (value) |text| {
+                if (std.mem.eql(u8, text, name)) current = count;
+            }
+            labels[count] = model_label(out, name, palette.text(model.detail));
+            models[count] = @intCast(at);
+            count += 1;
+        }
+        const at = try controls.select(ctx, @src(), &window.select, labels[0..count], current, .{
+            .tag = entry.key(),
+            .width = MODEL_WIDTH,
+            .text = if (current == null) value.? else "",
+        }) orelse return null;
+        if (at == 0) return .{ .chosen = .{ .reset = .{ .entry = row, .scope = scope } } };
+        const model_of: palette_file.Chosen = .{
+            .model_of = .{ .entry = row, .model = models[at], .scope = scope },
+        };
+        return .{ .chosen = model_of };
+    }
 };
+
+/// The scope that a reset writes null at: the layer of the value in force, else the key's
+/// write scope.
+fn reset_scope(entry: *const Entry) wire.WriteScope {
+    const layer = entry.layer orelse return entry.scope;
+    return switch (layer) {
+        .session => .session,
+        .project, .project_shared => .project,
+        .global => .global,
+        .default => entry.scope,
+    };
+}
+
+/// A row of `page` holds a value that is not its default.
+fn page_dirty(palette: *const Palette, page: Page) bool {
+    for (palette.schema.slice(), 0..) |*entry, row| {
+        if (palette.catalog.page_of(.{ .row = @intCast(row) }) != page) continue;
+        if (entry.dirty()) return true;
+    }
+    return false;
+}
+
+fn value_index(values: []const []const u8, value: ?[]const u8) ?u32 {
+    const text = value orelse return null;
+    for (values, 0..) |candidate, at| {
+        if (std.mem.eql(u8, candidate, text)) return @intCast(at);
+    }
+    return null;
+}
+
+/// The first item of a model select: what an unset key means.
+fn unset_text(field: index.Field) []const u8 {
+    return switch (field) {
+        .model => "Last used",
+        .review_model => "The worker's provider",
+        else => "None",
+    };
+}
+
+/// "NAME · provider" of a model entry `provider/id` with its display name; the name alone
+/// when the entry has no display name.
+fn model_label(out: []u8, name: []const u8, display: []const u8) []const u8 {
+    const clip = @import("markdown.zig").clip_utf8;
+    const provider = name[0 .. std.mem.findScalar(u8, name, '/') orelse name.len];
+    if (display.len == 0) return clip(name, out.len);
+    return std.mem.print(out, "{s} · {s}", .{ display, provider }) catch clip(display, out.len);
+}
+
+/// A field that shows a typed value; a click, Enter or Space opens its editor.
+fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    const pixel = ctx.metrics.unit == .pixel;
+    try ymui.element.box_open(ctx, id, .{
+        .tag = tag,
+        .semantic = .text_field,
+        .accessible_label = value,
+        .width = .{ .fixed = if (pixel) FIELD_WIDTH * ctx.metrics.line / 20 else 16 },
+        .height = .{ .fixed = if (pixel) 28 * ctx.metrics.line / 20 else 1 },
+        .align_y = .center,
+        .padding_x = .sm,
+        .fill = .input,
+        .border = .thin,
+        .border_color = if (hit.ring) .focus else if (hit.hovered) .border_focus else .border,
+        .radius = .inner,
+        .clip_x = true,
+        .overlay_border = true,
+    });
+    _ = try ymui.label(ctx, @src(), value, .{ .wrap = .none });
+    ymui.box_end(ctx);
+    return hit.fired();
+}
 
 fn look(hit: ymui.element.Interaction, selected: bool) ymui.command.ColorToken {
     if (hit.focused and hit.ring) return .hover;
@@ -516,7 +860,7 @@ fn control(
     selected: bool,
 ) Error!ymui.element.Interaction {
     const id = try ctx.make_id(src, .{ .number = key });
-    const hit = try ymui.element.interact(ctx, src, id, .{ .tab_index = 2 });
+    const hit = try ymui.element.interact(ctx, src, id, .{ .tab_index = 1 });
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .semantic = .button,
