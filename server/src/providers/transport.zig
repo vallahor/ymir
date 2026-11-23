@@ -568,6 +568,7 @@ fn attempt(
     http.status = status;
     outcome.status = status;
     var transfer_buffer: [CHUNK_BYTES]u8 = undefined;
+    // POST only; only HEAD gets std's const Reader.ending, which a read would write.
     const reader = response.reader(&transfer_buffer);
     if (status != 200) {
         const text = reader.allocRemaining(arena, .limited(adapter.ERROR_BODY_BYTES_MAX)) catch |err| switch (err) {

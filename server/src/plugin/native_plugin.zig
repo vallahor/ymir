@@ -113,9 +113,19 @@ pub const Library = if (builtin.os.tag == .windows) struct {
 } else struct {
     inner: std.DynLib,
 
-    pub fn open(scratch: Allocator, path: []const u8) !@This() {
+    /// The system loader opens the library with RTLD_NODELETE: it stays mapped after `close`
+    /// until the process ends (docs/plugins.md, "Unload"). std.debug keeps the address ranges
+    /// and unwind tables of the libraries it saw and does not see an unload, so a stack trace
+    /// through a later library mapped at the same addresses reads the old tables and faults.
+    pub fn open(scratch: Allocator, path: []const u8) std.DynLib.Error!@This() {
         _ = scratch;
-        return .{ .inner = try std.DynLib.open(path) };
+        if (!@hasField(@FieldType(std.DynLib, "inner"), "handle")) {
+            return .{ .inner = try std.DynLib.open(path) };
+        }
+        const path_c = try std.posix.toPosixPath(path);
+        const flags: std.c.RTLD = .{ .LAZY = true, .NODELETE = true };
+        const handle = std.c.dlopen(&path_c, flags) orelse return error.FileNotFound;
+        return .{ .inner = .{ .inner = .{ .handle = handle } } };
     }
 
     pub fn lookup(library: *@This(), comptime T: type, name: [:0]const u8) ?T {

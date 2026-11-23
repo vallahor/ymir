@@ -455,6 +455,7 @@ pub const HttpTransport = struct {
         var response = sent.receiveHead(&redirect_buffer) catch return if (abort.is_set()) error.Timeout else error.Transport;
         const status: u16 = @backingInt(response.head.status);
         var transfer_buffer: [provider_transport.CHUNK_BYTES]u8 = undefined;
+        // Method has no HEAD; only HEAD gets std's const Reader.ending, which a read would write.
         const reader = response.reader(&transfer_buffer);
         const body = reader.allocRemaining(arena, .limited(BODY_BYTES_MAX)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

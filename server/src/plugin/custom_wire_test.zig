@@ -355,3 +355,34 @@ test "plugin hello_c: the C example's tool answers" {
     defer plugin.deinit();
     try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", (try plugin.invoke(arena.allocator(), "tool.greet", "{\"name\":\"Ada\"}")).text);
 }
+
+test "plugin hello_c: registers after the custom wire native plugin is unloaded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The first plugin's emit allocates through testing.allocator, which takes a stack trace
+    // through the library's frames: std.debug now keeps the library's address range.
+    var first: native_plugin.NativePlugin = undefined;
+    const scratch = arena.allocator();
+    try first.load(testing.allocator, scratch, test_options.custom_wire_native, "{}", null);
+    _ = try first.invoke(scratch, "register", "{}");
+    first.deinit();
+    // A library mapped at the freed addresses would be unwound with the first one's tables.
+    var second: native_plugin.NativePlugin = undefined;
+    try second.load(testing.allocator, scratch, test_options.hello_c, "{}", null);
+    defer second.deinit();
+    const registered = try second.invoke(scratch, "register", "{}");
+    const parsed = try descriptor.parse_batch(scratch, registered.text);
+    try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
+    try testing.expect(try still_mapped(test_options.custom_wire_native));
+}
+
+/// True when the system loader still has the library at `path` mapped. True where the server
+/// does not open libraries with dlopen.
+fn still_mapped(path: []const u8) !bool {
+    if (@import("builtin").os.tag == .windows) return true;
+    if (!@hasField(@FieldType(std.DynLib, "inner"), "handle")) return true;
+    const path_c = try std.posix.toPosixPath(path);
+    const handle = std.c.dlopen(&path_c, .{ .LAZY = true, .NOLOAD = true }) orelse return false;
+    _ = std.c.dlclose(handle);
+    return true;
+}

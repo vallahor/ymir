@@ -202,6 +202,7 @@ pub const HttpSource = struct {
             },
         }
         var transfer_buffer: [transport.CHUNK_BYTES]u8 = undefined;
+        // GET only; only HEAD gets std's const Reader.ending, which a read would write.
         const reader = response.reader(&transfer_buffer);
         const body = reader.allocRemaining(arena, .limited(bytes_max)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
