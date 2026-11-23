@@ -55,10 +55,15 @@ const DECISIONS = [_]Choice{
 
 const SELECT_KEYS = "123456789";
 
+test {
+    _ = @import("card_arm_test.zig");
+}
+
 pub const Card = struct {
     request_bytes: [REQUEST_BYTES_MAX]u8 = undefined,
     request_len: u8 = 0,
     cursor: u32 = 0,
+    armed: bool = false,
     /// The request was answered: the card hides until `request.resolved` closes it.
     answered: bool = false,
     input_bytes: [INPUT_BYTES_MAX]u8 = undefined,
@@ -73,7 +78,7 @@ pub const Card = struct {
     }
 
     /// The row of the request the card shows, or null. A new request starts the card again.
-    pub fn sync(card: *Card, timeline: *const Timeline) ?u32 {
+    pub fn sync(card: *Card, ctx: *Context, timeline: *const Timeline, interrupted: bool) ?u32 {
         const index = open_request(timeline) orelse {
             card.request_len = 0;
             return null;
@@ -81,6 +86,20 @@ pub const Card = struct {
         const id = timeline.row(index).id;
         if (id.len > REQUEST_BYTES_MAX) return null;
         if (!std.mem.eql(u8, id, card.request())) {
+            const approval = is_approval(request_kind(timeline.row(index)));
+            card.armed = true;
+            if (approval) {
+                // Input in the opening frame belongs to the previous screen. Do not let a
+                // queued Tab arm this request, or Enter activate one of its list items.
+                card.armed = !interrupted and card.request_len == 0;
+                for (ctx.frame_events()) |*event| switch (event.data) {
+                    .key, .paste => {
+                        card.armed = false;
+                        if (!event.handled) ctx.handle(event, @src());
+                    },
+                    else => {},
+                };
+            }
             @memcpy(card.request_bytes[0..id.len], id);
             card.request_len = @intCast(id.len);
             card.cursor = 0;
@@ -97,6 +116,8 @@ pub const Card = struct {
         var buffer: [CHOICES_MAX]Choice = undefined;
         const listed = choices(view, &buffer);
         const typed = is_typed(request_kind(view));
+        // Arming applies to the next batch, never to a key queued beside Tab.
+        const armed = card.armed;
         var answer: ?Answer = null;
         for (ctx.frame_events()) |*event| {
             if (event.handled) continue;
@@ -104,6 +125,13 @@ pub const Card = struct {
                 .key => |key| key,
                 else => continue,
             };
+            if (!armed or (is_approval(request_kind(view)) and key.action == .repeat)) {
+                ctx.handle(event, @src());
+                if (key.code == .tab and key.action == .press and key.mods.is_none()) {
+                    card.armed = true;
+                }
+                continue;
+            }
             if (key.code == .escape and key.mods.is_none()) {
                 ctx.handle(event, @src());
                 if (answer == null) answer = escape_answer(view);
@@ -132,7 +160,8 @@ pub const Card = struct {
         const kind = request_kind(view);
         const char_width = ctx.text_size(.ui, "x").width;
         const width = @min(char_width * WIDTH_CHARS, ctx.metrics.size.width - 2 * char_width);
-        _ = try ymui.column_begin(ctx, @src(), .{
+        const body = try ymui.column_begin(ctx, @src(), .{
+            .key = .{ .text = card.request() },
             .tag = "card_body",
             .width = .{ .fixed = width },
             .clip_x = true,
@@ -182,7 +211,14 @@ pub const Card = struct {
                 if (clicked and answer == null) answer = choice.answer;
             }
         }
-        _ = try ymui.label(ctx, @src(), hint(kind), .{ .color = .faint, .wrap = .none });
+        // A choice handles its own click first. Elsewhere on the card, a click arms the keys.
+        if (!card.armed) {
+            if (ctx.target_of(body)) |target| {
+                if (ymui.element.clicked(ctx, @src(), target)) card.armed = true;
+            }
+        }
+        const keys = if (card.armed) hint(kind) else "Tab or click here to enable keys";
+        _ = try ymui.label(ctx, @src(), keys, .{ .color = .faint, .wrap = .none });
         ymui.column_end(ctx);
         return answer;
     }
@@ -233,6 +269,13 @@ fn request_kind(view: RowView) wire.RequestKind {
     return switch (view.detail) {
         .request => |request| request.kind,
         else => unreachable,
+    };
+}
+
+fn is_approval(kind: wire.RequestKind) bool {
+    return switch (kind) {
+        .tool, .command, .file_change => true,
+        .select, .confirm, .input, .editor => false,
     };
 }
 

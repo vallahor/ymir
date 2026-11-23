@@ -663,8 +663,11 @@ pub const App = struct {
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
         const worker_view = app.active_worker_tab() != null;
+        const edit = &app.composer.undo;
+        const typing = edit.kind != .none and ctx.now_ms -| edit.kind_ms <=
+            ymui.text_input.Undo.GROUP_MS;
         const card_row: ?u32 = if (!worker_view and app.current() != null)
-            app.card.sync(&app.timeline)
+            app.card.sync(ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
         // The grammar card waits while a request's card shows. Its notice takes no key: the
