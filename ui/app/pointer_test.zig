@@ -126,6 +126,96 @@ const Screen = struct {
     }
 };
 
+const copy_sessions = [_]wire.SessionSummary{
+    sessions[0], .{ .id = "s_other", .title = "Second session", .status = .idle },
+};
+
+fn open_copy_menu(screen: *Screen) !void {
+    try screen.app.set_sessions(&copy_sessions);
+    try screen.app.set_current(copy_sessions[0].id);
+    try screen.settle();
+    const position = try Testing.center_of(screen.ctx, "session_1");
+    try screen.t.push(.{ .mouse = .{ .button = .right, .action = .press, .position = position } });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("session_copy_id") != null);
+    try testing.expectEqualStrings(copy_sessions[0].id, screen.app.current().?);
+    try testing.expectEqual(0, screen.app.selected);
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+}
+
+test "sidebar Copy ID: copy the second session without opening it" {
+    var screen: Screen = undefined;
+    try screen.init(.pixels(.{ .width = 1000, .height = 600 }, 1));
+    defer screen.deinit();
+    try open_copy_menu(&screen);
+    const region_tags = .{ "sessions", "timeline", "prompt_card", "center_tabs" };
+    var regions: [region_tags.len]ymui.metrics.Rect = undefined;
+    inline for (region_tags, &regions) |tag, *region| {
+        region.* = try screen.box(tag);
+        try testing.expect(region.width > 0 and region.height > 0);
+    }
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Copy ID\"") != null);
+    try screen.t.click_tag(screen.ctx, "session_copy_id");
+    try screen.settle();
+    try testing.expectEqualStrings("s_other", screen.t.clipboard_text());
+    try testing.expectEqualStrings(copy_sessions[0].id, screen.app.current().?);
+    try testing.expectEqual(0, screen.app.selected);
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+    try testing.expect(screen.ctx.find_tag("view_menu") == null);
+    inline for (region_tags, regions) |tag, region| {
+        try testing.expectEqual(region, try screen.box(tag));
+    }
+}
+
+test "sidebar Copy ID: the menu follows the session when a new listing moves it" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    try open_copy_menu(&screen);
+    try screen.app.set_sessions(&.{ copy_sessions[1], copy_sessions[0] });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "session_copy_id");
+    try screen.settle();
+    try testing.expectEqualStrings("s_other", screen.t.clipboard_text());
+    try testing.expectEqualStrings(copy_sessions[0].id, screen.app.current().?);
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+}
+
+test "sidebar Copy ID: a replacement at the old index cannot take a pending menu click" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    try open_copy_menu(&screen);
+    screen.t.clipboard_set("keep");
+    try screen.t.click_tag(screen.ctx, "session_copy_id");
+    try screen.app.set_sessions(&.{ copy_sessions[0], sessions[1] });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("view_menu") == null);
+    try testing.expectEqualStrings("keep", screen.t.clipboard_text());
+    try testing.expectEqualStrings(copy_sessions[0].id, screen.app.current().?);
+    try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+}
+
+test "sidebar Copy ID: Escape and an outside press dismiss without copying" {
+    var screen: Screen = undefined;
+    try screen.init(wide);
+    defer screen.deinit();
+    screen.t.clipboard_set("keep");
+    for ([_]bool{ false, true }) |outside| {
+        try open_copy_menu(&screen);
+        if (outside) {
+            try screen.t.click_tag(screen.ctx, "prompt");
+        } else {
+            try screen.t.press_key(.escape, .{});
+        }
+        try screen.settle();
+        try testing.expect(screen.ctx.find_tag("view_menu") == null);
+        try testing.expectEqualStrings("keep", screen.t.clipboard_text());
+        try testing.expectEqual(app_file.Intent.none, screen.app.take_intent());
+        if (outside) try testing.expectEqual(.composer, screen.app.focus);
+    }
+}
+
 test "app pointer: a press gives the keys to the pane under it" {
     var screen: Screen = undefined;
     try screen.init(wide);

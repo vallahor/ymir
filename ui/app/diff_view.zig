@@ -72,7 +72,7 @@ pub const Action = enum(u8) {
     restore,
 };
 
-pub const Launcher = enum { closed, center, right, worker };
+pub const Launcher = enum { closed, center, right, worker, session };
 
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {

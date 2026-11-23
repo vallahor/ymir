@@ -789,6 +789,7 @@ fn draw_session(
             ctx.refresh(@src());
         }
     }
+    // A menu and its input belong to the session, not the slot in the latest listing.
     const id = try ctx.make_id(@src(), .{ .text = app.session_id(index) });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.clicked) {
@@ -907,6 +908,7 @@ fn draw_session(
     ymui.box_end(ctx);
     ymui.row_end(ctx);
     try space(ctx, @src(), sizes.row_right);
+    try session_menu(app, ctx, hit, index);
     ymui.element.box_end(ctx);
 }
 
@@ -962,6 +964,34 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
     });
     ymui.column_end(ctx);
     ymui.box_end(ctx);
+}
+
+fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: u32) Error!void {
+    if (hit.target) |target| for (ctx.frame_events()) |*event| {
+        if (event.data != .mouse) continue;
+        const mouse = event.data.mouse;
+        if (mouse.button != .right or mouse.action != .press) continue;
+        if (ctx.match(event, target) != .yes) continue;
+        ctx.handle(event, @src());
+        app.diff.launcher = .session;
+        app.launcher_button = hit.id;
+        ctx.refresh(@src());
+    };
+    if (app.diff.launcher != .session or app.launcher_button != hit.id) return;
+    _ = try ymui.layer_begin(ctx, @src(), .{ .trap = true, .card = .{
+        .tag = "view_menu",
+        .direction = .column,
+        .padding = .sm,
+        .fill = .surface,
+        .border = .thin,
+        .radius = .round,
+    } });
+    defer ymui.layer_end(ctx);
+    if (try ymui.list_item(ctx, @src(), "Copy ID", .{ .tag = "session_copy_id" })) {
+        try ctx.copy(app.session_id(index));
+        app.diff.launcher = .closed;
+        ctx.refresh(@src());
+    }
 }
 
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
