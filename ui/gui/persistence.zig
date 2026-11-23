@@ -3,6 +3,8 @@
 const std = @import("std");
 const paths = @import("state_paths");
 const storage = @import("state_store.zig");
+const draft_images = @import("draft_images.zig");
+const DRAFTS_MAX = @import("ymir_app").composer.DRAFTS_MAX;
 const App = @import("ymir_app").App;
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -88,7 +90,8 @@ pub const Persistence = struct {
     }
 
     pub fn restore(p: *const Persistence, app: *App, project: []const u8) Allocator.Error!void {
-        try storage.bridge.restore(app, &p.state, project);
+        const db = if (p.store) |store| store.db else null;
+        try storage.bridge.restore_with_images(app, &p.state, project, db);
         if (p.root != null and p.store == null) {
             app.composer.set_notice(.failure, "Storage unavailable; state not saved.", .{});
         }
@@ -101,10 +104,35 @@ pub const Persistence = struct {
         app: *const App,
         project: []const u8,
     ) storage.Error!void {
-        if (p.store == null) return;
+        const store = if (p.store) |*found| found else return;
         const now = Io.Timestamp.now(io, .real).toMilliseconds();
-        try storage.bridge.capture(p.arena.allocator(), &p.state, app, project, now);
-        try p.store.?.save(io, gpa, &p.state);
+        const arena = p.arena.allocator();
+        var next = p.state;
+        try storage.bridge.capture(arena, &next, app, project, now);
+        if (store.db) |db| {
+            db.begin_immediate() catch return error.StateWriteFailed;
+            errdefer db.rollback();
+            const first = p.state.drafts.len -| DRAFTS_MAX;
+            for (p.state.drafts[first..]) |old| {
+                draft_images.clear(db, old.key.bytes) catch return error.StateWriteFailed;
+            }
+            const composer = &app.composer;
+            const live_key = app.current() orelse app.new_draft_key;
+            for (composer.drafts.items) |draft| {
+                const key = composer.draft_bytes.items[draft.key.start..][0..draft.key.len];
+                const body = composer.draft_bytes.items[draft.text.start..][0..draft.text.len];
+                draft_images.save(db, arena, app, key, body, now) catch |err|
+                    return save_error(err);
+            }
+            const live = if (composer.history_cursor != null) composer.draft.items else composer.text();
+            if (live_key.len > 0) draft_images.save(db, arena, app, live_key, live, now) catch |err|
+                return save_error(err);
+            try store.save(io, gpa, &next);
+            db.commit() catch return error.StateWriteFailed;
+        } else {
+            try store.save(io, gpa, &next);
+        }
+        p.state = next;
     }
 
     /// A save failure must not interrupt the final frame report.
@@ -118,6 +146,13 @@ pub const Persistence = struct {
         p.save(io, gpa, app, project) catch |err| std.log.warn("GUI state not saved: {t}", .{err});
     }
 };
+
+fn save_error(err: draft_images.StoreError) storage.Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.StateWriteFailed,
+    };
+}
 
 fn clean(io: Io, path: ?[]const u8) void {
     if (path) |temporary| Dir.cwd().deleteTree(io, temporary) catch |err|
