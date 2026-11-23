@@ -48,6 +48,9 @@ pub const Quirks = struct {
     /// A host-managed login whose refusal also comes as an expired-token text or an auth error
     /// code with another status than 401 (the ChatGPT login).
     login_refusal_text: bool = false,
+    /// Anthropic over the Claude subscription login: the request comes as Claude Code's (its
+    /// system block first, its tool names, `anthropic-beta`, `x-app` and `user-agent`).
+    claude_code: bool = false,
 };
 
 /// Whether an effort change between two calls keeps the provider's prompt cache.
@@ -96,6 +99,21 @@ pub const BUILT_IN = [_]Descriptor{
             .cache_marks = .explicit,
             // A measured effort change re-wrote the cached messages on adaptive models; on
             // budget models a budget change invalidates the message breakpoints.
+            .effort_cache_safe = .no,
+            .keepwarm = true,
+        },
+    },
+    .{
+        .id = "claude-subscription",
+        .name = "Claude Subscription (native)",
+        .base_url = "https://api.anthropic.com/v1",
+        .auth = .subscription,
+        .wire = .anthropic,
+        .key_env = "YMIR_CLAUDE_ACCESS_TOKEN",
+        .quirks = .{ .claude_code = true },
+        .flags = .{
+            .thinking_in_history = true,
+            .cache_marks = .explicit,
             .effort_cache_safe = .no,
             .keepwarm = true,
         },
@@ -222,6 +240,21 @@ pub const CATALOG = [_]Listed{
     listed("anthropic", "claude-opus-4-7", "Claude Opus 4.7", 1_000_000),
     listed("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000),
     listed("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
+    // The Claude subscription: its login may not list models, so the list is fixed.
+    listed("claude-subscription", "claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000),
+    listed("claude-subscription", "claude-opus-4-6", "Claude Opus 4.6", 1_000_000),
+    listed("claude-subscription", "claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
+    listed("claude-subscription", "claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
+    listed("claude-subscription", "claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
+    listed("claude-subscription", "claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
+    listed("claude-subscription", "claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
+    listed("claude-subscription", "claude-fable-5-1", "Claude Fable 5.1", 1_000_000),
+    listed("claude-subscription", "claude-fable-5", "Claude Fable 5", 1_000_000),
+    listed("claude-subscription", "claude-opus-5", "Claude Opus 5", 1_000_000),
+    listed("claude-subscription", "claude-sonnet-5", "Claude Sonnet 5", 1_000_000),
+    listed("claude-subscription", "claude-opus-4-8", "Claude Opus 4.8", 1_000_000),
+    listed("claude-subscription", "claude-opus-4-7", "Claude Opus 4.7", 1_000_000),
+    listed("claude-subscription", "claude-opus-4-5-20251101", "Claude Opus 4.5", 200_000),
     listed("openai-chatgpt", "gpt-5", "GPT-5 (ChatGPT)", 272_000),
     listed("openai", "gpt-5", "GPT-5", 272_000),
     listed("openai", "gpt-5-codex", "GPT-5 Codex", 272_000),
@@ -300,7 +333,12 @@ test "providers descriptor: built-ins are valid and unique" {
     // Keepwarm only where the provider caches with explicit marks.
     for (BUILT_IN) |descriptor|
         if (descriptor.flags.keepwarm) try testing.expectEqual(Wire.anthropic, descriptor.wire);
-    try testing.expect(find("claude-subscription") == null);
+    const subscription = find("claude-subscription").?;
+    try testing.expectEqual(Auth.subscription, subscription.auth);
+    try testing.expectEqual(Wire.anthropic, subscription.wire);
+    try testing.expect(subscription.quirks.claude_code);
+    // Only the subscription speaks as Claude Code.
+    try testing.expect(!find("anthropic").?.quirks.claude_code);
     try testing.expect(find("openai-codex") == null);
 }
 

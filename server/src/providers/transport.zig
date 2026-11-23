@@ -43,6 +43,7 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const descriptor_mod = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
+const anthropic = @import("anthropic.zig");
 const telemetry = @import("../telemetry.zig");
 
 const Descriptor = descriptor_mod.Descriptor;
@@ -376,6 +377,8 @@ pub const Login = struct {
 
     pub const Prepared = struct {
         credential: adapter.Credential,
+        /// The login has no credential: the call fails with this text and sends nothing.
+        failure: ?[]const u8 = null,
         /// The login asked for a new credential: the call gets no second renewal.
         renewed: bool = false,
     };
@@ -478,13 +481,21 @@ pub fn call(
     var secret_buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
     var renew_left = true;
     const link: Link = .{ .client = client, .detached = detached, .lookups = lookups };
+    var login_failure: ?[]const u8 = null;
     if (options.login) |login| {
         const prepared = login.prepare_fn(login.context, link, credential, &secret_buffers[0]);
         credential = prepared.credential;
+        login_failure = prepared.failure;
         if (prepared.renewed) renew_left = false;
     }
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
+    if (login_failure) |message| {
+        outcome.failed = true;
+        sink.send(.{ .@"error" = .{ .class = .fatal, .message = message } });
+        outcome.total_ns = elapsed(io, start);
+        return outcome;
+    }
     // Each pass is one attempt; the retry limit and one renewal bound the loop.
     while (outcome.attempts <= options.retry_max + 1) {
         if (abort.is_set()) {
@@ -587,8 +598,13 @@ fn attempt(
     // content-type is a standard header of the client; the rest go as they are.
     var extra_buffer: [adapter.HEADERS_MAX]std.http.Header = undefined;
     var extra_count: u32 = 0;
+    var user_agent: std.http.Client.Request.Headers.Value = .default;
     for (all) |header| {
         if (std.mem.eql(u8, header.name, "content-type")) continue;
+        if (std.mem.eql(u8, header.name, "user-agent")) {
+            user_agent = .{ .override = header.value };
+            continue;
+        }
         extra_buffer[extra_count] = header;
         extra_count += 1;
     }
@@ -626,7 +642,10 @@ fn attempt(
     }
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
-        .headers = .{ .content_type = .{ .override = "application/json" } },
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            .user_agent = user_agent,
+        },
         .extra_headers = extra_buffer[0..extra_count],
         .connection = connection,
     }) catch |err| {
@@ -726,7 +745,7 @@ fn attempt(
                 if (is_delta(event) and outcome.first_data_ns == 0)
                     outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
-                sink.send(event);
+                sink.send(named(event, request, descriptor));
                 forwarded += 1;
             }
         }
@@ -735,15 +754,28 @@ fn attempt(
     while (try parser.next()) |events| {
         for (events) |event| {
             if (event == .@"error") outcome.failed = true;
-            sink.send(event);
+            sink.send(named(event, request, descriptor));
             forwarded += 1;
         }
     }
     for (try parser.finish()) |event| {
         if (event == .@"error") outcome.failed = true;
-        sink.send(event);
+        sink.send(named(event, request, descriptor));
     }
     return .done;
+}
+
+/// The event with the tool's own name where the wire renamed the request's tools.
+fn named(event: Event, request: *const Request, descriptor: *const Descriptor) Event {
+    if (!descriptor.quirks.claude_code) return event;
+    switch (event) {
+        .tool_start => |start| {
+            var out = start;
+            out.name = anthropic.tool_name_of(.claude_code, request.tools, start.name);
+            return .{ .tool_start = out };
+        },
+        else => return event,
+    }
 }
 
 /// A piece of the answer's text, thinking, signature or tool arguments.
@@ -1245,4 +1277,19 @@ test "transport: an address connects as text without a lookup" {
         "2001:db8:0:0:0:0:0:1",
         address_text(&buffer, try IpAddress.parse("2001:db8::1", 443)),
     );
+}
+
+test "transport: a Claude Code call gets the tool's own name; other providers keep the name" {
+    const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "", .schema = "{}" }};
+    const request: Request = .{ .model = "claude-opus-4-7", .tools = &tools };
+    const start: Event = .{ .tool_start = .{ .index = 0, .id = "c1", .name = "mcp__ymir__bash" } };
+    const subscription = descriptor_mod.find("claude-subscription").?;
+    const own = named(start, &request, subscription);
+    try testing.expectEqualStrings("bash", own.tool_start.name);
+    try testing.expectEqualStrings("c1", own.tool_start.id);
+    const api = named(start, &request, descriptor_mod.find("anthropic").?);
+    try testing.expectEqualStrings("mcp__ymir__bash", api.tool_start.name);
+    const text: Event = .{ .text_delta = "mcp__ymir__bash" };
+    const kept = named(text, &request, subscription);
+    try testing.expectEqualStrings("mcp__ymir__bash", kept.text_delta);
 }

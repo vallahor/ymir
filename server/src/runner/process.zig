@@ -24,6 +24,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
+const ClaudeLogin = @import("claude_login.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
 const policy_section = @import("../policy/section.zig");
@@ -864,6 +865,8 @@ pub fn run(
     defer keys.deinit();
     // The ChatGPT login renews its token in that file.
     var chatgpt: ChatgptLogin = .init(gpa, io, secrets.env_file);
+    // The Claude subscription reads Claude Code's login and asks Claude Code to renew it.
+    var claude_login: ClaudeLogin = .init(gpa, io, init.environ_map);
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -900,6 +903,7 @@ pub fn run(
     models.registry = &plugins.registry;
     models.keys = &keys;
     models.chatgpt = &chatgpt;
+    models.claude_login = &claude_login;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
     models.set_gate(gate.agent_gate());
@@ -1547,6 +1551,8 @@ fn model_usable(
         return agent_module.listed(try custom_models(arena, env), full);
     }
     const config = try model_of(arena, full, env, entries) orelse return false;
+    // The Claude subscription reads Claude Code's login at its first request.
+    if (std.mem.eql(u8, config.descriptor.id, ClaudeLogin.PROVIDER)) return true;
     return config.descriptor.key_env.len == 0 or config.secret.len > 0;
 }
 
@@ -1809,6 +1815,8 @@ const Models = struct {
     keys_generation: u32 = 0,
     /// The ChatGPT login: the `openai-chatgpt` calls renew their token with it.
     chatgpt: ?*ChatgptLogin = null,
+    /// The Claude Code login: the Claude subscription calls without a token of the user's own.
+    claude_login: ?*ClaudeLogin = null,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -2061,8 +2069,14 @@ const Models = struct {
         // A plugin provider that overrides `openai-chatgpt` renews nothing.
         const chatgpt = std.mem.eql(u8, config.descriptor.id, ChatgptLogin.PROVIDER) and
             plugin_provider_of(entries, ChatgptLogin.PROVIDER) == null;
-        models.native.config.transport.login = if (models.chatgpt) |login|
-            (if (chatgpt) login.login() else null)
+        // The Claude subscription, built in or a plugin's with the credential strategy, reads
+        // Claude Code's login unless the user set a token of their own.
+        const claude_code = config.descriptor.auth == .subscription and
+            config.descriptor.wire == .anthropic and config.secret.len == 0;
+        models.native.config.transport.login = if (chatgpt)
+            (if (models.chatgpt) |login| login.login() else null)
+        else if (claude_code)
+            (if (models.claude_login) |login| login.login() else null)
         else
             null;
         models.put_tools_mode(tools_mode);
@@ -3320,6 +3334,10 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expect(!try model_usable(arena, "gone/x", &env, &.{}));
     try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}));
     try testing.expect(!try model_usable(arena, "nomodel", &env, &.{}));
+    // The Claude subscription reads Claude Code's login: usable with no key; the ChatGPT
+    // subscription needs its token.
+    try testing.expect(try model_usable(arena, "claude-subscription/claude-opus-4-7", &env, &.{}));
+    try testing.expect(!try model_usable(arena, "openai-chatgpt/gpt-5", &env, &.{}));
 
     const keyed = (try model_of(arena, "my-local/x", &env, &.{})).?;
     try testing.expectEqualStrings("my-local", keyed.descriptor.id);
