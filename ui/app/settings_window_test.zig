@@ -637,3 +637,28 @@ test "settings window: Models lists the session's models; picks and resets write
     try testing.expect(restored.value == .null);
     try testing.expectEqual(.project, restored.scope);
 }
+
+test "settings window: a click on a segment writes the setting" {
+    // Narrow: the jump scrolls the page to the row.
+    for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
+        var s: Screen = undefined;
+        try s.init();
+        defer s.deinit();
+        s.renderer.frame_metrics = metrics;
+        s.app.palette.schema.take("search", .{ .string = "fff" });
+        try s.settle();
+        try s.query("File search backend");
+        try s.press(.enter);
+        try s.on_screen("search");
+        // The last option, at the right end of the frame.
+        const frame = try s.rect("search");
+
+        // The control starts on a whole pixel: Clay leaves no fraction of its compression.
+        try testing.expectEqual(@floor(frame.x), frame.x);
+        try s.renderer.click(.{ .x = frame.x + frame.width - 8, .y = frame.y + frame.height / 2 });
+        try s.settle();
+        const write = try s.take_write();
+        try testing.expectEqualStrings("search", write.key);
+        try testing.expectEqualStrings("builtin", write.value.string);
+    }
+}
