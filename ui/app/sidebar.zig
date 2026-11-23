@@ -13,6 +13,7 @@ const ymui = @import("ymui");
 const view_key = @import("view_key.zig");
 const app_file = @import("app.zig");
 const markdown = @import("markdown.zig");
+const workers = @import("worker_tabs.zig");
 
 const Context = ymui.Context;
 const ColorToken = ymui.command.ColorToken;
@@ -31,7 +32,8 @@ pub const PROJECTS_MAX: u32 = 32;
 pub const NAME_BYTES_MAX: u32 = 64;
 /// The lines of the list: a row per session, a gap, a header and a "Show more" per project,
 /// and the Pinned header.
-pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX + 1;
+pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
+    1 + 2 * workers.WORKERS_MAX;
 /// The bytes of a cut title.
 const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
@@ -167,6 +169,11 @@ pub const More = struct {
     count: u32,
 };
 
+const Child = struct {
+    owner: u32,
+    index: u32,
+};
+
 pub const Gap = enum(u8) { folder, folded };
 
 /// One line of the list.
@@ -174,6 +181,7 @@ pub const Line = union(enum) {
     pinned_head,
     project: ProjectHead,
     session: SessionLine,
+    child: Child,
     more: More,
     gap: Gap,
 };
@@ -198,6 +206,9 @@ pub const Side = struct {
     /// The first line in view, and the scroll state of the wheel.
     first: u32 = 0,
     wheel_remainder: f32 = 0,
+    background: workers.Background = .{},
+    folded_workers: [app_file.SESSIONS_MAX]bool = @splat(false),
+    pending: ?workers.RunId = null,
     wheeled: bool = false,
     revealed: u32 = 0,
     items: [LINES_MAX]Item = undefined,
@@ -313,6 +324,7 @@ pub fn plan(app: *App) void {
         if (!app.sessions.items[index].pinned) continue;
         if (pins == 0) side.add(.{ .line = .pinned_head });
         side.add(.{ .line = .{ .session = .{ .index = index, .show_project = true } } });
+        add_children(app, index, false);
         pins += 1;
     }
     // The line before stands apart: a card, or the pinned list.
@@ -367,6 +379,7 @@ pub fn plan(app: *App) void {
                 .line = .{ .session = .{ .index = index, .show_project = false } },
                 .card = card,
             });
+            add_children(app, index, card);
         }
         const more = if (folded) 0 else listable - listed;
         if (more > 0 or (!folded and state.shown > 0)) {
@@ -376,6 +389,22 @@ pub fn plan(app: *App) void {
             });
         }
         if (card) side.items[side.item_count - 1].card_last = true;
+    }
+}
+
+fn child_range(app: *const App, owner: u32) workers.Range {
+    if (app.is_current(owner)) return .{ .start = 0, .count = app.worker_count() };
+    return app.side.background.range(app.session_id(owner));
+}
+
+fn add_children(app: *App, owner: u32, card: bool) void {
+    if (app.side.folded_workers[owner]) return;
+    const range = child_range(app, owner);
+    for (range.start..range.start + range.count) |i| {
+        app.side.add(.{
+            .line = .{ .child = .{ .owner = owner, .index = @intCast(i) } },
+            .card = card,
+        });
     }
 }
 
@@ -535,6 +564,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project => sizes.folder,
         .session => sizes.row,
+        .child => sizes.folder + sizes.icon_tile,
         .more => sizes.more,
         .gap => |gap| switch (gap) {
             .folder => sizes.folder_gap,
@@ -662,6 +692,7 @@ fn draw_line(app: *App, ctx: *Context, sizes: Sizes, item: Item, frame: Frame) E
         },
         .project => |head| try draw_project(app, ctx, sizes, head, item.card),
         .session => |session| try draw_session(app, ctx, sizes, session, item.card, frame),
+        .child => |child| try draw_child(app, ctx, sizes, child),
         .more => |more| try draw_more(app, ctx, sizes, more, item.card),
         .gap => try gap_box(ctx, @src(), line_height(sizes, item)),
     }
@@ -749,11 +780,24 @@ fn draw_session(
     frame: Frame,
 ) Error!void {
     const index = session.index;
-    const id = try ctx.make_id(@src(), .{ .number = index });
+    const count = child_range(app, index).count;
+    const fold_id = try ctx.make_id(@src(), .{ .text = app.session_id(index) });
+    // The fold target consumes its click before the enclosing row sees it.
+    if (count > 0) {
+        if ((try ymui.element.interact(ctx, @src(), fold_id, .{ .tab = null })).clicked) {
+            app.side.folded_workers[index] = !app.side.folded_workers[index];
+            ctx.refresh(@src());
+        }
+    }
+    const id = try ctx.make_id(@src(), .{ .text = app.session_id(index) });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.clicked) {
         app.selected = index;
-        app.intent = .{ .open = index };
+        app.side.pending = null;
+        if (app.is_current(index) and app.active_worker_tab() != null) {
+            app.activate_worker_tab(null);
+            ctx.refresh(@src());
+        } else app.intent = .{ .open = index };
         app.focus = .composer;
     }
     const current = app.is_current(index);
@@ -762,7 +806,7 @@ fn draw_session(
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
     var fill: ColorToken = if (hit.hovered) .hover else .none;
     if (cursor and ctx.metrics.unit == .cell) fill = .raised;
-    if (current) fill = .selection;
+    if (current and app.active_worker_tab() == null) fill = .selection;
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .width = .{ .percent = 1 },
@@ -794,6 +838,13 @@ fn draw_session(
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
     var room = frame.width - inset - cell_gap - left - sizes.icon_tile - 2 * gap -
         detail_width - sizes.row_right;
+    var fold_buf: [TAG_BYTES_MAX]u8 = undefined;
+    const arrow: Icon = if (app.side.folded_workers[index]) .chevron_right else .chevron_down;
+    const fold_text = if (count > 0)
+        std.mem.print(&fold_buf, "{s} {d}", .{ arrow.glyph(), count }) catch unreachable
+    else
+        "";
+    if (count > 0) room -= ctx.text_size(.small, fold_text).width + gap;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
     if (session.show_project) {
@@ -818,6 +869,17 @@ fn draw_session(
         .wrap = .none,
     });
     ymui.box_end(ctx);
+    if (count > 0) {
+        var fold_tag: [TAG_BYTES_MAX]u8 = undefined;
+        try ymui.element.box_open(ctx, fold_id, .{
+            .tag = std.mem.print(&fold_tag, "worker_fold_{d}", .{index}) catch unreachable,
+            .semantic = .button,
+            .height = .grow,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), fold_text, .{ .role = .small, .color = .muted });
+        ymui.box_end(ctx);
+    }
     if (project_text.len > 0) {
         _ = try ymui.label(ctx, @src(), project_text, .{
             .role = .small,
@@ -846,6 +908,60 @@ fn draw_session(
     ymui.row_end(ctx);
     try space(ctx, @src(), sizes.row_right);
     ymui.element.box_end(ctx);
+}
+
+fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
+    const current = app.is_current(child.owner);
+    const i = child.index;
+    const run = if (current) app.workers.label(i) else app.side.background.ids[i].get();
+    const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
+        app.session_title(s)
+    else
+        "";
+    const state = if (current) app.workers.states[i] else app.side.background.states[i];
+    const id = try ctx.make_id(@src(), .{ .text = run });
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+    if (hit.clicked) {
+        app.selected = child.owner;
+        if (current) {
+            app.open_worker(i);
+        } else {
+            app.side.pending = app.side.background.ids[i];
+            app.intent = .{ .open = child.owner };
+        }
+        app.focus = .sidebar;
+        ctx.refresh(@src());
+    }
+    const selected = current and if (app.active_worker_tab()) |tab|
+        app.workers.index_at(tab) == i
+    else
+        false;
+    var tag: [TAG_BYTES_MAX]u8 = undefined;
+    try ymui.element.box_open(ctx, id, .{
+        .tag = std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable,
+        .semantic = .button,
+        .width = .{ .percent = 1 },
+        .height = .{ .fixed = sizes.folder + sizes.icon_tile },
+        .align_y = .center,
+        .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
+        .radius = .round,
+        .clip_x = true,
+    });
+    try space(ctx, @src(), sizes.row_left + 2 * sizes.card_indent);
+    try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color());
+    _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_x = .sm, .clip_x = true });
+    _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
+        .role = .small,
+        .color = if (selected) .strong else .text,
+        .wrap = .none,
+    });
+    _ = try ymui.label(ctx, @src(), state.caption(), .{
+        .role = .small,
+        .color = state.color(),
+        .wrap = .none,
+    });
+    ymui.column_end(ctx);
+    ymui.box_end(ctx);
 }
 
 /// "Show N more" under a project's rows, and "Show less" once it shows more.
@@ -1027,6 +1143,10 @@ test "sidebar: an RFC 3339 time in UTC to seconds, another form to null" {
     try testing.expectEqual(null, epoch_seconds("2026-11-22T09:24:05+01:00"));
     try testing.expectEqual(null, epoch_seconds("2026-13-22T09:24:05Z"));
     try testing.expectEqual(null, epoch_seconds(""));
+}
+
+test {
+    _ = @import("sidebar_child_test.zig");
 }
 
 test "sidebar: an age is now, minutes, hours, days, then weeks" {
