@@ -11,7 +11,7 @@ const eval_ast = @import("eval_ast.zig");
 const ir = @import("ir.zig");
 const host = @import("host.zig");
 const lib = @import("lib.zig");
-const Parser = @import("parser.zig").Parser;
+const Parser = @import("parser.zig");
 const Lexer = @import("lexer.zig");
 const origin = @import("origin.zig");
 

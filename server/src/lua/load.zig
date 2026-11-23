@@ -13,7 +13,7 @@ const eval_ast = @import("eval_ast.zig");
 const lib = @import("lib.zig");
 const json = @import("json.zig");
 const close = @import("close.zig");
-const Parser = @import("parser.zig").Parser;
+const Parser = @import("parser.zig");
 const chunk_id = @import("parser.zig").chunk_id;
 
 const Eval = eval.Eval;

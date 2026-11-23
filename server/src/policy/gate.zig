@@ -617,7 +617,7 @@ test "policy gate: the pre-run check refuses a literal denied call and audits it
         if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
     }
     gate.db = db;
-    var parser: @import("../lua/parser.zig").Parser = undefined;
+    var parser: @import("../lua/parser.zig") = undefined;
     parser.init(testing.allocator);
     defer parser.deinit();
     try testing.expect(try parser.parse("tools.read{path='/p/a'} tools.write{path='/p/docs/a.md', content=''}", .{}));

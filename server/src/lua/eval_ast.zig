@@ -232,9 +232,9 @@ pub inline fn float_of(v: u64) f64 {
 }
 
 test "code_init puts literals and names in the byte store once" {
-    const parser = @import("parser.zig");
+    const Parser = @import("parser.zig");
     const gpa = std.testing.allocator;
-    var p: parser.Parser = undefined;
+    var p: Parser = undefined;
     p.init(gpa);
     defer p.deinit();
     try std.testing.expect(try p.parse("local s = 'a\\tb' x = s .. 'plain'", .{}));

@@ -165,7 +165,7 @@ fn shown_path(path: []const u8, root: []const u8) []const u8 {
 }
 
 const testing = std.testing;
-const Parser = @import("../lua/parser.zig").Parser;
+const Parser = @import("../lua/parser.zig");
 
 fn expect_lua(text_value: []const u8) !void {
     var p: Parser = undefined;

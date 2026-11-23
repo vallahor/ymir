@@ -5,7 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const Parser = @import("../lua/parser.zig").Parser;
+const Parser = @import("../lua/parser.zig");
 const hint = @import("hint.zig");
 
 /// The escapes of a Lua short string after a backslash; `x` needs two hex digits and `u` a `{`.

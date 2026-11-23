@@ -3,8 +3,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ast = @import("ast.zig");
-const parser = @import("parser.zig");
-const Parser = parser.Parser;
+const Parser = @import("parser.zig");
 
 /// Parses src with the default options: "" expects acceptance, else this exact message.
 fn expect_message(src: []const u8, want: []const u8) !void {
@@ -412,25 +411,25 @@ test "refusal" {
     var p: Parser = undefined;
     p.init(testing.allocator);
     defer p.deinit();
-    try testing.expectEqual(null, try parser.refusal(&p, "return 1", .{}));
+    try testing.expectEqual(null, try Parser.refusal(&p, "return 1", .{}));
     try testing.expectEqualStrings(
         "[string \"codemode\"]:1: unexpected symbol near <eof>",
-        (try parser.refusal(&p, "x = ", .{})).?,
+        (try Parser.refusal(&p, "x = ", .{})).?,
     );
     const big = try testing.allocator.alloc(u8, ast.SOURCE_MAX + 1);
     defer testing.allocator.free(big);
     @memset(big, ' ');
-    try testing.expectEqualStrings("source exceeds 1 MiB", (try parser.refusal(&p, big, .{})).?);
+    try testing.expectEqualStrings("source exceeds 1 MiB", (try Parser.refusal(&p, big, .{})).?);
 }
 
 test "chunk id" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("[string \"codemode\"]", try parser.chunk_id(a, "codemode"));
-    try testing.expectEqualStrings("[string \"a...\"]", try parser.chunk_id(a, "a\nb"));
-    try testing.expectEqualStrings("x", try parser.chunk_id(a, "=x"));
-    try testing.expectEqualStrings("f.lua", try parser.chunk_id(a, "@f.lua"));
+    try testing.expectEqualStrings("[string \"codemode\"]", try Parser.chunk_id(a, "codemode"));
+    try testing.expectEqualStrings("[string \"a...\"]", try Parser.chunk_id(a, "a\nb"));
+    try testing.expectEqualStrings("x", try Parser.chunk_id(a, "=x"));
+    try testing.expectEqualStrings("f.lua", try Parser.chunk_id(a, "@f.lua"));
 }
 
 // ---- fuzz: a bounded, seeded run on edited golden scripts and on random token sequences

@@ -7,7 +7,7 @@
 //! A timing needs ReleaseFast on a quiet machine; a Debug run only shows that the bench works.
 const std = @import("std");
 const ast = @import("ast.zig");
-const Parser = @import("parser.zig").Parser;
+const Parser = @import("parser.zig");
 
 const GOLDEN = @embedFile("vm_golden");
 const REPS_DEFAULT: u32 = 200;
