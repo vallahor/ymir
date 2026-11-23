@@ -1,8 +1,7 @@
 diff --git a/tools/bench/run.sh b/tools/bench/run.sh
 --- a/tools/bench/run.sh
 +++ b/tools/bench/run.sh
-@@ -11,6 +11,8 @@
- # an agent's inherited YMIR_* point at the user's live state (and an inherited YMIR_TOOLS would pick the tools mode):
+@@ -12,5 +12,7 @@
  # the bench server gets none of them; TOOLS is the run's explicit tools mode
  . "$HERE/../gate_env.sh"
  gate_env_clear YMIR_STATE_DIR YMIR_CLAUDE_ACCESS_TOKEN
@@ -10,7 +9,7 @@ diff --git a/tools/bench/run.sh b/tools/bench/run.sh
 +unset BENCH_VERIFY_BIN
  R=${BENCH_ISOLATION_ROOT:?}
  case "$R" in /private/tmp/yh.????????) ;; *) die "not a bench isolation root: $R" ;; esac
-@@ -246,5 +248,10 @@
+@@ -246,5 +248,13 @@
 
  # 4. the result check: the real commit's tests over the fix
 -YMIR_TEST_JOBS=1 bench_verify "$T" "$V"
@@ -19,6 +18,9 @@ diff --git a/tools/bench/run.sh b/tools/bench/run.sh
 +  /*) [ -x "$verify_query_dir/ps" ] || die "verify process query is missing" ;;
 +  *) die "set BENCH_VERIFY_BIN to the absolute path of the private bin directory" ;;
 +esac
++verify_saved_path=$PATH
 +PATH="$verify_query_dir:$PATH" YMIR_TEST_JOBS=1 bench_verify "$T" "$V"
++PATH=$verify_saved_path
++unset verify_saved_path verify_query_dir
 
  # 5. measure and record (messages.jsonl already excludes the payload interview)
