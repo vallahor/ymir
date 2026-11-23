@@ -240,6 +240,40 @@ test "ymui gallery chat: a sent bubble does not draw a detached tail" {
     try std.testing.expect(status.y >= box.y + box.height);
 }
 
+test "ymui gallery chat: the command card frames the right action and result" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var chat: ChatGallery = .{ .page = .chat };
+        _ = try setup.settle(ctx, &chat);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+        const card = try tagged_box(ctx, "chat_command_card");
+        const copy = try tagged_box(ctx, "chat_copy_command");
+        const code = try label_box(ctx, "zig build check");
+        const success = try label_box(ctx, "Success");
+        const status = try label_box(ctx, "Build passed");
+        const inset = ctx.metrics.gap(.sm);
+        try std.testing.expectEqual(inset, card.x + card.width - copy.x - copy.width);
+        try std.testing.expectEqual(inset, code.x - card.x);
+        try std.testing.expect(copy.y >= card.y);
+        try std.testing.expect(copy.y + copy.height <= code.y);
+        try std.testing.expect(success.y >= code.y + code.height);
+        try std.testing.expectApproxEqAbs(success.center().y, status.center().y, 1);
+        try std.testing.expect(status.y + status.height < card.y + card.height);
+        const id = ctx.find_tag("chat_command_card").?;
+        for (frame.commands) |item| {
+            if (item.kind != .border) continue;
+            const data = frame.user_data(&item) orelse continue;
+            if (data.id != id) continue;
+            try std.testing.expectEqual(card, item.box);
+            break;
+        } else return error.CardBorderNotFound;
+    }
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;
