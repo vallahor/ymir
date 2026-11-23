@@ -28,6 +28,7 @@ test {
     _ = Procs;
     _ = bash;
     _ = project_notes;
+    _ = shell_hints;
     _ = @import("missing.zig");
     _ = @import("edit_match.zig");
     _ = @import("line_diff.zig");
