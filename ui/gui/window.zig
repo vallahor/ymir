@@ -703,7 +703,59 @@ pub const Renderer = struct {
         r: *Renderer,
         gpa: std.mem.Allocator,
     ) (Error || error{ OutOfMemory, TooLarge })!png.Image {
-        const surface = r.surface orelse unreachable;
+        return capture_surface(r.surface orelse unreachable, gpa);
+    }
+
+    pub const CapturePngError = Error || paint.Painter(Backend).Error ||
+        error{ OutOfMemory, TooLarge };
+
+    /// Paint a separate layout with the window's font scale and density, without a window,
+    /// video driver change or changes to the live atlas and render target.
+    pub fn capture_png(
+        r: *Renderer,
+        frame: *const Frame,
+        size: ymui.metrics.Size,
+        background: Rgba,
+    ) CapturePngError!png.Image {
+        var scale = r.scale;
+        scale.logical = size;
+        const width = size.width * scale.density;
+        const height = size.height * scale.density;
+        if (!(width >= 0.5 and width <= png.SIDE_MAX)) return error.TooLarge;
+        if (!(height >= 0.5 and height <= png.SIDE_MAX)) return error.TooLarge;
+        const surface = c.SDL_CreateSurface(
+            @intFromFloat(@round(width)),
+            @intFromFloat(@round(height)),
+            c.SDL_PIXELFORMAT_RGBA32,
+        ) orelse return sdl_error("SDL_CreateSurface");
+        defer c.SDL_DestroySurface(surface);
+        const software = c.SDL_CreateSoftwareRenderer(surface) orelse
+            return sdl_error("SDL_CreateSoftwareRenderer");
+        defer c.SDL_DestroyRenderer(software);
+        if (!c.SDL_SetRenderDrawBlendMode(software, c.SDL_BLENDMODE_BLEND))
+            return sdl_error("SDL_SetRenderDrawBlendMode");
+        const texture = try create_atlas_texture(software);
+        defer c.SDL_DestroyTexture(texture);
+        var atlas: font.Atlas = try .init(r.gpa);
+        defer atlas.deinit(r.gpa);
+        atlas.request_full_upload();
+        var backend: Backend = .{
+            .renderer = software,
+            .atlas = texture,
+            .upload_buffer = r.upload_buffer,
+            .calls = null,
+        };
+        try backend.clear(background);
+        const resources: paint.Resources = .{ .fonts = &r.fonts, .atlas = &atlas };
+        try paint.paint(frame, &backend, resources, scale, frame.caret_color);
+        try backend.flush();
+        return capture_surface(surface, r.gpa);
+    }
+
+    fn capture_surface(
+        surface: *c.SDL_Surface,
+        gpa: std.mem.Allocator,
+    ) (Error || error{ OutOfMemory, TooLarge })!png.Image {
         if (!c.SDL_LockSurface(surface)) return sdl_error("SDL_LockSurface");
         defer c.SDL_UnlockSurface(surface);
         const width: u32 = @intCast(surface.w);

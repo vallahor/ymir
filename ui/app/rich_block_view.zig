@@ -78,12 +78,21 @@ pub fn height(ctx: *const Context, width: f32, info: rich_block.Info) f32 {
     return std.math.clamp(width / 2, 160 * scale, 320 * scale);
 }
 
+/// The source span belongs to the frame that asked for the PNG.
+pub const ExportRequest = struct {
+    info: rich_block.Info,
+    source: ymui.event.Span,
+    size: ymui.metrics.Size,
+};
+
 pub const Options = struct {
     key: ymui.id.Key = .none,
     width: f32,
     height: f32,
     source: []const u8,
     focus: bool = false,
+    show_toolbar: bool = true,
+    export_request: ?*?ExportRequest = null,
 };
 
 const WHEEL_EVENTS_MAX = 4096;
@@ -155,8 +164,22 @@ pub fn draw(
         .fill = .raised,
     });
     defer ymui.column_end(ctx);
-    const toolbar_height = ctx.metrics.control_height(.compact);
-    try toolbar(ctx, card, options, toolbar_height);
+    const toolbar_height = if (options.show_toolbar) ctx.metrics.control_height(.compact) else 0;
+    if (options.show_toolbar) {
+        if (try toolbar(ctx, card, options, toolbar_height)) {
+            const info: rich_block.Info = switch (parsed.*) {
+                .chart => .chart,
+                .plot => .plot,
+                .table => .table,
+                .failed => return null,
+            };
+            options.export_request.?.* = .{
+                .info = info,
+                .source = try ctx.add_text(options.source),
+                .size = .{ .width = options.width, .height = options.height },
+            };
+        }
+    }
     var caption_buffer: [64]u8 = undefined;
     const caption = sample_caption(parsed, &caption_buffer);
     const extent = @max(0, options.height - toolbar_height -
@@ -187,7 +210,12 @@ pub fn draw(
     return wheel;
 }
 
-fn toolbar(ctx: *Context, card: ymui.Id, options: Options, extent: f32) ymui.context.Error!void {
+fn toolbar(
+    ctx: *Context,
+    card: ymui.Id,
+    options: Options,
+    extent: f32,
+) ymui.context.Error!bool {
     const tab = try ctx.tab_stop(card, .stop, 0);
     const hovered = if (ctx.target_of(card)) |target| ctx.hovered(target) else false;
     const row = try ymui.row_begin(ctx, @src(), .{
@@ -198,14 +226,22 @@ fn toolbar(ctx: *Context, card: ymui.Id, options: Options, extent: f32) ymui.con
     defer ymui.row_end(ctx);
     const copy_src = @src();
     const copy_id = ymui.id.make(row, copy_src, .none);
-    if (hovered or tab.focused or options.focus or ctx.capture == copy_id or ctx.focus == copy_id) {
-        try ymui.spacer(ctx, @src(), .none);
-        const clicked = try ymui.button(ctx, copy_src, "Copy", .{
-            .tag = "copy_rich_block",
-            .size = .compact,
-        });
-        if (clicked or tab.activated) try ctx.copy(options.source);
-    }
+    const export_src = @src();
+    const export_id = ymui.id.make(row, export_src, .none);
+    const active = ctx.capture == copy_id or ctx.focus == copy_id or
+        ctx.capture == export_id or ctx.focus == export_id;
+    if (!hovered and !tab.focused and !options.focus and !active) return false;
+    try ymui.spacer(ctx, @src(), .none);
+    const clicked = try ymui.button(ctx, copy_src, "Copy", .{
+        .tag = "copy_rich_block",
+        .size = .compact,
+    });
+    if (clicked or tab.activated) try ctx.copy(options.source);
+    if (options.export_request == null) return false;
+    return ymui.button(ctx, export_src, "Export PNG", .{
+        .tag = "export_rich_block",
+        .size = .compact,
+    });
 }
 
 fn sample_caption(parsed: *const rich_block.Result, buffer: *[64]u8) []const u8 {
@@ -995,21 +1031,41 @@ const SESSION_BYTES_MAX = 128;
 pub const EXPORT_NAME_BYTES_MAX = SESSION_BYTES_MAX + "-9999.png".len;
 pub const ExportNameError = error{ InvalidSession, TooManyNames, ExportsFull };
 
-/// Find the first unused `<session>-<n>.png` basename. A writer must still create it exclusively.
-pub fn next_export_name(
-    session: []const u8,
-    existing: []const []const u8,
-    buffer: *[EXPORT_NAME_BYTES_MAX]u8,
-) ExportNameError![]const u8 {
+/// Numbers already in use, or already offered to an exclusive writer.
+pub const ExportNumbers = struct {
+    taken: std.bit_set.Static(EXPORT_NUMBER_MAX + 1) = .empty,
+
+    pub fn next_export_name(
+        numbers: *ExportNumbers,
+        session: []const u8,
+        buffer: *[EXPORT_NAME_BYTES_MAX]u8,
+    ) ExportNameError![]const u8 {
+        try validate_session(session);
+        numbers.taken.set(0);
+        const index = numbers.taken.complement().findFirstSet() orelse return error.ExportsFull;
+        numbers.taken.set(index);
+        return std.mem.print(buffer, "{s}-{d}.png", .{ session, index }) catch unreachable;
+    }
+};
+
+fn validate_session(session: []const u8) ExportNameError!void {
     if (session.len == 0 or session.len > SESSION_BYTES_MAX) return error.InvalidSession;
     for (session) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') {
             return error.InvalidSession;
         }
     }
+}
+
+/// Find the first unused `<session>-<n>.png` basename. A writer must still create it exclusively.
+pub fn next_export_name(
+    session: []const u8,
+    existing: []const []const u8,
+    buffer: *[EXPORT_NAME_BYTES_MAX]u8,
+) ExportNameError![]const u8 {
+    try validate_session(session);
     if (existing.len > EXPORT_NAMES_MAX) return error.TooManyNames;
-    var taken: std.bit_set.Static(EXPORT_NUMBER_MAX + 1) = .empty;
-    taken.set(0);
+    var numbers: ExportNumbers = .{};
     for (existing) |name| {
         if (name.len <= session.len + "-.png".len or name.len > session.len + "-9999.png".len) {
             continue;
@@ -1022,10 +1078,9 @@ pub fn next_export_name(
         if (index > EXPORT_NUMBER_MAX) continue;
         var padded: [4]u8 = undefined;
         const decimal = std.mem.print(&padded, "{d}", .{index}) catch unreachable;
-        if (std.mem.eql(u8, digits, decimal)) taken.set(index);
+        if (std.mem.eql(u8, digits, decimal)) numbers.taken.set(index);
     }
-    const index = taken.complement().findFirstSet() orelse return error.ExportsFull;
-    return std.mem.print(buffer, "{s}-{d}.png", .{ session, index }) catch unreachable;
+    return numbers.next_export_name(session, buffer);
 }
 
 fn draw_table(

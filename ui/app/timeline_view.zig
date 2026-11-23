@@ -247,6 +247,8 @@ pub const View = struct {
     chat_rich_blocks: bool = true,
     rich_enabled: bool = true,
     rich_cache: rich_view.Cache = .{},
+    rich_export_enabled: bool = false,
+    rich_export: ?rich_view.ExportRequest = null,
     rich_wheels: rich_view.WheelRouter = .{},
     rich_reset: bool = false,
     rich_count: u32 = 0,
@@ -274,6 +276,13 @@ pub const View = struct {
         if (len == 0) return null;
         view.web_len = 0;
         return view.web_bytes[0..len :0];
+    }
+
+    /// Consume once after the frame, before its text is released.
+    pub fn take_rich_export(view: *View) ?rich_view.ExportRequest {
+        const request = view.rich_export;
+        view.rich_export = null;
+        return request;
     }
 
     pub fn deinit(view: *View, gpa: Allocator) void {
@@ -1585,6 +1594,10 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
                 .height = b.body,
                 .source = row.body[line.start..][0..line.len],
                 .focus = options.focused and view.cursor == line.row,
+                .export_request = if (view.rich_export_enabled and ctx.metrics.unit == .pixel)
+                    &view.rich_export
+                else
+                    null,
             }));
             try vertical_gap(ctx, @src(), index, b.after);
             continue;

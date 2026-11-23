@@ -217,6 +217,38 @@ test "rich_block_view: Copy keeps the fence source bytes" {
     }
 }
 
+test "rich_block_view: Export PNG asks once with the block size and source" {
+    const source = "City,Count\nPerth,12";
+    for (METRICS) |metrics| {
+        var screen: Screen = .{};
+        defer screen.deinit();
+        try screen.load("```table\n" ++ source ++ "\n```", .completed);
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, metrics);
+        defer testing.deinit();
+        _ = try testing.settle(ctx, &screen);
+        try testing.move_to(ctx, "rich_block");
+        _ = try testing.settle(ctx, &screen);
+        try expect(ctx.find_tag("export_rich_block") == null);
+        screen.view.rich_export_enabled = true;
+        _ = try testing.settle(ctx, &screen);
+        if (metrics.unit == .cell) {
+            try expect(ctx.find_tag("export_rich_block") == null);
+            continue;
+        }
+        try testing.click_tag(ctx, "export_rich_block");
+        const frame = try ymui.renderer.run_frame(ctx, &testing, &screen);
+        const request = screen.view.take_rich_export().?;
+        try equal(.table, request.info);
+        try std.testing.expectEqualStrings(source, frame.bytes(request.source));
+        const box = try box_of(ctx, "rich_block");
+        try equal(box.width, request.size.width);
+        try equal(box.height, request.size.height);
+        try equal(null, screen.view.take_rich_export());
+    }
+}
+
 test "rich_block_view: wheel scrolls the table body without moving the timeline" {
     const source = "```table\nName\nrow 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6\n" ++
         "row 7\nrow 8\nrow 9\nrow 10\nrow 11\n```";
