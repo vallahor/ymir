@@ -317,6 +317,36 @@ const ScriptedSession = struct {
     lines: std.ArrayList(u8),
 };
 
+/// The models of a `get_available_models` response's data (`{"models":[...]}`); data that is
+/// not that shape lists none.
+fn models_of(arena: Allocator, data: []const u8) Allocator.Error!wire.ModelListResult {
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    return std.json.parseFromSliceLeaky(wire.ModelListResult, arena, data, options) catch |err|
+        switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .{},
+        };
+}
+
+test "headless run: a get_available_models response lists its models; other data lists none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const data =
+        \\{"models":[{"provider":"claude-subscription","id":"claude-fable-5-1",
+        \\"name":"Claude Fable 5.1","contextWindow":1000000},
+        \\{"provider":"zai","id":"glm-5.3","name":"GLM 5.3"}]}
+    ;
+    const listed = try models_of(arena, data);
+    try std.testing.expectEqual(2, listed.models.len);
+    try std.testing.expectEqualStrings("claude-subscription", listed.models[0].provider);
+    try std.testing.expectEqualStrings("claude-fable-5-1", listed.models[0].id);
+    try std.testing.expectEqualStrings("Claude Fable 5.1", listed.models[0].name);
+    try std.testing.expectEqualStrings("GLM 5.3", listed.models[1].name);
+    try std.testing.expectEqual(0, (try models_of(arena, "[1,2]")).models.len);
+    try std.testing.expectEqual(0, (try models_of(arena, "{\"models\":7}")).models.len);
+}
+
 const Runner = struct {
     gpa: Allocator,
     io: std.Io,
@@ -345,6 +375,9 @@ const Runner = struct {
     /// The real host's build, for `host-build`.
     host_build: [BUILD_ID_BYTES_MAX]u8 = undefined,
     host_build_len: u8 = 0,
+    /// The event of the last successful `get_available_models` response: the fake's palette
+    /// lists its models. Null: none came.
+    models_event: ?u32 = null,
 
     fn deinit(runner: *Runner) void {
         const slice = runner.scripted.slice();
@@ -777,7 +810,7 @@ const Runner = struct {
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             .write_setting, .interrupt, .load_diff, .queue_action, .trust => {},
-            .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
+            .palette_load => try runner.fill_palette(),
             .list_paths => app.files.result = .{ .failed = .unavailable },
             .find_files => {
                 app.mention.asked = true;
@@ -945,6 +978,26 @@ const Runner = struct {
         const translator = &runner.scripted.items(.translator)[index];
         try translator.translate(runner.gpa, &runner.script.events, event, id, &lines.writer);
         try runner.deliver(index, lines.written());
+        switch (runner.script.events.get(event)) {
+            .response => |response| {
+                if (response.command != .get_available_models or !response.success) return;
+                runner.models_event = event;
+                try runner.fill_palette();
+            },
+            else => {},
+        }
+    }
+
+    /// The palette's lists in the fake: the models of the last successful
+    /// `get_available_models` response.
+    fn fill_palette(runner: *Runner) !void {
+        const arena = runner.arena_state.allocator();
+        var models: wire.ModelListResult = .{};
+        if (runner.models_event) |event| {
+            const list = &runner.script.events;
+            models = try models_of(arena, list.text(list.get(event).response.data));
+        }
+        try runner.app.palette.fill(runner.gpa, .{}, models, &.{});
     }
 
     // Targets.

@@ -142,6 +142,8 @@ later `initialize` replies.
 | `x-ymir/symbols/find` | view | runner | `session`, `path`, `query` | `{symbols, state, bind_path}` |
 | `x-ymir/grammars/status` | view | runner | `session` | `{languages, files, truncated}` |
 | `x-ymir/grammars/install` | drive | runner | `session`, `ids` | `{ids}` |
+| `x-ymir/providers/list` | view | runner | `session` | `{providers, env_file}` |
+| `x-ymir/providers/key` | admin | runner | `session`, `provider`, `key` | `{providers, env_file}` |
 | `session/policy_log` | view | runner | `session`, `limit` | `{events}` |
 | `session/items` | view | unsupported | `session`, `before`, `limit`, `kinds` | `{items, next}` |
 | `session/end` | admin | unsupported | `session` | `{}` |
@@ -292,6 +294,13 @@ Notes on the served methods:
   at a time: another gets `overloaded`. An id that is not pinned gets `invalid_params` with `path` `ids`; a
   session with no grammar store gets `unsupported`. Test:
   `server/src/syntax/syntax_test.zig` "syntax install_now: a user install with a good file, a bad sha and no compiler".
+- `x-ymir/providers/list` lists the built-in providers: `id`, `name`, `key_env` and `key` (`none`, `shell` or
+  `file`: where the key comes from). `env_file` is ymir's env file. Test: `server/src/runner/provider_keys.zig`
+  "provider keys: the shell wins; set writes the file's line, remove drops it, other lines stay".
+- `x-ymir/providers/key` sets `key` of a built-in provider in ymir's env file (owner-only), or removes it when
+  `key` is absent. A key is one line of printable ASCII with no space or quote (`invalid_params` at `key`); a
+  provider with no `key_env` gets `invalid_params` at `provider`. A variable exported in the shell wins. The reply
+  is the new list; the next turn selects its model again.
 
 The method table is tested in `server/src/wire/methods.zig` "methods: table lookups and the advertised list".
 

@@ -126,6 +126,8 @@ pub const Method = enum {
     @"x-ymir/symbols/find",
     @"x-ymir/grammars/status",
     @"x-ymir/grammars/install",
+    @"x-ymir/providers/list",
+    @"x-ymir/providers/key",
     @"workers/list",
     @"workers/cancel",
 };
@@ -603,6 +605,30 @@ pub const GrammarsInstallResult = struct {
     ids: []const []const u8 = &.{},
 };
 
+/// Where a provider's key comes from: none, the shell's environment, or ymir's env file.
+pub const KeySource = enum { none, shell, file };
+
+pub const ProviderInfo = struct {
+    id: []const u8,
+    name: []const u8 = "",
+    /// The variable of its key.
+    key_env: []const u8 = "",
+    key: KeySource = .none,
+};
+
+pub const ProvidersResult = struct {
+    providers: []const ProviderInfo = &.{},
+    /// ymir's env file, where a key set here goes.
+    env_file: []const u8 = "",
+};
+
+pub const ProviderKeyParams = struct {
+    session: []const u8,
+    provider: []const u8,
+    /// Null removes the key of ymir's env file.
+    key: ?[]const u8 = null,
+};
+
 pub const GrammarProgressState = enum { running, installed, failed };
 
 /// One grammar of an install: `note` says why it failed.
@@ -704,6 +730,8 @@ pub fn Params(comptime method: Method) type {
         .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
+        .@"x-ymir/providers/list" => SessionParams,
+        .@"x-ymir/providers/key" => ProviderKeyParams,
     };
 }
 
@@ -735,6 +763,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/symbols/find" => SymbolsFindResult,
         .@"x-ymir/grammars/status" => GrammarsStatusResult,
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
+        .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,
     };
 }
 

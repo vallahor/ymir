@@ -23,6 +23,7 @@ const prompt = @import("../agent/prompt.zig");
 const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const provider_keys = @import("provider_keys.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig").MessageLog;
 const policy_section = @import("../policy/section.zig");
@@ -654,7 +655,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // A batch that runs with a background job makes its files uncertain.
     if (session_tools.harness.shells()) |shells| undo.jobs = .{ .context = shells, .running_fn = jobs_running };
     const bench_files: telemetry.Files = .of_env(init.environ_map);
-    var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
+    // The models read the provider keys of the shell and of ymir's env file.
+    var keys: provider_keys.Keys = try .init(gpa, io, init.environ_map, secrets.env_file);
+    defer keys.deinit();
+    var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
         .session = session_id,
@@ -682,6 +686,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     models.set_fold_at(try settings_layers.context_at(arena, &loaded.stack));
     models.hooks = undo.hooks();
     models.registry = &plugins.registry;
+    models.keys = &keys;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
     models.set_gate(gate.agent_gate());
@@ -828,6 +833,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
     var message_log: MessageLog = .{ .db = runner.writer.db };
     models.set_log(message_log.log());
+    runner.keys = &keys;
     try runner.write_ready();
     try out.flush();
 
@@ -1089,6 +1095,11 @@ fn no_model_of(full: []const u8, found: ?ModelConfig) NoModel {
     return .no_provider;
 }
 
+/// Where a client chooses a model: the model chip under the prompt and the command palette's
+/// "Model…" list the models.
+const NO_MODEL_HINT = "click the model chip under the prompt,\n" ++
+    "or press ⌘K (Ctrl+K), type model, press Enter.";
+
 /// The failure text of a turn that no model can run: why, and the next step. `key_env`: the
 /// variable of the provider's key (`no_key`). Short lines: a client shows each line of an error
 /// and clips a long one.
@@ -1099,7 +1110,7 @@ fn no_model_text(
     key_env: []const u8,
     env: *const std.process.Environ.Map,
 ) error{OutOfMemory}![]const u8 {
-    const palette = "type /, choose model, type provider/id, press Enter.";
+    const palette = NO_MODEL_HINT;
     var text: std.Io.Writer.Allocating = .init(arena);
     const w = &text.writer;
     switch (reason) {
@@ -1116,8 +1127,8 @@ fn no_model_text(
                 w.print("{s} {s} ({s}/MODEL)", key) catch return error.OutOfMemory;
                 found += 1;
             }
-            const no_key = "No provider key is set. Set one, such as ANTHROPIC_API_KEY,\n" ++
-                "then stop the host and start again (docs/quickstart.md).";
+            const no_key = "No provider key is set. Set one in Settings → Providers,\n" ++
+                "or export one, such as ANTHROPIC_API_KEY, and start the host again.";
             const end = if (found == 0) no_key else ".";
             w.writeAll(end) catch return error.OutOfMemory;
         },
@@ -1135,7 +1146,7 @@ fn no_model_text(
         },
         .no_key => {
             const needs = "The model {s} needs {s}.\n" ++
-                "The host has no value for it. Set it, then stop the host and start again.\n" ++
+                "The host has no value for it. Set it in Settings → Providers.\n" ++
                 "Or choose another model: {s}";
             w.print(needs, .{ full, key_env, palette }) catch return error.OutOfMemory;
         },
@@ -1184,6 +1195,25 @@ fn custom_models(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
         }
     }.less);
     return list.items;
+}
+
+/// The models that `model/list` shows: the custom providers' models, then the published
+/// models of the built-in providers. A built-in model shows also when its key is not set: a
+/// client offers it and leads to the key; a turn on it gets the guide that names the key.
+fn listed_models(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}![]const agent_module.Model {
+    const custom = try custom_models(arena, env);
+    const list = try arena.alloc(agent_module.Model, custom.len + descriptor_module.CATALOG.len);
+    @memcpy(list[0..custom.len], custom);
+    for (descriptor_module.CATALOG, list[custom.len..]) |model, *out| out.* = .{
+        .provider = model.provider,
+        .id = model.id,
+        .name = model.name,
+        .context_window = model.window,
+    };
+    return list;
 }
 
 /// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
@@ -1428,6 +1458,9 @@ const Models = struct {
     registry: ?*const plugin.registry.Registry = null,
     /// The registry generation of `selected`; a new one selects again.
     generation: u32 = 0,
+    /// The provider keys that `env` reads; a changed key selects again.
+    keys: ?*const provider_keys.Keys = null,
+    keys_generation: u32 = 0,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -1585,6 +1618,14 @@ const Models = struct {
                 models.selected.clearRetainingCapacity();
             }
         }
+        if (models.keys) |keys| {
+            // A key was set or removed: the same model may run now, or no more.
+            if (models.keys_generation != keys.generation) {
+                models.keys_generation = keys.generation;
+                models.selected.clearRetainingCapacity();
+                models.selected_once = false;
+            }
+        }
         const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
         if (models.selected_once and std.mem.eql(u8, full, models.selected.items)) return;
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
@@ -1710,7 +1751,7 @@ const Models = struct {
     }
 
     fn vt_models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
-        return custom_models(arena, from(context).env);
+        return listed_models(arena, from(context).env);
     }
 
     fn vt_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
@@ -2566,12 +2607,12 @@ test "runner process: a turn with no usable model fails with the next step, and 
     // No model and no key: the guide names the palette, the setting, the variable and a key.
     try agent.select_model("");
     const unset = try guide_of(&models);
-    const palette = "type /, choose model, type provider/id, press Enter.";
+    const palette = NO_MODEL_HINT;
     const no_model = "No model is set.\nTo choose one: " ++ palette ++ "\n";
     try testing.expect(std.mem.startsWith(u8, unset, no_model));
     try testing.expect(std.mem.find(u8, unset, "the model setting or YMIR_MODEL") != null);
-    const no_key_set = "No provider key is set. Set one, such as ANTHROPIC_API_KEY,\n" ++
-        "then stop the host";
+    const no_key_set = "No provider key is set. Set one in Settings → Providers,\n" ++
+        "or export one, such as ANTHROPIC_API_KEY";
     try testing.expect(std.mem.find(u8, unset, no_key_set) != null);
 
     // A model with no key: no native agent (no request), and the guide names the key.
@@ -2643,6 +2684,12 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqualStrings("fake", list[0].provider);
     try testing.expectEqualStrings("m", list[0].id);
     try testing.expectEqualStrings("m2", list[1].id);
+    // model/list: the custom models first, then the built-in catalog, with no key set.
+    const shown = try listed_models(arena, &env);
+    try testing.expectEqual(2 + descriptor_module.CATALOG.len, shown.len);
+    try testing.expectEqualStrings("m2", shown[1].id);
+    try testing.expectEqualStrings(descriptor_module.CATALOG[0].provider, shown[2].provider);
+    try testing.expectEqualStrings(descriptor_module.CATALOG[0].name, shown[2].name);
     // A provider with a list runs its listed models only.
     try testing.expect(try model_usable(arena, "fake/m", &env, &.{}));
     try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}));

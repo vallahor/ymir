@@ -325,10 +325,10 @@ pub const Known = struct {
     }
 };
 
-const EnvEntry = struct { name: []const u8, value: []const u8 };
+pub const EnvEntry = struct { name: []const u8, value: []const u8 };
 
 /// One `NAME=value` line of an env file; null: a blank line, a comment or no `=`.
-fn env_entry(line: []const u8) ?EnvEntry {
+pub fn env_entry(line: []const u8) ?EnvEntry {
     var rest = std.mem.trim(u8, line, " \t\r");
     if (rest.len == 0 or rest[0] == '#') return null;
     if (std.mem.startsWith(u8, rest, "export ")) rest = std.mem.trimStart(u8, rest["export ".len..], " \t");
