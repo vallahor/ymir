@@ -3,6 +3,12 @@
 #import <CoreText/CoreText.h>
 #include <math.h>
 
+int ym_system_reduce_motion(void) {
+    @autoreleasepool {
+        return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+    }
+}
+
 // Slots stay valid until the renderer closes. Slot zero means a bundled face.
 enum { point_min = 6, point_max = 160, kinds = 4,
        base_slots = kinds * (point_max - point_min + 1), face_limit = base_slots + 64,

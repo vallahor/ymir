@@ -708,6 +708,7 @@ fn app_screen(
     // The window starts with the keys in the prompt; its skills have their own menu.
     app.focus = .composer;
     app.palette.skill_rows = false;
+    app.system_reduce_motion = gui.settings.system_reduce_motion();
     try persistence.restore(&app, project_folder);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {
