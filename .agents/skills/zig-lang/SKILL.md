@@ -11,7 +11,7 @@ description: >-
 
 Your training data is mostly Zig 0.11 to 0.14; much of it no longer compiles. This file is the
 core: read it whole, then read only the references that the task needs. When an API is unsure,
-read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples are compiled:
+read the std source, not memory (`std_dir` in `zig env`). The examples are compiled:
 `zig test checks/<file>.zig`. A citation such as "perf 13" is section 13 of `checks/perf.zig`;
 "ct" is `comptime.zig`, "interface" is `interface.zig` with the type file `Source.zig`, and
 `lang.zig`, `io.zig` and `stdx.zig` hold the examples of this file.
@@ -25,9 +25,8 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
 - [simd-parsing.md](references/simd-parsing.md): when you write a byte scanner, tokenizer,
   decoder or state machine, use `@Vector`, or build a table at compile time.
 - [comptime.md](references/comptime.md): when you decode any text input (wire, settings, a
-  script, input events, menus), turn text into an enum, switch over many
-  names, write a generic type or function, read `@typeInfo`, or build a table or type at
-  compile time.
+  script, input events, menus), turn text into an enum, switch over many names, write a
+  generic type or function, read `@typeInfo`, or build a table or type at compile time.
 - [async-io.md](references/async-io.md): when you use `io.async`, `io.concurrent`, `Io.Group`,
   `Io.Queue`, cancelation or locks, or pass data between threads.
 - [c-abi.md](references/c-abi.md): when a Zig library exports functions or types to C.
@@ -41,8 +40,7 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
 
 - Run `zig version` first. Pin `.minimum_zig_version` in build.zig.zon. Use the LLVM backend:
   the self-hosted backend (`-fno-llvm`) hangs on aarch64-macos with 0.17.1.
-- Iterate with a type check, not a full build: `zig build check`, or `zig build check --watch
-  -fincremental`. On macOS use `-fincremental` only for a step that emits no binary.
+- Iterate with a type check, not a full build: `zig build check` (watch: build-test.md section 1).
 - When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
   Read the first `error:` and its `note:` lines.
 - Read the source, do not guess. A bug, a crash or an unclear behavior near a call into the
@@ -60,9 +58,8 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
 ## Wrong (old Zig) → right (0.17.1)
 
 † marks a deprecated form that still compiles; the other old forms are compile errors. ‡:
-managed `std.AutoHashMap` is supported and is not deprecated; prefer
-`std.AutoHashMapUnmanaged` for new code. The 0.17.1 forms are compiled in probe and stdx 1
-to 3.
+managed `std.AutoHashMap` is supported and is not deprecated; prefer `std.AutoHashMapUnmanaged`
+for new code. The 0.17.1 forms are compiled in probe and stdx 1 to 3.
 
 | Old | 0.17.1 |
 |---|---|
@@ -86,7 +83,7 @@ to 3.
 | `@cImport(@cInclude("x.h"))` | `b.addTranslateC` in build.zig, `@import("x")` (build-test.md) |
 | `DebugAllocator` †, `GeneralPurposeAllocator` | `init.gpa` (main); `std.heap.SafeAllocator` |
 | `argsAlloc`, `getenv` | `init.minimal.args.toSlice(arena)`, `init.environ_map.get(k)` |
-| `builtin.mode == .Debug` (compile error) | `.debug`, `.safe`, `.fast`, `.small` |
+| `builtin.mode == .Debug` | `.debug`, `.safe`, `.fast`, `.small` |
 | `@Type(.{ .int = ... })` | `@Int(.unsigned, 12)`, `@Struct`, `@Union`, `@Enum`, `@Tuple` |
 | `.@"struct".fields`, `meta.fields` | `.@"struct".field_names`, `.field_types`, `.field_attrs` |
 | `std.builtin.Type` † | `std.lang.Type`: parallel slices per field (comptime.md section 3) |
@@ -112,8 +109,8 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file = std.Io.File.stdout().writer(io, &stdout_buffer);
     const out = &stdout_file.interface;
-    defer out.flush() catch {};
     try out.print("{d} args\n", .{args.len});
+    try out.flush();
     return 0;
 }
 ```
@@ -132,9 +129,9 @@ pub fn main(init: std.process.Init) !u8 {
   (lang 3).
 - An untyped `const flag = 1;` is a `comptime_int` that takes the result type (`bits |= flag`).
   Give it a type (`const flag: c_int = 1;`) where the expression has none: `if (c) flag else 4`,
-  `var v = flag;`, `flag << shift`.
+  `var v = flag;`, `flag << shift` (stdx 4).
 - `std.fs.path` has a function per OS form (`resolveAllocPosix`, `resolveAllocWindows`,
-  `isAbsoluteWindows`, `dirnamePosix`) that runs on any host: one test covers both forms.
+  `isAbsoluteWindows`, `dirnamePosix`) that runs on any host: one test covers both forms (probe).
 - `for (items, 0..) |item, i|`, `for (0..n) |i|`, `for (&out, a, b) |*o, x, y|` (equal lengths).
   `@splat(@splat('.'))` fills a nested array; `text[i..][0..n]` is a start and a length;
   `const key, const value = std.mem.cutScalar(u8, text, '=').?;` splits once (lang 4).
@@ -159,7 +156,6 @@ get an explicit exception from the user and record it with the reason.
 4. A pointer may live in a parameter or a local for one call, while nothing can grow or free
    the storage. It must not stay in a field that outlives the call, cross a thread or point
    into a growable array.
-
 5. Data that comes in variants is a `union(enum)` with a `switch`: each variant holds only its
    own fields, the switch is exhaustive, and many values go in `std.MultiArrayList(U)` (tags
    and payloads in two arrays). Lock the size with `comptime assert(@sizeOf(U) == N)`. Put the
@@ -195,7 +191,7 @@ review commands are in performance-memory.md section 3.
 - A stored result that can fail is a tagged union with a `ready` and a `failed` case; "no
   value" is `?T`, so every value of `T` stays valid (style-safety.md section 4).
 
-### Control flow and limits
+### Control flow, limits and names
 
 - To wait, block on `Io.Event`, `Io.Condition` or a future, with one `Io.Timeout`. Short
   parallel tasks go to `io.async` or `Io.Group` with one result slot each; every child process
@@ -211,8 +207,7 @@ review commands are in performance-memory.md section 3.
   it (slice `len`, `for (0..n)`, std and C APIs). Convert once with `@intCast`, next to the
   limit that proves the fit. State the rounding: `@divExact`, `@divFloor`, `@divTrunc`, `@divCeil`.
 - Names: no abbreviations; `gpa` or `arena`, not `allocator`; follow the case convention of
-  the project. At most 100 columns; comments say why. A trailing comma after the last item of
-  a struct literal, an argument list or an array makes `zig fmt` put one item per line.
+  the project. At most 100 columns; comments say why (style-safety.md section 6).
 - A file with one main type is that type: top-level fields and `const T = @This();`, never a
   `pub const T = struct { ... }` wrapper inside it (style-safety.md section 6,
   `checks/Source.zig`). An own interface with a vtable: style-safety.md section 5.
@@ -232,8 +227,7 @@ review commands are in performance-memory.md section 3.
 ### Tests
 
 - Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
-- `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of
-  `actual`.
+- `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of `actual`.
 - Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.
 - Cover the error paths: `try std.testing.checkAllAllocationFailures(gpa, function, .{args});`.
 - A fast path (SIMD, table, cache) keeps its simple version as the reference. Test both on
