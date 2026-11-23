@@ -65,6 +65,7 @@ scissor_start 260,464 638x20
 text 260,467 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 268,316 584x48 z=10
 rectangle 268,316 584x48 z=10 color=raised radius=round tag=mention
 scissor_start 272,320 576x20 z=10
 rectangle 272,320 576x20 z=10 color=selection radius=none tag=mention_selected

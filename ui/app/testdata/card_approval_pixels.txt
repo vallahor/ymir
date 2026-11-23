@@ -67,6 +67,7 @@ scissor_start 260,464 638x20
 text 260,467 7x14 role=small color=muted "…"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
+popup_shadow 158,192 584x116 z=20
 rectangle 158,192 584x116 z=20 color=raised radius=round tag=card
 scissor_start 162,196 576x108 z=20
 text 162,196 168x16 z=20 role=bold color=warning "Allow this tool call?"
