@@ -27,7 +27,7 @@ const invoke_module = @import("invoke.zig");
 const lua_plugin = @import("lua_plugin.zig");
 const service_module = @import("service.zig");
 
-const Package = package_module.Package;
+const Package = package_module;
 const Registry = registry_module.Registry;
 const Outcome = invoke_module.Outcome;
 

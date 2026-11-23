@@ -2,6 +2,9 @@
 //! path of the manifest stays inside the package and no part of it is a symbolic link, so a
 //! package cannot make the server read or load a file outside it. The library of a native
 //! package loads only after the manifest and the paths pass: loading can run its constructors.
+
+const Package = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -11,6 +14,11 @@ const descriptor_module = @import("descriptor.zig");
 const invoke_module = @import("invoke.zig");
 const lua_plugin = @import("lua_plugin.zig");
 const native_plugin = @import("native_plugin.zig");
+
+/// Owns the manifest's strings.
+arena: std.heap.ArenaAllocator,
+manifest: manifest_module.Manifest,
+runtime: Runtime,
 
 pub const MANIFEST_NAME = "plugin.json";
 /// The most bytes of a Lua entry or module.
@@ -23,78 +31,88 @@ pub const Runtime = union(manifest_module.Runtime) {
     native: native_plugin.NativePlugin,
 };
 
-pub const Package = struct {
-    /// Owns the manifest's strings.
-    arena: std.heap.ArenaAllocator,
-    manifest: manifest_module.Manifest,
-    runtime: Runtime,
-
-    /// Reads and loads the package in `dir`; `root` is its path (a native library opens by
-    /// path). On a refusal nothing stays open, and `diagnostics` gets the detail (texts in
-    /// `scratch` and `root`). The package must not move after a load.
-    pub fn load(
-        package: *Package,
-        gpa: Allocator,
-        scratch: Allocator,
-        io: std.Io,
-        dir: std.Io.Dir,
-        root: []const u8,
-        config: []const u8,
-        harness: ?lua_plugin.Harness,
-        diagnostics: ?*Diagnostics,
-    ) (LoadError || Allocator.Error)!void {
-        if (builtin.os.tag == .windows) {
-            // Fails closed: the reparse-safe traversal for Windows is not built yet.
-            return error.WindowsUnsupported;
-        }
-        package.arena = .init(gpa);
-        errdefer package.arena.deinit();
-        const manifest = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
-            .manifest => |read| read.manifest,
-            .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
-        };
-        package.manifest = manifest;
-        // The manifest's strings go with the arena on a refusal; the detail keeps a copy.
-        const entry = try scratch.dupe(u8, manifest.entry);
-        switch (manifest.runtime) {
-            .lua => {
-                const source = try read_file(scratch, io, dir, entry, SOURCE_BYTES_MAX) orelse
-                    return refuse(diagnostics, .{ .root = root, .entry = entry }, error.EntryUnreadable);
-                package.runtime = .{ .lua = undefined };
-                var refused: lua_plugin.Diagnostics = .{};
-                package.runtime.lua.load(gpa, scratch, entry, source, config, harness, &refused) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => |refusal| return refuse(diagnostics, .{ .lua = refused }, refusal),
-                };
-            },
-            .native => {
-                const path = try std.fs.path.join(scratch, &.{ root, entry });
-                package.runtime = .{ .native = undefined };
-                var refused: native_plugin.Diagnostics = .{};
-                package.runtime.native.load(gpa, scratch, path, config, &refused) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => |refusal| return refuse(diagnostics, .{ .native = refused }, refusal),
-                };
-            },
-        }
+/// Reads and loads the package in `dir`; `root` is its path (a native library opens by
+/// path). On a refusal nothing stays open, and `diagnostics` gets the detail (texts in
+/// `scratch` and `root`). The package must not move after a load.
+pub fn load(
+    package: *Package,
+    gpa: Allocator,
+    scratch: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    root: []const u8,
+    config: []const u8,
+    harness: ?lua_plugin.Harness,
+    diagnostics: ?*Diagnostics,
+) (LoadError || Allocator.Error)!void {
+    if (builtin.os.tag == .windows) {
+        // Fails closed: the reparse-safe traversal for Windows is not built yet.
+        return error.WindowsUnsupported;
     }
-
-    pub fn deinit(package: *Package) void {
-        switch (package.runtime) {
-            .lua => |*lua| lua.deinit(),
-            .native => |*native| native.deinit(),
-        }
-        package.arena.deinit();
-        package.* = undefined;
+    package.arena = .init(gpa);
+    errdefer package.arena.deinit();
+    const manifest = switch (try read_manifest(package.arena.allocator(), scratch, io, dir, root)) {
+        .manifest => |read| read.manifest,
+        .refused => |why| return refuse(diagnostics, .{ .manifest = why }, error.ManifestRefused),
+    };
+    package.manifest = manifest;
+    // The manifest's strings go with the arena on a refusal; the detail keeps a copy.
+    const entry = try scratch.dupe(u8, manifest.entry);
+    switch (manifest.runtime) {
+        .lua => {
+            const source = try read_file(scratch, io, dir, entry, SOURCE_BYTES_MAX) orelse
+                return refuse(diagnostics, .{
+                    .root = root,
+                    .entry = entry,
+                }, error.EntryUnreadable);
+            package.runtime = .{ .lua = undefined };
+            var refused: lua_plugin.Diagnostics = .{};
+            package.runtime.lua.load(
+                gpa,
+                scratch,
+                entry,
+                source,
+                config,
+                harness,
+                &refused,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return refuse(diagnostics, .{ .lua = refused }, refusal),
+            };
+        },
+        .native => {
+            const path = try std.fs.path.join(scratch, &.{ root, entry });
+            package.runtime = .{ .native = undefined };
+            var refused: native_plugin.Diagnostics = .{};
+            package.runtime.native.load(
+                gpa,
+                scratch,
+                path,
+                config,
+                &refused,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => |refusal| return refuse(diagnostics, .{ .native = refused }, refusal),
+            };
+        },
     }
+}
 
-    pub fn as_plugin(package: *Package) invoke_module {
-        return switch (package.runtime) {
-            .lua => |*lua| lua.as_plugin(),
-            .native => |*native| native.as_plugin(),
-        };
+pub fn deinit(package: *Package) void {
+    switch (package.runtime) {
+        .lua => |*lua| lua.deinit(),
+        .native => |*native| native.deinit(),
     }
-};
+    package.arena.deinit();
+    package.* = undefined;
+}
+
+pub fn as_plugin(package: *Package) invoke_module {
+    return switch (package.runtime) {
+        .lua => |*lua| lua.as_plugin(),
+        .native => |*native| native.as_plugin(),
+    };
+}
 
 /// Why a package does not load.
 pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } || lua_plugin.LoadError || native_plugin.LoadError;
