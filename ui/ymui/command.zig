@@ -105,8 +105,8 @@ pub const Theme = struct {
     source: ColorSource = .rgb,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
-    /// The theme of a window: Catppuccin Mocha.
-    pub const default: Theme = themes.theme(.catppuccin_mocha);
+    /// The theme of a window: Targino.
+    pub const default: Theme = themes.theme(.targino);
 
     pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
         return theme.colors.get(token);
@@ -503,6 +503,8 @@ pub const Frame = struct {
     scroll_hint: ?ScrollHint = null,
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
+    /// The color of the caret: the text color of the frame's theme, as the reference draws it.
+    caret_color: Rgba = Theme.default.colors.get(.text),
     /// The call that asked for the next frame, if one did.
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.

@@ -1120,6 +1120,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         .extras = ctx.extras,
         .scroll_hint = hint,
         .source = ctx.options.theme.source,
+        .caret_color = ctx.options.theme.rgba(.text),
         .refresh = ctx.refresh_source,
         .wake_at_ms = ctx.wake_at_ms,
     };
