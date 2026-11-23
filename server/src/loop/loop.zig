@@ -32,7 +32,7 @@ pub const IS_WINDOWS = builtin.os.tag == .windows;
 const Backend = switch (builtin.os.tag) {
     .linux => @import("epoll.zig").Backend,
     .windows => @import("iocp.zig").Backend,
-    else => @import("kqueue.zig").Backend,
+    else => @import("kqueue.zig"),
 };
 pub const ProcessWatch = switch (builtin.os.tag) {
     .linux => @import("epoll.zig").ProcessWatch,
