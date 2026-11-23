@@ -915,7 +915,7 @@ fn draw_session(
 fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
     const current = app.is_current(child.owner);
     const i = child.index;
-    const run = if (current) app.workers.label(i) else app.side.background.ids[i].get();
+    const run = if (current) app.workers.session_id(i) else app.side.background.ids[i].get();
     const title = if (current) app.worker_label(i) else if (app.find_session(run)) |s|
         app.session_title(s)
     else
@@ -971,7 +971,7 @@ fn session_menu(app: *App, ctx: *Context, hit: ymui.element.Interaction, index: 
         if (event.data != .mouse) continue;
         const mouse = event.data.mouse;
         if (mouse.button != .right or mouse.action != .press) continue;
-        if (ctx.match(event, target) != .yes) continue;
+        if (ctx.match(event, target, @src()) != .yes) continue;
         ctx.handle(event, @src());
         app.diff.launcher = .session;
         app.launcher_button = hit.id;

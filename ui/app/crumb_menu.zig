@@ -116,7 +116,7 @@ pub const Menu = struct {
         for (first..@min(count, first + visible)) |i| {
             const row: u32 = @intCast(i);
             const main = row == 0;
-            const name = if (main) "Main" else workers.label(row - 1);
+            const name = if (main) "Main" else workers.session_id(row - 1);
             const key: ymui.id.Key = if (main) .none else .{ .text = name };
             const id = try ctx.make_id(@src(), key);
             const hit = try ymui.element.interact(ctx, @src(), id, .{
@@ -147,7 +147,7 @@ pub const Menu = struct {
             }
             _ = try ymui.label(ctx, @src(), name, .{ .wrap = .none });
             if (main) _ = try ymui.label(ctx, @src(), session, .{ .wrap = .none });
-            const note = if (main) main_note else workers.state(row - 1);
+            const note = if (main) main_note else @tagName(workers.states[row - 1]);
             _ = try ymui.label(ctx, @src(), note, .{ .color = .muted, .wrap = .none });
             ymui.box_end(ctx);
             if (hit.fired()) return menu.pick(ctx, row);

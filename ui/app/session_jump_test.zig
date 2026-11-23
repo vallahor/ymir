@@ -117,9 +117,11 @@ fn reopen(case: Case) !void {
             // A read-only worker owns the center, but it does not supply the session order.
             try app.workers.update(.{ .session = "worker", .state = "running" });
             app.open_worker(0);
+            // The link takes the worker read before the next key; this test has no such worker.
+            try testing.expectEqual(.worker_read, app.take_intent());
             app.focus = .timeline;
             _ = try t.settle(ctx, &app);
-            try testing.expect(std.mem.find(u8, t.recorded(), "Runs on its own") != null);
+            try testing.expect(ctx.find_tag("worker_bar_back") != null);
         },
         .next => {},
         .numbered => {
