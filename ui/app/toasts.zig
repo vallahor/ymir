@@ -172,6 +172,83 @@ fn print_tenths(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64, unit: u64, name: []cons
         unreachable;
 }
 
+const ERROR_LINES_MAX = 12;
+
+const ErrorMessage = struct {
+    lines: [ERROR_LINES_MAX][]const u8 = undefined,
+    count: u8 = 0,
+    width: f32,
+
+    fn add(message: *ErrorMessage, bytes: []const u8, limit: u8) bool {
+        if (message.count == limit) {
+            message.lines[limit - 1] = "…";
+            return false;
+        }
+        message.lines[message.count] = bytes;
+        message.count += 1;
+        return true;
+    }
+
+    fn wrap(message: *ErrorMessage, ctx: *const Context, bytes: []const u8, limit: u8) void {
+        assert(bytes.len <= TEXT_BYTES_MAX);
+        assert(limit > 0);
+        assert(limit <= ERROR_LINES_MAX);
+        // A piece consumes at least one byte, except for a possible empty first piece.
+        var storage: [TEXT_BYTES_MAX + 1]ymui.text_wrap.Piece = undefined;
+        var pieces: std.ArrayList(ymui.text_wrap.Piece) = .initBuffer(&storage);
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            pieces.clearRetainingCapacity();
+            ymui.text_wrap.wrap_plain(.failing, ctx.measure.?, line, message.width, &pieces) catch
+                unreachable; // All pieces fit in storage.
+            for (pieces.items) |piece| {
+                if (!message.add(line[piece.start..piece.end], limit)) return;
+            }
+        }
+    }
+
+    fn draw(message: *const ErrorMessage, ctx: *Context) Error!void {
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .direction = .column,
+            .width = .{ .fixed = message.width },
+            .clip_x = true,
+        });
+        defer ymui.box_end(ctx);
+        for (message.lines[0..message.count], 0..) |line, index| {
+            // The line must keep its slot even if the message contains an empty paragraph.
+            _ = try ymui.label(ctx, @src(), if (line.len == 0) " " else line, .{
+                .key = .{ .number = index },
+                .wrap = .none,
+                .text_width = .advance,
+            });
+        }
+    }
+};
+
+fn error_card(
+    ctx: *Context,
+    card: *ymui.element.BoxOptions,
+    bytes: []const u8,
+    button: []const u8,
+    count: u32,
+) ErrorMessage {
+    const metrics = ctx.metrics;
+    const measure = ctx.measure.?;
+    const label = measure.label(.{ .role = .ui }, button);
+    const controls = metrics.text_width(label.width) + metrics.line;
+    const sides = 2 * (metrics.gap(.lg) + metrics.gap(.lg));
+    const padding = 2 * metrics.gap(.md);
+    const count_float: f32 = @floatFromInt(count);
+    const room = metrics.size.height - 2 * metrics.gap(.xl) - (count_float - 1) * metrics.gap(.md);
+    const rows = @floor((room / count_float - padding) / label.height);
+    const limit: u8 = @intFromFloat(std.math.clamp(rows, 1, ERROR_LINES_MAX));
+    var message: ErrorMessage = .{ .width = @max(0, card.width.fixed - sides - controls) };
+    message.wrap(ctx, bytes, limit);
+    const line_count: f32 = @floatFromInt(message.count);
+    card.height.fixed = @max(card.height.fixed, label.height * line_count + padding);
+    return message;
+}
+
 /// The pointer over the stack holds its toasts, even on the frame when their time runs out.
 pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
@@ -213,7 +290,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
             .info, .disk => .border_focus,
         };
         const key: ymui.id.Key = .{ .number = at };
-        const card: ymui.element.BoxOptions = if (pixel)
+        var card: ymui.element.BoxOptions = if (pixel)
             ymui.toast_card.pixels(ctx, key, border)
         else
             .{
@@ -228,14 +305,22 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                 .radius = .round,
                 .align_y = .center,
             };
-        const card_id = try ymui.box_begin(ctx, @src(), card);
-        try ymui.toast_card.message(ctx, @src(), toast.text());
         const button_text: ?[]const u8 = switch (toast.kind) {
             .failure => if (toast.copied) "Copied" else "Copy",
             .success => if (toast.copied) "Copied" else "Copy path",
             .disk => "See what takes it",
             .info => null,
         };
+        const message = if (pixel and toast.kind == .failure)
+            error_card(ctx, &card, toast.text(), button_text.?, toasts.count)
+        else
+            null;
+        const card_id = try ymui.box_begin(ctx, @src(), card);
+        if (message) |*wrapped| {
+            try wrapped.draw(ctx);
+        } else {
+            try ymui.toast_card.message(ctx, @src(), toast.text());
+        }
         if (button_text) |label| {
             if (try ymui.toast_card.button(ctx, @src(), .{ .action = label }, "toast_button")) {
                 switch (toast.kind) {
