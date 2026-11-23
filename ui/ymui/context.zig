@@ -1220,7 +1220,9 @@ fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) voi
                 const slot = &slots[@backingInt(item.data)];
                 const clip = if (depth == 0) none else clips[depth - 1];
                 if (item.kind == .rectangle) {
-                    if (item.kind.rectangle.color.a != 0) slot.* = .{ .rectangle = index, .clip = clip };
+                    if (item.kind.rectangle.color.a != 0) {
+                        slot.* = .{ .rectangle = index, .clip = clip };
+                    }
                     continue;
                 }
                 const border = item.kind.border;

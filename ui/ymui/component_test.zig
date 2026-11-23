@@ -447,7 +447,8 @@ test "ymui component: each button height centers an icon and text with a six poi
     for ([_]f32{ 1, 2 }) |density| {
         var probe: Probe = try .init(pixels.with_density(density), .{});
         defer probe.deinit();
-        for ([_]element.ButtonSize{ .medium, .large, .default, .compact }, [_]f32{ 28, 32, 22, 18 }) |size, height| {
+        const sizes = [_]element.ButtonSize{ .medium, .large, .default, .compact };
+        for (sizes, [_]f32{ 28, 32, 22, 18 }) |size, height| {
             _ = try probe.settle(Screen{ .size = size });
             const box = probe.ctx.box_of(try probe.id_of("add")).?;
             const face = shown(&probe, @import("command.zig").Icon.plus.glyph()).?;

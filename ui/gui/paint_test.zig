@@ -596,12 +596,14 @@ test "gui paint: each role draws one marked glyph on its measured cap baseline" 
             try paint.paint(&frame, &r, f.resources(), scale_of(d), CLEAR);
             try std.testing.expectEqual(1, r.image_count);
             const glyph = f.fonts.glyph(sized.face, 'H');
-            const image = f.atlas.glyph_at(&f.fonts, glyph, sized.pixels, font.GlyphPen.at(box.x * d));
+            const pen = font.GlyphPen.at(box.x * d);
+            const image = f.atlas.glyph_at(&f.fonts, glyph, sized.pixels, pen);
             const baseline = @floor(box.y * d + (box.height * d + sized.cap) / 2 + 0.01);
             const band = paint.cap_ink(&f.fonts, role, box, scale_of(d)).?;
             try std.testing.expectApproxEqAbs(baseline, (box.y + band.bottom) * d, 0.0001);
             try std.testing.expectApproxEqAbs(sized.cap, (band.bottom - band.top) * d, 0.0001);
-            try std.testing.expectEqual(@as(i32, @intFromFloat(baseline)), r.targets.items[0].y - image.entry.offset_y);
+            const top = r.targets.items[0].y - image.entry.offset_y;
+            try std.testing.expectEqual(@as(i32, @intFromFloat(baseline)), top);
         }
     }
 }
@@ -1256,7 +1258,10 @@ test "gui paint: snapped capsule quarters fit odd and even short sides" {
         const box: ymui.metrics.Rect = .{ .x = 1, .y = 0.125, .width = 12, .height = height };
         const frame: Frame = .{
             .metrics = .pixels(.{ .width = 24, .height = 12 }, 1),
-            .commands = &.{.{ .box = box, .kind = .{ .rectangle = .{ .color = RED, .radius = 100 } } }},
+            .commands = &.{.{
+                .box = box,
+                .kind = .{ .rectangle = .{ .color = RED, .radius = 100 } },
+            }},
             .data = &.{},
             .text = "",
         };
@@ -1279,12 +1284,21 @@ test "gui paint: a field hairline insets its fill by one device pixel" {
         .data = &.{.{ .border = .hairline }},
         .text = "",
         .commands = &.{
-            .{ .box = box, .data = id, .surface_distance = 1, .kind = .{ .rectangle = .{ .color = RED } } },
+            .{
+                .box = box,
+                .data = id,
+                .surface_distance = 1,
+                .kind = .{ .rectangle = .{ .color = RED } },
+            },
             .{ .box = box, .data = id, .surface_distance = 1, .kind = .{ .border = .{
                 .color = WHITE,
                 .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 1 },
             } } },
-            .{ .box = box, .data = id, .kind = .{ .border = .{ .color = RED, .width = .{ .left = 1 } } } },
+            .{
+                .box = box,
+                .data = id,
+                .kind = .{ .border = .{ .color = RED, .width = .{ .left = 1 } } },
+            },
         },
     };
     var fixture: Fixture = try .init();

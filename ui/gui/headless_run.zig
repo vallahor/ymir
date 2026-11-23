@@ -194,7 +194,11 @@ const Screen = struct {
         return screen.inner.measure_label(kind, text);
     }
 
-    pub fn cap_ink(screen: *const Screen, role: ymui.metrics.TextRole, slot: ymui.metrics.Rect) ?ymui.context.InkBand {
+    pub fn cap_ink(
+        screen: *const Screen,
+        role: ymui.metrics.TextRole,
+        slot: ymui.metrics.Rect,
+    ) ?ymui.context.InkBand {
         return screen.inner.cap_ink(role, slot);
     }
 

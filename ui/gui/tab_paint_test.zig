@@ -81,15 +81,27 @@ const StatusMeasure = struct {
     fonts: gui.font.Fonts,
     scale: gui.paint.Scale,
 
-    pub fn measure_text(m: *StatusMeasure, role: ymui.metrics.TextRole, bytes: []const u8) ymui.metrics.Size {
+    pub fn measure_text(
+        m: *StatusMeasure,
+        role: ymui.metrics.TextRole,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
         return gui.paint.measure(&m.fonts, role, bytes, m.scale);
     }
 
-    pub fn measure_label(m: *StatusMeasure, kind: ymui.metrics.LabelType, bytes: []const u8) ymui.metrics.Size {
+    pub fn measure_label(
+        m: *StatusMeasure,
+        kind: ymui.metrics.LabelType,
+        bytes: []const u8,
+    ) ymui.metrics.Size {
         return gui.paint.measure_label(&m.fonts, kind, bytes, m.scale);
     }
 
-    pub fn cap_ink(m: *StatusMeasure, role: ymui.metrics.TextRole, slot: Rect) ?ymui.context.InkBand {
+    pub fn cap_ink(
+        m: *StatusMeasure,
+        role: ymui.metrics.TextRole,
+        slot: Rect,
+    ) ?ymui.context.InkBand {
         return gui.paint.cap_ink(&m.fonts, role, slot, m.scale);
     }
 };
@@ -122,7 +134,8 @@ test "status ink: the timeline ends one painted cap gap above the status" {
         } else return error.MissingTimelineClip;
         const gap = prompt.y - (field.y + ink.bottom);
         try expect(gap > 0);
-        try std.testing.expectApproxEqAbs(gap, field.y + ink.top - timeline.y - timeline.height, 0.01);
+        const above = field.y + ink.top - timeline.y - timeline.height;
+        try std.testing.expectApproxEqAbs(gap, above, 0.01);
     }
 }
 

@@ -780,7 +780,8 @@ pub const App = struct {
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         } else if (app.status.more.card != .none) {
-            switch (app.status.more.take_input(ctx, app.skills_button() != null, app.skills.shown)) {
+            const has_skills = app.skills_button() != null;
+            switch (app.status.more.take_input(ctx, has_skills, app.skills.shown)) {
                 .skills => {
                     ctx.focus = .none;
                     app.toggle_skills(ctx);

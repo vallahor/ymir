@@ -87,7 +87,12 @@ fn label_baseline(box: Rect, density: f32, sized: font.Sized) i32 {
 
 /// Text uses its capital band, not the full line height or atlas padding. Return offsets
 /// from the supplied slot so layout can use the same snapped baseline as the paint pass.
-pub fn cap_ink(fonts: *const font.Fonts, role: TextRole, slot: Rect, scale: Scale) ?ymui.context.InkBand {
+pub fn cap_ink(
+    fonts: *const font.Fonts,
+    role: TextRole,
+    slot: Rect,
+    scale: Scale,
+) ?ymui.context.InkBand {
     const sized = fonts.sized_scaled(role, scale.ui, scale.density);
     if (sized.cap <= 0 or slot.height <= 0) return null;
     const base: f32 = @floatFromInt(label_baseline(slot, scale.density, sized));
@@ -208,30 +213,7 @@ pub fn paint(
     };
     try ymui.dispatch(frame, &painter);
     if (painter.depth != 0) try backend.clip(null);
-    if (frame.extras.caret) |caret| try paint_caret(backend, resources.fonts, caret, scale, caret_color);
-}
-
-fn paint_caret(backend: anytype, fonts: *const font.Fonts, caret: Caret, scale: Scale, color: Rgba) !void {
-    const box = pixel_rect(caret.box, scale.density);
-    const thickness: i32 = @max(1, to_pixel(CARET_PIXELS, scale.density));
-    const rect: PixelRect = switch (caret.shape) {
-        .bar => bar: {
-            // The input method uses the full slot. Center only the visible ink on that slot.
-            const sized = fonts.sized_scaled(caret.role, scale.ui, scale.density);
-            const height: i32 = @min(box.height, @as(i32, @intFromFloat(@ceil(sized.line))));
-            const logical = @as(f32, @floatFromInt(height)) / scale.density;
-            const y = to_pixel(caret.box.y + (caret.box.height - logical) / 2, scale.density);
-            break :bar .{ .x = box.x, .y = y, .width = 2, .height = height };
-        },
-        .block => box,
-        .underline => .{
-            .x = box.x,
-            .y = box.y + box.height - thickness,
-            .width = box.width,
-            .height = thickness,
-        },
-    };
-    if (!rect.is_empty()) try backend.fill(rect, color);
+    if (frame.extras.caret) |caret| try painter.paint_caret(caret, caret_color);
 }
 
 /// The corner radius of `rect` in physical pixels: at most half of each side and at most
@@ -278,6 +260,34 @@ pub fn Painter(comptime Backend: type) type {
         depth: u8 = 0,
 
         pub const Error = Backend.Error || error{ ClipTooDeep, ClipUnbalanced };
+
+        /// The caret goes over the whole frame, after the last clip ends.
+        fn paint_caret(p: *P, caret: Caret, color: Rgba) Error!void {
+            const scale = p.scale;
+            const box = pixel_rect(caret.box, scale.density);
+            const thickness: i32 = @max(1, to_pixel(CARET_PIXELS, scale.density));
+            const rect: PixelRect = switch (caret.shape) {
+                .bar => bar: {
+                    // The input method uses the full slot. Center only the visible ink on it.
+                    const fonts = p.resources.fonts;
+                    const sized = fonts.sized_scaled(caret.role, scale.ui, scale.density);
+                    const line: i32 = @intFromFloat(@ceil(sized.line));
+                    const height: i32 = @min(box.height, line);
+                    const logical = @as(f32, @floatFromInt(height)) / scale.density;
+                    const top = caret.box.y + (caret.box.height - logical) / 2;
+                    const y = to_pixel(top, scale.density);
+                    break :bar .{ .x = box.x, .y = y, .width = 2, .height = height };
+                },
+                .block => box,
+                .underline => .{
+                    .x = box.x,
+                    .y = box.y + box.height - thickness,
+                    .width = box.width,
+                    .height = thickness,
+                },
+            };
+            if (!rect.is_empty()) try p.backend.fill(rect, color);
+        }
 
         /// A fill, with round corners when the command has a radius: the selection and
         /// focus fills take the same path.
@@ -398,9 +408,19 @@ pub fn Painter(comptime Backend: type) type {
             const middle = box.height - top - bottom;
             const strips = [_]PixelRect{
                 .{ .x = box.x, .y = box.y, .width = box.width, .height = top },
-                .{ .x = box.x, .y = box.y + box.height - bottom, .width = box.width, .height = bottom },
+                .{
+                    .x = box.x,
+                    .y = box.y + box.height - bottom,
+                    .width = box.width,
+                    .height = bottom,
+                },
                 .{ .x = box.x, .y = box.y + top, .width = left, .height = middle },
-                .{ .x = box.x + box.width - right, .y = box.y + top, .width = right, .height = middle },
+                .{
+                    .x = box.x + box.width - right,
+                    .y = box.y + top,
+                    .width = right,
+                    .height = middle,
+                },
             };
             for (strips) |strip| {
                 if (!strip.is_empty()) try p.backend.fill(strip, payload.color);

@@ -180,7 +180,8 @@ pub fn draw_bar(
         extent.* = ctx.text_size(.small, label).width + 24 * scale;
         width += extent.*;
     }
-    const x = std.math.clamp(anchor.center().x - width / 2, row.x, @max(row.x, row.x + row.width - width));
+    const x_max = @max(row.x, row.x + row.width - width);
+    const x = std.math.clamp(anchor.center().x - width / 2, row.x, x_max);
     menu.card = try ymui.layer_begin(ctx, @src(), .{
         .origin = .{ .x = x, .y = row.y - 34 * scale },
         .shadow = true,
