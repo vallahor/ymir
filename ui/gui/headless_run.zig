@@ -593,6 +593,8 @@ const Runner = struct {
         };
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
+        runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+        runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
         runner.app.restore_worker_order();
     }
@@ -888,10 +890,10 @@ const Runner = struct {
                 try runner.log_sent(.clear_queue, "{\"type\":\"clear_queue\"}");
                 return .{ .command = .clear_queue };
             },
+            .write_setting => |chosen| return runner.log_setting(chosen),
             .none,
             .worker_read,
             .create,
-            .write_setting,
             .load_diff,
             .find_files,
             .list_paths,
@@ -901,6 +903,36 @@ const Runner = struct {
             .grammars_never,
             => return .{},
         }
+    }
+
+    const SettingChoice = @FieldType(ymir_app.app.Intent, "write_setting");
+
+    fn log_setting(runner: *Runner, chosen: SettingChoice) !Asked {
+        const app = runner.app;
+        if (app.current() == null) return .{};
+        const write = app.palette.write_of(chosen) orelse return .{};
+        if (write.value != .string) return .{};
+        const value = write.value.string;
+        const arena = runner.arena_state.allocator();
+        if (std.mem.eql(u8, write.key, "model")) {
+            const provider, const id = std.mem.cutScalar(u8, value, '/') orelse return .{};
+            const line = try arena.print("{f}", .{std.json.fmt(.{
+                .type = "set_model",
+                .provider = provider,
+                .modelId = id,
+            }, .{})});
+            try runner.log_sent(.set_model, line);
+            return .{ .command = .set_model };
+        }
+        if (std.mem.eql(u8, write.key, "thinking")) {
+            const line = try arena.print("{f}", .{std.json.fmt(.{
+                .type = "set_thinking",
+                .level = value,
+            }, .{})});
+            try runner.log_sent(.set_thinking, line);
+            return .{ .command = .set_thinking };
+        }
+        return .{};
     }
 
     /// A pending steer the agent gave back, as after `queue/cancel`: Edit and Back to queue
@@ -1107,11 +1139,23 @@ const Runner = struct {
         const index = try runner.agent_session("fake-model", .{});
         const arena = runner.arena_state.allocator();
         const name = try arena.print("{s}/{s}", .{ runner.text(provider), runner.text(model) });
+        try runner.setting_update(index, .session, "model", name);
+        try runner.settle();
+    }
+
+    fn setting_update(
+        runner: *Runner,
+        index: u32,
+        scope: wire.WriteScope,
+        key: []const u8,
+        value: []const u8,
+    ) !void {
         const data: wire.SettingsUpdatedData = .{
-            .scope = .session,
-            .key = "model",
-            .value = .{ .string = name },
+            .scope = scope,
+            .key = key,
+            .value = .{ .string = value },
         };
+        const arena = runner.arena_state.allocator();
         const format = "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":" ++
             "{{\"session\":{f},\"type\":\"settings.updated\",\"data\":{f}}}}}\n";
         const line = try arena.print(format, .{
@@ -1119,7 +1163,6 @@ const Runner = struct {
             std.json.fmt(data, .{}),
         });
         try runner.deliver(index, line);
-        try runner.settle();
     }
 
     /// `host-build`: the app's build (empty: its real one) against the host's, as a link
@@ -1150,11 +1193,49 @@ const Runner = struct {
                 switch (response.command) {
                     .get_available_models => runner.models_event = event,
                     .get_commands => runner.commands_event = event,
+                    .get_state => return runner.agent_state(index, runner.script.events.text(
+                        response.data,
+                    )),
                     else => return,
                 }
                 try runner.fill_palette();
             },
             else => {},
+        }
+    }
+
+    /// Settings carried by a scripted state response.
+    fn agent_state(runner: *Runner, index: u32, data: []const u8) !void {
+        const State = struct {
+            model: ?wire.ModelInfo = null,
+            thinkingLevel: ?[]const u8 = null,
+            thinkingSource: ?[]const u8 = null,
+        };
+        const arena = runner.arena_state.allocator();
+        const state = std.json.parseFromSliceLeaky(State, arena, data, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        if (state.model) |model| {
+            const name = try arena.print("{s}/{s}", .{ model.provider, model.id });
+            try runner.setting_update(index, .session, "model", name);
+        }
+        const level = state.thinkingLevel orelse return;
+        const source = state.thinkingSource orelse "";
+        const scope = std.meta.stringToEnum(wire.SettingLayer, source);
+        switch (scope orelse .default) {
+            .session => try runner.setting_update(index, .session, "thinking", level),
+            .project => try runner.setting_update(index, .project, "thinking", level),
+            .global => try runner.setting_update(index, .global, "thinking", level),
+            .default, .project_shared => if (runner.scripted_current() == index) {
+                runner.app.take_setting(.{
+                    .key = "thinking",
+                    .scope = scope,
+                    .value = .{ .string = level },
+                });
+            },
         }
     }
 
