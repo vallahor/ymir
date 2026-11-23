@@ -321,6 +321,7 @@ pub const App = struct {
             .project = app.project_name(),
             .session = session,
             .session_open = app.current() != null,
+            .can_pick = app.current() != null and !app.modal_shown,
             .main_note = @tagName(app.timeline.session_status),
         };
     }
@@ -607,7 +608,6 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
-        if (app.crumb_menu.input(ctx, app.worker_count())) |choice| app.select_owner(choice);
         const worker_view = app.active_worker_tab() != null;
         const card_row: ?u32 = if (!worker_view and app.current() != null)
             app.card.sync(&app.timeline)
@@ -617,6 +617,25 @@ pub const App = struct {
         // prompt keeps them.
         const grammars_shown = card_row == null and app.grammars.visible() and
             !app.grammars.notice();
+        var owner_choice: ?crumb_menu_file.Choice = null;
+        if (app.crumb_menu.anchor != .none) {
+            const modal_waits = !worker_view and app.popup_style == .modal and
+                (card_row != null or grammars_shown or (app.palette.shown and
+                    !app.palette.from_footer));
+            if (modal_waits) {
+                // This input was sent to the visible menu, not to the incoming modal.
+                app.crumb_menu = .{};
+                for (ctx.frame_events()) |*event| {
+                    if (event.handled) continue;
+                    switch (event.data) {
+                        .key, .paste, .compose => ctx.handle(event, @src()),
+                        else => {},
+                    }
+                }
+            } else {
+                owner_choice = app.crumb_menu.input(ctx, app.worker_count());
+            }
+        }
         // A modal popup that opens in this frame has no box in the last layout, so no occluder
         // keeps the frame's presses from the panes under it. The presses before the first key
         // go first (a press gives a pane the keys); the later ones wait for the keys, because a
@@ -728,7 +747,7 @@ pub const App = struct {
                 app.toggle_side(side);
                 ctx.refresh(@src());
             },
-            .select => |choice| app.select_owner(choice),
+            .select => |choice| owner_choice = choice,
         }
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
@@ -790,6 +809,10 @@ pub const App = struct {
                 ctx.find_tag(tag) orelse .none;
             app.launcher_menu = ctx.find_tag("view_menu") orelse .none;
             if (app.launcher_menu == .none) app.diff.launcher = .closed;
+        }
+        if (owner_choice) |choice| {
+            app.select_owner(choice);
+            return;
         }
         if (worker_view or app.active_worker_tab() != null) return;
         switch (popup) {

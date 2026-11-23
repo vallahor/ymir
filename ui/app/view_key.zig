@@ -5,6 +5,7 @@ pub const Title = struct {
     project: []const u8,
     session: []const u8,
     open: bool,
+    can_pick: bool,
     left: bool,
     right: bool,
     workers: bool,

@@ -29,6 +29,7 @@ pub const Crumbs = struct {
     session: []const u8,
     /// A session is open: its menu button shows.
     session_open: bool,
+    can_pick: bool,
     main_note: []const u8,
 };
 
@@ -56,6 +57,7 @@ pub fn draw(
         .project = crumbs.project,
         .session = crumbs.session,
         .open = crumbs.session_open,
+        .can_pick = crumbs.can_pick,
         .left = panels.shown(.left),
         .right = panels.shown(.right),
         .workers = workers.count != 0,
@@ -79,18 +81,19 @@ pub fn draw(
             crumbs.session,
             .session,
             root_color,
-            crumbs.session_open,
+            crumbs.can_pick,
         );
-        if (session.fired() and crumbs.session_open) menu.toggle(ctx, session.id, workers);
+        if (session.fired() and crumbs.can_pick) menu.toggle(ctx, session.id, workers);
         var worker_id: ymui.Id = .none;
         if (workers.count != 0) {
             try separator(ctx, @src(), sizes);
             const color: ColorToken = if (active != null) .strong else .muted;
-            const worker = try crumb_part(ctx, @src(), sizes, worker_label, .worker, color, true);
+            const pick = crumbs.can_pick;
+            const worker = try crumb_part(ctx, @src(), sizes, worker_label, .worker, color, pick);
             worker_id = worker.id;
-            if (worker.fired()) menu.toggle(ctx, worker_id, workers);
+            if (worker.fired() and pick) menu.toggle(ctx, worker_id, workers);
         }
-        menu.session = if (crumbs.session_open) session.id else .none;
+        menu.session = if (crumbs.can_pick) session.id else .none;
         menu.worker = worker_id;
         if (crumbs.session_open) {
             try space(ctx, @src(), sizes.gap);
