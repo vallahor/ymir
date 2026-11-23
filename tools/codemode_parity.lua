@@ -462,7 +462,7 @@ local function cost_of(log, home)
   return m
 end
 
--- Whether a logged request whose first user message holds `marker` holds `evidence`.
+-- Whether the child's first logged request holds `evidence`; nil until its request arrives.
 local function child_holds(log, marker, evidence)
   for line in (fs.read(log) or ""):gmatch("[^\n]+") do
     local ok, body = pcall(json.decode, line)
@@ -470,13 +470,13 @@ local function child_holds(log, marker, evidence)
       for _, m in ipairs(body.messages) do
         if type(m) == "table" and m.role == "user" then
           local t = content_text(m.content) or ""
-          if t:find(marker, 1, true) and line:find(evidence, 1, true) then return true end
+          if t:find(marker, 1, true) then return line:find(evidence, 1, true) ~= nil end
           break
         end
       end
     end
   end
-  return false
+  return nil
 end
 
 -- The user text of call `i`: the fake provider's rule for that call matches it and no other call's text.
@@ -681,8 +681,18 @@ local function run_arm(bin, case, dir)
     for _, w in ipairs(case.want or {}) do
       if not text:find(w, 1, true) then failed[#failed + 1] = ("the text has no %q"):format(w) end
     end
-    if case.child and not child_holds(log, case.child[1], case.child[2]) then
-      failed[#failed + 1] = ("no request of the child %q holds %q"):format(case.child[1], case.child[2])
+    if case.child then
+      -- The parent's turn can finish before the child's first provider request.
+      local marker, evidence = table.unpack(case.child)
+      local deadline = time.now() + READY_MS / 1000
+      local has_evidence = child_holds(log, marker, evidence)
+      while has_evidence == nil and time.now() < deadline do
+        time.sleep(0.05)
+        has_evidence = child_holds(log, marker, evidence)
+      end
+      if not has_evidence then
+        failed[#failed + 1] = ("the first request of the child %q does not hold %q"):format(marker, evidence)
+      end
     end
     return { text = text, is_error = is_error, failed = failed }
   end)
