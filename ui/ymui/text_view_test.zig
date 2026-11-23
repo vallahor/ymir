@@ -2,6 +2,7 @@ const std = @import("std");
 const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const text = @import("text_view.zig");
+const buttons = @import("buttons.zig");
 const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
 
@@ -88,4 +89,81 @@ test "ymui text_view: keyboard activation returns links and copies source code" 
     try setup.press_key(.enter, .{});
     _ = try setup.settle(ctx, Screen{ .result = &result, .disabled = true });
     try std.testing.expectEqual(null, result.link);
+}
+
+const INSPECT: text.CodeAction = @fromBackingInt(7);
+
+const CustomActions = struct {
+    result: *text.Result,
+    disabled: bool = false,
+    clamp: ?u16 = null,
+
+    pub fn run(screen: CustomActions, ctx: *context.Context) text.Error!void {
+        screen.result.* = try text.text_view(ctx, @src(), &.{
+            .{ .code = .{ .text = "a = 1", .language = "Inspect first" } },
+            .{ .code = .{ .text = "b = 2", .language = "Inspect second" } },
+        }, .{
+            .width = ctx.metrics.size.width / 2,
+            .code_actions = draw,
+            .disabled = screen.disabled,
+            .clamp_lines = screen.clamp,
+        });
+    }
+
+    fn draw(
+        ctx: *context.Context,
+        code: text.Code,
+        options: text.CodeActionOptions,
+    ) context.Error!?text.CodeAction {
+        const tag = if (@backingInt(options.block) == 0) "inspect_first" else "inspect_second";
+        if (try buttons.button(ctx, @src(), code.language, .{
+            .tag = tag,
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        })) return INSPECT;
+        return null;
+    }
+};
+
+test "ymui text_view: custom code actions activate only their own block" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .pixels(.{ .width = 480, .height = 300 }, 1));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    var screen: CustomActions = .{ .result = &result };
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expectEqual(null, result.code_action);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "Copy code") == null);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "Inspect second") != null);
+    try setup.click_tag(ctx, "inspect_second");
+    _ = try setup.settle(ctx, screen);
+    const picked = result.code_action orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(text.BlockIndex, @fromBackingInt(1)), picked.block);
+    try std.testing.expectEqual(INSPECT, picked.action);
+
+    screen.disabled = true;
+    _ = try setup.settle(ctx, screen);
+    try setup.click_tag(ctx, "inspect_second");
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expectEqual(null, result.code_action);
+}
+
+test "ymui text_view: clamped code has no action and the visible action accepts keys" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 18));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    const screen: CustomActions = .{ .result = &result, .clamp = 1 };
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expect(result.clamped);
+    try std.testing.expect(ctx.find_tag("inspect_second") == null);
+    try setup.press_key(.tab, .{});
+    _ = try setup.settle(ctx, screen);
+    try setup.press_key(.enter, .{});
+    _ = try setup.settle(ctx, screen);
+    const picked = result.code_action orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(text.BlockIndex, @fromBackingInt(0)), picked.block);
+    try std.testing.expectEqual(INSPECT, picked.action);
 }

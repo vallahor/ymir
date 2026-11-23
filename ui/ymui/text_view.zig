@@ -37,6 +37,17 @@ pub const Heading = enum { h1, h2, h3 };
 pub const Bullet = union(enum) { dot, number: u32, task: bool };
 pub const Item = struct { text: Inline, bullet: Bullet = .dot };
 pub const Code = struct { text: []const u8, language: []const u8 = "" };
+pub const BlockIndex = enum(u16) { _ };
+pub const CodeAction = enum(u16) { _ };
+pub const CodeActivation = struct { block: BlockIndex, action: CodeAction };
+pub const CodeActionOptions = struct {
+    block: BlockIndex,
+    disabled: bool,
+    tab_index: u16,
+};
+/// Draw inside the block header. Apply `disabled` and `tab_index` to interactive controls.
+/// Return the action for the current frame. The view does not retain the code or call the action.
+pub const CodeActions = *const fn (*Context, Code, CodeActionOptions) context.Error!?CodeAction;
 
 pub const Block = union(enum) {
     paragraph: Inline,
@@ -55,6 +66,8 @@ pub const TextViewOptions = struct {
     clamp_lines: ?u16 = null,
     /// Optional caller-supplied effect for streamed inline text.
     shine: ?command.Sweep = null,
+    /// Replace the language and Copy header with caller content, scoped to each code block.
+    code_actions: ?CodeActions = null,
     disabled: bool = false,
     tab_index: u16 = 0,
 };
@@ -62,11 +75,13 @@ pub const TextViewOptions = struct {
 pub const Result = struct {
     /// A borrowed target. The view never opens a URL itself.
     link: ?[]const u8 = null,
+    /// The first custom action to fire this frame, indexed in the input blocks.
+    code_action: ?CodeActivation = null,
     clamped: bool = false,
 };
 
-/// Render already-parsed blocks. Code blocks have a copy action. Drag selection across
-/// styled runs is not provided by text_wrap or text_edit and is not emulated here.
+/// Render already-parsed blocks. Code blocks have a Copy action by default.
+/// Drag selection across styled runs is not provided here.
 pub fn text_view(
     ctx: *Context,
     src: std.lang.SourceLocation,
@@ -146,7 +161,10 @@ fn draw_block(ctx: *Context, view: *View, index: usize, block: Block) Error!void
                 try draw_item(ctx, view, item, item_index, width);
             }
         },
-        .code => |code| try draw_code(ctx, view, code, width),
+        .code => |code| {
+            const block_index: BlockIndex = @fromBackingInt(@as(u16, @intCast(index)));
+            try draw_code(ctx, view, block_index, code, width);
+        },
         .image => |options| {
             var bounded = options;
             bounded.width = @min(@max(1, width), options.width orelse ctx.metrics.line * 8);
@@ -313,25 +331,40 @@ fn draw_run(
     });
 }
 
-fn draw_code(ctx: *Context, view: *View, code: Code, width: f32) Error!void {
+fn code_header(ctx: *Context, view: *View, block: BlockIndex, code: Code) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer element.box_end(ctx);
+    if (view.options.code_actions) |actions| {
+        const action = try actions(ctx, code, .{
+            .block = block,
+            .disabled = view.options.disabled,
+            .tab_index = view.options.tab_index,
+        });
+        if (action) |id| {
+            if (!view.options.disabled and view.result.code_action == null) {
+                view.result.code_action = .{ .block = block, .action = id };
+            }
+        }
+        return;
+    }
+    if (code.language.len != 0) _ = try element.label(ctx, @src(), code.language, .{
+        .role = .small,
+        .color = .muted,
+        .wrap = .none,
+    });
+    if (try buttons.button(ctx, @src(), "Copy code", .{
+        .variant = .subtle,
+        .size = .compact,
+        .disabled = view.options.disabled,
+        .tab_index = view.options.tab_index,
+    })) try ctx.copy(code.text);
+}
+
+fn draw_code(ctx: *Context, view: *View, block: BlockIndex, code: Code, width: f32) Error!void {
     if (code.text.len > TEXT_BYTES_MAX or code.language.len > TEXT_BYTES_MAX) {
         return error.TextViewLimit;
     }
-    {
-        _ = try element.box_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
-        defer element.box_end(ctx);
-        if (code.language.len != 0) _ = try element.label(ctx, @src(), code.language, .{
-            .role = .small,
-            .color = .muted,
-            .wrap = .none,
-        });
-        if (try buttons.button(ctx, @src(), "Copy code", .{
-            .variant = .subtle,
-            .size = .compact,
-            .disabled = view.options.disabled,
-            .tab_index = view.options.tab_index,
-        })) try ctx.copy(code.text);
-    }
+    try code_header(ctx, view, block, code);
     var lines = std.mem.splitScalar(u8, code.text, '\n');
     for (0..LINES_MAX + 1) |index| {
         const line = lines.next() orelse break;

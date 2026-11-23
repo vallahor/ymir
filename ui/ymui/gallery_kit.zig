@@ -1182,6 +1182,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
             try chat_row(ctx, row, view.row_height(row), width);
         }
     }
+    try chat_code_example(ctx, width);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .width = .grow });
     defer component.row_end(ctx);
     _ = try @import("image.zig").image(ctx, @src(), .{ .tag = "chat_image", .alt = "Preview" });
@@ -1195,6 +1196,34 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
         });
         if (result.removed) kit.chat_attachment = false;
     }
+}
+
+const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
+
+fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
+    const code = "zig build check";
+    const result = try chat_text.text_view(ctx, @src(), &.{.{ .code = .{ .text = code } }}, .{
+        .width = @min(width, 22 * ctx.metrics.line),
+        .code_actions = chat_code_actions,
+    });
+    if (result.code_action) |activation| {
+        if (activation.action == CHAT_COPY_COMMAND) try ctx.copy(code);
+    }
+}
+
+fn chat_code_actions(
+    ctx: *Context,
+    _: chat_text.Code,
+    options: chat_text.CodeActionOptions,
+) Error!?chat_text.CodeAction {
+    if (try buttons.button(ctx, @src(), "Copy command", .{
+        .variant = .subtle,
+        .size = .compact,
+        .icon = .copy,
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    })) return CHAT_COPY_COMMAND;
+    return null;
 }
 
 fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
