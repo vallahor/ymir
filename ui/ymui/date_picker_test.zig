@@ -233,3 +233,48 @@ test "ymui date picker: its width fits the visible value or placeholder" {
         try expect((try probe.box("date")).width > prompt.width);
     }
 }
+test "ymui wave8 date picker: presets obey restrictions and commit only on activation" {
+    const leap: Date = .{ .year = 2024, .month = 2, .day = 29 };
+    const march: Date = .{ .year = 2024, .month = 3, .day = 1 };
+    const allowed: DateRange = .{ .start = leap, .end = march };
+    const presets: []const widget.Preset = &.{
+        .{ .label = "Leap day", .tag = "leap", .value = .{ .date = leap } },
+        .{ .label = "Too early", .tag = "early", .value = .{ .date = Date.first } },
+        .{ .label = "Short trip", .tag = "trip", .value = .{ .range = allowed } },
+        .{ .label = "Crosses closure", .tag = "crosses", .value = .{ .range = .{
+            .start = .{ .year = 2024, .month = 2, .day = 27 },
+            .end = march,
+        } } },
+    };
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.options.presets = presets;
+        probe.options.calendar.minimum = .{ .year = 2024, .month = 2, .day = 27 };
+        probe.options.calendar.disabled_intervals = &.{.{
+            .start = INITIAL_DATE,
+            .end = INITIAL_DATE,
+        }};
+        try probe.settle();
+        try probe.click("date");
+        try expect(probe.ctx.find_tag("trip") == null);
+        try probe.click("early");
+        try expect_equal(null, probe.date);
+        try probe.key(.escape);
+        try expect_equal(0, probe.changes);
+        try probe.click("date");
+        try probe.click("leap");
+        try expect_equal(leap, probe.date.?);
+        try expect_equal(probe.ctx.find_tag("date").?, probe.ctx.focus);
+        try expect(probe.ctx.find_tag("popup") == null);
+        probe.range_mode = true;
+        try probe.settle();
+        try probe.click("date");
+        try expect(probe.ctx.find_tag("leap") == null);
+        try probe.click("crosses");
+        try expect_equal(null, probe.range);
+        try probe.click("trip");
+        try expect_equal(allowed, probe.range.?);
+        try expect_equal(2, probe.changes);
+    }
+}

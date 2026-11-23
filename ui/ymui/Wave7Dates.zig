@@ -11,6 +11,18 @@ const Error = context.Error;
 
 const NOVEMBER: calendar.Date = .{ .year = 2026, .month = 11, .day = 23 };
 
+const APPOINTMENT_PRESETS: []const picker.Preset = &.{
+    .{ .label = "November 23", .value = .{ .date = NOVEMBER } },
+    .{ .label = "December 4", .value = .{ .date = .{ .year = 2026, .month = 12, .day = 4 } } },
+};
+const TRIP_PRESETS: []const picker.Preset = &.{.{
+    .label = "First week of December",
+    .value = .{ .range = .{
+        .start = .{ .year = 2026, .month = 12, .day = 1 },
+        .end = .{ .year = 2026, .month = 12, .day = 7 },
+    } },
+}};
+
 calendar_range: ?calendar.DateRange = .{
     .start = NOVEMBER,
     .end = .{ .year = 2026, .month = 12, .day = 4 },
@@ -30,6 +42,7 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
         .tag = "wave7_date_picker",
         .placeholder = "Appointment date",
         .format = .day_first,
+        .presets = APPOINTMENT_PRESETS,
         .cleanable = true,
         .calendar = .{ .initial_date = NOVEMBER },
     });
@@ -38,6 +51,7 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
         .placeholder = "Trip dates",
         .cleanable = true,
         .calendar = view,
+        .presets = TRIP_PRESETS,
     });
     {
         _ = try element.box_begin(ctx, @src(), .{ .padding_bottom = .md });
