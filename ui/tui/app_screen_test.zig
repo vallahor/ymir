@@ -212,6 +212,33 @@ const Screen = struct {
     }
 };
 
+/// A one-based screen cell, as SGR mouse reports count.
+const Cell = struct { column: u32, row: u32 };
+
+/// The cell of `needle` on the screen line that holds `line_needle`, after `after` on it.
+fn cell_after(
+    text: []const u8,
+    line_needle: []const u8,
+    after: []const u8,
+    needle: []const u8,
+) ?Cell {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var row: u32 = 1;
+    while (lines.next()) |line| : (row += 1) {
+        const start = std.mem.find(u8, line, line_needle) orelse continue;
+        const past = std.mem.findPos(u8, line, start + line_needle.len, after) orelse return null;
+        const at = std.mem.findPos(u8, line, past + after.len, needle) orelse return null;
+        var column: u32 = 1;
+        var view = std.unicode.Utf8View.init(line[0..at]) catch return null;
+        var codepoints = view.iterator();
+        while (codepoints.nextCodepoint()) |cp| {
+            column += @intCast(@max(0, vt.unicode.codepointWidth(cp)));
+        }
+        return .{ .column = column, .row = row };
+    }
+    return null;
+}
+
 fn write_all(fd: posix.fd_t, bytes: []const u8) !void {
     const count = c.write(fd, bytes.ptr, bytes.len);
     if (count != bytes.len) return error.WriteFailed;
@@ -511,11 +538,21 @@ test "tui app: an approval card opens and y answers it; the gear opens settings"
     // The gear is in the first cell of the last row. SGR mouse coordinates start at one.
     const click_gear = std.fmt.comptimePrint("\x1b[<0;1;{d}M\x1b[<0;1;{d}m", .{ ROWS, ROWS });
     try run.write(click_gear);
-    try run.wait_for("type to filter");
-    try run.write("search\r");
-    try run.wait_for("Settings › search");
-    try run.wait_for("builtin");
-    try run.write("\x1b[B\r");
+    // The gear opens the Settings window. `/` goes to its search; Enter jumps to the first hit.
+    try run.wait_for("Search  /");
+    try run.write("/search");
+    try run.wait_for("File search backend");
+    try run.write("\r");
+    try run.wait_for("Where grep and find look for files first");
+    // The row's control is a segmented control on its title line: a click on "rg" writes it.
+    const shown_row = try run.screen.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(shown_row);
+    const cell = cell_after(shown_row, "File search backend", "fff", "rg") orelse
+        return error.TextNotSeen;
+    var click_buffer: [64]u8 = undefined;
+    try run.write(try std.mem.print(&click_buffer, "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m", .{
+        cell.column, cell.row, cell.column, cell.row,
+    }));
     try run.wait_for("search: rg for this session");
     const arena = run.arena_state.allocator();
     const read = try run.client.call(arena, .@"settings/read", .{
