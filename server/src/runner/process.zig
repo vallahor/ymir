@@ -23,6 +23,7 @@ const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
+const AccountUsage = @import("AccountUsage.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
@@ -1095,7 +1096,17 @@ pub fn run(
         .sandbox = &session_tools.sandbox,
         .claude = &claude_agent,
     };
+    var account_usage: AccountUsage = .{
+        .gpa = gpa,
+        .clock = system_clock.clock(),
+        .root = root,
+        .session = session_id,
+        .plugins = &plugins,
+        .keys = &keys,
+        .transport = service_http.transport(),
+    };
     var runner = Runner.open(gpa, io, runner_out, .{
+        .usage_reader = account_usage.reader(),
         .root = root,
         .session = session_id,
         .launch_folder = launch,

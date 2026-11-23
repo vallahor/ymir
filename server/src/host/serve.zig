@@ -245,6 +245,7 @@ pub fn run(
         .listen_dir = listen_dir,
         .projects = projects.items,
         .starter = starter.starter(),
+        .provider_usage = true,
         .clock = system_clock.clock(),
         .build = @import("build_options").build_id,
         .home = home_real,

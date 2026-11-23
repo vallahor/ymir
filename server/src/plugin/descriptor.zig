@@ -38,6 +38,8 @@ pub const Model = struct {
     window: u32,
 };
 
+pub const USAGE_API_VERSION = 1;
+
 pub const Provider = struct {
     id: []const u8,
     wire: Wire,
@@ -47,6 +49,8 @@ pub const Provider = struct {
     key_env: []const u8 = "",
     /// null: the credential comes from `key_env`.
     credential_strategy: ?CredentialStrategy = null,
+    /// A fixed HTTPS origin, present only for usage API version 1.
+    usage_origin: ?[]const u8 = null,
     models: []const Model = &.{},
     hook: ?ProviderHook = null,
     /// The custom wire's framing; the host owns HTTP and splits the frames.
@@ -176,6 +180,8 @@ fn FieldsOf(comptime kind: Kind) type {
             models,
             hook,
             provider_api,
+            usage_api,
+            usage_origin,
             framing,
             description,
             override,
@@ -343,6 +349,16 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
         }
         provider.credential_strategy = strategy;
     }
+    const usage_api = object.get("usage_api");
+    if (usage_api != null or object.get("usage_origin") != null) {
+        const version = usage_api orelse
+            return one_refused(arena, "provider {s}: usage_origin needs usage_api 1", .{id});
+        if (version != .integer or version.integer != USAGE_API_VERSION)
+            return one_refused(arena, "provider {s}: usage_api is not 1", .{id});
+        const origin = text_field(object, "usage_origin") orelse "";
+        provider.usage_origin = usage_origin_of(origin) orelse
+            return one_refused(arena, "provider {s}: usage needs one HTTPS origin", .{id});
+    }
     if (object.get("hook")) |v| {
         provider.hook = enum_field(
             ProviderHook,
@@ -382,6 +398,12 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
         provider.models = models;
     }
     return .{ .descriptor = .{ .provider = provider } };
+}
+
+fn usage_origin_of(text: []const u8) ?[]const u8 {
+    const origin = service_module.origin_of(text) orelse return null;
+    if (!std.mem.startsWith(u8, origin, "https://")) return null;
+    return origin;
 }
 
 fn model_of(item: std.json.Value) ?Model {

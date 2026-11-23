@@ -130,8 +130,9 @@ emit of JSON text.
 
 ### Provider
 
-The descriptor:
-`{"kind":"provider","id","wire","base","key_env","credential_strategy","models":[{"id","name","window"}],"hook","provider_api","framing","description","override"}`.
+A provider descriptor has `kind: "provider"`, `id`, `wire` and `base`. Optional fields are
+`key_env`, `credential_strategy`, `models` (rows with `id`, `name` and `window`), `hook`,
+`provider_api`, `framing`, `description`, `override`, `usage_api` and `usage_origin`.
 `wire` is `anthropic`, `responses`, `openai` or `custom`. With `custom`, the plugin builds the request and reads the
 frames, and the descriptor has `"provider_api":1`; the server owns HTTP, framing (`ndjson` or `sse`) and
 cancellation.
@@ -161,6 +162,29 @@ tool starts that the request did not offer, when an event comes after `stop` or 
 without one of them. Counts are nonnegative integers. `examples/plugins/custom_wire_lua/plugin.lua` and
 `examples/plugins/custom_wire_native/plugin.zig` are the same provider in Lua and in Zig; the tests in
 `server/src/plugin/custom_wire_test.zig` stream both through the server's runner.
+
+### Provider account usage
+
+A native provider can declare `"usage_api":1` and `"usage_origin":"https://api.example.com"`.
+The origin has no user, path, query or fragment. Only the enabled package that owns the
+session's published provider gets the account calls. The server does not use a built-in account
+reader in place of a published override that cannot read usage.
+
+1. `provider.<id>.usage.request` gets `{"version":1}`. It emits one object with `"method":"GET"`
+   and a `path` that starts with one `/` and has at most 2048 bytes. It cannot set a body, headers
+   or an origin. The server checks the path and sends a single request without redirects.
+2. The host reads the provider's configured `key_env` through the host key store and adds the
+   Bearer header. It does not send the credential to either operation. Named login strategies
+   are not used for account reads in this version. A refusal does not start a sign-in or renewal.
+3. Only on HTTP 200, `provider.<id>.usage.response` gets `{"version":1,"status":200,"body":TEXT}`.
+   `body` is the UTF-8 response as a JSON string, at most 8 KiB before encoding. The callback
+   emits one normalized snapshot with `version`, optional `updated_at_ms`, and `windows`.
+   See [Provider account usage](api/provider-usage.md) for the snapshot rules.
+
+Both callbacks must return promptly and do no I/O. Native plugins are trusted in-process code;
+this is not a sandbox. The host checks consent and publication again after HTTP and checks the
+whole snapshot before publishing it. A refusal, redirect, bad result or timeout does not expose
+HTTP details to the client. HTTP 429 keeps the last good snapshot and can delay the next read.
 
 ### Tool
 

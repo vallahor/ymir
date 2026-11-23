@@ -588,6 +588,130 @@ pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
     }, .{});
 }
 
+pub const UsageEntry = enum(u32) { _ };
+pub const UsageOwner = struct { entry: UsageEntry, generation: u32 };
+pub const UsageSource = union(enum) { builtin, blocked, plugin: UsageOwner };
+pub const UsageError = error{Unavailable};
+pub const UsageRequest = struct {
+    origin: []const u8,
+    path: []const u8,
+    credential: []const u8,
+};
+pub const USAGE_PATH_BYTES_MAX = 2048;
+const UsagePhase = enum { request, response };
+const UsageOperation = struct { provider: descriptor_module.Provider, native: Plugin };
+
+/// Do not wait behind a tool or a reload. A published override does not fall back to the
+/// built-in account even when it is revoked or does not support usage.
+pub fn usage_source(
+    host: *Host,
+    id: []const u8,
+    credentials: service_module.Credentials,
+) UsageSource {
+    if (!host.mutex.tryLock()) return .blocked;
+    defer host.mutex.unlock(host.io);
+    for (host.registry.entries, 0..) |entry, index| {
+        if (entry.descriptor != .provider) continue;
+        if (!std.mem.eql(u8, entry.descriptor.provider.id, id)) continue;
+        const owner: UsageOwner = .{
+            .entry = @fromBackingInt(@as(u32, @intCast(index))),
+            .generation = host.registry.generation,
+        };
+        const operation = host.usage_operation(owner) orelse return .blocked;
+        _ = usage_credential(operation.provider, credentials) orelse return .blocked;
+        return .{ .plugin = owner };
+    }
+    return .builtin;
+}
+
+/// Only the published, enabled native owner can construct the request. No registry or
+/// package memory is borrowed across HTTP, and no credential is an operation argument.
+pub fn construct_usage(
+    host: *Host,
+    arena: Allocator,
+    owner: UsageOwner,
+    credentials: service_module.Credentials,
+) UsageError!UsageRequest {
+    if (!host.mutex.tryLock()) return error.Unavailable;
+    defer host.mutex.unlock(host.io);
+    const operation = host.usage_operation(owner) orelse return error.Unavailable;
+    const credential = usage_credential(operation.provider, credentials) orelse
+        return error.Unavailable;
+    const result = try invoke_usage(arena, operation, .request, "{\"version\":1}");
+    if (result.len > 2 * USAGE_PATH_BYTES_MAX + 128) return error.Unavailable;
+    const Request = struct { method: []const u8, path: []const u8 };
+    const request = std.json.parseFromSliceLeaky(Request, arena, result, .{}) catch
+        return error.Unavailable;
+    const method = std.meta.stringToEnum(enum { GET }, request.method) orelse
+        return error.Unavailable;
+    switch (method) {
+        .GET => {},
+    }
+    if (request.path.len > USAGE_PATH_BYTES_MAX) return error.Unavailable;
+    service_module.check_path(request.path) catch return error.Unavailable;
+    return .{
+        .origin = arena.dupe(u8, operation.provider.usage_origin.?) catch
+            return error.Unavailable,
+        .path = request.path,
+        .credential = credential,
+    };
+}
+
+/// Recheck the publication and consent before letting the owner see the HTTP response.
+pub fn map_usage(
+    host: *Host,
+    arena: Allocator,
+    owner: UsageOwner,
+    input: []const u8,
+) UsageError![]const u8 {
+    if (!host.mutex.tryLock()) return error.Unavailable;
+    defer host.mutex.unlock(host.io);
+    const operation = host.usage_operation(owner) orelse return error.Unavailable;
+    return invoke_usage(arena, operation, .response, input);
+}
+
+fn usage_operation(host: *Host, owner: UsageOwner) ?UsageOperation {
+    if (owner.generation != host.registry.generation) return null;
+    const index = @backingInt(owner.entry);
+    if (index >= host.registry.entries.len) return null;
+    const entry = host.registry.entries[index];
+    if (entry.descriptor != .provider) return null;
+    const provider = entry.descriptor.provider;
+    if (provider.usage_origin == null) return null;
+    const active = host.active_index(entry.plugin) orelse return null;
+    if (host.revoked.isSet(active)) return null;
+    const package = &host.active[active];
+    return switch (package.runtime) {
+        .lua => null,
+        .native => |*native| .{ .provider = provider, .native = native.as_plugin() },
+    };
+}
+
+fn usage_credential(
+    provider: descriptor_module.Provider,
+    credentials: service_module.Credentials,
+) ?[]const u8 {
+    // A named login is not an environment-key fallback. Usage does not prepare or renew it.
+    if (provider.credential_strategy != null) return null;
+    if (!service_module.valid_key_env(provider.key_env)) return null;
+    const secret = credentials.get(provider.key_env) orelse return null;
+    service_module.check_credential(secret) catch return null;
+    return secret;
+}
+
+fn invoke_usage(
+    arena: Allocator,
+    operation: UsageOperation,
+    phase: UsagePhase,
+    input: []const u8,
+) UsageError![]const u8 {
+    const name = arena.print("provider.{s}.usage.{t}", .{ operation.provider.id, phase }) catch
+        return error.Unavailable;
+    const outcome = operation.native.invoke(arena, name, input) catch return error.Unavailable;
+    if (outcome.is_error) return error.Unavailable;
+    return outcome.text;
+}
+
 /// Calls the published tool `plugin__<plugin>__<tool>` with its final arguments. The
 /// caller has passed the policy gate. A service tool's requests go out here, and only here;
 /// other calls wait for them.

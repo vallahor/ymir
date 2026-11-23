@@ -2594,6 +2594,542 @@ test "runner: provider usage returns only the selected authorized snapshot" {
     try testing.expectEqual(seq_before, runner.writer.last_seq);
 }
 
+const AccountUsage = @import("AccountUsage.zig");
+const UsageKeys = @import("provider_keys.zig").Keys;
+const UsageHost = @import("../plugin/host.zig");
+const UsagePackage = @import("../plugin/package.zig");
+const UsageNative = @import("../plugin/native_plugin.zig");
+const usage_abi = @import("ymir_plugin_h");
+const usage_http = @import("../plugin/service.zig");
+
+const UsageFixture = struct {
+    session: *Fixture,
+    memory: std.heap.ArenaAllocator,
+    host: UsageHost,
+    shell: std.process.Environ.Map,
+    keys: UsageKeys,
+    usage: AccountUsage,
+    agent: ListAgent,
+
+    fn init(transport: usage_http.Transport, model: []const u8) !*UsageFixture {
+        const gpa = testing.allocator;
+        const io = testing.io;
+        const fixture = try gpa.create(UsageFixture);
+        errdefer gpa.destroy(fixture);
+        fixture.session = try Fixture.init();
+        errdefer fixture.session.deinit();
+        fixture.memory = .init(gpa);
+        errdefer fixture.memory.deinit();
+        const arena = fixture.memory.allocator();
+        const root = fixture.session.root;
+        fixture.host = try .init(gpa, io, .{
+            .root = root,
+            .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+            .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+        });
+        errdefer fixture.host.deinit();
+        fixture.shell = .init(gpa);
+        errdefer fixture.shell.deinit();
+        for ([_][]const u8{
+            "USAGE_FIXTURE_KEY", "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY",
+        }) |name| try fixture.shell.put(name, "test-key-usage-only");
+        const path = try std.fs.path.join(arena, &.{ root, "env" });
+        fixture.keys = try .init(gpa, io, &fixture.shell, path);
+        fixture.agent = .{ .fake = &fixture.session.fake, .list = &.{}, .selected = model };
+        fixture.usage = .{
+            .gpa = gpa,
+            .clock = fixture.session.clock.clock(),
+            .root = root,
+            .session = "s_1",
+            .keys = &fixture.keys,
+            .plugins = &fixture.host,
+            .transport = transport,
+        };
+        return fixture;
+    }
+
+    fn deinit(fixture: *UsageFixture) void {
+        fixture.keys.deinit();
+        fixture.shell.deinit();
+        fixture.host.deinit();
+        fixture.memory.deinit();
+        fixture.session.deinit();
+        testing.allocator.destroy(fixture);
+    }
+
+    fn open(fixture: *UsageFixture) !Runner {
+        const session_fixture = fixture.session;
+        var options = session_fixture.options(session_fixture.root, null);
+        options.agent = fixture.agent.agent();
+        options.usage_reader = fixture.usage.reader();
+        return Runner.open(testing.allocator, testing.io, &session_fixture.out.writer, options);
+    }
+
+    fn pull(fixture: *UsageFixture, runner: *Runner) ![]const u8 {
+        const line = try send(fixture.session, runner, USAGE_READ);
+        defer testing.allocator.free(line);
+        return fixture.memory.allocator().dupe(u8, line);
+    }
+
+    fn advance(fixture: *UsageFixture, ms: u32) void {
+        fixture.session.clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
+    }
+};
+
+const FakeUsagePlugin = struct {
+    mode: Mode = .valid,
+    constructed: u32 = 0,
+    mapped: u32 = 0,
+    request_ok: bool = false,
+    response_ok: bool = false,
+
+    const Mode = enum { valid, malformed, duplicate_emit, forbidden };
+    const registration =
+        \\[{"kind":"provider","id":"usage-fake","wire":"openai","base":"https://usage.test/v1",
+        \\ "key_env":"USAGE_FIXTURE_KEY","usage_api":1,"usage_origin":"https://usage.test"}]
+    ;
+    const request_json = "{\"method\":\"GET\",\"path\":\"/usage?scope=account\"}";
+    const snapshot_row = "{\"kind\":\"balance\",\"label\":\"credits\"," ++
+        "\"amount\":0,\"unit\":\"USD\"}";
+    const snapshot_start = "{\"version\":1,\"windows\":[" ++ snapshot_row;
+    const good = snapshot_start ++ "],\"raw\":\"private-remote-text\"}";
+    const bad = snapshot_start ++ ",{\"kind\":\"quota\",\"label\":\"wk\",\"used_fraction\":2}]}";
+    const api: UsageNative.Api = .{
+        .struct_size = @sizeOf(UsageNative.Api),
+        .abi_major = UsageNative.ABI_MAJOR,
+        .abi_minor = UsageNative.ABI_MINOR,
+        .contract_major = UsageNative.CONTRACT_MAJOR,
+        .create = create,
+        .invoke = invoke,
+        .destroy = destroy,
+    };
+
+    fn publish(fake: *FakeUsagePlugin, fixture: *UsageFixture) !void {
+        const gpa = testing.allocator;
+        const arena = fixture.memory.allocator();
+        const host = &fixture.host;
+        var native: UsageNative = undefined;
+        try native.start(gpa, entry, "{}", null);
+        errdefer native.deinit();
+        native.context = fake;
+        const descriptors = switch (try UsagePackage.register(arena, native.as_plugin())) {
+            .descriptors => |descriptors| descriptors,
+            .refused => return error.TestUnexpectedResult,
+        };
+        const packages = try gpa.alloc(UsagePackage, 1);
+        errdefer gpa.free(packages);
+        packages[0] = .{
+            .arena = .init(gpa),
+            .manifest = .{
+                .id = "usage-owner",
+                .version = "1",
+                .runtime = .native,
+                .entry = "unused",
+                .roles = .server,
+            },
+            .runtime = .{ .native = native },
+        };
+        try host.registry.publish(arena, &.{.{
+            .plugin = "usage-owner",
+            .descriptors = descriptors,
+        }}, null);
+        host.active = packages;
+    }
+
+    fn entry(_: u32, _: u32) callconv(.c) ?*const UsageNative.Api {
+        return &api;
+    }
+
+    fn create(_: UsageNative.String, context: ?*?*anyopaque) callconv(.c) i32 {
+        context.?.* = null;
+        return 0;
+    }
+
+    fn invoke(
+        context: ?*anyopaque,
+        operation: UsageNative.String,
+        input: UsageNative.String,
+        _: UsageNative.String,
+        emit: usage_abi.ymir_plugin_emit,
+        target: ?*anyopaque,
+    ) callconv(.c) i32 {
+        const fake: *FakeUsagePlugin = @ptrCast(@alignCast(context.?));
+        const name = operation.data[0..@intCast(operation.len)];
+        const args = input.data[0..@intCast(input.len)];
+        const Operation = enum {
+            register,
+            @"provider.usage-fake.usage.request",
+            @"provider.usage-fake.usage.response",
+        };
+        const op = std.meta.stringToEnum(Operation, name) orelse return 1;
+        const bytes = switch (op) {
+            .register => if (std.mem.eql(u8, args, "{}")) registration else return 1,
+            .@"provider.usage-fake.usage.request" => request: {
+                fake.constructed += 1;
+                fake.request_ok = std.mem.eql(u8, args, "{\"version\":1}");
+                break :request switch (fake.mode) {
+                    .valid, .malformed, .duplicate_emit => request_json,
+                    .forbidden => "{\"method\":\"GET\",\"path\":\"//elsewhere.test/usage\"}",
+                };
+            },
+            .@"provider.usage-fake.usage.response" => response: {
+                fake.mapped += 1;
+                const expected = "{\"version\":1,\"status\":200," ++
+                    "\"body\":\"{\\\"value\\\":0}\"}";
+                fake.response_ok = std.mem.eql(u8, args, expected);
+                break :response switch (fake.mode) {
+                    .valid, .duplicate_emit, .forbidden => good,
+                    .malformed => bad,
+                };
+            },
+        };
+        emit.?(target, 0, .{ .data = bytes.ptr, .len = bytes.len });
+        if (op == .@"provider.usage-fake.usage.response" and fake.mode == .duplicate_emit)
+            emit.?(target, 0, .{ .data = bytes.ptr, .len = bytes.len });
+        return 0;
+    }
+
+    fn destroy(_: ?*anyopaque) callconv(.c) void {}
+};
+
+const FakeUsageHttp = struct {
+    sends: u32 = 0,
+    reload: ?*UsageHost = null,
+    response: usage_http.Response = .{ .status = 200, .body = "{\"value\":0}" },
+
+    fn transport(fake: *FakeUsageHttp) usage_http.Transport {
+        return .{ .context = fake, .send_fn = send_request };
+    }
+
+    fn send_request(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        request: usage_http.Send,
+    ) usage_http.Transport.Error!usage_http.Response {
+        const fake: *FakeUsageHttp = @ptrCast(@alignCast(context));
+        fake.sends += 1;
+        if (!usage_request_matches(request, "https://usage.test", "/usage?scope=account"))
+            return error.Transport;
+        if (fake.reload) |host| host.reload(arena, null) catch return error.Transport;
+        return fake.response;
+    }
+};
+
+fn usage_request_matches(request: usage_http.Send, origin: []const u8, path: []const u8) bool {
+    return request.method == .GET and request.body == null and request.headers.len == 0 and
+        request.usage_body_bytes_max == UsageSnapshot.RESPONSE_BYTES_MAX and
+        request.timeout_ms > 0 and request.timeout_ms <= UsageCache.READ_TIMEOUT_MS and
+        std.mem.eql(u8, request.origin, origin) and
+        std.mem.startsWith(u8, request.url, origin) and
+        std.mem.eql(u8, request.url[origin.len..], path) and
+        std.mem.eql(u8, request.authorization, "Bearer test-key-usage-only");
+}
+
+const USAGE_EMPTY = "\"windows\":[]";
+const USAGE_CREDITS = "\"windows\":[" ++ FakeUsagePlugin.snapshot_row ++ "]";
+
+test "plugin provider usage: the selected published owner returns one normalized snapshot" {
+    var fake: FakeUsagePlugin = .{};
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    const seq_before = runner.writer.last_seq;
+    const reply = try fixture.pull(&runner);
+    try testing.expectEqual(1, count(reply, "\"state\":\"fresh\""));
+    try testing.expectEqual(1, count(reply, USAGE_CREDITS));
+    try testing.expectEqual(0, count(reply, "private-remote-text"));
+    try testing.expectEqual(0, count(reply, "test-key-usage-only"));
+    try testing.expectEqual(1, fake.constructed);
+    try testing.expectEqual(1, fake.mapped);
+    try testing.expectEqual(1, http.sends);
+    try testing.expect(fake.request_ok and fake.response_ok);
+    try testing.expectEqual(seq_before, runner.writer.last_seq);
+    fixture.agent.selected = "unused/model";
+    try testing.expectEqualStrings(USAGE_UNAVAILABLE, try fixture.pull(&runner));
+    try testing.expectEqual(1, http.sends);
+}
+
+test "plugin provider usage: a malformed snapshot or two emissions publish no rows" {
+    var fake: FakeUsagePlugin = .{ .mode = .malformed };
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    for ([_]FakeUsagePlugin.Mode{ .malformed, .duplicate_emit }) |mode| {
+        fake.mode = mode;
+        const reply = try fixture.pull(&runner);
+        try testing.expectEqual(1, count(reply, "\"state\":\"unavailable\""));
+        try testing.expectEqual(0, count(reply, "\"windows\""));
+        fixture.advance(UsageCache.BACKOFF_MS_MIN);
+    }
+    try testing.expectEqual(2, fake.mapped);
+    try testing.expectEqual(2, http.sends);
+}
+
+test "plugin provider usage: invalid origins and versions cannot register or send" {
+    const descriptor = @import("../plugin/descriptor.zig");
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    for ([_][]const u8{
+        "\"usage_api\":1,\"usage_origin\":\"http://usage.test\"",
+        "\"usage_api\":1,\"usage_origin\":\"https://user@usage.test\"",
+        "\"usage_api\":1,\"usage_origin\":\"https://usage.test/usage\"",
+        "\"usage_api\":2,\"usage_origin\":\"https://usage.test\"",
+        "\"usage_origin\":\"https://usage.test\"",
+        "\"usage_api\":1",
+    }) |fields| {
+        const text = try arena.print("[{{\"kind\":\"provider\",\"id\":\"usage-fake\"," ++
+            "\"wire\":\"openai\",\"base\":\"https://usage.test/v1\",{s}}}]", .{fields});
+        try testing.expect(try descriptor.parse_batch(arena, text) == .refused);
+    }
+    var fake: FakeUsagePlugin = .{ .mode = .forbidden };
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    const reply = try fixture.pull(&runner);
+    try testing.expectEqual(1, count(reply, "\"state\":\"unavailable\""));
+    try testing.expectEqual(0, count(reply, "elsewhere.test"));
+    try testing.expectEqual(1, fake.constructed);
+    try testing.expectEqual(0, http.sends);
+    try testing.expectEqual(0, fake.mapped);
+}
+
+test "plugin provider usage: disable drops the snapshot and sends nothing" {
+    var fake: FakeUsagePlugin = .{};
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    try testing.expectEqual(1, count(try fixture.pull(&runner), USAGE_CREDITS));
+    try fixture.host.set(fixture.memory.allocator(), "usage-owner", .disable, null);
+    fixture.advance(UsageCache.TTL_MS);
+    try testing.expectEqualStrings(USAGE_UNAVAILABLE, try fixture.pull(&runner));
+    try testing.expectEqual(1, fake.constructed);
+    try testing.expectEqual(1, fake.mapped);
+    try testing.expectEqual(1, http.sends);
+}
+
+test "plugin provider usage: 429 keeps the last good snapshot and delays the next read" {
+    var fake: FakeUsagePlugin = .{};
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    try testing.expectEqual(1, count(try fixture.pull(&runner), USAGE_CREDITS));
+    fixture.advance(UsageCache.TTL_MS);
+    http.response = .{ .status = 429, .retry_after_ms = 5_000, .body = "private-rate-limit" };
+    const stale = try fixture.pull(&runner);
+    try testing.expectEqual(1, count(stale, "\"state\":\"stale\""));
+    try testing.expectEqual(1, count(stale, USAGE_CREDITS));
+    try testing.expectEqual(0, count(stale, "private-rate-limit"));
+    try testing.expectEqual(1, fake.mapped);
+    try testing.expectEqual(2, http.sends);
+    fixture.advance(4_999);
+    try testing.expectEqualStrings(stale, try fixture.pull(&runner));
+    try testing.expectEqual(2, http.sends);
+    fixture.advance(1);
+    http.response = .{ .status = 200, .body = "{\"value\":0}" };
+    try testing.expectEqual(1, count(try fixture.pull(&runner), "\"state\":\"fresh\""));
+    try testing.expectEqual(3, http.sends);
+}
+
+test "plugin provider usage: a reload during HTTP drops old data and refuses the response" {
+    var fake: FakeUsagePlugin = .{};
+    var http: FakeUsageHttp = .{};
+    const fixture = try UsageFixture.init(http.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    try testing.expectEqual(1, count(try fixture.pull(&runner), USAGE_CREDITS));
+    fixture.advance(UsageCache.TTL_MS);
+    const old_generation = fixture.host.registry.generation;
+    http.reload = &fixture.host;
+    try testing.expectEqualStrings(USAGE_UNAVAILABLE, try fixture.pull(&runner));
+    try testing.expectEqual(old_generation + 1, fixture.host.registry.generation);
+    try testing.expectEqual(2, fake.constructed);
+    try testing.expectEqual(1, fake.mapped);
+    try testing.expectEqual(2, http.sends);
+}
+
+const LoopbackUsage = struct {
+    http: usage_http.HttpTransport,
+    listener: std.Io.net.Server,
+    origin: []const u8,
+    path: []const u8,
+    body: []const u8,
+    status: std.http.Status = .ok,
+    received_status: ?u16 = null,
+    received_request: bool = false,
+
+    fn init(origin: []const u8, path: []const u8, body: []const u8) !LoopbackUsage {
+        const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        return .{
+            .http = .init(testing.allocator, testing.io),
+            .listener = try address.listen(testing.io, .{}),
+            .origin = origin,
+            .path = path,
+            .body = body,
+        };
+    }
+
+    fn deinit(loop: *LoopbackUsage) void {
+        loop.http.deinit();
+        loop.listener.deinit(testing.io);
+    }
+
+    fn transport(loop: *LoopbackUsage) usage_http.Transport {
+        return .{ .context = loop, .send_fn = send_request };
+    }
+
+    fn send_request(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        request: usage_http.Send,
+    ) usage_http.Transport.Error!usage_http.Response {
+        const loop: *LoopbackUsage = @ptrCast(@alignCast(context));
+        if (!usage_request_matches(request, loop.origin, loop.path)) return error.Transport;
+        var local = request;
+        local.origin = try arena.print("http://127.0.0.1:{d}", .{
+            loop.listener.socket.address.getPort(),
+        });
+        local.url = try std.mem.concat(arena, u8, &.{ local.origin, loop.path });
+        const response = try loop.http.transport().send(arena, local);
+        loop.received_status = response.status;
+        return response;
+    }
+
+    fn serve(loop: *LoopbackUsage) void {
+        const io = testing.io;
+        const connection = loop.listener.accept(io) catch return;
+        defer connection.close(io);
+        var in_buffer: [4096]u8 = undefined;
+        var out_buffer: [4096]u8 = undefined;
+        var reader = connection.reader(io, &in_buffer);
+        var writer = connection.writer(io, &out_buffer);
+        var server: std.http.Server = .init(&reader.interface, &writer.interface);
+        var request = server.receiveHead() catch return;
+        loop.received_request = request.head.method == .GET and
+            std.mem.eql(u8, request.head.target, loop.path) and
+            count(request.head_buffer, "authorization: Bearer test-key-usage-only") == 1;
+        request.respond(loop.body, .{
+            .status = loop.status,
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "location", .value = "/must-not-follow" }},
+        }) catch return;
+    }
+};
+
+test "plugin provider usage: a redirect does not dispatch a mapper or publish data" {
+    var fake: FakeUsagePlugin = .{};
+    var loop = try LoopbackUsage.init("https://usage.test", "/usage?scope=account", "redirect");
+    defer loop.deinit();
+    loop.status = .found;
+    var serving = try testing.io.concurrent(LoopbackUsage.serve, .{&loop});
+    defer serving.cancel(testing.io);
+    const fixture = try UsageFixture.init(loop.transport(), "usage-fake/model");
+    defer fixture.deinit();
+    try fake.publish(fixture);
+    var runner = try fixture.open();
+    defer runner.close();
+    const reply = try fixture.pull(&runner);
+    try testing.expectEqual(1, count(reply, "\"state\":\"unavailable\""));
+    try testing.expectEqual(0, count(reply, "redirect"));
+    try testing.expectEqual(@as(?u16, 302), loop.received_status);
+    serving.await(testing.io);
+    try testing.expect(loop.received_request);
+    try testing.expectEqual(1, fake.constructed);
+    try testing.expectEqual(0, fake.mapped);
+}
+
+const PublicUsageCase = struct {
+    model: []const u8,
+    origin: []const u8,
+    path: []const u8,
+    body: []const u8,
+    windows: []const u8,
+};
+
+fn expect_public_usage(case: PublicUsageCase) !void {
+    var loop = try LoopbackUsage.init(case.origin, case.path, case.body);
+    defer loop.deinit();
+    var serving = try testing.io.concurrent(LoopbackUsage.serve, .{&loop});
+    defer serving.cancel(testing.io);
+    const fixture = try UsageFixture.init(loop.transport(), case.model);
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const reply = try fixture.pull(&runner);
+    try testing.expectEqual(1, count(reply, "\"state\":\"fresh\""));
+    try testing.expectEqual(1, count(reply, case.windows));
+    try testing.expectEqual(0, count(reply, "test-key-usage-only"));
+    try testing.expectEqual(@as(?u16, 200), loop.received_status);
+    serving.await(testing.io);
+    try testing.expect(loop.received_request);
+}
+
+test "public provider usage: OpenRouter reports remaining credits and omits unknown amounts" {
+    var probe: PublicUsageCase = .{
+        .model = "openrouter/model",
+        .origin = "https://openrouter.ai",
+        .path = "/api/v1/credits",
+        .body = "{\"data\":{\"total_credits\":7.5,\"total_usage\":2}}",
+        .windows = "\"windows\":[{\"kind\":\"balance\",\"label\":\"credits\"," ++
+            "\"amount\":5.5,\"unit\":\"USD\"}]",
+    };
+    try expect_public_usage(probe);
+    probe.body = "{\"data\":{\"total_credits\":7.5}}";
+    probe.windows = USAGE_EMPTY;
+    try expect_public_usage(probe);
+}
+
+test "public provider usage: DeepSeek reports separate currency balances and omits unknowns" {
+    var probe: PublicUsageCase = .{
+        .model = "deepseek/model",
+        .origin = "https://api.deepseek.com",
+        .path = "/user/balance",
+        .body = "{\"is_available\":true,\"balance_infos\":[" ++
+            "{\"currency\":\"USD\",\"total_balance\":\"0.00\"}," ++
+            "{\"currency\":\"CNY\",\"total_balance\":\"4.25\"}]}",
+        .windows = "\"windows\":[{\"kind\":\"balance\",\"label\":\"USD balance\"," ++
+            "\"amount\":0,\"unit\":\"USD\"},{\"kind\":\"balance\",\"label\":\"CNY balance\"," ++
+            "\"amount\":4.25,\"unit\":\"CNY\"}]",
+    };
+    try expect_public_usage(probe);
+    probe.body = "{\"balance_infos\":[{\"currency\":\"USD\",\"total_balance\":null}," ++
+        "{\"currency\":\"unknown\",\"total_balance\":\"8\"}]}";
+    probe.windows = USAGE_EMPTY;
+    try expect_public_usage(probe);
+}
+
+test "public provider usage: Moonshot reports available balance and omits unknown amounts" {
+    var probe: PublicUsageCase = .{
+        .model = "moonshotai/model",
+        .origin = "https://api.moonshot.ai",
+        .path = "/v1/users/me/balance",
+        .body = "{\"code\":0,\"data\":{\"available_balance\":1.25,\"voucher_balance\":9}}",
+        .windows = "\"windows\":[{\"kind\":\"balance\",\"label\":\"balance\"," ++
+            "\"amount\":1.25,\"unit\":\"USD\"}]",
+    };
+    try expect_public_usage(probe);
+    probe.body = "{\"data\":{\"available_balance\":\"unknown\"}}";
+    probe.windows = USAGE_EMPTY;
+    try expect_public_usage(probe);
+}
+
 const LIST = [_]agent_seam.Model{.{ .provider = "fake", .id = "m", .name = "m" }};
 
 test "runner: model/list lists the agent's models; commands/list lists the mode and undo commands and the project's skills" {

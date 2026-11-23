@@ -2,9 +2,10 @@
 
 `x-ymir/usage` is an experimental view request. Send it only if
 `initialize.result.capabilities.methods` lists it. A host opts in when its
-session starter supplies an account reader. The default host does not opt in
-until a real reader is installed. Clients that do not see the method hide the
-account usage display.
+session starter supplies an account reader. The standard host installs one for
+OpenRouter credits, DeepSeek balances, Moonshot balance, and enabled native
+providers that declare the usage API. Clients that do not see the method hide
+the account usage display.
 
 Send `{"session":"s_123"}` in `params`. The open `params.value` is not used in
 version 1. A caller cannot select the provider, credential or plugin. The
@@ -59,5 +60,5 @@ session cache keeps one selected provider, credential generation and plugin
 generation, with one refresh in flight. Reads have a two-second deadline and
 a successful read is fresh for 30 seconds. Failures delay retries by at least
 one second, with exponential backoff and a five-minute cap that also applies
-to Retry-After. A canceled read does not publish a result or set backoff. A
+to a Retry-After delay in seconds. A canceled read does not publish a result or set backoff. A
 source change or disable drops old data and invalidates an in-flight result.

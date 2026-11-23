@@ -34,7 +34,7 @@ pub const ReadResult = union(enum) {
 
 /// Trusted host seam. The resolver returns null for a disabled or unauthorized source.
 /// Provider IDs must be unique in this reader. Generations change with credentials and plugins.
-/// Neither callback retains scope or buffer slices. No HTTP reader is installed in this slice.
+/// Neither callback retains scope or buffer slices.
 pub const Reader = struct {
     context: *anyopaque,
     vtable: *const VTable,

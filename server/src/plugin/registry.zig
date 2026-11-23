@@ -272,6 +272,7 @@ fn copy(arena: Allocator, descriptor: Descriptor) Allocator.Error!Descriptor {
             out.id = try arena.dupe(u8, provider.id);
             out.base = try arena.dupe(u8, provider.base);
             out.key_env = try arena.dupe(u8, provider.key_env);
+            if (provider.usage_origin) |origin| out.usage_origin = try arena.dupe(u8, origin);
             out.description = try arena.dupe(u8, provider.description);
             const models = try arena.alloc(descriptor_module.Model, provider.models.len);
             for (provider.models, models) |model, *slot| slot.* = .{

@@ -162,7 +162,7 @@ pub const Lookups = struct {
         flight: u32 = 0,
         /// Set by the lookup task when it is done, or by the caller's abort flag.
         wake: std.Io.Event = .unset,
-        result: LookupError!Addresses = error.Canceled,
+        result: ResolveFailure!Addresses = error.Canceled,
     };
 
     const Resolved = union(enum) {
@@ -180,6 +180,7 @@ pub const Lookups = struct {
         host: []const u8,
         port: u16,
         abort: *Abort,
+        mode: ConnectMode,
     ) error{Canceled}!Resolved {
         assert(host.len <= HostName.max_len);
         lookups.mutex.lockUncancelable(io);
@@ -216,10 +217,15 @@ pub const Lookups = struct {
         lookups.mutex.unlock(io);
 
         if (start) {
-            detached.concurrent(io, lookup_task, .{ lookups, io, flight_index.? }) catch {
-                // No task can start: the lookup runs here, where a cancel waits for it.
-                lookup_task(lookups, io, flight_index.?);
-            };
+            detached.concurrent(io, lookup_task, .{ lookups, io, flight_index.? }) catch
+                switch (mode) {
+                    .allow_inline => lookup_task(lookups, io, flight_index.?),
+                    .require_task => lookups.finish_lookup(
+                        io,
+                        flight_index.?,
+                        error.ConcurrencyUnavailable,
+                    ),
+                };
         }
         abort.attach_wake(io, &waiter.wake);
         const waited = waiter.wake.wait(io);
@@ -249,6 +255,15 @@ pub const Lookups = struct {
             flight.port,
             &addresses,
         )) addresses else |err| err;
+        lookups.finish_lookup(io, index, result);
+    }
+
+    fn finish_lookup(
+        lookups: *Lookups,
+        io: std.Io,
+        index: u32,
+        result: ResolveFailure!Addresses,
+    ) void {
         lookups.mutex.lockUncancelable(io);
         defer lookups.mutex.unlock(io);
         for (&lookups.waiters) |*waiter| {
@@ -257,7 +272,7 @@ pub const Lookups = struct {
             waiter.done = true;
             waiter.wake.set(io);
         }
-        flight.* = .{};
+        lookups.flights[index] = .{};
     }
 };
 
@@ -1009,7 +1024,8 @@ const Target = struct {
 };
 
 /// Why a lookup failed: the resolver, or no free slot for the lookup.
-const ResolveFailure = LookupError || error{TooManyLookups};
+const ResolveFailure = LookupError || error{ TooManyLookups, ConcurrencyUnavailable };
+const ConnectMode = enum { allow_inline, require_task };
 
 /// Why a connect failed: the lookup, the connect or the connect timeout.
 pub const ConnectFailure = ResolveFailure || std.http.Client.RequestError || error{Timeout};
@@ -1043,6 +1059,20 @@ pub fn connect(
     return connect_timed(client, detached, lookups, url, abort, timeout_ms, &times);
 }
 
+/// Never fall back to inline DNS or TLS if a worker cannot start. The caller must arm
+/// an abort deadline before this call; the task can complete after the caller leaves.
+pub fn connect_bounded(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    url: []const u8,
+    abort: *Abort,
+    timeout_ms: u32,
+) Error!Connected {
+    var times: ConnectTimes = .{};
+    return connect_with(client, detached, lookups, url, abort, timeout_ms, &times, .require_task);
+}
+
 /// `connect`, and what it did in `times`.
 pub fn connect_timed(
     client: *std.http.Client,
@@ -1052,6 +1082,19 @@ pub fn connect_timed(
     abort: *Abort,
     timeout_ms: u32,
     times: *ConnectTimes,
+) Error!Connected {
+    return connect_with(client, detached, lookups, url, abort, timeout_ms, times, .allow_inline);
+}
+
+fn connect_with(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    url: []const u8,
+    abort: *Abort,
+    timeout_ms: u32,
+    times: *ConnectTimes,
+    mode: ConnectMode,
 ) Error!Connected {
     const io = client.io;
     assert(url.len <= adapter.URL_BYTES_MAX);
@@ -1071,7 +1114,7 @@ pub fn connect_timed(
     }
     if (target.by_name) {
         const lookup_start = std.Io.Timestamp.now(io, .awake);
-        const resolved = try lookups.resolve(io, detached, target.host(), target.port, abort);
+        const resolved = try lookups.resolve(io, detached, target.host(), target.port, abort, mode);
         times.lookup_ns = elapsed(io, lookup_start);
         switch (resolved) {
             .addresses => |found| addresses = found,
@@ -1095,8 +1138,11 @@ pub fn connect_timed(
     };
     @memcpy(job.url_buffer[0..url.len], url);
     detached.concurrent(io, connect_task, .{job}) catch {
-        // No task can start: connect on this thread, where a cancel waits for the connect.
         defer client.allocator.destroy(job);
+        switch (mode) {
+            .require_task => return .{ .failed = error.ConcurrencyUnavailable },
+            .allow_inline => {},
+        }
         return connected(client, abort, connect_attempt(job), false);
     };
     abort.attach_wake(io, &job.wake);
