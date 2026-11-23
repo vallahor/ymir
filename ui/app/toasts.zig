@@ -241,9 +241,13 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                 }
             }
         }
+        // The close's own box holds its tooltip, as the reference's "Dismiss".
+        const close = try ymui.row_begin(ctx, @src(), .{ .height = .grow });
         if (try ymui.toast_card.button(ctx, @src(), .close, "toast_x")) {
             removed = at;
         }
+        ymui.row_end(ctx);
+        try ymui.tooltip(ctx, close, "Dismiss", .above);
         ymui.box_end(ctx);
     }
     ymui.layer_end(ctx);
