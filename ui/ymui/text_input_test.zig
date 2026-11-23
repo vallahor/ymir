@@ -343,3 +343,72 @@ test "ymui text keys: a token goes whole, and the caret does not stop in it" {
     try harness.key(.delete, 0, .{});
     try harness.expect_marked("x |");
 }
+
+test "ymui field: two densities preserve the inset, frame, placeholder and IME anchor" {
+    const Screen = struct {
+        focused: bool,
+        buffer: *text_input.TextBuffer,
+
+        pub fn run(screen: @This(), ctx: *Context) Error!void {
+            _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
+                .tag = "field",
+                .placeholder = "Hint",
+                .focus = screen.focused,
+                .role = .small,
+            });
+        }
+    };
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        const metrics = @import("metrics.zig").Metrics.pixels(.{ .width = 300, .height = 120 }, 1);
+        var t: Testing = .init(gpa, metrics.with_density(density));
+        defer t.deinit();
+        var bytes: [16]u8 = undefined;
+        var buffer: text_input.TextBuffer = .init(&bytes);
+        var screen: Screen = .{ .buffer = &buffer, .focused = false };
+        _ = try renderer.run_frame(ctx, &t, screen);
+        try t.move_to(ctx, "field");
+        const rest = try renderer.run_frame(ctx, &t, screen);
+        const theme = &ctx.options.theme;
+        const box = ctx.box_of(ctx.find_tag("field").?).?;
+        var fill_count: u32 = 0;
+        var edge_count: u32 = 0;
+        var label_count: u32 = 0;
+        for (rest.commands) |cmd| switch (cmd.kind) {
+            .rectangle => |rect| {
+                try testing.expectEqual(theme.rgba(.input), rect.color);
+                try testing.expectEqual(4, rect.radius * density);
+                fill_count += 1;
+            },
+            .border => |edge| {
+                try testing.expectEqual(theme.rgba(.border), edge.color);
+                try testing.expectEqual(@import("metrics.zig").BorderKind.hairline, rest.user_data(&cmd).?.border);
+                edge_count += 1;
+            },
+            .text => |ink| {
+                try testing.expectEqualStrings("Hint", rest.bytes(ink.text));
+                try testing.expectEqual(theme.rgba(.faint_text), ink.color);
+                try testing.expectEqual(6, (cmd.box.x - box.x) * density);
+                try testing.expectEqual(6, (cmd.box.y - box.y) * density);
+                label_count += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(1, fill_count);
+        try testing.expectEqual(1, edge_count);
+        try testing.expectEqual(1, label_count);
+        screen.focused = true;
+        const active = try renderer.run_frame(ctx, &t, screen);
+        const caret = active.extras.caret.?;
+        try testing.expectEqual(@import("metrics.zig").TextRole.small, caret.role);
+        try testing.expectEqual(t.measure_text(.small, " ").height, caret.box.height);
+        var ring_count: u32 = 0;
+        for (active.commands) |cmd| if (cmd.kind == .border) {
+            try testing.expectEqual(theme.rgba(.focus), cmd.kind.border.color);
+            try testing.expectEqual(2, cmd.kind.border.width.top);
+            ring_count += 1;
+        };
+        try testing.expectEqual(1, ring_count);
+    }
+}
