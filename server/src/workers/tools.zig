@@ -38,6 +38,8 @@ counter: u64 = 0,
 ring: ?*const fn (who: []const u8) void = null,
 /// The text of the last refusal, in the arena of that call.
 last_refusal: []const u8 = "",
+skills: ?*@import("../runner/skill_session.zig") = null,
+workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 
@@ -51,6 +53,7 @@ const START_FIELDS = [_][]const u8{
     "of",
     "policy",
     "model",
+    "effort",
     "worktree",
     "group",
     "scout",
@@ -167,6 +170,7 @@ fn schema_of(comptime T: type) []const u8 {
 
 /// The schema of one field type; an optional `std.json.Value` takes any JSON.
 fn value_schema(comptime T: type) []const u8 {
+    if (T == std.json.Value) return "{\"type\":\"string\"}";
     return switch (@typeInfo(T)) {
         .bool => "{\"type\":\"boolean\"}",
         .int => "{\"type\":\"integer\"}",
@@ -457,6 +461,7 @@ const StartArgs = struct {
     of: []const u8 = "",
     policy: ?std.json.Value = null,
     model: []const u8 = "",
+    effort: std.json.Value = .{ .number_string = "" },
     worktree: bool = false,
     group: []const u8 = "",
     scout: ?std.json.Value = null,
@@ -474,7 +479,44 @@ fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     return run_module.new_id(buffer, hasher.final());
 }
 
+pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, high or xhigh";
+const Thinking = @import("../agent/thinking.zig").Level;
+const RouteThinking = enum(u8) { unset = 255, _ };
+
+/// The client sends a JSON object of routes. All routes have the same thinking setting.
+pub fn workers_routes(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    routes: []const u8,
+) Allocator.Error!void {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, routes, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return;
+    };
+    if (parsed != .object) return;
+    const selected: RouteThinking = for (parsed.object.values()) |route| {
+        if (route != .object) continue;
+        const value = route.object.get("thinking") orelse continue;
+        if (value != .string) continue;
+        if (Thinking.parse(value.string)) |level| break @fromBackingInt(@backingInt(level));
+    } else .unset;
+    coordinator.workers_thinking.store(selected, .release);
+}
+
+fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
+    switch (value) {
+        .number_string => |number| if (number.len == 0) return null,
+        .string => |text| if (Thinking.parse(text)) |level| return level,
+        .null, .bool, .integer, .float, .array, .object => {},
+    }
+    return error.BadEffort;
+}
+
 fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
+    const explicit = start_effort(args.effort) catch return .{
+        .text = EFFORT_ERROR,
+        .failed = true,
+    };
     try coordinator.may_start(arena);
     if (std.mem.trim(
         u8,
@@ -495,6 +537,9 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
     const chain = try chain_policy(arena, coordinator.caller.policy, policy_text);
     var buffer: [19]u8 = undefined;
     const id = coordinator.new_id(&buffer);
+    const route = coordinator.workers_thinking.load(.acquire);
+    const thinking = explicit orelse if (route == .unset) null else @as(Thinking, @fromBackingInt(@backingInt(route)));
+    const inherited = if (coordinator.skills) |skills| try skills.inherited(arena) else "";
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
@@ -503,6 +548,12 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         .task = args.task,
         .lessons = args.lessons,
         .model = args.model,
+        .thinking = @import("run.zig").Thinking.from(thinking),
+        .thinking_from = if (explicit != null) .worker_start else if (thinking != null)
+            .workers
+        else
+            .unset,
+        .skills = inherited,
         .policy = chain,
         .worktree = args.worktree,
         .group = args.group,

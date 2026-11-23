@@ -46,6 +46,7 @@ const checks_config = @import("../codemode/checks_config.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const prompt = @import("../agent/prompt.zig");
+const SkillSession = @import("skill_session.zig");
 
 const Tools = tools_module.Tools;
 const Catalog = catalog_module.Catalog;
@@ -86,6 +87,7 @@ pub const Inputs = struct {
     /// The coordination tools (start{}, msg, wait and the others), put on top of the catalog
     /// that codemode calls; it outlives the catalog. Null: none.
     coordination: ?*Coordination = null,
+    skills: ?*SkillSession = null,
     /// What a codemode call runs while its arguments stream (setting `codemode_stream`).
     stream_mode: Stream.Mode = .on,
     /// The policy of the pre-run check and of the stream's layer probe; null: neither.
@@ -213,6 +215,7 @@ pub const SessionCatalog = struct {
             inputs.plugins,
         );
         errdefer session.plugin_catalog.deinit();
+        try session.plugin_catalog.set_skills(inputs.skills);
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination|
@@ -795,6 +798,7 @@ const PluginCatalog = struct {
     /// The count of MCP tools at the end of `inner`'s list.
     mcp_count: u32,
     host: ?*Host,
+    skills: ?*SkillSession = null,
     /// The inner harness tools, the plugin tools of `generation`, then the inner MCP tools.
     tools: []const Tool = &.{},
     /// Holds `tools` and the plugin tool names.
@@ -824,6 +828,11 @@ const PluginCatalog = struct {
         return out;
     }
 
+    fn set_skills(plugin_catalog: *PluginCatalog, skills: ?*SkillSession) Allocator.Error!void {
+        plugin_catalog.skills = skills;
+        if (skills != null) plugin_catalog.tools = try plugin_catalog.make_tools(&.{});
+    }
+
     fn deinit(plugin_catalog: *PluginCatalog) void {
         for (&plugin_catalog.slots) |*slot| slot.memory.deinit();
         plugin_catalog.memory.deinit();
@@ -836,26 +845,37 @@ const PluginCatalog = struct {
 
     fn list(context: *anyopaque) []const Tool {
         const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
-        const host = plugin_catalog.host orelse return plugin_catalog.inner.list();
+        const host = plugin_catalog.host orelse return if (plugin_catalog.skills != null)
+            plugin_catalog.tools
+        else
+            plugin_catalog.inner.list();
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
         if (plugin_catalog.generation == host.registry.generation) return plugin_catalog.tools;
         // Out of memory keeps the old list: a call to a tool gone since is refused by name.
-        plugin_catalog.tools = make_tools(plugin_catalog, host) catch return plugin_catalog.tools;
+        plugin_catalog.tools = plugin_catalog.make_tools(host.tool_entries()) catch
+            return plugin_catalog.tools;
         plugin_catalog.generation = host.registry.generation;
         return plugin_catalog.tools;
     }
 
-    fn make_tools(plugin_catalog: *PluginCatalog, host: *Host) Allocator.Error![]const Tool {
+    fn make_tools(
+        plugin_catalog: *PluginCatalog,
+        entries: []const Registry.Entry,
+    ) Allocator.Error![]const Tool {
         var next: std.heap.ArenaAllocator = .init(plugin_catalog.gpa);
         errdefer next.deinit();
         const arena = next.allocator();
         const inner_tools = plugin_catalog.inner.list();
         assert(plugin_catalog.mcp_count <= inner_tools.len);
         const mcp_at = inner_tools.len - plugin_catalog.mcp_count;
-        const entries = host.tool_entries();
-        var out: std.ArrayList(Tool) = try .initCapacity(arena, inner_tools.len + entries.len);
+        const skill_count: usize = if (plugin_catalog.skills != null) 1 else 0;
+        var out: std.ArrayList(Tool) = try .initCapacity(
+            arena,
+            inner_tools.len + entries.len + skill_count,
+        );
         out.appendSliceAssumeCapacity(inner_tools[0..mcp_at]);
+        if (skill_count != 0) out.appendAssumeCapacity(SkillSession.TOOL);
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;
             const tool = entry.descriptor.tool;
@@ -885,13 +905,12 @@ const PluginCatalog = struct {
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const plugin_catalog: *PluginCatalog = @ptrCast(@alignCast(context));
-        const host = plugin_catalog.host orelse return plugin_catalog.inner.start(
-            name,
-            args_json,
-            structured,
-            stop,
-        );
-        if (Registry.split_tool_name(name) == null) {
+        const skills = if (std.mem.eql(u8, name, SkillSession.TOOL.name))
+            plugin_catalog.skills
+        else
+            null;
+        const host = if (Registry.split_tool_name(name) != null) plugin_catalog.host else null;
+        if (skills == null and host == null) {
             const id = try plugin_catalog.inner.start(name, args_json, structured, stop);
             assert(@backingInt(id) & PLUGIN_BIT == 0);
             return id;
@@ -899,8 +918,13 @@ const PluginCatalog = struct {
         for (&plugin_catalog.slots, 0..) |*slot, index| {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
-            const outcome = try host.call_tool(slot.memory.allocator(), name, args_json);
-            slot.result = .{ .text = outcome.text, .failed = outcome.is_error };
+            const arena = slot.memory.allocator();
+            if (skills) |skill_session| {
+                slot.result = try skill_session.call(arena, args_json);
+            } else {
+                const outcome = try host.?.call_tool(arena, name, args_json);
+                slot.result = .{ .text = outcome.text, .failed = outcome.is_error };
+            }
             slot.used = true;
             return @fromBackingInt(PLUGIN_BIT | @as(u32, @intCast(index)));
         }
@@ -1263,6 +1287,58 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     }
     // The inner catalog got only its own call.
     try testing.expectEqual(@as(u32, 1), echo.count);
+}
+
+test "session catalog: skill runs in codemode but is not a provider tool" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var echo: EchoCatalog = .{ .arena = .init(gpa) };
+    defer echo.arena.deinit();
+    var skills: SkillSession = .init(gpa, testing.io, &.{.{
+        .info = .{
+            .name = "notes",
+            .description = "Read notes",
+            .path = "notes/SKILL.md",
+            .on = true,
+        },
+        .hidden = false,
+        .sub = false,
+    }});
+    defer skills.deinit();
+    var plugins: PluginCatalog = .init(gpa, echo.catalog(), EchoCatalog.TOOLS.len, null);
+    defer plugins.deinit();
+    try plugins.set_skills(&skills);
+    var codemode: AgentTool = .{ .gpa = gpa, .io = testing.io, .catalog = plugins.catalog() };
+    defer codemode.deinit();
+    var inner: mcp.tools.Set = .{
+        .inner = Tools.none,
+        .schemas = &.{},
+        .entries = &.{},
+        .refused = &.{},
+    };
+    var agent_tools: AgentTools = try .init(gpa, &inner, &codemode, null);
+    defer agent_tools.deinit(gpa);
+    try testing.expectEqualStrings("codemode ", try schema_names(
+        arena,
+        agent_tools.tools().schemas(),
+    ));
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"code\":\"return tools.skill{select='notes'}\"}";
+    const result = agent_tools.tools().run(
+        arena,
+        .{ .id = "skill-select", .name = AgentTool.NAME, .args_json = args },
+        &stop,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "Selected the notes skill for the user's request; this does not load its text.",
+    ) != null);
+    try testing.expectEqualStrings("notes", try skills.inherited(arena));
+    try testing.expectEqual(@as(u32, 0), echo.count);
 }
 
 test "session catalog: the plugin tool list follows a reload" {

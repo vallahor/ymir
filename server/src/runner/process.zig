@@ -29,6 +29,8 @@ const ClaudeLogin = @import("claude_login.zig");
 const chatgpt_models = @import("chatgpt_models.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
+const SkillSession = @import("skill_session.zig");
+const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
@@ -768,6 +770,21 @@ pub fn run(
             .program = program_folder,
         },
     });
+    const installed_skills = try skill_catalog.discover(
+        arena,
+        io,
+        if (workspace_trust.trusted) launch else "",
+        folders.home,
+    );
+    var skills: SkillSession = .init(gpa, io, installed_skills);
+    defer skills.deinit();
+    if (coordinated) {
+        coordination.coordinator.skills = &skills;
+        try coordination.coordinator.workers_routes(
+            arena,
+            init.environ_map.get("YMIR_WORKERS") orelse "",
+        );
+    }
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
     var session_catalog: SessionCatalog = undefined;
@@ -790,6 +807,7 @@ pub fn run(
         .session = session_id,
         .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
+        .skills = &skills,
         .stream_mode = try settings_layers.codemode_stream(
             arena,
             &loaded.stack,
@@ -905,12 +923,15 @@ pub fn run(
     chatgpt_signin.login = &chatgpt;
     // The Claude subscription reads Claude Code's login and asks Claude Code to renew it.
     var claude_login: ClaudeLogin = .init(gpa, io, init.environ_map);
+    const run_thinking = if (worker_run) |row| row.thinking.level_of() else null;
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
         .session = session_id,
+        .skills = &skills,
         .parts = .{
             .cwd = launch,
+            .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
                 system_clock.clock().wall_ms(),
@@ -929,7 +950,11 @@ pub fn run(
         .effort_escalate = try settings_layers.effort_escalate(arena, &loaded.stack),
         .transport = .{ .call_body = bench_files.call_body, .http_log = bench_files.http_log },
         .run_stats = bench_files.run_stats,
-        .thinking = try settings_layers.thinking_level(arena, &loaded.stack),
+        .thinking = try settings_layers.thinking_level_with_parent(
+            arena,
+            &loaded.stack,
+            run_thinking,
+        ),
         .outcome = outcome,
     });
     defer models.deinit();
@@ -1000,6 +1025,7 @@ pub fn run(
     var policy_feed: PolicyFeed = .{
         .gate = &gate,
         .models = &models,
+        .run_thinking = run_thinking,
         .section_on = section_on,
         .grammars = &session_catalog.store,
         .catalog = &session_catalog,
@@ -1018,6 +1044,8 @@ pub fn run(
         .user_checks = user_checks,
         .root = root,
         .launch = launch,
+        .home = folders.home,
+        .skills = &skills,
         .models = &models,
         .harness = &session_tools.harness,
         .codemode = &session_catalog.codemode,
@@ -1128,7 +1156,15 @@ pub fn run(
         };
     }
     var message_log: MessageLog = .{ .db = runner.writer.db };
-    models.set_log(message_log.log());
+    const log = message_log.log();
+    try skills.restore(log);
+    if (worker_run) |row| {
+        try skills.inherit(arena, row.skills);
+        _ = try skills.flush(arena, log, system_clock.clock().wall_ms());
+    }
+    runner.skills = &skills;
+    if (coordinated) runner.coordinator = &coordination.coordinator;
+    models.set_log(log);
     runner.keys = &keys;
     runner.signin = &chatgpt_signin;
     try runner.write_ready();
@@ -1680,6 +1716,8 @@ const TrustFeed = struct {
     user_checks: []const u8,
     root: []const u8,
     launch: []const u8,
+    home: []const u8,
+    skills: *SkillSession,
     models: *Models,
     harness: *Harness,
     codemode: *AgentTool,
@@ -1707,11 +1745,18 @@ const TrustFeed = struct {
         var checks = feed.harness.checks;
         checks.files = loads.checks_files;
         checks = try checks.reread(feed.arena);
+        const entries = skill_catalog.discover(feed.arena, feed.io, feed.launch, feed.home) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CatalogFull => return error.OutOfMemory,
+        };
+        const catalog = try skill_catalog.prompt(feed.arena, entries);
         errdefer comptime unreachable;
+        feed.skills.set_entries(entries);
         feed.harness.checks = checks;
         feed.codemode.checks = checks;
         var parts = feed.models.base.parts;
         parts.instructions = loads.instructions;
+        parts.skills = catalog;
         parts.untrusted_root = loads.untrusted_root;
         feed.models.set_parts(parts);
         feed.codemode.notes = loads.notes;
@@ -1728,6 +1773,7 @@ const PolicyFeed = struct {
     gate: *PolicyGate,
     models: *Models,
     section_on: bool,
+    run_thinking: ?Native.thinking_module.Level = null,
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
     claude: ?*claude_module.ClaudeAgent = null,
     /// The grammar store: it gets the new `auto_download`.
@@ -1753,7 +1799,11 @@ const PolicyFeed = struct {
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
-        const thinking = try settings_layers.thinking_level(scratch.allocator(), stack);
+        const thinking = try settings_layers.thinking_level_with_parent(
+            scratch.allocator(),
+            stack,
+            feed.run_thinking,
+        );
         const fold_at = try settings_layers.context_at(scratch.allocator(), stack);
         const fold_keep = try settings_layers.context_keep(scratch.allocator(), stack);
         const attribution = try settings_layers.claude_attribution(scratch.allocator(), stack);
@@ -5778,12 +5828,16 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     defer claude.deinit();
     claude.tree_trusted = false;
 
+    var skills: SkillSession = .init(gpa, io, &.{});
+    defer skills.deinit();
     var feed: TrustFeed = .{
         .arena = arena,
         .io = io,
         .user_checks = user_checks,
         .root = root,
         .launch = root,
+        .home = "",
+        .skills = &skills,
         .models = &models,
         .harness = &harness,
         .codemode = &codemode,

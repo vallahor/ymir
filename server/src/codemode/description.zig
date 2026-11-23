@@ -45,7 +45,12 @@ const HEAD_FAILURES =
     \\Discover and edit:
     \\  File calls: tools.read{path, offset?, limit?, symbol?, outline?}; tools.edit{path, oldText, newText}; tools.write{path, content}. oldText must match once; include enough exact surrounding context. edits={{oldText,newText},...} validates ordered edits before writing that file.
     \\  Exploration: place not known yet (a concept, a keyword, a name with many uses): one tools.scout call returns the hits and the code they are in. A known path, symbol or line goes to read. Evidence already shown (a brief, an earlier scout) comes first: explore only gaps or changed files.
-    \\  Scout: text(tools.scout{path="src",queries={{id="h",op="occurrences",pattern="retry"},{id="b",op="body",from="h"},{id="d",op="definition",symbol="send"}},view="full"}) -- 1-8 queries; from= uses an earlier query's hits; ops: orient files symbols body occurrences references definition; literal pattern. Cite its rows (path:line); do not reread. By id: scout{recall="s3-ab"} reprints; start scout={{clone="s3-ab"}} hands it on.
+++ "\n  Scout: text(tools.scout{path=\"src\",queries={{id=\"h\",op=\"occurrences\"," ++
+    "pattern=\"retry\"},{id=\"b\",op=\"body\",from=\"h\"},{id=\"d\",op=\"definition\"," ++
+    "symbol=\"send\"}},view=\"full\"}) -- 1-8 queries; from= uses an earlier query's hits; " ++
+    "ops: orient files symbols body occurrences references definition; literal pattern. " ++
+    "Cite its rows (path:line); do not reread. By id: tools.scout{recall=\"s3-ab\"} reprints; " ++
+    "start scout={{clone=\"s3-ab\"}} hands it on.\n" ++
     \\
 ;
 /// Only when an LSP server covers a project file type.
@@ -83,7 +88,7 @@ const HEAD_SEARCH =
     \\  Bulk -> review preview paths/counts; use expect=N justified by scope, not copied from total, instead of dry=true. Claims files; mismatch stops before writes.
     \\
     \\Lua:
-    \\  Strings: regex, backslashes and multi-line text go in long brackets, as in [=[a\.b]=]; text containing ]=] needs [==[...]==]. re.find/match/gmatch/gsub take regex (RE2-like: \d \w \b (?:...); no lookaround or backreferences); string.* take Lua patterns (%d %w %s); fmt is string.format. No io, os, require or setmetatable. Also string.lines(s), json.encode, store(key,value), load(key).
+    \\  Strings: regex, backslashes and multi-line text go in long brackets, as in [=[a\.b]=]; text containing ]=] needs [==[...]==]. re.find/match/gmatch/gsub take regex (RE2-like: \d \w \b (?:...); no lookaround or backreferences); string.* take Lua patterns (%d %w %s); fmt is string.format. No io, os or require. Also string.lines(s), json.encode, store(key,value), load(key).
     \\  Lua, not JS/Python/Go: not x, a ~= b, if c then ... elseif d then ... end, for _,v in ipairs(t) do ... end, for l in string.lines(s) do (one value per line), x = x + 1 (no +=), #t is a length, .. joins text (tostring(v) for a boolean or nil), nil (no null), no continue (goto next ... ::next::), local a, b = f(). A field of a result goes inside the call: text(f(x).text), never text(f(x)).text.
     \\Helpers ("-> a, b": several values, not a table): pick, read_lines, around, outline, region, refs, where, check, claim, git, git_data, search, stacks, replace_all, tail, wait_for, procs; me(), parent(), children(), siblings(); db (read-only SELECT: project, session, planner, a run id), transcript{id}.
 ;
@@ -106,7 +111,7 @@ pub const DELEGATE =
 ;
 pub const TAIL =
     \\
-    \\Coordination (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. start{task,step?,of?,scout|scout_skip} -> {run,text}.
+    \\Coordination (implicit run, plan, step, parent; a refusal names the fix): plan{title,steps={{title,accept?,needs?,task?,scout_skip?}}} creates and starts the tasks; plan{step=N,state=?,brief=?} changes a step; plan{} shows. start{task,name?,step?,of?,effort?,scout|scout_skip} -> {run,text}; name is required without a step.
     \\done{status=pass|issues|blocked,summary,checks={{cmd,exit}|{n,pass}}}: your own work ends (never closes a step).
     \\close{step,checks="claimed"|{{n=1,pass=true},...}}: the owner closes a step (a check per criterion). review{verdict=approve|changes,text,step?}. Another plan: plan=ID.
     \\msg{to?=parent,text,call?,reply?,urgent?} (to an ended own child: resumes it). worker{id,cancel?|model?|brief?}. wait{ids?|mail=true}.
@@ -114,7 +119,7 @@ pub const TAIL =
 ;
 /// The end of the `Helpers (` line for a worker that must file a report.
 pub const REPORT_HELPER = " Last: " ++
-    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked,red_green} " ++
+    "done{status=\"pass\"|\"issues\"|\"blocked\",summary,checks,issues,not_checked} " ++
     "files your result (a run that changed no files needs no checks).";
 
 /// The head of the project's own lines (`.ymir/notes.json`, key `codemode`).

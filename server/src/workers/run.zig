@@ -454,6 +454,81 @@ pub const Security = enum {
     }
 };
 
+/// The row writes a blank string if the parent did not supply a value.
+pub const ThinkingSource = enum {
+    unset,
+    worker_start,
+    workers,
+
+    pub fn jsonStringify(value: ThinkingSource, writer: *std.json.Stringify) JsonWriteError!void {
+        try writer.write(if (value == .unset) "" else @tagName(value));
+    }
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: *std.json.Scanner,
+        options: std.json.ParseOptions,
+    ) JsonReadError!ThinkingSource {
+        return read_setting(ThinkingSource, arena, source, options);
+    }
+};
+
+const JsonWriteError = std.json.Stringify.Error;
+const JsonReadError = std.json.ParseError(std.json.Scanner);
+
+fn read_setting(
+    comptime T: type,
+    arena: std.mem.Allocator,
+    source: *std.json.Scanner,
+    options: std.json.ParseOptions,
+) JsonReadError!T {
+    const word = try std.json.innerParse([]const u8, arena, source, options);
+    if (word.len == 0) return .unset;
+    const value = std.meta.stringToEnum(T, word) orelse return error.InvalidEnumTag;
+    if (value == .unset) return error.InvalidEnumTag;
+    return value;
+}
+
+const ThinkingLevel = @import("../agent/thinking.zig").Level;
+pub const Thinking = enum(u8) {
+    adaptive,
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+    unset,
+
+    pub fn from(level: ?ThinkingLevel) Thinking {
+        return if (level) |set| @fromBackingInt(@backingInt(set)) else .unset;
+    }
+
+    pub fn level_of(thinking: Thinking) ?ThinkingLevel {
+        return if (thinking == .unset) null else @fromBackingInt(@backingInt(thinking));
+    }
+
+    pub fn jsonStringify(value: Thinking, writer: *std.json.Stringify) JsonWriteError!void {
+        try writer.write(if (value == .unset) "" else @tagName(value));
+    }
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: *std.json.Scanner,
+        options: std.json.ParseOptions,
+    ) JsonReadError!Thinking {
+        return read_setting(Thinking, arena, source, options);
+    }
+
+    comptime {
+        for (std.enums.values(ThinkingLevel)) |level| {
+            assert(@backingInt(level) == @backingInt(std.meta.stringToEnum(
+                Thinking,
+                @tagName(level),
+            ).?));
+        }
+    }
+};
+
 /// A run row. String fields are owned by the allocator given to `deinit`, `set` and `clone`.
 pub const Run = struct {
     id: []const u8 = "",
@@ -466,6 +541,10 @@ pub const Run = struct {
     lessons: []const u8 = "",
     agent: Agent = .worker,
     model: []const u8 = "",
+    thinking: Thinking = .unset,
+    thinking_from: ThinkingSource = .unset,
+    /// Selected catalog names, separated by newlines. These do not load text.
+    skills: []const u8 = "",
     /// The worker-chain policy layer (JSON policy text); empty: none. A child gets its
     /// parent's chain and its own: the chain only narrows.
     policy: []const u8 = "",
@@ -688,6 +767,8 @@ test "workers run: the row round trips with enum names, an unknown name is refus
     defer run.deinit(gpa);
     const data = try run.encode(gpa);
     defer gpa.free(data);
+    try testing.expect(std.mem.find(u8, data, "\"thinking\":\"\"") != null);
+    try testing.expect(std.mem.find(u8, data, "\"thinking_from\":\"\"") != null);
     try testing.expect(std.mem.find(u8, data, "\"state\":\"sleeping\"") != null);
     try testing.expect(std.mem.find(u8, data, "\"wait_kind\":\"reply\"") != null);
     // The retries are an object keyed by the cause name, the form the app decodes.

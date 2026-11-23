@@ -15,7 +15,7 @@ db: sqlite.Db,
 has_rows_table: bool = false,
 
 pub fn log(message_log: *MessageLog) transcript.Log {
-    return .{ .context = message_log, .append_fn = append, .newest_fn = newest };
+    return .{ .context = message_log, .append_fn = append, .newest_fn = newest, .skills_fn = skill_rows };
 }
 
 fn from(context: ?*anyopaque) *MessageLog {
@@ -54,16 +54,33 @@ fn insert(
     return statement.column_int(0);
 }
 
+const SKILL_FILTER =
+    \\CASE WHEN json_valid(data) THEN
+    \\  coalesce(json_extract(data, '$.role') = 'custom' AND
+    \\    json_extract(data, '$.customType') IN ('ymir-skill', 'ymir-skill-off',
+    \\      'ymir-skill-select', 'ymir-skill-deselect', 'ymir-skill-drop'), 0)
+    \\ELSE 0 END
+;
+
+fn skill_rows(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
+    const SkillSession = @import("skill_session.zig");
+    try rows(context, visit, "SELECT n, data FROM agent_message WHERE " ++
+        SKILL_FILTER ++ " ORDER BY n", SkillSession.EVENTS_MAX);
+}
+
 fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
+    try rows(context, visit, "SELECT n, data FROM agent_message WHERE NOT " ++
+        SKILL_FILTER ++ " ORDER BY n DESC", transcript.ROWS_MAX);
+}
+
+fn rows(context: ?*anyopaque, visit: transcript.Visit, sql: [:0]const u8, limit: u32) error{LogFailed}!void {
     const db = from(context).db;
     if (!(has_table(db) catch return error.LogFailed)) return;
-    var statement = db.prepare(
-        "SELECT n, data FROM agent_message ORDER BY n DESC",
-    ) catch return error.LogFailed;
+    var statement = db.prepare(sql) catch return error.LogFailed;
     defer statement.finalize();
     // The loader stops at its own row limit; this bound only ends the loop.
     var pass: u32 = 0;
-    while (pass <= transcript.ROWS_MAX) : (pass += 1) {
+    while (pass <= limit) : (pass += 1) {
         const row = statement.step() catch return error.LogFailed;
         if (!row) return;
         if (!visit.row(statement.column_int(0), statement.column_text(1))) return;

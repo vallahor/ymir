@@ -432,6 +432,8 @@ const ForwardArgs = union(enum) {
         scout_skip: []const u8,
         name: []const u8,
         model: []const u8,
+        effort: ?std.json.Value,
+        policy: ?std.json.Value,
         worktree: bool,
         lessons: []const u8,
     },
@@ -457,6 +459,9 @@ fn forward(
     args: ForwardArgs,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (args) {
+        .start => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{
+            .emit_null_optional_fields = false,
+        }),
         inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
     };
     return coordination.coordinator.call(arena, args.name(), json);
@@ -522,6 +527,8 @@ const StartArgs = struct {
     scout_skip: []const u8 = "",
     name: []const u8 = "",
     model: []const u8 = "",
+    effort: std.json.Value = .{ .number_string = "" },
+    policy: ?std.json.Value = null,
     worktree: bool = false,
     lessons: []const u8 = "",
 };
@@ -555,6 +562,11 @@ fn start(
         .scout_skip = args.scout_skip,
         .name = args.name,
         .model = args.model,
+        .effort = if (args.effort == .number_string and args.effort.number_string.len == 0)
+            null
+        else
+            args.effort,
+        .policy = args.policy,
         .worktree = args.worktree,
         .lessons = args.lessons,
     } });
@@ -2293,25 +2305,56 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.start{task=\"build it\", name=\"builder\", " ++
+        "return start{task=\"build it\", name=\"builder\", effort=\"max\", " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
-        .{ .stop = &stop },
+        .{ .stop = &stop, .coordination = coordination.helpers() },
     );
+    const invalid = try codemode.run(
+        gpa,
+        arena.allocator(),
+        tools_catalog,
+        "return start{task='bad',name='invalid',effort=2}",
+        .{ .stop = &stop, .coordination = coordination.helpers() },
+    );
+    try testing.expect(invalid.failed);
+    try testing.expect(std.mem.find(u8, invalid.text, Coordinator.EFFORT_ERROR) != null);
+    try coordination.coordinator.workers_routes(
+        arena.allocator(),
+        "{\"worker\":{\"thinking\":\"minimal\"}}",
+    );
+    const default = try codemode.run(
+        gpa,
+        arena.allocator(),
+        tools_catalog,
+        "return start{task='default',name='default worker'}",
+        .{ .stop = &stop, .coordination = coordination.helpers() },
+    );
+    try testing.expect(!default.failed);
     host.stop.store(true, .release);
     thread.join();
     joined = true;
     try testing.expect(!started.failed);
     try testing.expect(std.mem.find(u8, started.text, "as builder") != null);
 
-    // The row that came too late still starts its run; the builder's policy is the caller's
-    // chain narrowed by its own.
-    try testing.expectEqual(@as(usize, 2), host.scheduler.actor.entries.items.len);
-    const id = started.text["started ".len..][0..19];
-    const run = host.scheduler.actor.get(host.scheduler.actor.find(id) orelse return error.NoRun);
+    // The row that came too late still starts its run. The helper forwards effort to the host.
+    try testing.expectEqual(@as(usize, 3), host.scheduler.actor.entries.items.len);
+    const run = host.scheduler.actor.get(1);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqualStrings("sup:s_1", run.parent);
     try testing.expect(std.mem.find(u8, run.policy, "exec rm *") != null);
     try testing.expect(std.mem.find(u8, run.policy, "exec git push *") != null);
+    try testing.expectEqual(.xhigh, run.thinking);
+    try testing.expectEqual(.worker_start, run.thinking_from);
+    const late = host.scheduler.actor.get(0);
+    try testing.expectEqual(.unset, late.thinking);
+    try testing.expectEqual(.unset, late.thinking_from);
+    const default_run = host.scheduler.actor.get(2);
+    try testing.expectEqual(.low, default_run.thinking);
+    try testing.expectEqual(.workers, default_run.thinking_from);
+    var stored = try run_module.Run.decode(gpa, try run.encode(arena.allocator()));
+    defer stored.deinit(gpa);
+    try testing.expectEqual(.xhigh, stored.thinking);
+    try testing.expectEqual(.worker_start, stored.thinking_from);
 }
 
 test "runner coordination: done{} of a worker with 2 commits and one dirty file gives its git facts to the line, the run row and the end notice" {

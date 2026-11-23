@@ -372,7 +372,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         },
         .usage = "start" ++
             "{task, step?, of?, scout or scout_skip, name (required without step), model?, " ++
-            "worktree?, policy?, lessons?}",
+            "effort?, worktree?, policy?, lessons?}",
         .returns = "{run, text}",
     },
     .plan = .{
@@ -4996,10 +4996,13 @@ fn git_command(c: Call, t: TableId) LuaFailure![]const u8 {
         );
         const from = get(ev, blame.u.t, "from");
         const to = get(ev, blame.u.t, "to");
-        const lines = if (from.kind == .int) try arena.print(
-            " -L {d},{s}",
-            .{ from.u.i, if (to.kind == .int) try arena.print("{d}", .{to.u.i}) else "" },
-        ) else "";
+        const first = if (from.kind == .int) from.u.i else 1;
+        const lines = if (to.kind == .int)
+            try arena.print(" -L {d},{d}", .{ first, to.u.i })
+        else if (from.kind == .int)
+            try arena.print(" -L {d},", .{first})
+        else
+            "";
         return arena.print(
             "{s} blame{s} -- {s} | head -n 400",
             .{ g, lines, try quote(arena, value.as_str(&ev.o, path)) },
