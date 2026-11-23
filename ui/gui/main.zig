@@ -53,7 +53,7 @@ const USAGE =
     \\            [DISPLAY]
     \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions, canvas,
     \\       tables, charts, plots, themes, overlays, chat, content, structure, images,
-    \\       data, shell)
+    \\       data, shell, panels)
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
