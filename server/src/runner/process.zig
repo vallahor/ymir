@@ -5060,15 +5060,16 @@ test "runner process: first request gets receiver git; resumed request gets the 
     , .{});
     const dense_seed = try start_scout.prepare(arena, null, dense_recipe, null);
     try testing.expect(!dense_seed.failed);
-    // The task and recipe use the full 8192-byte allowance, including the frame.
-    const tight_task_bytes = 8192 - 256 - dense_seed.text.len;
-    const tight_framing = "Context check.".len + 2 * (map_head.len + map_tail.len);
-    const tight_padding = tight_task_bytes - tight_framing - map_data.len;
+    // Map bytes, recipes and the frame exhaust admission. Prose does not count.
+    const intro = "Check the context before you start.";
+    const between = "\nUse both source maps to find the next file.";
+    const tight_map_bytes = 8192 - 256 - dense_seed.text.len;
+    const tight_padding = tight_map_bytes - 2 * (map_head.len + map_tail.len) - map_data.len;
     const tight_task = try std.mem.concat(arena, u8, &.{
-        "Context check.", map_head,                   &map_data, map_tail,
-        map_head,         map_data[0..tight_padding], map_tail,
+        intro,   map_head, &map_data,                  map_tail,
+        between, map_head, map_data[0..tight_padding], map_tail,
     });
-    try testing.expectEqual(tight_task_bytes, tight_task.len);
+    try testing.expectEqual(8192, tight_task.len - intro.len - between.len + dense_seed.text.len + 256);
     // Two file pieces fill the 6144-byte context body; the third leaves the limit note.
     const fill_bytes = 6144 - ("--- large.txt\n".len + big.len + 1) - ("--- fill.txt\n".len + 1);
     const fill: [fill_bytes]u8 = @splat('y');
