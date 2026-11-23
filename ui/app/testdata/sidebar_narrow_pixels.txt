@@ -15,17 +15,20 @@ text 61,43 14x14 role=ui color=muted "◉" icon=eye
 text 95,43 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 129,43 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,72 44x82
-rectangle 10,72 44x94 color=surface radius=card
+rectangle 10,72 44x94 color=hover radius=card
 text 33,80 14x14 role=ui color=accent "△" icon=pyramid
 scissor_start 58,87 0x0
 scissor_end 0,0 0x0
+text 68,80 49x14 role=small color=accent "running"
 rectangle 14,102 36x30 color=selection radius=round tag=session_1
-text 33,110 14x14 role=ui color=focus "△" icon=pyramid
-scissor_start 58,117 0x0
+text 32,109 8x16 role=ui color=focus "●"
+scissor_start 50,117 0x0
 scissor_end 0,0 0x0
+text 60,110 28x14 role=small color=faint "idle"
 text 33,140 14x14 role=ui color=warning "△" icon=pyramid
 scissor_start 58,147 0x0
 scissor_end 0,0 0x0
+text 68,140 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0

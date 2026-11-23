@@ -21,7 +21,7 @@ text 159,43 14x14 role=ui color=muted "◉" icon=eye
 text 193,43 14x14 role=ui color=muted "⊞" icon=folder_plus
 text 227,43 14x14 role=ui color=muted "✎" icon=square_pen
 scissor_start 10,72 240x782
-rectangle 10,72 240x126 color=surface radius=card
+rectangle 10,72 240x126 color=hover radius=card
 text 25,81 14x14 role=ui color=muted "▱" icon=oct_folder
 scissor_start 50,80 162x16
 text 50,80 32x16 role=bold color=strong "ymir"
