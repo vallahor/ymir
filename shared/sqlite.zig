@@ -18,6 +18,9 @@ const c = struct {
     const OPEN_READWRITE: c_int = 0x00000002;
     const OPEN_CREATE: c_int = 0x00000004;
     const OPEN_FULLMUTEX: c_int = 0x00010000;
+    const OPEN_NOFOLLOW: c_int = 0x01000000;
+    const OPEN_URI: c_int = 0x00000040;
+    const PREPARE_NO_VTAB: c_uint = 0x04;
 
     const INTEGER = 1;
     const FLOAT = 2;
@@ -61,6 +64,21 @@ const c = struct {
         statement: *?*sqlite3_stmt,
         tail: ?*?[*]const u8,
     ) c_int;
+    extern fn sqlite3_prepare_v3(
+        db: *sqlite3,
+        sql: [*]const u8,
+        sql_len: c_int,
+        flags: c_uint,
+        statement: *?*sqlite3_stmt,
+        tail: *?[*]const u8,
+    ) c_int;
+    extern fn sqlite3_stmt_readonly(statement: *sqlite3_stmt) c_int;
+    extern fn sqlite3_set_authorizer(
+        db: *sqlite3,
+        callback: ?Authorize,
+        context: ?*anyopaque,
+    ) c_int;
+    extern fn sqlite3_limit(db: *sqlite3, category: c_int, value: c_int) c_int;
     extern fn sqlite3_finalize(statement: *sqlite3_stmt) c_int;
     extern fn sqlite3_reset(statement: *sqlite3_stmt) c_int;
     extern fn sqlite3_clear_bindings(statement: *sqlite3_stmt) c_int;
@@ -122,6 +140,8 @@ pub const Error = error{
     Range,
     NotADatabase,
     TooBig,
+    Authorization,
+    ExtraStatement,
 };
 
 fn check(code: c_int) Error!void {
@@ -140,6 +160,7 @@ fn check(code: c_int) Error!void {
         18 => error.TooBig,
         19 => error.Constraint,
         20 => error.Mismatch,
+        23 => error.Authorization,
         21 => error.Misuse,
         25 => error.Range,
         26 => error.NotADatabase,
@@ -197,6 +218,16 @@ pub const Interrupt = struct {
     }
 };
 
+/// See SQLite's authorizer action codes. The strings are borrowed for the callback.
+pub const Authorize = *const fn (
+    context: ?*anyopaque,
+    action: c_int,
+    first: ?[*:0]const u8,
+    second: ?[*:0]const u8,
+    database: ?[*:0]const u8,
+    origin: ?[*:0]const u8,
+) callconv(.c) c_int;
+
 pub const Db = struct {
     /// The C handle, owned by this value until `close`.
     handle: *c.sqlite3,
@@ -209,6 +240,21 @@ pub const Db = struct {
             .read_write => c.OPEN_READWRITE,
             .read_write_create => c.OPEN_READWRITE | c.OPEN_CREATE,
         };
+        return open_flags(path, flags);
+    }
+
+    /// A private workspace that also interprets read-only URI filenames in ATTACH.
+    pub fn open_workspace() Error!Db {
+        const flags = c.OPEN_FULLMUTEX | c.OPEN_READWRITE | c.OPEN_CREATE | c.OPEN_URI;
+        return open_flags(":memory:", flags);
+    }
+
+    /// Opens an existing file read-only without following symbolic links.
+    pub fn open_read_only_no_follow(path: [:0]const u8) Error!Db {
+        return open_flags(path, c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_NOFOLLOW);
+    }
+
+    fn open_flags(path: [:0]const u8, flags: c_int) Error!Db {
         var handle: ?*c.sqlite3 = null;
         const code = c.sqlite3_open_v2(path.ptr, &handle, flags, null);
         if (code != c.OK) {
@@ -249,6 +295,15 @@ pub const Db = struct {
         );
     }
 
+    pub fn progress_handler(
+        db: Db,
+        instructions: u31,
+        callback: *const fn (?*anyopaque) callconv(.c) c_int,
+        context: *anyopaque,
+    ) void {
+        c.sqlite3_progress_handler(db.handle, instructions, callback, context);
+    }
+
     pub fn busy_timeout(db: Db, timeout_ms: u31) Error!void {
         try check(c.sqlite3_busy_timeout(db.handle, timeout_ms));
     }
@@ -265,6 +320,39 @@ pub const Db = struct {
         try check(c.sqlite3_prepare_v2(db.handle, sql.ptr, @intCast(sql.len), &handle, null));
         // An empty or comment-only text compiles to no statement.
         return .{ .handle = handle orelse return error.Misuse };
+    }
+
+    /// Use only on a private connection. The policy stays active during automatic reprepare.
+    pub fn set_authorizer(db: Db, callback: ?Authorize, context: ?*anyopaque) Error!void {
+        try check(c.sqlite3_set_authorizer(db.handle, callback, context));
+    }
+
+    /// Bounds the bytes of a string, blob, or row on this connection.
+    pub fn limit_value_bytes(db: Db, bytes: u31) void {
+        _ = c.sqlite3_limit(db.handle, 0, bytes); // SQLITE_LIMIT_LENGTH
+    }
+
+    /// Prepares exactly one read-only statement. The connection must also have an authorizer:
+    /// SQLite calls some operations read-only even though they change connection state.
+    pub fn prepare_read(db: Db, sql: [:0]const u8) Error!Statement {
+        if (sql.len >= SQL_BYTES_MAX) return error.TooBig;
+        if (std.mem.findScalar(u8, sql, 0) != null) return error.Misuse;
+        var handle: ?*c.sqlite3_stmt = null;
+        var tail: ?[*]const u8 = null;
+        try check(c.sqlite3_prepare_v3(
+            db.handle,
+            sql.ptr,
+            @intCast(sql.len + 1),
+            c.PREPARE_NO_VTAB,
+            &handle,
+            &tail,
+        ));
+        var statement: Statement = .{ .handle = handle orelse return error.Misuse };
+        errdefer statement.finalize();
+        if (c.sqlite3_stmt_readonly(statement.handle) == 0) return error.ReadOnly;
+        const offset = @intFromPtr(tail.?) - @intFromPtr(sql.ptr);
+        try check_sql_tail(sql[offset..]);
+        return statement;
     }
 
     pub fn changes(db: Db) i64 {
@@ -341,6 +429,27 @@ pub const Db = struct {
     }
 };
 
+// Match SQLite's trailing whitespace and comments without compiling a second statement.
+fn check_sql_tail(tail: []const u8) Error!void {
+    var rest = tail;
+    while (rest.len != 0) {
+        switch (rest[0]) {
+            ' ', '\t', '\n', '\r', 0x0c, ';' => rest = rest[1..],
+            '-' => {
+                if (!std.mem.startsWith(u8, rest, "--")) return error.ExtraStatement;
+                const newline = std.mem.findScalar(u8, rest, '\n') orelse return;
+                rest = rest[newline + 1 ..];
+            },
+            '/' => {
+                if (!std.mem.startsWith(u8, rest, "/*")) return error.ExtraStatement;
+                const end = std.mem.find(u8, rest[2..], "*/") orelse return;
+                rest = rest[end + 4 ..];
+            },
+            else => return error.ExtraStatement,
+        }
+    }
+}
+
 pub const ColumnType = enum { integer, float, text, blob, null };
 
 /// A compiled statement. Parameter and column indexes are 1-based for binds and
@@ -377,6 +486,10 @@ pub const Statement = struct {
     /// The message of the last failed call on the statement's connection.
     pub fn error_message(statement: Statement) []const u8 {
         return std.mem.span(c.sqlite3_errmsg(c.sqlite3_db_handle(statement.handle)));
+    }
+
+    pub fn parameter_count(statement: Statement) u32 {
+        return @intCast(c.sqlite3_bind_parameter_count(statement.handle));
     }
 
     fn parameter(statement: Statement, index: u32) c_int {

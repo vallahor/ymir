@@ -1,0 +1,779 @@
+//! The runner's read-only db{} and transcript{} helpers.
+
+const std = @import("std");
+const Query = @import("../workers/query.zig");
+const sqlite = @import("../store/sqlite.zig");
+const schema = @import("../store/schema.zig");
+const Result = @import("../codemode/catalog.zig").Result;
+const Allocator = std.mem.Allocator;
+const Stop = *const std.atomic.Value(bool);
+const Error = Query.ReadError || error{
+    BadArguments,
+    OutsideTree,
+    UnregisteredFile,
+    NoConversation,
+    SchemaTooLarge,
+};
+
+const INPUT_BYTES_MAX = 64 * 1024;
+const VALUE_BYTES_MAX = 1024 * 1024;
+const ROWS_MAX = 2000;
+const SCHEMA_NAMES_MAX = 500;
+const TRANSCRIPT_BODY_BYTES = 300;
+const PROGRESS_INSTRUCTIONS = 1000;
+const PROGRESS_CALLS_MAX = 100_000;
+
+const Budget = struct {
+    stop: Stop,
+    remaining: u32 = PROGRESS_CALLS_MAX,
+
+    fn progress(context: ?*anyopaque) callconv(.c) c_int {
+        const budget: *Budget = @ptrCast(@alignCast(context.?));
+        if (budget.stop.load(.acquire)) return 1;
+        if (budget.remaining == 0) return 1;
+        budget.remaining -= 1;
+        return 0;
+    }
+
+    fn install(budget: *Budget, connection: sqlite.Db) Error!void {
+        if (budget.stop.load(.acquire)) return error.Interrupted;
+        connection.progress_handler(PROGRESS_INSTRUCTIONS, progress, budget);
+    }
+};
+
+const DbArgs = struct {
+    name: []const u8 = "project",
+    sql: []const u8 = "",
+    args: []const std.json.Value = &.{},
+    limit: i64 = 200,
+    schema: bool = false,
+};
+
+const TranscriptArgs = struct {
+    id: []const u8 = "",
+    role: []const u8 = "",
+    tool: []const u8 = "",
+    grep: []const u8 = "",
+    from: i64 = 0,
+    last: ?i64 = null,
+    limit: i64 = 50,
+};
+
+pub fn db(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: Stop,
+) Allocator.Error!Result {
+    return read_db(place, io, arena, args_json, stop) catch |err| refusal(arena, "db", err);
+}
+
+pub fn transcript(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: Stop,
+) Allocator.Error!Result {
+    return read_transcript(place, io, arena, args_json, stop) catch |err|
+        refusal(arena, "transcript", err);
+}
+
+fn refusal(arena: Allocator, helper: []const u8, err: Error) Allocator.Error!Result {
+    const why = switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        error.BadArguments => "bad arguments; give a SELECT or schema=true to db{}",
+        error.OutsideTree => "that session or run is not of your session tree",
+        error.UnregisteredFile => "not a readable SQLite file of this project or checkout",
+        error.NoConversation => "that session has no conversation database",
+        error.ExtraStatement => "one statement per call (split the sql, or join with a subquery)",
+        error.Authorization, error.ReadOnly => "only one SELECT or schema PRAGMA runs here; " ++
+            "no writes, ATTACH or credential reads",
+        error.Interrupted => "the query was stopped; narrow it with a LIMIT or fewer rows",
+        error.SchemaTooLarge => "too many tables or columns to list",
+        else => @errorName(err),
+    };
+    return .{ .text = try arena.print("{s}: {s}", .{ helper, why }), .failed = true };
+}
+
+fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
+    if (json.len > INPUT_BYTES_MAX) return error.BadArguments;
+    const input = if (std.mem.eql(u8, json, "[]")) "{}" else json;
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "\"")) {
+        const shorthand = std.json.parseFromSliceLeaky([]const u8, arena, trimmed, .{}) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
+        return if (T == DbArgs) .{ .sql = shorthand } else .{ .id = shorthand };
+    }
+    return std.json.parseFromSliceLeaky(T, arena, input, .{}) catch |err|
+        if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
+}
+
+const Target = union(enum) {
+    project,
+    planner,
+    session: []const u8,
+    external: []const u8,
+};
+
+fn session_path(place: Query.Place, arena: Allocator, id: []const u8) Error![]const u8 {
+    if (id.len == 0 or std.mem.eql(u8, id, "session")) {
+        return if (place.session.len != 0) place.session else error.NoConversation;
+    }
+    if (!Query.valid_id(id)) return error.OutsideTree;
+    if (!try Query.tree_id(place, id)) return error.OutsideTree;
+    const path = try Query.session_path(place, arena, id);
+    return if (path.len != 0) path else error.NoConversation;
+}
+
+fn target_of(place: Query.Place, arena: Allocator, name: []const u8) Error!Target {
+    if (name.len == 0 or std.mem.eql(u8, name, "project")) return .project;
+    if (std.mem.eql(u8, name, "planner")) return .planner;
+    if (std.ascii.endsWithIgnoreCase(name, ".db")) {
+        return .{ .external = try external_path(arena, place.caller.cwd, name) };
+    }
+    return .{ .session = try session_path(place, arena, name) };
+}
+
+// External files must be below the caller's checkout, not in project or Git state. The
+// read-only open also refuses symbolic links. The schema check catches copies and hard links.
+fn external_path(arena: Allocator, cwd: []const u8, name: []const u8) Error![]const u8 {
+    const path = std.fs.path;
+    if (!path.isAbsolute(cwd)) return error.UnregisteredFile;
+    if (std.mem.findScalar(u8, name, 0) != null) return error.UnregisteredFile;
+    const root = try path.resolveAlloc(arena, &.{cwd});
+    const parts: []const []const u8 = if (path.isAbsolute(name)) &.{name} else &.{ root, name };
+    const file = try path.resolveAlloc(arena, parts);
+    if (!std.mem.startsWith(u8, file, root) or file.len <= root.len) {
+        return error.UnregisteredFile;
+    }
+    if (!path.isSep(root[root.len - 1]) and !path.isSep(file[root.len])) {
+        return error.UnregisteredFile;
+    }
+    var components = std.mem.tokenizeAny(u8, file[root.len..], "/\\");
+    while (components.next()) |part| {
+        if (std.ascii.eqlIgnoreCase(part, ".ymir")) return error.UnregisteredFile;
+        if (std.ascii.eqlIgnoreCase(part, ".git")) return error.UnregisteredFile;
+        // Refuse Windows alternate data streams, device paths, and special spellings.
+        if (std.mem.findScalar(u8, part, ':') != null) return error.UnregisteredFile;
+        if (std.mem.endsWith(u8, part, ".") or std.mem.endsWith(u8, part, " ")) {
+            return error.UnregisteredFile;
+        }
+    }
+    return file;
+}
+
+fn file_identity(io: std.Io, path: []const u8) Error!std.Io.File.Stat {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+        return if (err == error.Canceled) error.Interrupted else error.UnregisteredFile;
+    if (stat.kind != .file or stat.nlink != 1) return error.UnregisteredFile;
+    return stat;
+}
+
+fn open_file(io: std.Io, arena: Allocator, path: []const u8) Error!sqlite.Db {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.UnregisteredFile;
+    const before = try file_identity(io, path);
+    var connection = try sqlite.Db.open_read_only_no_follow(
+        try arena.dupeSentinel(u8, path, 0),
+    );
+    errdefer connection.close();
+    const after = try file_identity(io, path);
+    if (after.inode != before.inode or !std.meta.eql(after.ctime, before.ctime)) {
+        return error.UnregisteredFile;
+    }
+    try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
+    try connection.busy_timeout(2000);
+    connection.limit_value_bytes(VALUE_BYTES_MAX);
+    return connection;
+}
+
+const Rule = struct { name: []const u8, predicate: []const u8 = "1" };
+const IN_TREE = " IN (SELECT id FROM temp.ymir_scope)";
+const IN_PLAN = " IN (SELECT id FROM temp.ymir_plans)";
+const PROJECT_RULES: []const Rule = &.{
+    .{ .name = "run", .predicate = "id" ++ IN_TREE },
+    .{ .name = "event", .predicate = "run" ++ IN_TREE },
+    .{ .name = "run_result", .predicate = "run" ++ IN_TREE },
+    .{ .name = "run_test", .predicate = "run" ++ IN_TREE },
+    .{ .name = "run_summary", .predicate = "run" ++ IN_TREE },
+    .{ .name = "mail", .predicate = "sender" ++ IN_TREE ++ " OR recipient" ++ IN_TREE },
+    .{ .name = "lesson" },
+    .{ .name = "setting" },
+};
+const PLANNER_RULES: []const Rule = &.{
+    .{ .name = "plan", .predicate = "id" ++ IN_PLAN },
+    .{ .name = "step", .predicate = "plan" ++ IN_PLAN },
+    .{ .name = "link", .predicate = "plan" ++ IN_PLAN },
+    .{ .name = "criterion", .predicate = "plan" ++ IN_PLAN },
+    .{ .name = "decision", .predicate = "plan" ++ IN_PLAN },
+    .{ .name = "entry", .predicate = "plan" ++ IN_PLAN },
+    .{ .name = "run_verdict", .predicate = "author" ++ IN_TREE },
+    .{ .name = "plan_seq" },
+};
+const SESSION_TABLES: []const []const u8 = &.{
+    "agent_message", "setting", "policy_event", "meta", "event", "item", "queue", "inbox",
+};
+
+const SNAPSHOT_TREE =
+    \\WITH root(id) AS (
+    \\  SELECT CASE WHEN substr(?1,1,4)='sup:' THEN substr(?1,5)
+    \\       ELSE (SELECT supervisor FROM project.run WHERE id=?1) END
+    \\)
+    \\INSERT OR IGNORE INTO temp.ymir_scope
+    \\SELECT ?1 WHERE ?1<>'' UNION SELECT ?2 WHERE ?2<>'' UNION SELECT id FROM root WHERE id<>''
+    \\UNION SELECT 'sup:' || id FROM root WHERE id<>''
+    \\UNION SELECT r.id FROM project.run r, root WHERE root.id<>'' AND r.supervisor=root.id
+;
+
+const SNAPSHOT_PLANS =
+    \\INSERT OR IGNORE INTO temp.ymir_plans
+    \\SELECT p.id FROM source.plan p, temp.ymir_scope s
+    \\WHERE p.session=s.id OR (substr(s.id,1,3)='yw_' AND
+    \\  substr(p.session,-(length(s.id)+17))='/runs/' || s.id || '/session.db')
+    \\UNION SELECT CAST(plan AS INTEGER) FROM project.run
+    \\  WHERE id IN temp.ymir_scope AND CAST(plan AS INTEGER)>0
+    \\UNION SELECT plan FROM source.step WHERE who IN temp.ymir_scope
+    \\UNION SELECT plan FROM source.entry WHERE author IN temp.ymir_scope
+    \\UNION SELECT plan FROM source.decision WHERE author IN temp.ymir_scope
+;
+
+fn snapshot(connection: sqlite.Db, place: Query.Place, arena: Allocator, planner: bool) Error!void {
+    // The caller never prepares SQL until the source files and the scope tables are gone.
+    try connection.exec("PRAGMA page_size=4096; PRAGMA max_page_count=16384; " ++
+        "CREATE TEMP TABLE ymir_scope(id TEXT PRIMARY KEY); " ++
+        "CREATE TEMP TABLE ymir_plans(id INTEGER PRIMARY KEY)");
+    const project = place.project.filename();
+    if (project.len == 0) return error.UnregisteredFile;
+    try Query.attach(connection, "ATTACH DATABASE ? AS project", project);
+    {
+        var statement = try connection.prepare(SNAPSHOT_TREE);
+        defer statement.finalize();
+        try statement.bind_text(1, place.caller.id);
+        try statement.bind_text(2, place.caller.session);
+        _ = try statement.step();
+    }
+    if (planner) {
+        const path = place.planner.filename();
+        if (path.len == 0) return error.UnregisteredFile;
+        try Query.attach(connection, "ATTACH DATABASE ? AS source", path);
+        try connection.exec(SNAPSHOT_PLANS);
+    }
+    const source = if (planner) "source" else "project";
+    for (if (planner) PLANNER_RULES else PROJECT_RULES) |rule| {
+        if (try ordinary_table(connection, source, rule.name)) {
+            try materialize(connection, arena, source, rule);
+        }
+    }
+    if (planner) try connection.exec("DETACH DATABASE source");
+    try connection.exec("DETACH DATABASE project; DROP TABLE temp.ymir_scope; " ++
+        "DROP TABLE temp.ymir_plans");
+}
+
+fn materialize(connection: sqlite.Db, arena: Allocator, source: []const u8, rule: Rule) Error!void {
+    var columns = try connection.prepare("SELECT name FROM pragma_table_info(?1,?2) LIMIT 501");
+    defer columns.finalize();
+    try columns.bind_text(1, rule.name);
+    try columns.bind_text(2, source);
+    var projection: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    while (try columns.step()) {
+        count += 1;
+        if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
+        const name = columns.column_text(0);
+        if (!readable_column(name)) continue;
+        if (projection.written().len != 0) try projection.writer.writeByte(',');
+        try projection.writer.writeByte('"');
+        for (name) |byte| {
+            if (byte == '"') try projection.writer.writeByte('"');
+            try projection.writer.writeByte(byte);
+        }
+        try projection.writer.writeByte('"');
+        if (projection.written().len > INPUT_BYTES_MAX) return error.SchemaTooLarge;
+    }
+    if (projection.written().len == 0) return;
+    const sql = try arena.print(
+        "CREATE TABLE main.\"{s}\" AS SELECT {s} FROM {s}.\"{s}\" WHERE {s}",
+        .{ rule.name, projection.written(), source, rule.name, rule.predicate },
+    );
+    var statement = try connection.prepare(sql);
+    defer statement.finalize();
+    _ = try statement.step();
+}
+
+fn ordinary_table(connection: sqlite.Db, database: []const u8, name: []const u8) sqlite.Error!bool {
+    var statement = try connection.prepare(
+        "SELECT 1 FROM pragma_table_list WHERE schema=?1 AND name=?2 AND type='table'",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, database);
+    try statement.bind_text(2, name);
+    return statement.step();
+}
+
+const Policy = enum { snapshot, session, external };
+const DENIED_TABLES: []const []const u8 = &.{
+    "vault", "device", "host_key", "peer", "share", "listener", "credentials", "credential",
+};
+const DENIED_COLUMNS: []const []const u8 = &.{
+    "token",      "secret", "password", "passwd",      "key_hash", "api_key", "apikey",
+    "credential", "oauth",  "cookie",   "private_key",
+};
+
+fn listed(name: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| if (std.ascii.eqlIgnoreCase(name, candidate)) return true;
+    return false;
+}
+
+fn readable_table(policy: Policy, name: []const u8) bool {
+    if (listed(name, DENIED_TABLES)) return false;
+    if (std.ascii.startsWithIgnoreCase(name, "sqlite_")) {
+        return policy == .snapshot and listed(name, &.{ "sqlite_master", "sqlite_schema" });
+    }
+    return policy != .session or listed(name, SESSION_TABLES);
+}
+
+fn readable_column(name: []const u8) bool {
+    for (DENIED_COLUMNS) |part| {
+        if (std.ascii.findIgnoreCase(name, part) != null) return false;
+    }
+    return true;
+}
+
+fn authorize(
+    context: ?*anyopaque,
+    action: c_int,
+    first: ?[*:0]const u8,
+    second: ?[*:0]const u8,
+    database: ?[*:0]const u8,
+    origin: ?[*:0]const u8,
+) callconv(.c) c_int {
+    const policy: *const Policy = @ptrCast(@alignCast(context.?));
+    const a = if (first) |str| std.mem.span(str) else "";
+    const b = if (second) |str| std.mem.span(str) else "";
+    const db_name = if (database) |str| std.mem.span(str) else "";
+    const allowed = switch (action) {
+        21, 33 => true, // SQLITE_SELECT, SQLITE_RECURSIVE
+        20 => origin == null and std.mem.eql(u8, db_name, "main") and
+            readable_table(policy.*, a) and readable_column(b), // SQLITE_READ
+        31 => !listed(b, &.{ "load_extension", "readfile", "writefile", "edit", "fts3_tokenizer" }),
+        // Only snapshots can expose raw schema: no source DDL or virtual tables were copied.
+        19 => policy.* == .snapshot and b.len != 0 and readable_table(policy.*, b) and
+            listed(a, &.{ "table_info", "table_xinfo", "index_list", "foreign_key_list" }),
+        else => false,
+    };
+    return if (allowed) 0 else 1;
+}
+
+fn verify_session(connection: sqlite.Db, id: []const u8) Error!void {
+    // The runner supplies its already-authorized path for the default. For named sessions,
+    // also verify the on-disk owner. Named worker files have no meta table by design.
+    if (id.len == 0 or std.mem.eql(u8, id, "session")) return;
+    const has_meta = try ordinary_table(connection, "main", "meta");
+    if (std.mem.startsWith(u8, id, "yw_")) {
+        if (has_meta) return error.OutsideTree;
+        return;
+    }
+    if (!has_meta) return error.OutsideTree;
+    var owner = try connection.prepare("SELECT 1 FROM main.meta WHERE k=0 AND id=?1");
+    defer owner.finalize();
+    try owner.bind_text(1, id);
+    if (!try owner.step()) return error.OutsideTree;
+}
+
+fn verify_external(connection: sqlite.Db) Error!void {
+    var objects = try connection.prepare("SELECT name FROM sqlite_schema LIMIT 501");
+    defer objects.finalize();
+    var count: u32 = 0;
+    while (try objects.step()) {
+        count += 1;
+        if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
+        const name = objects.column_text(0);
+        for (std.enums.values(schema.Kind)) |kind| {
+            for (schema.of(kind).objects) |object| {
+                if (std.ascii.eqlIgnoreCase(name, object.name)) return error.UnregisteredFile;
+            }
+        }
+        if (listed(name, &.{ "vault", "session", "sessions", "transcript" })) {
+            return error.UnregisteredFile;
+        }
+    }
+}
+
+fn read_db(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    json: []const u8,
+    stop: Stop,
+) Error!Result {
+    const args = try parse_args(DbArgs, arena, json);
+    if (!args.schema and std.mem.trim(u8, args.sql, " \t\r\n").len == 0) {
+        return error.BadArguments;
+    }
+    const target = try target_of(place, arena, args.name);
+    var connection = switch (target) {
+        .project, .planner => try sqlite.Db.open_workspace(),
+        .session, .external => |path| try open_file(io, arena, path),
+    };
+    var budget: Budget = .{ .stop = stop };
+    defer connection.close();
+    try budget.install(connection);
+    const policy: Policy = switch (target) {
+        .project, .planner => scoped: {
+            try connection.exec("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY");
+            connection.limit_value_bytes(VALUE_BYTES_MAX);
+            try snapshot(connection, place, arena, target == .planner);
+            break :scoped .snapshot;
+        },
+        .session => session: {
+            try connection.exec("BEGIN");
+            try verify_session(connection, args.name);
+            break :session .session;
+        },
+        .external => external: {
+            try connection.exec("BEGIN");
+            try verify_external(connection);
+            break :external .external;
+        },
+    };
+    if (args.schema) return read_schema(connection, arena, policy);
+    try connection.set_authorizer(authorize, @constCast(&policy));
+    const sql = try arena.dupeSentinel(u8, args.sql, 0);
+    var statement = connection.prepare_read(sql) catch |err|
+        return sql_failure(connection, arena, err);
+    defer statement.finalize();
+    if (statement.column_count() == 0) return error.BadArguments;
+    if (args.args.len > statement.parameter_count()) return error.BadArguments;
+    for (args.args) |arg| switch (arg) {
+        .string, .integer, .float, .bool => {},
+        else => return error.BadArguments,
+    };
+    try Query.bind(statement, args.args);
+    return Query.render(arena, statement, row_limit(args.limit, 200), "") catch |err|
+        sql_failure(connection, arena, err);
+}
+
+fn sql_failure(connection: sqlite.Db, arena: Allocator, err: Error) Error!Result {
+    if (err != error.Sqlite) return err;
+    const message = connection.error_message();
+    if (!std.unicode.utf8ValidateSlice(message)) return err;
+    return .{ .text = try arena.print("db: {s}", .{message}), .failed = true };
+}
+
+fn row_limit(requested: i64, default: u32) u32 {
+    return if (requested > 0) @intCast(@min(requested, ROWS_MAX)) else default;
+}
+
+const SchemaRow = struct { table: []const u8, columns: []const u8, note: []const u8 = "" };
+
+fn read_schema(connection: sqlite.Db, arena: Allocator, policy: Policy) Error!Result {
+    var tables = try connection.prepare(
+        "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' " ++
+            "ORDER BY name LIMIT 501",
+    );
+    defer tables.finalize();
+    var columns = try connection.prepare("SELECT name FROM pragma_table_info(?) LIMIT 501");
+    defer columns.finalize();
+    var rows: std.ArrayList(SchemaRow) = .empty;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    while (try tables.step()) {
+        count += 1;
+        if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
+        const table = tables.column_text(0);
+        if (std.ascii.startsWithIgnoreCase(table, "sqlite_")) continue;
+        if (!readable_table(policy, table)) continue;
+        const names = try column_names(arena, columns, table);
+        try rows.append(arena, .{ .table = try arena.dupe(u8, table), .columns = names });
+        if (rows.items.len > 1) try text.writer.writeByte('\n');
+        try text.writer.print("{s}: {s}", .{ table, names });
+        if (text.written().len > VALUE_BYTES_MAX) return error.SchemaTooLarge;
+    }
+    if (rows.items.len == 0) try text.writer.writeAll("(no tables)");
+    return .{ .text = text.written(), .details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .columns = &[_][]const u8{ "table", "columns", "note" },
+        .rows = rows.items,
+        .count = rows.items.len,
+        .more = false,
+        .text = text.written(),
+    }, .{}) };
+}
+
+fn column_names(arena: Allocator, columns: sqlite.Statement, table: []const u8) Error![]const u8 {
+    defer columns.reset();
+    try columns.bind_text(1, table);
+    var names: std.Io.Writer.Allocating = .init(arena);
+    var count: u32 = 0;
+    while (try columns.step()) {
+        count += 1;
+        if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
+        const name = columns.column_text(0);
+        if (!readable_column(name)) continue;
+        if (names.written().len != 0) try names.writer.writeAll(", ");
+        try names.writer.writeAll(name);
+        if (names.written().len > INPUT_BYTES_MAX) return error.SchemaTooLarge;
+    }
+    return names.written();
+}
+
+const TRANSCRIPT_SQL =
+    \\SELECT n, at, role, tool, text FROM (
+    \\ SELECT m.n, m.at, json_extract(m.data,'$.role') AS role,
+    \\ coalesce(json_extract(m.data,'$.toolName'), (SELECT group_concat(
+    \\   CASE WHEN c.type='object' AND json_extract(c.value,'$.type')='toolCall'
+    \\   THEN json_extract(c.value,'$.name') END, ',')
+    \\   FROM json_each(m.data,'$.content') c), '') AS tool,
+    \\ coalesce(CASE WHEN json_type(m.data,'$.content')='text'
+    \\   THEN json_extract(m.data,'$.content') END, (SELECT group_concat(CASE c.type
+    \\   WHEN 'text' THEN c.value WHEN 'object' THEN CASE json_extract(c.value,'$.type')
+    \\     WHEN 'text' THEN json_extract(c.value,'$.text')
+    \\     WHEN 'toolCall' THEN 'call '||json_extract(c.value,'$.name')||' '||
+    \\       coalesce(json_extract(c.value,'$.arguments'), '') END END, char(10))
+    \\   FROM json_each(m.data,'$.content') c), '') AS text
+    \\ FROM main.agent_message m WHERE m.n>=?1
+    \\) WHERE (?2='' OR role=?2) AND (?3='' OR instr(','||tool||',', ','||?3||',')>0)
+    \\ AND (?4='' OR instr(text,?4)>0)
+;
+
+const Message = struct {
+    n: i64,
+    at: i64,
+    role: ?[]const u8,
+    tool: ?[]const u8,
+    text: []const u8,
+};
+
+fn read_transcript(
+    place: Query.Place,
+    io: std.Io,
+    arena: Allocator,
+    json: []const u8,
+    stop: Stop,
+) Error!Result {
+    const args = try parse_args(TranscriptArgs, arena, json);
+    const path = try session_path(place, arena, args.id);
+    var connection = try open_file(io, arena, path);
+    var budget: Budget = .{ .stop = stop };
+    defer connection.close();
+    try budget.install(connection);
+    try connection.exec("BEGIN");
+    try verify_session(connection, args.id);
+    if (!try ordinary_table(connection, "main", "agent_message")) {
+        return transcript_result(arena, &.{}, false, false);
+    }
+    return select_messages(connection, arena, args);
+}
+
+fn select_messages(connection: sqlite.Db, arena: Allocator, args: TranscriptArgs) Error!Result {
+    const last = args.last != null;
+    const limit = row_limit(args.last orelse args.limit, 50);
+    var statement = try connection.prepare(if (last)
+        TRANSCRIPT_SQL ++ " ORDER BY n DESC LIMIT ?5"
+    else
+        TRANSCRIPT_SQL ++ " ORDER BY n LIMIT ?5");
+    defer statement.finalize();
+    try statement.bind_int(1, args.from);
+    try statement.bind_text(2, args.role);
+    try statement.bind_text(3, args.tool);
+    try statement.bind_text(4, args.grep);
+    try statement.bind_int(5, limit + 1);
+    var items: std.ArrayList(Message) = .empty;
+    var bytes: usize = 0;
+    var more = false;
+    while (try statement.step()) {
+        if (items.items.len == limit or bytes >= VALUE_BYTES_MAX) {
+            more = true;
+            break;
+        }
+        const role = try message_text(arena, statement.column_text(2));
+        const tool = try message_text(arena, statement.column_text(3));
+        const text = try message_text(arena, statement.column_text(4));
+        bytes += role.len + tool.len + text.len;
+        try items.append(arena, .{
+            .n = statement.column_int(0),
+            .at = statement.column_int(1),
+            .role = if (role.len == 0) null else role,
+            .tool = if (tool.len == 0) null else tool,
+            .text = text,
+        });
+    }
+    if (last) std.mem.reverse(Message, items.items);
+    return transcript_result(arena, items.items, more, last);
+}
+
+fn utf8_prefix(text: []const u8, bytes: usize) []const u8 {
+    if (text.len <= bytes) return text;
+    var cut = bytes;
+    while (cut > 0 and text[cut] & 0xc0 == 0x80) cut -= 1;
+    return text[0..cut];
+}
+
+fn message_text(arena: Allocator, text: []const u8) Error![]const u8 {
+    const prefix = utf8_prefix(text, 4000);
+    if (!std.unicode.utf8ValidateSlice(prefix)) return "(invalid UTF-8)";
+    if (prefix.len == text.len) return arena.dupe(u8, prefix);
+    return arena.print("{s}… ({d} bytes; substr(col, {d}, N) reads on)", .{
+        prefix, text.len, prefix.len + 1,
+    });
+}
+
+fn transcript_result(
+    arena: Allocator,
+    items: []const Message,
+    more: bool,
+    last: bool,
+) Error!Result {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    if (items.len == 0) try text.writer.writeAll("(no messages match)");
+    for (items, 0..) |item, index| {
+        if (index != 0) try text.writer.writeByte('\n');
+        try text.writer.print("#{d} {s}", .{ item.n, item.role orelse "?" });
+        if (item.tool) |tool| try text.writer.print(" [{s}]", .{tool});
+        try text.writer.writeAll(": ");
+        const body = utf8_prefix(item.text, TRANSCRIPT_BODY_BYTES);
+        for (body) |byte| try text.writer.writeByte(if (byte == '\n') ' ' else byte);
+        if (body.len < item.text.len) try text.writer.print("… ({d} bytes)", .{item.text.len});
+    }
+    if (more and !last and items.len != 0) {
+        try text.writer.print("\n… more (from={d})", .{items[items.len - 1].n +| 1});
+    }
+    return .{ .text = text.written(), .details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .items = items,
+        .more = more,
+        .text = text.written(),
+    }, .{ .emit_null_optional_fields = false }) };
+}
+
+const testing = std.testing;
+
+fn fixture_db(dir: std.Io.Dir, arena: Allocator, name: []const u8) !sqlite.Db {
+    const root = try dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ root, name });
+    return sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
+}
+
+test "db read: sender tree scope for SQL, joins and transcripts" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    var session = try fixture_db(tmp.dir, arena, "session.db");
+    defer session.close();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try project.exec(
+        \\CREATE TABLE run(id TEXT, supervisor TEXT, plan TEXT, answer TEXT, password TEXT);
+        \\INSERT INTO run VALUES ('yw_1', 's_1', '', 'own answer', 'hidden credential'),
+        \\ ('yw_2', 's_2', '', 'foreign answer', 'hidden credential');
+        \\CREATE TABLE event(run TEXT, text TEXT);
+        \\INSERT INTO event VALUES ('yw_1', 'own event'), ('yw_2', 'foreign event');
+        \\CREATE TABLE vault(secret TEXT);
+        \\INSERT INTO vault VALUES ('hidden vault');
+    );
+    try session.exec(
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\INSERT INTO agent_message VALUES
+        \\ (1, 11, '{"role":"user","content":"hello\nthere"}'),
+        \\ (2, 12, '{"role":"assistant","content":[{"type":"text","text":"ok"},
+        \\ {"type":"toolCall","name":"read","arguments":{"path":"src.zig"}}]}'),
+        \\ (3, 13, '{"role":"toolResult","toolName":"read","content":"file"}');
+    );
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = session.filename(),
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const rows = try db(place, testing.io, arena,
+        \\{"sql":"SELECT answer,text FROM main.run JOIN event ON id=run WHERE id<>?",
+        \\ "args":["yw_5"]}
+    , &stop);
+    try testing.expect(!rows.failed);
+    try testing.expect(std.mem.find(u8, rows.text, "own answer\town event") != null);
+    try testing.expect(std.mem.find(u8, rows.details_json, "foreign") == null);
+    try testing.expect(std.mem.find(u8, rows.details_json, "\"count\":1") != null);
+    const summary = try db(place, testing.io, arena,
+        \\{"sql":"SELECT count(*) AS total FROM run"}
+    , &stop);
+    try testing.expect(!summary.failed);
+    try testing.expect(std.mem.find(u8, summary.details_json, "\"total\":1") != null);
+    const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop);
+    try testing.expect(foreign.failed);
+    try testing.expect(std.mem.find(u8, foreign.text, "not of your session tree") != null);
+    const own = try transcript(place, testing.io, arena, "{\"last\":2,\"tool\":\"read\"}", &stop);
+    try testing.expect(!own.failed);
+    try testing.expectEqualStrings(
+        "#2 assistant [read]: ok call read {\"path\":\"src.zig\"}\n#3 toolResult [read]: file",
+        own.text,
+    );
+    const first = try transcript(place, testing.io, arena, "{\"limit\":1}", &stop);
+    try testing.expectEqualStrings("#1 user: hello there\n… more (from=2)", first.text);
+    try testing.expect(std.mem.find(u8, first.details_json, "\"tool\"") == null);
+
+    for ([_][]const u8{
+        "\"SELECT password FROM run\"",
+        "\"SELECT * FROM vault\"",
+        "\"DELETE FROM run\"",
+        "\"ATTACH DATABASE ':memory:' AS other\"",
+        "\"SELECT 1; SELECT 2\"",
+        "\"SELECT 1\\u0000; SELECT 2\"",
+        "\"PRAGMA writable_schema=ON\"",
+        "\"SELECT load_extension('other')\"",
+    }) |args| {
+        const rejected = try db(place, testing.io, arena, args, &stop);
+        try testing.expect(rejected.failed);
+    }
+    const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop);
+    try testing.expect(!described.failed);
+    try testing.expect(std.mem.find(u8, described.text, "run: ") != null);
+    try testing.expect(std.mem.find(u8, described.text, "password") == null);
+    try testing.expect(std.mem.find(u8, described.text, "vault") == null);
+}
+
+test "db read: external files cannot alias state or disclose credentials" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var external = try fixture_db(tmp.dir, arena, "example.db");
+    defer external.close();
+    var copied = try fixture_db(tmp.dir, arena, "renamed.db");
+    defer copied.close();
+    try external.exec(
+        "CREATE TABLE sample(value, api_key); INSERT INTO sample VALUES ('ok', 'secret')",
+    );
+    try copied.exec("CREATE TABLE agent_message(n, at, data)");
+    const place: Query.Place = .{
+        .project = external,
+        .planner = external,
+        .session = "",
+        .caller = .{
+            .id = "sup:s_1",
+            .session = "s_1",
+            .cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+        },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const rows = try db(place, testing.io, arena,
+        \\{"name":"example.db","sql":"SELECT value FROM sample; /* a trailing comment */"}
+    , &stop);
+    try testing.expectEqualStrings("value\nok\n(1 row)", rows.text);
+    for ([_][]const u8{
+        \\{"name":"example.db","sql":"SELECT api_key FROM sample"}
+        ,
+        \\{"name":"renamed.db","sql":"SELECT count(*) FROM agent_message"}
+        ,
+        \\{"name":"../escape.db","sql":"SELECT 1"}
+        ,
+        \\{"name":".ymir/private.db","schema":true}
+        ,
+    }) |args| {
+        const rejected = try db(place, testing.io, arena, args, &stop);
+        try testing.expect(rejected.failed);
+    }
+}
