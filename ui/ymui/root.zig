@@ -157,6 +157,9 @@ pub const description_lists = @import("description_list.zig");
 pub const description_list = description_lists.description_list;
 pub const clipboard = @import("clipboard.zig");
 pub const copy_button = clipboard.copy_button;
+pub const input_groups = @import("input_group.zig");
+pub const input_group = input_groups.input_group;
+pub const search_input = input_groups.search_input;
 
 test {
     std.testing.refAllDecls(@This());
@@ -197,4 +200,5 @@ test {
     _ = @import("empty_state_test.zig");
     _ = @import("description_list_test.zig");
     _ = @import("clipboard_test.zig");
+    _ = @import("input_group_test.zig");
 }
