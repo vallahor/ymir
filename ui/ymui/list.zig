@@ -143,7 +143,6 @@ pub const Window = struct {
     fixed_height: f32,
     measured_rows: bool,
     ring: bool,
-    clip: ?@import("metrics.zig").Rect,
 
     pub fn row_height(window: *const Window, index: u32) f32 {
         assert(index >= window.first);
@@ -239,17 +238,12 @@ pub fn list_begin(
         .fixed_height = height,
         .measured_rows = source != null,
         .ring = hit.ring,
-        .clip = ctx.box_of(scrolled.id),
     };
     if (options.sticky_headers) {
         try sticky_header(ctx, rows, window.first, height);
         if (window.first < count and rows[window.first].kind == .section) {
             window.first += 1;
             window.end = @min(count, window.end + 1);
-        }
-        if (window.clip) |*clip| {
-            clip.y += height;
-            clip.height = @max(0, clip.height - height);
         }
     }
     if (source) |value| {
@@ -340,9 +334,7 @@ pub fn row_begin(
     const disabled = options.disabled or row.disabled;
     var slot: RowSlot = .{};
     var hover = false;
-    if (!disabled) if (ctx.target_of(id)) |base| {
-        var target = base;
-        target.clip = window.clip;
+    if (!disabled) if (ctx.target_of(id)) |target| {
         hover = ctx.hovered(target);
         if (row_click(ctx, target)) |mouse| {
             slot.click = mouse;
@@ -377,7 +369,8 @@ pub fn row_end(ctx: *Context) void {
     ctx.close();
 }
 
-fn row_click(ctx: *Context, target: context.Target) ?event.Mouse {
+/// Report a left click inside a clipped row target. The caller owns its focus policy.
+pub fn row_click(ctx: *Context, target: context.Target) ?event.Mouse {
     const events = ctx.frame_events();
     assert(events.len <= ctx.options.events_max);
     var clicked: ?event.Mouse = null;
@@ -418,7 +411,15 @@ fn seek(rows: []const Row, start: u32, up: bool) ?u32 {
     return null;
 }
 
-fn destination(rows: []const Row, cursor: ?u32, code: event.KeyCode, page: u16) ?u32 {
+/// Find an enabled row for an arrow, Home, End, or Page key.
+pub fn navigation_target(
+    rows: []const Row,
+    cursor: ?u32,
+    code: event.KeyCode,
+    page: u16,
+) ?u32 {
+    assert(rows.len <= ROWS_MAX);
+    if (cursor) |at| assert(at < rows.len);
     if (rows.len == 0) return null;
     const last: u32 = @intCast(rows.len - 1);
     return switch (code) {
@@ -463,7 +464,7 @@ fn read_keys(
         switch (key.code) {
             .up, .down, .home, .end, .page_up, .page_down => {
                 state.prefix_len = 0;
-                if (destination(rows, cursor, key.code, page)) |index| {
+                if (navigation_target(rows, cursor, key.code, page)) |index| {
                     if (options.mode == .multiple and command_key and !key.mods.shift) {
                         selection.cursor = index;
                     } else {

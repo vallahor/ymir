@@ -177,6 +177,12 @@ pub const ImageId = command.ImageId;
 pub const lists = @import("list.zig");
 pub const list_begin = lists.list_begin;
 pub const list_end = lists.list_end;
+pub const trees = @import("tree.zig");
+pub const tree = trees.tree;
+pub const DataTable = @import("data_table.zig");
+pub const data_table_begin = DataTable.data_table_begin;
+pub const command_palettes = @import("command_palette.zig");
+pub const command_palette = command_palettes.command_palette;
 
 test {
     std.testing.refAllDecls(@This());

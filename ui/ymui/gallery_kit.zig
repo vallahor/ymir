@@ -135,6 +135,12 @@ image_size: ?@import("metrics.zig").Size = null,
 
 // data: list and navigation examples.
 data_list_selection: @import("list.zig").Selection = .{},
+data_tree_state: @import("tree.zig").State = .{},
+data_table_state: @import("data_table.zig").State = .{},
+data_sort: ?@import("data_table.zig").Sort = null,
+data_palette_open: bool = false,
+data_palette_state: @import("command_palette.zig").State = .{},
+data_command: ?u32 = null,
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -1354,6 +1360,17 @@ fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 
 fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    {
+        _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .gap = .lg });
+        defer component.row_end(ctx);
+        try kit.data_list(ctx);
+        try kit.data_tree(ctx);
+    }
+    try kit.data_grid(ctx);
+    try kit.data_commands(ctx);
+}
+
+fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
     const lists = @import("list.zig");
     const rows: []const lists.Row = &.{
         .{ .kind = .section, .label = "Navigation" },
@@ -1384,4 +1401,79 @@ fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {
             _ = try element.label(ctx, @src(), rows[index].label, .{ .color = slot.color });
         }
     }
+}
+fn data_tree(kit: *GalleryKit, ctx: *Context) Error!void {
+    const trees = @import("tree.zig");
+    const nodes: []const trees.Node = &.{
+        .{ .label = "Sources" },
+        .{ .label = "Interface", .parent = 0, .depth = 1 },
+        .{ .label = "Tests", .parent = 0, .depth = 1 },
+        .{ .label = "Assets", .lazy_children = 3 },
+    };
+    _ = trees.tree(ctx, @src(), nodes, &kit.data_tree_state, .{
+        .tag = "data_tree",
+        .rows = 5,
+    }) catch |err| switch (err) {
+        error.InvalidTree, error.TooManyNodes => unreachable,
+        else => |context_error| return context_error,
+    };
+}
+
+fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
+    const DataTable = @import("data_table.zig");
+    const columns: []const DataTable.Column = &.{
+        .{ .heading = "Name", .sort_tag = "data_sort", .resize_tag = "data_resize" },
+        .{ .heading = "Count", .sortable = false, .alignment = .right },
+    };
+    const ascending: []const @import("list.zig").Row = &.{
+        .{ .label = "Amber" }, .{ .label = "Jade" }, .{ .label = "Quartz" },
+    };
+    const descending: []const @import("list.zig").Row = &.{
+        .{ .label = "Quartz" }, .{ .label = "Jade" }, .{ .label = "Amber" },
+    };
+    const reverse = if (kit.data_sort) |sort| sort.direction == .descending else false;
+    const rows = if (reverse) descending else ascending;
+    const counts = [_][]const u8{ "12", "5", "48" };
+    var grid: DataTable = undefined;
+    try DataTable.data_table_begin(ctx, @src(), &grid, columns, rows, &kit.data_table_state, .{
+        .tag = "data_grid",
+        .visible_rows = 3,
+        .sort = kit.data_sort,
+    });
+    for (grid.first..grid.end) |index| {
+        try grid.row_begin(ctx, rows, @intCast(index), &kit.data_table_state);
+        defer grid.row_end(ctx);
+        try grid.cell(ctx, rows[index].label, .{});
+        try grid.cell(ctx, counts[if (reverse) counts.len - 1 - index else index], .{});
+    }
+    const result = try grid.data_table_end(ctx);
+    if (result.sort) |sort| {
+        kit.data_sort = sort;
+        kit.data_table_state.selection = .{};
+    }
+}
+
+fn data_commands(kit: *GalleryKit, ctx: *Context) Error!void {
+    const palette = @import("command_palette.zig");
+    const commands: []const palette.Command = &.{
+        .{ .label = "Open", .group = 0, .shortcut = "Ctrl+O" },
+        .{ .label = "Save", .group = 0, .shortcut = "Ctrl+S" },
+        .{ .label = "Preferences", .group = 1, .kind = .level },
+        .{ .label = "Theme", .parent = 2 },
+    };
+    if (try buttons.button(ctx, @src(), "Open command palette", .{ .tag = "data_commands" })) {
+        kit.data_palette_open = true;
+    }
+    if (kit.data_command) |index| {
+        _ = try element.label(ctx, @src(), commands[index].label, .{ .color = .muted });
+    }
+    const result = try palette.command_palette(
+        ctx,
+        @src(),
+        &kit.data_palette_open,
+        &kit.data_palette_state,
+        commands,
+        .{ .tag = "data_palette", .groups = &.{ "File", "Settings" }, .open_on_shortcut = true },
+    );
+    if (result.picked) |index| kit.data_command = index;
 }
