@@ -638,7 +638,7 @@ fn app_loop(
     while (!renderer.quit_requested) {
         defer _ = arena_state.reset(.retain_capacity);
         const arena = arena_state.allocator();
-        if (pending != null or schedule.due(renderer.now_ms())) {
+        if (renderer.frame_delay(schedule, pending != null) == 0) {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
             const frame = try renderer.draw(ctx, app, loop.report, reason);
@@ -663,7 +663,7 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        const timeout_ms: ?u32 = if (pending != null) 0 else schedule.timeout_ms(renderer.now_ms());
+        const timeout_ms = renderer.frame_delay(schedule, pending != null);
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);
