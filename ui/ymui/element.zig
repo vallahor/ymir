@@ -461,7 +461,11 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
         .semantic = .button,
         .accessible_label = text,
     });
-    _ = try label(ctx, src, text, .{ .role = options.role, .color = resolved.text() });
+    _ = try label(ctx, src, text, .{
+        .role = options.role,
+        .color = resolved.text(),
+        .wrap = .none,
+    });
     ctx.close();
     return hit.fired();
 }
