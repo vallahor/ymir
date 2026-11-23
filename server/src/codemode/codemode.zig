@@ -35,7 +35,7 @@ const tool_fields = @import("tool_fields.zig");
 const trace_module = @import("trace.zig");
 const failure_module = @import("failure.zig");
 const executed = @import("executed.zig");
-const revert_module = @import("revert.zig");
+const Revert = @import("revert.zig");
 const hint_module = @import("hint.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
@@ -357,7 +357,7 @@ const Runner = struct {
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
     /// The file changes the script can undo (mark, revert).
-    revert: revert_module.Revert,
+    revert: Revert,
     /// The change of the last call when it was an edit or write; null: another call.
     last_change: ?u32 = null,
     /// The line of the call whose unread outcome stopped the run (statement_gate); 0: none.
@@ -1453,7 +1453,11 @@ fn lua_mark(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         while (value.table_next(&ev.o, a.u.t, key)) |next| {
             if (next.k.kind == .nil) break;
             key = next.k;
-            if (next.k.kind != .string or !std.mem.eql(u8, value.as_str(&ev.o, next.k), "paths")) return eval.throw_at_caller(ev, revert_module.MARK_USAGE);
+            if (next.k.kind != .string or !std.mem.eql(
+                u8,
+                value.as_str(&ev.o, next.k),
+                "paths",
+            )) return eval.throw_at_caller(ev, Revert.MARK_USAGE);
             if (next.v.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, next.v));
             if (next.v.kind != .table) continue;
             const n = value.raw_len(&ev.o, next.v.u.t);
@@ -1463,16 +1467,24 @@ fn lua_mark(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
                 if (path.kind == .string) try paths.append(ev.arena, value.as_str(&ev.o, path));
             }
         }
-    } else if (a.kind != .nil) return eval.throw_at_caller(ev, revert_module.MARK_USAGE);
-    if (runner.revert.marks.items.len >= revert_module.MARKS_MAX) {
-        return eval.throw_at_caller(ev, try std.fmt.allocPrint(ev.arena, "mark: at most {d} marks in one run", .{revert_module.MARKS_MAX}));
+    } else if (a.kind != .nil) return eval.throw_at_caller(ev, Revert.MARK_USAGE);
+    if (runner.revert.marks.items.len >= Revert.MARKS_MAX) {
+        return eval.throw_at_caller(ev, try std.fmt.allocPrint(
+            ev.arena,
+            "mark: at most {d} marks in one run",
+            .{Revert.MARKS_MAX},
+        ));
     }
     const m = try runner.revert.mark(runner.arena, paths.items);
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, t, "mark", value.int_value(m.number));
     try value.raw_set_str(&ev.o, ev.arena, t, "files", value.int_value(m.files));
     var over: []const u8 = "";
-    if (m.over.len > 0) over = try std.fmt.allocPrint(ev.arena, "; not kept (over {d} bytes or no folder): {s}", .{ revert_module.BUDGET, try std.mem.join(ev.arena, ", ", m.over) });
+    if (m.over.len > 0) over = try std.fmt.allocPrint(
+        ev.arena,
+        "; not kept (over {d} bytes or no folder): {s}",
+        .{ Revert.BUDGET, try std.mem.join(ev.arena, ", ", m.over) },
+    );
     const text = try std.fmt.allocPrint(ev.arena, "mark {d}: {d} files kept{s}", .{ m.number, m.files, over });
     try value.raw_set_str(&ev.o, ev.arena, t, "text", try value.str_copy(&ev.o, ev.arena, text));
     return lib.ret1(ev, helpers.text_result(ev, t));
@@ -1486,9 +1498,10 @@ fn lua_revert(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     var a = lib.arg(args, 0);
     if (a.kind == .table and value.raw_get_str(&ev.o, a.u.t, "mark").kind == .nil) a = value.raw_get(&ev.o, a.u.t, value.int_value(1));
     const id = if (a.kind == .table) value.raw_get_str(&ev.o, a.u.t, "mark") else NIL;
-    if (id.kind != .int or id.u.i < 1 or id.u.i > runner.revert.marks.items.len) return eval.throw_at_caller(ev, revert_module.REVERT_USAGE);
+    if (id.kind != .int or id.u.i < 1 or id.u.i > runner.revert.marks.items.len)
+        return eval.throw_at_caller(ev, Revert.REVERT_USAGE);
     const got = try runner.revert.mark_targets(runner.arena, @intCast(id.u.i));
-    var undone: revert_module.Report = .{ .outside = got.outside };
+    var undone: Revert.Report = .{ .outside = got.outside };
     try run_revert(ev, runner, "revert", got.targets, &undone);
     return revert_value(ev, runner, &undone);
 }
@@ -1499,7 +1512,7 @@ fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
     _ = args;
     const runner = runner_of(ev);
     const index: u32 = @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i);
-    var undone: revert_module.Report = .{};
+    var undone: Revert.Report = .{};
     if (runner.revert.change_target(index)) |target| {
         const label = try std.fmt.allocPrint(runner.arena, "revert {s}", .{runner.revert.shown(target.path)});
         try run_revert(ev, runner, label, &.{target}, &undone);
@@ -1508,14 +1521,20 @@ fn lua_revert_change(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
 }
 
 /// Restores the targets: with a trace, one row call named `label`, its restores not named.
-fn run_revert(ev: *Eval, runner: *Runner, label: []const u8, targets: []const revert_module.Target, undone: *revert_module.Report) LuaFailure!void {
+fn run_revert(
+    ev: *Eval,
+    runner: *Runner,
+    label: []const u8,
+    targets: []const Revert.Target,
+    undone: *Revert.Report,
+) LuaFailure!void {
     var traced: ?u32 = null;
     if (runner.trace) |*t| {
         traced = try t.label_start(runner.arena, at_of(ev), label);
         t.inner += 1;
     }
     var link: Link = .{ .ev = ev, .runner = runner };
-    const restore: revert_module.Restore = .{ .context = &link, .put = restore_put };
+    const restore: Revert.Restore = .{ .context = &link, .put = restore_put };
     runner.revert.apply(runner.arena, targets, restore, undone) catch |e| {
         if (runner.trace) |*t| t.inner -= 1;
         return e;
@@ -1539,7 +1558,7 @@ fn restore_put(context: *anyopaque, path: []const u8, content: ?[]const u8) LuaF
 }
 
 /// A revert's result: the lists of files by outcome, ok, and its text.
-fn revert_value(ev: *Eval, runner: *Runner, undone: *const revert_module.Report) LuaFailure![]const Value {
+fn revert_value(ev: *Eval, runner: *Runner, undone: *const Revert.Report) LuaFailure![]const Value {
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     const lists = [_]struct { key: []const u8, paths: []const []const u8 }{
         .{ .key = "reverted", .paths = undone.reverted.items },
