@@ -30,6 +30,8 @@ const assert = std.debug.assert;
 pub const TextBuffer = struct {
     bytes: []u8,
     len: u32 = 0,
+    /// Leading bytes known to come from typing. A paste cannot extend this prefix.
+    typed_prefix: u32 = 0,
     /// A caret the caller set with the text: the input moves its caret there (and drops its
     /// selection) in its next frame. `set` puts it at the end.
     caret_to: ?u32 = null,
@@ -51,11 +53,24 @@ pub const TextBuffer = struct {
         @memcpy(buffer.bytes[0..value.len], value);
         buffer.len = @intCast(value.len);
         buffer.caret_to = buffer.len;
+        buffer.typed_prefix = 0;
     }
 
     /// Replaces the bytes from `start` to `end` with `value`, cut at a codepoint boundary to
     /// the space that is left. Returns the bytes that went in.
     pub fn replace(buffer: *TextBuffer, start: u32, end: u32, value: []const u8) u32 {
+        return buffer.replace_from(start, end, value, .external);
+    }
+
+    const Origin = enum { typing, external };
+
+    fn replace_from(
+        buffer: *TextBuffer,
+        start: u32,
+        end: u32,
+        value: []const u8,
+        origin: Origin,
+    ) u32 {
         assert(start <= end);
         assert(end <= buffer.len);
         const room = buffer.bytes.len - (buffer.len - (end - start));
@@ -65,7 +80,21 @@ pub const TextBuffer = struct {
         @memmove(buffer.bytes[new_end..][0..tail_len], buffer.bytes[end..][0..tail_len]);
         @memcpy(buffer.bytes[start..][0..fit], value[0..fit]);
         buffer.len = new_end + tail_len;
+        if (start <= buffer.typed_prefix) {
+            const tail = buffer.typed_prefix -| end;
+            buffer.typed_prefix = if (origin == .typing or fit == 0) new_end + tail else start;
+        }
+        assert(buffer.typed_prefix <= buffer.len);
         return fit;
+    }
+
+    fn snapshot(buffer: *const TextBuffer, caret: u32, anchor: u32) Undo.Restore {
+        return .{
+            .text = buffer.text(),
+            .caret = caret,
+            .anchor = anchor,
+            .typed_prefix = buffer.typed_prefix,
+        };
     }
 };
 
@@ -897,7 +926,7 @@ fn record(
     force: bool,
 ) void {
     const undo = options.undo orelse return;
-    undo.record(buffer.text(), edit.caret, edit.anchor, kind, force, ctx.now_ms);
+    undo.record(buffer.snapshot(edit.caret, edit.anchor), kind, force, ctx.now_ms);
 }
 
 fn moved(options: InputOptions) void {
@@ -919,7 +948,9 @@ fn type_text(
     text: []const u8,
 ) void {
     record(ctx, buffer, edit, options, .insert, edit.selected());
-    insert(buffer, edit, text);
+    const start, const end = edit.selection();
+    const added = buffer.replace_from(start, end, text, .typing);
+    edit.move(start + added, false);
 }
 
 /// Deletes the selection, else the bytes between the caret and `to`. False: nothing to delete.
@@ -1285,12 +1316,14 @@ fn run_command(
         },
         .undo, .redo => {
             const undo = options.undo orelse return false;
-            const restore = if (edit_command == .undo)
-                undo.undo_step(text, edit.caret, edit.anchor)
-            else
-                undo.redo_step(text, edit.caret, edit.anchor);
-            const step = restore orelse return true;
+            const current = buffer.snapshot(edit.caret, edit.anchor);
+            const step = (switch (edit_command) {
+                .undo => undo.undo_step(current),
+                .redo => undo.redo_step(current),
+                else => unreachable,
+            }) orelse return true;
             _ = buffer.replace(0, buffer.len, step.text);
+            buffer.typed_prefix = @min(step.typed_prefix, buffer.len);
             edit.move(@min(step.caret, buffer.len), false);
             edit.anchor = @min(step.anchor, buffer.len);
             result.changed = true;

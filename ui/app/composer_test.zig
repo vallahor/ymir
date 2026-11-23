@@ -336,6 +336,66 @@ test "app composer: Escape interrupts only a running turn, after a selection is 
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
 }
 
+test "paste origin: edits in one frame, undo, redo and a saved draft retain the route" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const t = &screen.t;
+    const composer = &screen.app.composer;
+    try t.paste("! example");
+    try t.write_text(" text");
+    try screen.settle();
+    try testing.expectEqual(null, composer.shell());
+    try screen.app.set_current("s_beta");
+    try screen.settle();
+    try screen.app.set_current("s_alpha");
+    try screen.settle();
+    try testing.expectEqualStrings("! example text", composer.text());
+    try testing.expectEqual(null, composer.shell());
+
+    const select_all: ymui.event.Key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .super = true },
+    };
+    try t.push(.{ .key = select_all });
+    try t.paste("! replaced");
+    try t.push(.{ .key = select_all });
+    try t.write_text("!");
+    try t.paste(" example");
+    try screen.settle();
+    try testing.expectEqualStrings("! example", composer.text());
+    try testing.expectEqual(.sandboxed, composer.shell().?);
+
+    // Replace identical bytes. Undo and redo must restore their origins, not guess from text.
+    try t.push(.{ .key = select_all });
+    try t.paste("! example");
+    try screen.settle();
+    try testing.expectEqual(null, composer.shell());
+    for ([_]bool{ false, true }) |redo| {
+        try t.push(.{ .key = .{
+            .code = .codepoint,
+            .codepoint = 'z',
+            .mods = .{ .super = true, .shift = redo },
+        } });
+        try screen.settle();
+        try testing.expectEqualStrings("! example", composer.text());
+        if (redo) {
+            try testing.expectEqual(null, composer.shell());
+        } else {
+            try testing.expectEqual(.sandboxed, composer.shell().?);
+        }
+    }
+
+    // A pasted second mark cannot promote the typed mark to bypass mode.
+    try t.push(.{ .key = select_all });
+    try t.write_text("!");
+    try t.paste("! example");
+    try screen.settle();
+    try testing.expectEqualStrings("!! example", composer.text());
+    try testing.expectEqual(null, composer.shell());
+}
+
 test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients" {
     for ([_]Metrics{ cells, pixels }) |metrics| {
         var screen: Screen = .{};
@@ -383,7 +443,7 @@ test "shell exclusion: draft discard, switch, Tab, click and F6 in both clients"
         try t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{
             .ctrl = true,
         } } });
-        try t.paste("!!another");
+        try t.write_text("!!another");
         try screen.settle();
         try testing.expectEqualStrings("!!another", app.composer.text());
         try testing.expect(!app.composer.exclude);

@@ -387,6 +387,7 @@ pub const Undo = struct {
         end: u32,
         caret: u32,
         anchor: u32,
+        typed_prefix: u32,
     };
 
     /// The text of a step that `undo` or `redo` gives back. It lives in the stack's bytes until
@@ -395,6 +396,7 @@ pub const Undo = struct {
         text: []const u8,
         caret: u32,
         anchor: u32,
+        typed_prefix: u32 = 0,
     };
 
     const Stack = struct {
@@ -430,7 +432,8 @@ pub const Undo = struct {
         }
 
         /// Adds a step in the reserved memory; a text larger than it clears the stack.
-        fn push(stack: *Stack, text: []const u8, caret: u32, anchor: u32) void {
+        fn push(stack: *Stack, state: Restore) void {
+            const text = state.text;
             const steps_capacity = @min(stack.steps.capacity, STEPS_MAX);
             const bytes_capacity = @min(stack.bytes.capacity, BYTES_MAX);
             if (steps_capacity == 0 or text.len > bytes_capacity) {
@@ -446,7 +449,12 @@ pub const Undo = struct {
             }
             stack.bytes.appendSliceAssumeCapacity(text);
             const end: u32 = @intCast(stack.bytes.items.len);
-            stack.steps.appendAssumeCapacity(.{ .end = end, .caret = caret, .anchor = anchor });
+            stack.steps.appendAssumeCapacity(.{
+                .end = end,
+                .caret = state.caret,
+                .anchor = state.anchor,
+                .typed_prefix = state.typed_prefix,
+            });
         }
 
         /// Takes the newest step off; its text stays in the bytes until the next push.
@@ -461,6 +469,7 @@ pub const Undo = struct {
                 .text = stack.bytes.allocatedSlice()[start..step.end],
                 .caret = step.caret,
                 .anchor = step.anchor,
+                .typed_prefix = step.typed_prefix,
             };
         }
     };
@@ -506,9 +515,7 @@ pub const Undo = struct {
     /// last one. `force`: always a step.
     pub fn record(
         undo: *Undo,
-        text: []const u8,
-        caret: u32,
-        anchor: u32,
+        state: Restore,
         kind: Kind,
         force: bool,
         now_ms: u64,
@@ -518,24 +525,24 @@ pub const Undo = struct {
         const empty = undo.undo_stack.steps.items.len == 0;
         if (force or kind != undo.kind or late or empty) {
             undo.redo_stack.clear();
-            undo.undo_stack.push(text, caret, anchor);
+            undo.undo_stack.push(state);
         }
         undo.kind = kind;
         undo.kind_ms = now_ms;
     }
 
     /// The text before the last step; `text` goes to the redo steps. Null: nothing to undo.
-    pub fn undo_step(undo: *Undo, text: []const u8, caret: u32, anchor: u32) ?Restore {
+    pub fn undo_step(undo: *Undo, state: Restore) ?Restore {
         if (undo.undo_stack.steps.items.len == 0) return null;
-        undo.redo_stack.push(text, caret, anchor);
+        undo.redo_stack.push(state);
         undo.kind = .none;
         return undo.undo_stack.pop();
     }
 
     /// The text of the last undone step; `text` goes back to the undo steps.
-    pub fn redo_step(undo: *Undo, text: []const u8, caret: u32, anchor: u32) ?Restore {
+    pub fn redo_step(undo: *Undo, state: Restore) ?Restore {
         if (undo.redo_stack.steps.items.len == 0) return null;
-        undo.undo_stack.push(text, caret, anchor);
+        undo.undo_stack.push(state);
         undo.kind = .none;
         return undo.redo_stack.pop();
     }
@@ -616,37 +623,37 @@ test "ymui text edit: undo groups typing, keeps a step per paste, drops the olde
     var undo: Undo = .{};
     defer undo.deinit(gpa);
     // No memory yet: nothing is kept.
-    undo.record("a", 1, 1, .insert, false, 0);
+    undo.record(.{ .text = "a", .caret = 1, .anchor = 1 }, .insert, false, 0);
     try testing.expectEqual(0, undo.undo_count());
     try undo.reserve(gpa);
-    undo.record("", 0, 0, .insert, false, 0);
-    undo.record("a", 1, 1, .insert, false, 100);
+    undo.record(.{ .text = "", .caret = 0, .anchor = 0 }, .insert, false, 0);
+    undo.record(.{ .text = "a", .caret = 1, .anchor = 1 }, .insert, false, 100);
     try testing.expectEqual(1, undo.undo_count());
     // Late typing and another kind open steps; a paste always does.
-    undo.record("ab", 2, 2, .insert, false, 700);
-    undo.record("abc", 3, 3, .delete, false, 710);
-    undo.record("ab", 2, 2, .step, true, 720);
-    undo.record("ab x", 4, 4, .step, true, 730);
+    undo.record(.{ .text = "ab", .caret = 2, .anchor = 2 }, .insert, false, 700);
+    undo.record(.{ .text = "abc", .caret = 3, .anchor = 3 }, .delete, false, 710);
+    undo.record(.{ .text = "ab", .caret = 2, .anchor = 2 }, .step, true, 720);
+    undo.record(.{ .text = "ab x", .caret = 4, .anchor = 4 }, .step, true, 730);
     try testing.expectEqual(5, undo.undo_count());
-    const back = undo.undo_step("ab xy", 5, 5).?;
+    const back = undo.undo_step(.{ .text = "ab xy", .caret = 5, .anchor = 5 }).?;
     try testing.expectEqualStrings("ab x", back.text);
     try testing.expectEqual(1, undo.redo_count());
-    const again = undo.redo_step("ab x", 4, 4).?;
+    const again = undo.redo_step(.{ .text = "ab x", .caret = 4, .anchor = 4 }).?;
     try testing.expectEqualStrings("ab xy", again.text);
     try testing.expectEqual(5, again.caret);
     // A new edit drops the redo steps.
-    _ = undo.undo_step("ab xy", 5, 5).?;
-    undo.record("ab x", 4, 4, .insert, false, 800);
+    _ = undo.undo_step(.{ .text = "ab xy", .caret = 5, .anchor = 5 }).?;
+    undo.record(.{ .text = "ab x", .caret = 4, .anchor = 4 }, .insert, false, 800);
     try testing.expectEqual(0, undo.redo_count());
-    try testing.expectEqual(null, undo.redo_step("", 0, 0));
+    try testing.expectEqual(null, undo.redo_step(.{ .text = "", .caret = 0, .anchor = 0 }));
     // The step limit drops the oldest steps.
     for (0..Undo.STEPS_MAX + 5) |index| {
-        undo.record("x", @intCast(index), 0, .step, true, 900);
+        undo.record(.{ .text = "x", .caret = @intCast(index), .anchor = 0 }, .step, true, 900);
     }
     try testing.expectEqual(Undo.STEPS_MAX, undo.undo_count());
     // A new text from outside clears both.
     undo.clear();
-    try testing.expectEqual(null, undo.undo_step("", 0, 0));
+    try testing.expectEqual(null, undo.undo_step(.{ .text = "", .caret = 0, .anchor = 0 }));
 }
 
 test "ymui text edit: undo drops the oldest steps at the byte limit" {
@@ -657,9 +664,9 @@ test "ymui text edit: undo drops the oldest steps at the byte limit" {
     const big = try gpa.alloc(u8, Undo.BYTES_MAX / 2);
     defer gpa.free(big);
     @memset(big, 'b');
-    undo.record("small", 0, 0, .step, true, 0);
-    undo.record(big, 0, 0, .step, true, 0);
-    undo.record(big, 1, 0, .step, true, 0);
+    undo.record(.{ .text = "small", .caret = 0, .anchor = 0 }, .step, true, 0);
+    undo.record(.{ .text = big, .caret = 0, .anchor = 0 }, .step, true, 0);
+    undo.record(.{ .text = big, .caret = 1, .anchor = 0 }, .step, true, 0);
     try testing.expectEqual(2, undo.undo_count());
-    try testing.expectEqual(1, undo.undo_step("", 0, 0).?.caret);
+    try testing.expectEqual(1, undo.undo_step(.{ .text = "", .caret = 0, .anchor = 0 }).?.caret);
 }
