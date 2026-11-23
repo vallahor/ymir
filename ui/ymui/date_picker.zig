@@ -84,8 +84,7 @@ fn picker(
         display(Value, selected, options.format, &bytes)
     else
         null;
-    const sample = width_sample(Value == DateRange, options.format);
-    try draw_trigger(ctx, hit, state.open, text, sample, &options);
+    try draw_trigger(ctx, hit, state.open, text, &options);
 
     const grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
@@ -169,24 +168,14 @@ fn date_text(date: Date, format: DateFormat) [10]u8 {
     return bytes;
 }
 
-fn width_sample(range: bool, format: DateFormat) []const u8 {
-    return switch (format) {
-        .iso => if (range) "0000-00-00 - 0000-00-00" else "0000-00-00",
-        .day_first, .month_first => if (range) "00/00/0000 - 00/00/0000" else "00/00/0000",
-    };
-}
-
 fn draw_trigger(
     ctx: *Context,
     hit: element.Interaction,
     open: bool,
     value: ?[]const u8,
-    sample: []const u8,
     options: *const DatePickerOptions,
 ) Error!void {
     const text = value orelse options.placeholder;
-    const placeholder_width = ctx.text_advance(.mono, options.placeholder);
-    const date_width = ctx.text_advance(.mono, sample);
     const states = hit.states(open, options.disabled);
     const look = element.resolve(ctx, .input, .none, states);
     var face = look;
@@ -196,8 +185,6 @@ fn draw_trigger(
         .semantic = .button,
         .accessible_label = text,
         .height = .{ .fixed = ctx.metrics.control_height(options.size) },
-        .width_min = @max(date_width, placeholder_width) +
-            ctx.text_advance(.ui, "▾") + @as(f32, @floatFromInt(3 * ctx.metrics.space(.sm))),
         .padding_x = .sm,
         .gap = .sm,
         .align_y = .center,

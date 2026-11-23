@@ -39,11 +39,15 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
         .cleanable = true,
         .calendar = view,
     });
-    _ = try time_field.time_field(ctx, @src(), &page.start, .{
-        .tag = "wave7_time_field",
-        .format = .hour_12,
-        .seconds = true,
-    });
+    {
+        _ = try element.box_begin(ctx, @src(), .{ .padding_bottom = .md });
+        defer ctx.close();
+        _ = try time_field.time_field(ctx, @src(), &page.start, .{
+            .tag = "wave7_time_field",
+            .format = .hour_12,
+            .seconds = true,
+        });
+    }
     _ = try element.label(ctx, @src(), "Calendar · pick a start and end date", .{
         .color = .muted,
     });

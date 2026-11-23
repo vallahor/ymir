@@ -212,3 +212,24 @@ test "ymui wave8 date picker: display formats apply to a day and to both range e
         try expect_equal(0, probe.changes);
     }
 }
+test "ymui date picker: its width fits the visible value or placeholder" {
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.options.placeholder = "Appointment date";
+        try probe.settle();
+        const empty = try probe.box("date");
+        probe.date = INITIAL_DATE;
+        try probe.settle();
+        const single = try probe.box("date");
+        try expect(single.width < empty.width);
+        probe.range_mode = true;
+        probe.options.placeholder = "Trip dates";
+        try probe.settle();
+        const prompt = try probe.box("date");
+        try expect(prompt.width < empty.width);
+        probe.range = .{ .start = INITIAL_DATE, .end = INITIAL_DATE };
+        try probe.settle();
+        try expect((try probe.box("date")).width > prompt.width);
+    }
+}
