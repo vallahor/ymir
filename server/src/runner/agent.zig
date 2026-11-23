@@ -13,13 +13,28 @@ const assert = std.debug.assert;
 const protocol = @import("../wire/protocol.zig");
 const settings_layers = @import("../settings/layers.zig");
 const payload_module = @import("../agent/payload.zig");
+const provider_types = @import("../providers/types.zig");
+const rewind_module = @import("../agent/rewind.zig");
+const catalog_module = @import("../codemode/catalog.zig");
 
 pub const Notice = struct {
     text: []const u8,
     skill: ?@import("../providers/types.zig").SkillProvenance = null,
 };
 
+pub const UserItem = struct {
+    id: []const u8,
+    author: protocol.Author,
+    mode: protocol.TurnMode,
+    input: protocol.Input,
+    mention_original_bytes: i64 = 0,
+};
+
+pub const Delivery = enum { prompt, steer };
+
 pub const Output = union(enum) {
+    /// The user input as taken into history. Valid until the next call.
+    user_item: UserItem,
     /// An agent message starts.
     message_start,
     /// Text to append to the open message; valid until the next call.
@@ -39,7 +54,7 @@ pub const Output = union(enum) {
     tool_end: ToolEnd,
     /// The model request failed after the retries: the turn ends failed with this text. The
     /// open message, if any, ends failed with it.
-    failure: []const u8,
+    failure: Failure,
     /// The agent's process ended before the turn was done: the turn ends interrupted with this
     /// text, as a failure does.
     ended: []const u8,
@@ -49,6 +64,11 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// The provider call waits, then sends the failed request again; the turn goes on. The
+    /// text is valid until the next call.
+    retry_start: provider_types.Retry,
+    /// The provider call's series of retries ended. The text is valid until the next call.
+    retry_end: provider_types.RetryEnd,
     /// A fold completed during the turn. The summary is valid until the next call.
     compaction: Compaction,
 };
@@ -63,6 +83,11 @@ pub const Compact = union(enum) {
     none,
     changed: Compaction,
     failed: []const u8,
+};
+
+pub const Failure = struct {
+    text: []const u8,
+    provider_end: ?@import("../providers/transport.zig").Ended = null,
 };
 
 pub const ToolStart = struct {
@@ -207,6 +232,132 @@ pub const ToolCall = struct {
     stop: ?*const std.atomic.Value(bool) = null,
 };
 
+/// The agent's checkpoint/rewind engine. A script only schedules the history change.
+pub const RewindTools = struct {
+    context: *anyopaque,
+    call: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        name: rewind_module.Name,
+        args_json: []const u8,
+    ) rewind_module.Result,
+
+    pub const DESCRIPTION = "\nExploration: tools.checkpoint{goal=...} marks the context; " ++
+        "tools.rewind{report=..., files=false, force=false} replaces the exploration with " ++
+        "the report after the script. files=true also restores files to the checkpoint.";
+};
+
+/// Overlays the two agent-owned tools on a single script's catalog. A streamed script can
+/// discover these tools early but must wait for admission before touching the agent's state.
+pub const RewindCatalog = struct {
+    io: std.Io,
+    inner: catalog_module.Catalog,
+    tools: []const catalog_module.Tool,
+    ready: std.Io.Event = .unset,
+    admission: ?Admission = null,
+    pending: ?Pending = null,
+
+    const Admission = struct {
+        owner: RewindTools,
+        stop: *const std.atomic.Value(bool),
+    };
+    const Pending = struct { name: rewind_module.Name, args: []const u8 };
+    // Bits 26 through 31 belong to the session catalog layers below this one.
+    const OWNER_BIT: u32 = 1 << 25;
+    const OWNER_ID: catalog_module.CallId = @fromBackingInt(OWNER_BIT);
+    const TOOLS = build: {
+        var entries: [rewind_module.SCHEMAS.len]catalog_module.Tool = undefined;
+        for (rewind_module.SCHEMAS, &entries) |schema, *tool| tool.* = .{
+            .name = schema.name,
+            .description = schema.description,
+            .schema_json = schema.schema,
+            .effect = .agents,
+        };
+        break :build entries;
+    };
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        inner: catalog_module.Catalog,
+    ) error{OutOfMemory}!RewindCatalog {
+        return .{
+            .io = io,
+            .inner = inner,
+            .tools = try std.mem.concat(gpa, catalog_module.Tool, &.{ inner.list(), &TOOLS }),
+        };
+    }
+
+    pub fn deinit(overlay: *RewindCatalog, gpa: std.mem.Allocator) void {
+        assert(overlay.pending == null);
+        gpa.free(overlay.tools);
+        overlay.* = undefined;
+    }
+
+    /// The waiting script may now call the owner. The caller waits for it before using the
+    /// rewind state again. Null `owner` wakes a discarded stream without running the tool.
+    pub fn admit(
+        overlay: *RewindCatalog,
+        owner: ?RewindTools,
+        stop: *const std.atomic.Value(bool),
+    ) void {
+        assert(!overlay.ready.isSet());
+        if (owner) |binding| overlay.admission = .{ .owner = binding, .stop = stop };
+        overlay.ready.set(overlay.io);
+    }
+
+    /// Unblock an unadmitted script before joining its thread.
+    pub fn discard(overlay: *RewindCatalog) void {
+        overlay.ready.set(overlay.io);
+    }
+
+    pub fn catalog(overlay: *RewindCatalog) catalog_module.Catalog {
+        return .{ .context = overlay, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(context: *anyopaque) []const catalog_module.Tool {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        return overlay.tools;
+    }
+
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        const tool = rewind_module.name_of(name) orelse {
+            const id = try overlay.inner.start(name, args, structured, stop);
+            assert(@backingInt(id) & OWNER_BIT == 0);
+            return id;
+        };
+        assert(overlay.pending == null);
+        // Calls with effects take the start/wait path together; they are never prefetched.
+        overlay.pending = .{ .name = tool, .args = args };
+        return OWNER_ID;
+    }
+
+    fn wait(
+        context: *anyopaque,
+        id: catalog_module.CallId,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}!catalog_module.Result {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        if (id != OWNER_ID) return overlay.inner.wait(id, arena);
+        const pending = overlay.pending.?;
+        overlay.pending = null;
+        overlay.ready.waitUncancelable(overlay.io);
+        const interrupted: catalog_module.Result = .{ .text = "interrupted", .failed = true };
+        const admission = overlay.admission orelse return interrupted;
+        if (admission.stop.load(.acquire)) return interrupted;
+        const owner = admission.owner;
+        const result = owner.call(owner.context, arena, pending.name, pending.args);
+        return .{ .text = result.text, .failed = result.is_error };
+    }
+};
+
 /// The policy's answer to a tool call. The texts are valid until the next check.
 pub const GateResult = union(enum) {
     allow,
@@ -245,6 +396,16 @@ pub const Agent = struct {
         prompt: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void,
         /// Adds input after the last message. False: keep it queued in the runner.
         steer: *const fn (context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool,
+        /// A user steer is queued for the next model request.
+        steer_pending: ?*const fn (context: *anyopaque) bool = null,
+        /// Delivers a user item. Null: use prompt/steer and publish the raw item instead.
+        /// False: the steer stays queued. True: the agent emits the user item when taken.
+        submit: ?*const fn (
+            context: *anyopaque,
+            item: UserItem,
+            delivery: Delivery,
+            model_prefix: []const u8,
+        ) error{OutOfMemory}!?bool = null,
         /// Stops the running turn; false: no turn runs.
         abort: *const fn (context: *anyopaque) bool,
         /// The next output of the running turn; null: no turn runs.
@@ -290,6 +451,21 @@ pub const Agent = struct {
 
     pub fn steer(agent: Agent, input: protocol.Input) error{OutOfMemory}!bool {
         return agent.vtable.steer(agent.context, input);
+    }
+
+    pub fn steer_pending(agent: Agent) bool {
+        const pending = agent.vtable.steer_pending orelse return false;
+        return pending(agent.context);
+    }
+
+    pub fn submit(
+        agent: Agent,
+        item: UserItem,
+        delivery: Delivery,
+        model_prefix: []const u8,
+    ) error{OutOfMemory}!?bool {
+        const function = agent.vtable.submit orelse return null;
+        return function(agent.context, item, delivery, model_prefix);
     }
 
     pub fn abort(agent: Agent) bool {
@@ -599,7 +775,7 @@ pub const FakeAgent = struct {
             .guide => {
                 fake.clear_steers();
                 fake.state = .idle;
-                return .{ .failure = fake.guide };
+                return .{ .failure = .{ .text = fake.guide } };
             },
         }
     }
@@ -637,12 +813,12 @@ test "fake agent: with a guide each prompt ends failed with its text and no repl
     fake.put_guide(try testing.allocator.dupe(u8, "No model is set."));
     try agent.prompt(.{ .text = "hello" });
     try testing.expect(try agent.steer(.{ .text = "more" }));
-    try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
+    try testing.expectEqualStrings("No model is set.", agent.next().?.failure.text);
     try testing.expect(agent.next() == null);
     try testing.expect(!agent.abort());
     // A second prompt fails again: the agent is idle after each failure.
     try agent.prompt(.{ .text = "again" });
-    try testing.expectEqualStrings("No model is set.", agent.next().?.failure);
+    try testing.expectEqualStrings("No model is set.", agent.next().?.failure.text);
     // No guide: the echo comes back.
     fake.put_guide(&.{});
     try agent.prompt(.{ .text = "hi" });

@@ -1,5 +1,6 @@
 frame pixel 900x500
 rectangle 0,0 900x500 color=background radius=none tag=app
+rectangle 2,2 896x30 color=code radius=none tag=title
 scissor_start 378.5,5 122x24
 text 382.5,9 112x16 role=ui color=strong "Fix the parser"
 scissor_end 0,0 0x0
@@ -10,6 +11,7 @@ text 853,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 875,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 256x466
 rectangle 2,34 256x464 color=surface radius=card
+rectangle 14,46 130x32 color=code radius=round tag=side_search
 text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
 text 48,54 48x16 role=ui color=muted "Search"
 text 155,55 14x14 role=ui color=muted "◉" icon=eye
@@ -54,12 +56,12 @@ text 264,370 224x16 role=ui color=faint "↑↓ Enter choose · Esc cancel"
 scissor_end 0,0 0x0
 border 260,270 638x120 color=border_focus kind=thin radius=card width=1,1,1,1 tag=card
 scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
+rectangle 268,390 622x96 color=code radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 scissor_end 0,0 0x0
 scissor_start 268,450 622x36
 scissor_start 276,450 28x28
-text 282,456 16x16 role=ui color=muted "&" icon=paperclip
+text 278,456 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 740,450 74x28
 text 748,457 56x14 role=small color=muted "Access ▾"

@@ -227,6 +227,7 @@ pub const BackendAgent = struct {
     const vtable: agent_module.Agent.VTable = .{
         .prompt = forward_prompt,
         .steer = forward_steer,
+        .steer_pending = forward_steer_pending,
         .abort = forward_abort,
         .next = forward_next,
         .answer = forward_answer,
@@ -260,6 +261,10 @@ pub const BackendAgent = struct {
 
     fn forward_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
         return from(context).current().steer(input);
+    }
+
+    fn forward_steer_pending(context: *anyopaque) bool {
+        return from(context).current().steer_pending();
     }
 
     fn forward_abort(context: *anyopaque) bool {
@@ -350,6 +355,8 @@ pub const SessionKeep = struct {
 };
 
 pub const Config = struct {
+    /// Set when the caller may not start a process that can read the account login.
+    start_refusal: ?[]const u8 = null,
     /// The program: `claude`, searched in `path_env`, or a path.
     exe: []const u8 = "claude",
     /// "NAME=value" entries; the child gets exactly these.
@@ -772,7 +779,7 @@ pub const ClaudeAgent = struct {
         if (claude.output_head < claude.outputs.items.len) return claude.take_output();
         if (!claude.running) return null;
         claude.clear_outputs();
-        claude.pull() catch claude.push(.{ .failure = "out of memory" });
+        claude.pull() catch claude.push(.{ .failure = .{ .text = "out of memory" } });
         if (claude.output_head < claude.outputs.items.len) return claude.take_output();
         return .pending;
     }
@@ -798,13 +805,13 @@ pub const ClaudeAgent = struct {
     fn push(claude: *ClaudeAgent, output: Output) void {
         claude.outputs.append(claude.gpa, output) catch {
             claude.outputs.clearRetainingCapacity();
-            claude.outputs.appendAssumeCapacity(.{ .failure = "out of memory" });
+            claude.outputs.appendAssumeCapacity(.{ .failure = .{ .text = "out of memory" } });
         };
     }
 
     /// The turn ends failed with `text`, a static string.
     fn fail(claude: *ClaudeAgent, text: []const u8) error{OutOfMemory}!void {
-        try claude.outputs.append(claude.gpa, .{ .failure = text });
+        try claude.outputs.append(claude.gpa, .{ .failure = .{ .text = text } });
     }
 
     /// Reads what Claude sent and turns whole lines into outputs. The end of the stream
@@ -912,7 +919,7 @@ pub const ClaudeAgent = struct {
                 if (object.get("is_error")) |flag| if (flag == .bool and flag.bool) {
                     const text = string_of(object.get("result")) orelse
                         string_of(object.get("subtype")) orelse "Claude Code failed";
-                    claude.push(.{ .failure = text });
+                    claude.push(.{ .failure = .{ .text = text } });
                     return;
                 };
                 if (claude.outstanding == 0) claude.push(.done);
@@ -1230,6 +1237,7 @@ pub const ClaudeAgent = struct {
     /// Starts the child. Returns the failure text of a start that did not happen.
     fn start_child(claude: *ClaudeAgent) error{OutOfMemory}!?[]const u8 {
         assert(!claude.live);
+        if (claude.config.start_refusal) |why| return why;
         if (IS_WINDOWS) return UNSUPPORTED_TEXT;
         var scratch: std.heap.ArenaAllocator = .init(claude.gpa);
         defer scratch.deinit();
@@ -1497,6 +1505,20 @@ test "runner claude: model: no setting takes the default model (YMIR_MODEL); a s
     claude.config.default_model = "anthropic/claude-x";
     try agent.select_model("");
     try testing.expectEqualStrings("", agent.stats().model);
+}
+
+test "runner claude: account refusal stops the backend before program lookup" {
+    const testing = std.testing;
+    var fake_clock: @import("../clock.zig").FakeClock = .{};
+    const reason = "the test harness cannot use the account login";
+    var claude: ClaudeAgent = .init(testing.allocator, testing.io, fake_clock.clock(), .{
+        .env = &.{},
+        .path_env = "",
+        .start_refusal = reason,
+    });
+    defer claude.deinit();
+    try claude.open();
+    try testing.expectEqualStrings(reason, claude.start_failure.?);
 }
 
 test "runner claude: interrupt wait: a cancel waits 2 s for Claude's turn to end" {

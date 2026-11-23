@@ -9,9 +9,45 @@
 const std = @import("std");
 const codec = @import("../wire/codec.zig");
 const run_module = @import("run.zig");
+const ProviderEnd = @import("../providers/transport.zig").Ended;
 
 pub const TYPE_END = "end";
 pub const TYPE_USAGE = "usage";
+const TOOL_HEAD = "{\"type\":\"active_tool\"";
+pub const TOOL_NAME_BYTES_MAX = 128;
+pub const TOOL_TAIL_BYTES_MAX = 600;
+// Each source byte can take up to six bytes after JSON escaping.
+pub const TOOL_SNAPSHOT_BYTES_MAX = 6 * (TOOL_NAME_BYTES_MAX + TOOL_TAIL_BYTES_MAX) + 64;
+
+/// A worker's last tool still in flight. An empty name clears a previous snapshot.
+pub const Tool = struct {
+    name: []const u8 = "",
+    output: []const u8 = "",
+};
+
+pub fn write_tool(out: *std.Io.Writer, tool: Tool) std.Io.Writer.Error!void {
+    try out.writeAll(TOOL_HEAD ++ ",\"name\":");
+    try codec.write_string(out, tool.name);
+    try out.writeAll(",\"output\":");
+    try codec.write_string(out, tool.output);
+    try out.writeAll("}\n");
+}
+
+pub fn last_tool(arena: std.mem.Allocator, output: []const u8) ?Tool {
+    // An exit can cut a new snapshot in half. Only complete lines replace the last one.
+    const last = std.mem.findScalarLast(u8, output, '\n') orelse return null;
+    var lines = std.mem.splitBackwardsScalar(u8, output[0..last], '\n');
+    while (lines.next()) |line| {
+        if (!is_tool_line(line)) continue;
+        const tool = codec.decode(Tool, arena, line, null) catch continue;
+        return if (tool.name.len > 0) tool else null;
+    }
+    return null;
+}
+
+fn is_tool_line(line: []const u8) bool {
+    return line.len <= TOOL_SNAPSHOT_BYTES_MAX and std.mem.startsWith(u8, line, TOOL_HEAD);
+}
 const USAGE_HEAD = "{\"type\":\"" ++ TYPE_USAGE ++ "\"";
 /// The longest usage line the host parses; a longer one is not a usage line.
 const USAGE_LINE_BYTES_MAX = 512;
@@ -23,6 +59,16 @@ pub const End = struct {
     /// The agent's last text (completed) or the failure text.
     text: []const u8 = "",
     usage: run_module.Usage = .{},
+    provider_end: ?ProviderEnd = null,
+
+    pub fn cause(end: End) run_module.EndCause {
+        const typed = end.provider_end orelse return run_module.cause_of_text(end.text, .provider);
+        return run_module.cause_of_failure(.{
+            .class = typed.class,
+            .status = typed.status,
+            .message = end.text,
+        });
+    }
 };
 
 pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
@@ -30,6 +76,10 @@ pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
     try out.writeAll(@tagName(end.status));
     try out.writeAll("\",\"text\":");
     try codec.write_string(out, end.text);
+    if (end.provider_end) |provider_end| {
+        try out.writeAll(",\"provider_end\":");
+        try std.json.Stringify.value(provider_end, .{}, out);
+    }
     try write_count(out, end.usage);
     try out.writeAll("}\n");
 }
@@ -70,13 +120,15 @@ pub fn parse_usage(line: []const u8) ?run_module.Usage {
 }
 
 /// Takes the usage lines out of the complete lines of `data`, in order, to `sink.call(usage)`.
-/// The other complete lines move to the front of `data`, then the last line that has no LF
-/// yet. `skip`: the first complete line is the end of a line too long to keep; it is dropped.
+/// Keeps the most recent complete tool snapshot and the other complete lines, then the
+/// partial line. `skip`: the first line is only the end of a line too long to keep.
 /// Returns the length of the bytes kept.
 pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usize {
     const complete = if (std.mem.findScalarLast(u8, data, '\n')) |last| last + 1 else 0;
     var kept: usize = 0;
     var at: usize = 0;
+    var tool_at: usize = 0;
+    var tool_len: usize = 0;
     // Each pass takes one line: `complete` bounds the passes.
     while (at < complete) {
         const line_end = (std.mem.findScalarPos(
@@ -95,6 +147,13 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
             sink.call(usage);
             continue;
         }
+        if (is_tool_line(line)) {
+            const after = tool_at + tool_len;
+            @memmove(data[tool_at..][0 .. kept - after], data[after..kept]);
+            kept -= tool_len;
+            tool_at = kept;
+            tool_len = line.len;
+        }
         @memmove(data[kept..][0..line.len], line);
         kept += line.len;
     }
@@ -104,9 +163,13 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
 
 /// The last end line in `output`; null: the runner wrote none. Strings live in `arena`.
 pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
-    const Line = struct { type: []const u8 = "", status: ?Status = null, text: []const u8 =
-        "",
-        usage: run_module.Usage = .{} };
+    const Line = struct {
+        type: []const u8 = "",
+        status: ?Status = null,
+        text: []const u8 = "",
+        usage: run_module.Usage = .{},
+        provider_end: ?ProviderEnd = null,
+    };
     var found: ?End = null;
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
@@ -121,6 +184,7 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
             .status = parsed.status orelse continue,
             .text = parsed.text,
             .usage = parsed.usage,
+            .provider_end = parsed.provider_end,
         };
     }
     return found;
@@ -170,6 +234,34 @@ test "workers wire: the end line goes out and comes back; other lines are skippe
         arena.allocator(),
         "{\"type\":\"end\",\"status\":\"odd\"}\n",
     ) == null);
+}
+
+test "workers wire: only the last complete tool snapshot stays for the exit" {
+    const Sink = struct {
+        fn call(_: @This(), _: run_module.Usage) void {}
+    };
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try write_tool(&buffer.writer, .{ .name = "bash", .output = "old" });
+    try buffer.writer.writeAll("noise\n");
+    try write_tool(&buffer.writer, .{ .name = "bash", .output = "é\r\nnew" });
+    try buffer.writer.writeAll(TOOL_HEAD ++ ",\"name\":\"cut");
+    var skip = false;
+    const data = buffer.written();
+    const kept = take_usage(Sink, data, &skip, .{});
+    try testing.expect(std.mem.find(u8, data[0..kept], "old") == null);
+    try testing.expect(std.mem.startsWith(u8, data[0..kept], "noise\n"));
+    const tool = last_tool(arena, data[0..kept]) orelse return error.MissingTool;
+    try testing.expectEqualStrings("bash", tool.name);
+    try testing.expectEqualStrings("é\r\nnew", tool.output);
+    buffer.writer.end = kept;
+    try buffer.writer.writeAll("\"}\n");
+    try write_tool(&buffer.writer, .{});
+    const cleared = buffer.written();
+    try testing.expect(last_tool(arena, cleared[0..take_usage(Sink, cleared, &skip, .{})]) == null);
 }
 
 test "workers wire: usage lines go to the sink in order; other lines and a partial line stay" {

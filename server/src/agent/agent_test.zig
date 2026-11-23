@@ -26,10 +26,14 @@ const fake = @import("../providers/fake.zig");
 const fold = @import("fold.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const FakeClock = @import("../clock.zig").FakeClock;
+const transport = @import("../providers/transport.zig");
+const recover = @import("../providers/recover.zig");
+const Credential = @import("../providers/adapter.zig").Credential;
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const History = @import("history.zig");
 const prompt = @import("prompt.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const transcript = @import("transcript.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const prices = @import("../spend/prices.zig");
@@ -51,6 +55,7 @@ const Harness = struct {
     url_buffer: [64]u8 = undefined,
     descriptor: Descriptor,
     clock: FakeClock = .{},
+    retry_clock: FakeClock = .{},
     native: Native,
     finished: bool = false,
 
@@ -66,7 +71,9 @@ const Harness = struct {
             .wire = .chat,
             .flags = .{ .keepwarm = keepwarm },
         };
+        h.finished = false;
         h.clock = .{};
+        h.retry_clock = .{};
         h.clock.set_wall_ms(1_800_000_000_000);
         h.native = .init(testing.allocator, io, h.clock.clock(), .{
             .descriptor = &h.descriptor,
@@ -74,8 +81,17 @@ const Harness = struct {
             .model = "m",
             .session = "s_test",
             .parts = .{ .cwd = "/p", .date = "2026-11-21" },
-            .transport = .{ .backoff_ms_first = 1, .backoff_ms_max = 2 },
+            .transport = .{
+                .clock = h.retry_clock.clock(),
+                .wait = .{ .context = &h.retry_clock, .wait_fn = advance_retry },
+                .jitter = 0.5,
+            },
         });
+    }
+
+    fn advance_retry(context: ?*anyopaque, ms: u32) void {
+        const clock: *FakeClock = @ptrCast(@alignCast(context.?));
+        clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
     }
 
     /// Ends the agent and waits for the server, which keeps the bodies it got until `close`.
@@ -85,6 +101,24 @@ const Harness = struct {
         h.native.deinit();
         // The server's last read ends when the client closes its connection.
         h.serving.await(testing.io) catch {};
+    }
+
+    fn start_recovery(h: *Harness, replies: []const fake.Reply, tools: *TestTools) !void {
+        try h.start(replies, false);
+        h.native.tools = tools.tools();
+        h.native.hooks = tools.hooks();
+    }
+
+    /// Join both sides without waiting for an unused reply. Recovery tests leave a spare reply
+    /// so an unexpected request is recorded instead of blocking on an unanswered connection.
+    fn finish_recovery(h: *Harness) ![][]u8 {
+        h.finished = true;
+        h.native.deinit();
+        h.serving.cancel(testing.io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => return err,
+        };
+        return h.server.bodies.items;
     }
 
     /// After a failed check the server may still wait for replies the agent never asked for.
@@ -115,6 +149,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             in_delta = false;
         }
         switch (output) {
+            .user_item => return error.TestUnexpectedResult,
             .pending => {
                 waited += 1;
                 try testing.io.sleep(.fromMilliseconds(1), .awake);
@@ -147,7 +182,14 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
             .compaction => |item| try w.print("compaction {s}\n", .{item.summary}),
-            .failure, .ended => |text| {
+            .retry_start => |retry| try w.print("retry {d}/{d} {t}\n", .{
+                retry.attempt,
+                retry.max,
+                retry.class,
+            }),
+            .retry_end => |end| try w.print("retry end {d} {t}\n", .{ end.attempt, end.class }),
+            .failure, .ended => {
+                const text = if (output == .failure) output.failure.text else output.ended;
                 try w.print("failure {s}\n", .{text});
                 return;
             },
@@ -325,6 +367,93 @@ test "agent core: two sessions on one fake provider both finish a turn" {
 }
 
 /// A recorded chat stream whose answer makes two calls: `bash` first, then `read`.
+const SteerTool = struct {
+    sender: *@import("../runner/coordination.zig"),
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        _: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const self: *SteerTool = @ptrCast(@alignCast(context));
+        const helpers = self.sender.helpers();
+        const result = helpers.call(
+            helpers.context,
+            arena,
+            .worker,
+            "{\"id\":\"yw_steer\",\"steer\":\"Switch to src/next.zig\"}",
+            stop,
+        ) catch return .{ .text = "could not steer", .is_error = true };
+        return .{ .text = result.text, .is_error = result.failed };
+    }
+
+    fn schemas(_: *anyopaque) []const types.ToolSchema {
+        return &TestTools.SCHEMAS;
+    }
+};
+
+test "running worker steer reaches the next provider request" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const worker_db = @import("../workers/db.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var sender: Coordination = undefined;
+    try sender.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer sender.deinit();
+    try worker_db.run_put(sender.db, gpa, &.{
+        .id = "yw_steer",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "Read src/old.zig",
+    }, "s_1", null);
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .workers = .init(gpa, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
+        .focus = .{
+            .state = .init(gpa, .worker, clock.clock().wall_ms()),
+            .clock = clock.clock(),
+            .io = io,
+            .cwd = "/p",
+            .notes = false,
+        },
+    };
+    defer sources.deinit();
+    try sources.focus.?.state.set_anchor("Read src/old.zig");
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: SteerTool = .{ .sender = &sender };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = SteerTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Read src/old.zig" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const steer = "[ymir steer from sup:s_1]\\nSwitch to src/next.zig";
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[0], steer) == null);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[1], steer) != null);
+    try testing.expectEqualStrings("Switch to src/next.zig", sources.focus.?.state.anchor);
+    try testing.expectEqual(0, try worker_db.mail_unread(sender.db, "yw_steer"));
+}
+
 const TWO_CALLS =
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index" ++
     "\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\"," ++
@@ -1099,7 +1228,11 @@ test "agent core: a failed call is sent again and the turn completes" {
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    try testing.expectEqualStrings("start\ndelta ok\nend ok\ndone\n", out.written());
+    try testing.expectEqualStrings(
+        "retry 1/4 transient\nretry 2/4 transient\nstart\ndelta ok\n" ++
+            "retry end 2 transient\nend ok\ndone\n",
+        out.written(),
+    );
     try h.finish();
     try testing.expectEqual(@as(usize, 3), h.server.bodies.items.len);
 }
@@ -1116,7 +1249,7 @@ test "agent core: after the retries the turn fails with the provider's error" {
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    try testing.expect(std.mem.startsWith(u8, out.written(), "failure "));
+    try expect_body(out.written(), "retry end 4 transient\nfailure HTTP 503: busy");
     try testing.expect(h.native.agent().next() == null);
     try h.finish();
     // The first attempt and 4 retries.
@@ -1221,6 +1354,475 @@ fn one_call(
         "data: [DONE]\n\n";
 }
 
+// The recovery tests check the turn, history and tool effects, not the parser event sequence.
+const RECOVERY_TEXT =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial answer\"}}]}\n\n";
+const RECOVERY_EDIT_FRAME = EDIT_CALL[0 .. std.mem.find(u8, EDIT_CALL, "\n\n").? + 2];
+const RECOVERY_CUT_CALL =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1," ++
+    "\"id\":\"cut_read\",\"type\":\"function\",\"function\":{\"name\":\"read\"," ++
+    "\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n";
+const RECOVERY_SPARE: fake.Reply = .{ .script = .{ .text = "unexpected request" } };
+
+fn expect_no_tool_effects(tools: *const TestTools) !void {
+    try testing.expect(!tools.started.load(.acquire));
+    try testing.expectEqualStrings("", tools.runs.items);
+    try testing.expectEqual(0, tools.before);
+    try testing.expectEqual(0, tools.after);
+}
+
+fn expect_no_tool_history(body: []const u8) !void {
+    try testing.expect(std.mem.find(u8, body, "\"tool_calls\":") == null);
+    try testing.expect(std.mem.find(u8, body, "\"role\":\"tool\"") == null);
+}
+
+test "agent recovery: a disconnect before the first frame retries the prompt" {
+    const replies = [_]fake.Reply{
+        .{ .disconnect = "" },
+        .{ .script = .{ .text = "recovered" } },
+        RECOVERY_SPARE,
+    };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "retry 1/4 transient\nstart\ndelta recovered\nretry end 1 transient\n" ++
+            "end recovered\ndone\n",
+        out.written(),
+    );
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expectEqualStrings(bodies[0], bodies[1]);
+    try expect_no_tool_effects(&tools);
+}
+
+test "agent recovery: a disconnect keeps the text but discards calls before retrying" {
+    const replies = [_]fake.Reply{
+        .{ .disconnect = RECOVERY_TEXT ++ RECOVERY_EDIT_FRAME },
+        .{ .script = .{ .text = "follow-up" } },
+        RECOVERY_SPARE,
+    };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "start\ndelta partial answer\nend partial answer\nretry 1/4 transient\n" ++
+            "start\ndelta follow-up\nretry end 1 transient\nend follow-up\ndone\n",
+        out.written(),
+    );
+    h.native.halt();
+    const history = h.native.history.items();
+    try testing.expectEqual(3, history.len);
+    try testing.expectEqualStrings("partial answer", history[1].blocks[0].text);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expectEqualStrings(bodies[0], bodies[1]);
+    try expect_no_tool_history(bodies[1]);
+    try expect_no_tool_effects(&tools);
+}
+
+test "agent recovery: a clean HTTP end without a terminal discards a valid edit" {
+    const replies = [_]fake.Reply{ .{ .recorded = RECOVERY_EDIT_FRAME }, RECOVERY_SPARE };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "failure the stream ended without a terminal event\n",
+        out.written(),
+    );
+    h.native.halt();
+    try testing.expectEqual(1, h.native.history.items().len);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(1, bodies.len);
+    try expect_no_tool_effects(&tools);
+}
+
+test "agent recovery: length discards both calls and sends the retained text" {
+    // The first edit is valid. The reference discards it with the cut second call.
+    const cut_batch = RECOVERY_TEXT ++ RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .recorded = cut_batch },
+        .{ .script = .{ .text = "finished" } },
+        RECOVERY_SPARE,
+    };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "start\ndelta partial answer\nend partial answer\n" ++
+            "start\ndelta finished\nend finished\ndone\n",
+        out.written(),
+    );
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "partial answer") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "cut at the output limit") != null);
+    try expect_no_tool_history(bodies[1]);
+    try expect_no_tool_effects(&tools);
+}
+
+test "agent recovery: empty and malformed batches share the two-continuation cap" {
+    const empty: fake.Reply = .{ .script = .{ .deltas = 0 } };
+    const broken: fake.Reply = .{ .recorded = RECOVERY_EDIT_FRAME ++ RECOVERY_CUT_CALL ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n" };
+    const replies = [_]fake.Reply{ empty, broken, empty, RECOVERY_SPARE };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "failure the provider returned no usable answer\n",
+        out.written(),
+    );
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(3, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "had no text and no tool call") != null);
+    try testing.expect(std.mem.find(u8, bodies[2], "tool batch was incomplete") != null);
+    try expect_no_tool_history(bodies[2]);
+    try expect_no_tool_effects(&tools);
+}
+
+test "agent recovery: a terminal request failure does not replay a completed edit" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = EDIT_CALL },
+        .{ .status = .{ .code = 400, .body = "{\"error\":{\"message\":\"request rejected\"}}" } },
+        RECOVERY_SPARE,
+    };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "tool edit {\"path\":\"a.zig\"}\nresult ran {\"path\":\"a.zig\"}\n" ++
+            "failure HTTP 400: request rejected\n",
+        out.written(),
+    );
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    const result = "\"role\":\"tool\",\"tool_call_id\":\"c1\"";
+    try testing.expect(std.mem.find(u8, bodies[1], result) != null);
+    try testing.expectEqualStrings("edit ", tools.runs.items);
+    try testing.expectEqual(1, tools.before);
+    try testing.expectEqual(1, tools.after);
+}
+
+test "agent recovery: cancel during backoff sends no extra HTTP request" {
+    const replies = [_]fake.Reply{
+        .{ .status = .{
+            .code = 503,
+            .body = "{\"error\":{\"message\":\"busy\"}}",
+            .headers = &.{.{ .name = "retry-after", .value = "30" }},
+        } },
+        RECOVERY_SPARE,
+    };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    // Exercise the real cancelable wait, not the fake clock advance.
+    h.native.config.transport.wait = null;
+    const agent = h.native.agent();
+
+    try agent.prompt(.{ .text = "go" });
+    // Only backoff waits on this event. A server-side reply signal would race the wait.
+    const ready_ms_max = 5_000;
+    for (0..ready_ms_max) |_| {
+        if (@atomicLoad(std.Io.Event, &h.native.abort_call.event, .acquire) == .waiting) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.BackoffNotReached;
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(1, bodies.len);
+    try expect_no_tool_effects(&tools);
+}
+
+const HANDOFF_BUSY: fake.Reply = .{ .status = .{ .code = 529, .body = "busy" } };
+const HANDOFF_FINAL: fake.Reply = .{ .script = .{ .text = "finished the task" } };
+const HANDOFF_PRIVATE =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"main-private\"}}]}\n\n";
+
+fn handoff_main(h: *Harness) void {
+    h.descriptor.quirks.glm = true;
+    h.descriptor.quirks.session_header = true;
+    h.descriptor.flags.thinking_in_history = true;
+    h.native.set_thinking(.medium);
+}
+
+fn handoff_worker(h: *const Harness) Descriptor {
+    var worker = h.descriptor;
+    worker.id = "worker-provider";
+    worker.quirks.glm = false;
+    return worker;
+}
+
+fn expect_body(body: []const u8, part: []const u8) !void {
+    try testing.expect(std.mem.find(u8, body, part) != null);
+}
+
+test "agent handoff: fallback keeps the result and sends the configured route once" {
+    const busy: [recover.RETRY_MAX + 1]fake.Reply = @splat(HANDOFF_BUSY);
+    const replies = [_]fake.Reply{.{ .recorded = HANDOFF_PRIVATE ++ EDIT_CALL }} ++ busy ++
+        [_]fake.Reply{ HANDOFF_FINAL, RECOVERY_SPARE };
+    var tools: TestTools = .{ .text = "file changed" };
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    handoff_main(&h);
+    const worker = handoff_worker(&h);
+    h.native.config.fallback = .{
+        .descriptor = &worker,
+        .credential = .{ .secret = "worker-key" },
+        .model = "backup",
+        .thinking = .high,
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Keep the goal and result." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "m to worker-provider/backup (transient recovery exhausted)");
+    try expect_body(out.written(), "end finished the task\ndone\n");
+    const bodies = try h.finish_recovery();
+    const next = 1 + busy.len;
+    try testing.expectEqual(next + 1, bodies.len);
+    try expect_body(bodies[1], "main-private");
+    for (bodies[2..next]) |body| try testing.expectEqualStrings(bodies[1], body);
+    try expect_body(bodies[next], "\"model\":\"backup\"");
+    try expect_body(bodies[next], "\"reasoning_effort\":\"high\"");
+    try expect_body(bodies[next], "Keep the goal and result.");
+    try expect_body(bodies[next], "\"tool_call_id\":\"c1\",\"content\":\"file changed");
+    try testing.expect(std.mem.find(u8, bodies[next], "main-private") == null);
+    const routes = h.server.routes.items;
+    for (routes[0..next]) |route| {
+        try testing.expectEqualStrings("Bearer test-key", route.authorization);
+    }
+    try testing.expectEqualStrings("Bearer worker-key", routes[next].authorization);
+    for (routes) |route| try testing.expectEqualStrings("s_test", route.session);
+    try testing.expectEqualStrings("edit ", tools.runs.items);
+    try testing.expectEqual(1, tools.ends);
+}
+
+test "agent handoff: a refused managed login can use fallback only once" {
+    const refused: fake.Reply = .{ .status = .{ .code = 401, .body = "login refused" } };
+    const attempt_count = recover.AUTH_RETRIES + 1;
+    const primary: [attempt_count]fake.Reply = @splat(refused);
+    const replies = primary ++ [_]fake.Reply{HANDOFF_FINAL} ++ primary ++
+        [_]fake.Reply{RECOVERY_SPARE};
+    const Login = struct {
+        renewals: u32 = 0,
+
+        fn prepare(
+            _: *anyopaque,
+            _: transport.Link,
+            current: Credential,
+            _: []u8,
+        ) transport.Login.Prepared {
+            return .{ .credential = current };
+        }
+
+        fn renew(context: *anyopaque, _: transport.Link, _: Credential, _: []u8) ?Credential {
+            const login: *@This() = @ptrCast(@alignCast(context));
+            login.renewals += 1;
+            return .{ .secret = "renewed-primary" };
+        }
+    };
+    var login: Login = .{};
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    handoff_main(&h);
+    const worker = handoff_worker(&h);
+    h.descriptor.auth = .subscription;
+    h.native.config.transport.login = .{
+        .context = &login,
+        .prepare_fn = Login.prepare,
+        .renew_fn = Login.renew,
+    };
+    h.native.config.fallback = .{
+        .descriptor = &worker,
+        .model = "backup",
+        .credential = .{ .secret = "worker-key" },
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "Keep this session." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "worker-provider/backup (login recovery exhausted)");
+    try expect_body(out.written(), "end finished the task\ndone\n");
+    h.native.set_model(&h.descriptor, .{ .secret = "test-key" }, "m");
+    out.clearRetainingCapacity();
+    try agent.prompt(.{ .text = "Try the primary again." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "failure HTTP 401: login refused");
+    try testing.expect(std.mem.find(u8, out.written(), "Model switch:") == null);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2 * attempt_count + 1, bodies.len);
+    try testing.expectEqual(2, login.renewals);
+    try expect_body(bodies[attempt_count], "Keep this session.");
+    try expect_body(bodies[attempt_count], "\"model\":\"backup\"");
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer renewed-primary", routes[1].authorization);
+    try testing.expectEqualStrings("Bearer worker-key", routes[attempt_count].authorization);
+    for (routes) |route| try testing.expectEqualStrings("s_test", route.session);
+}
+
+test "agent handoff: unset fallback and ineligible failures keep the primary route" {
+    const Case = struct { set: bool, reply: fake.Reply, message: []const u8 };
+    const cases = [_]Case{
+        .{ .set = false, .reply = HANDOFF_BUSY, .message = "HTTP 529" },
+        .{
+            .set = true,
+            .reply = .{ .status = .{ .code = 401, .body = "bad key" } },
+            .message = "HTTP 401",
+        },
+        .{
+            .set = true,
+            .reply = .{ .status = .{ .code = 400, .body = "invalid request" } },
+            .message = "HTTP 400",
+        },
+        .{
+            .set = true,
+            .reply = .{ .status = .{ .code = 429, .body = "insufficient_quota" } },
+            .message = "HTTP 429",
+        },
+    };
+    for (cases) |case| {
+        var replies: [recover.RETRY_MAX + 2]fake.Reply = @splat(case.reply);
+        const attempt_count = if (case.set) 1 else recover.RETRY_MAX + 1;
+        replies[attempt_count] = RECOVERY_SPARE;
+        var tools: TestTools = .{};
+        defer tools.runs.deinit(testing.allocator);
+        var h: Harness = undefined;
+        try h.start_recovery(replies[0 .. attempt_count + 1], &tools);
+        defer h.close();
+        const worker = handoff_worker(&h);
+        if (case.set) h.native.config.fallback = .{
+            .descriptor = &worker,
+            .model = "backup",
+            .credential = .{ .secret = "worker-key" },
+        };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "go" });
+        try pull(&h.native, &out, null);
+        try expect_body(out.written(), case.message);
+        try testing.expect(std.mem.find(u8, out.written(), "Model switch:") == null);
+        const bodies = try h.finish_recovery();
+        try testing.expectEqual(attempt_count, bodies.len);
+        for (h.server.routes.items) |route| {
+            try testing.expectEqualStrings("Bearer test-key", route.authorization);
+        }
+        try expect_no_tool_effects(&tools);
+    }
+}
+
+test "agent handoff: prewalk stays on Main for reads and switches after the first edit" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = HANDOFF_PRIVATE ++ comptime one_call("plan", "read", "{}") },
+        .{ .recorded = EDIT_CALL },
+        .{ .recorded = one_call("c2", "edit", "{}") },
+        HANDOFF_FINAL,
+        RECOVERY_SPARE,
+    };
+    for ([_]bool{ false, true }) |enabled| {
+        var tools: TestTools = .{ .text = "tool result" };
+        defer tools.runs.deinit(testing.allocator);
+        var h: Harness = undefined;
+        try h.start_recovery(&replies, &tools);
+        defer h.close();
+        handoff_main(&h);
+        const worker = handoff_worker(&h);
+        if (enabled) h.native.config.prewalk = .{
+            .descriptor = &worker,
+            .model = "worker",
+            .credential = .{ .secret = "worker-key" },
+            .thinking = .low,
+        };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "Plan then edit twice." });
+        try pull(&h.native, &out, null);
+        try testing.expectEqualStrings("read edit edit ", tools.runs.items);
+        try testing.expectEqual(2, tools.before);
+        try testing.expectEqual(2, tools.after);
+        try testing.expectEqual(1, tools.ends);
+        const bodies = try h.finish_recovery();
+        try testing.expectEqual(4, bodies.len);
+        try expect_body(bodies[0], "\"model\":\"m\"");
+        try expect_body(bodies[1], "\"model\":\"m\"");
+        try expect_body(bodies[1], "main-private");
+        try expect_body(bodies[1], "\"tool_call_id\":\"plan\"");
+        try testing.expectEqualStrings("Bearer test-key", h.server.routes.items[1].authorization);
+        const switches = std.mem.count(u8, out.written(), "Model switch:");
+        try testing.expectEqual(@as(usize, @intFromBool(enabled)), switches);
+        if (enabled) {
+            try expect_body(out.written(), "planning done; the first edit batch finished");
+        }
+        for (bodies[2..], h.server.routes.items[2..]) |body, route| {
+            try expect_body(body, if (enabled) "\"model\":\"worker\"" else "\"model\":\"m\"");
+            const low = "\"reasoning_effort\":\"low\"";
+            const thinking = "\"thinking\":{\"type\":\"enabled\"";
+            const effort = if (enabled) low else thinking;
+            try expect_body(body, effort);
+            const credential = if (enabled) "Bearer worker-key" else "Bearer test-key";
+            try testing.expectEqualStrings(credential, route.authorization);
+            try testing.expectEqualStrings("s_test", route.session);
+            try expect_body(body, "Plan then edit twice.");
+            try expect_body(body, "\"tool_call_id\":\"c1\",\"content\":\"tool result");
+            try testing.expectEqual(!enabled, std.mem.find(u8, body, "main-private") != null);
+        }
+        try expect_body(bodies[3], "\"tool_call_id\":\"c2\",\"content\":\"tool result");
+    }
+}
+
 /// Checkpoint, one exploring bash call, rewind with a report, then the text answer.
 const REWIND_REPLIES = [_]fake.Reply{
     .{ .recorded = one_call("k1", "checkpoint", "{\\\"goal\\\":\\\"find the bug\\\"}") },
@@ -1228,6 +1830,42 @@ const REWIND_REPLIES = [_]fake.Reply{
     .{ .recorded = one_call("r3", "rewind", "{\\\"report\\\":\\\"the bug is at a.zig:7\\\"}") },
     .{ .script = .{ .text = "done" } },
 };
+
+test "worker model change: the next request uses the pick and keeps the same turn" {
+    const replies = [_]fake.Reply{ .{ .recorded = TWO_CALLS }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.flags.effort_levels = true;
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    h.native.tools = tools.tools();
+    var calls: u32 = 0;
+    h.native.config.model_control = .{ .context = &calls, .read = struct {
+        fn apply(context: *anyopaque, native: *Native) error{OutOfMemory}!void {
+            const count: *u32 = @ptrCast(@alignCast(context));
+            count.* += 1;
+            if (count.* == 1) return;
+            native.use_model(.{
+                .descriptor = native.config.descriptor,
+                .credential = native.config.credential,
+                .model = "new-model",
+            });
+            native.set_thinking(.high);
+        }
+    }.apply };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "keep this prompt" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "new-model") == null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"model\":\"new-model\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "\"reasoning_effort\":\"high\"") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "keep this prompt") != null);
+}
 
 test "agent core: thinking: the setting goes out in the provider's form from the next request" {
     const replies = [_]fake.Reply{
@@ -1303,6 +1941,98 @@ test "agent core: tools mode all: every tool goes to the provider" {
         TestTools.SCHEMAS.len,
         Native.schemas_for(&TestTools.SCHEMAS, .codemode).len,
     );
+}
+
+test "agent core: codemode checkpoint and rewind schedule changes after the script" {
+    const AgentTool = @import("../codemode/agent_tool.zig");
+    const Catalog = @import("../codemode/catalog.zig");
+    const Empty = struct {
+        fn list(_: *anyopaque) []const Catalog.Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: bool,
+            _: *const std.atomic.Value(bool),
+        ) Catalog.StartError!Catalog.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(
+            _: *anyopaque,
+            _: Catalog.CallId,
+            _: std.mem.Allocator,
+        ) error{OutOfMemory}!Catalog.Result {
+            unreachable; // No call started.
+        }
+    };
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.id, "blocked")) return .{ .deny = "script not admitted" };
+            return .allow;
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("direct", "checkpoint", "{\\\"goal\\\":\\\"refuse\\\"}") },
+        .{ .recorded = one_call("blocked", "codemode", "{\\\"code\\\":\\\"return " ++
+            "tools.checkpoint{goal='blocked'}\\\"}") },
+        .{ .recorded = one_call("early", "codemode", "{\\\"code\\\":\\\"return " ++
+            "tools.rewind{report='too early', expect='fail'}\\\"}") },
+        .{ .recorded = one_call("mark", "codemode", "{\\\"code\\\":\\\"" ++
+            "text(tools.checkpoint{goal='find it'}); return 'checkpoint script finished'\\\"}") },
+        .{ .recorded = one_call("explore", "codemode", "{\\\"code\\\":\\\"" ++
+            "return 'unneeded exploration'\\\"}") },
+        // The second rewind can still use the checkpoint. Only its report takes effect.
+        .{ .recorded = one_call("report", "codemode", "{\\\"code\\\":\\\"" ++
+            "text(tools.rewind{report='discarded first report'}); " ++
+            "return tools.rewind{report='bug at a.zig:7', files=true, force=true}\\\"}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    for ([_]@import("../codemode/stream.zig").Mode{ .off, .on }) |mode| {
+        var unused: u8 = 0;
+        var codemode_tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = .{ .context = &unused, .vtable = &.{
+                .list = Empty.list,
+                .start = Empty.start,
+                .wait = Empty.wait,
+            } },
+            .mode = mode,
+        };
+        defer codemode_tool.deinit();
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.tools = codemode_tool.tools();
+        h.native.gate = .{ .check_fn = Gate.check };
+        h.native.set_tools_mode(.codemode);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "find the bug" });
+        try pull(&h.native, &out, null);
+        errdefer std.debug.print("codemode mode {t}:\n{s}", .{ mode, out.written() });
+        try testing.expect(h.native.rewind.mark == .none);
+        try testing.expect(h.native.rewind.rewound);
+        try testing.expect(std.mem.find(u8, out.written(), "Rewound 4 messages") != null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(replies.len, bodies.len);
+        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") != null);
+        try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
+        try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
+        try testing.expect(std.mem.find(u8, bodies[1], "checkpoint did not run") != null);
+        try testing.expect(std.mem.find(u8, bodies[2], "script not admitted") != null);
+        try testing.expect(std.mem.find(u8, bodies[3], "rewind: no checkpoint") != null);
+        const last = bodies[6];
+        try testing.expect(std.mem.find(u8, bodies[5], "unneeded exploration") != null);
+        try testing.expect(std.mem.find(u8, last, "unneeded exploration") == null);
+        try testing.expect(std.mem.find(u8, last, "discarded first report") == null);
+        try testing.expect(std.mem.find(u8, last, "checkpoint script finished") != null);
+        try testing.expect(std.mem.find(u8, last, "Checkpoint set (find it)") != null);
+        try testing.expect(std.mem.find(u8, last, "bug at a.zig:7\\n" ++ rewind.FILES_OFF) != null);
+    }
 }
 
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
@@ -1541,6 +2271,285 @@ test "agent core: file undo: a turn whose bash call writes is undone: the edit, 
     try testing.expectEqualStrings("gone\n", read_or_none(tmp.dir, arena, "gone.txt"));
     try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
     try testing.expect(try undo.undo_files(arena, .{}) == .no_turn);
+}
+
+/// The system message text of a chat body: the first message's content.
+fn system_text_of(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const first = value.object.get("messages").?.array.items[0].object;
+    try testing.expectEqualStrings("system", first.get("role").?.string);
+    return first.get("content").?.string;
+}
+
+test "agent core: the provider gets the system text of each role byte-equal to the reference" {
+    const Role = prompt.Role;
+    const cases = [_]struct { role: Role, golden: []const u8 }{
+        .{ .role = .main, .golden = @embedFile("testdata/system_main.txt") },
+        .{ .role = .supervisor, .golden = @embedFile("testdata/system_supervisor.txt") },
+        .{ .role = .worker, .golden = @embedFile("testdata/system_worker.txt") },
+        .{ .role = .reviewer, .golden = @embedFile("testdata/system_reviewer.txt") },
+        .{ .role = .oracle, .golden = @embedFile("testdata/system_oracle.txt") },
+    };
+    const instructions = [_]prompt.Instruction{.{ .path = "/h/AGENTS.md", .text = "rule" }};
+    for (cases) |case| {
+        const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        h.native.config.head = prompt.head_of(case.role, outcome_pieces.DEFAULT);
+        h.native.config.parts.instructions = &instructions;
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "one" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 1), h.server.bodies.items.len);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const system = try system_text_of(arena_state.allocator(), h.server.bodies.items[0]);
+        try testing.expectEqualStrings(case.golden, system);
+    }
+}
+
+test "agent core: an eager mention reaches the provider expanded; a refused read gives no body" {
+    const DenyRead = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.name, "read")) return .{ .deny = "Blocked by the test probe" };
+            return .allow;
+        }
+    };
+    const read_json = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"first\",\"kind\":\"function\"," ++
+        "\"first\":1,\"last\":3,\"depth\":0,\"text\":\"fn first() u32 {\\n    return 1; " ++
+        "// FIRST_BODY\\n}\"}]}";
+    const prompt_text = "Read @a.zig:first@";
+    for ([_]bool{ false, true }) |deny| {
+        const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var t: TestTools = .{ .text = read_json };
+        defer t.runs.deinit(testing.allocator);
+        h.native.tools = t.tools();
+        if (deny) h.native.gate = .{ .check_fn = DenyRead.check };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = prompt_text });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(@as(usize, 1), h.server.bodies.items.len);
+        const body = h.server.bodies.items[0];
+        const expanded = prompt_text ++ "\\n\\nYmir mention expansion (JSON metadata";
+        try testing.expect(std.mem.find(u8, body, expanded) != null);
+        if (deny) {
+            try testing.expectEqualStrings("", t.runs.items);
+            try testing.expect(std.mem.find(u8, body, "Blocked by the test probe") != null);
+            try testing.expect(std.mem.find(u8, body, "FIRST_BODY") == null);
+        } else {
+            try testing.expectEqualStrings("read ", t.runs.items);
+            try testing.expect(std.mem.find(u8, body, "\\\"status\\\":\\\"resolved\\\"") != null);
+            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "FIRST_BODY"));
+        }
+    }
+}
+
+const mention = @import("mention.zig");
+const MENTION_PROMPT = "  Plan @a.zig:first \n";
+const MENTION_STEER = "  café @a.zig:first@ @a.zig:later @blocked.zig:secret@ @a.zig:$@ \n";
+const MENTION_DENIED = "Blocked by the test probe.";
+
+// Read the actual chat request from the fake provider, not the prompt or history builder.
+fn last_user_text(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const messages = value.object.get("messages").?.array.items;
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        const message = messages[index].object;
+        if (std.mem.eql(u8, message.get("role").?.string, "user")) {
+            return message.get("content").?.string;
+        }
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn expect_mention_data(data: std.json.ObjectMap, text: []const u8, original: []const u8) !void {
+    const boundary = data.get("x-ymir/mention-original-bytes") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(i64, @intCast(original.len)), boundary.integer);
+    try testing.expectEqualStrings(text, data.get("text").?.string);
+}
+
+fn expect_mention_items(
+    arena: std.mem.Allocator,
+    live: []const u8,
+    snapshot: []const u8,
+    texts: [2][]const u8,
+) !void {
+    const originals = [2][]const u8{ MENTION_PROMPT, MENTION_STEER };
+    var count: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, live, '\n');
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params") orelse continue;
+        const tag = params.object.get("type") orelse continue;
+        if (!std.mem.eql(u8, tag.string, "item.started") and
+            !std.mem.eql(u8, tag.string, "item.completed")) continue;
+        const item = params.object.get("data").?.object;
+        if (!std.mem.eql(u8, item.get("kind").?.string, "user_message")) continue;
+        try testing.expect(count < 4);
+        try expect_mention_data(item.get("data").?.object, texts[count / 2], originals[count / 2]);
+        count += 1;
+    }
+    try testing.expectEqual(4, count);
+
+    const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, snapshot, .{});
+    count = 0;
+    for (saved.object.get("items").?.array.items) |value| {
+        const item = value.object;
+        if (!std.mem.eql(u8, item.get("kind").?.string, "user_message")) continue;
+        try testing.expect(count < texts.len);
+        try expect_mention_data(item.get("data").?.object, texts[count], originals[count]);
+        count += 1;
+    }
+    try testing.expectEqual(texts.len, count);
+}
+
+fn expect_provider_envelope(arena: std.mem.Allocator, text: []const u8) !void {
+    const envelope = try mention.mention_envelope(arena, text, MENTION_STEER.len);
+    try testing.expectEqualStrings(MENTION_STEER, envelope.original);
+    try testing.expectEqual(4, envelope.records.len);
+    const statuses = [_]mention.ExpansionStatus{ .resolved, .deferred, .failed, .invalid };
+    const names = [_][]const u8{
+        "@a.zig:first@", "@a.zig:later", "@blocked.zig:secret@", "@a.zig:$@",
+    };
+    for (envelope.records, statuses, names) |record, status, name| {
+        try testing.expectEqual(status, record.status);
+        const span = record.mention.?;
+        try testing.expectEqualStrings(name, envelope.original[span.start..span.end]);
+    }
+    const denied = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        envelope.records[2].raw,
+        .{},
+    );
+    try testing.expectEqualStrings(MENTION_DENIED, denied.object.get("error").?.string);
+    try testing.expect(denied.object.get("source") == null);
+    const invalid = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        envelope.records[3].raw,
+        .{},
+    );
+    try testing.expectEqualStrings(
+        "Lookup failed: incomplete or invalid symbol mention; original prompt retained. " ++
+            "Source not supplied.",
+        invalid.object.get("error").?.string,
+    );
+    try testing.expect(invalid.object.get("source") == null);
+    try testing.expectEqual(1, std.mem.count(u8, text, "FIRST_BODY"));
+}
+
+fn step_mention_turn(runner: *Runner) !void {
+    if (runner.waits_for_agent()) {
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+        runner.agent_woke();
+    }
+    try runner.step();
+}
+
+// A steer is raw while queued. Its next request, live events and saved item carry the suffix.
+test "agent core: a mention envelope reaches the next request and the session user item" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.find(u8, call.args, "blocked.zig") != null) {
+                return .{ .deny = MENTION_DENIED };
+            }
+            return .allow;
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "one" } },
+        .{ .script = .{ .text = "two" } },
+    };
+    const read_json =
+        \\{"items":[{"path":"a.zig","name":"first","kind":"function","first":1,"last":1,
+    ++ "\"text\":\"fn first() void {} // FIRST_BODY\"}]}";
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var tools: TestTools = .{ .text = read_json };
+    defer tools.runs.deinit(gpa);
+    h.native.tools = tools.tools();
+    h.native.gate = .{ .check_fn = Gate.check };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+            .root = root,
+            .session = "s_test",
+            .launch_folder = root,
+            .settings_files = .{},
+            .agent = h.native.agent(),
+            .clock = h.clock.clock(),
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        const request = "{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":";
+        const start = ",\"params\":{\"session\":\"s_test\",\"input\":{\"text\":";
+        const initial = try std.json.Stringify.valueAlloc(arena, MENTION_PROMPT, .{});
+        const initial_parts = [_][]const u8{ request, "1", start, initial, "}}}" };
+        const initial_line = try std.mem.concat(arena, u8, &initial_parts);
+        try runner.handle_line(initial_line);
+        var steps: u32 = 0;
+        while (steps < 10_000 and runner.message_id.items.len == 0) : (steps += 1) {
+            try step_mention_turn(&runner);
+        }
+        try testing.expect(runner.message_id.items.len > 0);
+        const steer = try std.json.Stringify.valueAlloc(arena, MENTION_STEER, .{});
+        const before = out.written().len;
+        const steer_line = try std.mem.concat(arena, u8, &.{ request, "2", start, steer, "}}}" });
+        try runner.handle_line(steer_line);
+        const queued = out.written()[before..];
+        try testing.expect(std.mem.find(u8, queued, steer) != null);
+        try testing.expect(std.mem.find(u8, queued, "Ymir mention expansion") == null);
+        while (steps < 10_000 and runner.busy()) : (steps += 1) try step_mention_turn(&runner);
+        try testing.expect(!runner.busy());
+    }
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "blocked.zig") == null);
+    for (bodies) |body| {
+        try testing.expect(std.mem.find(u8, body, "ymirMentionOriginalBytes") == null);
+        try testing.expect(std.mem.find(u8, body, "x-ymir/mention-original-bytes") == null);
+    }
+    try testing.expectEqualStrings("read ", tools.runs.items);
+    const first = try last_user_text(arena, bodies[0]);
+    const next = try last_user_text(arena, bodies[1]);
+    const initial = try mention.mention_envelope(arena, first, MENTION_PROMPT.len);
+    try testing.expectEqualStrings(MENTION_PROMPT, initial.original);
+    try testing.expectEqual(1, initial.records.len);
+    try testing.expectEqual(.deferred, initial.records[0].status);
+    try expect_provider_envelope(arena, next);
+
+    const db_path = try session.db_path(arena, root, "s_test");
+    var snapshot = try session.read_subscribe(gpa, .{
+        .db_path = db_path,
+        .session = "s_test",
+        .project_id = "",
+        .runner_ready = true,
+    });
+    defer snapshot.deinit(gpa);
+    try testing.expectEqual(session.Failure.none, snapshot.failure);
+    try expect_mention_items(arena, out.written(), snapshot.snapshot, .{ first, next });
 }
 
 test "agent core: N turns keep the cached prefix byte-equal; the policy goes after the pin" {
@@ -2241,6 +3250,7 @@ test "image input: the runner sends prompt, steer and queue images and stores th
     try testing.expectEqual(2, std.mem.count(u8, before_queue, url));
     try testing.expectEqual(3, std.mem.count(u8, bodies[bodies.len - 1], url));
     try testing.expectEqual(6, std.mem.count(u8, out.written(), images));
+    try testing.expect(std.mem.find(u8, out.written(), "x-ymir/mention-original-bytes") == null);
 
     const db_path = try session.db_path(gpa, root, "s_test");
     defer gpa.free(db_path);

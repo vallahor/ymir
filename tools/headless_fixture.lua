@@ -186,10 +186,14 @@ end
 
 -- git ARGS in the folder dir of the fixture, with a fixed identity.
 local function git(fx, dir, args)
-  local argv = { "git" }
+  local project = path.join(fx.base, dir)
+  assert(safe_root.check(fx.base, args[1] ~= "init" and project or nil,
+    project, fx.home, fx.tmp))
+  local argv = { "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1",
+    "HOME=" .. fx.home, "TMPDIR=" .. fx.tmp, "/usr/bin/git" }
   for _, a in ipairs(GIT_IDENTITY) do argv[#argv + 1] = a end
   for _, a in ipairs(args) do argv[#argv + 1] = a end
-  local r = proc.run(argv, { cwd = path.join(fx.base, dir), timeout = 60 })
+  local r = proc.run(argv, { cwd = project, timeout = 60 })
   if not r.ok then
     die("git " .. table.concat(args, " ") .. ": " .. tostring(r.error) .. " " .. tostring(r.stderr))
   end
@@ -197,8 +201,9 @@ end
 
 -- A git repository in dir on branch main, with one commit of the files (name -> text).
 local function repo(fx, dir, files)
+  assert(safe_root.check(fx.base, nil, path.join(fx.base, dir)))
   mkdir(fx, dir)
-  git(fx, dir, { "init", "-q", "-b", "main" })
+  git(fx, dir, { "init", "-q", "--template=", "-b", "main" })
   local names = {}
   for name in pairs(files) do names[#names + 1] = name end
   table.sort(names)
@@ -368,8 +373,14 @@ end
 local function build(script, base)
   local builder = builder_of[script]
   if not builder then die("no fixture for " .. script) end
+  assert(safe_root.check(base, nil))
   if not fs.is_dir(base) then die("no folder " .. base) end
+  assert(#assert(fs.list(base)) == 0, "fixture base must be empty")
   local fx = new_fixture(base)
+  fx.home, fx.tmp = path.join(base, "home"), path.join(base, "tmp")
+  assert(safe_root.check(base, nil, fx.home, fx.tmp))
+  assert(fs.mkdir(fx.home))
+  assert(fs.mkdir(fx.tmp))
   mkdir(fx, "launch")
   builders[builder](fx)
   local sessions = {}

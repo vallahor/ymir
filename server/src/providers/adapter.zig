@@ -10,6 +10,7 @@ const stream = @import("stream.zig");
 const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const responses = @import("responses.zig");
+const recover = @import("recover.zig");
 const Document = @import("../wire/document.zig");
 
 const Descriptor = descriptor_mod.Descriptor;
@@ -213,7 +214,7 @@ pub const Parser = struct {
         try parser.state.begin();
         if (parser.wire == .chat) try chat.finish_stop(&parser.state);
         if (!parser.state.terminal) {
-            try parser.state.fail(.fatal, "the stream ended without a terminal event");
+            try parser.state.fail(.permanent, "the stream ended without a terminal event");
         }
         return parser.state.events.items;
     }
@@ -234,17 +235,6 @@ pub const Parser = struct {
 pub const ERROR_BODY_BYTES_MAX: u32 = 64 * 1024;
 /// The most bytes of an error message kept from a body that is not JSON.
 pub const MESSAGE_BYTES_MAX: u32 = 400;
-
-/// The class of an HTTP failure. `auth_renew` only for a complete 401 before any stream frame
-/// with a host-managed login: the host renews once and sends the same request again.
-pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.ErrorClass {
-    if (status == 401 and auth == .subscription) return .auth_renew;
-    return switch (status) {
-        408, 409, 425, 429 => .retryable,
-        500...599 => .retryable,
-        else => .fatal,
-    };
-}
 
 /// The message of an error body: `error.message`, `error` as a string or `message`; else the
 /// body's first bytes. Lives in `arena` or in `body`.
@@ -293,17 +283,26 @@ pub fn refuses_login(arena: std.mem.Allocator, body: []const u8) std.mem.Allocat
     return false;
 }
 
-/// An HTTP failure as a normalized error.
+/// An HTTP failure as a normalized error: its class from the status, the body and the head's
+/// limits (`recover.classify`), and a usage limit's reset.
 pub fn failure_of(
     arena: std.mem.Allocator,
     status: u16,
     body: []const u8,
-    auth: descriptor_mod.Auth,
+    limits: recover.Limits,
+    now_ms: i64,
 ) std.mem.Allocator.Error!types.Failure {
     const message = try message_of(arena, body);
+    const class = try recover.classify(arena, status, body, limits);
     return .{
-        .class = class_of_status(status, auth),
+        .class = class,
         .message = try arena.print("HTTP {d}: {s}", .{ status, message }),
+        .status = status,
+        .wait_ms = limits.wait_ms,
+        .reset_ms = if (class == .quota)
+            recover.quota_reset(arena, body, limits.reset_ms, now_ms)
+        else
+            0,
     };
 }
 

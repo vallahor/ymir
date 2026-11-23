@@ -155,9 +155,15 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     if (intent_tool) |tool| try intent(ev, tool, &fields, &problems);
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
-    try check_fields(ev.arena, &fields, schema, intent_tool, &problems, &taken, &ignored);
+    const StartTool = enum { start, worker_start };
+    const starting = std.meta.stringToEnum(StartTool, name) != null;
+    const lenient = intent_tool != .plan and !starting;
+    try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
-    const list = try std.mem.join(ev.arena, ", ", schema.names);
+    const list = if (starting)
+        @import("start_fields.zig").TEXT
+    else
+        try std.mem.join(ev.arena, ", ", schema.names);
     if (problems.items.len > 0) {
         return eval.throw(
             ev,
@@ -217,18 +223,17 @@ fn apply(ev: *Eval, t: TableId, original: *const Fields, fields: *const Fields) 
     }
 }
 
-/// The schema check: typos taken, unknown fields ignored (or named, for plan), required
+/// The schema check: typos taken, unknown fields ignored or refused, required
 /// fields named with their choices.
 fn check_fields(
     arena: Allocator,
     fields: *Fields,
     schema: helpers.SchemaFields,
-    tool: ?Intent,
+    lenient: bool,
     problems: *std.ArrayList([]const u8),
     taken: *std.ArrayList([]const u8),
     ignored: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
-    const lenient = tool != .plan;
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     for (fields.items[0..fields.len]) |e| {

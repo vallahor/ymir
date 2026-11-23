@@ -111,15 +111,25 @@ pub const Retries = struct {
 };
 
 /// The end cause of a provider failure that reached the host (the provider client retried
-/// it first). A 429 is the provider's own refusal: it ends the call with `quota` and its
-/// message, which the end notice and the run row carry to clients; the host does not retry
-/// it. Quota percentages never stop a run: only this refusal does.
+/// it first). A usage limit is the provider's own refusal: it ends the call with `quota` and
+/// its message, which the end notice and the run row carry to clients; the host does not
+/// retry it. Quota percentages never stop a run: only this refusal does.
 pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
-    if (std.mem.startsWith(u8, failure.message, "HTTP 429")) return .quota;
     return switch (failure.class) {
-        .auth_renew => .login,
-        .retryable => .overload,
-        .fatal => .provider,
+        .quota => .quota,
+        .auth => .login,
+        .transient, .permanent => {
+            const fallback: EndCause = switch (failure.status) {
+                429, 529 => .overload,
+                502, 503, 504 => .connection,
+                else => if (std.mem.startsWith(u8, failure.message, "transport failure ("))
+                    .connection
+                else
+                    .provider,
+            };
+            // Neither class tells us which transient cause or which permanent cause it is.
+            return cause_of_text(failure.message, fallback);
+        },
     };
 }
 
@@ -202,6 +212,7 @@ pub fn cause_of_text(text: []const u8, fallback: EndCause) EndCause {
 /// The cause of a runner that went away: the text match with fallback `crash`; a match of
 /// `other`, `tool` or `context_limit` is a death too, not a refused request.
 pub fn cause_of_death(why: []const u8) EndCause {
+    if (std.mem.eql(u8, why, HOST_GONE)) return .host_restart;
     return switch (cause_of_text(why, .crash)) {
         .other, .tool, .context_limit => .crash,
         else => |cause| cause,
@@ -253,22 +264,27 @@ test "workers run: end causes from a text follow the match order; a death keeps 
     try std.testing.expectEqual(EndCause.crash, cause_of_death("context window full"));
 }
 
-test "workers run: a provider 429 is the quota cause; other failures keep their class" {
+test "workers run: a usage limit is the quota cause; other failures keep their class" {
     try std.testing.expectEqual(
         EndCause.quota,
-        cause_of_failure(.{ .class = .retryable, .message = "HTTP 429: slow down" }),
+        cause_of_failure(.{ .class = .quota, .message = "HTTP 429: usage limit reached" }),
+    );
+    // A short rate limit is a passing failure, not a quota.
+    try std.testing.expectEqual(
+        EndCause.overload,
+        cause_of_failure(.{ .class = .transient, .message = "HTTP 429: slow down" }),
     );
     try std.testing.expectEqual(
         EndCause.overload,
-        cause_of_failure(.{ .class = .retryable, .message = "HTTP 529: Overloaded" }),
+        cause_of_failure(.{ .class = .transient, .message = "HTTP 529: Overloaded" }),
     );
     try std.testing.expectEqual(
         EndCause.login,
-        cause_of_failure(.{ .class = .auth_renew, .message = "HTTP 401" }),
+        cause_of_failure(.{ .class = .auth, .message = "HTTP 401" }),
     );
     try std.testing.expectEqual(
         EndCause.provider,
-        cause_of_failure(.{ .class = .fatal, .message = "HTTP 400: bad" }),
+        cause_of_failure(.{ .class = .permanent, .message = "HTTP 400: bad" }),
     );
 }
 
@@ -389,6 +405,56 @@ pub const CleanupHow = enum { approve, keep, retry, discard };
 pub const CLEANUP_ASKS: u32 = 2;
 /// The host's automatic resumes per end cause and run.
 pub const RUN_RETRY_MAX: u8 = 2;
+
+/// The delay before the next automatic resume; null if the cause or count stops it.
+pub fn retry_delay_ms(cause: EndCause, spent: u8) ?i64 {
+    if (spent >= RUN_RETRY_MAX) return null;
+    const delays: [RUN_RETRY_MAX]i64 = switch (cause) {
+        .login, .overload => .{ 30_000, 120_000 },
+        .connection => .{ 10_000, 60_000 },
+        .start => .{ 5_000, 30_000 },
+        .host_restart => .{ 0, 0 },
+        .none,
+        .done,
+        .context_limit,
+        .tool,
+        .crash,
+        .cancelled,
+        .provider,
+        .limit,
+        .quota,
+        .other,
+        => return null,
+    };
+    return delays[spent];
+}
+
+pub const HOST_GONE = "the host that ran it stopped";
+
+test "workers run: only five end causes resume, with two delays for each cause" {
+    for (std.enums.values(EndCause)) |cause| {
+        const expected: [2]?i64 = switch (cause) {
+            .login, .overload => .{ 30_000, 120_000 },
+            .connection => .{ 10_000, 60_000 },
+            .start => .{ 5_000, 30_000 },
+            .host_restart => .{ 0, 0 },
+            .none,
+            .done,
+            .context_limit,
+            .tool,
+            .crash,
+            .cancelled,
+            .provider,
+            .limit,
+            .quota,
+            .other,
+            => .{ null, null },
+        };
+        try testing.expectEqual(expected[0], retry_delay_ms(cause, 0));
+        try testing.expectEqual(expected[1], retry_delay_ms(cause, 1));
+        try testing.expectEqual(null, retry_delay_ms(cause, 2));
+    }
+}
 
 /// What a running worker does now.
 pub const Activity = enum { unknown, requesting, thinking, writing, tool, retry, waiting };
@@ -539,6 +605,7 @@ pub const Run = struct {
     cwd: []const u8 = "",
     task: []const u8 = "",
     lessons: []const u8 = "",
+    scout_seed: []const u8 = "",
     agent: Agent = .worker,
     model: []const u8 = "",
     thinking: Thinking = .unset,
@@ -551,6 +618,7 @@ pub const Run = struct {
     /// The security mode of its agent.
     security: Security = .default,
     worktree: bool = false,
+    worktree_base: []const u8 = "",
     /// What the worktree-include copy skipped or could not do; its first prompt says it. Empty: all
     /// copied.
     wt_notice: []const u8 = "",
@@ -598,6 +666,8 @@ pub const Run = struct {
     wait_arg: []const u8 = "",
     /// A timer's end or the wait's timeout; 0: none.
     wait_until: i64 = 0,
+    /// A failed run that will resume at or after this time; 0: no pending resume.
+    retry_at: i64 = 0,
     window_at: i64 = 0,
     window_n: u32 = 0,
     /// Workers of one task under one parent; empty: none.

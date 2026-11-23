@@ -70,6 +70,8 @@ pub const Options = struct {
     capture_max: u32 = CAPTURE_MAX_DEFAULT,
     /// Bytes kept of stderr when not 0; 0: `capture_max`.
     stderr_capture_max: u32 = 0,
+    /// Keep the last bytes of stderr instead of the first.
+    stderr_tail: bool = false,
     /// The owner consumes stdout as it comes (`Child.take_stdout`): when the capture has less
     /// room than `STDOUT_BURST_MAX`, stdout is not read, the pipe fills and the program waits
     /// on its writes; nothing is dropped. Needs `capture_max` over `STDOUT_BURST_MAX`.
@@ -141,6 +143,7 @@ pub const Capture = struct {
     total: u64 = 0,
     max: u32,
     open: bool = false,
+    tail: bool = false,
 
     pub fn truncated(capture: *const Capture) bool {
         return capture.total > capture.data.items.len;
@@ -149,9 +152,18 @@ pub const Capture = struct {
     /// Keeps bytes up to the bound; the buffer was reserved at start, so this never allocates.
     pub fn append(capture: *Capture, bytes: []const u8) void {
         capture.total += bytes.len;
-        const room = capture.max - capture.data.items.len;
-        const keep = @min(room, bytes.len);
-        capture.data.appendSliceAssumeCapacity(bytes[0..keep]);
+        if (capture.tail) {
+            const keep = @min(capture.max, bytes.len);
+            const previous = capture.data.items;
+            const retained = @min(previous.len, capture.max - keep);
+            @memmove(previous[0..retained], previous[previous.len - retained ..]);
+            capture.data.items.len = retained;
+            capture.data.appendSliceAssumeCapacity(bytes[bytes.len - keep ..]);
+        } else {
+            const room = capture.max - capture.data.items.len;
+            const keep = @min(room, bytes.len);
+            capture.data.appendSliceAssumeCapacity(bytes[0..keep]);
+        }
     }
 };
 
@@ -175,6 +187,7 @@ pub fn start(
                 options.stderr_capture_max
             else
                 options.capture_max,
+            .tail = options.stderr_tail,
         },
         .stdout_flow = options.stdout_flow,
     };

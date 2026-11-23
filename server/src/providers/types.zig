@@ -145,17 +145,54 @@ pub const Usage = struct {
 
 pub const StopReason = enum { end_turn, tool_use, length, cancelled };
 
-pub const ErrorClass = enum {
-    /// The host may send the call again with backoff.
-    retryable,
-    /// A complete 401 before any frame: the host renews a host-managed login once.
-    auth_renew,
-    fatal,
+/// What a failed request is: how the call goes on. The tag names are the `cause` of the
+/// retry events and of the failed answer's error.
+pub const FailClass = enum {
+    /// A passing failure: sent again after a backoff.
+    transient,
+    /// A refused login: a host-managed login is renewed once a series, then sent again.
+    auth,
+    /// A usage limit: the call stops and says when it resets.
+    quota,
+    /// The request or the setup is wrong: the call stops.
+    permanent,
 };
 
 pub const Failure = struct {
-    class: ErrorClass,
+    class: FailClass,
+    /// The provider's text; it stays first in every text made from it.
     message: []const u8,
+    /// The HTTP status; 0: no response head.
+    status: u16 = 0,
+    /// The server's retry-after in milliseconds; 0: none.
+    wait_ms: u32 = 0,
+    /// A usage limit's reset in Unix milliseconds; 0: unknown.
+    reset_ms: i64 = 0,
+};
+
+/// The call sends the failed request again after `delay_ms`.
+pub const Retry = struct {
+    /// The retry's number in its series, from 1.
+    attempt: u32,
+    /// The series' limit of retries for this class.
+    max: u32,
+    delay_ms: u32,
+    class: FailClass,
+    /// The failure that the retry answers.
+    message: []const u8,
+};
+
+/// A series of retries ended: the request went through, or the last failure stopped it.
+pub const RetryEnd = struct {
+    success: bool,
+    /// The retries the series spent.
+    attempt: u32,
+    /// The last failure's class; with `success`, the class of the failures before it.
+    class: FailClass,
+    /// A usage limit's reset in Unix milliseconds; 0: unknown or none.
+    reset_ms: i64 = 0,
+    /// The last failure's text; empty with `success`.
+    message: []const u8 = "",
 };
 
 pub const ToolStart = struct {
@@ -184,13 +221,17 @@ pub const Event = union(enum) {
     usage: Usage,
     stop: StopReason,
     @"error": Failure,
+    /// The call waits, then sends the request again.
+    retry_start: Retry,
+    /// The call's series of retries ended.
+    retry_end: RetryEnd,
 
     /// Text, thinking or a tool call: the caller has seen part of an answer.
     pub fn is_content(event: Event) bool {
         return switch (event) {
             .text_delta, .thinking_start, .thinking_delta, .signature, .redacted_thinking => true,
             .tool_start, .tool_args_delta, .tool_end => true,
-            .usage, .stop, .@"error" => false,
+            .usage, .stop, .@"error", .retry_start, .retry_end => false,
         };
     }
 
@@ -229,6 +270,27 @@ pub const Event = union(enum) {
             .@"error" => |failure| {
                 try w.print(" {t} ", .{failure.class});
                 try codec.write_string(w, failure.message);
+            },
+            .retry_start => |retry| {
+                try w.print(" {d}/{d} {d}ms {t} ", .{
+                    retry.attempt,
+                    retry.max,
+                    retry.delay_ms,
+                    retry.class,
+                });
+                try codec.write_string(w, retry.message);
+            },
+            .retry_end => |end| {
+                try w.print(" {s} {d} {t}", .{
+                    if (end.success) "ok" else "failed",
+                    end.attempt,
+                    end.class,
+                });
+                if (end.reset_ms > 0) try w.print(" reset={d}", .{end.reset_ms});
+                if (end.message.len > 0) {
+                    try w.writeByte(' ');
+                    try codec.write_string(w, end.message);
+                }
             },
         }
     }

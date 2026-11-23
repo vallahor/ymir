@@ -36,8 +36,16 @@ const Tui = struct {
     ended: bool = false,
     status: u32 = 0,
 
-    fn start(pty: *const Pty, project_path: []const u8, tui_path: []const u8, hangup: Hangup) !Tui {
-        // After the fork, the child calls only async-signal-safe functions, then exec.
+    fn start(
+        pty: *const Pty,
+        root: []const u8,
+        project_path: []const u8,
+        state_dir: []const u8,
+        hangup: Hangup,
+    ) !Tui {
+        const tui_path = test_options.ymir_tui;
+        // The child gets everything ready before the fork: after it, the child calls only
+        // async-signal-safe functions, then exec.
         var tui_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const tui_len = try std.Io.Dir.cwd().realPathFile(testing.io, tui_path, &tui_buffer);
         var program_buffer: [PATH_BYTES_MAX]u8 = undefined;
@@ -49,9 +57,34 @@ const Tui = struct {
         );
         var project_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const project = try std.mem.printSentinel(&project_buffer, "{s}", .{project_path}, 0);
+        var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const home = try std.mem.printSentinel(&home_buffer, "HOME={s}/h", .{root}, 0);
+        var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const state = try std.mem.printSentinel(&state_buffer, "YMIR_STATE_DIR={s}", .{state_dir}, 0);
+        var tmp_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const tmp = try std.mem.printSentinel(&tmp_buffer, "TMPDIR={s}", .{root}, 0);
+        var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{state_dir});
+        const paths: []const []const u8 = &.{ home["HOME=".len..], state_dir, socket };
+        try ymir_client.fixture.safe_root.require(testing.allocator, testing.io, .{
+            .root = root,
+            .project = project,
+            .paths = paths,
+        });
         const argv = [_:null]?[*:0]const u8{program.ptr};
+        // A host that ymir-tui starts ends with the test process too.
+        var harness_buffer: [64]u8 = undefined;
+        const harness = try std.mem.printSentinel(&harness_buffer, "{s}={d}", .{
+            ymir_client.fixture.HARNESS_ENV,
+            ymir_client.fixture.self_pid(),
+        }, 0);
         const envp = [_:null]?[*:0]const u8{
-            "HOME=.", "TMPDIR=.", "YMIR_STATE_DIR=.", "PATH=/usr/bin:/bin", "TERM=xterm-256color",
+            home.ptr,
+            state.ptr,
+            tmp.ptr,
+            harness.ptr,
+            "PATH=/usr/bin:/bin",
+            "TERM=xterm-256color",
         };
         const terminal = pty.path();
         const pid = c.fork();
@@ -292,17 +325,29 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "run/host");
+    const cwd = std.Io.Dir.cwd();
+    const root = try ymir_client.fixture.safe_root.create(gpa, io, null);
+    defer gpa.free(root);
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("tui test: {s} stays: {t}", .{ root, err });
     var project_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const project = project_buffer[0..try tmp.dir.realPath(io, &project_buffer)];
-    var socket_buffer: [128]u8 = undefined;
-    const socket = try std.mem.print(
-        &socket_buffer,
-        ".zig-cache/tmp/{s}" ++ SOCKET_SUFFIX,
-        .{tmp.sub_path},
-    );
+    const project = try std.mem.print(&project_buffer, "{s}/p", .{root});
+    try ymir_client.fixture.init_project(gpa, io, root, project);
+    var state_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const state_dir = try std.mem.print(&state_buffer, "{s}/s", .{root});
+    var host_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const host_dir = try std.mem.print(&host_buffer, "{s}/run/host", .{state_dir});
+    var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const home = try std.mem.print(&home_buffer, "{s}/h", .{root});
+    var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const socket = try std.mem.print(&socket_buffer, "{s}" ++ SOCKET_SUFFIX, .{state_dir});
+    try ymir_client.fixture.safe_root.require(gpa, io, .{
+        .root = root,
+        .project = project,
+        .paths = &.{ host_dir, home, socket },
+    });
+    try cwd.createDirPath(io, host_dir);
+    try cwd.createDir(io, home, .default_dir);
     const address = try std.Io.net.UnixAddress.init(socket);
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
@@ -314,7 +359,7 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
     defer screen.terminal.deinit(gpa);
     var stream = screen.terminal.vtStream();
     defer stream.deinit();
-    var tui = try Tui.start(&pty, project, test_options.ymir_tui, hangup);
+    var tui = try Tui.start(&pty, root, project, state_dir, hangup);
     defer tui.stop();
     try readable(listener.socket.handle);
     const peer = try listener.accept(io);

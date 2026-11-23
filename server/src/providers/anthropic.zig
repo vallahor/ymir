@@ -714,10 +714,10 @@ fn message_delta(state: *stream.State, doc: *const Document) stream.Error!void {
                 stream.get(doc, stream.get(doc, delta, "stop_details"), "explanation"),
             );
             const text = if (why.len > 0) why else "the model refused to complete the request";
-            return state.fail(.fatal, try state.print("refusal: {s}", .{text}));
+            return state.fail(.permanent, try state.print("refusal: {s}", .{text}));
         },
         .sensitive => return state.fail(
-            .fatal,
+            .permanent,
             "sensitive: the provider stopped the answer (content flagged by its safety filters)",
         ),
         .end_turn => .end_turn,
@@ -732,8 +732,8 @@ const RETRYABLE_KINDS = std.StaticStringMap(void).initComptime(.{
 });
 
 /// The class of an `error` event by its type.
-fn class_of_kind(kind: []const u8) types.ErrorClass {
-    return if (RETRYABLE_KINDS.has(kind)) .retryable else .fatal;
+fn class_of_kind(kind: []const u8) types.FailClass {
+    return if (RETRYABLE_KINDS.has(kind)) .transient else .permanent;
 }
 
 /// The usage of `message_start`: `input_tokens` is already the uncached part.

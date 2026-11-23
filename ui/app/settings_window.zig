@@ -73,7 +73,10 @@ const Sizes = struct {
             .nav_gap = m.gap(.xs),
             .narrow = narrow,
             // The icons-only nav of the reference: 52 logical pixels.
-            .rail = if (!narrow) m.side_panel_width else if (pixel) 52 * scale else row + inset,
+            .rail = if (pixel) (if (narrow) @as(f32, 52) else 208) * scale else if (narrow)
+                row + inset
+            else
+                m.side_panel_width,
             .search = if (narrow) row + 2 * search_padding else 0,
         };
     }
@@ -152,6 +155,7 @@ pub const Window = struct {
         palette: *Palette,
         status: *const Status,
         chat_rich_blocks: *bool,
+        shadows: *bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
         if (window.revision != palette.schema_revision) {
@@ -175,9 +179,14 @@ pub const Window = struct {
         defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
-        const restore = try window.title_bar(ctx, palette, sizes, editing);
+        const restore = try window.title_bar(ctx, palette, sizes, editing, !shadows.*);
         if (!window.shown) return null;
-        if (restore) window.restoring = 0;
+        if (restore) {
+            window.restoring = 0;
+            if (window.schema_page == .appearance and ctx.metrics.unit == .pixel) {
+                shadows.* = true;
+            }
+        }
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
             if (palette.shown) {
@@ -214,7 +223,7 @@ pub const Window = struct {
             .clip_x = true,
             .clip_y = true,
             .padding_x = if (pixel) .md else .none,
-            .padding_top = if (pixel) .sm else .none,
+            .padding_top = if (pixel) .md else .none,
             .padding_bottom = if (pixel) .md else .none,
         });
         if (!sizes.narrow) {
@@ -255,6 +264,7 @@ pub const Window = struct {
             sizes,
             clipped != null,
             chat_rich_blocks,
+            shadows,
         );
         return restored orelse chosen;
     }
@@ -266,6 +276,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         editing: bool,
+        shadows_off: bool,
     ) Error!bool {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_header",
@@ -293,7 +304,10 @@ pub const Window = struct {
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
         if (window.schema_page) |page| if (!editing) {
-            const disabled = !page_dirty(palette, page) or window.restoring != null;
+            const display_dirty = page == .appearance and ctx.metrics.unit == .pixel and
+                shadows_off;
+            const disabled = window.restoring != null or
+                (!display_dirty and !page_dirty(palette, page));
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
                 .tip = "Restore defaults",
                 .tag = "settings_restore",
@@ -375,29 +389,66 @@ pub const Window = struct {
             ctx.handle(event, @src());
             ctx.refresh(@src());
         }
+        try window.search_box(ctx, sizes, id != .none and ctx.focus == id);
+    }
+
+    fn search_box(window: *Window, ctx: *Context, sizes: Sizes, focused: bool) Error!void {
+        const pixels = ctx.metrics.unit == .pixel;
+        const scale = ctx.metrics.line / 20;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_search",
             .width = .grow,
-            .height = .{ .fixed = sizes.row },
+            .height = .{ .fixed = if (pixels) 32 * scale else sizes.row },
             .align_y = .center,
-            .padding_x = .sm,
-            .fill = .surface,
+            .padding_x = if (pixels) .md else .sm,
+            .gap = if (pixels) .xs else .none,
+            .fill = if (pixels) ctx.options.theme.title_fill else .surface,
             .border = .thin,
-            .border_color = if (id != .none and ctx.focus == id) .focus else .border,
+            .border_color = if (focused) .border_focus else .border,
+            .overlay_border = pixels,
             .clip_x = true,
-            .radius = .inner,
+            .radius = if (pixels) .group else .inner,
         });
         defer ymui.row_end(ctx);
+        if (pixels) {
+            _ = try ymui.box_begin(ctx, @src(), .{
+                .width = .{ .fixed = 14 * scale },
+                .align_x = .start,
+                .align_y = .center,
+            });
+            _ = try ymui.label(ctx, @src(), ymui.command.Icon.search.glyph(), .{
+                .tag = "settings_search_icon",
+                .icon = .search,
+                .icon_size = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+            ymui.box_end(ctx);
+        }
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &window.bytes, .len = window.len };
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.toolbar_pad));
+        const line = ctx.label_size(.{ .role = .ui }, " ").height;
         const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
             .tag = "settings_search_input",
             .accessible_label = "Search settings",
             .placeholder = "Search settings",
+            .placeholder_focused = pixels,
             .embedded = true,
-            .height = .grow,
+            .embedded_padding = if (pixels) .toolbar_pad else .none,
+            .height = if (pixels) .{ .fixed = line + 2 * padding } else .grow,
         });
         window.len = buffer.len;
-        if (typed.changed) window.cursor = 0;
+        if (typed.changed) {
+            window.cursor = 0;
+            ctx.refresh(@src());
+        }
+        if (pixels and !typed.focused and window.len == 0) {
+            _ = try ymui.label(ctx, @src(), "/", .{
+                .tag = "settings_search_hint",
+                .color = .faint_text,
+                .wrap = .none,
+            });
+        }
     }
 
     fn result_key(
@@ -563,6 +614,7 @@ pub const Window = struct {
         sizes: Sizes,
         tip: bool,
         chat_rich_blocks: *bool,
+        shadows: *bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -588,7 +640,9 @@ pub const Window = struct {
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
         if (page == .appearance and ctx.metrics.unit == .pixel) {
+            try controls.section_header(ctx, @src(), "Display", .{});
             try rich_blocks_row(ctx, chat_rich_blocks);
+            try shadows_row(ctx, shadows);
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
@@ -597,7 +651,6 @@ pub const Window = struct {
     }
 
     fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {
-        try controls.section_header(ctx, @src(), "Display", .{});
         const row = try controls.settings_row_begin(ctx, @src(), .{
             .title = "Rich blocks in chat",
             .description = "Show charts, plots and tables instead of their source text.",
@@ -606,6 +659,17 @@ pub const Window = struct {
         defer controls.settings_row_end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
+    }
+
+    fn shadows_row(ctx: *Context, enabled: *bool) Error!void {
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Shadows",
+            .description = "Show drop shadows under menus, popups, tab bars and cards.",
+            .dirty = !enabled.*,
+        });
+        defer controls.settings_row_end(ctx);
+        if (row.reset) enabled.* = true;
+        _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.
@@ -973,7 +1037,7 @@ fn value_field(ctx: *Context, tag: []const u8, value: []const u8) Error!bool {
         .height = .{ .fixed = if (pixel) 28 * ctx.metrics.line / 20 else 1 },
         .align_y = .center,
         .padding_x = .sm,
-        .fill = .input,
+        .fill = if (pixel) ctx.options.theme.title_fill else .input,
         .border = .thin,
         .border_color = if (hit.ring) .focus else if (hit.hovered) .border_focus else .border,
         .radius = .inner,

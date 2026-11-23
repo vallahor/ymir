@@ -66,6 +66,8 @@ spill_number: u64 = 0,
 /// The session's kept run for a resume{} call (resume.zig). The agent runs one codemode
 /// call at a time and folds between batches: no lock.
 kept: resume_module.Slot = .{},
+/// JSON values shared by all codemode calls in this session, including after a fold.
+session_store: codemode.SessionStore = .{},
 /// The outcome pieces on (`YMIR_OUTCOME`); without `resume` no run is kept.
 outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 
@@ -100,6 +102,7 @@ const SPILL_NAME_MAX: u32 = 64;
 
 const Streaming = struct {
     stream: ?*Stream = null,
+    rewind: ?seam.RewindCatalog = null,
     id: [CALL_ID_MAX]u8 = undefined,
     id_len: u32 = 0,
     serial: u32 = 0,
@@ -126,6 +129,7 @@ pub fn tools(tool: *AgentTool) agent_tools.Tools {
 pub fn deinit(tool: *AgentTool) void {
     for (&tool.streams) |*slot| tool.end_stream(slot);
     tool.kept.deinit();
+    tool.session_store.deinit(tool.gpa);
     tool.gpa.free(tool.explore.request);
 }
 
@@ -196,8 +200,13 @@ fn folded(context: *anyopaque) void {
     tool.kept.drop(.fold);
 }
 
-fn end_stream(_: *AgentTool, slot: *Streaming) void {
+fn end_stream(tool: *AgentTool, slot: *Streaming) void {
+    if (slot.rewind) |*rewind| {
+        if (slot.stream) |s| s.stop.store(true, .release);
+        rewind.discard();
+    }
     if (slot.stream) |s| s.destroy();
+    if (slot.rewind) |*rewind| rewind.deinit(tool.gpa);
     slot.* = .{};
 }
 
@@ -214,12 +223,13 @@ fn stream(context: *anyopaque, call: agent_tools.Call) void {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     if (tool.mode == .off) return;
     if (!std.mem.eql(u8, call.name, NAME) or call.id.len > CALL_ID_MAX) return;
-    const slot = tool.find_stream(call.id) orelse tool.open_stream(call.id) orelse return;
+    const slot = tool.find_stream(call.id) orelse tool.open_stream(call) orelse return;
     // No memory for the early reads: the call still runs whole at its end.
     slot.stream.?.feed(call.args_json) catch tool.end_stream(slot);
 }
 
-fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
+fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
+    const id = call.id;
     var pick = &tool.streams[0];
     for (&tool.streams) |*slot| {
         if (slot.stream == null) {
@@ -241,12 +251,20 @@ fn open_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
         .root = tool.root(),
         .notes = tool.notes,
         .rewrite_noted = &tool.rewrite_noted,
+        .session_store = &tool.session_store,
         .explore = &tool.explore,
         .outcome = tool.outcome,
     };
+    if (config.mode == .on and call.rewind != null) {
+        pick.rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return null;
+    }
+    const catalog = if (pick.rewind) |*rewind| rewind.catalog() else tool.catalog;
     // No memory for the early reads: the call still runs whole at its end.
-    pick.stream = Stream.create(tool.gpa, tool.io, tool.catalog, config) catch |err| switch (err) {
-        error.OutOfMemory => return null,
+    pick.stream = Stream.create(tool.gpa, tool.io, catalog, config) catch |err| switch (err) {
+        error.OutOfMemory => {
+            tool.end_stream(pick);
+            return null;
+        },
     };
     @memcpy(pick.id[0..id.len], id);
     pick.id_len = @intCast(id.len);
@@ -302,6 +320,11 @@ fn run(
         const s = slot.stream.?;
         // `on` mode: the statements ran while the arguments streamed; take that run.
         if (s.config.mode == .on and !resume_call) {
+            // A different final script must not admit the streamed script's owner calls.
+            if (slot.rewind) |*rewind| {
+                const same = s.decoder.state == .done and std.mem.eql(u8, s.code.items, args.code);
+                rewind.admit(if (same) call.rewind else null, stop);
+            }
             const done = s.finish(arena, args.code, stop) catch return .{
                 .text = OUT_OF_MEMORY,
                 .is_error = true,
@@ -335,7 +358,17 @@ fn run(
             }
         }
     }
-    const result = codemode.run(tool.gpa, arena, tool.catalog, args.code, .{
+    var rewind: seam.RewindCatalog = undefined;
+    const catalog = if (call.rewind) |owner| joined: {
+        rewind = seam.RewindCatalog.init(tool.gpa, tool.io, tool.catalog) catch return .{
+            .text = OUT_OF_MEMORY,
+            .is_error = true,
+        };
+        rewind.admit(owner, stop);
+        break :joined rewind.catalog();
+    } else tool.catalog;
+    defer if (call.rewind != null) rewind.deinit(tool.gpa);
+    const result = codemode.run(tool.gpa, arena, catalog, args.code, .{
         .stop = stop,
         .steered = call.steered,
         .observer = call.observer,
@@ -350,6 +383,8 @@ fn run(
         .root = tool.root(),
         .notes = tool.notes,
         .rewrite_noted = &tool.rewrite_noted,
+        .session_store = &tool.session_store,
+        .store_allocator = tool.gpa,
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,
         .explore = &tool.explore,
         .outcome = tool.outcome,

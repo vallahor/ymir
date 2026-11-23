@@ -16,6 +16,7 @@ const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
+const FakeClock = @import("../clock.zig").FakeClock;
 const Document = @import("../wire/document.zig");
 
 const Block = types.Block;
@@ -509,35 +510,40 @@ test "providers golden 4: input is uncached in every recorded stream" {
 
 // 5. Error mapping
 
-test "providers golden 5: HTTP status classes on every wire" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
+test "providers golden 5: HTTP failures keep the provider's text, status and class" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     const body =
         \\{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}
     ;
-    for ([_][]const u8{ "anthropic", "openai-chatgpt", "openai", "zai" }) |id| {
-        const entry = descriptor.find(id).?;
-        const limited = try adapter.failure_of(arena.allocator(), 429, body, entry.auth);
-        try testing.expectEqual(types.ErrorClass.retryable, limited.class);
-        try testing.expectEqualStrings("HTTP 429: slow down", limited.message);
-        try testing.expectEqual(
-            types.ErrorClass.retryable,
-            adapter.class_of_status(529, entry.auth),
-        );
-        try testing.expectEqual(
-            types.ErrorClass.retryable,
-            adapter.class_of_status(500, entry.auth),
-        );
-        try testing.expectEqual(types.ErrorClass.fatal, adapter.class_of_status(400, entry.auth));
-        const renew: types.ErrorClass = if (entry.auth == .subscription) .auth_renew else .fatal;
-        try testing.expectEqual(renew, adapter.class_of_status(401, entry.auth));
+    const limited = try adapter.failure_of(arena, 429, body, .{ .wait_ms = 3000 }, 0);
+    try testing.expectEqual(types.FailClass.transient, limited.class);
+    try testing.expectEqualStrings("HTTP 429: slow down", limited.message);
+    try testing.expectEqual(@as(u16, 429), limited.status);
+    try testing.expectEqual(@as(u32, 3000), limited.wait_ms);
+    try testing.expectEqual(@as(i64, 0), limited.reset_ms);
+    const statuses = [_]struct { status: u16, class: types.FailClass }{
+        .{ .status = 529, .class = .transient },
+        .{ .status = 500, .class = .transient },
+        .{ .status = 400, .class = .permanent },
+        // A 401 is a refused login or key on every auth; only a login renews it.
+        .{ .status = 401, .class = .auth },
+    };
+    for (statuses) |case| {
+        const failure = try adapter.failure_of(arena, case.status, "{}", .{}, 0);
+        try testing.expectEqual(case.class, failure.class);
     }
-    const plain = try adapter.failure_of(
-        arena.allocator(),
-        502,
-        "<html>Bad gateway</html>",
-        .bearer,
+    const quota = try adapter.failure_of(
+        arena,
+        429,
+        "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":60}}",
+        .{},
+        1_000,
     );
+    try testing.expectEqual(types.FailClass.quota, quota.class);
+    try testing.expectEqual(@as(i64, 61_000), quota.reset_ms);
+    const plain = try adapter.failure_of(arena, 502, "<html>Bad gateway</html>", .{}, 0);
     try testing.expectEqualStrings("HTTP 502: <html>Bad gateway</html>", plain.message);
 }
 
@@ -547,41 +553,41 @@ test "providers golden 5: error events on every wire" {
         \\data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
         \\
         \\
-    , "error retryable \"overloaded_error: Overloaded\"\n");
+    , "error transient \"overloaded_error: Overloaded\"\n");
     try expect_events(.anthropic,
         \\data: {"type":"error","error":{"type":"invalid_request_error","message":"bad"}}
         \\
         \\
-    , "error fatal \"invalid_request_error: bad\"\n");
+    , "error permanent \"invalid_request_error: bad\"\n");
     try expect_events(.anthropic,
         \\data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}
         \\
         \\
-    , "error fatal \"refusal: the model refused to complete the request\"\n");
+    , "error permanent \"refusal: the model refused to complete the request\"\n");
     try expect_events(.chat,
         \\data: {"error":{"message":"Rate limit reached","type":"requests","code":429}}
         \\
         \\
-    , "error retryable \"Rate limit reached\"\n");
+    , "error transient \"Rate limit reached\"\n");
     try expect_events(.chat,
         \\data: {"error":{"message":"Invalid model","type":"invalid_request_error"}}
         \\
         \\
-    , "error fatal \"Invalid model\"\n");
+    , "error permanent \"Invalid model\"\n");
     try expect_events(.responses,
         \\data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"try again"}}}
         \\
         \\
-    , "error retryable \"try again\"\n");
+    , "error transient \"try again\"\n");
     try expect_events(.responses,
         \\data: {"type":"error","error":{"code":"invalid_prompt","message":"bad input"}}
         \\
         \\
-    , "error fatal \"bad input\"\n");
+    , "error permanent \"bad input\"\n");
 }
 
 test "providers golden 5: a stream without a terminal event is fatal on every wire" {
-    const missing = "error fatal \"the stream ended without a terminal event\"\n";
+    const missing = "error permanent \"the stream ended without a terminal event\"\n";
     try expect_events(.anthropic,
         \\data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}
         \\
@@ -906,7 +912,7 @@ fn call_fake(
     collector: *Collector,
     options: transport.Options,
     frame_delay_ms: u32,
-) !struct { outcome: transport.Outcome, bodies_equal: bool } {
+) !struct { outcome: transport.Outcome, bodies_equal: bool, requests: u32 } {
     const gpa = testing.allocator;
     const io = testing.io;
     var server = try fake.Server.init(io, 0, replies);
@@ -940,12 +946,19 @@ fn call_fake(
     try detached.await(io);
     client.deinit();
     client = .{ .allocator = gpa, .io = io };
-    try serving.await(io);
+    if (outcome.attempts >= replies.len) {
+        try serving.await(io);
+    } else {
+        serving.cancel(io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => |other| return other,
+        };
+    }
     var bodies_equal = true;
     for (server.bodies.items) |body| {
         if (!std.mem.eql(u8, body, server.bodies.items[0])) bodies_equal = false;
     }
-    return .{ .outcome = outcome, .bodies_equal = bodies_equal };
+    return .{ .outcome = outcome, .bodies_equal = bodies_equal, .requests = server.served };
 }
 
 test "providers fake: recorded streams over HTTP give the events of a direct replay" {
@@ -974,69 +987,278 @@ test "providers fake: a scripted answer has the events of a recorded stream of t
     try testing.expectEqualStrings(STREAMS[3].events, collector.out.written());
 }
 
-test "providers transport: a retryable status is sent again with the same body" {
+/// The waits of a call on a fake clock: each wait moves the clock and is kept. The jitter is
+/// the middle, so a backoff is its base: 2, 4, 8 and 16 s.
+const Pace = struct {
+    /// The wall clock 2 h 13 min before RESET_MS.
+    clock: FakeClock = .{ .monotonic = 1, .wall = RESET_MS - 133 * 60_000 },
+    waits: [8]u32 = @splat(0),
+    count: u32 = 0,
+
+    const RESET_MS: i64 = 1_800_000_000_000;
+
+    fn options(pace: *Pace, base: transport.Options) transport.Options {
+        var out = base;
+        out.clock = pace.clock.clock();
+        out.wait = .{ .context = pace, .wait_fn = wait };
+        out.jitter = 0.5;
+        return out;
+    }
+
+    fn wait(context: ?*anyopaque, ms: u32) void {
+        const pace: *Pace = @ptrCast(@alignCast(context.?));
+        pace.waits[pace.count] = ms;
+        pace.count += 1;
+        pace.clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
+    }
+
+    fn waited(pace: *const Pace) []const u32 {
+        return pace.waits[0..pace.count];
+    }
+};
+
+const BUSY: fake.Reply = .{
+    .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" },
+};
+
+test "providers transport: a usage limit with a reset sends one request and ends with its reset" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    const replies = [_]fake.Reply{
-        .{ .status = .{
-            .code = 529,
-            .body = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"," ++
-                "\"message\":\"Overloaded\"}}",
-        } },
-        .{ .recorded = STREAMS[0].bytes },
-    };
-    const result = try call_fake(
-        &replies,
-        descriptor.find("anthropic").?,
-        &collector,
-        .{ .backoff_ms_first = 1 },
-        0,
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{.{ .status = .{
+        .code = 429,
+        .body = "{\"error\":{\"type\":\"usage_limit_reached\"," ++
+            "\"message\":\"The usage limit has been reached\",\"resets_at\":1800000000}}",
+    } }};
+    const target = descriptor.find("openai").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expectEqual(@as(u32, 1), result.outcome.attempts);
+    try testing.expectEqual(@as(usize, 0), pace.waited().len);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.quota, end.class);
+    // Not exhausted: the caller has no fallback for a usage limit.
+    try testing.expect(!end.exhausted);
+    try testing.expectEqual(@as(u32, 0), end.tried);
+    try testing.expectEqual(Pace.RESET_MS, end.reset_ms);
+    try testing.expectEqualStrings(
+        "retry_end failed 0 quota reset=1800000000000 " ++
+            "\"HTTP 429: The usage limit has been reached\"\n" ++
+            "error quota \"HTTP 429: The usage limit has been reached " ++
+            "[quota: usage limit reached, resets 2027-01-15 08:00 UTC (in 2 h 13 min)]\"\n",
+        collector.out.written(),
     );
+    try testing.expectEqual(@as(usize, 1), count_of(collector.out.written(), "error "));
+}
+
+test "providers transport: Anthropic's rejected unified window is a usage limit at its reset" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{.{ .status = .{
+        .code = 429,
+        .body = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"," ++
+            "\"message\":\"Rate limited\"}}",
+        .headers = &.{
+            .{ .name = "anthropic-ratelimit-unified-status", .value = "rejected" },
+            .{ .name = "anthropic-ratelimit-unified-reset", .value = "1800000000" },
+        },
+    } }};
+    const target = descriptor.find("anthropic").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expectEqual(types.FailClass.quota, result.outcome.end.?.class);
+    try testing.expectEqual(Pace.RESET_MS, result.outcome.end.?.reset_ms);
+    try testing.expectEqual(@as(usize, 0), pace.waited().len);
+}
+
+test "providers transport: a passing 503 is sent again after 2 s with the same body" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{ BUSY, .{ .recorded = STREAMS[0].bytes } };
+    const target = descriptor.find("anthropic").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 2), result.requests);
     try testing.expectEqual(@as(u32, 2), result.outcome.attempts);
     try testing.expect(result.bodies_equal);
-    try testing.expectEqualStrings(STREAMS[0].events, collector.out.written());
-}
-
-test "providers transport: retries stop at the limit with the last error" {
-    const gpa = testing.allocator;
-    var collector: Collector = .{ .out = .init(gpa) };
-    defer collector.out.deinit();
-    const busy: fake.Reply = .{
-        .status = .{ .code = 503, .body = "{\"error\":{\"message\":\"busy\"}}" },
-    };
-    const replies = [_]fake.Reply{ busy, busy, busy };
-    const result = try call_fake(
-        &replies,
-        descriptor.find("openai").?,
-        &collector,
-        .{ .retry_max = 2, .backoff_ms_first = 1 },
-        0,
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expect(result.outcome.end == null);
+    try testing.expect(!result.outcome.failed);
+    try testing.expectEqualStrings(
+        "retry_start 1/4 2000ms transient \"HTTP 503: busy\"\n" ++ STREAMS[0].events ++
+            "retry_end ok 1 transient\n",
+        collector.out.written(),
     );
-    try testing.expectEqual(@as(u32, 3), result.outcome.attempts);
-    try testing.expect(result.outcome.failed);
-    try testing.expectEqualStrings("error retryable \"HTTP 503: busy\"\n", collector.out.written());
 }
 
-test "providers transport: a fatal status is not sent again" {
+test "providers transport: a cut after a text delta sends the same request again" {
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies: []const fake.Reply = &.{
+        .{ .disconnect = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"}}]}\n\n" },
+        .{ .recorded = STREAMS[3].bytes },
+    };
+    const target = descriptor.find("openai").?;
+    const result = try call_fake(replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(2, result.requests);
+    try testing.expect(result.bodies_equal);
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expect(!result.outcome.failed);
+    try testing.expectEqualStrings(
+        "text_delta \"cut\"\n" ++
+            "retry_start 1/4 2000ms transient " ++
+            "\"transport failure (read): HttpChunkTruncated\"\n" ++
+            STREAMS[3].events ++ "retry_end ok 1 transient\n",
+        collector.out.written(),
+    );
+}
+
+test "providers transport: a short 429 waits its retry-after; retry-after-ms wins" {
+    const gpa = testing.allocator;
+    const slow = "{\"error\":{\"message\":\"slow down\"}}";
+    const Case = struct { headers: []const std.http.Header, wait_ms: u32 };
+    const cases = [_]Case{
+        .{ .headers = &.{.{ .name = "retry-after", .value = "3" }}, .wait_ms = 3000 },
+        .{ .headers = &.{
+            .{ .name = "retry-after", .value = "9" },
+            .{ .name = "retry-after-ms", .value = "1500" },
+        }, .wait_ms = 1500 },
+    };
+    for (cases) |case| {
+        var collector: Collector = .{ .out = .init(gpa) };
+        defer collector.out.deinit();
+        var pace: Pace = .{};
+        const replies = [_]fake.Reply{
+            .{ .status = .{ .code = 429, .body = slow, .headers = case.headers } },
+            .{ .recorded = STREAMS[3].bytes },
+        };
+        const target = descriptor.find("openai").?;
+        const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+        try testing.expectEqual(@as(u32, 2), result.requests);
+        try testing.expectEqualSlices(u32, &.{case.wait_ms}, pace.waited());
+        try testing.expect(result.outcome.end == null);
+        const written = collector.out.written();
+        try testing.expect(std.mem.endsWith(u8, written, "retry_end ok 1 transient\n"));
+    }
+}
+
+test "providers transport: retries wait 2, 4, 8 and 16 s, then end with the last error" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{ BUSY, BUSY, BUSY, BUSY, BUSY };
+    const target = descriptor.find("openai").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 5), result.requests);
+    try testing.expectEqualSlices(u32, &.{ 2000, 4000, 8000, 16_000 }, pace.waited());
+    try testing.expect(result.outcome.failed);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.transient, end.class);
+    try testing.expect(end.exhausted);
+    try testing.expectEqual(@as(u32, 4), end.tried);
+    try testing.expectEqualStrings(
+        "retry_start 1/4 2000ms transient \"HTTP 503: busy\"\n" ++
+            "retry_start 2/4 4000ms transient \"HTTP 503: busy\"\n" ++
+            "retry_start 3/4 8000ms transient \"HTTP 503: busy\"\n" ++
+            "retry_start 4/4 16000ms transient \"HTTP 503: busy\"\n" ++
+            "retry_end failed 4 transient \"HTTP 503: busy\"\n" ++
+            "error transient \"HTTP 503: busy [transient: gave up after 4 retries]\"\n",
+        collector.out.written(),
+    );
+}
+
+test "providers transport: a retry-after over the cap ends the series at once" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{.{ .status = .{
+        .code = 503,
+        .body = "{\"error\":{\"message\":\"busy\"}}",
+        .headers = &.{.{ .name = "retry-after", .value = "61" }},
+    } }};
+    const target = descriptor.find("openai").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expectEqual(@as(usize, 0), pace.waited().len);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.transient, end.class);
+    // The caller may go on with its fallback model.
+    try testing.expect(end.exhausted);
+    try testing.expectEqual(@as(u32, 61_000), end.wait_ms);
+    try testing.expectEqualStrings("error transient \"HTTP 503: busy\"\n", collector.out.written());
+}
+
+test "providers transport: an invalid request sends one request and keeps the provider's text" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{.{ .status = .{
+        .code = 400,
+        .body = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad field\"}}",
+    } }};
+    const target = descriptor.find("anthropic").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expectEqual(@as(usize, 0), pace.waited().len);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.permanent, end.class);
+    try testing.expect(!end.exhausted);
+    const written = collector.out.written();
+    try testing.expectEqualStrings("error permanent \"HTTP 400: bad field\"\n", written);
+}
+
+test "providers transport: a refused user key sends one request and asks for no login" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
     const replies = [_]fake.Reply{
         .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"invalid x-api-key\"}}" } },
     };
-    const result = try call_fake(
-        &replies,
-        descriptor.find("anthropic").?,
-        &collector,
-        .{ .backoff_ms_first = 1 },
-        0,
-    );
-    try testing.expectEqual(@as(u32, 1), result.outcome.attempts);
+    const target = descriptor.find("anthropic").?;
+    const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expect(!result.outcome.renewed);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.auth, end.class);
+    try testing.expect(!end.exhausted);
     try testing.expectEqualStrings(
-        "error fatal \"HTTP 401: invalid x-api-key\"\n",
+        "error auth \"HTTP 401: invalid x-api-key [auth: the login or key was refused; " ++
+            "sign in again or check the key]\"\n",
         collector.out.written(),
     );
+}
+
+test "providers transport: a login provider with no credential strategy is not sent again" {
+    const gpa = testing.allocator;
+    const refused: fake.Reply = .{
+        .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
+    };
+    const Case = struct { reply: fake.Reply, class: types.FailClass };
+    for ([_]Case{
+        .{ .reply = BUSY, .class = .transient },
+        .{ .reply = refused, .class = .auth },
+    }) |case| {
+        var collector: Collector = .{ .out = .init(gpa) };
+        defer collector.out.deinit();
+        var pace: Pace = .{};
+        const replies = [_]fake.Reply{case.reply};
+        const target = descriptor.find("claude-subscription").?;
+        const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
+        try testing.expectEqual(@as(u32, 1), result.requests);
+        try testing.expectEqual(@as(usize, 0), pace.waited().len);
+        try testing.expectEqual(case.class, result.outcome.end.?.class);
+        try testing.expect(!result.outcome.end.?.exhausted);
+        try testing.expectEqual(@as(usize, 0), count_of(collector.out.written(), "retry_"));
+    }
 }
 
 const Renewer = struct {
@@ -1087,14 +1309,55 @@ test "providers transport: a 401 on a login renews once and sends the same body"
         .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" } },
         .{ .recorded = STREAMS[7].bytes },
     };
-    const result = try call_fake(&replies, descriptor.find("openai-chatgpt").?, &collector, .{
-        .login = renewer.login(),
-    }, 0);
+    var pace: Pace = .{};
+    const result = try call_fake(
+        &replies,
+        descriptor.find("openai-chatgpt").?,
+        &collector,
+        pace.options(.{ .login = renewer.login() }),
+        0,
+    );
     try testing.expectEqual(@as(u32, 1), renewer.prepared);
     try testing.expectEqual(@as(u32, 1), renewer.calls);
     try testing.expect(result.outcome.renewed);
     try testing.expect(result.bodies_equal);
-    try testing.expectEqualStrings(STREAMS[7].events, collector.out.written());
+    try testing.expectEqual(@as(u32, 2), result.requests);
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expectEqualStrings(
+        "retry_start 1/2 2000ms auth \"HTTP 401: token expired\"\n" ++ STREAMS[7].events ++
+            "retry_end ok 1 auth\n",
+        collector.out.written(),
+    );
+}
+
+const REFUSED: fake.Reply = .{
+    .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
+};
+
+test "providers transport: refusals after the renewal end at AUTH_RETRIES with one renewal" {
+    const gpa = testing.allocator;
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    var renewer: Renewer = .{};
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
+    const result = try call_fake(
+        &replies,
+        descriptor.find("openai-chatgpt").?,
+        &collector,
+        pace.options(.{ .login = renewer.login() }),
+        0,
+    );
+    try testing.expectEqual(@as(u32, 1), renewer.calls);
+    try testing.expectEqual(@as(u32, 3), result.requests);
+    try testing.expectEqualSlices(u32, &.{ 2000, 4000 }, pace.waited());
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.auth, end.class);
+    try testing.expect(end.exhausted);
+    try testing.expectEqual(@as(u32, 2), end.tried);
+    try testing.expect(std.mem.endsWith(u8, collector.out.written(), "retry_end failed 2 auth " ++
+        "\"HTTP 401: token expired\"\nerror auth \"HTTP 401: token expired " ++
+        "[auth: refused after a login refresh and 2 retries]\"\n"));
 }
 
 test "providers transport: a login that renewed before the request gets no second renewal" {
@@ -1102,15 +1365,19 @@ test "providers transport: a login that renewed before the request gets no secon
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
     var renewer: Renewer = .{ .prepare_renews = true };
-    const replies = [_]fake.Reply{
-        .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" } },
-    };
-    const result = try call_fake(&replies, descriptor.find("openai-chatgpt").?, &collector, .{
-        .login = renewer.login(),
-    }, 0);
+    var pace: Pace = .{};
+    const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
+    const result = try call_fake(
+        &replies,
+        descriptor.find("openai-chatgpt").?,
+        &collector,
+        pace.options(.{ .login = renewer.login() }),
+        0,
+    );
     try testing.expectEqual(@as(u32, 0), renewer.calls);
     try testing.expect(!result.outcome.renewed);
-    try testing.expectEqual(@as(u32, 1), result.outcome.attempts);
+    try testing.expectEqual(@as(u32, 3), result.outcome.attempts);
+    try testing.expectEqual(types.FailClass.auth, result.outcome.end.?.class);
 }
 
 test "providers transport: a login without a credential fails the call before a send" {
@@ -1125,7 +1392,7 @@ test "providers transport: a login without a credential fails the call before a 
     try testing.expect(result.outcome.failed);
     try testing.expectEqual(@as(u32, 0), renewer.calls);
     try testing.expectEqualStrings(
-        "error fatal \"No Claude subscription login found\"\n",
+        "error permanent \"No Claude subscription login found\"\n",
         collector.out.written(),
     );
 }

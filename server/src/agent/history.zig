@@ -15,6 +15,7 @@ gpa: std.mem.Allocator,
 arena: std.heap.ArenaAllocator,
 messages: std.ArrayList(Message) = .empty,
 has_fold: bool = false,
+reasoning_from: u32 = 0,
 
 /// The most messages the history holds; a fold runs long before this.
 pub const MESSAGES_MAX: u32 = 100_000;
@@ -81,6 +82,7 @@ pub fn fold(history: *History, note: []const u8, keep_from: usize) error{OutOfMe
     history.messages = list;
     history.arena = next;
     history.has_fold = true;
+    history.reasoning_from = @intCast(1 + (history.reasoning_from -| keep_from));
 }
 
 /// The messages from `from` on leave the history (a rewind). As with a fold, the kept
@@ -99,7 +101,49 @@ pub fn truncate(history: *History, from: usize) error{OutOfMemory}!void {
     history.arena.deinit();
     history.messages = list;
     history.arena = next;
+    history.reasoning_from = @intCast(@min(history.reasoning_from, from));
     if (from == 0) history.has_fold = false;
+}
+
+/// Provider-private reasoning before this message is not sent to the new model.
+pub fn model_changed(history: *History) void {
+    history.reasoning_from = @intCast(history.messages.items.len);
+}
+
+/// Keep call/result pairs and public text even when reasoning is not compatible.
+pub fn for_provider(
+    history: *const History,
+    arena: std.mem.Allocator,
+    rows: []const i64,
+) error{OutOfMemory}!struct { []const Message, []const i64 } {
+    const messages = history.items();
+    if (history.reasoning_from == 0) return .{ messages, rows };
+    var out: std.ArrayList(Message) = try .initCapacity(arena, messages.len);
+    var kept_rows: std.ArrayList(i64) = try .initCapacity(arena, rows.len);
+    for (messages[0..history.reasoning_from], 0..) |message, message_index| {
+        var kept: usize = 0;
+        for (message.blocks) |block| {
+            if (block != .thinking and block != .redacted_thinking) kept += 1;
+        }
+        if (kept == 0) continue;
+        if (message_index < rows.len) kept_rows.appendAssumeCapacity(rows[message_index]);
+        if (kept == message.blocks.len) {
+            out.appendAssumeCapacity(message);
+        } else {
+            const blocks = try arena.alloc(Block, kept);
+            var index: usize = 0;
+            for (message.blocks) |block| {
+                if (block == .thinking or block == .redacted_thinking) continue;
+                blocks[index] = block;
+                index += 1;
+            }
+            assert(index == blocks.len);
+            out.appendAssumeCapacity(.{ .role = message.role, .blocks = blocks });
+        }
+    }
+    out.appendSliceAssumeCapacity(messages[history.reasoning_from..]);
+    kept_rows.appendSliceAssumeCapacity(rows[@min(history.reasoning_from, rows.len)..]);
+    return .{ out.items, kept_rows.items };
 }
 
 /// The ids of the last assistant message's tool calls that have no result yet.

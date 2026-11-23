@@ -218,10 +218,10 @@ pub const SessionCatalog = struct {
         try session.plugin_catalog.set_skills(inputs.skills);
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
-        const top = if (inputs.coordination) |coordination|
-            try coordination.catalog(inner)
-        else
-            inner;
+        const top = if (inputs.coordination) |coordination| top: {
+            coordination.coordinator.scout = .{ .scout = &session.scout, .gate = inputs.gate };
+            break :top try coordination.catalog(inner);
+        } else inner;
         session.codemode = .{
             .gpa = gpa,
             .io = io,
@@ -1648,6 +1648,13 @@ test "session catalog: the codemode description of a worker with no report equal
     try expect_described(
         .{ .form = .worker, .tree_sitter = true },
         @embedFile("../codemode/testdata/description_oracle.txt"),
+    );
+}
+
+test "session catalog: a reviewer's codemode description equals the worker testdata" {
+    try expect_described(
+        .{ .form = prompt.Role.reviewer.form(), .tree_sitter = true, .report = true },
+        @embedFile("../codemode/testdata/description_worker.txt"),
     );
 }
 

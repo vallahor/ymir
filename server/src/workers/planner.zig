@@ -28,7 +28,7 @@ pub const LinkKind = enum(u8) { needs, uses };
 pub const EntryKind = enum(u8) { task, report, review, fix };
 pub const Verdict = enum(u8) { none, approve, changes };
 
-fn ended(state: StepState) bool {
+pub fn ended(state: StepState) bool {
     return switch (state) {
         .done, .skipped => true,
         .todo, .active, .blocked => false,

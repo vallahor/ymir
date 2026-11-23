@@ -6,9 +6,8 @@
 //! a queue under a mutex; the runner pulls it with `next` and the agent's `Wake` tells the runner
 //! when new output came. `next` never blocks: an empty queue gives `pending`.
 //!
-//! Recovery: `transport.call` sends a failed call again up to `transport.PROVIDER_RETRY_MAX` times.
-//! A
-//! cancel sets the call's abort and the tools' stop flag, waits for the thread, and leaves a
+//! Recovery: the transport retries eligible failures. It reports whether it used its budget.
+//! A cancel sets the call's abort and the tools' stop flag, waits for the thread, and leaves a
 //! valid history: a call that never ran gets "cancelled before it started", a call that ran
 //! gets its own result (a stopped call ends with "interrupted").
 //!
@@ -42,6 +41,7 @@ const PolicyGate = @import("../policy/gate.zig");
 const PluginHost = @import("../plugin/host.zig");
 const ScoutStore = @import("../scout/store.zig");
 const prompt = @import("prompt.zig");
+const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
@@ -113,6 +113,9 @@ context_ratio: f64 = 1,
 keepwarm: Keepwarm = .{},
 guide: Guide,
 effort: effort_escalate.State,
+fallback_used: bool = false,
+prewalk_used: bool = false,
+active_route: ?ModelRoute = null,
 /// The thinking level and the tools mode in force: a settings change sets them from the
 /// runner's thread; the next request reads them.
 thinking_level: std.atomic.Value(thinking_module.Level),
@@ -246,10 +249,33 @@ pub const PinStore = struct {
     pub const none: PinStore = .{};
 };
 
+/// One explicitly configured destination. Its credential is for this descriptor only.
+pub const ModelRoute = struct {
+    descriptor: *const Descriptor,
+    credential: adapter.Credential = .{},
+    model: []const u8,
+    thinking: ?thinking_module.Level = null,
+    login: ?transport.Login = null,
+};
+
+pub const ModelPick = struct {
+    descriptor: *const Descriptor,
+    credential: adapter.Credential,
+    model: []const u8,
+};
+
+pub const ModelControl = struct {
+    context: *anyopaque,
+    read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
+};
+
 pub const Config = struct {
+    model_control: ?ModelControl = null,
     skills: ?*@import("../runner/skill_session.zig") = null,
     descriptor: *const Descriptor,
     credential: adapter.Credential = .{},
+    fallback: ?ModelRoute = null,
+    prewalk: ?ModelRoute = null,
     /// The model id without the provider part.
     model: []const u8,
     /// The session id: the cache key and the pin's key.
@@ -287,6 +313,7 @@ pub const Config = struct {
 };
 
 const Kind = enum {
+    user_item,
     message_start,
     delta,
     message_end,
@@ -297,6 +324,8 @@ const Kind = enum {
     done,
     notice,
     compaction,
+    retry_start,
+    retry_end,
 };
 
 /// One queued output; its texts are owned by the agent's allocator.
@@ -310,8 +339,14 @@ const Item = struct {
     flag: bool = false,
     audit: i64 = 0,
     tokens_after: i64 = 0,
+    retry: union { start: types.Retry, end: types.RetryEnd } = undefined,
+    user_input: ?OwnedInput = null,
+    user_mode: protocol.TurnMode = .steer,
+    mention_original_bytes: i64 = 0,
+    provider_end: ?transport.Ended = null,
 
     fn free(item: *Item, gpa: Allocator) void {
+        if (item.user_input) |*input| input.deinit(gpa);
         gpa.free(item.a);
         gpa.free(item.b);
         gpa.free(item.c);
@@ -331,8 +366,22 @@ const Item = struct {
         return item;
     }
 
+    fn user_header(gpa: Allocator, user: seam.UserItem) Allocator.Error!Item {
+        const names = [_][]const u8{ user.id, user.author.id, user.author.name, user.author.via };
+        var item = try copy(gpa, .user_item, &names);
+        item.user_mode = user.mode;
+        return item;
+    }
+
     fn output(item: *const Item) seam.Output {
         return switch (item.kind) {
+            .user_item => .{ .user_item = .{
+                .id = item.a,
+                .author = .{ .id = item.b, .name = item.c, .via = item.d },
+                .mode = item.user_mode,
+                .input = item.user_input.?.input,
+                .mention_original_bytes = item.mention_original_bytes,
+            } },
             .message_start => .message_start,
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
@@ -358,8 +407,10 @@ const Item = struct {
                 .asked = item.e,
                 .audit_id = item.audit,
             } },
-            .failure => .{ .failure = item.a },
+            .failure => .{ .failure = .{ .text = item.a, .provider_end = item.provider_end } },
             .done => .done,
+            .retry_start => .{ .retry_start = item.retry.start },
+            .retry_end => .{ .retry_end = item.retry.end },
             .notice => .{ .notice = item.a },
             .compaction => .{ .compaction = .{
                 .summary = item.a,
@@ -525,6 +576,8 @@ pub fn agent(native: *Native) seam.Agent {
 const vtable: seam.Agent.VTable = .{
     .prompt = vt_prompt,
     .steer = vt_steer,
+    .steer_pending = vt_steer_pending,
+    .submit = vt_submit,
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
@@ -564,7 +617,7 @@ fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
     native.lock();
     defer native.unlock();
     if (native.steers.items.len >= STEERS_MAX) return;
-    try native.add_steer(.{ .text = value.text }, value.skill);
+    try native.add_steer(.{ .text = value.text }, value.skill, null);
 }
 
 fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -598,11 +651,39 @@ fn stopped(native: *const Native) bool {
 
 // The seam
 
-fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void {
+fn vt_submit(
+    context: *anyopaque,
+    user: seam.UserItem,
+    delivery: seam.Delivery,
+    model_prefix: []const u8,
+) Allocator.Error!?bool {
     const native = from(context);
+    switch (delivery) {
+        .prompt => {
+            try native.start_prompt(user.input, user, model_prefix);
+            return true;
+        },
+        .steer => {
+            assert(model_prefix.len == 0);
+            return try native.queue_steer(user.input, user);
+        },
+    }
+}
+
+fn vt_prompt(context: *anyopaque, input: protocol.Input) Allocator.Error!void {
+    return from(context).start_prompt(input, null, "");
+}
+
+fn start_prompt(
+    native: *Native,
+    input: protocol.Input,
+    user: ?seam.UserItem,
+    model_prefix: []const u8,
+) Allocator.Error!void {
     assert(!native.running);
     _ = native.end_task();
     if (input.images.len > 0 and !native.takes_images()) {
+        try native.push_prompt_item(user, input, 0);
         native.running = true;
         return native.push_text(.failure, "the selected model does not accept images") catch
             error.OutOfMemory;
@@ -621,12 +702,24 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
             ) catch
                 "the history in session.db has a row that is not valid",
         };
+        try native.push_prompt_item(user, input, 0);
         native.running = true;
         return native.push_text(.failure, why) catch error.OutOfMemory;
     };
-    native.append_user_input(input) catch |err| switch (err) {
+    // The previous turn's stop must not end this prompt's mention reads.
+    native.stop.store(false, .release);
+    var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+    defer mention_arena.deinit();
+    const arena = mention_arena.allocator();
+    const expanded = try native.expand_mentions(arena, input);
+    var model_input = expanded.input;
+    if (model_prefix.len > 0) {
+        model_input.text = try std.mem.concat(arena, u8, &.{ model_prefix, model_input.text });
+    }
+    native.append_user_input(model_input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HistoryFull => {
+            try native.push_prompt_item(user, input, 0);
             native.running = true;
             return native.push_text(
                 .failure,
@@ -634,7 +727,9 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
             ) catch error.OutOfMemory;
         },
     };
-    native.tools.request(input.text);
+    try native.push_prompt_item(user, expanded.input, expanded.original_bytes);
+    const request_bytes = model_prefix.len + input.text.len;
+    native.tools.request(model_input.text[0..request_bytes]);
     native.running = true;
     native.accepting_steers = true;
     native.start_task(.turn) catch {
@@ -643,15 +738,36 @@ fn vt_prompt(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!void
     };
 }
 
-fn vt_steer(context: *anyopaque, input: protocol.Input) error{OutOfMemory}!bool {
-    const native = from(context);
+fn push_prompt_item(
+    native: *Native,
+    user: ?seam.UserItem,
+    input: protocol.Input,
+    original_bytes: i64,
+) Allocator.Error!void {
+    var item = try Item.user_header(native.gpa, user orelse return);
+    item.user_input = OwnedInput.init(native.gpa, input) catch |err| {
+        item.free(native.gpa);
+        return err;
+    };
+    item.mention_original_bytes = original_bytes;
+    native.push(item) catch |err| switch (err) {
+        error.QueueFull, error.OutOfMemory => return error.OutOfMemory,
+    };
+    native.wake.call();
+}
+
+fn vt_steer(context: *anyopaque, input: protocol.Input) Allocator.Error!bool {
+    return from(context).queue_steer(input, null);
+}
+
+fn queue_steer(native: *Native, input: protocol.Input, user: ?seam.UserItem) Allocator.Error!bool {
     assert(native.running);
     native.lock();
     defer native.unlock();
     if (!native.accepting_steers) return false;
     if (input.images.len > 0 and !native.takes_images()) return false;
     if (native.steers.items.len >= STEERS_MAX) return false;
-    try native.add_steer(input, null);
+    try native.add_steer(input, null, user);
     native.steered.store(true, .release);
     return true;
 }
@@ -663,6 +779,10 @@ fn takes_images(native: *const Native) bool {
         .chat => chat.takes_images(descriptor, native.config.model),
         .custom => false,
     };
+}
+
+fn vt_steer_pending(context: *anyopaque) bool {
+    return from(context).steered.load(.acquire);
 }
 
 fn vt_abort(context: *anyopaque) bool {
@@ -693,7 +813,19 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
     // model change or ping stops it after its current step and joins it, so the turn's end
     // does not wait for it.
-    if (kind == .done or kind == .failure) native.running = false;
+    if (kind == .done or kind == .failure) {
+        native.running = false;
+        native.lock();
+        defer native.unlock();
+        // A user item not taken into history belongs to this turn, not the next.
+        var index = native.steers.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (native.steers.items[index].user == null) continue;
+            var steer = native.steers.orderedRemove(index);
+            steer.deinit(native.gpa);
+        }
+    }
     return native.current.?.output();
 }
 
@@ -733,14 +865,77 @@ pub fn set_model(
 ) void {
     assert(!native.running);
     _ = native.end_task();
-    native.config.descriptor = descriptor;
-    native.config.credential = credential;
-    native.config.model = model;
-    native.keepwarm.enabled = native.config.keepwarm and descriptor.flags.keepwarm;
+    native.use_model(.{ .descriptor = descriptor, .credential = credential, .model = model });
+}
+
+/// Called on the agent thread at its request boundary, or with no task running.
+/// The pick's descriptor and strings must outlive all stats snapshots that use them.
+pub fn use_model(native: *Native, pick: ModelPick) void {
+    native.config.descriptor = pick.descriptor;
+    native.config.credential = pick.credential;
+    native.config.model = pick.model;
+    native.history.model_changed();
+    native.keepwarm = .{ .enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm };
+    native.effort.up = false;
+    native.rewritten = true;
+    native.active_route = null;
     native.lock();
     defer native.unlock();
-    native.totals.model = model;
-    native.totals.provider = descriptor.id;
+    native.totals.model = pick.model;
+    native.totals.provider = pick.descriptor.id;
+}
+
+const Handoff = enum {
+    transient,
+    auth,
+    prewalk,
+
+    fn cause(reason: Handoff) []const u8 {
+        return switch (reason) {
+            .transient => "transient recovery exhausted",
+            .auth => "login recovery exhausted",
+            .prewalk => "planning done; the first edit batch finished",
+        };
+    }
+};
+
+fn same_model(native: *const Native, route: ModelRoute) bool {
+    if (!std.mem.eql(u8, native.config.descriptor.id, route.descriptor.id)) return false;
+    return std.mem.eql(u8, native.config.model, route.model);
+}
+
+fn handoff(native: *Native, route: ModelRoute, reason: Handoff) TurnError!void {
+    if (native.stopped()) return;
+    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
+    defer arena_state.deinit();
+    const note = try arena_state.allocator().print("Model switch: {s}/{s} to {s}/{s} ({s})", .{
+        native.config.descriptor.id,
+        native.config.model,
+        route.descriptor.id,
+        route.model,
+        reason.cause(),
+    });
+    try native.push_text(.notice, note);
+    native.use_model(.{
+        .descriptor = route.descriptor,
+        .credential = route.credential,
+        .model = route.model,
+    });
+    native.active_route = route;
+}
+
+fn fallback_route(native: *const Native) ?ModelRoute {
+    if (native.fallback_used) return null;
+    const route = native.config.fallback orelse return null;
+    if (native.same_model(route)) return null;
+    return route;
+}
+
+fn prewalk_after(native: *Native, edited: bool) TurnError!void {
+    if (!edited or native.prewalk_used or native.stopped()) return;
+    const route = native.config.prewalk orelse return;
+    native.prewalk_used = true;
+    if (!native.same_model(route)) try native.handoff(route, .prewalk);
 }
 
 /// The policy block in force from now on. The next request sends one `[ymir policy]`
@@ -994,6 +1189,13 @@ fn calls_before(messages: []const types.Message, index: usize) ?types.Message {
 const Steer = struct {
     owned: OwnedInput,
     skill: ?types.SkillProvenance,
+    user: ?Item,
+
+    fn deinit(steer: *Steer, gpa: Allocator) void {
+        steer.owned.deinit(gpa);
+        if (steer.user) |*item| item.free(gpa);
+        if (steer.skill) |origin| gpa.free(origin.name);
+    }
 };
 
 /// The caller holds the lock and checks the queue limit.
@@ -1001,6 +1203,7 @@ fn add_steer(
     native: *Native,
     input: protocol.Input,
     provenance: ?types.SkillProvenance,
+    user: ?seam.UserItem,
 ) error{OutOfMemory}!void {
     assert(native.steers.items.len < STEERS_MAX);
     assert(provenance == null or input.images.len == 0);
@@ -1009,14 +1212,13 @@ fn add_steer(
     var skill = provenance;
     if (skill) |*origin| origin.name = try native.gpa.dupe(u8, origin.name);
     errdefer if (skill) |origin| native.gpa.free(origin.name);
-    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill });
+    var item: ?Item = if (user) |value| try Item.user_header(native.gpa, value) else null;
+    errdefer if (item) |*value| value.free(native.gpa);
+    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill, .user = item });
 }
 
 fn clear_steers(native: *Native) void {
-    for (native.steers.items) |*steer| {
-        steer.owned.deinit(native.gpa);
-        if (steer.skill) |origin| native.gpa.free(origin.name);
-    }
+    for (native.steers.items) |*steer| steer.deinit(native.gpa);
     native.steers.clearRetainingCapacity();
     native.steered.store(false, .release);
 }
@@ -1084,7 +1286,7 @@ fn run_task(native: *Native) void {
                 native.telemetry_meta(),
                 native.clock.monotonic_ns(),
             );
-            turned catch |err| {
+            const result = turned catch |err| {
                 if (err != error.FoldFailed and !native.stopped()) native.push_text(
                     .failure,
                     switch (err) {
@@ -1103,12 +1305,14 @@ fn run_task(native: *Native) void {
                 return;
             };
             native.hooks.vtable.turn_end(native.hooks.context);
-            if (!native.stopped()) native.push(.{ .kind = .done }) catch |err| switch (err) {
-                error.OutOfMemory, error.QueueFull => std.log.warn(
-                    "agent: the turn end was not queued: {t}",
-                    .{err},
-                ),
-            };
+            if (result == .completed and !native.stopped()) {
+                native.push(.{ .kind = .done }) catch |err| switch (err) {
+                    error.OutOfMemory, error.QueueFull => std.log.warn(
+                        "agent: the turn end was not queued: {t}",
+                        .{err},
+                    ),
+                };
+            }
             native.wake.call();
             if (!native.stopped()) native.hooks.vtable.idle(native.hooks.context, &native.stop);
         },
@@ -1117,29 +1321,106 @@ fn run_task(native: *Native) void {
 
 const TurnError = error{ OutOfMemory, HistoryFull, QueueFull, FoldFailed };
 
-fn turn(native: *Native) TurnError!void {
+const Continuation = enum {
+    length,
+    empty,
+    broken,
+
+    fn reminder(reason: Continuation) []const u8 {
+        return switch (reason) {
+            .length => "<system-reminder>Your last answer was cut at the output limit. " ++
+                "Go on exactly where it stopped; send a tool call that was cut again, " ++
+                "whole.</system-reminder>",
+            .empty => "<system-reminder>Your last answer had no text and no tool call: " ++
+                "the task is not done. Go on with the next tool call, or give the " ++
+                "final answer.</system-reminder>",
+            .broken => "<system-reminder>Your last tool batch was incomplete and did not run. " ++
+                "Send the whole batch again, or give the final answer.</system-reminder>",
+        };
+    }
+};
+
+const Answer = union(enum) {
+    ended,
+    batch: u8,
+    fallback: Handoff,
+    continuation: struct { reason: Continuation, progress: bool },
+};
+
+// As in the reference, useful text resets the limit on consecutive unproductive answers.
+const EMPTY_CONTINUATIONS_MAX = 2;
+
+const TurnResult = enum { completed, ended };
+
+fn turn(native: *Native) TurnError!TurnResult {
     var step: u32 = 0;
+    var empty_continuations: u8 = 0;
+    var reminder: ?Continuation = null;
     while (step < STEPS_MAX) : (step += 1) {
-        if (native.stopped()) return;
+        if (native.stopped()) return .ended;
         try native.take_steers();
+        _ = try native.take_supervisor_steers();
+        if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
-        if (native.stopped()) return;
-        const calls = try native.request() orelse return;
-        if (native.stopped()) return native.close_calls();
-        if (calls == 0) {
-            native.lock();
-            const skills_pending = if (native.config.skills) |skills| skills.pending() else false;
-            const more = native.steers.items.len > 0 or skills_pending;
-            if (!more) native.accepting_steers = false;
-            native.unlock();
-            if (more) continue;
-            return;
+        if (native.stopped()) return .ended;
+        const answer = try native.request(reminder);
+        reminder = null;
+        switch (answer) {
+            .ended => return .ended,
+            .fallback => |cause| {
+                const route = native.fallback_route().?;
+                native.fallback_used = true;
+                try native.handoff(route, cause);
+            },
+            .continuation => |next| {
+                if (next.progress) {
+                    empty_continuations = 0;
+                } else {
+                    if (empty_continuations == EMPTY_CONTINUATIONS_MAX) {
+                        try native.push_text(.failure, "the provider returned no usable answer");
+                        return .ended;
+                    }
+                    empty_continuations += 1;
+                }
+                reminder = next.reason;
+            },
+            .batch => |calls| {
+                if (native.stopped()) {
+                    try native.close_calls();
+                    return .ended;
+                }
+                empty_continuations = 0;
+                if (calls == 0) {
+                    const supervisor_steered = try native.take_supervisor_steers();
+                    native.lock();
+                    const skills_pending = if (native.config.skills) |skills|
+                        skills.pending()
+                    else
+                        false;
+                    const more = supervisor_steered or native.steers.items.len > 0 or skills_pending;
+                    if (!more) native.accepting_steers = false;
+                    native.unlock();
+                    if (more) continue;
+                    return .completed;
+                }
+                const batch_ns = native.clock.monotonic_ns();
+                const edited = try native.run_batch();
+                native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
+                try native.prewalk_after(edited);
+            },
         }
-        const batch_ns = native.clock.monotonic_ns();
-        try native.run_batch();
-        native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
     }
     try native.push_text(.failure, "the turn reached its step limit");
+    return .ended;
+}
+
+fn take_supervisor_steers(native: *Native) TurnError!bool {
+    var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+    defer scratch.deinit();
+    const sources = native.notes;
+    const texts = try sources.vtable.take_steers(sources.context, scratch.allocator());
+    for (texts) |text| try native.append_user_text(text);
+    return texts.len > 0;
 }
 
 /// Steers and notices go into the history before the next request: one more text in the
@@ -1147,20 +1428,93 @@ fn turn(native: *Native) TurnError!void {
 fn take_steers(native: *Native) TurnError!void {
     native.lock();
     defer native.unlock();
-    for (native.steers.items) |steer| {
+    for (native.steers.items) |*steer| {
         const input = steer.owned.input;
         if (steer.skill) |origin| {
             try native.append_user_block(.{ .skill_text = .{
                 .text = input.text,
                 .provenance = origin,
             } });
-        } else if (input.images.len == 0) {
-            try native.append_user_text(input.text);
         } else {
-            try native.append_user_input(input);
+            var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
+            defer mention_arena.deinit();
+            const expanded = try native.expand_mentions(mention_arena.allocator(), input);
+            if (input.images.len == 0) {
+                try native.append_user_text(expanded.input.text);
+            } else {
+                try native.append_user_input(expanded.input);
+            }
+            if (steer.user) |*item| {
+                item.user_input = try .init(native.gpa, expanded.input);
+                item.mention_original_bytes = expanded.original_bytes;
+                const owned = item.*;
+                steer.user = null;
+                try native.enqueue_locked(owned);
+                native.wake.call();
+            }
         }
     }
     native.clear_steers();
+}
+
+const ExpandedInput = struct {
+    input: protocol.Input,
+    original_bytes: i64 = 0,
+};
+
+/// Give only an appended, valid envelope a trusted byte boundary.
+fn expand_mentions(
+    native: *Native,
+    arena: Allocator,
+    input: protocol.Input,
+) Allocator.Error!ExpandedInput {
+    const reader: mention.Reader = .{ .context = native, .read_fn = mention_read };
+    const text = (try mention.expand(arena, input.text, reader)) orelse return .{ .input = input };
+    const boundary: i64 = @intCast(input.text.len);
+    _ = mention.mention_envelope(arena, text, boundary) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.UntrustedBoundary,
+        error.MissingHeader,
+        error.EmptyEnvelope,
+        error.InvalidRecord,
+        error.InvalidSourceFrame,
+        error.UnmatchedMention,
+        error.StatusMismatch,
+        => return .{ .input = input },
+    };
+    return .{
+        .input = .{ .text = text, .images = input.images },
+        .original_bytes = boundary,
+    };
+}
+
+const MENTION_CALL_ID = "mention";
+const MENTION_ASK = "the read needs approval: an eager mention does not ask; source not supplied";
+
+/// A mention's read: the gate first, as for the model's calls, then the read tool.
+fn mention_read(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!mention.Read {
+    const native = from(context);
+    if (native.stopped()) return .{ .text = "stopped before mention read", .failed = true };
+    switch (native.gate.check(.{
+        .id = MENTION_CALL_ID,
+        .name = "read",
+        .args = args_json,
+        .stop = &native.stop,
+    })) {
+        .allow => {},
+        .deny => |why| return .{ .text = try arena.dupe(u8, why), .failed = true },
+        .ask => return .{ .text = MENTION_ASK, .failed = true },
+    }
+    const result = native.tools.run(arena, .{
+        .id = MENTION_CALL_ID,
+        .name = "read",
+        .args_json = args_json,
+    }, &native.stop);
+    return .{ .text = result.text, .failed = result.is_error };
 }
 
 fn append_user_input(
@@ -1233,9 +1587,7 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     }
     var tail: Writer.Allocating = .init(arena);
     prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
-    // The tools give their descriptions of now: the preference and the tooling in force.
-    // Checkpoint and rewind go last: the agent runs them itself.
-    // In codemode the agent's own checkpoint and rewind stay: no script can call them.
+    // In codemode-only mode, checkpoint and rewind are only callable from the script.
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
     const own = schemas_for(offered, mode);
@@ -1245,7 +1597,18 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         own[0].name,
         CODEMODE_NAME,
     )) mode else .all;
-    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, &rewind_module.SCHEMAS });
+    const direct: []const types.ToolSchema = if (native.sent_tools_mode == .codemode)
+        &.{}
+    else
+        &rewind_module.SCHEMAS;
+    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, direct });
+    for (schemas) |*schema| {
+        if (!std.mem.eql(u8, schema.name, CODEMODE_NAME)) continue;
+        schema.description = try std.mem.concat(arena, u8, &.{
+            schema.description, seam.RewindTools.DESCRIPTION,
+        });
+        break;
+    }
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .user = prompt.user_digest(native.config.parts),
@@ -1311,23 +1674,36 @@ fn rewrite_skills(native: *Native) error{OutOfMemory}!void {
     try skills.rewrite();
 }
 
-fn request_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
-    OutOfMemory,
-}!types.Request {
-    const history = native.history.items();
-    const messages = if (native.config.skills) |skills| try skills.project(
+fn request_of(
+    native: *Native,
+    arena: Allocator,
+    pin: *const prompt.Pin,
+    reminder: ?Continuation,
+) error{OutOfMemory}!types.Request {
+    const history, const rows = try native.history.for_provider(arena, native.message_rows.items);
+    const projected = if (native.config.skills) |skills| try skills.project(
         arena,
         history,
-        native.message_rows.items,
+        rows,
         native.skill_fold_floor,
     ) else history;
+    const messages = if (reminder) |reason| messages: {
+        const with_reminder = try arena.alloc(types.Message, projected.len + 1);
+        @memcpy(with_reminder[0..projected.len], projected);
+        const block = try arena.create(types.Block);
+        block.* = .{ .text = reason.reminder() };
+        with_reminder[projected.len] = .{ .role = .user, .blocks = block[0..1] };
+        break :messages with_reminder;
+    } else projected;
     var marks: []const u32 = &.{};
     if (native.config.descriptor.flags.cache_marks == .explicit and messages.len > 0) {
         const mark = try arena.alloc(u32, 1);
         mark[0] = @intCast(messages.len - 1);
         marks = mark;
     }
-    const level = native.thinking_level.load(.acquire);
+    const configured_level = native.thinking_level.load(.acquire);
+    const routed_level = if (native.active_route) |route| route.thinking else null;
+    const level = routed_level orelse configured_level;
     const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
     return .{
         .model = native.config.model,
@@ -1349,13 +1725,17 @@ fn request_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
     var out = native.config.transport;
     out.mode = mode;
+    if (native.active_route) |route| {
+        out.base_url = null;
+        out.login = route.login;
+    }
     return out;
 }
 
 /// One model request of the turn, and its `call_stats` line.
-fn request(native: *Native) TurnError!?usize {
+fn request(native: *Native, reminder: ?Continuation) TurnError!Answer {
     var call: telemetry.Call = .{ .build_ns = native.clock.monotonic_ns() };
-    const result = native.request_answer(&call);
+    const result = native.request_answer(&call, reminder);
     call.end_ns = native.clock.monotonic_ns();
     call.emit_at_done = native.emit_ns.load(.monotonic);
     telemetry.append_call(
@@ -1378,9 +1758,12 @@ fn telemetry_meta(native: *const Native) telemetry.Meta {
     };
 }
 
-/// Streams the request's text to the runner and adds the answer to the history. Returns
-/// the answer's tool calls; null: the turn ends (a failure or a cancel).
-fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
+/// Streams text to the runner. Only a complete answer can add tool calls to the history.
+fn request_answer(
+    native: *Native,
+    call: *telemetry.Call,
+    reminder: ?Continuation,
+) TurnError!Answer {
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1393,7 +1776,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     native.capture_row.store(native.last_row, .release);
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
-    const sent = try native.request_of(arena, pin);
+    const sent = try native.request_of(arena, pin, reminder);
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
@@ -1428,6 +1811,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     native.last_request_ms = native.clock.wall_ms();
     if (collect.oom) return error.OutOfMemory;
     if (collect.queue_full) return error.QueueFull;
+    for (collect.partial_text.items) |text| try native.history.append_text(.assistant, text);
     const cost = native.count(collect.usage);
     if (collect.usage) |usage| call.usage = .{
         .input = usage.input,
@@ -1444,7 +1828,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
             .assistant,
             collect.text.items,
         );
-        return null;
+        return .ended;
     }
     var failure: ?[]const u8 = collect.failure;
     if (outcome) |result| {
@@ -1458,11 +1842,37 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
             .assistant,
             collect.text.items,
         );
-        try native.push_text(.failure, text);
-        return null;
+        if (outcome) |result| {
+            if (result.end) |end| if (end.exhausted and native.fallback_route() != null) {
+                switch (end.class) {
+                    .transient => return .{ .fallback = .transient },
+                    .auth => return .{ .fallback = .auth },
+                    .quota, .permanent => {},
+                }
+            };
+        } else |_| {}
+        try native.push(.{
+            .kind = .failure,
+            .a = try native.gpa.dupe(u8, text),
+            .provider_end = if (outcome) |result| result.end else |_| null,
+        });
+        native.wake.call();
+        return .ended;
     }
-    const blocks = try collect.blocks(arena);
-    if (blocks.len > 0) try native.history.append(.{ .role = .assistant, .blocks = blocks });
+    const answer = try collect.answer();
+    switch (answer) {
+        .ended => return .ended,
+        .fallback => unreachable,
+        .continuation => |next| {
+            if (next.progress) try native.history.append_text(.assistant, collect.text.items);
+        },
+        .batch => {
+            const blocks = try collect.blocks(arena);
+            if (blocks.len > 0) {
+                try native.history.append(.{ .role = .assistant, .blocks = blocks });
+            }
+        },
+    }
     if (collect.started) {
         try native.push_text(.message_end, collect.text.items);
         // The runner delivers queued steers after it publishes the completed message.
@@ -1471,7 +1881,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
                 .duration = .{ .raw = .fromMilliseconds(BOUNDARY_WAIT_MS_MAX), .clock = .awake },
             }) catch |err| switch (err) {
                 error.Timeout => {},
-                error.Canceled => return null,
+                error.Canceled => return .ended,
             };
         }
     }
@@ -1486,7 +1896,7 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
             sent.cache_long,
         );
     }
-    return collect.call_count;
+    return answer;
 }
 
 /// Keeps the breakdown of `sent` for `x-ymir/payload`.
@@ -1516,7 +1926,7 @@ fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) e
 /// Adds the call's tokens and cost to the totals; returns where the cost came from.
 fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
     const got = usage orelse return null;
-    // Outside the lock: the pricer reads ymir.db. The model changes only between turns.
+    // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
     const estimate: ?f64 = if (got.cost == null)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
@@ -1789,7 +2199,7 @@ const Slot = struct {
 /// Runs the calls of the last answer: writes in call order with a hook before and after
 /// each batch of them, a shell call alone, the reads last and in parallel. Each call meets
 /// the gate first. The results go into the history in call order, one user message.
-fn run_batch(native: *Native) TurnError!void {
+fn run_batch(native: *Native) TurnError!bool {
     const messages = native.history.items();
     const last = messages[messages.len - 1];
     assert(last.role == .assistant);
@@ -1945,6 +2355,18 @@ fn run_batch(native: *Native) TurnError!void {
     }
     try native.history.append(.{ .role = .user, .blocks = blocks });
     try native.rewind_after();
+    for (guide_calls[0..count_calls]) |call| {
+        if (file_change(call.name)) return true;
+        for (call.nested) |nested| if (file_change(nested.name)) return true;
+    }
+    return false;
+}
+
+fn file_change(name: []const u8) bool {
+    return switch (catalog.kind_of(name) orelse return false) {
+        .edit, .write => true,
+        else => false,
+    };
 }
 
 fn script_file_calls(
@@ -2121,17 +2543,34 @@ const ScriptCalls = struct {
 
 /// Runs one call: checkpoint and rewind here, any other name with the tools.
 fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
-    const name = rewind_module.name_of(
-        call.name,
-    ) orelse return native.tools.run(arena, call, &native.stop);
-    const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{
+    if (rewind_module.name_of(call.name)) |name| {
+        const result = run_rewind(native, arena, name, call.args_json);
+        return .{ .text = result.text, .is_error = result.is_error };
+    }
+    var nested = call;
+    if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
+    return native.tools.run(arena, nested, &native.stop);
+}
+
+fn rewind_tools(native: *Native) seam.RewindTools {
+    return .{ .context = native, .call = run_rewind };
+}
+
+fn run_rewind(
+    context: *anyopaque,
+    arena: Allocator,
+    name: rewind_module.Name,
+    args_json: []const u8,
+) rewind_module.Result {
+    const native: *Native = @ptrCast(@alignCast(context));
+    const result = native.rewind.call(native.gpa, arena, name, args_json) catch return .{
         .text = "out of memory",
         .is_error = true,
     };
     if (name == .checkpoint) {
         if (native.hooks.vtable.checkpoint) |checkpoint| checkpoint(native.hooks.context);
     }
-    return .{ .text = result.text, .is_error = result.is_error };
+    return result;
 }
 
 /// The lines the last result of a batch ends with: the status lines, the focus note and
@@ -2183,7 +2622,7 @@ fn result_notes(
 /// and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
-    if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
+    if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
             .{ slot.call.name, slot.call.name },
@@ -2249,7 +2688,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
-        slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
+        slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
     }
     try native.push_tool_end(slot);
@@ -2357,11 +2796,17 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
         owned.free(native.gpa);
         return;
     }
-    if (queue.items.len >= QUEUE_MAX) {
+    return native.enqueue_locked(owned);
+}
+
+/// Takes the item, even on failure. The caller holds the queue lock.
+fn enqueue_locked(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
+    var owned = item;
+    if (native.queue.items.len >= QUEUE_MAX) {
         owned.free(native.gpa);
         return error.QueueFull;
     }
-    queue.append(native.gpa, owned) catch |err| {
+    native.queue.append(native.gpa, owned) catch |err| {
         owned.free(native.gpa);
         return err;
     };
@@ -2411,7 +2856,7 @@ fn ping(native: *Native) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const pin = &(native.pin orelse return);
-    const sent = native.request_of(arena, pin) catch return;
+    const sent = native.request_of(arena, pin, null) catch return;
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
     const outcome = transport.call(
         &native.client,
@@ -2443,6 +2888,7 @@ const Collect = struct {
     stream: bool,
     started: bool = false,
     text: std.ArrayList(u8) = .empty,
+    partial_text: std.ArrayList([]const u8) = .empty,
     thinking: std.ArrayList(types.Block) = .empty,
     thought: std.ArrayList(u8) = .empty,
     signature: []const u8 = "",
@@ -2451,12 +2897,56 @@ const Collect = struct {
     thinking_bytes: u64 = 0,
     calls: [CALLS_MAX]Pending = undefined,
     call_count: u8 = 0,
+    calls_overflow: bool = false,
     usage: ?types.Usage = null,
+    stop: ?types.StopReason = null,
     failure: ?[]const u8 = null,
     oom: bool = false,
     queue_full: bool = false,
 
-    const Pending = struct { index: u32, id: []const u8, name: []const u8, args: []const u8 };
+    const Pending = struct {
+        index: u32,
+        id: []const u8,
+        name: []const u8,
+        args: ?[]const u8 = null,
+    };
+
+    fn answer(collect: *const Collect) error{OutOfMemory}!Answer {
+        const progress = std.mem.trim(u8, collect.text.items, " \t\r\n").len > 0;
+        switch (collect.stop orelse return .ended) {
+            .cancelled => return .ended,
+            .length => return .{ .continuation = .{ .reason = .length, .progress = progress } },
+            .tool_use, .end_turn => {},
+        }
+        if (!try collect.complete_batch()) {
+            return .{ .continuation = .{ .reason = .broken, .progress = progress } };
+        }
+        if (collect.call_count == 0 and !progress) {
+            return .{ .continuation = .{ .reason = .empty, .progress = false } };
+        }
+        return .{ .batch = collect.call_count };
+    }
+
+    fn complete_batch(collect: *const Collect) error{OutOfMemory}!bool {
+        if (collect.calls_overflow) return false;
+        const Document = @import("../wire/document.zig");
+        const gpa = collect.native.gpa;
+        for (collect.calls[0..collect.call_count], 0..) |call, index| {
+            if (call.id.len == 0 or call.name.len == 0) return false;
+            for (collect.calls[0..index]) |earlier| {
+                if (std.mem.eql(u8, earlier.id, call.id)) return false;
+            }
+            const args = call.args orelse return false;
+            if (std.mem.trim(u8, args, " \t\r\n").len == 0) continue;
+            var doc = Document.parse(gpa, args) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            defer doc.deinit(gpa);
+            if (doc.tag(.root) != .object) return false;
+        }
+        return true;
+    }
 
     fn sink(collect: *Collect) transport.Sink {
         return .{ .context = collect, .function = receive };
@@ -2499,29 +2989,67 @@ const Collect = struct {
                 .{ .redacted_thinking = try arena.dupe(u8, data) },
             ),
             .tool_start => |start| {
-                if (collect.call_count == CALLS_MAX) return;
-                collect.calls[collect.call_count] = .{ .index = start.index, .id = try arena.dupe(
-                    u8,
-                    start.id,
-                ), .name = try arena.dupe(u8, start.name), .args = "" };
+                if (collect.call_count == CALLS_MAX) {
+                    collect.calls_overflow = true;
+                    return;
+                }
+                collect.calls[collect.call_count] = .{
+                    .index = start.index,
+                    .id = try arena.dupe(u8, start.id),
+                    .name = try arena.dupe(u8, start.name),
+                };
                 collect.call_count += 1;
             },
-            .tool_args_delta => |args| {
-                for (collect.calls[0..collect.call_count]) |call| {
-                    if (call.index == args.index) collect.native.tools.stream(
-                        .{ .id = call.id, .name = call.name, .args_json = args.text },
-                    );
-                }
-            },
+            // Codemode can have effects while its arguments stream. Wait for the whole
+            // provider batch to be accepted before any of its calls run.
+            .tool_args_delta => {},
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index == end.index) call.args = try arena.dupe(u8, end.text);
                 }
             },
             .usage => |usage| collect.usage = usage,
-            .stop => {},
+            .stop => |stop| collect.stop = stop,
             .@"error" => |failure| collect.failure = try arena.dupe(u8, failure.message),
+            .retry_start => |retry| {
+                try collect.end_attempt();
+                if (!collect.stream) return;
+                const native = collect.native;
+                var item = try Item.copy(native.gpa, .retry_start, &.{retry.message});
+                item.retry = .{ .start = retry };
+                item.retry.start.message = item.a;
+                try native.push(item);
+                native.wake.call();
+            },
+            .retry_end => |end| if (collect.stream) {
+                const native = collect.native;
+                var item = try Item.copy(native.gpa, .retry_end, &.{end.message});
+                item.retry = .{ .end = end };
+                item.retry.end.message = item.a;
+                try native.push(item);
+                native.wake.call();
+            },
         }
+    }
+
+    /// Keep visible text separate from the next attempt. No call from this attempt can run.
+    fn end_attempt(collect: *Collect) error{ OutOfMemory, QueueFull }!void {
+        const native = collect.native;
+        if (collect.started) {
+            try collect.partial_text.append(collect.arena, collect.text.items);
+            try native.push_text(.message_end, collect.text.items);
+            collect.started = false;
+        }
+        collect.text = .empty;
+        collect.thinking.clearRetainingCapacity();
+        collect.thought.clearRetainingCapacity();
+        collect.signature = "";
+        collect.in_thinking = false;
+        collect.call_count = 0;
+        collect.calls_overflow = false;
+        collect.usage = null;
+        collect.stop = null;
+        collect.failure = null;
     }
 
     fn end_thinking(collect: *Collect) error{OutOfMemory}!void {
@@ -2548,7 +3076,7 @@ const Collect = struct {
         for (collect.calls[0..collect.call_count]) |call| {
             try out.append(
                 arena,
-                .{ .tool_call = .{ .id = call.id, .name = call.name, .args_json = call.args } },
+                .{ .tool_call = .{ .id = call.id, .name = call.name, .args_json = call.args.? } },
             );
         }
         return out.items;
@@ -2571,13 +3099,6 @@ fn copy_approval(gpa: Allocator) !void {
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);
     try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
-}
-
-/// A direct call that the `codemode` tools mode refuses: any tool but codemode and the agent's
-/// own checkpoint and rewind.
-fn direct_refused(name: []const u8) bool {
-    if (std.mem.eql(u8, name, CODEMODE_NAME)) return false;
-    return rewind_module.name_of(name) == null;
 }
 
 /// The tools offer codemode, whose scripts have mark{} and revert(m): the guide's C1 and C4

@@ -2,20 +2,20 @@
 //! private root with the fake provider. Each test owns its host, its HOME and its state, under a
 //! short /tmp root (a Unix socket path holds about 100 bytes). The client's tests and the app's
 //! tests use it; a module built with no server binary skips them. The host listens in the
-//! socket folder of the state layout under the root (`ROOT/run/host`), so a client with
-//! `YMIR_STATE_DIR=ROOT` finds it as it finds the host of a machine.
+//! fixture's state folder (`ROOT/s/run/host`), where a client with `YMIR_STATE_DIR=ROOT/s` looks.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const test_options = @import("test_options");
 const discover = @import("discover.zig");
+pub const safe_root = @import("safe_root");
 
 pub const TIMEOUT_MS: u32 = 20_000;
 const PATH_BYTES_MAX = 96;
 /// The test harness of the server's lifeline (server/src/platform/lifeline.zig): a host, its
 /// runners and a host that ymir-tui starts end when the test process is gone, also when the
 /// test process was killed and ran no teardown.
-pub const HARNESS_ENV = "YMIR_PROC_HARNESS";
+pub const HARNESS_ENV = safe_root.HARNESS_ENV;
 const STOP_POLL_MS = 10;
 
 /// A private root with a HOME and a project, the fake provider and a host.
@@ -24,9 +24,10 @@ pub const Fixture = struct {
     root_len: usize = 0,
     project_buffer: [PATH_BYTES_MAX]u8 = undefined,
     project_len: usize = 0,
-    url_buffer: [128]u8 = undefined,
+    state_buffer: [PATH_BYTES_MAX]u8 = undefined,
+    state_len: usize = 0,
     /// The server binary's absolute path: the host starts in the project folder.
-    server_buffer: [1024]u8 = undefined,
+    server_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined,
     server_len: usize = 0,
     /// Keep the serialized provider request under the private root for context tests.
     capture_body: bool = false,
@@ -43,78 +44,92 @@ pub const Fixture = struct {
         return fixture.project_buffer[0..fixture.project_len];
     }
 
+    pub fn state_dir(fixture: *const Fixture) []const u8 {
+        return fixture.state_buffer[0..fixture.state_len];
+    }
+
     /// The server binary's absolute path.
     pub fn server_path(fixture: *const Fixture) []const u8 {
         return fixture.server_buffer[0..fixture.server_len];
     }
 
     /// Makes the root, starts `ymir-server fake-provider FAKE_ARGS`, then the host.
-    pub fn start(fixture: *Fixture, gpa: std.mem.Allocator, io: std.Io, fake_args: []const []const u8) !void {
+    pub fn start(
+        fixture: *Fixture,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        fake_args: []const []const u8,
+    ) !void {
+        if (builtin.os.tag == .windows) return error.SkipZigTest;
         if (test_options.ymir_server.len == 0) return error.SkipZigTest;
-        fixture.server_len = try std.Io.Dir.cwd().realPathFile(io, test_options.ymir_server, &fixture.server_buffer);
+        std.debug.assert(fixture.root_len == 0);
+        std.debug.assert(fixture.fake == null);
+        std.debug.assert(fixture.host == null);
+        const cwd = std.Io.Dir.cwd();
+        fixture.server_len = try cwd.realPathFile(
+            io,
+            test_options.ymir_server,
+            &fixture.server_buffer,
+        );
         const server = fixture.server_path();
-        var random: [4]u8 = undefined;
-        io.random(&random);
-        const base = std.testing.environ.getPosix("YMIR_SCRATCH") orelse "/tmp";
-        const root_path = try std.mem.print(&fixture.root_buffer, "{s}/yc_{x:0>8}", .{
-            base, std.mem.readInt(u32, &random, .little),
-        });
+        const root_path = try safe_root.create(gpa, io, null);
+        defer gpa.free(root_path);
+        @memcpy(fixture.root_buffer[0..root_path.len], root_path);
         fixture.root_len = root_path.len;
         errdefer fixture.stop(io);
-        const cwd = std.Io.Dir.cwd();
-        var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        // The root's .git ends the project walk of every folder in the fixture: a fixture
-        // under a git checkout never takes the checkout (and its .ymir/local) as its project.
-        try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/.git", .{root_path}));
-        try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/h", .{root_path}));
-        try cwd.createDirPath(io, try std.mem.print(&path_buffer, "{s}/p/.git", .{root_path}));
-        fixture.project_len = (try std.mem.print(&fixture.project_buffer, "{s}/p", .{root_path})).len;
-        const home = try std.mem.print(&path_buffer, "{s}/h", .{root_path});
-        if (!std.mem.eql(u8, project_root_of(io, home), root_path)) return error.FixtureNotBounded;
-        const project_path = fixture.project();
-        if (!std.mem.eql(u8, project_root_of(io, project_path), project_path)) {
-            return error.FixtureNotBounded;
-        }
+        const project_path = try std.mem.print(&fixture.project_buffer, "{s}/p", .{root_path});
+        const state = try std.mem.print(&fixture.state_buffer, "{s}/s", .{root_path});
+        var home_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const home = try std.mem.print(&home_buffer, "{s}/h", .{root_path});
+        var socket_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const socket = try std.mem.print(&socket_buffer, "{s}/run/host/server.sock", .{state});
+        var body_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        const body = try std.mem.print(&body_buffer, "{s}/" ++ BODY_FILE, .{root_path});
+        const paths: []const []const u8 = &.{ project_path, home, state, socket, root_path, body };
+        try safe_root.require(gpa, io, .{ .root = root_path, .paths = paths });
+        fixture.project_len = project_path.len;
+        fixture.state_len = state.len;
+        try cwd.createDir(io, home, .default_dir);
+        try init_project(gpa, io, root_path, project_path);
+
+        var environ_map: std.process.Environ.Map = .init(gpa);
+        defer environ_map.deinit();
+        try environ_map.put("PATH", "/usr/bin:/bin");
+        try environ_map.put("HOME", home);
+        try environ_map.put("TMPDIR", root_path);
+        try environ_map.put(discover.STATE_ENV, state);
+        var pid_buffer: [24]u8 = undefined;
+        try environ_map.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{self_pid()}));
+        if (fixture.capture_body) try environ_map.put("YMIR_CALL_BODY", body);
+        try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
+        try environ_map.put("YMIR_MODEL", "fake/m");
+        try safe_root.require(gpa, io, .{ .root = root_path, .project = project_path, .paths = paths });
 
         var fake_argv: [8][]const u8 = undefined;
+        if (fake_args.len > fake_argv.len - 2) return error.TooManyArgs;
         fake_argv[0] = server;
         fake_argv[1] = "fake-provider";
         @memcpy(fake_argv[2..][0..fake_args.len], fake_args);
-        var pid_buffer: [24]u8 = undefined;
-        const harness_pid = try std.mem.print(&pid_buffer, "{d}", .{self_pid()});
-        var fake_environ: std.process.Environ.Map = .init(gpa);
-        defer fake_environ.deinit();
-        try fake_environ.put("PATH", "/usr/bin:/bin");
-        try fake_environ.put(HARNESS_ENV, harness_pid);
         fixture.fake = try std.process.spawn(io, .{
             .argv = fake_argv[0 .. fake_args.len + 2],
-            .environ_map = &fake_environ,
+            .environ_map = &environ_map,
+            .cwd = .{ .path = project_path },
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
         });
         var line_buffer: [discover.LINE_BYTES_MAX]u8 = undefined;
-        const url = try discover.wait_line(io, fixture.fake.?.stdout.?, "listening on ", &line_buffer, discover.timeout_of(io, TIMEOUT_MS));
-        @memcpy(fixture.url_buffer[0..url.len], url);
-
-        var environ_map: std.process.Environ.Map = .init(gpa);
-        defer environ_map.deinit();
-        try environ_map.put("PATH", "/usr/bin:/bin");
-        try environ_map.put("HOME", try std.mem.print(&path_buffer, "{s}/h", .{root_path}));
-        try environ_map.put("TMPDIR", try std.mem.print(&path_buffer, "{s}/", .{root_path}));
-        try environ_map.put("YMIR_PROVIDER_FAKE_URL", fixture.url_buffer[0..url.len]);
-        try environ_map.put("YMIR_PROVIDER_FAKE_MODELS", "m");
-        try environ_map.put("YMIR_MODEL", "fake/m");
-        try environ_map.put(HARNESS_ENV, harness_pid);
-        if (fixture.capture_body) {
-            const path = try std.mem.print(&path_buffer, "{s}/" ++ BODY_FILE, .{root_path});
-            try environ_map.put("YMIR_CALL_BODY", path);
-        }
-        var listen_buffer: [PATH_BYTES_MAX]u8 = undefined;
-        const listen = try std.mem.print(&listen_buffer, "unix:{s}/run/host", .{root_path});
+        const url = try discover.wait_line(
+            io,
+            fixture.fake.?.stdout.?,
+            "listening on ",
+            &line_buffer,
+            discover.timeout_of(io, TIMEOUT_MS),
+        );
+        try environ_map.put("YMIR_PROVIDER_FAKE_URL", url);
         fixture.host = try discover.start_host(io, .{
             .server_path = server,
-            .args = &.{ "--listen", listen, "--project", fixture.project() },
+            .args = &.{ "--project", project_path },
             .environ_map = &environ_map,
             .cwd = fixture.project(),
             .timeout_ms = TIMEOUT_MS,
@@ -143,19 +158,12 @@ pub fn self_pid() i64 {
     };
 }
 
-/// The project root the host takes for `folder` (`project_root` in
-/// server/src/platform/paths.zig): the first folder at or above it with a `.git` entry; with
-/// none, `folder` itself.
-fn project_root_of(io: std.Io, folder: []const u8) []const u8 {
-    var at: []const u8 = folder;
-    var git_buffer: [PATH_BYTES_MAX + 8]u8 = undefined;
-    while (true) {
-        const git = std.mem.print(&git_buffer, "{s}/.git", .{at}) catch return folder;
-        if (std.Io.Dir.cwd().access(io, git, .{})) {
-            return at;
-        } else |_| {}
-        at = std.fs.path.dirname(at) orelse return folder;
-    }
+/// Initializes a real repository inside a private fixture root, without live Git settings.
+pub fn init_project(gpa: std.mem.Allocator, io: std.Io, root: []const u8, project: []const u8) !void {
+    try safe_root.require(gpa, io, .{ .root = root, .paths = &.{project} });
+    try std.Io.Dir.cwd().createDir(io, project, .default_dir);
+    try safe_root.init_git(gpa, io, root, project);
+    try safe_root.require(gpa, io, .{ .root = root, .project = project });
 }
 
 /// SIGTERM ends the host and its runners, which are in its process group. A host that has not

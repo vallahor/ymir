@@ -1,5 +1,6 @@
 frame pixel 1000x200
 rectangle 0,0 1000x200 color=background radius=none tag=app
+rectangle 2,2 996x30 color=code radius=none tag=title
 scissor_start 440.5,5 98x24
 text 444.5,9 88x16 role=ui color=strong "New session"
 scissor_end 0,0 0x0
@@ -17,12 +18,12 @@ rectangle 2,64 454x134 color=surface radius=card
 composer_hill 213,72 32x18
 text 222,76 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 10,90 438x96
-rectangle 10,90 438x96 color=input radius=pill tag=prompt_card
+rectangle 10,90 438x96 color=code radius=pill tag=prompt_card
 scissor_start 16,94 426x56
 scissor_end 0,0 0x0
 scissor_start 10,150 438x36
 scissor_start 18,150 28x28
-text 24,156 16x16 role=ui color=muted "&" icon=paperclip
+text 20,156 16x16 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
 scissor_start 298,150 74x28
 text 306,157 56x14 role=small color=muted "Access ▾"

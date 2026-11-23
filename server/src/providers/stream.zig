@@ -82,7 +82,7 @@ pub const State = struct {
         }
     }
 
-    pub fn fail(state: *State, class: types.ErrorClass, message: []const u8) Error!void {
+    pub fn fail(state: *State, class: types.FailClass, message: []const u8) Error!void {
         try state.emit(.{ .@"error" = .{ .class = class, .message = message } });
     }
 

@@ -238,6 +238,65 @@ fn toggle_pin(driver: *Driver, ctx: *Context, app: *App) !void {
     _ = try driver.settle(ctx, app);
 }
 
+test "app paint: a menu with Shadows off leaves no pixels outside its border" {
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try app.set_current("s_1");
+    app.focus = .timeline;
+    var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+    try driver.inner.init(gpa, std.testing.io, .{
+        .width = 1280,
+        .height = 800,
+        .density = DENSITY,
+        .target = .offscreen,
+    });
+    defer driver.inner.deinit();
+    defer driver.script.deinit();
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    _ = try driver.settle(ctx, &app);
+
+    try driver.script.click_tag(ctx, "status_more");
+    _ = try driver.settle(ctx, &app);
+    const border = gui.paint.pixel_rect(try box(ctx, "status_more_menu"), DENSITY);
+    var on = try driver.inner.capture(gpa);
+    defer on.deinit(gpa);
+    app.shadows = false;
+    _ = try driver.settle(ctx, &app);
+    var off = try driver.inner.capture(gpa);
+    defer off.deinit(gpa);
+
+    // Leave the pointer over the opener in all three frames.
+    try driver.script.click_tag(ctx, "status_more");
+    _ = try driver.settle(ctx, &app);
+    try expect(ctx.find_tag("status_more_menu") == null);
+    var baseline = try driver.inner.capture(gpa);
+    defer baseline.deinit(gpa);
+
+    const margin = 20 * DENSITY;
+    var outside_on: u32 = 0;
+    var inside_off: u32 = 0;
+    for (@intCast(border.y - margin)..@intCast(border.y + border.height + margin)) |y| {
+        for (@intCast(border.x - margin)..@intCast(border.x + border.width + margin)) |x| {
+            const px: i32 = @intCast(x);
+            const py: i32 = @intCast(y);
+            const ground = baseline.pixel(@intCast(x), @intCast(y)).*;
+            const plain = off.pixel(@intCast(x), @intCast(y)).*;
+            const shaded = on.pixel(@intCast(x), @intCast(y)).*;
+            if (px >= border.x and px < border.x + border.width and
+                py >= border.y and py < border.y + border.height)
+            {
+                if (!std.meta.eql(ground, plain)) inside_off += 1;
+            } else {
+                if (!std.meta.eql(ground, shaded)) outside_on += 1;
+                try std.testing.expectEqual(ground, plain);
+            }
+        }
+    }
+    try expect(outside_on > 0);
+    try expect(inside_off > 0);
+}
+
 test "tab paint: Main and a wire worker select, hover, pin and close" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

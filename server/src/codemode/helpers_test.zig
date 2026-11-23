@@ -619,6 +619,27 @@ test "codemode helpers: each tests{} call reads checks.json again" {
     );
     try testing.expect(std.mem.find(u8, fake.calls.items, "second-runner") != null);
     try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") == null);
+
+    const source = "return type(tests{}.log)";
+    const inline_log = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .checks = checks },
+    );
+    try testing.expectEqualStrings("string", inline_log.text);
+
+    const spill = try std.fs.path.join(arena, &.{ root, "spill" });
+    const saved = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return tests{}.log",
+        .{ .stop = &stop, .checks = checks, .log_dir = spill },
+    );
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, saved.text, arena, .limited(128));
+    try testing.expectEqualStrings("built", bytes);
 }
 
 test "codemode helpers: a tests{} failure lists its stack frames" {
@@ -1596,19 +1617,31 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel and await are unknown names; outcome" {
+test "codemode helpers: parallel discovery matches the compatibility help and contract" {
+    const help = "parallel is gone: call tools directly; independent calls already run in parallel.";
+    const unknown = "parallel args: unknown (signature(\"parallel\") describes them)\n" ++
+        "parallel returns: unknown (signature(\"parallel\") describes it)";
     try expect_cases(&.{
-        .{ .source = "return type(parallel)..' '..type(_G.parallel)", .text = "nil nil" },
+        .{ .source = "return signature('parallel')", .text = help },
+        .{ .source = "return signature('tools.parallel')", .text = help },
+        .{ .source = "return signature('async.parallel')", .text = help },
+        .{ .source = "return tostring(contract('parallel'))", .text = unknown },
         .{
-            .source = "return select(2, pcall(signature, 'parallel'))",
-            .text = "unknown tool: parallel; ALL_TOOLS lists available tool names and " ++
-                "TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not " ++
-                "replay earlier effects.",
+            .source = "return json.encode(contract('parallel'))",
+            .text = "{\"args\":{\"unknown\":true},\"kind\":\"helper\",\"name\":\"parallel\"," ++
+                "\"returns\":[{\"unknown\":true}],\"text\":\"parallel args: unknown " ++
+                "(signature(\\\"parallel\\\") describes them)\\nparallel returns: unknown " ++
+                "(signature(\\\"parallel\\\") describes it)\"}",
         },
         .{
-            .source = "return select(2, pcall(function() return parallel{} end))",
-            .text = "[string \"codemode\"]:1: attempt to call a nil value (global 'parallel')",
+            .source = "return select(2, pcall(contract, 'tools.parallel'))",
+            .text = "contract: unknown tool tools.parallel; ALL_TOOLS lists the tools",
         },
+    });
+}
+
+test "codemode helpers: await is an unknown name; outcome" {
+    try expect_cases(&.{
         .{ .source = "return type(await)..' '..type(_G.await)", .text = "nil nil" },
         .{ .source = "return tostring(outcome())", .text = "nil" },
         .{ .source = "tools.bash{command='make'} return outcome().exit", .text = "0" },
@@ -1633,6 +1666,24 @@ test "codemode helpers: tools.NAME of a helper is the helper; a tool keeps its n
     });
 }
 
+test "codemode helpers: workers help matches the reference" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return signature('workers')",
+        .{ .stop = &stop },
+    );
+    const reference = @embedFile("testdata/workers_help.txt");
+    const expected = try std.mem.replaceOwned(u8, arena, reference, "\n", "");
+    try testing.expectEqualStrings(expected, result.text);
+}
+
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
     const names = [_][]const u8{
         "wait",
@@ -1650,6 +1701,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "transcript",
         "claim",
         "worker",
+        "workers",
         "done",
         "decide",
         "decisions",
@@ -1991,6 +2043,32 @@ test "codemode helpers: git case 43 reads one private repository through public 
             "-1\ncheck: clean\nhunks: 1\na @@ -1 +1 @@\n-one\n+two", .{base}),
         dirty.text,
     );
+    for ([_]Case{
+        .{ .source = "return git_data{}.status.items[1].code", .text = "M" },
+        .{ .source = "return git_data{log=0}.log.more", .text = "true" },
+        .{ .source = "return git_data{}.diff.items[1].add", .text = "1" },
+        .{ .source = "return git_data{}.check.total", .text = "0" },
+        .{ .source = "return git_data{names={'two'}}.hunks.items[1].text", .text = "-one\n+two" },
+        .{ .source = "return git_data{names={'t.o'}}.hunks.total", .text = "0" },
+        .{ .source = "return git_data{names='TWO',hunks=true}.hunks.total", .text = "0" },
+        .{ .source = "return git_data{names={'absent','@@'}}.hunks.total", .text = "1" },
+        .{ .source = "return git{names='two'}:find('+two',1,true) ~= nil", .text = "true" },
+        .{ .source = "return git_data{rev='HEAD'}.message", .text = "init" },
+        .{ .source = "return git_data{rev='HEAD',names='one'}.hunks.total", .text = "1" },
+        .{ .source = "return git_data{range='HEAD..HEAD'}.diff.files", .text = "0" },
+        .{ .source = "return git_data{show='HEAD:a'}.show.total", .text = "1" },
+        .{ .source = "return git_data{blame={path='a',from=1}}.blame.items[1].line", .text = "1" },
+    }) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
 }
 
 test "codemode helpers: git rejects invalid fields before bash" {
@@ -2130,11 +2208,6 @@ test "codemode helpers: git and git_data run git through bash" {
             .calls = "",
         },
         .{
-            .source = "return select(2, pcall(git, {names={'f'}}))",
-            .text = "git: names= is not available in this server yet",
-            .calls = "",
-        },
-        .{
             .source = "return select(2, pcall(git, 'x'))",
             .text = "git{...}: give a table with fields base, rev, range, show, from, dir, " ++
                 "paths, names, hunks, log, files, context, blame, audit, symbols",
@@ -2156,23 +2229,8 @@ test "codemode helpers: git and git_data run git through bash" {
         // a failed git raises its output
         .{ .source = "return select(2, pcall(git, {rev='make fail'}))", .text = "git: err1\nerr2" },
         .{
-            .source = "return json.encode(git_data{rev='r'})",
-            .text = "{\"command\":\"why=$(LC_ALL=C git rev-parse --git-dir 2>&1) || { " ++
-                "code=$?; case \\\"$why\\\" in *'No such file or directory'|*'not a " ++
-                "git repository'*) printf 'git status failed in %s (exit %s): not a " ++
-                "git repository?' \\\"$PWD\\\" \\\"$code\\\"; exit 121;; *) printf " ++
-                "'%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; commit=$(git " ++
-                "rev-parse --verify --quiet --end-of-options 'r''^{commit}') || { " ++
-                "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
-                "git show --stat --format=medium \\\"$commit\\\"\",\"text\":\"built\"}",
-            .calls = "bash {\"command\":\"why=$(LC_ALL=C git rev-parse --git-dir 2>&1) || { " ++
-                "code=$?; case \\\"$why\\\" in *'No such file or directory'|*'not a " ++
-                "git repository'*) printf 'git status failed in %s (exit %s): not a " ++
-                "git repository?' \\\"$PWD\\\" \\\"$code\\\"; exit 121;; *) printf " ++
-                "'%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; commit=$(git " ++
-                "rev-parse --verify --quiet --end-of-options 'r''^{commit}') || { " ++
-                "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
-                "git show --stat --format=medium \\\"$commit\\\"\"}\n",
+            .source = "return select(2, pcall(git_data, {rev='r'}))",
+            .text = "git_data: incomplete git report",
         },
         .{
             .source = "return select(2, pcall(git_data, {zzz=1}))",

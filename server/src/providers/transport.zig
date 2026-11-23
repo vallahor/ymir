@@ -1,5 +1,6 @@
 //! The host transport: one HTTP client, one request builder with modes, the native SSE path,
-//! cancellation, retries with backoff and the renewal of a host-managed login.
+//! cancellation, the series of retries of a failed request (`recover.zig`: the one owner of the
+//! attempt count) and the renewal of a host-managed login.
 //!
 //! Threads: each call is one blocking `std.http.Client` request, run by the request task on
 //! its own thread. There is no poll loop and no timer: the task blocks in the socket read.
@@ -44,16 +45,19 @@ const types = @import("types.zig");
 const descriptor_mod = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
 const anthropic = @import("anthropic.zig");
+const recover = @import("recover.zig");
 const telemetry = @import("../telemetry.zig");
+const Clock = @import("../clock.zig").Clock;
 
 const Descriptor = descriptor_mod.Descriptor;
 const Request = types.Request;
 const Event = types.Event;
 
-/// The most attempts after the first for a retryable failure in one turn.
-pub const PROVIDER_RETRY_MAX: u32 = 4;
-pub const BACKOFF_MS_FIRST: u32 = 500;
-pub const BACKOFF_MS_MAX: u32 = 8_000;
+/// The most requests of one call: the first and the retries of its series.
+pub const ATTEMPTS_MAX: u32 = recover.RETRY_MAX + 1;
+comptime {
+    assert(recover.AUTH_RETRIES <= recover.RETRY_MAX);
+}
 /// The bytes read from the connection at a time.
 pub const CHUNK_BYTES: u32 = 16 * 1024;
 /// The longest connect (with the DNS lookup and the TLS handshake). It also bounds the life of
@@ -384,12 +388,22 @@ pub const Login = struct {
     };
 };
 
+/// The wait before a retry, in place of the timed wait on the abort flag.
+pub const Wait = struct {
+    context: ?*anyopaque = null,
+    /// Waits `ms`; returns at once when the call is cancelled.
+    wait_fn: *const fn (context: ?*anyopaque, ms: u32) void,
+};
+
 pub const Options = struct {
     mode: Mode = .normal,
-    retry_max: u32 = PROVIDER_RETRY_MAX,
-    backoff_ms_first: u32 = BACKOFF_MS_FIRST,
-    backoff_ms_max: u32 = BACKOFF_MS_MAX,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
+    /// The clocks of the retry series and of a usage limit's reset; null: the system's.
+    clock: ?Clock = null,
+    /// Null: a timed wait that a cancel ends.
+    wait: ?Wait = null,
+    /// The jitter of each backoff in [0, 1); null: random.
+    jitter: ?f64 = null,
     /// Null: no renewal (a plugin provider without a credential strategy also gets no retry).
     login: ?Login = null,
     /// Overrides the descriptor's base URL (the fake provider, a proxy).
@@ -416,10 +430,29 @@ pub const Outcome = struct {
     status: u16 = 0,
     /// Nanoseconds to build the body, before the send.
     body_ns: u64 = 0,
+    /// How a failed call ended; null: it was answered or cancelled.
+    end: ?Ended = null,
     /// Nanoseconds from the send to the first body bytes, and to the first delta of text,
     /// thinking, a signature or tool arguments.
     first_frame_ns: u64 = 0,
     first_data_ns: u64 = 0,
+};
+
+/// The end of a failed call: its class and what its series of retries spent.
+pub const Ended = struct {
+    class: types.FailClass,
+    /// The HTTP status of the failure; 0: no HTTP failure status.
+    status: u16 = 0,
+    /// The retries the series spent.
+    tried: u32 = 0,
+    /// A retryable series (transient or auth) stopped on its budget: its count, its span or a
+    /// retry-after over the cap. False for a usage limit or a wrong request (one request) and
+    /// for a login with no renewal strategy.
+    exhausted: bool = false,
+    /// The last failure's retry-after in milliseconds; 0: none.
+    wait_ms: u32 = 0,
+    /// A usage limit's reset in Unix milliseconds; 0: unknown.
+    reset_ms: i64 = 0,
 };
 
 pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocator.Error ||
@@ -441,15 +474,30 @@ pub fn request_for(
     return out;
 }
 
-fn backoff_ms(options: Options, retry: u32) u32 {
-    assert(retry > 0);
-    const shift: u5 = @intCast(@min(retry - 1, 16));
-    const value: u64 = @as(u64, options.backoff_ms_first) << shift;
-    return @intCast(@min(value, options.backoff_ms_max));
+fn monotonic_ns(io: std.Io, options: Options) u64 {
+    if (options.clock) |clock| return clock.monotonic_ns();
+    return @intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds));
+}
+
+fn wall_ms(io: std.Io, options: Options) i64 {
+    if (options.clock) |clock| return clock.wall_ms();
+    return @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+/// A number in [0, 1): the options' jitter, else random.
+fn jitter_of(io: std.Io, options: Options) f64 {
+    if (options.jitter) |jitter| return jitter;
+    var bytes: [8]u8 = undefined;
+    io.random(&bytes);
+    const bits = std.mem.readInt(u64, &bytes, .little) >> 11;
+    return @as(f64, @floatFromInt(bits)) / @as(f64, 1 << 53);
 }
 
 /// One call: build once, send, stream the events to the sink, retry and renew as section 7 of
 /// the provider design says. The same URL, body and non-credential headers go on every attempt.
+/// A failure is classified before a resend: a usage limit or a wrong request sends one request;
+/// a passing failure or a refused login is sent again after its wait (`recover.Series`), each
+/// retry announced with a `retry_start` and the series closed with a `retry_end`.
 pub fn call(
     client: *std.http.Client,
     detached: *std.Io.Group,
@@ -479,25 +527,27 @@ pub fn call(
     // One buffer for the prepared secret, one for the renewed secret: the renewal reads the
     // rejected one while it writes the new one.
     var secret_buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
-    var renew_left = true;
+    var series: recover.Series = .{};
     const link: Link = .{ .client = client, .detached = detached, .lookups = lookups };
     var login_failure: ?[]const u8 = null;
     if (options.login) |login| {
         const prepared = login.prepare_fn(login.context, link, credential, &secret_buffers[0]);
         credential = prepared.credential;
         login_failure = prepared.failure;
-        if (prepared.renewed) renew_left = false;
+        // A login renewed before the request gets no second renewal in this series.
+        series.renewed = prepared.renewed;
     }
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
     if (login_failure) |message| {
         outcome.failed = true;
-        sink.send(.{ .@"error" = .{ .class = .fatal, .message = message } });
+        outcome.end = .{ .class = .permanent };
+        sink.send(.{ .@"error" = .{ .class = .permanent, .message = message } });
         outcome.total_ns = elapsed(io, start);
         return outcome;
     }
-    // Each pass is one attempt; the retry limit and one renewal bound the loop.
-    while (outcome.attempts <= options.retry_max + 1) {
+    // Each pass is one attempt; the series ends before ATTEMPTS_MAX.
+    while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
             _ = cancel_early(sink, &outcome);
             break;
@@ -522,43 +572,114 @@ pub fn call(
             abort,
             sink,
             start,
+            wall_ms(io, options),
             &outcome,
         );
         switch (result) {
-            .done => break,
-            .failure => |failure| {
-                const retries_used = outcome.attempts - 1 - @intFromBool(outcome.renewed);
-                if (failure.class == .auth_renew and renew_left and !outcome.renewed) {
-                    if (options.login) |login| {
-                        renew_left = false;
-                        const buffer = &secret_buffers[1];
-                        if (login.renew_fn(login.context, link, credential, buffer)) |fresh| {
-                            credential = fresh;
-                            outcome.renewed = true;
-                            continue;
-                        }
-                    }
-                }
-                // A login without a renewal strategy (a plugin provider) gets no retry.
-                const may_retry = options.login != null or descriptor.auth != .subscription;
-                if (failure.class == .retryable and may_retry) {
-                    if (retries_used < options.retry_max) {
-                        // A cancel ends the wait at once; the next pass sends the stop.
-                        try abort.wait_ms(io, backoff_ms(options, retries_used + 1));
-                        continue;
-                    }
-                }
-                outcome.failed = true;
-                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth_renew)
-                    .fatal
-                else
-                    failure.class, .message = failure.message } });
+            .done => {
+                const answered = !outcome.failed and !outcome.cancelled;
+                if (answered and series.attempt > 0) sink.send(.{ .retry_end = .{
+                    .success = true,
+                    .attempt = series.attempt,
+                    .class = series.class,
+                } });
                 break;
+            },
+            .failure => |failure| {
+                // A refused login is renewed once a series: one renewal across workers, a
+                // waiter adopts the other's credential. A user's own key has no login.
+                const may_retry = switch (failure.class) {
+                    .auth => options.login != null,
+                    // A login without a renewal strategy (a plugin provider) gets no retry.
+                    .transient => options.login != null or descriptor.auth != .subscription,
+                    .quota, .permanent => false,
+                };
+                if (failure.class == .auth and may_retry and !series.renewed) {
+                    series.renewed = true;
+                    const login = options.login.?;
+                    const buffer = &secret_buffers[1];
+                    if (login.renew_fn(login.context, link, credential, buffer)) |fresh| {
+                        credential = fresh;
+                        outcome.renewed = true;
+                    }
+                }
+                const step = series.next(
+                    failure.class,
+                    failure.wait_ms,
+                    may_retry,
+                    monotonic_ns(io, options),
+                    jitter_of(io, options),
+                );
+                switch (step) {
+                    .retry => |retry| {
+                        sink.send(.{ .retry_start = .{
+                            .attempt = retry.attempt,
+                            .max = retry.max,
+                            .delay_ms = retry.delay_ms,
+                            .class = failure.class,
+                            .message = failure.message,
+                        } });
+                        // A cancel ends the wait at once; the next pass sends the stop.
+                        if (options.wait) |wait| {
+                            wait.wait_fn(wait.context, retry.delay_ms);
+                        } else {
+                            try abort.wait_ms(io, retry.delay_ms);
+                        }
+                        continue;
+                    },
+                    .end => |end| {
+                        try fail(arena.allocator(), sink, &outcome, failure, .{
+                            .class = failure.class,
+                            .status = failure.status,
+                            .tried = series.attempt,
+                            .exhausted = end.exhausted,
+                            .wait_ms = failure.wait_ms,
+                            .reset_ms = failure.reset_ms,
+                        }, wall_ms(io, options));
+                        break;
+                    },
+                }
             },
         }
     }
     outcome.total_ns = elapsed(io, start);
     return outcome;
+}
+
+/// The end of a failed call: the series' `retry_end` when it retried or hit a usage limit,
+/// then the error with the provider's text and the class in words.
+fn fail(
+    arena: std.mem.Allocator,
+    sink: Sink,
+    outcome: *Outcome,
+    failure: types.Failure,
+    end: Ended,
+    now_ms: i64,
+) std.mem.Allocator.Error!void {
+    outcome.failed = true;
+    outcome.end = end;
+    if (end.tried > 0 or end.class == .quota) sink.send(.{ .retry_end = .{
+        .success = false,
+        .attempt = end.tried,
+        .class = end.class,
+        .reset_ms = end.reset_ms,
+        .message = failure.message,
+    } });
+    const message = try recover.explain(
+        arena,
+        failure.message,
+        end.class,
+        end.tried,
+        end.reset_ms,
+        now_ms,
+    );
+    sink.send(.{ .@"error" = .{
+        .class = end.class,
+        .message = message,
+        .status = failure.status,
+        .wait_ms = failure.wait_ms,
+        .reset_ms = failure.reset_ms,
+    } });
 }
 
 fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
@@ -569,7 +690,7 @@ fn elapsed(io: std.Io, start: std.Io.Timestamp) u64 {
 const Attempt = union(enum) {
     /// The stream ended (with a stop, an error or a cancel): events went to the sink.
     done,
-    /// A failure before any event: the caller may retry or renew.
+    /// A request or read failure: the caller may retry or renew.
     failure: types.Failure,
 };
 
@@ -590,6 +711,7 @@ fn attempt(
     abort: *Abort,
     sink: Sink,
     start: std.Io.Timestamp,
+    now_ms: i64,
     outcome: *Outcome,
 ) Error!Attempt {
     const io = client.io;
@@ -691,6 +813,9 @@ fn attempt(
     http.ttfb_ns = elapsed(io, attempt_start);
     http.status = status;
     outcome.status = status;
+    // The head's strings are not valid after `reader`: the limits are read first.
+    var head_headers = response.head.iterateHeaders();
+    const limits = recover.limits_of(status, &head_headers, now_ms);
     var transfer_buffer: [CHUNK_BYTES]u8 = undefined;
     // POST only; only HEAD gets std's const Reader.ending, which a read would write.
     const reader = response.reader(&transfer_buffer);
@@ -703,15 +828,15 @@ fn attempt(
             error.ReadFailed, error.StreamTooLong => "",
         };
         if (abort.is_set()) return cancel_early(sink, outcome);
-        var failure = try adapter.failure_of(arena, status, text, descriptor.auth);
-        if (descriptor.quirks.login_refusal_text and try adapter.refuses_login(arena, text)) {
-            failure.class = .auth_renew;
+        var failure = try adapter.failure_of(arena, status, text, limits, now_ms);
+        const refusal = failure.class != .quota and descriptor.quirks.login_refusal_text;
+        if (refusal and try adapter.refuses_login(arena, text)) {
+            failure.class = .auth;
         }
         return .{ .failure = failure };
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
     defer parser.deinit();
-    var forwarded: u32 = 0;
     // Each pass reads at least one byte or ends; the stream limit of the framer bounds it.
     while (true) {
         if (abort.is_set()) return cancel(&parser, sink, outcome);
@@ -725,13 +850,7 @@ fn attempt(
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
                 http.rc = .receive;
                 const cause = response.bodyErr() orelse error.ReadFailed;
-                if (forwarded == 0) return transport_failure(arena, "read", cause);
-                sink.send(.{ .@"error" = .{
-                    .class = .fatal,
-                    .message = "the connection failed during the stream",
-                } });
-                outcome.failed = true;
-                return .done;
+                return transport_failure(arena, "read", cause);
             },
         };
         if (outcome.first_frame_ns == 0) outcome.first_frame_ns = elapsed(io, start);
@@ -746,7 +865,6 @@ fn attempt(
                     outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
                 sink.send(named(event, request, descriptor));
-                forwarded += 1;
             }
         }
     }
@@ -755,7 +873,6 @@ fn attempt(
         for (events) |event| {
             if (event == .@"error") outcome.failed = true;
             sink.send(named(event, request, descriptor));
-            forwarded += 1;
         }
     }
     for (try parser.finish()) |event| {
@@ -789,6 +906,8 @@ fn is_delta(event: Event) bool {
         .usage,
         .stop,
         .@"error",
+        .retry_start,
+        .retry_end,
         => false,
     };
 }
@@ -1163,7 +1282,7 @@ fn transport_failure(
     err: TransportError,
 ) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
-        .class = .retryable,
+        .class = .transient,
         .message = try arena.print("transport failure ({s}): {t}", .{ step, err }),
     } };
 }

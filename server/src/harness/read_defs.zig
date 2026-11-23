@@ -121,6 +121,7 @@ fn to_json(
 
 /// The read call asks for a definition form.
 pub fn wanted(args: Args) bool {
+    if (args.boolean("body") and args.get("kinds") != null) return true;
     return args.get("symbol") != null or args.get(
         "symbols",
     ) != null or args.boolean("outline") or args.get("region") != null;
@@ -318,7 +319,23 @@ fn add_name(
     try names.append(arena, trimmed);
 }
 
+/// `json=true`: the text is the structured result's JSON (an eager mention reads it so).
 pub fn read(
+    arena: Allocator,
+    context: *const files.Context,
+    args: Args,
+    structured: bool,
+) Allocator.Error!Result {
+    if (structured or !args.boolean("json")) return read_form(arena, context, args, structured);
+    var result = try read_form(arena, context, args, true);
+    if (result.details_json.len > 0) {
+        result.text = result.details_json;
+        result.details_json = "";
+    }
+    return result;
+}
+
+fn read_form(
     arena: Allocator,
     context: *const files.Context,
     args: Args,
@@ -343,9 +360,19 @@ pub fn read(
         .{},
     );
     const callers = args.boolean("callers");
+    // body=true with kinds: the definitions of those kinds with their lines, as names give.
+    const bodies: KindSet = if (args.boolean("body")) kinds else .empty;
     if (kind == .directory) {
-        if (names.len > 0)
-            return name_search(arena, context, finder, full, names, callers, structured);
+        if (names.len > 0 or bodies.count() > 0) return name_search(
+            arena,
+            context,
+            finder,
+            full,
+            names,
+            bodies,
+            callers,
+            structured,
+        );
         if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; " ++
             "outline=true lists its files' definitions, symbol= searches it", .{shown});
         return folder_outline(arena, context, finder, full, kinds, structured);
@@ -366,13 +393,14 @@ pub fn read(
                 "outline or region",
             .{shown},
         );
-    if (names.len > 0) {
+    if (names.len > 0 or bodies.count() > 0) {
         const sources = try arena.dupe(Source, &.{source});
         return answer(
             arena,
             context,
             finder,
             names,
+            bodies,
             sources,
             source.entries,
             shown,
@@ -616,6 +644,7 @@ fn name_search(
     finder: Finder,
     full: []const u8,
     names: []const []const u8,
+    bodies: KindSet,
     callers: bool,
     structured: bool,
 ) Allocator.Error!Result {
@@ -634,8 +663,16 @@ fn name_search(
             file_full,
             files.GREP_FILE_BYTES_MAX,
         ) catch continue;
-        if (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe)) continue;
-        if (!holds_any(probe, names)) continue;
+        if (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe)) {
+            // A kind search reads every file: one it cannot read makes it incomplete.
+            if (bodies.count() > 0) return files.fail(
+                arena,
+                "incomplete search: {s} is binary or over {d} bytes; narrow the path",
+                .{ relative, files.GREP_FILE_BYTES_MAX },
+            );
+            continue;
+        }
+        if (bodies.count() == 0 and !holds_any(probe, names)) continue;
         if (sources.items.len >= CANDIDATES_MAX) {
             return files.fail(
                 arena,
@@ -668,6 +705,7 @@ fn name_search(
         context,
         finder,
         names,
+        bodies,
         sources.items,
         all.items,
         where.written(),
@@ -721,6 +759,7 @@ fn answer(
     context: *const files.Context,
     finder: Finder,
     names: []const []const u8,
+    bodies: KindSet,
     sources: []const Source,
     all: []const Entry,
     where: []const u8,
@@ -730,7 +769,7 @@ fn answer(
     var picks: std.ArrayList(Pick) = .empty;
     var many: std.ArrayList(Miss) = .empty;
     var missing: std.ArrayList(Miss) = .empty;
-    next: for (names) |name| {
+    for (names) |name| {
         const found = try find(arena, all, name);
         switch (found.at.len) {
             0 => try missing.append(arena, .{ .name = name, .near = try nearest(
@@ -740,10 +779,7 @@ fn answer(
             ), .total = all.len, .partial = false }),
             1 => {
                 const entry = all[found.at[0]];
-                for (picks.items) |pick| {
-                    if (pick.entry.source == entry.source and pick.entry.first == entry.first and
-                        std.mem.eql(u8, pick.entry.name, entry.name)) continue :next;
-                }
+                if (has_pick(picks.items, entry)) continue;
                 try picks.append(arena, .{ .entry = entry, .asked = if (found.partial)
                     name
                 else
@@ -755,12 +791,17 @@ fn answer(
             )], .total = found.at.len, .partial = found.partial }),
         }
     }
+    const named = picks.items.len;
+    for (all) |entry| {
+        if (!kind_wanted(bodies, entry.kind) or has_pick(picks.items, entry)) continue;
+        try picks.append(arena, .{ .entry = entry, .asked = "" });
+    }
     const caller_list: ?Callers = if (callers and picks.items.len == 1)
         try find_callers(arena, context, finder, picks.items[0].entry.name)
     else
         null;
     if (caller_list != null) assert(picks.items.len == 1);
-    assert(picks.items.len + many.items.len + missing.items.len <= names.len);
+    assert(named + many.items.len + missing.items.len <= names.len);
     if (structured)
         return answer_json(
             arena,
@@ -786,6 +827,20 @@ fn answer(
     if (caller_list) |found|
         write_callers(w, found, picks.items[0].entry.name) catch return error.OutOfMemory;
     return .{ .text = out.written(), .failed = picks.items.len == 0 and many.items.len == 0 };
+}
+
+fn has_pick(picks: []const Pick, entry: Entry) bool {
+    for (picks) |pick| {
+        if (pick.entry.source == entry.source and pick.entry.first == entry.first and
+            std.mem.eql(u8, pick.entry.name, entry.name)) return true;
+    }
+    return false;
+}
+
+/// A kind body search for functions also takes the procedures.
+fn kind_wanted(bodies: KindSet, kind: DefKind) bool {
+    if (bodies.contains(kind)) return true;
+    return kind == .procedure and bodies.contains(.function);
 }
 
 /// The lines of one definition with its doc comment, each as `%6d\t` and the text, until
@@ -1447,6 +1502,44 @@ test "read defs: symbols= on a folder finds each name in the files that hold it"
     try testing.expectEqualStrings(
         \\{"items":[{"path":"src/b.zig","name":"caller","kind":"function","first":1,"last":3,"depth":0,"text":"fn caller() void {\n    _ = run(2);\n}"},{"path":"src/a.zig","name":"go","kind":"method","first":8,"last":10,"parent":"S","depth":1,"text":"    fn go() u32 {\n        return run(1);\n    }"}]}
     , result.details_json);
+}
+
+test "read defs: json=true gives the details JSON as the text" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const args = "{\"path\":\"src/a.zig\",\"symbols\":[\"run\"],\"json\":true}";
+    const result = try fixture.call(files.read, args, false);
+    try testing.expect(!result.failed);
+    const arena = fixture.arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.text, .{});
+    const items = parsed.object.get("items").?.array.items;
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("run", items[0].object.get("name").?.string);
+    try testing.expectEqual(3, items[0].object.get("first").?.integer);
+    try testing.expectEqual(5, items[0].object.get("last").?.integer);
+}
+
+test "read defs: body=true with kinds takes every definition of those kinds with its text" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const args = "{\"path\":\"src\",\"kinds\":[\"struct\"],\"body\":true,\"json\":true}";
+    const result = try fixture.call(files.read, args, false);
+    try testing.expect(!result.failed);
+    const arena = fixture.arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.text, .{});
+    const items = parsed.object.get("items").?.array.items;
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("S", items[0].object.get("name").?.string);
+    const body = items[0].object.get("text").?.string;
+    try testing.expect(std.mem.startsWith(u8, body, "const S = struct {"));
+    try testing.expect(std.mem.find(u8, body, "return run(1);") != null);
+    // A kind search fails whole when a file in the path cannot be searched.
+    try fixture.put("src/c.zig", "\x00binary");
+    const binary = try fixture.call(files.read, args, false);
+    try testing.expect(binary.failed);
+    try testing.expect(std.mem.find(u8, binary.text, "incomplete search: ") != null);
 }
 
 test "read defs: a missing symbol fails with the nearest names" {

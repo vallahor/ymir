@@ -188,6 +188,10 @@ pub const Options = struct {
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// The session's stored values. Null keeps values only for this script.
+    session_store: ?*SessionStore = null,
+    /// The session's allocator; required with session_store.
+    store_allocator: ?Allocator = null,
     /// The session's kept run (resume.zig): a failed run may stay for a resume{} call. Null:
     /// no run is kept.
     kept: ?*resume_module.Slot = null,
@@ -322,6 +326,9 @@ const Runner = struct {
     returned: []const u8 = "",
     err: []const u8 = "",
     calls: std.ArrayList(Call) = .empty,
+    handles: std.MultiArrayList(ToolHandle) = .empty,
+    handle_head: u32 = 0,
+    handle_arg_bytes: usize = 0,
     /// The calls for the agent's guide, in run order.
     nested: std.ArrayList(catalog_module.Nested) = .empty,
     /// The bytes of the arguments and texts `nested` keeps (nested_record).
@@ -346,10 +353,7 @@ const Runner = struct {
     last_details: ?[]const u8 = null,
     /// The head of an error that ended the run and is no tool's.
     failure_head: []const u8 = "script error",
-    /// The values of store(key, v) as JSON, for load(key) in this run.
-    stored: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// The bytes of the keys and values store took in this run.
-    stored_bytes: usize = 0,
+    local_store: SessionStore = .{},
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
@@ -399,6 +403,8 @@ const Runner = struct {
     gate_err: []const u8 = "",
     /// The line of the always=true statement that runs after the stop.
     always_line: u32 = 0,
+    /// The first cleanup error can also be the engine's final error; show it once.
+    cleanup_error: []const u8 = "",
 };
 
 /// The navigation lines one run shows.
@@ -410,8 +416,52 @@ const MAIL_KEPT_MAX: usize = 16;
 /// The head of the line that confirms a filed report.
 pub const REPORT_FILED = "report filed: ";
 
-/// The bytes store takes in one run, keys and values.
+/// The bytes store keeps in one session, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
+
+/// Stores JSON outside the Lua heap. Concurrent streamed calls share the session's store.
+pub const SessionStore = struct {
+    mutex: std.Io.Mutex = .init,
+    values: std.StringHashMapUnmanaged([]const u8) = .empty,
+    bytes: usize = 0,
+
+    pub fn deinit(store: *SessionStore, gpa: Allocator) void {
+        var entries = store.values.iterator();
+        while (entries.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.*);
+        }
+        store.values.deinit(gpa);
+        store.* = undefined;
+    }
+
+    fn put(
+        store: *SessionStore,
+        gpa: Allocator,
+        key: []const u8,
+        json_text: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (store.values.getPtr(key)) |previous| {
+            const base = store.bytes - previous.len;
+            if (json_text.len > STORE_BYTES_MAX - base) return "store budget exceeded";
+            const kept = try gpa.dupe(u8, json_text);
+            gpa.free(previous.*);
+            previous.* = kept;
+            store.bytes = base + kept.len;
+            return "";
+        }
+        if (key.len + json_text.len > STORE_BYTES_MAX - store.bytes) {
+            return "store budget exceeded";
+        }
+        const kept_key = try gpa.dupe(u8, key);
+        errdefer gpa.free(kept_key);
+        const kept = try gpa.dupe(u8, json_text);
+        errdefer gpa.free(kept);
+        try store.values.put(gpa, kept_key, kept);
+        store.bytes += kept_key.len + kept.len;
+        return "";
+    }
+};
 /// A longer key is kept as its first STORE_KEY_PREFIX bytes and a hash of the whole key.
 const STORE_KEY_MAX: usize = 1024;
 const STORE_KEY_PREFIX: usize = 900;
@@ -554,6 +604,7 @@ fn run_parsed(
         parser.ast,
         run_options,
     ) else engine.run_tree(gpa, host, parser.ast, run_options);
+    try drain_handles(&runner, runner.handles.len);
     const end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
@@ -648,14 +699,16 @@ fn resume_run(
         k.slots,
     );
     const id = k.id;
-    const end = engine.resume_tree(
+    const resumed = engine.resume_tree(
         &k.ev,
         host,
         parser.ast,
         ready.from,
         slots,
         .{ .lib_ctx = &runner, .keep = true },
-    ) catch |e| switch (e) {
+    );
+    try drain_handles(&runner, runner.handles.len);
+    const end = resumed catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -836,19 +889,22 @@ pub fn stream_run(
             .trace = trace_of(options),
             .clock = .start(options),
             .revert = .{ .gpa = gpa, .files = options.files },
+            .streamed = true,
         },
         .hold = hold,
         .names = names,
     };
     const host: lua_host.Host = .{ .ctx = &s.runner, .vtable = &HOST_VTABLE };
     const gate: engine.StreamGate = .{ .context = s, .check = stream_check };
-    s.end = engine.run_streamed(
+    const ran = engine.run_streamed(
         gpa,
         host,
         source,
         .{ .mem_limit = options.mem_limit, .setup = setup, .lib_ctx = &s.runner, .notes = true },
         gate,
-    ) catch |e| switch (e) {
+    );
+    try drain_handles(&s.runner, s.runner.handles.len);
+    s.end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
         error.WriteFailed => return error.OutOfMemory,
@@ -950,10 +1006,9 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try arena.print("{s}\nhint: {s}", .{ body, hint });
-    } else if (s.end.end == .failed and parsed) {
+    } else if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
-    runner.streamed = true;
     return report(runner, try gate_end(runner, s.end.end), source);
 }
 
@@ -1080,14 +1135,17 @@ fn host_stop(context: *anyopaque) bool {
     return false;
 }
 
-/// load(key): the JSON text store kept under key in this run.
 fn host_load(context: *anyopaque, key: []const u8, arena: Allocator) Allocator.Error!?[]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
-    const kept = runner.stored.get(try store_key(arena, key)) orelse return null;
+    const shared = runner.options.session_store;
+    const store = shared orelse &runner.local_store;
+    const io = if (shared != null) runner.options.io.? else null;
+    if (io) |clock| store.mutex.lockUncancelable(clock);
+    defer if (io) |clock| store.mutex.unlock(clock);
+    const kept = store.values.get(try store_key(arena, key)) orelse return null;
     return try arena.dupe(u8, kept);
 }
 
-/// store(key, v): keeps the JSON text for this run, within STORE_BYTES_MAX.
 fn host_store(
     context: *anyopaque,
     key: []const u8,
@@ -1095,11 +1153,13 @@ fn host_store(
 ) Allocator.Error![]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
     const kept_key = try store_key(runner.arena, key);
-    if (runner.stored_bytes + kept_key.len + json_text.len > STORE_BYTES_MAX) return "store " ++
-        "budget exceeded";
-    runner.stored_bytes += kept_key.len + json_text.len;
-    try runner.stored.put(runner.arena, kept_key, try runner.arena.dupe(u8, json_text));
-    return "";
+    const shared = runner.options.session_store orelse {
+        return runner.local_store.put(runner.arena, kept_key, json_text);
+    };
+    const io = runner.options.io.?;
+    shared.mutex.lockUncancelable(io);
+    defer shared.mutex.unlock(io);
+    return shared.put(runner.options.store_allocator.?, kept_key, json_text);
 }
 
 fn runner_of(ev: *Eval) *Runner {
@@ -1112,13 +1172,20 @@ fn runner_of(ev: *Eval) *Runner {
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
+    if (runner.options.outcome.contains(.expect)) ev.on_stmt_error = recover_cleanup;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
+    try lib.set_fn(ev, ev.globals, "parallel", lua_parallel);
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@intCast(index));
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+        const begin = try lib.builtin(ev, tool.name, lua_begin_tool);
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(begin.u.func))] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, handle_tools, tool.name, begin);
         // Client prefixes name the catalog tool. Only the plain wait name is the helper.
         if (std.mem.eql(u8, tool.name, "wait")) {
             try value.raw_set_str(&ev.o, ev.arena, table, "mcp__ymir__wait", f);
@@ -1182,65 +1249,75 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
     return lib.ret1(ev, NIL);
 }
 
-/// Each helper with effects is bound through `lua_entry`: with a trace its call is a call of its
-/// statement's row, and the calls it makes are not named; its failed outcome is a call's.
+/// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
 fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
-    var it = Trace.ENTRIES.iterator();
-    while (it.next()) |helper| {
-        const name = @tagName(helper);
-        const global = value.raw_get_str(&ev.o, ev.globals, name);
-        if (global.kind != .function) continue;
-        const f = try lib.builtin(ev, name, lua_entry);
-        const vals = try ev.arena.alloc(Value, 2);
-        vals[0] = value.int_value(@backingInt(helper));
-        vals[1] = global;
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-        try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
-        const listed = value.raw_get_str(&ev.o, table, name);
-        if (listed.kind == .function and listed.u.func == global.u.func) try value.raw_set_str(
-            &ev.o,
-            ev.arena,
-            table,
-            name,
-            f,
-        );
+    const enabled = runner_of(ev).options.outcome.contains(.expect);
+    for (std.enums.values(helpers.Helper)) |helper| {
+        if (helper == .parallel) continue;
+        if (enabled or Trace.ENTRIES.contains(helper)) {
+            try bind_entry(ev, table, @tagName(helper));
+        }
+    }
+    if (enabled) {
+        const Extra = enum { lsp, mark, revert };
+        for (std.enums.values(Extra)) |extra| try bind_entry(ev, table, @tagName(extra));
     }
 }
 
-/// A helper with effects: runs the helper it wraps as a call of the running statement. Called
-/// by the script, not by another helper, its failed outcome (a result whose ok is false) is
-/// a miss as a tool call's is: the next call with an effect stops the run unless the script
-/// reads an outcome field first.
+fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
+    const global = value.raw_get_str(&ev.o, ev.globals, name);
+    if (global.kind != .function) return;
+    const f = try lib.builtin(ev, name, lua_entry);
+    const vals = try ev.arena.alloc(Value, 2);
+    vals[0] = try value.str_copy(&ev.o, ev.arena, name);
+    vals[1] = global;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
+    const listed = value.raw_get_str(&ev.o, table, name);
+    if (listed.kind == .function and listed.u.func == global.u.func) {
+        try value.raw_set_str(&ev.o, ev.arena, table, name, f);
+    }
+}
+
+/// Report the helper's own outcome, not those of the calls it uses to make its result.
 fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    const helper: helpers.Helper = @fromBackingInt(@intCast(vals[0].u.i));
+    const name = value.as_str(&ev.o, vals[0]);
+    const helper = helpers.helper_of(name);
     const inner = vals[1].u.func;
     const call = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(inner))];
     const top = runner.helper_depth == 0;
     var form: CallForm = .{};
-    const noted = top and runner.options.outcome.contains(.expect);
-    const given = if (noted) try entry_expect(ev, helper, args, &form) else args;
+    const enabled = runner.options.outcome.contains(.expect);
+    const given = if (enabled) try entry_expect(ev, name, args, &form) else args;
     var index: ?u32 = null;
-    if (runner.trace) |*t| {
-        index = try t.entry_start(runner.arena, at_of(ev), helper);
-        t.inner += 1;
+    const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
+    if (traced) {
+        if (runner.trace) |*t| {
+            index = try t.entry_start(runner.arena, at_of(ev), helper.?);
+            t.inner += 1;
+        }
     }
     runner.helper_depth += 1;
-    const out = call(ev, given, inner) catch |e| {
-        runner.helper_depth -= 1;
+    const result = call(ev, given, inner);
+    runner.helper_depth -= 1;
+    if (traced) {
         if (runner.trace) |*t| {
             t.inner -= 1;
-            if (index) |i| t.entry_end(i, true);
+            if (index) |i| {
+                t.entry_end(i, if (result) |out| entry_failed(ev, helper, out) else |_| true);
+            }
         }
-        return e;
-    };
-    runner.helper_depth -= 1;
-    if (runner.trace) |*t| {
-        t.inner -= 1;
-        if (index) |i| t.entry_end(i, entry_failed(ev, helper, out));
     }
-    if (noted) try entry_miss(ev, runner, helper, form, out);
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        return lib.ret1(ev, message);
+    };
+    if (top and enabled) try entry_miss(ev, runner, name, helper, form, out);
     return out;
 }
 
@@ -1249,7 +1326,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 /// replace_all and edit_files and stays.
 fn entry_expect(
     ev: *Eval,
-    helper: helpers.Helper,
+    name: []const u8,
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
@@ -1263,7 +1340,7 @@ fn entry_expect(
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
             return eval.throw_at_caller(ev, try ev.arena.print(
                 "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
-                .{ @tagName(helper), text },
+                .{ name, text },
             ));
         };
         form.explicit = true;
@@ -1276,13 +1353,13 @@ fn entry_expect(
         if (next.k.kind == .nil) break;
         key = next.k;
         if (next.k.kind == .string) {
-            const name = value.as_str(&ev.o, next.k);
+            const key_name = value.as_str(&ev.o, next.k);
             const Field = enum { always, expect };
             const fields = std.StaticStringMap(Field).initComptime(.{
                 .{ "always", .always },
                 .{ "expect", .expect },
             });
-            if (fields.get(name)) |field| switch (field) {
+            if (fields.get(key_name)) |field| switch (field) {
                 .always => continue,
                 .expect => if (e.kind == .string) continue,
             };
@@ -1299,22 +1376,18 @@ fn entry_expect(
 fn entry_miss(
     ev: *Eval,
     runner: *Runner,
-    helper: helpers.Helper,
+    name: []const u8,
+    helper: ?helpers.Helper,
     form: CallForm,
     out: []const Value,
 ) LuaFailure!void {
     if (runner.miss.set) return;
-    if (out.len == 0) return;
-    const is_value = out[0].kind == .bool and helper == .check;
-    if (!is_value and out[0].kind != .table) return;
-    const t: TableId = if (is_value) .none else out[0].u.t;
-    const ok = if (is_value) out[0] else value.raw_get_str(&ev.o, t, "ok");
-    const has = ok.kind == .bool;
-    if (!has and form.expect != .fail) return;
-    const failed = has and !value.truthy(ok);
+    const first = lib.arg(out, 0);
+    const is_value = first.kind == .bool and helper == .check;
+    const t = if (first.kind == .table) first.u.t else .none;
+    const failed = entry_failed(ev, helper, out);
     const missed = (form.expect == .ok and failed) or (form.expect == .fail and !failed);
     if (!missed) return;
-    const name = @tagName(helper);
     runner.miss = .{
         .set = true,
         .line = @intCast(ev.stmt_line),
@@ -1349,7 +1422,7 @@ fn mark_read(runner: *Runner, t: TableId, key: Value, ev: *const Eval) void {
 }
 
 /// The helper's result says it failed: check's false, or a table whose ok is false.
-fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
+fn entry_failed(ev: *Eval, helper: ?helpers.Helper, out: []const Value) bool {
     if (out.len == 0) return false;
     const v = out[0];
     if (v.kind == .bool and helper == .check) return !value.truthy(v);
@@ -1368,7 +1441,9 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         // After an outcome stop only the statements that hold always=true run.
         const stmts = runner.statements;
         if (k >= stmts.len or !stmts[k].always) {
-            if (!always_after(stmts, k)) {
+            // Keep the first blocked statement and its locals for resume when no cleanup ran
+            // or can still run. A stream can still get cleanup in its next batch.
+            if (!runner.streamed and runner.always_line == 0 and !always_after(stmts, k)) {
                 ev.unsupported = true;
                 return eval.throw(ev, runner.gate_err);
             }
@@ -1382,6 +1457,31 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         runner.arena,
         ev.stmt_index,
     );
+}
+
+/// Keep the first error and admit only later cleanup statements. A stream may not have
+/// the next cleanup in its current batch.
+fn recover_cleanup(ev: *Eval) LuaFailure!bool {
+    const runner = runner_of(ev);
+    if (host_stop(runner)) return false;
+    if (runner.gate_err.len == 0 and !runner.streamed) {
+        if (!always_after(runner.statements, ev.stmt_index)) return false;
+    }
+    const failure = if (ev.err.kind == .string)
+        try @import("../lua/origin.zig").with_note(ev, value.as_str(&ev.o, ev.err))
+    else
+        "Lua failed";
+    if (runner.gate_err.len == 0) {
+        runner.gate_err = try runner.arena.dupe(u8, failure);
+        runner.gate_line = @intCast(ev.stmt_line);
+        runner.miss = .{};
+    } else {
+        if (runner.cleanup_error.len == 0) {
+            runner.cleanup_error = try runner.arena.dupe(u8, failure);
+        }
+        try append_cleanup_error(runner, failure);
+    }
+    return true;
 }
 
 fn at_of(ev: *const Eval) Trace.At {
@@ -1399,6 +1499,16 @@ const CallForm = struct {
 
 /// tools.NAME(args, options): starts the call, waits for it and gives its result.
 fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return call_tool(ev, args, f, .value);
+}
+
+fn lua_begin_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    return call_tool(ev, args, f, .handle);
+}
+
+const ToolReturn = enum { value, handle };
+
+fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const index: usize = @intCast(
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i,
@@ -1443,6 +1553,7 @@ fn tool_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     if (tool.nested_refusal) |why| {
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
+    if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
     const result = try nested_call(
         ev,
         runner,
@@ -1537,8 +1648,25 @@ fn explore_first(
     );
 }
 
-/// One catalog call of the script or of a helper: the outcome gate before an effect, the call
-/// limit, the stop, the call, and its line in the "already ran" list.
+const CatalogJob = union(enum) { started: catalog_module.CallId, refused: Result };
+
+const NestedCall = struct {
+    job: CatalogJob,
+    name: []const u8,
+    args_json: []const u8,
+    path: []const u8,
+    effect: catalog_module.Effect,
+    expect: Expect,
+    stmt: u32,
+    run: u32,
+    number: u32,
+    traced: ?u32,
+    change: ?u32,
+    untimed_from: i64,
+    refused: bool,
+};
+
+/// One catalog call of the script or of a helper, taken before the script goes on.
 fn nested_call(
     ev: *Eval,
     runner: *Runner,
@@ -1548,13 +1676,35 @@ fn nested_call(
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!Result {
+    if (effect != .read) try drain_handles(runner, runner.handles.len);
+    const call = try begin_nested(ev, runner, name, args_json, structured, effect, expect);
+    // A read can start alongside earlier reads. Record completions in dispatch order.
+    const drained = drain_handles(runner, runner.handles.len);
+    const result = try wait_catalog(runner, ev.arena, call.job);
+    try drained;
+    const recorded = try record_nested(runner, ev.arena, call, result);
+    try eval.check_stop(ev, 0);
+    return recorded;
+}
+
+/// Check stop, limits and policy before dispatching a catalog call.
+fn begin_nested(
+    ev: *Eval,
+    runner: *Runner,
+    name: []const u8,
+    args_json: []const u8,
+    structured: bool,
+    effect: catalog_module.Effect,
+    expect: Expect,
+) LuaFailure!NestedCall {
     if (effect != .read) runner.effect_ran = true;
     try eval.check_stop(ev, 0);
     // A steer reaches a running script at its next call: the run stops with its output so far.
     if (runner.options.steered) |steered| {
         if (steered.load(.acquire)) runner.stop = .steered;
     }
-    if (runner.stop == null and runner.calls.items.len >= runner.options.calls_max) {
+    if (runner.stop == null and runner.observed >= runner.options.calls_max) {
+        try drain_handles(runner, runner.handles.len);
         runner.limit_err = try runner.arena.print(
             "tool call limit ({d})",
             .{runner.options.calls_max},
@@ -1580,8 +1730,7 @@ fn nested_call(
     const untimed_from = runner.clock.mark();
     const path = try call_path(runner.arena, args_json);
     const change = try runner.revert.before(runner.arena, target, path, effect == .read);
-    runner.observed += 1;
-    const number = runner.observed;
+    const number = runner.observed + 1;
     if (runner.options.observer) |observer| observer.started(
         observer.context,
         number,
@@ -1589,11 +1738,197 @@ fn nested_call(
         args_json,
     );
     // A write and an edit always make their details: the record keeps their patch.
-    const patched = target.is_patch();
-    var result = try call_catalog(ev, runner, name, args_json, structured or patched);
+    const job = try start_catalog(runner, ev.arena, name, args_json, structured or target.is_patch());
+    runner.observed = number;
+    return .{
+        .job = job,
+        .name = name,
+        .args_json = args_json,
+        .path = path,
+        .stmt = ev.stmt_index,
+        .run = runner.top_started -| 1,
+        .effect = effect,
+        .expect = expect,
+        .number = number,
+        .traced = traced,
+        .change = change,
+        .untimed_from = untimed_from,
+        .refused = runner.gate_refused,
+    };
+}
+
+const ToolHandle = struct {
+    table: TableId,
+    call: NestedCall,
+    form: CallForm,
+    state: union(enum) { waiting, ready: Result, taken } = .waiting,
+};
+
+const HandleId = enum(u32) { none = 0, _ };
+const DENSE_CALLBACKS = "parallel requires a dense callback list";
+const DISTINCT_HANDLE = "parallel callback must return a distinct live tool handle";
+
+fn begin_handle(
+    ev: *Eval,
+    runner: *Runner,
+    tool: Tool,
+    args_json: []const u8,
+    form: CallForm,
+) LuaFailure![]const Value {
+    if (tool.effect != .read) try drain_handles(runner, runner.handles.len);
+    const size = tool.name.len + args_json.len;
+    if (size > runner.options.job_bytes - runner.handle_arg_bytes) {
+        try drain_handles(runner, runner.handles.len);
+        runner.limit_err = "Lua live argument budget exhausted";
+        runner.stop = .run_limit;
+        runner.stop_at = try stop_position(runner.arena, runner.calls.items, tool.name, args_json);
+        try eval.check_stop(ev, 0);
+        unreachable;
+    }
+    try runner.handles.ensureUnusedCapacity(runner.arena, 1);
+    const table = try value.new_table(&ev.o, ev.arena, 0, .handle);
+    const owned_args = try runner.arena.dupe(u8, args_json);
+    const call = try begin_nested(
+        ev,
+        runner,
+        tool.name,
+        owned_args,
+        form.structured,
+        tool.effect,
+        form.expect,
+    );
+    runner.handle_arg_bytes += size;
+    runner.handles.appendAssumeCapacity(.{ .table = table, .call = call, .form = form });
+    ev.o.tables.items(.handle)[@backingInt(table)] = @intCast(runner.handles.len);
+    if (tool.effect != .read) try drain_handles(runner, runner.handles.len);
+    return lib.ret1(ev, value.table_value(table));
+}
+
+/// Take host results in dispatch order, even for handles a callback did not return.
+/// A result can be ready while its handle remains live. Only an await consumes it.
+fn drain_handles(runner: *Runner, end: usize) Allocator.Error!void {
+    assert(end <= runner.handles.len);
+    for (runner.handle_head..@max(runner.handle_head, end)) |index| {
+        const call = runner.handles.items(.call)[index];
+        runner.handle_head += 1; // Catalog.wait consumes the job even when it fails.
+        runner.handle_arg_bytes -= call.name.len + call.args_json.len;
+        const state = &runner.handles.items(.state)[index];
+        state.* = .taken;
+        const result = wait_catalog(runner, runner.arena, call.job) catch |err| switch (err) {
+            error.OutOfMemory => {
+                runner.write_failed = true;
+                continue;
+            },
+        };
+        const ready = record_nested(runner, runner.arena, call, result) catch |err| switch (err) {
+            error.OutOfMemory => {
+                runner.write_failed = true;
+                continue;
+            },
+        };
+        state.* = .{ .ready = ready };
+    }
+    if (runner.write_failed) return error.OutOfMemory;
+}
+
+fn live_handle(ev: *const Eval, runner: *const Runner, handle: Value) ?HandleId {
+    if (handle.kind != .table) return null;
+    const index = @backingInt(handle.u.t);
+    if (ev.o.tables.items(.meta)[index] != .handle) return null;
+    const id = ev.o.tables.items(.handle)[index];
+    if (id == 0 or id > runner.handles.len) return null;
+    if (runner.handles.items(.table)[id - 1] != handle.u.t) return null;
+    if (runner.handles.items(.state)[id - 1] == .taken) return null;
+    return @fromBackingInt(id);
+}
+
+fn await_handle(ev: *Eval, runner: *Runner, handle: HandleId) LuaFailure!Value {
+    const id = @backingInt(handle);
+    try drain_handles(runner, id);
+    try eval.check_stop(ev, 0);
+    const index = id - 1;
+    const state = &runner.handles.items(.state)[index];
+    const result = switch (state.*) {
+        .ready => |ready| ready,
+        .waiting, .taken => return eval.throw(ev, "await requires a tool handle"),
+    };
+    state.* = .taken;
+    const call = runner.handles.items(.call)[index];
+    const form = runner.handles.items(.form)[index];
+    runner.last_details = result.details_json;
+    const results = try give_result(ev, runner, call.name, result, form);
+    if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
+        if (call.change) |change| try attach_revert(ev, results[0], change);
+    }
+    return lib.arg(results, 0);
+}
+
+/// Snapshot the raw list before running any callback, even if a later callback is invalid.
+fn parallel_callbacks(ev: *Eval, list: Value) LuaFailure![]const FuncId {
+    if (list.kind != .table or list.u.t == ev.json_null) return eval.throw(ev, DENSE_CALLBACKS);
+    const index = @backingInt(list.u.t);
+    const entries_max = ev.o.tables.items(.arr)[index].items.len +
+        ev.o.tables.items(.keys)[index].items.len;
+    var key = NIL;
+    var count: usize = 0;
+    var last: i64 = 0;
+    for (0..entries_max) |_| {
+        const entry = value.table_next(&ev.o, list.u.t, key).?;
+        if (entry.k.kind == .nil) break;
+        key = entry.k;
+        if (key.kind != .int or key.u.i < 1 or entry.v.kind != .function) {
+            return eval.throw(ev, DENSE_CALLBACKS);
+        }
+        count += 1;
+        last = @max(last, key.u.i);
+    }
+    if (count != last) return eval.throw(ev, DENSE_CALLBACKS);
+    const callbacks = try ev.arena.alloc(FuncId, count);
+    for (callbacks, 1..) |*callback, i| {
+        const item = value.raw_get(&ev.o, list.u.t, value.int_value(@intCast(i)));
+        assert(item.kind == .function);
+        callback.* = item.u.func;
+    }
+    return callbacks;
+}
+
+fn lua_parallel(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
+    const callbacks = try parallel_callbacks(ev, lib.arg(args, 0));
+    const runner = runner_of(ev);
+    const handles = try ev.arena.alloc(HandleId, callbacks.len);
+    var seen: std.AutoHashMapUnmanaged(HandleId, void) = .empty;
+    defer seen.deinit(ev.arena);
+    for (callbacks, handles) |callback, *handle| {
+        try eval.tick(ev, 0);
+        const results = try eval.call_function(ev, callback, &.{});
+        handle.* = live_handle(ev, runner, lib.arg(results, 0)) orelse
+            return eval.throw(ev, DISTINCT_HANDLE);
+        const slot = try seen.getOrPut(ev.arena, handle.*);
+        if (slot.found_existing) return eval.throw(ev, DISTINCT_HANDLE);
+    }
+    const out = try value.new_table(&ev.o, ev.arena, handles.len, .array);
+    for (handles, 1..) |handle, i| {
+        const result = try await_handle(ev, runner, handle);
+        try value.raw_set(&ev.o, ev.arena, out, value.int_value(@intCast(i)), result);
+    }
+    return lib.ret1(ev, value.table_value(out));
+}
+
+fn record_nested(
+    runner: *Runner,
+    arena: Allocator,
+    call: NestedCall,
+    original: Result,
+) Allocator.Error!Result {
+    runner.gate_refused = call.refused;
+    var result = original;
+    const name = call.name;
+    const args_json = call.args_json;
+    const target = catalog_module.CallName.decode(name);
+    const read = call.effect == .read;
     if (runner.options.observer) |observer| observer.ended(
         observer.context,
-        number,
+        call.number,
         result.text,
         result.details_json,
         result.failed,
@@ -1606,14 +1941,14 @@ fn nested_call(
         runner.refused_bytes = result_bytes;
         result = .{ .text = "", .failed = true };
     }
-    try runner.revert.after(runner.arena, change);
-    runner.last_change = change;
-    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(untimed_from));
-    if (traced) |i| {
+    try runner.revert.after(runner.arena, call.change);
+    runner.last_change = call.change;
+    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(call.untimed_from));
+    if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
         // A helper's own calls take no expect of the script: their failure is a failure.
-        if (result.failed and expect != .ok and t.inner == 0) t.expected(i);
+        if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     if (result.nav.len > 0) try keep_nav(runner, result.nav);
@@ -1636,10 +1971,10 @@ fn nested_call(
         .name = owned_name,
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
-        .read = effect == .read,
-        .stmt = ev.stmt_index,
-        .run = runner.top_started -| 1,
-        .path = try call_path(runner.arena, args_json),
+        .read = read,
+        .stmt = call.stmt,
+        .run = call.run,
+        .path = call.path,
     });
     const searched = switch (target) {
         .builtin => |kind| kind == .grep,
@@ -1647,14 +1982,20 @@ fn nested_call(
         .mcp, .other => false,
     };
     if (searched and !result.failed) try explore_first(runner, target, args_json);
-    const patch = if (patched and !result.failed)
-        try details_patch(ev.arena, result.details_json)
+    const patch = if (target.is_patch() and !result.failed)
+        try details_patch(arena, result.details_json)
     else
         "";
     const kept_text = if (result.failed or searched) result.text else "";
-    try nested_record(runner, owned_name, args_json, kept_text, result.failed, patch);
-    // A refused result stops the script here: it never takes it.
-    try eval.check_stop(ev, 0);
+    try nested_record(runner, .{
+        .name = owned_name,
+        .args_json = args_json,
+        .text = kept_text,
+        .failed = result.failed,
+        .refused = call.refused,
+        .number = call.number,
+        .patch = patch,
+    });
     return result;
 }
 
@@ -1680,21 +2021,14 @@ const NESTED_TEXT_HEAD: usize = 4096;
 /// holds less than JOB_BYTES; past it the call keeps the argument fields of at most
 /// NESTED_FIELD_MAX bytes and the head of its text, and no patch, so a loop of large writes does
 /// not grow the record with each one.
-fn nested_record(
-    runner: *Runner,
-    name: []const u8,
-    args_json: []const u8,
-    text: []const u8,
-    failed: bool,
-    patch: []const u8,
-) Allocator.Error!void {
+fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!void {
     const arena = runner.arena;
-    var args = args_json;
-    var kept_text = text;
-    var kept_patch = patch;
-    if (runner.nested_bytes + args.len + text.len + patch.len > JOB_BYTES) {
+    var args = call.args_json;
+    var kept_text = call.text;
+    var kept_patch = call.patch;
+    if (runner.nested_bytes + args.len + kept_text.len + kept_patch.len > JOB_BYTES) {
         kept_patch = "";
-        args = try short_fields(arena, args_json);
+        args = try short_fields(arena, args);
         if (kept_text.len > NESTED_TEXT_HEAD) {
             var end = NESTED_TEXT_HEAD;
             // A UTF-8 continuation byte is no place to cut.
@@ -1704,14 +2038,14 @@ fn nested_record(
     }
     runner.nested_bytes += args.len + kept_text.len + kept_patch.len;
     try runner.nested.append(arena, .{
-        .name = name,
+        .name = call.name,
         .args_json = try arena.dupe(u8, args),
         .text = try arena.dupe(u8, kept_text),
-        .failed = failed,
-        .refused = runner.gate_refused,
-        .number = runner.observed,
+        .failed = call.failed,
+        .refused = call.refused,
+        .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
-        .patch_omitted = kept_patch.len < patch.len,
+        .patch_omitted = kept_patch.len < call.patch.len,
     });
 }
 
@@ -1732,7 +2066,14 @@ fn amend_record(
         const last = runner.nested.pop().?;
         runner.nested_bytes -|= last.args_json.len + last.text.len + last.patch.len;
     }
-    try nested_record(runner, name, args_json, text, failed, "");
+    try nested_record(runner, .{
+        .name = name,
+        .args_json = args_json,
+        .text = text,
+        .failed = failed,
+        .refused = runner.gate_refused,
+        .number = runner.observed,
+    });
 }
 
 /// The fields of a JSON object whose values have at most NESTED_FIELD_MAX bytes of JSON.
@@ -2279,6 +2620,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
     }
     const untimed_from = runner.clock.mark();
+    try drain_handles(runner, runner.handles.len);
     const result = if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
@@ -2306,6 +2648,28 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     );
     if (helper == .done) runner.filed = try filed_line(runner.arena, result.details_json);
     if (helper == .claim) return claim_result(ev, result);
+    if (helper == .workers or helper == .worker) {
+        const payload = if (result.details_json.len == 0) NIL else try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        var rows = if (payload.kind == .table)
+            value.raw_get_str(&ev.o, payload.u.t, "runs")
+        else
+            NIL;
+        if (helper == .workers) {
+            if (rows.kind == .nil) rows = try json.decode(
+                ev,
+                try value.str_copy(&ev.o, ev.arena, "[]"),
+            );
+            return lib.ret2(ev, rows, try value.str_copy(&ev.o, ev.arena, result.text));
+        }
+        // Housekeeping returns text; its rows remain in outcome().
+        if (rows.kind != .nil or payload.kind == .nil) {
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+        }
+        return lib.ret1(ev, payload);
+    }
     // wait{mail=true} that no mail ended: nil and the text.
     if (helper == .wait and std.mem.eql(
         u8,
@@ -2552,19 +2916,30 @@ fn call_catalog(
     args_json: []const u8,
     structured: bool,
 ) LuaFailure!Result {
+    try drain_handles(runner, runner.handles.len);
+    return wait_catalog(runner, ev.arena, try start_catalog(runner, ev.arena, name, args_json, structured));
+}
+
+fn start_catalog(
+    runner: *Runner,
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+    structured: bool,
+) Allocator.Error!CatalogJob {
     if (runner.options.gate) |gate| {
-        const refused = try gate.check(gate.context, ev.arena, name, args_json);
+        const refused = try gate.check(gate.context, arena, name, args_json);
         if (refused.len > 0) {
             runner.gate_refused = true;
-            return .{ .text = refused, .failed = true };
+            return .{ .refused = .{ .text = refused, .failed = true } };
         }
     }
     if (!runner.effect_ran) {
         for (runner.options.prefetched) |*call| {
             if (call.used or !std.mem.eql(u8, call.name, name)) continue;
-            if (!try same_args(ev.arena, call.args_json, args_json)) continue;
+            if (!try same_args(arena, call.args_json, args_json)) continue;
             call.used = true;
-            return runner.catalog.wait(call.id, ev.arena);
+            return .{ .started = call.id };
         }
     }
     const id = runner.catalog.start(
@@ -2574,12 +2949,19 @@ fn call_catalog(
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.UnknownTool => return .{
-            .text = try ev.arena.print("no tool named {s}", .{name}),
+        error.UnknownTool => return .{ .refused = .{
+            .text = try arena.print("no tool named {s}", .{name}),
             .failed = true,
-        },
+        } },
     };
-    return runner.catalog.wait(id, ev.arena);
+    return .{ .started = id };
+}
+
+fn wait_catalog(runner: *Runner, arena: Allocator, job: CatalogJob) Allocator.Error!Result {
+    return switch (job) {
+        .started => |id| runner.catalog.wait(id, arena),
+        .refused => |result| result,
+    };
 }
 
 /// The deepest JSON value `same_args` compares; deeper is not the same.
@@ -2698,7 +3080,7 @@ fn give_result(
     }
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
-    if (missed and !runner.miss.set) {
+    if (missed and runner.helper_depth == 0 and !runner.miss.set) {
         runner.miss = .{
             .set = true,
             .line = @intCast(ev.stmt_line),
@@ -2823,17 +3205,24 @@ fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
     if (runner.gate_err.len == 0) return end;
     switch (end) {
         .done => {},
-        .failed => if (!std.mem.eql(u8, runner.err, runner.gate_err)) {
-            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
-            try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
-                runner.always_line,
-                runner.err,
-            });
+        .failed => {
+            if (!std.mem.eql(u8, runner.err, runner.gate_err) and
+                !std.mem.eql(u8, runner.err, runner.cleanup_error))
+            {
+                try append_cleanup_error(runner, runner.err);
+            }
         },
         .exited, .stopped => return end,
     }
     runner.err = runner.gate_err;
     return .failed;
+}
+
+fn append_cleanup_error(runner: *Runner, failure: []const u8) Allocator.Error!void {
+    if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
+    try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
+        runner.always_line, failure,
+    });
 }
 
 /// The miss's outcome was read before the statement `k`: a field of its result, or (an outcome

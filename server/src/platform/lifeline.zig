@@ -14,7 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const OWNER_ENV = "YMIR_PROC_OWNER";
-pub const HARNESS_ENV = "YMIR_PROC_HARNESS";
+pub const HARNESS_ENV = @import("safe_root").HARNESS_ENV;
 /// How often the thread looks at the owners.
 pub const POLL_MS = 250;
 /// `pid:start` with two 64-bit numbers.

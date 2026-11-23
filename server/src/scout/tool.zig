@@ -60,7 +60,7 @@ pub const Scout = struct {
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
 
-    fn now_ms(scout: *const Scout) i64 {
+    pub fn now_ms(scout: *const Scout) i64 {
         return std.Io.Timestamp.now(scout.io, .awake).toMilliseconds();
     }
 
@@ -184,6 +184,37 @@ pub const Scout = struct {
         return .{ .text = text };
     }
 
+    /// Adds a checked parent clone to this session and writes the receiver's freshness.
+    pub fn receive_clone(
+        scout: *Scout,
+        w: *std.Io.Writer,
+        arena: Allocator,
+        r: Store.Record,
+        refusal: ?[]const u8,
+    ) (std.Io.Writer.Error || Allocator.Error)!void {
+        if (refusal) |why| return w.print("scout clone {s} blocked: {s}\n", .{ r.short, why });
+        var record = r;
+        record.session = scout.session;
+        const short = if (scout.store) |store| try store.put(
+            arena,
+            record,
+            scout.now_ms(),
+        ) else null;
+        if (short) |id| {
+            try w.print("Evidence {s} (scope: ", .{id});
+            try write_label(w, arena, r.scope);
+            try w.print(
+                "; clone of parent {s}, not rerun). Recall: tools.scout{{recall={f}}}.\n",
+                .{ r.short, std.json.fmt(id, .{}) },
+            );
+        } else {
+            try w.print("Evidence clone of parent {s} (scope: ", .{r.short});
+            try write_label(w, arena, r.scope);
+            try w.writeAll("; not rerun; no recall id: store unavailable).\n");
+        }
+        return scout.write_source(w, arena, r);
+    }
+
     fn write_recall(
         scout: *Scout,
         w: *std.Io.Writer,
@@ -194,6 +225,15 @@ pub const Scout = struct {
         try w.print("Evidence {s} recalled, not rerun (scope: ", .{r.short});
         try write_label(w, arena, r.scope);
         try w.print("; stored {d} min ago).\n", .{@divFloor(age_ms, 60_000)});
+        return scout.write_source(w, arena, r);
+    }
+
+    fn write_source(
+        scout: *Scout,
+        w: *std.Io.Writer,
+        arena: Allocator,
+        r: Store.Record,
+    ) (std.Io.Writer.Error || Allocator.Error)!void {
         if (r.files.len == 0) {
             try w.writeAll(
                 "Source: not tracked for this result (no cited files recorded); rerun the query " ++
