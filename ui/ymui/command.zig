@@ -105,8 +105,8 @@ pub const Theme = struct {
     source: ColorSource = .rgb,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
-    /// The theme of a window: Catppuccin Mocha.
-    pub const default: Theme = themes.theme(.catppuccin_mocha);
+    /// The theme of a window: Targino.
+    pub const default: Theme = themes.theme(.targino);
 
     pub fn rgba(theme: *const Theme, token: ColorToken) Rgba {
         return theme.colors.get(token);
@@ -190,6 +190,25 @@ pub const Icon = enum(u8) {
     square,
     square_pen,
     terminal,
+    settings,
+    layout_grid,
+    keyboard,
+    zap,
+    cpu,
+    shield,
+    box,
+    circle_check,
+    circle_alert,
+    sparkles,
+    package,
+    layers,
+    folders,
+    git_pull_request,
+    archive,
+    wrench,
+    info,
+    rotate_ccw,
+    triangle_alert,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -240,6 +259,25 @@ pub const Icon = enum(u8) {
             .square => "■",
             .square_pen => "✎",
             .terminal => ">",
+            .settings => "⚙",
+            .layout_grid => "▦",
+            .keyboard => "⌨",
+            .zap => "ϟ",
+            .cpu => "▣",
+            .shield => "◈",
+            .box => "□",
+            .circle_check => "✓",
+            .circle_alert => "!",
+            .sparkles => "✦",
+            .package => "▤",
+            .layers => "≣",
+            .folders => "▰",
+            .git_pull_request => "⇄",
+            .archive => "▭",
+            .wrench => "⊸",
+            .info => "ℹ",
+            .rotate_ccw => "↺",
+            .triangle_alert => "▲",
             .none => "",
             .close => "×",
             .menu => "≡",
@@ -284,6 +322,21 @@ pub const Semantic = enum(u8) {
     text,
     link,
     choice,
+    checkbox,
+    radio,
+    slider,
+    tab,
+    menu,
+    menu_item,
+    dialog,
+    heading,
+    image,
+    table,
+    row,
+    cell,
+    tree_item,
+    progress,
+    status,
 };
 
 /// A complete label reserves whole device pixels. Adjacent spans use fractional
@@ -503,6 +556,8 @@ pub const Frame = struct {
     scroll_hint: ?ScrollHint = null,
     /// Where the colors of the frame come from: the theme's source.
     source: ColorSource = .rgb,
+    /// The color of the caret: the text color of the frame's theme, as the reference draws it.
+    caret_color: Rgba = Theme.default.colors.get(.text),
     /// The call that asked for the next frame, if one did.
     refresh: ?std.lang.SourceLocation = null,
     /// The time (ms, the clock of the input) when a frame is due, if one is.

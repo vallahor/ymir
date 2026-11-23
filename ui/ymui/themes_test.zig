@@ -4,6 +4,10 @@
 const std = @import("std");
 const themes = @import("themes.zig");
 const command = @import("command.zig");
+const context = @import("context.zig");
+const renderer = @import("renderer.zig");
+const text_input = @import("text_input.zig");
+const Testing = @import("testing.zig").Testing;
 
 const testing = std.testing;
 const Rgba = command.Rgba;
@@ -162,13 +166,48 @@ test "themes: an id parses from its name in the setting; another name is no id" 
     try testing.expectEqual(null, themes.parse("no_such_theme"));
 }
 
-test "themes: the window default is Catppuccin Mocha with its palette values" {
-    const mocha = command.Theme.default;
+test "themes: the window default is Targino; Catppuccin Mocha keeps its palette values" {
+    try testing.expectEqual(themes.ThemeId.targino, themes.default_of(.window));
+    try testing.expectEqualDeep(themes.theme(.targino), command.Theme.default);
+    const mocha = themes.theme(.catppuccin_mocha);
     try testing.expectEqual(try parse_hex("#1e1e2e"), mocha.rgba(.background)); // base
     try testing.expectEqual(try parse_hex("#cdd6f4"), mocha.rgba(.text)); // text
     try testing.expectEqual(try parse_hex("#a6adc8"), mocha.rgba(.muted)); // subtext0
     try testing.expectEqual(try parse_hex("#cba6f7"), mocha.code.get(.keyword)); // mauve
     try testing.expectEqual(command.ColorSource.rgb, mocha.source);
+}
+
+const FocusedField = struct {
+    buffer: *text_input.TextBuffer,
+
+    pub fn run(screen: FocusedField, ctx: *context.Context) context.Error!void {
+        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .focus = true });
+    }
+};
+
+/// The caret color of a frame with a focused input on the theme `id`.
+fn caret_color_of(id: themes.ThemeId) !Rgba {
+    const gpa = testing.allocator;
+    const ctx = try context.Context.create(gpa, .{ .theme = themes.theme(id) });
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .cells(20, 3));
+    defer t.deinit();
+    var bytes: [16]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&bytes);
+    try buffer.set("hi");
+    const screen: FocusedField = .{ .buffer = &buffer };
+    _ = try t.settle(ctx, screen);
+    const frame = try renderer.run_frame(ctx, &t, screen);
+    try testing.expect(frame.extras.caret != null);
+    return frame.caret_color;
+}
+
+test "themes: the caret takes the text color of the theme in force, on Targino #a98d92" {
+    // The reference draws the caret of a text input and of the composer in the theme's text
+    // color; Targino's text is #a98d92 (zed text).
+    try testing.expectEqual(try parse_hex("#a98d92"), try caret_color_of(.targino));
+    // Not the default theme's text: another theme gives its own.
+    try testing.expectEqual(try parse_hex("#cdd6f4"), try caret_color_of(.catppuccin_mocha));
 }
 
 test "themes: Tokyo Night and Gruvbox keep the values of their sources" {
@@ -198,8 +237,7 @@ test "themes: Tokyo Night and Gruvbox keep the values of their sources" {
 }
 
 test "themes: the window renderer separates ink, edges and fills on Mocha" {
-    try testing.expectEqual(themes.ThemeId.catppuccin_mocha, themes.default_of(.window));
-    const theme = &command.Theme.default;
+    const theme = &themes.theme(.catppuccin_mocha);
     const rows = [_]struct { ColorToken, []const u8 }{
         .{ .input, "#151520" },          .{ .bubble, "#232331" },
         .{ .border, "#282938" },         .{ .border_focus, "#424455" },

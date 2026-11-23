@@ -49,6 +49,7 @@ const USAGE =
     \\       ymir (--gallery | --fixture FILE) [--frames N] [--metrics] [--size WxH] [DISPLAY]
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
+    \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions)
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
@@ -81,7 +82,10 @@ pub fn main(init: std.process.Init) !u8 {
     switch (options.mode) {
         .app => return app_screen(init, gpa, err_out, out, options, &memory),
         .gallery => {
-            var screen: ymui.gallery.Gallery = .{ .inspection_clock = init.io };
+            var screen: ymui.gallery.Gallery = .{
+                .inspection_clock = init.io,
+                .kit = .{ .page = options.page },
+            };
             return show(gpa, init.io, err_out, out, &screen, options, &memory);
         },
         .fixture => {
@@ -121,6 +125,8 @@ const Mode = enum { app, gallery, fixture, conformance, diff, headless };
 
 const Arguments = struct {
     mode: Mode = .app,
+    /// The kit page of `--gallery --page NAME`.
+    page: ymui.GalleryKit.Page = .none,
     frames_max: ?u32 = null,
     folder: []const u8 = ".",
     fixture: []const u8 = "",
@@ -167,6 +173,7 @@ const Flag = enum {
     font_scale,
     headless,
     session,
+    page,
 };
 
 const flag_names = std.StaticStringMap(Flag).initComptime(.{
@@ -180,6 +187,7 @@ const flag_names = std.StaticStringMap(Flag).initComptime(.{
     .{ "--font-scale", .font_scale },
     .{ "--headless", .headless },
     .{ "--session", .session },
+    .{ "--page", .page },
 });
 
 const SessionFlag = enum { @"-c", @"--continue", @"--new" };
@@ -232,6 +240,12 @@ fn options_of(args: []const []const u8) error{Usage}!Arguments {
                     options.script = value;
                 },
                 .session => try options.set_startup(.{ .named = value }),
+                .page => {
+                    const page = std.meta.stringToEnum(ymui.GalleryKit.Page, value) orelse
+                        return error.Usage;
+                    if (page == .none) return error.Usage;
+                    options.page = page;
+                },
             }
             if (flag == .out or flag == .tolerance or flag == .changed_max) diff_given = true;
         } else if (std.mem.eql(u8, arg, "--gallery") or std.mem.eql(u8, arg, "--conformance")) {
@@ -294,6 +308,7 @@ fn check_options(
         .fresh, .named => if (options.mode != .headless) return error.Usage,
     }
     if (diff_given and options.mode != .diff) return error.Usage;
+    if (options.page != .none and options.mode != .gallery) return error.Usage;
     const screen = options.mode == .gallery or options.mode == .fixture;
     if (options.capture != null and !screen) return error.Usage;
     const drawn_offscreen = options.capture != null or options.mode == .conformance;

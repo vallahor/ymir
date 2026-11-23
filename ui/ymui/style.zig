@@ -3,8 +3,8 @@
 //! under it. `resolve` is the one place that turns the states of an element into colors, so a
 //! theme reaches every component through its style table.
 //!
-//! The precedence, from low to high: normal, hover, active, focus, on, disabled. A disabled
-//! element drops hover and active.
+//! The precedence, from low to high: normal, hover, active, focus, on, invalid, disabled. A
+//! disabled element drops hover and active.
 
 const std = @import("std");
 const metrics = @import("metrics.zig");
@@ -12,7 +12,7 @@ const command = @import("command.zig");
 
 const ColorToken = command.ColorToken;
 
-pub const State = enum(u8) { normal, hover, active, focus, on, disabled };
+pub const State = enum(u8) { normal, hover, active, focus, on, invalid, disabled };
 
 /// The states of an element in one frame. `focus` is the focus look: the focus ring of a tab
 /// stop (after Tab only), or the focus of a text field.
@@ -22,7 +22,9 @@ pub const States = packed struct(u8) {
     on: bool = false,
     focus: bool = false,
     disabled: bool = false,
-    _padding: u3 = 0,
+    /// The value is not valid: a form field shows its error look.
+    invalid: bool = false,
+    _padding: u2 = 0,
 };
 
 /// The colors of one state; `.none` keeps the color of the states under it.
@@ -62,6 +64,7 @@ pub const Style = struct {
         }
         if (states.focus) result = result.with(style.look(.focus));
         if (states.on) result = result.with(style.look(.on));
+        if (states.invalid) result = result.with(style.look(.invalid));
         if (states.disabled) result = result.with(style.look(.disabled));
         return result;
     }
@@ -102,6 +105,26 @@ pub const StyleId = enum(u8) {
     segment,
     /// A text field.
     input,
+    /// A destructive action: the danger fill.
+    danger,
+    /// An action in the text: accent text, no fill.
+    link,
+    /// The box of a checkbox or the circle of a radio: `on` fills it with the accent.
+    check,
+    /// A slider: the fill is the track, the text is the thumb; `on` is the filled part.
+    slider,
+    /// One tab of a tab bar: the chosen one is `on` with an accent line.
+    tab,
+    /// A small framed label: badges, tags and key caps.
+    chip,
+    /// A row of a menu: the highlighted row is `on`.
+    menu_item,
+    /// A header cell of a table: the sorted column is `on`.
+    table_header,
+    /// A row of a table: the selected row is `on`.
+    table_row,
+    /// A framed group of content.
+    card,
 };
 
 /// The looks of a style; a state that it does not name has no own look.
@@ -209,10 +232,111 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
         .looks = looks(.{
             .normal = .{ .fill = .input, .text = .text, .border = .border },
             .focus = .{ .border = .focus },
+            .invalid = .{ .border = .danger },
             .disabled = .{ .text = .faint },
         }),
         .border = .hairline,
         .radius = .field,
+    },
+    .danger = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .danger, .text = .strong },
+            .hover = .{ .border = .strong },
+            .active = .{ .fill = .selection },
+            .focus = .{ .border = .strong },
+            .disabled = .{ .fill = .off, .text = .faint },
+        }),
+        .radius = .round,
+    },
+    .link = .{
+        .looks = looks(.{
+            .normal = .{ .text = .accent },
+            .hover = .{ .text = .strong },
+            .active = .{ .text = .text },
+            .focus = .{ .text = .strong, .border = .focus },
+            .disabled = .{ .text = .faint },
+        }),
+    },
+    .check = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .surface, .text = .strong, .border = .border },
+            .hover = .{ .border = .muted },
+            .on = .{ .fill = .accent, .border = .accent },
+            .focus = .{ .border = .focus },
+            .invalid = .{ .border = .danger },
+            .disabled = .{ .fill = .raised, .text = .faint, .border = .border },
+        }),
+        .border = .thin,
+        .radius = .chip,
+    },
+    .slider = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .border, .text = .strong },
+            .hover = .{ .fill = .muted },
+            .on = .{ .fill = .accent },
+            .focus = .{ .border = .focus },
+            .disabled = .{ .fill = .raised, .text = .faint },
+        }),
+        .radius = .pill,
+    },
+    .tab = .{
+        .looks = looks(.{
+            .normal = .{ .text = .muted },
+            .hover = .{ .fill = .hover, .text = .text },
+            .active = .{ .fill = .selection },
+            .on = .{ .text = .strong, .border = .accent },
+            .focus = .{ .border = .focus },
+            .disabled = .{ .text = .faint },
+        }),
+        .radius = .round,
+    },
+    .chip = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .raised, .text = .text, .border = .border },
+            .hover = .{ .fill = .hover },
+            .on = .{ .fill = .selection, .text = .strong },
+            .focus = .{ .border = .focus },
+            .disabled = .{ .text = .faint },
+        }),
+        .border = .thin,
+        .radius = .chip,
+    },
+    .menu_item = .{
+        .looks = looks(.{
+            .normal = .{ .text = .text },
+            .hover = .{ .fill = .hover, .text = .strong },
+            .active = .{ .fill = .selection },
+            .on = .{ .fill = .selection, .text = .strong },
+            .focus = .{ .fill = .hover, .text = .strong },
+            .disabled = .{ .text = .faint },
+        }),
+        .radius = .round,
+    },
+    .table_header = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .surface, .text = .muted, .border = .border },
+            .hover = .{ .text = .text },
+            .on = .{ .text = .strong },
+            .focus = .{ .border = .focus },
+        }),
+    },
+    .table_row = .{
+        .looks = looks(.{
+            .normal = .{ .text = .text },
+            .hover = .{ .fill = .hover },
+            .on = .{ .fill = .selection, .text = .strong },
+            .focus = .{ .border = .focus },
+            .disabled = .{ .text = .faint },
+        }),
+    },
+    .card = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .surface, .text = .text, .border = .border },
+            .hover = .{ .border = .muted },
+            .focus = .{ .border = .focus },
+        }),
+        .border = .thin,
+        .radius = .card,
     },
 });
 
