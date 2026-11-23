@@ -181,7 +181,7 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
         .deny => |why| return .{ .no_run = try arena.dupe(u8, why) },
         .ask => |approval| return .{ .no_run = try arena.dupe(u8, approval.policy) },
     }
-    const result = runtime.harness.run(arena, .bash, args, true, input.stop);
+    const result = runtime.harness.run(arena, .bash, args, true, input.stop, .script);
     if (result.details_json.len == 0) return .{ .no_run = result.text };
     const Details = struct { exit: ?u32 = null, output: []const u8 = "", spill: ?[]const u8 = null };
     const detail = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
