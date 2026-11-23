@@ -119,6 +119,74 @@ test "ymui wave7 color picker: invalid hex does not commit and Escape cancels" {
     try expect_equal(PALETTE[1], try widget.parse_hex("#00ff00"));
 }
 
+test "ymui color picker: the featured palette has its own keyboard group" {
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.options.featured = &.{ PALETTE[0], PALETTE[2] };
+        probe.options.featured_tag = "featured";
+        try probe.settle();
+        try probe.click("color");
+        const featured = probe.ctx.find_tag("featured").?;
+        try expect_equal(featured, probe.ctx.focus);
+        const first = try probe.box("featured.0");
+        const main = try probe.box("palette.0");
+        try expect(first.y + first.height <= main.y);
+        try probe.key(.right);
+        try expect_equal(PALETTE[0], probe.color);
+        try probe.key(.enter);
+        try expect_equal(PALETTE[2], probe.color);
+        try expect_equal(probe.ctx.find_tag("color").?, probe.ctx.focus);
+    }
+}
+
+test "ymui color picker: RGB and HSL edits update hex and preserve independent alpha" {
+    for (FRAMES) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.options.channel_controls = true;
+        probe.options.mode_tag = "mode";
+        probe.options.channel_tag = "channel";
+        try probe.settle();
+        try probe.click("color");
+        try probe.testing.press_key(.tab, .{ .shift = true });
+        try probe.settle();
+        try expect_equal(probe.ctx.find_tag("mode").?, probe.ctx.focus);
+        try probe.key(.right);
+        try expect_equal(0, probe.changes);
+        try probe.key(.tab);
+        try expect_equal(probe.ctx.find_tag("channel.red").?, probe.ctx.focus);
+        try probe.key(.tab);
+        try probe.key(.tab);
+        try probe.key(.end);
+        try expect_equal(Rgba{ .r = 255, .b = 255, .a = 255 }, probe.color);
+        try expect(probe.has("#FF00FF"));
+        try probe.key(.tab);
+        try expect_equal(probe.ctx.find_tag("channel.alpha").?, probe.ctx.focus);
+        try probe.key(.left);
+        try expect_equal(Rgba{ .r = 255, .b = 255, .a = 254 }, probe.color);
+        try expect(probe.has("#FF00FFFE"));
+        for (0..4) |_| {
+            try probe.testing.press_key(.tab, .{ .shift = true });
+            try probe.settle();
+        }
+        try expect_equal(probe.ctx.find_tag("mode").?, probe.ctx.focus);
+        try probe.key(.right);
+        try expect_equal(2, probe.changes);
+        try probe.key(.tab);
+        try expect_equal(probe.ctx.find_tag("channel.hue").?, probe.ctx.focus);
+        try probe.key(.home);
+        try expect_equal(Rgba{ .r = 255, .a = 254 }, probe.color);
+        try probe.key(.tab);
+        try probe.key(.home);
+        try expect_equal(Rgba{ .r = 128, .g = 128, .b = 128, .a = 254 }, probe.color);
+        try expect(probe.has("#808080FE"));
+        try probe.key(.escape);
+        try expect_equal(probe.ctx.find_tag("color").?, probe.ctx.focus);
+        try expect_equal(4, probe.changes);
+    }
+}
+
 const expectError = std.testing.expectError;
 
 test "ymui wave7 color picker: palette and hex field geometry in cells and pixels" {
