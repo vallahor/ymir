@@ -3,7 +3,7 @@ const std = @import("std");
 pub const Span = @import("ymir_client").timeline.CodeSpan;
 pub const FileInput = @import("ymir_client").diff.FileInput;
 pub const RowKind = enum(u8) { context, added, removed, gap, note };
-pub const Row = struct { number: u32, kind: RowKind };
+pub const Row = struct { number: u32, kind: RowKind, gap: u32 = 0 };
 pub const Section = struct {
     first: u32,
     count: u32 = 0,
@@ -73,10 +73,21 @@ pub const Store = struct {
         scratch.* = .{};
         var budget: usize = 256 << 10;
         for (files, 0..) |file, i| {
-            if (file.patch.len > budget) return error.PatchTooLarge;
-            budget -= file.patch.len;
-            scratch.sections[i] = .{ .first = scratch.row_count };
-            try scratch.parse(&scratch.sections[i], file.patch, file.spans);
+            const file_section = &scratch.sections[i];
+            file_section.* = .{ .first = scratch.row_count };
+            if (file.parts.len == 0) {
+                if (file.patch.len > budget) return error.PatchTooLarge;
+                budget -= file.patch.len;
+                try scratch.parse(file_section, file.patch, file.spans);
+            } else {
+                if (file.parts.len > scratch.rows.len) return error.TooManyRows;
+                var last: u32 = 0;
+                for (file.parts) |part| {
+                    if (part.text.len > budget) return error.PatchTooLarge;
+                    budget -= part.text.len;
+                    try scratch.recorded(file_section, part.text, part.spans, &last);
+                }
+            }
         }
         s.deinit(gpa);
         s.* = .{
@@ -93,6 +104,25 @@ pub const Store = struct {
         std.debug.assert(i < s.row_count);
         return s.data[0].rows[i];
     }
+    /// Exact new-side line, then the first greater line, then the section's last row.
+    pub fn line_row(s: *const Store, file: u32, line: u32) ?u32 {
+        const part = s.section(file);
+        if (line == 0 or part.count == 0) return null;
+        var next: ?u32 = null;
+        for (part.first..part.first + part.count) |i| {
+            const index: u32 = @intCast(i);
+            const row_info = s.row(index);
+            switch (row_info.kind) {
+                .added, .context => {
+                    if (row_info.number == line) return index;
+                    if (row_info.number > line and next == null) next = index;
+                },
+                .removed, .gap, .note => {},
+            }
+        }
+        return next orelse part.first + part.count - 1;
+    }
+
     pub fn text(s: *const Store, i: u32) []const u8 {
         std.debug.assert(i < s.row_count);
         return s.data[0].display[i].bytes(s.data[0].bytes[0..]);
@@ -119,7 +149,7 @@ const Data = struct {
     bytes_used: u32 = 0,
     spans_used: u32 = 0,
 
-    fn parse(s: *Data, section: *Section, patch: []const u8, input: []const Span) LoadError!void {
+    fn validate_spans(s: *const Data, patch: []const u8, input: []const Span) LoadError!void {
         if (input.len > s.highlights.len) return error.TooManySpans;
         var end: u32 = 0;
         for (input) |span| {
@@ -129,6 +159,10 @@ const Data = struct {
             }
             end = span.start + span.len;
         }
+    }
+
+    fn parse(s: *Data, section: *Section, patch: []const u8, input: []const Span) LoadError!void {
+        try s.validate_spans(patch, input);
         var colors = input;
         var old: Side = .{};
         var new: Side = .{};
@@ -181,6 +215,91 @@ const Data = struct {
         }
         if (old.left != 0 or new.left != 0) return error.InvalidPatch;
         section.count = s.row_count - section.first;
+    }
+
+    /// Recorded parts can overlap, and a synthesized write has no hunk header.
+    fn recorded(
+        s: *Data,
+        section: *Section,
+        patch: []const u8,
+        input: []const Span,
+        last: *u32,
+    ) LoadError!void {
+        try s.validate_spans(patch, input);
+        const hunk = std.mem.startsWith(u8, patch, "@@") or
+            std.mem.find(u8, patch, "\n@@") != null;
+        var body = !hunk;
+        var old: u64 = 1;
+        var new: u64 = 1;
+        var offset: u32 = 0;
+        var colors = input;
+        const first = s.row_count;
+        const previous = last.*;
+        while (offset < patch.len) {
+            const end = std.mem.findScalarPos(u8, patch, offset, '\n') orelse patch.len;
+            const line = std.mem.trimEnd(u8, patch[offset..end], "\r");
+            const start = offset;
+            offset = @intCast(end + 1);
+            if (line.len == 0 and offset >= patch.len) continue;
+            if (std.mem.startsWith(u8, line, "@@")) {
+                body = true;
+                if (recorded_ranges(line)) |sides| {
+                    if (sides[0].next > old) {
+                        const gap = sides[0].next - old;
+                        try s.recorded_gap(gap, &colors);
+                    }
+                    old = sides[0].next;
+                    new = sides[1].next;
+                    continue;
+                }
+            }
+            if (!body) continue;
+            if (s.row_count == first and first > section.first) try s.recorded_gap(0, &colors);
+            const mark = if (line.len == 0) ' ' else line[0];
+            const kind: RowKind = switch (mark) {
+                '+' => .added,
+                '-' => .removed,
+                ' ' => if (hunk) .context else .note,
+                else => .note,
+            };
+            const number = switch (kind) {
+                .added, .context => new,
+                .removed => old,
+                .note, .gap => 0,
+            };
+            if (number > std.math.maxInt(u32)) return error.InvalidPatch;
+            const n: u32 = @intCast(number);
+            if (n != 0) section.digits = @max(section.digits, std.math.log10_int(n) + 1);
+            if (kind == .removed or kind == .context) old += 1;
+            if (kind == .added or kind == .context) {
+                last.* = @max(last.*, n);
+                new += 1;
+            }
+            const skip: u32 = @intFromBool(kind != .note and line.len > 0);
+            try s.append(kind, n, line[skip..], start + skip, &colors);
+        }
+        if (first > section.first and first < s.row_count and s.rows[first].gap > 0) {
+            for (s.rows[first + 1 .. s.row_count]) |row| {
+                if (row.number == 0) continue;
+                s.rows[first].gap = @min(s.rows[first].gap, row.number -| previous -| 1);
+                break;
+            }
+        }
+        section.count = s.row_count - section.first;
+    }
+
+    fn recorded_ranges(line: []const u8) ?[2]Side {
+        var words = std.mem.tokenizeScalar(u8, line, ' ');
+        if (!std.mem.eql(u8, words.next() orelse return null, "@@")) return null;
+        const left = Side.parse(words.next() orelse return null, '-') catch return null;
+        const right = Side.parse(words.next() orelse return null, '+') catch return null;
+        if (!std.mem.eql(u8, words.next() orelse return null, "@@")) return null;
+        return .{ left, right };
+    }
+
+    fn recorded_gap(s: *Data, count: u64, colors: *[]const Span) LoadError!void {
+        try s.append(.gap, 0, "", 0, colors);
+        s.rows[s.row_count - 1].gap = @intCast(@min(count, std.math.maxInt(u32)));
     }
 
     fn append(
@@ -348,6 +467,28 @@ test "diff patch: gaps, adjacent hunks, deletion and EOF note" {
     try testing.expectEqual(.gap, s.row(3).kind);
     try testing.expectEqual(.note, s.row(5).kind);
     try testing.expectEqualStrings("\\ No newline at end of file", s.text(5));
+}
+
+test "diff patch: overlapping recorded parts keep their line numbers" {
+    const files = [_]FileInput{.{ .path = "notes.txt", .parts = &.{
+        .{ .text = "+First\n+Second" },
+        .{ .text = "@@ -2 +2 @@\n-Second\n+Again" },
+        .{ .text = "@@ -7 +7 @@\n-Before\n+After" },
+    } }};
+    var store: Store = .{};
+    defer store.deinit(testing.allocator);
+    try store.load(testing.allocator, &files);
+    try testing.expectEqual(8, store.section(0).count);
+    try testing.expectEqual(.gap, store.row(2).kind);
+    try testing.expectEqual(0, store.row(2).gap);
+    try testing.expectEqual(2, store.row(4).number);
+    try testing.expectEqualStrings("Again", store.text(4));
+    try testing.expectEqual(.gap, store.row(5).kind);
+    try testing.expectEqual(4, store.row(5).gap);
+    try testing.expectEqual(@as(?u32, 1), store.line_row(0, 2));
+    try testing.expectEqual(@as(?u32, 7), store.line_row(0, 6));
+    try testing.expectEqual(@as(?u32, 7), store.line_row(0, 99));
+    try testing.expectEqual(@as(?u32, null), store.line_row(0, 0));
 }
 
 test "diff patch: refused loads retain the previous rows" {

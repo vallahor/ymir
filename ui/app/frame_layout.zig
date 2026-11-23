@@ -320,6 +320,10 @@ pub fn card_begin(
 
 /// The painted body starts below the tab strip, or just below the title for the sidebar.
 pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
+    try pane_body_begin(ctx, src, true);
+}
+
+pub fn pane_body_begin(ctx: *Context, src: std.lang.SourceLocation, top_edge: bool) Error!void {
     _ = try ymui.column_begin(ctx, src, .{
         .width = .grow,
         .height = .grow,
@@ -328,6 +332,7 @@ pub fn body_begin(ctx: *Context, src: std.lang.SourceLocation) Error!void {
         // Pane outlines are optional. Do not move the tab strip or the body contents.
         .border = if (ctx.options.theme.rgba(.pane_border).a != 0) .thin else .none,
         .border_color = .pane_border,
+        .border_sides = .{ .top = top_edge },
         .overlay_border = true,
     });
 }
