@@ -20,7 +20,7 @@ const Harness = @import("../harness/harness.zig");
 const harness_catalog = @import("../harness/catalog.zig");
 const files = @import("../harness/files.zig");
 const catalog_module = @import("../codemode/catalog.zig");
-const agent_tool = @import("../codemode/agent_tool.zig");
+const AgentTool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const description = @import("../codemode/description.zig");
 const InstallTools = @import("../syntax/install_tools.zig").InstallTools;
@@ -114,7 +114,7 @@ pub const SessionCatalog = struct {
     lsp_catalog: lsp_tool.LspCatalog,
     mcp_catalog: McpCatalog,
     plugin_catalog: PluginCatalog,
-    codemode: agent_tool.AgentTool,
+    codemode: AgentTool,
     policy_hooks: PolicyHooks,
     agent_tools: AgentTools,
     probe: tooling.SystemProbe,
@@ -376,7 +376,7 @@ const AgentTools = struct {
     inner: Tools,
     /// The count of MCP tools at the end of `inner`'s schemas.
     mcp_count: usize,
-    codemode: *agent_tool.AgentTool,
+    codemode: *AgentTool,
     /// The session's plugins; null: no plugin tools.
     host: ?*plugin_host.Host,
     schemas: []const types.ToolSchema = &.{},
@@ -400,7 +400,12 @@ const AgentTools = struct {
 
     const VTABLE: Tools.VTable = .{ .schemas = schemas_of, .lane = lane, .run = run, .stream = stream, .folded = folded, .request = request };
 
-    fn init(gpa: Allocator, mcp_set: *mcp.tools.Set, codemode: *agent_tool.AgentTool, host: ?*plugin_host.Host) Allocator.Error!AgentTools {
+    fn init(
+        gpa: Allocator,
+        mcp_set: *mcp.tools.Set,
+        codemode: *AgentTool,
+        host: ?*plugin_host.Host,
+    ) Allocator.Error!AgentTools {
         var out: AgentTools = .{ .gpa = gpa, .inner = mcp_set.tools(), .mcp_count = mcp_set.entries.len, .codemode = codemode, .host = host, .memory = .init(gpa), .texts = .init(gpa) };
         errdefer out.memory.deinit();
         try out.make_schemas(&.{});
@@ -557,7 +562,7 @@ const AgentTools = struct {
     /// The tools that `run` sends on itself; another name goes to the plugins or the harness.
     const OwnTool = enum { codemode };
     comptime {
-        assert(std.mem.eql(u8, @tagName(OwnTool.codemode), agent_tool.NAME));
+        assert(std.mem.eql(u8, @tagName(OwnTool.codemode), AgentTool.NAME));
     }
 
     /// Only codemode reads its arguments while they stream; it ignores other names.
@@ -899,7 +904,12 @@ test "session catalog: MCP calls in a codemode script pass the policy gate on th
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog(), .gate = gate.agent_gate() };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = echo.catalog(),
+        .gate = gate.agent_gate(),
+    };
     defer tool.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -914,7 +924,11 @@ test "session catalog: MCP calls in a codemode script pass the policy gate on th
     };
     for (cases) |case| {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
-        const result = tool.tools().run(arena, .{ .id = "c1", .name = agent_tool.NAME, .args_json = args }, &stop);
+        const result = tool.tools().run(
+            arena,
+            .{ .id = "c1", .name = AgentTool.NAME, .args_json = args },
+            &stop,
+        );
         try testing.expectEqual(case.failed, result.is_error);
         if (std.mem.find(u8, result.text, case.part) == null) {
             std.debug.print("expected \"{s}\" in:\n{s}\n", .{ case.part, result.text });
@@ -968,7 +982,12 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     defer echo.arena.deinit();
     var plugins: PluginCatalog = .init(testing.allocator, echo.catalog(), EchoCatalog.TOOLS.len, &host);
     defer plugins.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = plugins.catalog(), .gate = gate.agent_gate() };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = plugins.catalog(),
+        .gate = gate.agent_gate(),
+    };
     defer tool.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     const Case = struct { code: []const u8, failed: bool, part: []const u8, absent: []const u8 };
@@ -984,7 +1003,11 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
     };
     for (cases) |case| {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
-        const result = tool.tools().run(arena, .{ .id = "c1", .name = agent_tool.NAME, .args_json = args }, &stop);
+        const result = tool.tools().run(
+            arena,
+            .{ .id = "c1", .name = AgentTool.NAME, .args_json = args },
+            &stop,
+        );
         try testing.expectEqual(case.failed, result.is_error);
         if (std.mem.find(u8, result.text, case.part) == null or std.mem.find(u8, result.text, case.absent) != null) {
             std.debug.print("expected \"{s}\" and no \"{s}\" in:\n{s}\n", .{ case.part, case.absent, result.text });
@@ -1062,7 +1085,11 @@ test "session catalog: tool order: the model's tools are harness, then plugin, t
     defer host.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog() };
+    var codemode: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = echo.catalog(),
+    };
     defer codemode.deinit();
     var set: mcp.tools.Set = .{
         .inner = Tools.none,
@@ -1128,7 +1155,12 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog(), .gate = gate.agent_gate() };
+    var codemode: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = echo.catalog(),
+        .gate = gate.agent_gate(),
+    };
     defer codemode.deinit();
     var no_mcp: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{}, .entries = &.{}, .refused = &.{} };
     var agent_tools: AgentTools = try .init(testing.allocator, &no_mcp, &codemode, &host);
@@ -1182,12 +1214,19 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
     with_lines.project_lines = try description.project_lines(arena, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog() };
+    var codemode: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = echo.catalog(),
+    };
     defer codemode.deinit();
     var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{ .name = "bash", .description = "Runs a command.", .schema = "{}" }}, .entries = &.{}, .refused = &.{} };
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
     defer agent_tools.deinit(testing.allocator);
-    try testing.expectEqualStrings(agent_tool.DESCRIPTION, agent_tools.tools().schemas()[1].description);
+    try testing.expectEqualStrings(
+        AgentTool.DESCRIPTION,
+        agent_tools.tools().schemas()[1].description,
+    );
     try agent_tools.describe(with_lines);
     const sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings("bash codemode ", try schema_names(arena, sent));
@@ -1224,7 +1263,11 @@ test "session catalog: a settings change of the preference and a tooling change 
     const main = @embedFile("../codemode/testdata/description_main.txt");
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
-    var codemode: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = echo.catalog() };
+    var codemode: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = echo.catalog(),
+    };
     defer codemode.deinit();
     var set: mcp.tools.Set = .{ .inner = Tools.none, .schemas = &.{.{ .name = "bash", .description = "Runs a command.", .schema = "{}" }}, .entries = &.{}, .refused = &.{} };
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, null);
@@ -1232,7 +1275,10 @@ test "session catalog: a settings change of the preference and a tooling change 
     // Not described yet: a retool and a preference change keep codemode's own text.
     try agent_tools.retool(true, true);
     agent_tools.set_preferred(false);
-    try testing.expectEqualStrings(agent_tool.DESCRIPTION, agent_tools.tools().schemas()[1].description);
+    try testing.expectEqualStrings(
+        AgentTool.DESCRIPTION,
+        agent_tools.tools().schemas()[1].description,
+    );
     agent_tools.preferred_next.store(0, .release);
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true });
     const without_lines = try std.mem.replaceOwned(u8, testing.allocator, main, "\nShell to codemode in this project:\n  zig build check -> check{}\n  rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}", "");

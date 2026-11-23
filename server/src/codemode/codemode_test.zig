@@ -692,7 +692,7 @@ test "codemode: a syntax error quotes the line of the bracket it left open and n
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"error_line\":2,\"open_line\":1") != null);
 }
 
-const agent_tool = @import("agent_tool.zig");
+const AgentTool = @import("agent_tool.zig");
 const agent_tools = @import("../agent/tools.zig");
 const stream_module = @import("stream.zig");
 const agent_seam = @import("../runner/agent.zig");
@@ -706,7 +706,12 @@ fn gate_seam(_: ?*anyopaque, call: agent_seam.ToolCall) agent_seam.GateResult {
 test "codemode agent tool: one schema under the payload ceiling, the bash lane, the gate per call" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .gate = .{ .check_fn = gate_seam } };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .gate = .{ .check_fn = gate_seam },
+    };
     const tools = tool.tools();
     try testing.expectEqual(@as(usize, 1), tools.schemas().len);
     try testing.expectEqualStrings("codemode", tools.schemas()[0].name);
@@ -714,12 +719,15 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     const rewind_payload = @import("../agent/agent.zig").tool_payload(&@import("../agent/rewind.zig").SCHEMAS);
     try testing.expect(@import("../agent/agent.zig").tool_payload(tools.schemas()) + rewind_payload <= @import("../agent/agent.zig").TOOL_PAYLOAD_CEILING);
     // "codemode" is no harness kind: the agent gives it the bash lane.
-    try testing.expectEqual(@as(?@import("../harness/catalog.zig").Kind, null), @import("../harness/catalog.zig").kind_of(agent_tool.NAME));
+    try testing.expectEqual(
+        @as(?@import("../harness/catalog.zig").Kind, null),
+        @import("../harness/catalog.zig").kind_of(AgentTool.NAME),
+    );
     try testing.expectEqual(agent_tools.Lane.bash, tools.lane(.bash));
     const arena = r.arena.allocator();
     var result = tools.run(arena, .{ .id = "c1", .name = "codemode", .args_json = "{\"source\":\"x\"}" }, &r.stop);
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings(agent_tool.ARGS_ERROR, result.text);
+    try testing.expectEqualStrings(AgentTool.ARGS_ERROR, result.text);
     result = tools.run(arena, .{ .id = "c2", .name = "codemode", .args_json =
         \\{"code":"print(tools.bash{command='ls', expect='any'}) print(tools.write{path='b.txt', content='c', expect='any'}) return tools.read{path='a'}"}
     }, &r.stop);
@@ -755,7 +763,13 @@ test "codemode agent tool: a result over 2000 lines keeps its head and end; the 
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const log_dir = try std.fs.path.join(arena, &.{ base, "spill" });
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off, .log_dir = log_dir };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .off,
+        .log_dir = log_dir,
+    };
     defer tool.deinit();
     const args = "{\"code\":\"for i = 1, 3000 do print('line ' .. i) end\"}";
     const result = tool.tools().run(arena, .{ .id = "toolu/1", .name = "codemode", .args_json = args }, &r.stop);
@@ -776,7 +790,12 @@ test "codemode agent tool: a result over 2000 lines keeps its head and end; the 
     try testing.expect(std.mem.endsWith(u8, whole, "\nline 3000"));
     try testing.expectEqual(@as(usize, 2999), std.mem.count(u8, whole, "\nline "));
     // No spill folder: the cut line names no file.
-    var bare: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off };
+    var bare: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .off,
+    };
     defer bare.deinit();
     const cut = bare.tools().run(arena, .{ .id = "c2", .name = "codemode", .args_json = args }, &r.stop);
     try testing.expect(std.mem.find(u8, cut.text, "\nline 500\n[… 9,501 bytes cut (lines 501–1500)]\nline 1501\n") != null);
@@ -793,7 +812,14 @@ test "codemode agent tool: the spill file of a cut result holds the whole text w
     try known.add(testing.allocator, "hunter2" ++ "xyz", "my_key");
     known.sort();
     const log_dir = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "spill" });
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off, .log_dir = log_dir, .secrets = &known };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .off,
+        .log_dir = log_dir,
+        .secrets = &known,
+    };
     defer tool.deinit();
     // The parts keep a whole token out of the source.
     const args = "{\"code\":\"print('ghp' .. '_ab12ab12ab12ab12ab12 hunter2' .. 'xyz') for i = 1, 3000 do print('line ' .. i) end\"}";
@@ -830,7 +856,12 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
 test "codemode stream: reads start while the arguments stream; effects wait; a read after a write runs again" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .reads };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .reads,
+    };
     defer tool.deinit();
     const tools = tool.tools();
     const args =
@@ -856,7 +887,12 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
 test "codemode stream: a script that does not parse at its end names the reads that ran early" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .reads };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .reads,
+    };
     defer tool.deinit();
     const tools = tool.tools();
     const args =
@@ -887,7 +923,11 @@ const WRITE_CALL = "write {\"content\":\"x\",\"path\":\"b.txt\"}";
 test "codemode stream on: a write runs before the arguments end, once" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
     defer tool.deinit();
     const tools = tool.tools();
     const args = "{\"code\":\"" ++ WRITE_LINE ++ "local n = 1\\nprint(n)\\n\"}";
@@ -907,7 +947,7 @@ test "codemode stream on: a write runs before the arguments end, once" {
 test "codemode stream on: the calls that ran while the arguments streamed reach the observer at the call's end" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{
+    var tool: AgentTool = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .catalog = r.fake.catalog(),
@@ -943,7 +983,7 @@ fn observed_calls(mode: stream_module.Mode, code: []const u8) ![]u8 {
     var r: Run = .init();
     defer r.deinit();
     r.fake.tools = &Fake.WIDE;
-    var tool: agent_tool.AgentTool = .{
+    var tool: AgentTool = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .catalog = r.fake.catalog(),
@@ -1008,7 +1048,7 @@ const Ended = struct {
 test "codemode stream on: an item's text is cut to the tool limit; past the run's budget it is the cut mark" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{
+    var tool: AgentTool = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .catalog = r.fake.catalog(),
@@ -1049,7 +1089,12 @@ test "codemode stream on: an item's text is cut to the tool limit; past the run'
 test "codemode stream off: nothing starts before the end; the write runs once" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog(), .mode = .off };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .mode = .off,
+    };
     defer tool.deinit();
     const tools = tool.tools();
     const args = "{\"code\":\"tools.read{path='a'}\\n" ++ WRITE_LINE ++ "\"}";
@@ -1071,7 +1116,7 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
     defer r.deinit();
     var layered: std.atomic.Value(bool) = .init(false);
     var context: u8 = 0;
-    var tool: agent_tool.AgentTool = .{
+    var tool: AgentTool = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .catalog = r.fake.catalog(),
@@ -1098,7 +1143,11 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
 test "codemode stream on: a syntax error after a statement ran names what ran and stops" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
     defer tool.deinit();
     const tools = tool.tools();
     const args = "{\"code\":\"" ++ WRITE_LINE ++ "x = = 1\\ntools.read{path='a'}\\n\"}";
@@ -1113,7 +1162,11 @@ test "codemode stream on: a syntax error after a statement ran names what ran an
 test "codemode stream on: an interrupt keeps the effects that ran and runs nothing more" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
     defer tool.deinit();
     const tools = tool.tools();
     const args = "{\"code\":\"" ++ WRITE_LINE ++ "print(1)\\ntools.read{path='z'}\\n\"}";
@@ -1901,7 +1954,11 @@ test "codemode explore: the first grep or scout of a request ends the result wit
 test "codemode explore: the agent tool keeps the latest request and opens its block again" {
     var r: Run = .init();
     defer r.deinit();
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = r.fake.catalog() };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
     defer tool.deinit();
     tool.explore.done.store(true, .release);
     tool.tools().request("first add_two");
@@ -1923,7 +1980,12 @@ test "codemode explore: the start evidence takes the brief's one block; its firs
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    var tool: agent_tool.AgentTool = .{ .gpa = testing.allocator, .io = testing.io, .catalog = searches.catalog(), .workspace = .{ .io = testing.io, .root = root } };
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = searches.catalog(),
+        .workspace = .{ .io = testing.io, .root = root },
+    };
     defer tool.deinit();
     tool.tools().request("Change add_two.");
     const first = try tool.start_evidence(arena, false, &stop);
@@ -1953,7 +2015,7 @@ test "codemode explore: without handoff no start evidence, the brief's first sea
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
-    var tool: agent_tool.AgentTool = .{
+    var tool: AgentTool = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .catalog = searches.catalog(),
