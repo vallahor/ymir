@@ -7,6 +7,9 @@ pub const Title = struct {
     open: bool,
     left: bool,
     right: bool,
+    workers: bool,
+    worker: []const u8,
+    worker_active: bool,
 };
 
 pub const Toolbar = struct {

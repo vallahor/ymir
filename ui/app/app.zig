@@ -26,6 +26,7 @@ const skills_menu_file = @import("skills_menu.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const status_file = @import("status.zig");
 const frame_layout = @import("frame_layout.zig");
+const crumb_menu_file = @import("crumb_menu.zig");
 const title_strip = @import("title_strip.zig");
 const diff_view = @import("diff_view.zig");
 const toasts_file = @import("toasts.zig");
@@ -151,6 +152,7 @@ pub const App = struct {
     new_draft_key: []const u8 = "",
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
     current_len: u32 = 0,
+    crumb_menu: crumb_menu_file.Menu = .{},
     workers: @import("worker_tabs.zig").Tabs = .{},
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
@@ -319,6 +321,7 @@ pub const App = struct {
             .project = app.project_name(),
             .session = session,
             .session_open = app.current() != null,
+            .main_note = @tagName(app.timeline.session_status),
         };
     }
 
@@ -461,6 +464,7 @@ pub const App = struct {
             app.diff.clear();
             app.diff_pending = false;
             app.workers = .{};
+            app.crumb_menu = .{};
         }
         @memcpy(app.current_bytes[0..id.len], id);
         app.current_len = @intCast(id.len);
@@ -603,6 +607,7 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        if (app.crumb_menu.input(ctx, app.worker_count())) |choice| app.select_owner(choice);
         const worker_view = app.active_worker_tab() != null;
         const card_row: ?u32 = if (!worker_view and app.current() != null)
             app.card.sync(&app.timeline)
@@ -710,9 +715,20 @@ pub const App = struct {
             .flow => app.popup_lines(popup, card_row),
         };
         try frame_layout.frame_begin(ctx, @src());
-        if (try title_strip.draw(ctx, sizes, app.crumbs(), &app.panels)) |side| {
-            app.toggle_side(side);
-            ctx.refresh(@src());
+        switch (try title_strip.draw(
+            ctx,
+            sizes,
+            app.crumbs(),
+            &app.panels,
+            &app.workers,
+            &app.crumb_menu,
+        )) {
+            .none => {},
+            .toggle => |side| {
+                app.toggle_side(side);
+                ctx.refresh(@src());
+            },
+            .select => |choice| app.select_owner(choice),
         }
         try frame_layout.cards_begin(ctx, @src());
         if (cards.sidebar > 0) {
@@ -1287,6 +1303,13 @@ pub const App = struct {
         }
     }
 
+    fn select_owner(app: *App, choice: crumb_menu_file.Choice) void {
+        switch (choice) {
+            .main => app.activate_worker_tab(null),
+            .worker => |index| app.open_worker(index),
+        }
+    }
+
     fn take_keys(app: *App, ctx: *Context) Error!void {
         if (app.focus == .diff_view and !app.panels.shown(.right)) app.focus = .composer;
         var show_sidebar = app.panels.shown(.left);
@@ -1299,6 +1322,12 @@ pub const App = struct {
                 else => continue,
             };
             const pane = app.focus;
+            // A keyboard-focused breadcrumb takes Enter before the sidebar or timeline.
+            if (key.code == .enter and ctx.tabs.visible and ctx.focus != .none) {
+                if (ctx.focus == app.crumb_menu.session or ctx.focus == app.crumb_menu.worker) {
+                    continue;
+                }
+            }
             const key_command = command_of(key, pane) orelse continue;
             ctx.handle(event, @src());
             switch (key_command) {
