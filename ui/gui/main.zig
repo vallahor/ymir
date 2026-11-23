@@ -678,6 +678,12 @@ fn app_loop(
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
             const frame = try renderer.draw(ctx, app, loop.report, reason);
+            if (app.view.take_web_url()) |url| {
+                const sdl = @import("sdl");
+                if (!sdl.SDL_OpenURL(url.ptr)) {
+                    std.log.warn("Could not open web link: {s}", .{std.mem.span(sdl.SDL_GetError())});
+                }
+            }
             schedule = .after_frame(&frame, renderer.now_ms());
             pending = if (app.intent != .none)
                 .intent
