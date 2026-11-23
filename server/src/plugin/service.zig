@@ -123,7 +123,8 @@ pub fn origin_of(base: []const u8) ?[]const u8 {
     const http = std.ascii.eqlIgnoreCase(uri.scheme, "http");
     const https = std.ascii.eqlIgnoreCase(uri.scheme, "https");
     if (!http and !https) return null;
-    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return null;
+    if (uri.user != null or uri.password != null or uri.query != null or uri.fragment != null)
+        return null;
     const host = uri.host orelse return null;
     if (component_text(host).len == 0) return null;
     if (component_text(uri.path).len > 0) return null;
@@ -153,7 +154,12 @@ pub const Parsed = union(enum) {
 
 /// Checks the request envelope of `tool.<id>` whole, before any I/O. Strings live in `arena`.
 pub fn parse_envelope(arena: Allocator, text: []const u8) Allocator.Error!Parsed {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(arena, "the request envelope is not JSON", .{}),
     };
@@ -161,22 +167,46 @@ pub fn parse_envelope(arena: Allocator, text: []const u8) Allocator.Error!Parsed
     const Field = enum { kind, requests, timeout_ms, path, messages, receive };
     var it = root.object.iterator();
     while (it.next()) |member| {
-        if (std.meta.stringToEnum(Field, member.key_ptr.*) == null) return refuse(arena, "the request envelope has no field \"{s}\"", .{member.key_ptr.*});
+        if (std.meta.stringToEnum(Field, member.key_ptr.*) == null)
+            return refuse(arena, "the request envelope has no field \"{s}\"", .{member.key_ptr.*});
     }
-    const kind_value = root.object.get("kind") orelse return refuse(arena, "the request envelope has no kind", .{});
-    const kind = if (kind_value == .string) std.meta.stringToEnum(Kind, kind_value.string) else null;
-    switch (kind orelse return refuse(arena, "the request envelope kind is not \"http\" or \"websocket\"", .{})) {
-        .websocket => return refuse(arena, "WebSocket service operations are not available on this server", .{}),
+    const kind_value = root.object.get("kind") orelse return refuse(
+        arena,
+        "the request envelope has no kind",
+        .{},
+    );
+    const kind = if (kind_value == .string)
+        std.meta.stringToEnum(Kind, kind_value.string)
+    else
+        null;
+    switch (kind orelse return refuse(
+        arena,
+        "the request envelope kind is not \"http\" or \"websocket\"",
+        .{},
+    )) {
+        .websocket => return refuse(
+            arena,
+            "WebSocket service operations are not available on this server",
+            .{},
+        ),
         .http => {},
     }
-    const timeout_ms = switch (root.object.get("timeout_ms") orelse std.json.Value{ .integer = 0 }) {
-        .integer => |value| if (value == 0) TIMEOUT_MS_DEFAULT else if (value >= 1 and value <= TIMEOUT_MS_MAX) @as(u32, @intCast(value)) else null,
+    const timeout_ms = switch (root.object.get(
+        "timeout_ms",
+    ) orelse std.json.Value{ .integer = 0 }) {
+        .integer => |value| if (value == 0) TIMEOUT_MS_DEFAULT else if (value >= 1 and
+            value <= TIMEOUT_MS_MAX) @as(u32, @intCast(value)) else null,
         else => null,
     } orelse return refuse(arena, "timeout_ms is not 0 to 60000", .{});
-    const requests_value = root.object.get("requests") orelse return refuse(arena, "the http envelope has no requests", .{});
+    const requests_value = root.object.get("requests") orelse return refuse(
+        arena,
+        "the http envelope has no requests",
+        .{},
+    );
     if (requests_value != .array) return refuse(arena, "requests is not an array", .{});
     const items = requests_value.array.items;
-    if (items.len == 0 or items.len > REQUESTS_MAX) return refuse(arena, "an http envelope has 1 to 16 requests, not {d}", .{items.len});
+    if (items.len == 0 or items.len > REQUESTS_MAX)
+        return refuse(arena, "an http envelope has 1 to 16 requests, not {d}", .{items.len});
     const requests = try arena.alloc(Request, items.len);
     for (items, requests, 1..) |item, *request, number| {
         request.* = switch (try request_of(arena, item)) {
@@ -199,11 +229,19 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
     var it = item.object.iterator();
     while (it.next()) |member| {
         if (std.meta.stringToEnum(Field, member.key_ptr.*) == null) {
-            return .{ .refused = try arena.print("a request has no field \"{s}\"", .{member.key_ptr.*}) };
+            return .{ .refused = try arena.print(
+                "a request has no field \"{s}\"",
+                .{member.key_ptr.*},
+            ) };
         }
     }
-    const method_value = item.object.get("method") orelse return .{ .refused = "the method is missing" };
-    const method = (if (method_value == .string) std.meta.stringToEnum(Method, method_value.string) else null) orelse
+    const method_value = item.object.get(
+        "method",
+    ) orelse return .{ .refused = "the method is missing" };
+    const method = (if (method_value == .string)
+        std.meta.stringToEnum(Method, method_value.string)
+    else
+        null) orelse
         return .{ .refused = "the method is not GET, POST, PUT, PATCH or DELETE" };
     const path_value = item.object.get("path") orelse return .{ .refused = "the path is missing" };
     if (path_value != .string) return .{ .refused = "the path is not a string" };
@@ -221,13 +259,23 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
         const headers = try arena.alloc(Header, list.len);
         var bytes: usize = 0;
         for (list, headers, 0..) |entry, *header, index| {
-            if (entry != .object or entry.object.count() != 2) return .{ .refused = "a header is not {name, value}" };
-            const name = entry.object.get("name") orelse return .{ .refused = "a header is not {name, value}" };
-            const value = entry.object.get("value") orelse return .{ .refused = "a header is not {name, value}" };
-            if (name != .string or value != .string) return .{ .refused = "a header is not {name, value}" };
-            check_header(name.string, value.string) catch |err| return .{ .refused = describe(err) };
+            if (entry != .object or entry.object.count() != 2)
+                return .{ .refused = "a header is not {name, value}" };
+            const name = entry.object.get(
+                "name",
+            ) orelse return .{ .refused = "a header is not {name, value}" };
+            const value = entry.object.get(
+                "value",
+            ) orelse return .{ .refused = "a header is not {name, value}" };
+            if (name != .string or value != .string)
+                return .{ .refused = "a header is not {name, value}" };
+            check_header(
+                name.string,
+                value.string,
+            ) catch |err| return .{ .refused = describe(err) };
             for (headers[0..index]) |earlier| {
-                if (std.ascii.eqlIgnoreCase(earlier.name, name.string)) return .{ .refused = "a header name is used twice" };
+                if (std.ascii.eqlIgnoreCase(earlier.name, name.string))
+                    return .{ .refused = "a header name is used twice" };
             }
             bytes += name.string.len + value.string.len + ": \r\n".len;
             header.* = .{ .name = name.string, .value = value.string };
@@ -239,8 +287,24 @@ fn request_of(arena: Allocator, item: std.json.Value) Allocator.Error!One {
 }
 
 /// Why a request path, a header or a credential is refused.
-pub const PathError = error{ PathLength, PathStart, PathDoubleSlash, PathNotPrintable, PathBackslash, PathFragment, PathDotSegment, PathBrokenEscape, PathEncodedControl, PathEncodedSeparator };
-pub const HeaderError = error{ HeaderNameEmpty, HeaderNameByte, HeaderValueControl, HeaderHostOwned };
+pub const PathError = error{
+    PathLength,
+    PathStart,
+    PathDoubleSlash,
+    PathNotPrintable,
+    PathBackslash,
+    PathFragment,
+    PathDotSegment,
+    PathBrokenEscape,
+    PathEncodedControl,
+    PathEncodedSeparator,
+};
+pub const HeaderError = error{
+    HeaderNameEmpty,
+    HeaderNameByte,
+    HeaderValueControl,
+    HeaderHostOwned,
+};
 pub const CredentialError = error{ CredentialLength, CredentialByte };
 pub const RequestError = PathError || HeaderError || CredentialError;
 
@@ -281,12 +345,17 @@ pub fn check_path(path: []const u8) PathError!void {
     const query_at = std.mem.findScalar(u8, path, '?') orelse path.len;
     var segments = std.mem.splitScalar(u8, path[1..query_at], '/');
     while (segments.next()) |segment| {
-        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) return error.PathDotSegment;
+        if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, ".."))
+            return error.PathDotSegment;
     }
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, path, at, '%')) |percent| {
         if (percent + 2 >= path.len) return error.PathBrokenEscape;
-        const code = std.fmt.parseInt(u8, path[percent + 1 .. percent + 3], 16) catch |err| switch (err) {
+        const code = std.fmt.parseInt(
+            u8,
+            path[percent + 1 .. percent + 3],
+            16,
+        ) catch |err| switch (err) {
             error.Overflow, error.InvalidCharacter => return error.PathBrokenEscape,
         };
         switch (code) {
@@ -308,7 +377,11 @@ const HOST_HEADER_PREFIXES = [_][]const u8{ "proxy-", "sec-websocket-" };
 fn check_header(name: []const u8, value: []const u8) HeaderError!void {
     if (name.len == 0) return error.HeaderNameEmpty;
     for (name) |byte| {
-        const token = std.ascii.isAlphanumeric(byte) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) != null;
+        const token = std.ascii.isAlphanumeric(byte) or std.mem.findScalar(
+            u8,
+            "!#$%&'*+-.^_`|~",
+            byte,
+        ) != null;
         if (!token) return error.HeaderNameByte;
     }
     for (value) |byte| {
@@ -318,7 +391,8 @@ fn check_header(name: []const u8, value: []const u8) HeaderError!void {
         if (std.ascii.eqlIgnoreCase(name, owned)) return error.HeaderHostOwned;
     }
     for (HOST_HEADER_PREFIXES) |prefix| {
-        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix)) return error.HeaderHostOwned;
+        if (name.len >= prefix.len and std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix))
+            return error.HeaderHostOwned;
     }
 }
 
@@ -349,7 +423,11 @@ pub fn call(
     };
     const secret = services.credentials.get(service.key_env) orelse "";
     if (secret.len == 0) return .{ .is_error = true, .text = NO_CREDENTIAL_TEXT };
-    check_credential(secret) catch |err| return failed(arena, "tool {s}: {s}", .{ tool_id, describe(err) });
+    check_credential(secret) catch |err| return failed(
+        arena,
+        "tool {s}: {s}",
+        .{ tool_id, describe(err) },
+    );
     const authorization = try arena.print("Bearer {s}", .{secret});
     const responses = try arena.alloc(Response, envelope.requests.len);
     var bytes: usize = 0;
@@ -364,19 +442,34 @@ pub fn call(
             .timeout_ms = envelope.timeout_ms,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Transport, error.Timeout, error.Limit => return failed(arena, "tool {s}: request {d} failed ({t}); earlier requests are not undone", .{ tool_id, number, err }),
+            error.Transport, error.Timeout, error.Limit => return failed(
+                arena,
+                "tool {s}: request {d} failed ({t}); earlier requests are not undone",
+                .{ tool_id, number, err },
+            ),
         };
         bytes += response.body.len;
-        if (bytes > BODY_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
+        if (bytes > BODY_BYTES_MAX)
+            return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
     }
     const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{});
-    if (input.len > Plugin.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
-    const result = try plugin.invoke(arena, try arena.print("tool.{s}.response", .{tool_id}), input);
-    if (!result.is_error and result.text.len > Plugin.PAYLOAD_BYTES_MAX) return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
+    if (input.len > Plugin.PAYLOAD_BYTES_MAX)
+        return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
+    const result = try plugin.invoke(
+        arena,
+        try arena.print("tool.{s}.response", .{tool_id}),
+        input,
+    );
+    if (!result.is_error and result.text.len > Plugin.PAYLOAD_BYTES_MAX)
+        return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
     return result;
 }
 
-fn failed(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Plugin.Outcome {
+fn failed(
+    arena: Allocator,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!Plugin.Outcome {
     return .{ .is_error = true, .text = try arena.print(format, args) };
 }
 
@@ -410,11 +503,21 @@ pub const HttpTransport = struct {
         var abort: provider_transport.Abort = .{};
         // The deadline of the whole exchange: the watch shuts the socket down.
         // With no concurrency the exchange has no deadline watch; the connect still has its limit.
-        var watch_future: ?Io.Future(void) = io.concurrent(watch, .{ io, &abort, request.timeout_ms }) catch |err| switch (err) {
+        var watch_future: ?Io.Future(void) = io.concurrent(
+            watch,
+            .{ io, &abort, request.timeout_ms },
+        ) catch |err| switch (err) {
             error.ConcurrencyUnavailable => null,
         };
         defer if (watch_future) |*future| future.cancel(io);
-        const connection = switch (provider_transport.connect(client, &http.detached, &http.lookups, request.origin, &abort, request.timeout_ms) catch |err| switch (err) {
+        const connection = switch (provider_transport.connect(
+            client,
+            &http.detached,
+            &http.lookups,
+            request.origin,
+            &abort,
+            request.timeout_ms,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Transport,
         }) {
@@ -428,10 +531,17 @@ pub const HttpTransport = struct {
         };
         var extra: [HEADERS_MAX]std.http.Header = undefined;
         assert(request.headers.len <= HEADERS_MAX);
-        for (request.headers, extra[0..request.headers.len]) |header, *out| out.* = .{ .name = header.name, .value = header.value };
-        var sent = client.request(std.meta.stringToEnum(std.http.Method, @tagName(request.method)).?, uri, .{
+        for (request.headers, extra[0..request.headers.len]) |header, *out|
+            out.* = .{ .name = header.name, .value = header.value };
+        var sent = client.request(std.meta.stringToEnum(
+            std.http.Method,
+            @tagName(request.method),
+        ).?, uri, .{
             .redirect_behavior = .unhandled,
-            .headers = .{ .authorization = .{ .override = request.authorization }, .content_type = .omit },
+            .headers = .{
+                .authorization = .{ .override = request.authorization },
+                .content_type = .omit,
+            },
             .extra_headers = extra[0..request.headers.len],
             .connection = connection,
         }) catch {
@@ -447,17 +557,26 @@ pub const HttpTransport = struct {
         sent.accept_encoding = @splat(false);
         sent.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
         if (request.body) |body| {
-            sent.sendBodyComplete(try arena.dupe(u8, body)) catch return if (abort.is_set()) error.Timeout else error.Transport;
+            sent.sendBodyComplete(try arena.dupe(u8, body)) catch return if (abort.is_set())
+                error.Timeout
+            else
+                error.Transport;
         } else {
             sent.sendBodiless() catch return if (abort.is_set()) error.Timeout else error.Transport;
         }
         var redirect_buffer: [0]u8 = undefined;
-        var response = sent.receiveHead(&redirect_buffer) catch return if (abort.is_set()) error.Timeout else error.Transport;
+        var response = sent.receiveHead(&redirect_buffer) catch return if (abort.is_set())
+            error.Timeout
+        else
+            error.Transport;
         const status: u16 = @backingInt(response.head.status);
         var transfer_buffer: [provider_transport.CHUNK_BYTES]u8 = undefined;
         // Method has no HEAD; only HEAD gets std's const Reader.ending, which a read would write.
         const reader = response.reader(&transfer_buffer);
-        const body = reader.allocRemaining(arena, .limited(BODY_BYTES_MAX)) catch |err| switch (err) {
+        const body = reader.allocRemaining(
+            arena,
+            .limited(BODY_BYTES_MAX),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return error.Limit,
             error.ReadFailed => return if (abort.is_set()) error.Timeout else error.Transport,
@@ -523,34 +642,58 @@ test "plugin service: an http envelope with a batch, a body, headers and a timeo
 }
 
 test "plugin service: a path that could leave the origin is refused" {
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"https://evil.example/a\"}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"//evil.example/a\"}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a%2Fb\"}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a%5cb\"}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a/../b\"}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a?q=%0a\"}]}");
+    try expect_refused(
+        "{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"https://evil.example/a" ++
+            "\"}]}",
+    );
+    try expect_refused(
+        "{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"//evil.example/a\"}]}",
+    );
+    try expect_refused(
+        "{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a%2Fb\"}]}",
+    );
+    try expect_refused(
+        "{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a%5cb\"}]}",
+    );
+    try expect_refused(
+        "{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a/../b\"}]}",
+    );
+    try expect_refused(
+        "{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a?q=%0a\"}]}",
+    );
     try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a b\"}]}");
 }
 
 test "plugin service: a header the host owns or a repeated header is refused" {
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\",\"headers\":[{\"name\":\"authorization\",\"value\":\"x\"}]}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\",\"headers\":[{\"name\":\"Host\",\"value\":\"x\"}]}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\",\"headers\":[{\"name\":\"Proxy-Authorization\",\"value\":\"x\"}]}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\",\"headers\":[{\"name\":\"X-A\",\"value\":\"1\"},{\"name\":\"x-a\",\"value\":\"2\"}]}]}");
-    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\",\"headers\":[{\"name\":\"X-A\",\"value\":\"a\\r\\nb\"}]}]}");
+    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\"," ++
+        "\"headers\":[{\"name\":\"authorization\",\"value\":\"x\"}]}]}");
+    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\"," ++
+        "\"headers\":[{\"name\":\"Host\",\"value\":\"x\"}]}]}");
+    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\"," ++
+        "\"headers\":[{\"name\":\"Proxy-Authorization\",\"value\":\"x\"}]}]}");
+    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\"," ++
+        "\"headers\":[{\"name\":\"X-A\",\"value\":\"1\"},{\"name\":\"x-a\",\"value\":\"2\"}]}]" ++
+        "}");
+    try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"GET\",\"path\":\"/a\"," ++
+        "\"headers\":[{\"name\":\"X-A\",\"value\":\"a\\r\\nb\"}]}]}");
 }
 
 test "plugin service: the batch size, the method and the timeout are checked" {
     try expect_refused("{\"kind\":\"http\",\"requests\":[]}");
     try expect_refused("{\"kind\":\"http\",\"requests\":[" ++ comptime gets(17) ++ "]}");
-    try testing.expectEqual(@as(?[]const u8, null), try parse_test("{\"kind\":\"http\",\"requests\":[" ++ comptime gets(16) ++ "]}"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try parse_test("{\"kind\":\"http\",\"requests\":[" ++ comptime gets(16) ++ "]}"),
+    );
     try expect_refused("{\"kind\":\"http\",\"requests\":[{\"method\":\"HEAD\",\"path\":\"/a\"}]}");
     try expect_refused("{\"kind\":\"http\",\"requests\":[" ++ GET ++ "],\"timeout_ms\":60001}");
     try expect_refused("{\"kind\":\"http\",\"requests\":[" ++ GET ++ "],\"other\":1}");
 }
 
 test "plugin service: a WebSocket operation is refused" {
-    try expect_refused("{\"kind\":\"websocket\",\"path\":\"/events\",\"messages\":[],\"receive\":1}");
+    try expect_refused(
+        "{\"kind\":\"websocket\",\"path\":\"/events\",\"messages\":[],\"receive\":1}",
+    );
 }
 
 test "plugin service: a credential with a space or a control byte is refused" {
@@ -571,9 +714,15 @@ const FakeService = struct {
         return .{ .context = fake, .invoke_fn = run };
     }
 
-    fn run(context: *anyopaque, arena: Allocator, operation: []const u8, input: []const u8) Allocator.Error!Plugin.Outcome {
+    fn run(
+        context: *anyopaque,
+        arena: Allocator,
+        operation: []const u8,
+        input: []const u8,
+    ) Allocator.Error!Plugin.Outcome {
         const fake: *FakeService = @ptrCast(@alignCast(context));
-        if (std.mem.eql(u8, operation, "tool.t")) return .{ .is_error = false, .text = fake.envelope };
+        if (std.mem.eql(u8, operation, "tool.t"))
+            return .{ .is_error = false, .text = fake.envelope };
         fake.response_input = try arena.dupe(u8, input);
         return .{ .is_error = false, .text = fake.result };
     }
@@ -611,9 +760,22 @@ const FakeCredentials = struct {
 
 const TWO_GETS = "{\"kind\":\"http\",\"requests\":[" ++ GET ++ "," ++ GET ++ "]}";
 
-fn call_test(arena: Allocator, plugin: *FakeService, transport: *FakeTransport, key_env: []const u8, value: []const u8) !Plugin.Outcome {
+fn call_test(
+    arena: Allocator,
+    plugin: *FakeService,
+    transport: *FakeTransport,
+    key_env: []const u8,
+    value: []const u8,
+) !Plugin.Outcome {
     const credentials: FakeCredentials = .{ .value = value };
-    return call(arena, plugin.plugin(), "t", .{ .base = "https://h", .key_env = key_env }, "{}", .{ .transport = transport.transport(), .credentials = credentials.credentials() });
+    return call(
+        arena,
+        plugin.plugin(),
+        "t",
+        .{ .base = "https://h", .key_env = key_env },
+        "{}",
+        .{ .transport = transport.transport(), .credentials = credentials.credentials() },
+    );
 }
 
 test "plugin service: credential: a key_env that is not set fails with the fixed text and sends nothing" {
@@ -622,7 +784,8 @@ test "plugin service: credential: a key_env that is not set fails with the fixed
     var plugin: FakeService = .{ .envelope = TWO_GETS };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
     const outcome = try call_test(arena.allocator(), &plugin, &transport, "OTHER", "k1");
-    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and transport.sent == 0);
+    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and
+        transport.sent == 0);
 }
 
 test "plugin service: credential: an empty key_env value fails with the fixed text and sends nothing" {
@@ -631,7 +794,8 @@ test "plugin service: credential: an empty key_env value fails with the fixed te
     var plugin: FakeService = .{ .envelope = TWO_GETS };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
     const outcome = try call_test(arena.allocator(), &plugin, &transport, "KEY", "");
-    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and transport.sent == 0);
+    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and
+        transport.sent == 0);
 }
 
 test "plugin service: responses: a non-2xx status is a response and the later requests still run" {
@@ -649,7 +813,10 @@ test "plugin service: responses: the response callback gets the statuses and bod
     var plugin: FakeService = .{ .envelope = TWO_GETS };
     var transport: FakeTransport = .{ .statuses = &.{ 500, 200 } };
     _ = try call_test(arena.allocator(), &plugin, &transport, "KEY", "k1");
-    try testing.expectEqualStrings("{\"responses\":[{\"status\":500,\"body\":\"ok\"},{\"status\":200,\"body\":\"ok\"}]}", plugin.response_input);
+    try testing.expectEqualStrings(
+        "{\"responses\":[{\"status\":500,\"body\":\"ok\"},{\"status\":200,\"body\":\"ok\"}]}",
+        plugin.response_input,
+    );
 }
 
 test "plugin service: result: a final result over 1 MiB fails" {
@@ -660,7 +827,9 @@ test "plugin service: result: a final result over 1 MiB fails" {
     var plugin: FakeService = .{ .envelope = TWO_GETS, .result = big };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
     const outcome = try call_test(arena.allocator(), &plugin, &transport, "KEY", "k1");
-    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, "tool t: the result is over 1 MiB"));
+    try testing.expect(
+        outcome.is_error and std.mem.eql(u8, outcome.text, "tool t: the result is over 1 MiB"),
+    );
 }
 
 /// Answers one request with 302 and records its head.
@@ -682,14 +851,23 @@ const FakeServer = struct {
         const head = request.head_buffer;
         fake.head_len = @intCast(@min(head.len, fake.head.len));
         @memcpy(fake.head[0..fake.head_len], head[0..fake.head_len]);
-        request.respond("moved", .{ .status = .found, .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/x" }} }) catch return;
+        request.respond(
+            "moved",
+            .{
+                .status = .found,
+                .extra_headers = &.{.{ .name = "location", .value = "http://127.0.0.1:1/x" }},
+            },
+        ) catch return;
     }
 };
 
 test "plugin service: the http transport adds the credential and does not follow a redirect" {
     const io = testing.io;
     var address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var fake: FakeServer = .{ .listener = try address.listen(io, .{ .reuse_address = true }), .port = 0 };
+    var fake: FakeServer = .{ .listener = try address.listen(
+        io,
+        .{ .reuse_address = true },
+    ), .port = 0 };
     defer fake.listener.deinit(io);
     fake.port = fake.listener.socket.address.getPort();
     var serving = try io.concurrent(FakeServer.serve, .{ &fake, io });

@@ -211,14 +211,27 @@ pub const Diagnostics = struct {
 
 /// The refusal line of `err`, in `arena`: a removed global is
 /// "<entry>:LINE: io.open is not available to a plugin: HINT".
-pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+pub fn describe(
+    arena: Allocator,
+    err: LoadError,
+    diagnostics: Diagnostics,
+) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
         error.EntryTooLarge => arena.print("{s}: the entry is over 1 MiB", .{d.entry}),
         error.EntryParse => if (d.message.len > 0) d.message else "the entry does not parse",
-        error.RemovedGlobal => arena.print("{s}:{d}: {s} is not available to a plugin: {s}", .{ d.entry, d.removed.line, d.removed.call, HINTS.get(d.removed.global) }),
-        error.NodesMax => arena.print("{s}: the entry is over {d} syntax nodes", .{ d.entry, ast_module.NODES_MAX }),
-        error.InstsMax => arena.print("{s}: a function of the entry is over {d} instructions", .{ d.entry, @import("../lua/ir.zig").INSTS_MAX }),
+        error.RemovedGlobal => arena.print(
+            "{s}:{d}: {s} is not available to a plugin: {s}",
+            .{ d.entry, d.removed.line, d.removed.call, HINTS.get(d.removed.global) },
+        ),
+        error.NodesMax => arena.print(
+            "{s}: the entry is over {d} syntax nodes",
+            .{ d.entry, ast_module.NODES_MAX },
+        ),
+        error.InstsMax => arena.print(
+            "{s}: a function of the entry is over {d} instructions",
+            .{ d.entry, @import("../lua/ir.zig").INSTS_MAX },
+        ),
     };
 }
 
@@ -242,16 +255,25 @@ pub fn removed_call(arena: Allocator, tree: *const ast_module.Ast) Allocator.Err
         if (node.v == 0) continue;
         const table = node.a;
         if (kinds[table] != .global) continue;
-        const global = std.meta.stringToEnum(Removed, tree.name_text(tree.get(@intCast(table), .name))) orelse continue;
+        const global = std.meta.stringToEnum(
+            Removed,
+            tree.name_text(tree.get(@intCast(table), .name)),
+        ) orelse continue;
         named.set(table);
         if (lines[index] >= best_line) continue;
         best_line = lines[index];
         best = global;
-        best_call = try arena.print("{s}.{s}", .{ @tagName(global), tree.str_text(@intCast(node.v)) });
+        best_call = try arena.print(
+            "{s}.{s}",
+            .{ @tagName(global), tree.str_text(@intCast(node.v)) },
+        );
     }
     for (kinds, 0..) |kind, index| {
         if (kind != .global or named.isSet(index)) continue;
-        const global = std.meta.stringToEnum(Removed, tree.name_text(tree.get(@intCast(index), .name))) orelse continue;
+        const global = std.meta.stringToEnum(
+            Removed,
+            tree.name_text(tree.get(@intCast(index), .name)),
+        ) orelse continue;
         if (lines[index] >= best_line) continue;
         best_line = lines[index];
         best = global;
@@ -327,7 +349,13 @@ fn host_stop(context: *anyopaque) bool {
 fn setup(ev: *Eval) LuaFailure!void {
     const ymir = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ymir", value.table_value(ymir));
-    try value.raw_set_str(&ev.o, ev.arena, ymir, "json", value.raw_get_str(&ev.o, ev.globals, "json"));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        ymir,
+        "json",
+        value.raw_get_str(&ev.o, ev.globals, "json"),
+    );
     try lib.set_fn(ev, ymir, "provider", lua_provider);
     try lib.set_fn(ev, ymir, "call", lua_call);
 }
@@ -337,16 +365,19 @@ fn setup(ev: *Eval) LuaFailure!void {
 fn dispatch(ev: *Eval, results: []const Value) LuaFailure!void {
     const call = invocation_of(ev);
     const entry = if (results.len > 0) results[0] else NIL;
-    if (entry.kind != .function) return eval.throw(ev, "the plugin's entry returns no function(operation, input, config)");
+    if (entry.kind != .function)
+        return eval.throw(ev, "the plugin's entry returns no function(operation, input, config)");
     const args = [_]Value{
         try value.str_copy(&ev.o, ev.arena, call.operation),
         try value.str_copy(&ev.o, ev.arena, call.input),
         try value.str_copy(&ev.o, ev.arena, call.plugin.config),
     };
     const returned = lib.arg(try eval.call_value(ev, entry, &args), 0);
-    if (returned.kind != .string) return eval.throw(ev, "the plugin's dispatch function returns no JSON text");
+    if (returned.kind != .string)
+        return eval.throw(ev, "the plugin's dispatch function returns no JSON text");
     const text = value.as_str(&ev.o, returned);
-    if (text.len > Plugin.PAYLOAD_BYTES_MAX) return eval.throw(ev, "the plugin's output is over 1 MiB");
+    if (text.len > Plugin.PAYLOAD_BYTES_MAX)
+        return eval.throw(ev, "the plugin's output is over 1 MiB");
     call.result = try call.arena.dupe(u8, text);
 }
 
@@ -363,7 +394,10 @@ fn provider_operation(operation: []const u8, id: []const u8) ?ProviderOperation 
     if (!std.mem.startsWith(u8, operation, prefix)) return null;
     const rest = operation[prefix.len..];
     if (!std.mem.startsWith(u8, rest, id) or rest.len <= id.len or rest[id.len] != '.') return null;
-    return switch (std.meta.stringToEnum(ProviderOperation, rest[id.len + 1 ..]) orelse return null) {
+    return switch (std.meta.stringToEnum(
+        ProviderOperation,
+        rest[id.len + 1 ..],
+    ) orelse return null) {
         .register => null,
         else => |callback| callback,
     };
@@ -376,10 +410,15 @@ fn lua_provider(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     _ = f;
     const descriptor = lib.arg(args, 0);
     if (descriptor.kind != .table and descriptor.kind != .function) {
-        return eval.throw_at_caller(ev, "ymir.provider: descriptor must be a table or function(config)");
+        return eval.throw_at_caller(
+            ev,
+            "ymir.provider: descriptor must be a table or function(config)",
+        );
     }
-    if (lib.arg(args, 1).kind != .function) return eval.throw_at_caller(ev, "ymir.provider: request must be a function(input, config)");
-    if (lib.arg(args, 2).kind != .function) return eval.throw_at_caller(ev, "ymir.provider: stream must be a function(input, config)");
+    if (lib.arg(args, 1).kind != .function)
+        return eval.throw_at_caller(ev, "ymir.provider: request must be a function(input, config)");
+    if (lib.arg(args, 2).kind != .function)
+        return eval.throw_at_caller(ev, "ymir.provider: stream must be a function(input, config)");
     const function = try lib.builtin(ev, "provider", provider_dispatch);
     const vals = try ev.arena.alloc(Value, 3);
     @memcpy(vals, args[0..3]);
@@ -393,21 +432,35 @@ fn provider_dispatch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
     const operation_value = lib.arg(args, 0);
     const input_value = lib.arg(args, 1);
     const config_value = lib.arg(args, 2);
-    if (operation_value.kind != .string or input_value.kind != .string or config_value.kind != .string) {
-        return eval.throw(ev, "ymir.provider: the dispatch function takes (operation, input, config) as text");
+    if (operation_value.kind != .string or input_value.kind != .string or
+        config_value.kind != .string)
+    {
+        return eval.throw(
+            ev,
+            "ymir.provider: the dispatch function takes (operation, input, config) as text",
+        );
     }
     const config = try json.decode(ev, config_value);
     var current = vals[0];
-    if (current.kind == .function) current = lib.arg(try eval.call_value(ev, current, &.{config}), 0);
+    if (current.kind == .function)
+        current = lib.arg(try eval.call_value(ev, current, &.{config}), 0);
     if (current.kind != .table or current.u.t == ev.json_null) {
-        return eval.throw(ev, "ymir.provider: the descriptor callback must return a descriptor table");
+        return eval.throw(
+            ev,
+            "ymir.provider: the descriptor callback must return a descriptor table",
+        );
     }
     const id_value = value.raw_get_str(&ev.o, current.u.t, "id");
-    if (id_value.kind != .string or id_value.n == 0) return eval.throw(ev, "ymir.provider: descriptor.id must be a nonempty string");
+    if (id_value.kind != .string or id_value.n == 0)
+        return eval.throw(ev, "ymir.provider: descriptor.id must be a nonempty string");
     const id = value.as_str(&ev.o, id_value);
     const operation = value.as_str(&ev.o, operation_value);
-    const callback = provider_operation(operation, id) orelse return eval.throw(ev, try ev.arena.print(
-        "ymir.provider: unsupported operation {s}; expected register, provider.{s}.request or provider.{s}.stream",
+    const callback = provider_operation(
+        operation,
+        id,
+    ) orelse return eval.throw(ev, try ev.arena.print(
+        "ymir.provider: unsupported operation {s}; expected register, provider.{s}.request or " ++
+            "provider.{s}.stream",
         .{ operation, id, id },
     ));
     const out = switch (callback) {
@@ -421,7 +474,10 @@ fn provider_dispatch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
             const function = if (callback == .request) vals[1] else vals[2];
             const returned = lib.arg(try eval.call_value(ev, function, &.{ input, config }), 0);
             if (returned.kind != .table or returned.u.t == ev.json_null) {
-                return eval.throw(ev, try ev.arena.print("ymir.provider: {s} callback must return a table, not JSON text", .{operation}));
+                return eval.throw(ev, try ev.arena.print(
+                    "ymir.provider: {s} callback must return a table, not JSON text",
+                    .{operation},
+                ));
             }
             break :blk returned;
         },
@@ -435,16 +491,27 @@ fn provider_dispatch(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]con
 fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     _ = f;
     const call = invocation_of(ev);
-    const harness = call.plugin.harness orelse return eval.throw_at_caller(ev, "ymir.call: this host gives the plugin no harness API");
+    const harness = call.plugin.harness orelse return eval.throw_at_caller(
+        ev,
+        "ymir.call: this host gives the plugin no harness API",
+    );
     const name_value = lib.arg(args, 0);
-    if (name_value.kind != .string or name_value.n == 0) return eval.throw_at_caller(ev, "ymir.call(tool, args): the tool name is a string");
+    if (name_value.kind != .string or name_value.n == 0)
+        return eval.throw_at_caller(ev, "ymir.call(tool, args): the tool name is a string");
     const fields = lib.arg(args, 1);
-    if (fields.kind != .nil and fields.kind != .table) return eval.throw_at_caller(ev, "ymir.call(tool, args): args is a table of named fields");
+    if (fields.kind != .nil and fields.kind != .table)
+        return eval.throw_at_caller(ev, "ymir.call(tool, args): args is a table of named fields");
     if (call.calls >= call.plugin.calls_max) {
-        return eval.throw_at_caller(ev, try ev.arena.print("ymir.call: {d} calls, the limit of one plugin call", .{call.calls}));
+        return eval.throw_at_caller(
+            ev,
+            try ev.arena.print("ymir.call: {d} calls, the limit of one plugin call", .{call.calls}),
+        );
     }
     if (std.mem.eql(u8, call.operation, "register")) {
-        return eval.throw_at_caller(ev, "ymir.call: registration only describes; a harness call belongs to an operation");
+        return eval.throw_at_caller(
+            ev,
+            "ymir.call: registration only describes; a harness call belongs to an operation",
+        );
     }
     call.calls += 1;
     try eval.check_stop(ev, 0);
@@ -459,20 +526,43 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     if (refused.len > 0) {
         try value.raw_set_str(&ev.o, ev.arena, result, "ok", value.bool_value(false));
         try value.raw_set_str(&ev.o, ev.arena, result, "refused", value.bool_value(true));
-        try value.raw_set_str(&ev.o, ev.arena, result, "text", try value.str_copy(&ev.o, ev.arena, refused));
+        try value.raw_set_str(
+            &ev.o,
+            ev.arena,
+            result,
+            "text",
+            try value.str_copy(&ev.o, ev.arena, refused),
+        );
         return lib.ret1(ev, value.table_value(result));
     }
-    const id = harness.catalog.start(name, args_json, false, harness.stop) catch |err| switch (err) {
+    const id = harness.catalog.start(
+        name,
+        args_json,
+        false,
+        harness.stop,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.UnknownTool => {
             try value.raw_set_str(&ev.o, ev.arena, result, "ok", value.bool_value(false));
-            try value.raw_set_str(&ev.o, ev.arena, result, "text", try eval.str_fmt(ev, "no tool named {s}", .{name}));
+            try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                result,
+                "text",
+                try eval.str_fmt(ev, "no tool named {s}", .{name}),
+            );
             return lib.ret1(ev, value.table_value(result));
         },
     };
     const done = try harness.catalog.wait(id, ev.arena);
     try value.raw_set_str(&ev.o, ev.arena, result, "ok", value.bool_value(!done.failed));
-    try value.raw_set_str(&ev.o, ev.arena, result, "text", try value.str_copy(&ev.o, ev.arena, done.text));
+    try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        result,
+        "text",
+        try value.str_copy(&ev.o, ev.arena, done.text),
+    );
     if (done.details_json.len > 0) {
         const details = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, done.details_json));
         try value.raw_set_str(&ev.o, ev.arena, result, "details", details);
@@ -485,7 +575,15 @@ const testing = std.testing;
 fn load_refusal(scratch: Allocator, source: []const u8) !?[]const u8 {
     var plugin: LuaPlugin = undefined;
     var refused: Diagnostics = .{};
-    plugin.load(testing.allocator, scratch, "plugin.lua", source, "{}", null, &refused) catch |err| switch (err) {
+    plugin.load(
+        testing.allocator,
+        scratch,
+        "plugin.lua",
+        source,
+        "{}",
+        null,
+        &refused,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| return try describe(scratch, refusal, refused),
     };
@@ -496,41 +594,74 @@ fn load_refusal(scratch: Allocator, source: []const u8) !?[]const u8 {
 fn expect_refusal(expected: []const u8, source: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const why = (try load_refusal(arena.allocator(), source)) orelse return error.TestUnexpectedResult;
+    const why = (try load_refusal(
+        arena.allocator(),
+        source,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings(expected, why);
 }
 
 test "lua plugin: io is refused at load with the call and the line" {
-    try expect_refusal("plugin.lua:2: io.open is not available to a plugin: " ++ comptime HINTS.get(.io), "local x = 1\nreturn io.open('f')");
+    try expect_refusal(
+        "plugin.lua:2: io.open is not available to a plugin: " ++ comptime HINTS.get(.io),
+        "local x = 1\nreturn io.open('f')",
+    );
 }
 
 test "lua plugin: os is refused at load with the call and the line" {
-    try expect_refusal("plugin.lua:1: os.getenv is not available to a plugin: " ++ comptime HINTS.get(.os), "return os.getenv('HOME')");
+    try expect_refusal(
+        "plugin.lua:1: os.getenv is not available to a plugin: " ++ comptime HINTS.get(.os),
+        "return os.getenv('HOME')",
+    );
 }
 
 test "lua plugin: require is refused at load with the call and the line" {
-    try expect_refusal("plugin.lua:3: require is not available to a plugin: " ++ comptime HINTS.get(.require), "\n\nlocal m = require('socket')");
+    try expect_refusal(
+        "plugin.lua:3: require is not available to a plugin: " ++ comptime HINTS.get(.require),
+        "\n\nlocal m = require('socket')",
+    );
 }
 
 test "lua plugin: package.loadlib is refused at load with the call and the line" {
-    try expect_refusal("plugin.lua:1: package.loadlib is not available to a plugin: " ++ comptime HINTS.get(.package), "return package.loadlib('x.so', 'f')");
+    try expect_refusal(
+        "plugin.lua:1: package.loadlib is not available to a plugin: " ++ comptime HINTS.get(
+            .package,
+        ),
+        "return package.loadlib('x.so', 'f')",
+    );
 }
 
 test "lua plugin: a removed global passed as a value is refused" {
-    try expect_refusal("plugin.lua:1: io is not available to a plugin: " ++ comptime HINTS.get(.io), "local f = io");
+    try expect_refusal(
+        "plugin.lua:1: io is not available to a plugin: " ++ comptime HINTS.get(.io),
+        "local f = io",
+    );
 }
 
 test "lua plugin: the first refused use names its line" {
-    try expect_refusal("plugin.lua:1: os.exit is not available to a plugin: " ++ comptime HINTS.get(.os), "os.exit(1)\nio.write('x')");
+    try expect_refusal(
+        "plugin.lua:1: os.exit is not available to a plugin: " ++ comptime HINTS.get(.os),
+        "os.exit(1)\nio.write('x')",
+    );
 }
 
 test "lua plugin: a local named io is no refusal" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqual(@as(?[]const u8, null), try load_refusal(arena.allocator(), "local io = {}\nreturn function() return io end"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try load_refusal(arena.allocator(), "local io = {}\nreturn function() return io end"),
+    );
 }
 
-fn invoke_test(arena: Allocator, source: []const u8, config: []const u8, harness: ?Harness, operation: []const u8, input: []const u8) !Outcome {
+fn invoke_test(
+    arena: Allocator,
+    source: []const u8,
+    config: []const u8,
+    harness: ?Harness,
+    operation: []const u8,
+    input: []const u8,
+) !Outcome {
     var plugin: LuaPlugin = undefined;
     try plugin.load(testing.allocator, arena, "plugin.lua", source, config, harness, null);
     defer plugin.deinit();
@@ -540,7 +671,8 @@ fn invoke_test(arena: Allocator, source: []const u8, config: []const u8, harness
 test "lua plugin: the dispatch function gets the operation, the input and the configuration" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const source = "return function(op, input, config) return op .. '|' .. input .. '|' .. config end";
+    const source =
+        "return function(op, input, config) return op .. '|' .. input .. '|' .. config end";
     const outcome = try invoke_test(arena.allocator(), source, "{\"a\":1}", null, "register", "{}");
     try testing.expectEqualStrings("register|{}|{\"a\":1}", outcome.text);
 }
@@ -560,7 +692,10 @@ test "lua plugin: a plugin keeps no state between calls" {
     try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
     _ = try plugin.invoke(arena.allocator(), "register", "{}");
-    try testing.expectEqualStrings("1", (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+    try testing.expectEqualStrings(
+        "1",
+        (try plugin.invoke(arena.allocator(), "register", "{}")).text,
+    );
 }
 
 /// Two calls of one loaded plugin: the second call's text.
@@ -576,7 +711,8 @@ fn second_call(arena: Allocator, source: []const u8) ![]const u8 {
 test "lua plugin: a library table changed in one call is whole in the next" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const source = "return function() local was = tostring(math.pi == 3 or string.upper == nil); math.pi = 3; string.upper = nil; return was end";
+    const source = "return function() local was = tostring(math.pi == 3 or string.upper == nil);" ++
+        " math.pi = 3; string.upper = nil; return was end";
     try testing.expectEqualStrings("false", try second_call(arena.allocator(), source));
 }
 
@@ -591,7 +727,8 @@ test "lua plugin: the script library's fs.zip is not there" {
 test "lua plugin: an upvalue changed in one call starts again in the next" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const source = "local n = 0\nlocal function step() n = n + 1; return n end\nreturn function() return tostring(step()) end";
+    const source = "local n = 0\nlocal function step() n = n + 1; return n end\nreturn " ++
+        "function() return tostring(step()) end";
     try testing.expectEqualStrings("1", try second_call(arena.allocator(), source));
 }
 
@@ -603,13 +740,18 @@ test "lua plugin: the random state starts the same at each call" {
     try plugin.load(testing.allocator, arena.allocator(), "plugin.lua", source, "{}", null, null);
     defer plugin.deinit();
     const first = try plugin.invoke(arena.allocator(), "register", "{}");
-    try testing.expectEqualStrings(first.text, (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+    try testing.expectEqualStrings(
+        first.text,
+        (try plugin.invoke(arena.allocator(), "register", "{}")).text,
+    );
 }
 
 test "lua plugin: a string metatable changed in one call is whole in the next" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const source = "return function() local was = ('a'):upper(); getmetatable('').__index = {}; return was end";
+    const source =
+        "return function() local was = ('a'):upper(); getmetatable('').__index = {}; return was " ++
+        "end";
     try testing.expectEqualStrings("A", try second_call(arena.allocator(), source));
 }
 
@@ -622,13 +764,21 @@ const FakeHarness = struct {
 
     fn harness(fake: *FakeHarness) Harness {
         return .{
-            .catalog = .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } },
+            .catalog = .{
+                .context = fake,
+                .vtable = &.{ .list = list, .start = start, .wait = wait },
+            },
             .gate = .{ .context = fake, .check = check },
             .stop = &fake.stop,
         };
     }
 
-    fn check(context: *anyopaque, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error![]const u8 {
+    fn check(
+        context: *anyopaque,
+        arena: Allocator,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error![]const u8 {
         _ = arena;
         _ = name;
         _ = args_json;
@@ -642,7 +792,13 @@ const FakeHarness = struct {
         return &.{};
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!catalog_module.CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!catalog_module.CallId {
         _ = name;
         _ = args_json;
         _ = structured;
@@ -652,7 +808,11 @@ const FakeHarness = struct {
         return @fromBackingInt(@as(u32, 0));
     }
 
-    fn wait(context: *anyopaque, id: catalog_module.CallId, arena: Allocator) error{OutOfMemory}!catalog_module.Result {
+    fn wait(
+        context: *anyopaque,
+        id: catalog_module.CallId,
+        arena: Allocator,
+    ) error{OutOfMemory}!catalog_module.Result {
         _ = context;
         _ = id;
         _ = arena;
@@ -679,7 +839,14 @@ test "lua plugin: an allowed harness call runs through the catalog" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var fake: FakeHarness = .{ .refuse = false };
-    const outcome = try invoke_test(arena.allocator(), CALLER, "{}", fake.harness(), "tool.read", "{}");
+    const outcome = try invoke_test(
+        arena.allocator(),
+        CALLER,
+        "{}",
+        fake.harness(),
+        "tool.read",
+        "{}",
+    );
     try testing.expectEqualStrings("ran file text", outcome.text);
 }
 
@@ -695,7 +862,14 @@ test "lua plugin: a refused harness call returns the refusal" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var fake: FakeHarness = .{ .refuse = true };
-    const outcome = try invoke_test(arena.allocator(), CALLER, "{}", fake.harness(), "tool.read", "{}");
+    const outcome = try invoke_test(
+        arena.allocator(),
+        CALLER,
+        "{}",
+        fake.harness(),
+        "tool.read",
+        "{}",
+    );
     try testing.expectEqualStrings("refused read a: denied by the policy", outcome.text);
 }
 
@@ -719,6 +893,19 @@ test "lua plugin: the custom-wire example registers its provider" {
 test "lua plugin: the custom-wire example refuses an unknown operation" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const outcome = try invoke_test(arena.allocator(), CUSTOM_WIRE, "{}", null, "provider.custom-wire.response", "{}");
-    try testing.expect(std.mem.find(u8, outcome.text, "unsupported operation provider.custom-wire.response") != null);
+    const outcome = try invoke_test(
+        arena.allocator(),
+        CUSTOM_WIRE,
+        "{}",
+        null,
+        "provider.custom-wire.response",
+        "{}",
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            outcome.text,
+            "unsupported operation provider.custom-wire.response",
+        ) != null,
+    );
 }

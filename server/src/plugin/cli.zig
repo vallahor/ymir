@@ -45,7 +45,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
         count += 1;
     }
     if (count == 0) return usage(err, "no action");
-    const action = std.meta.stringToEnum(Action, positional[0]) orelse return usage(err, "unknown action");
+    const action = std.meta.stringToEnum(
+        Action,
+        positional[0],
+    ) orelse return usage(err, "unknown action");
     const wanted: usize = switch (action) {
         .inspect => 1,
         .install, .trust, .enable, .disable => 2,
@@ -58,7 +61,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     };
     const current = try paths.real_path(arena, io, ".");
     const folders = try paths.native_folders(arena, init.environ_map);
-    const layout = try paths.state_layout(arena, .native, folders, paths.state_override(state_flag, init.environ_map), current);
+    const layout = try paths.state_layout(
+        arena,
+        .native,
+        folders,
+        paths.state_override(state_flag, init.environ_map),
+        current,
+    );
     std.Io.Dir.cwd().createDirPath(io, layout.root) catch {
         try err.print("plugin: the state folder {s} cannot be made\n", .{layout.root});
         return 1;

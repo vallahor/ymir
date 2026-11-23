@@ -110,7 +110,15 @@ fn plugin_less(_: void, a: Batch, b: Batch) bool {
 }
 
 /// Why a publish is refused.
-pub const PublishError = error{ PluginsMax, DescriptorsMax, PluginTwice, ToolNameSpace, ProviderBuiltIn, ProviderTwice, DescriptorTwice };
+pub const PublishError = error{
+    PluginsMax,
+    DescriptorsMax,
+    PluginTwice,
+    ToolNameSpace,
+    ProviderBuiltIn,
+    ProviderTwice,
+    DescriptorTwice,
+};
 pub const Error = PublishError || Allocator.Error;
 
 /// The detail of a refused publish.
@@ -126,16 +134,35 @@ pub const Diagnostics = struct {
 };
 
 /// The refusal line of `err`, in `arena`.
-pub fn describe(arena: Allocator, err: PublishError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+pub fn describe(
+    arena: Allocator,
+    err: PublishError,
+    diagnostics: Diagnostics,
+) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
         error.PluginsMax => arena.print("{d} plugins; at most {d}", .{ d.count, PLUGINS_MAX }),
-        error.DescriptorsMax => arena.print("{d} plugin descriptors; at most {d} for all plugins together", .{ d.count, descriptor_module.DESCRIPTORS_MAX }),
+        error.DescriptorsMax => arena.print(
+            "{d} plugin descriptors; at most {d} for all plugins together",
+            .{ d.count, descriptor_module.DESCRIPTORS_MAX },
+        ),
         error.PluginTwice => arena.print("two packages have the plugin id {s}", .{d.plugin}),
-        error.ToolNameSpace => arena.print("plugin {s}: the tool {s} claims the MCP name space", .{ d.plugin, d.id }),
-        error.ProviderBuiltIn => arena.print("plugin {s}: the provider {s} is built in; set \"override\": true to replace it", .{ d.plugin, d.id }),
-        error.ProviderTwice => arena.print("plugins {s} and {s} both register the provider {s}", .{ d.other, d.plugin, d.id }),
-        error.DescriptorTwice => arena.print("plugin {s} registers the {t} {s} twice", .{ d.plugin, d.kind, d.id }),
+        error.ToolNameSpace => arena.print(
+            "plugin {s}: the tool {s} claims the MCP name space",
+            .{ d.plugin, d.id },
+        ),
+        error.ProviderBuiltIn => arena.print(
+            "plugin {s}: the provider {s} is built in; set \"override\": true to replace it",
+            .{ d.plugin, d.id },
+        ),
+        error.ProviderTwice => arena.print(
+            "plugins {s} and {s} both register the provider {s}",
+            .{ d.other, d.plugin, d.id },
+        ),
+        error.DescriptorTwice => arena.print(
+            "plugin {s} registers the {t} {s} twice",
+            .{ d.plugin, d.kind, d.id },
+        ),
     };
 }
 
@@ -145,7 +172,12 @@ fn refuse(diagnostics: ?*Diagnostics, detail: Diagnostics, err: PublishError) Pu
 }
 
 /// Refuses the first broken rule of the sorted batches.
-fn check_rules(scratch: Allocator, built_in: []const []const u8, sorted: []const Batch, diagnostics: ?*Diagnostics) Error!void {
+fn check_rules(
+    scratch: Allocator,
+    built_in: []const []const u8,
+    sorted: []const Batch,
+    diagnostics: ?*Diagnostics,
+) Error!void {
     for (sorted, 0..) |batch, index| {
         if (index > 0 and std.mem.eql(u8, sorted[index - 1].plugin, batch.plugin)) {
             return refuse(diagnostics, .{ .plugin = batch.plugin }, error.PluginTwice);
@@ -154,25 +186,42 @@ fn check_rules(scratch: Allocator, built_in: []const []const u8, sorted: []const
             if (descriptor == .tool) {
                 const name = try tool_name(scratch, batch.plugin, descriptor.tool.id);
                 mcp_names.plugin_claim(name) catch |err| switch (err) {
-                    error.McpNameSpace => return refuse(diagnostics, .{ .plugin = batch.plugin, .id = name }, error.ToolNameSpace),
+                    error.McpNameSpace => return refuse(
+                        diagnostics,
+                        .{ .plugin = batch.plugin, .id = name },
+                        error.ToolNameSpace,
+                    ),
                 };
             }
             if (descriptor == .provider) {
                 const provider = descriptor.provider;
                 for (built_in) |id| {
                     if (std.mem.eql(u8, id, provider.id) and !provider.override) {
-                        return refuse(diagnostics, .{ .plugin = batch.plugin, .id = id }, error.ProviderBuiltIn);
+                        return refuse(
+                            diagnostics,
+                            .{ .plugin = batch.plugin, .id = id },
+                            error.ProviderBuiltIn,
+                        );
                     }
                 }
                 if (provider_owner(sorted, provider.id, index, at)) |other| {
-                    return refuse(diagnostics, .{ .plugin = batch.plugin, .other = other, .id = provider.id }, error.ProviderTwice);
+                    return refuse(
+                        diagnostics,
+                        .{ .plugin = batch.plugin, .other = other, .id = provider.id },
+                        error.ProviderTwice,
+                    );
                 }
                 continue;
             }
             for (batch.descriptors[0..at]) |earlier| {
-                if (@as(descriptor_module.Kind, earlier) != @as(descriptor_module.Kind, descriptor)) continue;
+                if (@as(descriptor_module.Kind, earlier) != @as(descriptor_module.Kind, descriptor))
+                    continue;
                 if (std.mem.eql(u8, earlier.id(), descriptor.id())) {
-                    return refuse(diagnostics, .{ .plugin = batch.plugin, .id = descriptor.id(), .kind = descriptor }, error.DescriptorTwice);
+                    return refuse(
+                        diagnostics,
+                        .{ .plugin = batch.plugin, .id = descriptor.id(), .kind = descriptor },
+                        error.DescriptorTwice,
+                    );
                 }
             }
         }
@@ -180,18 +229,28 @@ fn check_rules(scratch: Allocator, built_in: []const []const u8, sorted: []const
 }
 
 /// The plugin of an earlier provider descriptor with the same id, or null.
-fn provider_owner(sorted: []const Batch, id: []const u8, batch_index: usize, at: usize) ?[]const u8 {
+fn provider_owner(
+    sorted: []const Batch,
+    id: []const u8,
+    batch_index: usize,
+    at: usize,
+) ?[]const u8 {
     for (sorted[0 .. batch_index + 1], 0..) |batch, index| {
         const end = if (index == batch_index) at else batch.descriptors.len;
         for (batch.descriptors[0..end]) |descriptor| {
-            if (descriptor == .provider and std.mem.eql(u8, descriptor.provider.id, id)) return batch.plugin;
+            if (descriptor == .provider and std.mem.eql(u8, descriptor.provider.id, id))
+                return batch.plugin;
         }
     }
     return null;
 }
 
 /// `plugin__<plugin>__<tool>` in `arena`.
-pub fn tool_name(arena: Allocator, plugin: []const u8, tool: []const u8) Allocator.Error![]const u8 {
+pub fn tool_name(
+    arena: Allocator,
+    plugin: []const u8,
+    tool: []const u8,
+) Allocator.Error![]const u8 {
     return arena.print(TOOL_PREFIX ++ "{s}" ++ SEPARATOR ++ "{s}", .{ plugin, tool });
 }
 
@@ -232,16 +291,29 @@ fn copy(arena: Allocator, descriptor: Descriptor) Allocator.Error!Descriptor {
                 .key_env = try arena.dupe(u8, service.key_env),
             } else null,
         } },
-        .context => |context| return .{ .context = .{ .id = try arena.dupe(u8, context.id), .hook = context.hook } },
-        .command => |command| return .{ .command = .{ .id = try arena.dupe(u8, command.id), .description = try arena.dupe(u8, command.description) } },
-        .limit => |limit| return .{ .limit = .{ .id = try arena.dupe(u8, limit.id), .description = try arena.dupe(u8, limit.description) } },
+        .context => |context| return .{ .context = .{ .id = try arena.dupe(
+            u8,
+            context.id,
+        ), .hook = context.hook } },
+        .command => |command| return .{ .command = .{ .id = try arena.dupe(
+            u8,
+            command.id,
+        ), .description = try arena.dupe(u8, command.description) } },
+        .limit => |limit| return .{ .limit = .{ .id = try arena.dupe(
+            u8,
+            limit.id,
+        ), .description = try arena.dupe(u8, limit.description) } },
     }
 }
 
 const testing = std.testing;
 
-const TOOL: Descriptor = .{ .tool = .{ .id = "echo", .description = "Echo", .input_schema = "{}" } };
-const WIRE: Descriptor = .{ .provider = .{ .id = "custom-wire", .wire = .custom, .base = "http://x" } };
+const TOOL: Descriptor = .{
+    .tool = .{ .id = "echo", .description = "Echo", .input_schema = "{}" },
+};
+const WIRE: Descriptor = .{
+    .provider = .{ .id = "custom-wire", .wire = .custom, .base = "http://x" },
+};
 
 fn publish_test(registry: *Registry, batches: []const Batch) !bool {
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -256,40 +328,69 @@ fn publish_test(registry: *Registry, batches: []const Batch) !bool {
 test "plugin registry: a valid batch publishes" {
     var registry: Registry = .init(testing.allocator, &.{"anthropic"});
     defer registry.deinit();
-    try testing.expect(try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{ TOOL, WIRE } }}));
+    try testing.expect(
+        try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{ TOOL, WIRE } }}),
+    );
 }
 
 test "plugin registry: two plugins cannot win the same provider id" {
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try testing.expect(!try publish_test(&registry, &.{ .{ .plugin = "a", .descriptors = &.{WIRE} }, .{ .plugin = "b", .descriptors = &.{WIRE} } }));
+    try testing.expect(!try publish_test(
+        &registry,
+        &.{
+            .{ .plugin = "a", .descriptors = &.{WIRE} },
+            .{ .plugin = "b", .descriptors = &.{WIRE} },
+        },
+    ));
 }
 
 test "plugin registry: a built-in provider is replaced only by explicit override" {
     var registry: Registry = .init(testing.allocator, &.{"anthropic"});
     defer registry.deinit();
-    const silent: Descriptor = .{ .provider = .{ .id = "anthropic", .wire = .anthropic, .base = "http://x" } };
-    try testing.expect(!try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{silent} }}));
+    const silent: Descriptor = .{
+        .provider = .{ .id = "anthropic", .wire = .anthropic, .base = "http://x" },
+    };
+    try testing.expect(
+        !try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{silent} }}),
+    );
 }
 
 test "plugin registry: an explicit override replaces a built-in provider" {
     var registry: Registry = .init(testing.allocator, &.{"anthropic"});
     defer registry.deinit();
-    const explicit: Descriptor = .{ .provider = .{ .id = "anthropic", .wire = .anthropic, .base = "http://x", .override = true } };
-    try testing.expect(try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{explicit} }}));
+    const explicit: Descriptor = .{
+        .provider = .{
+            .id = "anthropic",
+            .wire = .anthropic,
+            .base = "http://x",
+            .override = true,
+        },
+    };
+    try testing.expect(
+        try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{explicit} }}),
+    );
 }
 
 test "plugin registry: a plugin cannot register one tool id twice" {
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try testing.expect(!try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{ TOOL, TOOL } }}));
+    try testing.expect(
+        !try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{ TOOL, TOOL } }}),
+    );
 }
 
 test "plugin registry: a failed reload keeps the old set" {
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     _ = try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{TOOL} }});
-    _ = try publish_test(&registry, &.{ .{ .plugin = "a", .descriptors = &.{WIRE} }, .{ .plugin = "b", .descriptors = &.{WIRE} } });
+    _ = try publish_test(
+        &registry,
+        &.{
+            .{ .plugin = "a", .descriptors = &.{WIRE} },
+            .{ .plugin = "b", .descriptors = &.{WIRE} },
+        },
+    );
     try testing.expect(registry.find_tool("plugin__a__echo") != null);
 }
 
@@ -297,28 +398,46 @@ test "plugin registry: a failed reload publishes nothing" {
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     _ = try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{TOOL} }});
-    _ = try publish_test(&registry, &.{ .{ .plugin = "a", .descriptors = &.{WIRE} }, .{ .plugin = "b", .descriptors = &.{WIRE} } });
+    _ = try publish_test(
+        &registry,
+        &.{
+            .{ .plugin = "a", .descriptors = &.{WIRE} },
+            .{ .plugin = "b", .descriptors = &.{WIRE} },
+        },
+    );
     try testing.expectEqual(@as(u32, 1), registry.generation);
 }
 
 test "plugin registry: two packages with one plugin id are refused" {
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try testing.expect(!try publish_test(&registry, &.{ .{ .plugin = "a", .descriptors = &.{} }, .{ .plugin = "a", .descriptors = &.{} } }));
+    try testing.expect(!try publish_test(
+        &registry,
+        &.{ .{ .plugin = "a", .descriptors = &.{} }, .{ .plugin = "a", .descriptors = &.{} } },
+    ));
 }
 
 test "plugin registry: context hooks run in plugin id order" {
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     const hook: Descriptor = .{ .context = .{ .id = "note", .hook = .before_request } };
-    _ = try publish_test(&registry, &.{ .{ .plugin = "zeta", .descriptors = &.{hook} }, .{ .plugin = "alpha", .descriptors = &.{hook} } });
+    _ = try publish_test(
+        &registry,
+        &.{
+            .{ .plugin = "zeta", .descriptors = &.{hook} },
+            .{ .plugin = "alpha", .descriptors = &.{hook} },
+        },
+    );
     try testing.expectEqualStrings("alpha", registry.entries[0].plugin);
 }
 
 /// `count` tool descriptors with the ids t0, t1, ...
 fn tools_test(arena: Allocator, count: usize) ![]const Descriptor {
     const out = try arena.alloc(Descriptor, count);
-    for (out, 0..) |*slot, index| slot.* = .{ .tool = .{ .id = try arena.print("t{d}", .{index}), .description = "", .input_schema = "{}" } };
+    for (out, 0..) |*slot, index| slot.* = .{ .tool = .{ .id = try arena.print(
+        "t{d}",
+        .{index},
+    ), .description = "", .input_schema = "{}" } };
     return out;
 }
 
@@ -328,7 +447,10 @@ test "plugin registry: descriptors limit: 256 descriptors of all plugins togethe
     var registry: Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
     const half = try tools_test(arena_state.allocator(), descriptor_module.DESCRIPTORS_MAX / 2);
-    try testing.expect(try publish_test(&registry, &.{ .{ .plugin = "a", .descriptors = half }, .{ .plugin = "b", .descriptors = half } }));
+    try testing.expect(try publish_test(
+        &registry,
+        &.{ .{ .plugin = "a", .descriptors = half }, .{ .plugin = "b", .descriptors = half } },
+    ));
 }
 
 test "plugin registry: descriptors limit: 257 descriptors of all plugins together are refused" {
@@ -340,9 +462,16 @@ test "plugin registry: descriptors limit: 257 descriptors of all plugins togethe
     const half = try tools_test(arena, descriptor_module.DESCRIPTORS_MAX / 2);
     const more = try tools_test(arena, descriptor_module.DESCRIPTORS_MAX / 2 + 1);
     var diagnostics: Diagnostics = .{};
-    const result = registry.publish(arena, &.{ .{ .plugin = "a", .descriptors = half }, .{ .plugin = "b", .descriptors = more } }, &diagnostics);
+    const result = registry.publish(
+        arena,
+        &.{ .{ .plugin = "a", .descriptors = half }, .{ .plugin = "b", .descriptors = more } },
+        &diagnostics,
+    );
     try testing.expectError(error.DescriptorsMax, result);
-    try testing.expectEqualStrings("257 plugin descriptors; at most 256 for all plugins together", try describe(arena, error.DescriptorsMax, diagnostics));
+    try testing.expectEqualStrings(
+        "257 plugin descriptors; at most 256 for all plugins together",
+        try describe(arena, error.DescriptorsMax, diagnostics),
+    );
 }
 
 test "plugin registry: a tool name splits back into its plugin and tool" {

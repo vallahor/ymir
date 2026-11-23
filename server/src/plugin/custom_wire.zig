@@ -45,7 +45,8 @@ pub const StreamError = error{
 
 /// The detail of a stream failure.
 pub const Diagnostics = struct {
-    /// The plugin's error text (`CallbackFailed`) or the reason an event is invalid (`EventInvalid`).
+    /// The plugin's error text (`CallbackFailed`) or the reason an event is invalid
+    /// (`EventInvalid`).
     message: []const u8 = "",
 };
 
@@ -155,27 +156,53 @@ fn write_normalized(w: *std.Io.Writer, normalized: Normalized) std.Io.Writer.Err
 /// `provider.<id>.request` with `input`; texts live in `arena`. The url must be http or
 /// https; a header name must be nonempty, with no CR, LF or colon, and a value has no CR or
 /// LF. Input and output are each at most 1 MiB.
-pub fn request(arena: Allocator, plugin: Plugin, provider_id: []const u8, input: RequestInput) Allocator.Error!RequestOutcome {
+pub fn request(
+    arena: Allocator,
+    plugin: Plugin,
+    provider_id: []const u8,
+    input: RequestInput,
+) Allocator.Error!RequestOutcome {
     const operation = try arena.print("provider.{s}.request", .{provider_id});
     const outcome = try plugin.invoke(arena, operation, try input_json(arena, input));
     if (outcome.is_error) return .{ .failed = outcome.text };
-    if (outcome.text.len > Plugin.PAYLOAD_BYTES_MAX) return .{ .failed = "the request callback output is over 1 MiB" };
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err| switch (err) {
+    if (outcome.text.len > Plugin.PAYLOAD_BYTES_MAX)
+        return .{ .failed = "the request callback output is over 1 MiB" };
+    const root = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        outcome.text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failed = "the request callback returned no JSON" },
     };
     if (root != .object) return .{ .failed = "the request callback returned no object" };
     const url = string_member(root, "url") orelse return .{ .failed = "the request has no url" };
-    if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://")) return .{ .failed = "the request url is not http or https" };
-    const body = string_member(root, "body") orelse return .{ .failed = "the request body is not a string" };
-    const headers_value = root.object.get("headers") orelse return .{ .failed = "the request has no headers" };
-    if (headers_value != .array or headers_value.array.items.len > HEADERS_MAX) return .{ .failed = "the request headers are not an array of at most 64" };
+    if (!std.mem.startsWith(u8, url, "http://") and !std.mem.startsWith(u8, url, "https://"))
+        return .{ .failed = "the request url is not http or https" };
+    const body = string_member(
+        root,
+        "body",
+    ) orelse return .{ .failed = "the request body is not a string" };
+    const headers_value = root.object.get(
+        "headers",
+    ) orelse return .{ .failed = "the request has no headers" };
+    if (headers_value != .array or headers_value.array.items.len > HEADERS_MAX)
+        return .{ .failed = "the request headers are not an array of at most 64" };
     const headers = try arena.alloc(Header, headers_value.array.items.len);
     for (headers_value.array.items, headers) |item, *header| {
-        const name = string_member(item, "name") orelse return .{ .failed = "a header has no name" };
-        const value = string_member(item, "value") orelse return .{ .failed = "a header has no value" };
-        if (name.len == 0 or std.mem.findAny(u8, name, "\r\n:") != null) return .{ .failed = "a header name is empty or holds CR, LF or a colon" };
-        if (std.mem.findAny(u8, value, "\r\n") != null) return .{ .failed = "a header value holds CR or LF" };
+        const name = string_member(
+            item,
+            "name",
+        ) orelse return .{ .failed = "a header has no name" };
+        const value = string_member(
+            item,
+            "value",
+        ) orelse return .{ .failed = "a header has no value" };
+        if (name.len == 0 or std.mem.findAny(u8, name, "\r\n:") != null)
+            return .{ .failed = "a header name is empty or holds CR, LF or a colon" };
+        if (std.mem.findAny(u8, value, "\r\n") != null)
+            return .{ .failed = "a header value holds CR or LF" };
         header.* = .{ .name = name, .value = value };
     }
     return .{ .request = .{ .url = url, .headers = headers, .body = body } };
@@ -198,10 +225,22 @@ pub const Stream = struct {
     state: std.ArrayList(u8) = .empty,
     stopped: bool = false,
 
-    pub fn init(gpa: Allocator, plugin: Plugin, provider_id: []const u8, framing: Framer.Framing, offered: []const []const u8) Allocator.Error!Stream {
+    pub fn init(
+        gpa: Allocator,
+        plugin: Plugin,
+        provider_id: []const u8,
+        framing: Framer.Framing,
+        offered: []const []const u8,
+    ) Allocator.Error!Stream {
         const operation = try gpa.print("provider.{s}.stream", .{provider_id});
         errdefer gpa.free(operation);
-        var stream: Stream = .{ .gpa = gpa, .plugin = plugin, .operation = operation, .offered = offered, .framer = .init(framing) };
+        var stream: Stream = .{
+            .gpa = gpa,
+            .plugin = plugin,
+            .operation = operation,
+            .offered = offered,
+            .framer = .init(framing),
+        };
         try stream.state.appendSlice(gpa, "null");
         return stream;
     }
@@ -216,26 +255,46 @@ pub const Stream = struct {
     /// Bytes from the transport: the complete frames go to the plugin, its events are
     /// appended to `events` (texts in `arena`). A failure is the stream's end; `diagnostics`
     /// gets its detail.
-    pub fn push(stream: *Stream, arena: Allocator, bytes: []const u8, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
+    pub fn push(
+        stream: *Stream,
+        arena: Allocator,
+        bytes: []const u8,
+        events: *std.ArrayList(Event),
+        diagnostics: ?*Diagnostics,
+    ) (StreamError || Allocator.Error)!void {
         try stream.framer.push(stream.gpa, bytes);
         return stream.drain(arena, false, events, diagnostics);
     }
 
     /// The end of the transport: the last frames go with `final: true`, and the stream must
     /// have ended with a stop or an error event.
-    pub fn finish(stream: *Stream, arena: Allocator, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
+    pub fn finish(
+        stream: *Stream,
+        arena: Allocator,
+        events: *std.ArrayList(Event),
+        diagnostics: ?*Diagnostics,
+    ) (StreamError || Allocator.Error)!void {
         stream.framer.end();
         try stream.drain(arena, true, events, diagnostics);
         if (!stream.stopped) return error.TerminalMissing;
     }
 
-    fn drain(stream: *Stream, arena: Allocator, final: bool, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
+    fn drain(
+        stream: *Stream,
+        arena: Allocator,
+        final: bool,
+        events: *std.ArrayList(Event),
+        diagnostics: ?*Diagnostics,
+    ) (StreamError || Allocator.Error)!void {
         assert(stream.state.items.len > 0);
         assert(stream.state.items.len <= STATE_BYTES_MAX);
         var input: std.Io.Writer.Allocating = .init(arena);
         const w = &input.writer;
         var frames: u32 = 0;
-        w.print("{{\"version\":1,\"state\":{s},\"frames\":[", .{stream.state.items}) catch return error.OutOfMemory;
+        w.print(
+            "{{\"version\":1,\"state\":{s},\"frames\":[",
+            .{stream.state.items},
+        ) catch return error.OutOfMemory;
         // Each frame uses buffered input, or consumes the one pending frame at end of input.
         while (try stream.framer.next(stream.gpa)) |frame| {
             if (frames == FRAMES_PER_CALL_MAX) {
@@ -244,7 +303,10 @@ pub const Stream = struct {
                 try stream.call(arena, input.written(), events, diagnostics);
                 input = .init(arena);
                 frames = 0;
-                input.writer.print("{{\"version\":1,\"state\":{s},\"frames\":[", .{stream.state.items}) catch return error.OutOfMemory;
+                input.writer.print(
+                    "{{\"version\":1,\"state\":{s},\"frames\":[",
+                    .{stream.state.items},
+                ) catch return error.OutOfMemory;
             }
             if (frames > 0) input.writer.writeByte(',') catch return error.OutOfMemory;
             codec.write_string(&input.writer, frame) catch return error.OutOfMemory;
@@ -252,24 +314,43 @@ pub const Stream = struct {
         }
         assert(frames <= FRAMES_PER_CALL_MAX);
         if (frames == 0 and !final) return;
-        input.writer.print("],\"final\":{s}}}", .{if (final) "true" else "false"}) catch return error.OutOfMemory;
+        input.writer.print("],\"final\":{s}}}", .{if (final)
+            "true"
+        else
+            "false"}) catch return error.OutOfMemory;
         return stream.call(arena, input.written(), events, diagnostics);
     }
 
     /// One stream call: the new state and the events.
-    fn call(stream: *Stream, arena: Allocator, input: []const u8, events: *std.ArrayList(Event), diagnostics: ?*Diagnostics) (StreamError || Allocator.Error)!void {
+    fn call(
+        stream: *Stream,
+        arena: Allocator,
+        input: []const u8,
+        events: *std.ArrayList(Event),
+        diagnostics: ?*Diagnostics,
+    ) (StreamError || Allocator.Error)!void {
         const outcome = try stream.plugin.invoke(arena, stream.operation, input);
         if (outcome.is_error) return refuse(diagnostics, outcome.text, error.CallbackFailed);
-        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err| switch (err) {
+        const root = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            outcome.text,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.NoJson,
         };
         if (root != .object) return error.NoObject;
         const state = root.object.get("state") orelse return error.NoState;
-        const state_text = std.json.Stringify.valueAlloc(arena, state, .{}) catch return error.OutOfMemory;
+        const state_text = std.json.Stringify.valueAlloc(
+            arena,
+            state,
+            .{},
+        ) catch return error.OutOfMemory;
         if (state_text.len > STATE_BYTES_MAX) return error.StateTooLarge;
         const list = root.object.get("events") orelse return error.NoEvents;
-        if (list != .array or list.array.items.len > EVENTS_PER_CALL_MAX) return error.EventsInvalid;
+        if (list != .array or list.array.items.len > EVENTS_PER_CALL_MAX)
+            return error.EventsInvalid;
         const initial_count = events.items.len;
         try events.ensureUnusedCapacity(arena, list.array.items.len);
         for (list.array.items) |item| {
@@ -294,12 +375,18 @@ pub const Stream = struct {
     const Decoded = union(enum) { event: Event, failed: []const u8 };
 
     fn event_of(stream: *Stream, arena: Allocator, item: std.json.Value) Allocator.Error!Decoded {
-        const type_text = string_member(item, "type") orelse return .{ .failed = "an event has no type" };
+        const type_text = string_member(
+            item,
+            "type",
+        ) orelse return .{ .failed = "an event has no type" };
         const kind = std.meta.stringToEnum(EventType, type_text) orelse
             return .{ .failed = try arena.print("the event type {s} is unknown", .{type_text}) };
         switch (kind) {
             .text, .thinking, .signature, .@"error" => {
-                const delta = string_member(item, "delta") orelse return .{ .failed = "a text event has no delta" };
+                const delta = string_member(
+                    item,
+                    "delta",
+                ) orelse return .{ .failed = "a text event has no delta" };
                 return .{ .event = switch (kind) {
                     .text => .{ .text_delta = delta },
                     .thinking => .{ .thinking_delta = delta },
@@ -314,27 +401,52 @@ pub const Stream = struct {
             .usage => {
                 const usage = if (item == .object) item.object.get("usage") else null;
                 const counts = usage orelse return .{ .failed = "a usage event has no usage" };
-                const input = count_member(counts, "input") orelse return .{ .failed = "usage input is not a nonnegative integer" };
-                const output = count_member(counts, "output") orelse return .{ .failed = "usage output is not a nonnegative integer" };
+                const input = count_member(
+                    counts,
+                    "input",
+                ) orelse return .{ .failed = "usage input is not a nonnegative integer" };
+                const output = count_member(
+                    counts,
+                    "output",
+                ) orelse return .{ .failed = "usage output is not a nonnegative integer" };
                 return .{ .event = .{ .usage = .{ .input = input, .output = output } } };
             },
             .tool_start => {
-                const index = index_member(item) orelse return .{ .failed = "a tool event has no index" };
-                const id = string_member(item, "id") orelse return .{ .failed = "a tool start has no id" };
-                const name = string_member(item, "name") orelse return .{ .failed = "a tool start has no name" };
+                const index = index_member(
+                    item,
+                ) orelse return .{ .failed = "a tool event has no index" };
+                const id = string_member(
+                    item,
+                    "id",
+                ) orelse return .{ .failed = "a tool start has no id" };
+                const name = string_member(
+                    item,
+                    "name",
+                ) orelse return .{ .failed = "a tool start has no name" };
                 if (!is_offered(stream.offered, name)) {
                     return .{ .failed = try arena.print("the tool {s} was not offered", .{name}) };
                 }
                 return .{ .event = .{ .tool_start = .{ .index = index, .id = id, .name = name } } };
             },
             .tool_args => {
-                const index = index_member(item) orelse return .{ .failed = "a tool event has no index" };
-                const delta = string_member(item, "delta") orelse return .{ .failed = "tool arguments have no delta" };
+                const index = index_member(
+                    item,
+                ) orelse return .{ .failed = "a tool event has no index" };
+                const delta = string_member(
+                    item,
+                    "delta",
+                ) orelse return .{ .failed = "tool arguments have no delta" };
                 return .{ .event = .{ .tool_args_delta = .{ .index = index, .text = delta } } };
             },
             .stop => {
-                const delta = string_member(item, "delta") orelse return .{ .failed = "a stop has no delta" };
-                const reason = std.meta.stringToEnum(StopDelta, delta) orelse return .{ .failed = "a stop is not stop, toolUse or length" };
+                const delta = string_member(
+                    item,
+                    "delta",
+                ) orelse return .{ .failed = "a stop has no delta" };
+                const reason = std.meta.stringToEnum(
+                    StopDelta,
+                    delta,
+                ) orelse return .{ .failed = "a stop is not stop, toolUse or length" };
                 stream.stopped = true;
                 return .{ .event = .{ .stop = switch (reason) {
                     .stop => .end_turn,

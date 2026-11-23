@@ -31,8 +31,15 @@ pub fn open_store(path: [:0]const u8, refusal: *store.Refusal) OpenError!sqlite.
 
 /// The policy of plugin `id` for `root`; the default (no consent) when there is no row or the
 /// row does not decode.
-pub fn read(arena: Allocator, db: sqlite.Db, root: []const u8, id: []const u8) (sqlite.Error || Allocator.Error)!Policy {
-    var statement = try db.prepare("SELECT policy FROM plugin_policy WHERE project_root = ?1 AND plugin_id = ?2");
+pub fn read(
+    arena: Allocator,
+    db: sqlite.Db,
+    root: []const u8,
+    id: []const u8,
+) (sqlite.Error || Allocator.Error)!Policy {
+    var statement = try db.prepare(
+        "SELECT policy FROM plugin_policy WHERE project_root = ?1 AND plugin_id = ?2",
+    );
     defer statement.finalize();
     try statement.bind_text(1, root);
     try statement.bind_text(2, id);
@@ -41,10 +48,21 @@ pub fn read(arena: Allocator, db: sqlite.Db, root: []const u8, id: []const u8) (
 }
 
 /// Writes the policy of plugin `id` for `root`, in place of the old one.
-pub fn write(scratch: Allocator, db: sqlite.Db, root: []const u8, id: []const u8, policy: Policy) (sqlite.Error || Allocator.Error)!void {
-    const text = try scratch.print("{{\"trusted\":\"{s}\",\"enabled\":{},\"config\":{s}}}", .{ policy.trusted, policy.enabled, policy.config });
-    var statement = try db.prepare("INSERT INTO plugin_policy (project_root, plugin_id, policy) VALUES (?1, ?2, ?3) " ++
-        "ON CONFLICT (project_root, plugin_id) DO UPDATE SET policy = excluded.policy");
+pub fn write(
+    scratch: Allocator,
+    db: sqlite.Db,
+    root: []const u8,
+    id: []const u8,
+    policy: Policy,
+) (sqlite.Error || Allocator.Error)!void {
+    const text = try scratch.print(
+        "{{\"trusted\":\"{s}\",\"enabled\":{},\"config\":{s}}}",
+        .{ policy.trusted, policy.enabled, policy.config },
+    );
+    var statement =
+        try db.prepare("INSERT INTO plugin_policy (project_root, plugin_id, policy) VALUES (?1, " ++
+            "?2, ?3) " ++
+            "ON CONFLICT (project_root, plugin_id) DO UPDATE SET policy = excluded.policy");
     defer statement.finalize();
     try statement.bind_text(1, root);
     try statement.bind_text(2, id);
@@ -55,7 +73,12 @@ pub fn write(scratch: Allocator, db: sqlite.Db, root: []const u8, id: []const u8
 /// True when `text` is one JSON object of at most `CONFIG_BYTES_MAX` bytes.
 pub fn valid_config(scratch: Allocator, text: []const u8) Allocator.Error!bool {
     if (text.len > CONFIG_BYTES_MAX) return false;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        scratch,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -63,7 +86,12 @@ pub fn valid_config(scratch: Allocator, text: []const u8) Allocator.Error!bool {
 }
 
 fn decode(arena: Allocator, text: []const u8) Allocator.Error!Policy {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{},
     };
@@ -94,7 +122,13 @@ test "plugin consent: a written policy reads back; another root has none" {
     var refusal: store.Refusal = .{};
     var db = try open_store(path, &refusal);
     defer db.close();
-    try write(arena, db, "/p", "demo", .{ .trusted = "ab", .enabled = true, .config = "{\"k\":1}" });
+    try write(
+        arena,
+        db,
+        "/p",
+        "demo",
+        .{ .trusted = "ab", .enabled = true, .config = "{\"k\":1}" },
+    );
     const policy = try read(arena, db, "/p", "demo");
     try testing.expectEqualStrings("ab", policy.trusted);
     try testing.expect(policy.enabled);
@@ -105,7 +139,10 @@ test "plugin consent: a written policy reads back; another root has none" {
 test "plugin consent: a row that does not decode grants nothing" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const policy = try decode(arena_state.allocator(), "{\"trusted\":\"ab\",\"enabled\":\"yes\",\"config\":{}}");
+    const policy = try decode(
+        arena_state.allocator(),
+        "{\"trusted\":\"ab\",\"enabled\":\"yes\",\"config\":{}}",
+    );
     try testing.expect(!policy.enabled);
     try testing.expectEqualStrings("", policy.trusted);
 }
