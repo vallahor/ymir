@@ -698,7 +698,7 @@ fn cancel_workers(state: *Run, client: *Client, arena: Allocator) !void {
 /// True when the host closed the link.
 fn end_session(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}!bool {
     if (client.call(arena, .@"session/stats", .{ .session = state.session })) |stats| {
-        state.stats_cost = stats.cost;
+        if (stats.cost) |cost| state.stats_cost = cost;
         state.stats_tokens = stats.tokens;
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

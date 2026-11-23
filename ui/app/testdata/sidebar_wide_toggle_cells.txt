@@ -21,9 +21,6 @@ scissor_start 2,7 116x1
 scissor_start 2,7 1x1
 text 2,7 1x1 role=ui color=muted "&" icon=paperclip
 scissor_end 0,0 0x0
-scissor_start 4,7 12x1
-text 5,7 10x1 role=small color=muted "no model ▾"
-scissor_end 0,0 0x0
 scissor_start 104,7 10x1
 text 105,7 8x1 role=small color=muted "Access ▾"
 scissor_end 0,0 0x0

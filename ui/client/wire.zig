@@ -376,7 +376,9 @@ pub const PolicyLogResult = struct {
 
 pub const SessionStats = struct {
     tokens: i64 = 0,
-    cost: f64 = 0,
+    cost: ?f64 = null,
+    /// The runner omits accounting when the agent cannot give it.
+    cost_accounting: ?struct { unknown: i64 } = null,
     /// Null: not measured, which differs from 0.
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
@@ -764,7 +766,7 @@ pub const StatusUpdatedData = struct {
 pub const StatsUpdatedData = struct {
     context_tokens: ?i64 = null,
     context_window: i64 = 0,
-    cost: f64 = 0,
+    cost: ?f64 = null,
 };
 
 pub const SettingsUpdatedData = struct {
