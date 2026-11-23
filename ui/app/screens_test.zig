@@ -1587,6 +1587,92 @@ test "app right pane: refresh requests the open session diff once" {
     try testing.expect(ctx.find_tag("diff_list") != null);
 }
 
+fn expect_toast_record(
+    screen: anytype,
+    density: f32,
+    close_tag: []const u8,
+    page_tag: []const u8,
+    message: []const u8,
+) !void {
+    const theme = ymui.themes.theme(.catppuccin_mocha);
+    const ctx = try Context.create(gpa, .{ .theme = theme, .reduce_motion = true });
+    defer ctx.destroy(gpa);
+    const logical: Metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    var t: Testing = .init(gpa, logical.with_density(density));
+    defer t.deinit();
+    _ = try t.settle(ctx, screen);
+    const frame = try ymui.renderer.run_frame(ctx, &t, screen);
+    const page = try box_of(ctx, page_tag);
+    const card = try box_of(ctx, "toast");
+    const close = try box_of(ctx, close_tag);
+    const expected: ymui.metrics.Rect = .{ .x = 1004, .y = 848, .width = 380, .height = 36 };
+    try testing.expectEqual(expected, card);
+    try testing.expectApproxEqAbs(card.x + card.width - 32, close.x, 0.02);
+    try testing.expectEqual(card.y, close.y);
+    try testing.expectEqual(20, close.width);
+    try testing.expectEqual(card.height, close.height);
+
+    var found_message = false;
+    var found_icon = false;
+    var found_fill = false;
+    var found_border = false;
+    for (frame.commands) |item| {
+        if (!card.contains(item.box.center())) continue;
+        switch (item.kind) {
+            .rectangle => |rect| if (std.meta.eql(item.box, card)) {
+                try testing.expectEqual(theme.colors.get(.surface), rect.color);
+                try testing.expectEqual(8, rect.radius);
+                found_fill = true;
+            },
+            .border => |border| if (std.meta.eql(item.box, card)) {
+                try testing.expectEqual(theme.colors.get(.focus), border.color);
+                found_border = true;
+            },
+            .text => |label| {
+                const value = frame.bytes(label.text);
+                if (std.mem.eql(u8, value, message)) {
+                    try testing.expectEqual(card.x + 12, item.box.x);
+                    try testing.expectEqual(card.center().y, item.box.center().y);
+                    try testing.expectEqual(theme.colors.get(.text), label.color);
+                    found_message = true;
+                } else if (close.contains(item.box.center())) {
+                    try testing.expectEqualStrings("×", value);
+                    try testing.expectEqual(close.center(), item.box.center());
+                    try testing.expectEqual(16, item.box.width);
+                    try testing.expectEqual(16, item.box.height);
+                    try testing.expectEqual(theme.colors.get(.faint), label.color);
+                    found_icon = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(found_message and found_icon and found_fill and found_border);
+    // The inset is not a button. The top of the button, outside the painted ×, is.
+    try t.click(.{ .x = close.x - 2, .y = close.y + 2 });
+    _ = try t.settle(ctx, screen);
+    try testing.expect(ctx.find_tag(close_tag) != null);
+    try t.click(.{ .x = close.x + 1, .y = close.y + 2 });
+    _ = try t.settle(ctx, screen);
+    try testing.expect(ctx.find_tag("toast") == null);
+    try testing.expectEqual(page, try box_of(ctx, page_tag));
+}
+
+test "app toasts: the card keeps text and the dismiss target inside both pixel screens" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var app: App = undefined;
+        try fixed_app(&app);
+        defer app.deinit();
+        app.toasts.observe_disk(15 << 30);
+        const note = "Only 15.0 GB left on the disk";
+        try expect_toast_record(&app, density, "toast_x", "center_card", note);
+        try testing.expectEqual(0, app.toasts.count);
+        var gallery: ymui.gallery.Gallery = .{};
+        try expect_toast_record(&gallery, density, "toast_close", "save", "Saved");
+        try testing.expectEqualSlices(ymui.gallery.Action, &.{.toast_close}, gallery.log());
+    }
+}
+
 test "app toasts: a repeat extends only the last matching failure" {
     var app: App = undefined;
     try fixed_app(&app);

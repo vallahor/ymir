@@ -157,10 +157,10 @@ text 1361,202 24x16 role=mono color=success "+12"
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
 scissor_end 0,0 0x0
-rectangle 1004,848 380x36 z=5 color=surface radius=round tag=toast
-scissor_start 1016,858 172.00803x16 z=5
+rectangle 1004,848 380x36 z=5 color=surface radius=card tag=toast
+scissor_start 1016,858 176.00684x16 z=5
 text 1016,858 232x16 z=5 role=ui color=text "Only 15.0 GB left on the disk"
 scissor_end 0,0 0x0
-text 1202.008,858 136x16 z=5 role=ui color=text "See what takes it"
-text 1354.008,858 16x16 z=5 role=ui color=muted "×" icon=close
-border 1004,848 380x36 color=focus kind=thin radius=round width=1,1,1,1 tag=toast
+text 1204.0068,858 136x16 z=5 role=ui color=accent "See what takes it"
+text 1354.0068,858 16x16 z=5 role=ui color=faint "×" icon=close
+border 1004,848 380x36 color=focus kind=thin radius=card width=1,1,1,1 tag=toast
