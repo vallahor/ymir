@@ -2,6 +2,7 @@
 const std = @import("std");
 const client_file = @import("ymir_client");
 const status_file = @import("ymir_app").status;
+const ProviderUsage = @import("ymir_app").ProviderUsage;
 const event = @import("ymui").event;
 const wire = client_file.wire;
 const Client = client_file.Client;
@@ -174,6 +175,8 @@ fn open(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void
         app.set_notice("");
         app.status.clear();
     }
+    app.status.usage.enabled = client.serves(client_file.provider_usage.METHOD);
+    app.status.usage.source_changed();
     if (client.serves(.@"session/read")) {
         const read = try client.call(arena, .@"session/read", .{ .session = id });
         app.status.set_stats(read.stats);
@@ -191,6 +194,10 @@ fn take_settings(app: *App, values: []const wire.SettingValue) void {
     for (values[0..@min(values.len, 256)]) |value| {
         app.status.set_setting(value);
     }
+}
+
+pub fn update_usage(app: *App, client: *Client, clock: ProviderUsage.Clock) Error!bool {
+    return app.status.usage.update(client, if (app.session_len > 0) app.session() else null, clock);
 }
 
 /// Returns true when the screen needs a redraw. Limit each batch so keys are not starved.
@@ -361,11 +368,21 @@ pub fn input(
     const key = switch (data) {
         .key => |key| key,
         .paste => |paste| {
-            if (app.setting == null) app.insert(events.text(paste.text));
+            if (app.setting == null and !app.status.usage.shown)
+                app.insert(events.text(paste.text));
             return false;
         },
         else => return false,
     };
+    const usage = &app.status.usage;
+    if (key.code == .f3 and app.setting == null and usage.enabled) {
+        if (key.action == .press) usage.shown = !usage.shown;
+        return false;
+    }
+    if (usage.shown) {
+        if (key.code == .escape) usage.shown = false;
+        return false;
+    }
     if (key.code == .escape) {
         if (app.busy) _ = try client.call(arena, .@"turn/interrupt", .{ .session = app.session() });
         app.setting = null;
