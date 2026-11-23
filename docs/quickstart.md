@@ -39,9 +39,9 @@ id of the provider. ymir does not make this choice for you.
 
 You can set the model in three places. The first that has a value wins:
 
-1. The palette, for one session: type `/` in an empty prompt, choose `model`, type `provider/id` and press Enter.
-   When the provider gives no list, the palette shows "No model listed: type provider/id". Your typed model shows as
-   a row with "use this model".
+1. The palette, for one session: click the model chip under the prompt, or press ⌘K (Ctrl+K), type model and press
+   Enter. The models show by provider; a provider with no key has the mark "no key: connect it in Settings →
+   Providers". Type `provider/id` for a model the list does not hold: it shows as a row with "use this model".
 2. The `model` key in `~/.ymir/settings.json`, for all sessions: `{"model": "anthropic/MODEL"}`. With
    `YMIR_STATE_DIR` or `--state DIR`, the file is `settings.json` in that folder.
 3. The `YMIR_MODEL` environment variable of the host.
@@ -85,7 +85,8 @@ When no model is set, a prompt gets no reply. It fails with the next step:
 
 ```
 No model is set.
-To choose one: type /, choose model, type provider/id, press Enter.
+To choose one: click the model chip under the prompt,
+or press ⌘K (Ctrl+K), type model, press Enter.
 Or set the model setting or YMIR_MODEL to provider/id.
 ```
 
@@ -93,7 +94,7 @@ The last line names the provider keys that the host has, or tells you to set one
 
 | What you see | What to do |
 |---|---|
-| `The model anthropic/MODEL needs ANTHROPIC_API_KEY.` | Set the key, stop the host and start `ymir-tui` again. Or choose a model of a provider that has a key. |
+| `The model anthropic/MODEL needs ANTHROPIC_API_KEY.` | Set the key in Settings → Providers (no restart). Or choose a model of a provider that has a key. |
 | `The model X has no known provider.` | Write the model as `provider/id`. Use a provider of the table in [README.md](../README.md#providers). |
 | `claude-code/sonnet runs in a Claude Code session` | Set the model in `~/.ymir/settings.json` or in `YMIR_MODEL`, then make a new session. |
 | `Claude Code (claude) is not on PATH.` | Install Claude Code, log in, then send the prompt again. |
