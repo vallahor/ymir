@@ -314,6 +314,12 @@ fn kept(app: *const App, index: u32, current: ?u32) bool {
     return app.sessions.items[index].status == .running;
 }
 
+/// A worker in the open session's roster belongs under its owner, not in the flat page too.
+fn in_live_roster(app: *const App, index: u32, owner: ?u32) bool {
+    const root = owner orelse return false;
+    return index != root and app.workers.find(app.session_id(index)) != null;
+}
+
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more".
 pub fn plan(app: *App) void {
@@ -341,7 +347,7 @@ pub fn plan(app: *App) void {
         var status: RowStatus = .idle;
         for (app.sessions.items, 0..) |entry, index_usize| {
             const index: u32 = @intCast(index_usize);
-            if (entry.project != project) continue;
+            if (entry.project != project or in_live_roster(app, index, current)) continue;
             sessions += 1;
             if (entry.pinned) continue;
             if (current == index) holds_current = true;
@@ -370,6 +376,7 @@ pub fn plan(app: *App) void {
         for (app.sessions.items, 0..) |entry, index_usize| {
             const index: u32 = @intCast(index_usize);
             if (entry.project != project or entry.pinned) continue;
+            if (in_live_roster(app, index, current)) continue;
             if (side.active_only and !kept(app, index, current)) continue;
             seen += 1;
             const shown = if (folded)
@@ -400,6 +407,12 @@ fn add_children(app: *App, owner: u32, card: bool) void {
     const range = app.worker_rows(owner);
     for (range.start..range.start + range.count) |i| {
         if (!app.worker_listed(owner, @intCast(i))) continue;
+        if (app.is_current(owner)) {
+            const run = app.workers.session_id(@intCast(i));
+            if (app.find_session(run)) |session| {
+                if (session == owner or app.sessions.items[session].pinned) continue;
+            }
+        }
         app.side.add(.{
             .line = .{ .child = .{ .owner = owner, .index = @intCast(i) } },
             .card = card,
