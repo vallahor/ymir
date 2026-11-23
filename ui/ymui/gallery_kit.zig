@@ -36,6 +36,7 @@ pub const Page = enum(u8) {
     overlays,
     chat,
     content,
+    structure,
 };
 
 page: Page = .none,
@@ -115,6 +116,17 @@ content_tag: bool = true,
 content_toggle: bool = false,
 content_modes: @import("toggle.zig").Selection = .{ .single = 0 },
 
+// structure: the page owns its selections, open flags, visibility and split ratio.
+structure_tab: u32 = 0,
+structure_pill: u32 = 0,
+structure_tabs_count: u32 = 4,
+structure_open: bool = false,
+structure_accordion: [2]bool = .{ false, false },
+structure_card_on: bool = false,
+structure_alert_open: bool = true,
+structure_alert_saved: bool = false,
+structure_ratio: f32 = 0.5,
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -158,6 +170,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
             else => |context_error| return context_error,
         },
         .content => try kit.content_page(ctx),
+        .structure => try kit.structure(ctx),
     }
     component.column_end(ctx);
 }
@@ -1156,4 +1169,151 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     if (kit.content_saved) _ = try element.label(ctx, @src(), "Saved", .{ .color = .success });
+}
+
+const structure_tabs = @import("tabs.zig");
+const structure_disclosure = @import("collapsible.zig");
+const structure_card = @import("card.zig");
+const structure_alert = @import("alert.zig");
+const structure_scroll = @import("scroll_area.zig");
+const structure_split = @import("split.zig");
+
+fn structure(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .gap = .lg });
+    defer component.row_end(ctx);
+    {
+        _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .gap = .md });
+        defer component.column_end(ctx);
+        try kit.structure_tabs_section(ctx);
+        try kit.structure_disclosure_section(ctx);
+        const fired = try structure_card.card_begin(ctx, @src(), .{
+            .title = "Clickable card",
+            .tag = "structure_card",
+            .clickable = true,
+            .variant = .elevated,
+        });
+        if (fired) kit.structure_card_on = !kit.structure_card_on;
+        const card_text = if (kit.structure_card_on) "Pinned" else "Not pinned";
+        _ = try element.label(ctx, @src(), card_text, .{});
+        try structure_card.card_footer_begin(ctx, @src(), .{});
+        _ = try element.label(ctx, @src(), "Enter or click to pin.", .{ .role = .small });
+        structure_card.card_footer_end(ctx);
+        structure_card.card_end(ctx);
+    }
+    {
+        _ = try component.column_begin(ctx, @src(), .{ .width = .grow, .gap = .md });
+        defer component.column_end(ctx);
+        if (kit.structure_alert_open) {
+            const saved = kit.structure_alert_saved;
+            const response = try structure_alert.alert(ctx, @src(), .{
+                .tone = if (saved) .success else .warning,
+                .title = if (saved) "Saved" else "Unsaved changes",
+                .description = if (saved) "The document is up to date." else "Save your edits.",
+                .action = if (saved) "" else "Save",
+                .dismissable = true,
+                .tag = "structure_alert",
+            });
+            if (response.action) kit.structure_alert_saved = true;
+            if (response.closed) kit.structure_alert_open = false;
+            if (response.action or response.closed) ctx.refresh(@src());
+        }
+        try kit.structure_panes(ctx);
+    }
+}
+
+fn structure_tabs_section(kit: *GalleryKit, ctx: *Context) Error!void {
+    const names = [_][]const u8{ "Overview", "Notes", "Activity", "Draft" };
+    std.debug.assert(kit.structure_tabs_count <= names.len);
+    const count = kit.structure_tabs_count;
+    const response = try structure_tabs.tabs(ctx, @src(), &kit.structure_tab, names[0..count], .{
+        .tag = "structure_tabs",
+        .disabled_items = (&[_]bool{ false, true, false, false })[0..count],
+        .closable_items = (&[_]bool{ false, false, false, true })[0..count],
+    });
+    if (response.closed != null) {
+        kit.structure_tabs_count = 3;
+        kit.structure_tab = @min(kit.structure_tab, 2);
+        ctx.refresh(@src());
+    }
+    for (names[0..kit.structure_tabs_count], 0..) |name, index| {
+        if (try structure_tabs.tab_panel_begin(ctx, @src(), kit.structure_tab, @intCast(index), .{
+            .accessible_label = name,
+            .tag = "structure_panel",
+        })) {
+            _ = try element.label(ctx, @src(), name, .{ .role = .bold });
+            structure_tabs.tab_panel_end(ctx);
+        }
+    }
+    _ = try structure_tabs.tabs(ctx, @src(), &kit.structure_pill, &.{ "Day", "Week" }, .{
+        .variant = .pill,
+        .tag = "structure_pills",
+    });
+}
+
+fn structure_disclosure_section(kit: *GalleryKit, ctx: *Context) Error!void {
+    const details = try structure_disclosure.collapsible_begin(
+        ctx,
+        @src(),
+        "Details",
+        &kit.structure_open,
+        .{ .tag = "structure_disclosure" },
+    );
+    if (details.open) {
+        _ = try element.label(ctx, @src(), "Extra details go here.", .{});
+        structure_disclosure.collapsible_end(ctx);
+    }
+    const flags = &kit.structure_accordion;
+    const group = try structure_disclosure.accordion_begin(ctx, @src(), flags, .{
+        .bordered = true,
+        .tag = "structure_accordion",
+    });
+    const titles = [_][]const u8{ "Local files", "Shared files" };
+    for (titles, flags.*, 0..) |title, open, index| {
+        const body_open = try structure_disclosure.accordion_item_begin(
+            ctx,
+            @src(),
+            &group,
+            @intCast(index),
+            title,
+            open,
+            "",
+        );
+        if (body_open) {
+            _ = try element.label(ctx, @src(), "No files yet.", .{});
+            structure_disclosure.collapsible_end(ctx);
+        }
+    }
+    structure_disclosure.accordion_end(ctx);
+}
+
+fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
+    const line = ctx.metrics.line;
+    try structure_card.group_box_begin(ctx, @src(), "Scroll in two directions", .{});
+    _ = try structure_scroll.scroll_area_begin(ctx, @src(), .{
+        .tag = "structure_scroll",
+        .height = .{ .fixed = 5 * line },
+        .content_size = .{
+            .width = if (ctx.metrics.unit == .pixel) 45 * line else 80,
+            .height = 9 * line,
+        },
+    });
+    for (0..9) |index| {
+        _ = try element.label(ctx, @src(), "<   Pan to see the far edge of this content   >", .{
+            .key = .{ .number = index },
+            .wrap = .none,
+        });
+    }
+    structure_scroll.scroll_area_end(ctx);
+    structure_card.group_box_end(ctx);
+    const panes = try structure_split.split_begin(ctx, @src(), &kit.structure_ratio, .{
+        .tag = "structure_split",
+        .divider_tag = "structure_divider",
+        .height = .{ .fixed = 4 * line },
+        .first_min = 2 * line,
+        .second_min = 2 * line,
+    });
+    _ = try element.label(ctx, @src(), "First pane", .{});
+    try structure_split.split_next(ctx, panes);
+    _ = try element.label(ctx, @src(), "Second pane", .{});
+    structure_split.split_end(ctx);
 }
