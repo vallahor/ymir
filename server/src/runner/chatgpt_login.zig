@@ -129,7 +129,11 @@ fn renew(
 }
 
 /// The token to send: this process's newest one, else the selection's (copied to `buffer`).
-fn token_now(chatgpt: *ChatgptLogin, selected: adapter.Credential, buffer: []u8) adapter.Credential {
+fn token_now(
+    chatgpt: *ChatgptLogin,
+    selected: adapter.Credential,
+    buffer: []u8,
+) adapter.Credential {
     chatgpt.mutex.lockUncancelable(chatgpt.io);
     defer chatgpt.mutex.unlock(chatgpt.io);
     if (chatgpt.token_len == 0) return selected;

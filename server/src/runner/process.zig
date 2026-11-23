@@ -25,6 +25,7 @@ const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
 const ClaudeLogin = @import("claude_login.zig");
+const chatgpt_models = @import("chatgpt_models.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
 const policy_section = @import("../policy/section.zig");
@@ -1522,33 +1523,48 @@ fn custom_models(
 /// The models that `model/list` shows: the custom providers' models, then the published
 /// models of the built-in providers. A built-in model shows also when its key is not set: a
 /// client offers it and leads to the key; a turn on it gets the guide that names the key.
+/// `chatgpt`: the ChatGPT subscription's own list; when it has models, they replace the
+/// catalog's `openai-chatgpt` models.
 fn listed_models(
     arena: std.mem.Allocator,
     env: *const std.process.Environ.Map,
+    chatgpt: []const agent_module.Model,
 ) error{OutOfMemory}![]const agent_module.Model {
     const custom = try custom_models(arena, env);
-    const list = try arena.alloc(agent_module.Model, custom.len + descriptor_module.CATALOG.len);
-    @memcpy(list[0..custom.len], custom);
-    for (descriptor_module.CATALOG, list[custom.len..]) |model, *out| out.* = .{
-        .provider = model.provider,
-        .id = model.id,
-        .name = model.name,
-        .context_window = model.window,
-    };
-    return list;
+    var list: std.ArrayList(agent_module.Model) = .empty;
+    const count = custom.len + chatgpt.len + descriptor_module.CATALOG.len;
+    try list.ensureTotalCapacityPrecise(arena, count);
+    list.appendSliceAssumeCapacity(custom);
+    list.appendSliceAssumeCapacity(chatgpt);
+    for (descriptor_module.CATALOG) |model| {
+        const own_list = std.mem.eql(u8, model.provider, chatgpt_models.PROVIDER);
+        if (own_list and chatgpt.len > 0) continue;
+        list.appendAssumeCapacity(.{
+            .provider = model.provider,
+            .id = model.id,
+            .name = model.name,
+            .context_window = model.window,
+        });
+    }
+    return list.items;
 }
 
 /// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
-/// models; another provider runs any model when its endpoint and key are there.
+/// models, and so does the ChatGPT subscription when its own list (`chatgpt`) has models;
+/// another provider runs any model when its endpoint and key are there.
 fn model_usable(
     arena: std.mem.Allocator,
     full: []const u8,
     env: *const std.process.Environ.Map,
     entries: []const plugin.Registry.Entry,
+    chatgpt: []const agent_module.Model,
 ) error{OutOfMemory}!bool {
     const slash = std.mem.findScalar(u8, full, '/') orelse return false;
     if (env.get(try custom_var(arena, full[0..slash], "MODELS")) != null) {
         return agent_module.listed(try custom_models(arena, env), full);
+    }
+    if (chatgpt.len > 0 and std.mem.eql(u8, full[0..slash], chatgpt_models.PROVIDER)) {
+        return agent_module.listed(chatgpt, full);
     }
     const config = try model_of(arena, full, env, entries) orelse return false;
     // The Claude subscription reads Claude Code's login at its first request.
@@ -1817,6 +1833,12 @@ const Models = struct {
     chatgpt: ?*ChatgptLogin = null,
     /// The Claude Code login: the Claude subscription calls without a token of the user's own.
     claude_login: ?*ClaudeLogin = null,
+    /// The ChatGPT subscription's models from its `/models` (in `chatgpt_arena`), loaded at the
+    /// first use with a token and again after a key change; empty: none came.
+    chatgpt_models: []const agent_module.Model = &.{},
+    chatgpt_arena: std.heap.ArenaAllocator,
+    /// The keys generation of `chatgpt_models`; null: not loaded.
+    chatgpt_generation: ?u32 = null,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -1854,6 +1876,7 @@ const Models = struct {
             .base = base,
             .fake = .init(gpa),
             .model_arena = .init(gpa),
+            .chatgpt_arena = .init(gpa),
             .tools_stack = settings_layers.empty_stack(),
             .tools_arena = .init(gpa),
         };
@@ -1911,6 +1934,7 @@ const Models = struct {
         if (models.native_ready) models.native.deinit();
         models.fake.deinit();
         models.model_arena.deinit();
+        models.chatgpt_arena.deinit();
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -2150,11 +2174,38 @@ const Models = struct {
         return from(context).select(model);
     }
 
+    /// The ChatGPT subscription's own models: loaded once per keys generation, when the
+    /// provider has its token, as the reference loads the models of each connected provider.
+    fn chatgpt_listed(models: *Models) error{OutOfMemory}![]const agent_module.Model {
+        const generation: u32 = if (models.keys) |keys| keys.generation else 0;
+        if (models.chatgpt_generation) |loaded| {
+            if (loaded == generation) return models.chatgpt_models;
+        }
+        models.chatgpt_generation = generation;
+        models.chatgpt_models = &.{};
+        _ = models.chatgpt_arena.reset(.retain_capacity);
+        if (models.fake_only) return &.{};
+        const arena = models.chatgpt_arena.allocator();
+        const entries: []const plugin.Registry.Entry = if (models.registry) |registry|
+            registry.entries
+        else
+            &.{};
+        const full = chatgpt_models.PROVIDER ++ "/models";
+        const config = try model_of(arena, full, models.env, entries) orelse return &.{};
+        if (!std.mem.eql(u8, config.descriptor.id, chatgpt_models.PROVIDER)) return &.{};
+        if (config.secret.len == 0) return &.{};
+        const base = config.descriptor.base_url;
+        const list = try chatgpt_models.load(models.gpa, models.io, arena, base, config.secret);
+        models.chatgpt_models = list;
+        return list;
+    }
+
     fn vt_models(
         context: *anyopaque,
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Model {
-        return listed_models(arena, from(context).env);
+        const models = from(context);
+        return listed_models(arena, models.env, try models.chatgpt_listed());
     }
 
     fn vt_usable(
@@ -2167,7 +2218,7 @@ const Models = struct {
             registry.entries
         else
             &.{};
-        return model_usable(arena, model, models.env, entries);
+        return model_usable(arena, model, models.env, entries, try models.chatgpt_listed());
     }
 
     /// The setting or `YMIR_MODEL` of the last `select`, also when no agent can run it.
@@ -3319,25 +3370,39 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqualStrings("m", list[0].id);
     try testing.expectEqualStrings("m2", list[1].id);
     // model/list: the custom models first, then the built-in catalog, with no key set.
-    const shown = try listed_models(arena, &env);
+    const shown = try listed_models(arena, &env, &.{});
     try testing.expectEqual(2 + descriptor_module.CATALOG.len, shown.len);
     try testing.expectEqualStrings("m2", shown[1].id);
     try testing.expectEqualStrings(descriptor_module.CATALOG[0].provider, shown[2].provider);
     try testing.expectEqualStrings(descriptor_module.CATALOG[0].name, shown[2].name);
     // A provider with a list runs its listed models only.
-    try testing.expect(try model_usable(arena, "fake/m", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}));
+    try testing.expect(try model_usable(arena, "fake/m", &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}, &.{}));
     // A provider with no list runs any model at its endpoint.
-    try testing.expect(try model_usable(arena, "my-local/x", &env, &.{}));
-    try testing.expect(try model_usable(arena, "open/y", &env, &.{}));
+    try testing.expect(try model_usable(arena, "my-local/x", &env, &.{}, &.{}));
+    try testing.expect(try model_usable(arena, "open/y", &env, &.{}, &.{}));
     // No endpoint, or a built-in provider with no key: not usable.
-    try testing.expect(!try model_usable(arena, "gone/x", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "nomodel", &env, &.{}));
+    try testing.expect(!try model_usable(arena, "gone/x", &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "nomodel", &env, &.{}, &.{}));
     // The Claude subscription reads Claude Code's login: usable with no key; the ChatGPT
     // subscription needs its token.
-    try testing.expect(try model_usable(arena, "claude-subscription/claude-opus-4-7", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "openai-chatgpt/gpt-5", &env, &.{}));
+    const subscription = "claude-subscription/claude-opus-4-7";
+    try testing.expect(try model_usable(arena, subscription, &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "openai-chatgpt/gpt-5", &env, &.{}, &.{}));
+    // The ChatGPT subscription's own list replaces its catalog models and names its models.
+    const own = [_]agent_module.Model{
+        .{ .provider = "openai-chatgpt", .id = "gpt-6.2-sol", .name = "GPT-6.2 Sol" },
+    };
+    const with_own = try listed_models(arena, &env, &own);
+    try testing.expectEqual(shown.len, with_own.len);
+    try testing.expect(agent_module.listed(with_own, "openai-chatgpt/gpt-6.2-sol"));
+    try testing.expect(!agent_module.listed(with_own, "openai-chatgpt/gpt-5"));
+    try testing.expect(agent_module.listed(shown, "openai-chatgpt/gpt-5"));
+    try testing.expect(try model_usable(arena, "openai-chatgpt/gpt-6.2-sol", &env, &.{}, &own));
+    try testing.expect(!try model_usable(arena, "openai-chatgpt/gpt-5", &env, &.{}, &own));
+    // The list holds no other provider's models.
+    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}, &own));
 
     const keyed = (try model_of(arena, "my-local/x", &env, &.{})).?;
     try testing.expectEqualStrings("my-local", keyed.descriptor.id);

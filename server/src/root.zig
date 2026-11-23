@@ -305,6 +305,7 @@ test {
     _ = @import("runner/provider_keys.zig");
     _ = @import("runner/chatgpt_login.zig");
     _ = @import("runner/claude_login.zig");
+    _ = @import("runner/chatgpt_models.zig");
     _ = agent.history;
     _ = agent.fold;
     _ = agent.prompt;
