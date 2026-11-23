@@ -9,7 +9,7 @@
 //! - `pull_fail` is a pull server whose `textDocument/diagnostic` fails; it publishes.
 const std = @import("std");
 
-const Mode = enum { serve, crash, hang, settle, pull, pull_fail };
+const Mode = enum { serve, crash, hang, settle, pull, pull_fail, drop_open, end_on_open };
 
 const MESSAGES_MAX: u32 = 100_000;
 const HEADER_LINES_MAX: u32 = 16;
@@ -33,6 +33,7 @@ pub fn main(init: std.process.Init) !u8 {
     var root_uri: std.ArrayList(u8) = .empty;
     defer root_uri.deinit(init.gpa);
     var definition_moved = false;
+    var outline_broken = false;
     var messages: u32 = 0;
     while (messages < MESSAGES_MAX) : (messages += 1) {
         var scratch: std.heap.ArenaAllocator = .init(init.gpa);
@@ -45,6 +46,7 @@ pub fn main(init: std.process.Init) !u8 {
         const id = message.object.get("id");
         const params = message.object.get("params") orelse .null;
         if (std.mem.eql(u8, method, "exit")) return 0;
+        if (mode == .drop_open and std.mem.eql(u8, method, "initialized")) return 0;
         if (std.mem.eql(u8, method, "initialize")) {
             try root_uri.appendSlice(init.gpa, params.object.get("rootUri").?.string);
             const options = params.object.get("initializationOptions") orelse .null;
@@ -72,11 +74,15 @@ pub fn main(init: std.process.Init) !u8 {
             const uri = document.object.get("uri").?.string;
             const version = document.object.get("version").?.integer;
             if (std.mem.endsWith(u8, uri, "/repaired.zig")) definition_moved = version > 1;
-            if (mode == .pull) continue;
+            if (std.mem.endsWith(u8, uri, "/broken_outline.zig")) outline_broken = version > 1;
+            if (mode == .end_on_open) return 0;
+            if (mode == .pull or std.mem.endsWith(u8, uri, "/quiet.fk") or
+                std.mem.endsWith(u8, uri, "/quiet.fkf")) continue;
+            if (version > 1 and std.mem.endsWith(u8, uri, "/old.fk")) continue;
             // A log line first: the client skips notifications it does not use.
             try send(arena, out, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\"," ++
                 "\"params\":{\"type\":3,\"message\":\"opened\"}}");
-            try publish(arena, out, uri, version, try arena.print("fake warning v{d}", .{version}));
+            try publish_list(arena, out, uri, version, try diagnostic_list(arena, uri, version));
             if (mode == .settle) {
                 io.sleep(.fromMilliseconds(100), .awake) catch {};
                 try publish(arena, out, uri, version, "fake warning settled");
@@ -87,7 +93,7 @@ pub fn main(init: std.process.Init) !u8 {
         switch (mode) {
             .crash => return 3,
             .hang => continue,
-            .serve, .settle, .pull, .pull_fail => {},
+            .serve, .settle, .pull, .pull_fail, .drop_open, .end_on_open => {},
         }
         if (std.mem.eql(u8, method, "textDocument/diagnostic") and mode == .pull) {
             try reply(arena, out, request_id, "{\"kind\":\"full\",\"items\":[{\"range\":{\"start" ++
@@ -102,6 +108,8 @@ pub fn main(init: std.process.Init) !u8 {
         const document = (params.object.get("textDocument") orelse .null);
         const uri = if (document == .object) document.object.get("uri").?.string else "";
         if (std.mem.eql(u8, method, "textDocument/definition") and std.mem.endsWith(u8, uri, "/blank_markup.fk")) return 4;
+        if (outline_broken and std.mem.eql(u8, method, "textDocument/documentSymbol") and
+            std.mem.endsWith(u8, uri, "/broken_outline.zig")) return 5;
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
             try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))
@@ -243,20 +251,36 @@ fn read_message(arena: std.mem.Allocator, in: *std.Io.Reader) !?[]const u8 {
     return body;
 }
 
-fn publish(
-    arena: std.mem.Allocator,
-    out: *std.Io.Writer,
-    uri: []const u8,
-    version: i64,
-    message: []const u8,
-) !void {
-    try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publis" ++
-        "hDiagnostics\",\"params\":{{\"uri\":{f},\"version\":{d},\"diagnostics\":[{{\"range\":" ++
-        "{{\"start\":{{\"line\":1,\"character\":2}},\"end\":{{\"line\":1,\"character\":6}}}}," ++
-        "\"severity\":2,\"message\":{f}}}]}}}}", .{ std.json.fmt(
-        uri,
-        .{},
-    ), version, std.json.fmt(message, .{}) }));
+fn publish(arena: std.mem.Allocator, out: *std.Io.Writer, uri: []const u8, version: i64, message: []const u8) !void {
+    const entry = try diagnostic(arena, 1, 2, 2, message);
+    try publish_list(arena, out, uri, version, try arena.print("[{s}]", .{entry}));
+}
+
+fn publish_list(arena: std.mem.Allocator, out: *std.Io.Writer, uri: []const u8, version: i64, list: []const u8) !void {
+    try send(arena, out, try arena.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\"," ++
+        "\"params\":{{\"uri\":{f},\"version\":{d},\"diagnostics\":{s}}}}}", .{ std.json.fmt(uri, .{}), version, list }));
+}
+
+fn diagnostic(arena: std.mem.Allocator, line: u32, column: u32, severity: u32, message: []const u8) ![]const u8 {
+    return arena.print("{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}}," ++
+        "\"severity\":{d},\"message\":{f}}}", .{ line, column, line, column + 1, severity, std.json.fmt(message, .{}) });
+}
+
+fn diagnostic_list(arena: std.mem.Allocator, uri: []const u8, version: i64) ![]const u8 {
+    if (std.mem.endsWith(u8, uri, "/clean.fk")) return "[]";
+    if (std.mem.endsWith(u8, uri, "/many_diags.fk"))
+        return repeated_rows(arena, try diagnostic(arena, 0, 0, 1, "same message"), 51);
+    if (std.mem.endsWith(u8, uri, "/mixed_diags.fk")) return arena.print("[{s},{s},{s},{s}]", .{
+        try diagnostic(arena, 1, 0, 3, "info text"),
+        try diagnostic(arena, 3, 0, 2, "warning text"),
+        try diagnostic(arena, 0, 0, 4, "hint text"),
+        try diagnostic(arena, 2, 0, 1, "error text"),
+    });
+    const entry = if (std.mem.endsWith(u8, uri, "/utf16_diag.fk"))
+        try diagnostic(arena, 0, 2, 2, "  first line \n next line ")
+    else
+        try diagnostic(arena, 1, 2, 2, try arena.print("fake warning v{d}", .{version}));
+    return arena.print("[{s}]", .{entry});
 }
 
 fn send(arena: std.mem.Allocator, out: *std.Io.Writer, body: []const u8) !void {

@@ -122,9 +122,6 @@ const SYMBOL_KINDS = [_][]const u8{
     "operator",
     "type parameter",
 };
-/// LSP DiagnosticSeverity 1..4 by name.
-const SEVERITIES = [_][]const u8{ "error", "warning", "information", "hint" };
-
 pub const Request = struct {
     kind: Kind,
     /// Relative to the workspace, or absolute inside it.
@@ -847,9 +844,11 @@ pub const Client = struct {
             request.within_ns,
         );
         const uri = try uri_of(arena, absolute);
+        if (request.kind == .diagnostics)
+            return client.diagnostic_answer(arena, index, config, uri, absolute, data, deadline);
         if (client.sessions.items[index].repair_definitions and request.kind == .definition)
             try client.refresh_definitions(index, config.language, uri, deadline);
-        const synced = try client.sync(arena, index, config.language, uri, data, deadline);
+        _ = try client.sync(arena, index, config.language, uri, data, deadline);
         const shown = client.shown_path(absolute);
         var rows: Rows = .{ .client = client, .arena = arena };
         try rows.files.append(
@@ -857,10 +856,7 @@ pub const Client = struct {
             try Rows.File.init(arena, absolute, data),
         );
         switch (request.kind) {
-            .diagnostics => {
-                if (try client.diagnostics_of(arena, index, config, synced, uri, deadline)) |list|
-                    try rows.diagnostics(shown, list);
-            },
+            .diagnostics => unreachable,
             .symbols => {
                 const params = try arena.print(
                     "{{\"textDocument\":{{\"uri\":{f}}}}}",
@@ -905,15 +901,44 @@ pub const Client = struct {
                 return rows.navigation(result, request, config.server, position.line, index, deadline);
             },
         }
-        return .{ .text = try render(
-            arena,
-            request.kind,
-            shown,
-            config.server,
-            rows.items.items,
-            rows.cut,
-            0,
-        ), .items = rows.items.items, .truncated = rows.cut, .source = .server };
+    }
+
+    fn diagnostic_answer(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        config: config_module.Config,
+        uri: []const u8,
+        absolute: []const u8,
+        source: []const u8,
+        deadline: u64,
+    ) (Allocator.Error || Broken)!Answer {
+        const clock = client.options.clock;
+        const started = clock.monotonic_ns();
+        const synced = client.sync(arena, index, config.language, uri, source, deadline) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Closed, error.Timeout, error.BadMessage => {
+                client.drop(index);
+                return .{
+                    .text = try arena.print("lsp {s}: {s} did not take {s}", .{ config.server, config.server, absolute }),
+                    .outcome = .failed,
+                    .failed = true,
+                };
+            },
+        };
+        const report = client.diagnostics_of(arena, index, config, synced, uri, deadline) catch |err| switch (err) {
+            error.Closed => {
+                client.drop(index);
+                return .{
+                    .text = try arena.print("lsp {s}: the server ended", .{config.server}),
+                    .outcome = .failed,
+                    .failed = true,
+                };
+            },
+            else => |other| return other,
+        };
+        const elapsed = clock.monotonic_ns() -| started;
+        return render_diagnostics(arena, config.server, client.shown_path(absolute), report, elapsed);
     }
 
     fn hover_answer(
@@ -1093,7 +1118,7 @@ pub const Client = struct {
         synced: Synced,
         uri: []const u8,
         deadline: u64,
-    ) (Allocator.Error || Broken)!?JsonValue {
+    ) (Allocator.Error || Broken)!DiagnosticReport {
         const clock = client.options.clock;
         if (client.sessions.items[index].pull) {
             const pull_ns = if (config.pull_grace_ms > 0)
@@ -1112,7 +1137,7 @@ pub const Client = struct {
                 @min(deadline, clock.monotonic_ns() +| pull_ns),
             )) |result| {
                 if (field(result, "items")) |items| {
-                    if (items == .array) return items;
+                    if (items == .array) return .{ .pull = items };
                 }
             } else |err| switch (err) {
                 // A late answer is skipped when it comes (its id is not asked for).
@@ -1125,7 +1150,8 @@ pub const Client = struct {
         else
             client.options.push_ns;
         const doc = synced.doc;
-        if (!client.sessions.items[index].docs.items[doc].fresh) {
+        const before = client.sessions.items[index].docs.items[doc];
+        if (!before.fresh and (synced.sent or before.diagnostics.items.len == 0)) {
             client.wait_diagnostics(
                 arena,
                 index,
@@ -1139,9 +1165,11 @@ pub const Client = struct {
         }
         if (synced.sent and client.sessions.items[index].docs.items[doc].fresh)
             try client.settle(arena, index, doc, deadline);
-        const text = client.sessions.items[index].docs.items[doc].diagnostics.items;
-        if (text.len == 0) return null;
-        return try parse(arena, text);
+        const saved = client.sessions.items[index].docs.items[doc];
+        if (saved.diagnostics.items.len == 0) return .{ .missing = push_ns };
+        const list = try parse(arena, saved.diagnostics.items);
+        if (synced.sent and !saved.fresh) return .{ .previous = .{ .list = list, .wait_ns = push_ns } };
+        return .{ .push = list };
     }
 
     /// Reads messages until no newer publish of the document comes for the settle time.
@@ -1305,6 +1333,7 @@ pub const Client = struct {
         const uri = p.object.get("uri") orelse return;
         if (uri != .string) return;
         const list = p.object.get("diagnostics") orelse return;
+        if (list != .array) return;
         const session = &client.sessions.items[index];
         for (session.docs.items) |*doc| {
             if (!std.mem.eql(u8, doc.uri, uri.string)) continue;
@@ -1811,7 +1840,7 @@ const Rows = struct {
         requested_line: u32,
         session_index: usize,
         deadline: u64,
-    ) (Allocator.Error || Broken)!Answer {
+    ) Allocator.Error!Answer {
         assert(request.kind == .definition or request.kind == .references);
         const arena = rows.arena;
         var locations: std.ArrayList(Location) = .empty;
@@ -1835,6 +1864,8 @@ const Rows = struct {
             try write_reference_summary(arena, &out, locations.items, server);
         }
         const count = @min(locations.items.len, ROWS_MAX);
+        var outline_failed = false;
+        defer if (outline_failed) rows.client.drop(session_index);
         const body_budget: u32 = switch (locations.items.len) {
             1 => DEFINITION_BODY_LINES_MAX,
             2, 3 => SHARED_BODY_LINES_MAX,
@@ -1847,7 +1878,19 @@ const Rows = struct {
             const stale = if (references or !rows.client.sessions.items[session_index].repair_definitions)
                 false
             else
-                try rows.repair_definition(session_index, &location, file_index, request.symbol, deadline);
+                rows.repair_definition(
+                    session_index,
+                    &location,
+                    file_index,
+                    request.symbol,
+                    if (outline_failed) null else deadline,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Closed, error.Timeout, error.BadMessage => failed: {
+                        outline_failed = true;
+                        break :failed true;
+                    },
+                };
             const line = location.position.line + 1;
             const raw = if (file_index) |file| rows.files.items[file].line_at(line) else "";
             const text = source_line(raw);
@@ -1903,7 +1946,7 @@ const Rows = struct {
         location: *Location,
         file_index: ?usize,
         name: []const u8,
-        deadline: u64,
+        outline_deadline: ?u64,
     ) (Allocator.Error || Broken)!bool {
         const client = rows.client;
         const arena = rows.arena;
@@ -1913,6 +1956,7 @@ const Rows = struct {
             if (!std.mem.eql(u8, doc.uri, uri)) continue;
             const before = doc.definition_before orelse return false;
             const file = file_index orelse return true;
+            const deadline = outline_deadline orelse return true;
             if (name.len == 0 or before.symbols.len == 0 or before.source.len == 0) return true;
             const old = try parse(arena, before.symbols);
             const new = try client.definition_symbols(arena, session_index, uri, deadline);
@@ -2055,42 +2099,6 @@ const Rows = struct {
             .items = rows.items.items,
             .truncated = rows.cut,
         };
-    }
-
-    /// The diagnostics of one file, errors first then by line, DIAGNOSTICS_MAX at most.
-    fn diagnostics(rows: *Rows, path: []const u8, list: JsonValue) Allocator.Error!void {
-        if (list != .array) return;
-        const Row = struct { severity: u32, item: Item };
-        var found: std.ArrayList(Row) = .empty;
-        for (list.array.items) |diagnostic| {
-            const message = field(diagnostic, "message") orelse continue;
-            if (message != .string) continue;
-            const start = start_of(field(diagnostic, "range")) orelse continue;
-            const given = integer_of(field(diagnostic, "severity")) orelse 1;
-            const severity: u32 = if (given >= 1 and given <= SEVERITIES.len) given else 1;
-            try found.append(rows.arena, .{ .severity = severity, .item = .{
-                .path = path,
-                .line = start.line + 1,
-                .column = start.character + 1,
-                .text = try rows.arena.print(
-                    "{s}: {s}",
-                    .{ SEVERITIES[severity - 1], message.string },
-                ),
-            } });
-        }
-        std.mem.sort(Row, found.items, {}, struct {
-            fn less(_: void, a: Row, b: Row) bool {
-                return a.severity < b.severity or (a.severity == b.severity and
-                    a.item.line < b.item.line);
-            }
-        }.less);
-        for (found.items, 0..) |row, count| {
-            if (count >= DIAGNOSTICS_MAX) {
-                rows.cut = true;
-                break;
-            }
-            try rows.add(row.item);
-        }
     }
 };
 
@@ -2446,14 +2454,151 @@ fn render(
         return out.items;
     }
     try out.print(arena, "lsp {t} {s} ({s}): {d} rows{s}\n", .{ kind, path, by, items.len, if (cut)
-        try arena.print(", cut at {d}", .{if (kind == .diagnostics)
-            DIAGNOSTICS_MAX
-        else
-            ROWS_MAX})
+        try arena.print(", cut at {d}", .{ROWS_MAX})
     else
         "" });
     for (items) |item| try write_item(arena, &out, item);
     return out.items;
+}
+
+const DiagnosticReport = union(enum) {
+    push: JsonValue,
+    pull: JsonValue,
+    previous: struct { list: JsonValue, wait_ns: u64 },
+    missing: u64,
+
+    const ModeText = struct {
+        report: DiagnosticReport,
+
+        pub fn format(mode: ModeText, writer: *Io.Writer) Io.Writer.Error!void {
+            switch (mode.report) {
+                .push => try writer.writeAll("push"),
+                .pull => try writer.writeAll("pull"),
+                .previous => |previous| try writer.print(
+                    "push; the last published, none newer in {f}",
+                    .{Seconds{ .ns = previous.wait_ns }},
+                ),
+                .missing => |wait_ns| try writer.print(
+                    "push; none published in {f}",
+                    .{Seconds{ .ns = wait_ns }},
+                ),
+            }
+        }
+    };
+
+    fn list(report: DiagnosticReport) JsonValue {
+        return switch (report) {
+            .push, .pull => |value| value,
+            .previous => |previous| previous.list,
+            .missing => .null,
+        };
+    }
+};
+
+const Seconds = struct {
+    ns: u64,
+
+    pub fn format(seconds: Seconds, writer: *Io.Writer) Io.Writer.Error!void {
+        const tenth_ns = std.time.ns_per_s / 10;
+        const tenth = @divFloor(seconds.ns +| (tenth_ns / 2), tenth_ns);
+        try writer.print("{d}.{d} s", .{ @divFloor(tenth, 10), tenth % 10 });
+    }
+};
+
+const Diagnostic = struct {
+    severity: Severity,
+    position: Position,
+    message: []const u8,
+
+    const Severity = enum { @"error", warning, info, hint };
+    const Sort = struct {
+        severity: []const Severity,
+        positions: []const Position,
+
+        pub fn lessThan(sort: Sort, a: usize, b: usize) bool {
+            const rank_a = @min(@backingInt(sort.severity[a]), @backingInt(Severity.info));
+            const rank_b = @min(@backingInt(sort.severity[b]), @backingInt(Severity.info));
+            return rank_a < rank_b or (rank_a == rank_b and sort.positions[a].line < sort.positions[b].line);
+        }
+    };
+
+    fn decode(value: JsonValue) Diagnostic {
+        const given = integer_of(field(value, "severity")) orelse 1;
+        const range = field(value, "range") orelse .null;
+        const start = field(range, "start") orelse .null;
+        const raw = field(value, "message") orelse .null;
+        const trimmed = if (raw == .string) std.mem.trim(u8, raw.string, &std.ascii.whitespace) else "";
+        const first = std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len;
+        const message = std.mem.trimEnd(u8, trimmed[0..first], &std.ascii.whitespace);
+        return .{
+            .severity = switch (given) {
+                2 => .warning,
+                3 => .info,
+                4 => .hint,
+                else => .@"error",
+            },
+            .position = .{
+                .line = (integer_of(field(start, "line")) orelse 0) +| 1,
+                .character = (integer_of(field(start, "character")) orelse 0) +| 1,
+            },
+            .message = message[0..@min(message.len, 300)],
+        };
+    }
+};
+
+fn render_diagnostics(
+    arena: Allocator,
+    server: []const u8,
+    path: []const u8,
+    report: DiagnosticReport,
+    elapsed_ns: u64,
+) Allocator.Error!Answer {
+    const mode: DiagnosticReport.ModeText = .{ .report = report };
+    const elapsed: Seconds = .{ .ns = elapsed_ns };
+    if (report == .missing) return .{
+        .text = try arena.print("lsp {s}: no diagnostics of {s} ({f}, {f}; not a clean result)", .{ server, path, mode, elapsed }),
+    };
+    const data = report.list();
+    const list = if (data == .array) data.array.items else &.{};
+    if (list.len == 0) return .{
+        .text = try arena.print("lsp {s}: no problems in {s} ({f}, {f})", .{ server, path, mode, elapsed }),
+        .source = .server,
+    };
+    var diagnostics: std.MultiArrayList(Diagnostic) = .empty;
+    try diagnostics.ensureTotalCapacity(arena, list.len);
+    var counts: std.EnumArray(Diagnostic.Severity, u32) = .initFill(0);
+    for (list) |value| {
+        const diagnostic = Diagnostic.decode(value);
+        diagnostics.appendAssumeCapacity(diagnostic);
+        counts.getPtr(diagnostic.severity).* += 1;
+    }
+    const errors = counts.get(.@"error");
+    const warnings = counts.get(.warning);
+    const view = diagnostics.slice();
+    diagnostics.sort(Diagnostic.Sort{ .severity = view.items(.severity), .positions = view.items(.position) });
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "lsp {s}: {d} errors, {d} warnings, {d} other ({f}, {f})\n", .{
+        server, errors, warnings, diagnostics.len - errors - warnings, mode, elapsed,
+    });
+    const count = @min(DIAGNOSTICS_MAX, diagnostics.len);
+    const items = try arena.alloc(Item, count);
+    for (items, 0..) |*item, index| {
+        const row = view.get(index);
+        item.* = .{
+            .path = path,
+            .line = row.position.line,
+            .column = row.position.character,
+            .text = try arena.print("{t}: {s}", .{ row.severity, row.message }),
+        };
+        try write_item(arena, &text, item.*);
+    }
+    if (count < diagnostics.len) try text.print(arena, "… {d} more\n", .{diagnostics.len - count});
+    return .{
+        .text = std.mem.trimEnd(u8, text.items, &std.ascii.whitespace),
+        .items = items,
+        .truncated = count < diagnostics.len,
+        .source = .server,
+    };
 }
 
 fn write_item(arena: Allocator, out: *std.ArrayList(u8), item: Item) Allocator.Error!void {
@@ -2517,7 +2662,7 @@ fn read_some(clock: Clock, socket: Fd, buffer: []u8, deadline: u64) Broken!usize
                 var poll_fd = [1]std.c.pollfd{
                     .{ .fd = socket, .events = std.c.POLL.IN, .revents = 0 },
                 };
-                _ = std.c.poll(&poll_fd, 1, try ms_left(clock, deadline));
+                if (std.c.poll(&poll_fd, 1, try ms_left(clock, deadline)) == 0) return error.Timeout;
             },
             else => return error.Closed,
         }
