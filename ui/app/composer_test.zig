@@ -134,6 +134,75 @@ test "file preview: a path click requests the file and draws its received text" 
     try testing.expect(screen.ctx.find_tag("file_source") == null);
 }
 
+test "file preview: a chat chip reveals the requested line without a tree listing" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.files.backend = .local;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":1,"session":{"id":"s_alpha","status":"idle","last_seq":1},
+        \\ "items":[{"id":"i_1","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(scratch, snapshot);
+    try screen.settle();
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const label = frame.bytes(command.kind.text.text);
+        if (!std.mem.eql(u8, label, "example.txt:40")) continue;
+        try screen.t.click(command.box.center());
+        break;
+    } else return error.ChipNotShown;
+    try screen.settle();
+    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqualStrings("src/example.txt", app.files.wanted_path().?);
+    try testing.expectEqual(@as(?u32, 40), app.files.reveal_line);
+    var content: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&content);
+    try writer.writeAll("first row\n");
+    for (0..38) |_| try writer.writeAll("interior row\n");
+    try writer.writeAll("requested row\nlast row\n");
+    const source = writer.buffered();
+    try app.files.receive_source(gpa, source, source.len);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"requested row\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"first row\"") == null);
+    try testing.expect(app.view.take_source() == null);
+}
+
+test "file preview: Add to prompt appends the exact path mention and keeps the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.files.backend = .local;
+    app.diff.surface = .files;
+    app.files.receive(&.{"assets/logo mark.png"});
+    app.composer.set_text("Check this");
+    try screen.settle();
+    try screen.t.push(.{ .mouse = .{
+        .button = .right,
+        .action = .press,
+        .position = try Testing.center_of(screen.ctx, "files_path"),
+    } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "file_add_to_prompt");
+    try screen.settle();
+    try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", app.composer.text());
+    try testing.expectEqual(app.composer.len, app.composer.caret);
+    try testing.expectEqual(.composer, app.focus);
+    try testing.expect(app.files.wanted_path() == null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const expanded = try app.composer.send_text(arena.allocator());
+    try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", expanded);
+}
+
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;

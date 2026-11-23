@@ -259,9 +259,7 @@ pub const DiffView = struct {
         chip: ymui.Id,
         path_bytes: []const u8,
     ) Error!void {
-        for (0..view.count) |i| {
-            const index: u32 = @intCast(i);
-            if (!std.mem.eql(u8, view.path(index), path_bytes)) continue;
+        if (view.find_path(path_bytes)) |index| {
             try ymui.animation.animate(ctx, @src(), chip, 0, .{
                 .from = 32,
                 .to = 0,
@@ -272,8 +270,15 @@ pub const DiffView = struct {
             view.files[index].open = true;
             view.reveal = .{ .file = @fromBackingInt(index), .chip = chip };
             ctx.refresh(@src());
-            return;
         }
+    }
+
+    pub fn find_path(view: *const DiffView, path_bytes: []const u8) ?u32 {
+        for (0..view.count) |i| {
+            const index: u32 = @intCast(i);
+            if (std.mem.eql(u8, view.path(index), path_bytes)) return index;
+        }
+        return null;
     }
 
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {

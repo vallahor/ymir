@@ -465,6 +465,23 @@ main :: proc() {
   builders.themes_matrix(fx)
 end
 
+-- A clean repository with a nested file, a 60-line source file and two non-text files.
+function builders.files_tree(fx)
+  local lines = {}
+  for n = 1, 60 do lines[n] = ("line %d of main\n"):format(n) end
+  local png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489" ..
+    "0000000d4944415478da63fccfc0f01f00050102015fc8f1d20000000049454e44ae426082"
+  repo(fx, "launch", {
+    [".gitignore"] = "secret.log\n",
+    ["secret.log"] = "do not list me\n",
+    ["README.md"] = "# Title here\n\nSome **bold** words.\n",
+    ["src/main.txt"] = table.concat(lines),
+    ["src/nested/deep.txt"] = "hello deep\n",
+    ["logo.png"] = png:gsub("..", function(pair) return string.char(tonumber(pair, 16)) end),
+    ["blob.bin"] = string.rep("\0", 3000),
+  })
+end
+
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
@@ -487,6 +504,7 @@ local USES = {
   themes_custom = { "themes_custom" },
   themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
+  files_tree = { "files_chip", "files_tree", "files_view", "wave1_files_btns" },
 }
 
 local builder_of = {}
