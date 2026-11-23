@@ -127,6 +127,8 @@ pub const Chosen = union(enum) {
     /// The model setting at this index of the schema list (`model`, `fallback`,
     /// `review_model`) takes the model at entry `model`, at `scope`.
     model_of: struct { entry: u8, model: u32, scope: wire.WriteScope },
+    /// Change one member of the global context object.
+    context: schema_file.ContextEdit,
 };
 
 /// What a row does on Enter.
@@ -461,6 +463,7 @@ pub const Palette = struct {
         return switch (listed[@min(palette.cursor, listed.len - 1)].action) {
             .chosen => |chosen| switch (chosen) {
                 .setting => |setting| @fromBackingInt(setting.value),
+                .context => null,
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
@@ -957,6 +960,7 @@ pub const Palette = struct {
                 const entry = &schema.entries[reset.entry];
                 return .{ .key = entry.key(), .value = .null, .scope = reset.scope };
             },
+            .context => return null,
             .model_of => |pick| {
                 if (pick.entry >= schema.len) return null;
                 if (pick.model >= palette.entries.items.len) return null;

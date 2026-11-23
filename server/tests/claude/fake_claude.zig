@@ -14,7 +14,8 @@
 //!   unless a user line that starts with `DEAF` came first;
 //! - `tool`: asks `can_use_tool` for a Bash call first (the command is the user text) and
 //!   replies with the behavior of the answer.
-//! Each start adds a line `start` to `starts.txt` in the working folder.
+//! Each start adds a line `start` to `starts.txt` in the working folder, and each control
+//! request adds its subtype to `controls.txt`.
 const std = @import("std");
 
 const Mode = enum { reply, args, settings, hang, crash, slow, tool };
@@ -59,6 +60,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, kind.string, "control_request")) {
             const request_id = message.object.get("request_id").?.string;
             const subtype = message.object.get("request").?.object.get("subtype").?.string;
+            try append_line(io, a, "controls.txt", subtype);
             if (mode != .slow or !working or deaf or !std.mem.eql(u8, subtype, "interrupt"))
                 continue;
             working = false;

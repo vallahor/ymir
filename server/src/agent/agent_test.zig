@@ -44,6 +44,7 @@ const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
+const ChatgptLogin = @import("../runner/chatgpt_login.zig");
 const session = @import("../session/session.zig");
 
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -100,7 +101,7 @@ const Harness = struct {
         h.finished = true;
         h.native.deinit();
         // The server's last read ends when the client closes its connection.
-        h.serving.await(testing.io) catch {};
+        try h.serving.await(testing.io);
     }
 
     fn start_recovery(h: *Harness, replies: []const fake.Reply, tools: *TestTools) !void {
@@ -181,6 +182,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
+            .note => |note| try w.print("note {t} {s}\n", .{ note.level, note.text }),
             .compaction => |item| try w.print("compaction {s}\n", .{item.summary}),
             .retry_start => |retry| try w.print("retry {d}/{d} {t}\n", .{
                 retry.attempt,
@@ -1337,11 +1339,46 @@ test "agent core: a cancel during the stream ends the call" {
     defer h.close();
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "go" });
-    try h.server.hanging.wait(testing.io);
+    try h.server.hanging.waitTimeout(testing.io, .{
+        .duration = .{ .raw = .fromSeconds(5), .clock = .awake },
+    });
     try testing.expect(agent.abort());
     try testing.expect(agent.next() == null);
     try testing.expectEqual(@as(usize, 1), h.native.history.items().len);
     try h.finish();
+}
+
+test "agent core: a prompt after a stop sends the resolved mention to the provider" {
+    const replies = [_]fake.Reply{ .hang, .{ .script = .{ .text = "resumed" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var tools: TestTools = .{
+        .text = "{\"items\":[{\"path\":\"a.zig\",\"name\":\"first\",\"kind\":\"function\"," ++
+            "\"first\":1,\"last\":1,\"depth\":0,\"text\":\"fn first() void {}\"}]}",
+    };
+    defer tools.runs.deinit(testing.allocator);
+    h.native.tools = tools.tools();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "Stop this turn" });
+    try h.server.hanging.waitTimeout(testing.io, .{
+        .duration = .{ .raw = .fromSeconds(5), .clock = .awake },
+    });
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt(.{ .text = "Now read @a.zig:first@" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("start\ndelta resumed\nend resumed\ndone\n", out.written());
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = try last_user_text(arena.allocator(), h.server.bodies.items[1]);
+    try testing.expect(std.mem.startsWith(u8, text, "Now read @a.zig:first@\n\n"));
+    try testing.expectEqual(1, std.mem.count(u8, text, "fn first() void {}"));
 }
 
 test "agent core: a failed call is sent again and the turn completes" {
@@ -1776,31 +1813,178 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     try testing.expectEqual(1, tools.ends);
 }
 
+/// A host-managed login that counts its calls; its renewal gives `fresh` with one note.
+const TestLogin = struct {
+    prepared: u32 = 0,
+    renewals: u32 = 0,
+    /// The prepare step renews: the request gets no second renewal.
+    prepare_renews: bool = false,
+    /// The prepare step finds no credential.
+    failure: ?[]const u8 = null,
+    fresh: []const u8 = "renewed-token",
+
+    fn login(test_login: *TestLogin) Native.Login {
+        return .{ .context = test_login, .prepare_fn = prepare, .renew_fn = renew };
+    }
+
+    fn prepare(
+        context: *anyopaque,
+        _: transport.Link,
+        current: Credential,
+        _: []u8,
+        _: Native.Login.Note,
+    ) Native.Login.Prepared {
+        const test_login: *TestLogin = @ptrCast(@alignCast(context));
+        test_login.prepared += 1;
+        return .{
+            .credential = current,
+            .renewed = test_login.prepare_renews,
+            .failure = test_login.failure,
+        };
+    }
+
+    fn renew(
+        context: *anyopaque,
+        _: transport.Link,
+        _: Credential,
+        _: []u8,
+        note: Native.Login.Note,
+    ) ?Credential {
+        const test_login: *TestLogin = @ptrCast(@alignCast(context));
+        test_login.renewals += 1;
+        note.send(.info, "renewing the test login");
+        return .{ .secret = test_login.fresh };
+    }
+};
+
+const LOGIN_REFUSED: fake.Reply = .{
+    .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
+};
+
+test "agent login: a refused request renews once and sends the same body with the new token" {
+    const replies = [_]fake.Reply{ LOGIN_REFUSED, HANDOFF_FINAL, RECOVERY_SPARE };
+    var login: TestLogin = .{};
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Renew and send again." });
+    try pull(&h.native, &out, null);
+    // The renewal's note reaches the user; the resend is quiet: no retry and no failure.
+    try testing.expectEqualStrings(
+        "note info renewing the test login\nstart\ndelta finished the task\n" ++
+            "end finished the task\ndone\n",
+        out.written(),
+    );
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expectEqualStrings(bodies[0], bodies[1]);
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
+    try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
+    try testing.expectEqual(1, login.prepared);
+    try testing.expectEqual(1, login.renewals);
+}
+
+test "agent login: a login with no credential fails the request before a send" {
+    const replies = [_]fake.Reply{RECOVERY_SPARE};
+    var login: TestLogin = .{ .failure = "No Claude subscription login found" };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "No login." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("failure No Claude subscription login found\n", out.written());
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(0, bodies.len);
+    try testing.expectEqual(0, login.renewals);
+}
+
+test "agent login: a login renewed before the request gets no second renewal" {
+    const refusals: [recover.AUTH_RETRIES + 1]fake.Reply = @splat(LOGIN_REFUSED);
+    const replies = refusals ++ [_]fake.Reply{RECOVERY_SPARE};
+    var login: TestLogin = .{ .prepare_renews = true };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Renewed already." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "failure HTTP 401: token expired");
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(refusals.len, bodies.len);
+    try testing.expectEqual(0, login.renewals);
+}
+
+test "agent login: a refused ChatGPT token is renewed at the token endpoint, then sent again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The env file lives in a private folder: no HOME and no user file is read.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "CHATGPT_ACCESS_TOKEN=test-key\n" ++
+        "CHATGPT_REFRESH_TOKEN=old-refresh\nCHATGPT_CLIENT_ID=fake-client\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const env_path = try std.fs.path.join(arena, &.{ base, "env" });
+    // One fake server is the provider and the token endpoint: the requests come in order.
+    const tokens: fake.Reply = .{ .status = .{
+        .code = 200,
+        .body = "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\"," ++
+            "\"expires_in\":3600}",
+    } };
+    const replies = [_]fake.Reply{ LOGIN_REFUSED, tokens, HANDOFF_FINAL, RECOVERY_SPARE };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(gpa);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var chatgpt: ChatgptLogin = .init(gpa, io, env_path);
+    chatgpt.token_url = try arena.print("http://127.0.0.1:{d}/oauth/token", .{h.server.port});
+    h.native.config.login = chatgpt.login();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Renew the ChatGPT login." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "end finished the task\ndone\n");
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(3, bodies.len);
+    try testing.expectEqualStrings(
+        "grant_type=refresh_token&client_id=fake-client&refresh_token=old-refresh",
+        bodies[1],
+    );
+    try testing.expectEqualStrings(bodies[0], bodies[2]);
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
+    try testing.expectEqualStrings("Bearer new-access", routes[2].authorization);
+    const saved = try tmp.dir.readFileAlloc(io, "env", arena, .limited(4096));
+    try expect_body(saved, "CHATGPT_ACCESS_TOKEN=new-access\n");
+    try expect_body(saved, "CHATGPT_REFRESH_TOKEN=new-refresh\n");
+}
+
 test "agent handoff: a refused managed login can use fallback only once" {
     const refused: fake.Reply = .{ .status = .{ .code = 401, .body = "login refused" } };
-    const attempt_count = recover.AUTH_RETRIES + 1;
+    // The first refusal, the resend after the renewal, then the transport's retries.
+    const attempt_count = recover.AUTH_RETRIES + 2;
     const primary: [attempt_count]fake.Reply = @splat(refused);
     const replies = primary ++ [_]fake.Reply{HANDOFF_FINAL} ++ primary ++
         [_]fake.Reply{RECOVERY_SPARE};
-    const Login = struct {
-        renewals: u32 = 0,
-
-        fn prepare(
-            _: *anyopaque,
-            _: transport.Link,
-            current: Credential,
-            _: []u8,
-        ) transport.Login.Prepared {
-            return .{ .credential = current };
-        }
-
-        fn renew(context: *anyopaque, _: transport.Link, _: Credential, _: []u8) ?Credential {
-            const login: *@This() = @ptrCast(@alignCast(context));
-            login.renewals += 1;
-            return .{ .secret = "renewed-primary" };
-        }
-    };
-    var login: Login = .{};
+    var login: TestLogin = .{ .fresh = "renewed-primary" };
     var tools: TestTools = .{};
     defer tools.runs.deinit(testing.allocator);
     var h: Harness = undefined;
@@ -1809,11 +1993,7 @@ test "agent handoff: a refused managed login can use fallback only once" {
     handoff_main(&h);
     const worker = handoff_worker(&h);
     h.descriptor.auth = .subscription;
-    h.native.config.transport.login = .{
-        .context = &login,
-        .prepare_fn = Login.prepare,
-        .renew_fn = Login.renew,
-    };
+    h.native.config.login = login.login();
     h.native.config.fallback = .{
         .descriptor = &worker,
         .model = "backup",
@@ -2072,30 +2252,41 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
+/// A script catalog with no tools: a codemode run under it calls only helpers.
+const EmptyCatalog = struct {
+    const Catalog = @import("../codemode/catalog.zig");
+
+    fn list(_: *anyopaque) []const Catalog.Tool {
+        return &.{};
+    }
+    fn start(
+        _: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+        _: *const std.atomic.Value(bool),
+    ) Catalog.StartError!Catalog.CallId {
+        return error.UnknownTool;
+    }
+    fn wait(
+        _: *anyopaque,
+        _: Catalog.CallId,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}!Catalog.Result {
+        unreachable; // No call started.
+    }
+
+    fn catalog(unused: *u8) Catalog.Catalog {
+        return .{ .context = unused, .vtable = &.{
+            .list = list,
+            .start = start,
+            .wait = wait,
+        } };
+    }
+};
+
 test "agent core: codemode checkpoint and rewind schedule changes after the script" {
     const AgentTool = @import("../codemode/agent_tool.zig");
-    const Catalog = @import("../codemode/catalog.zig");
-    const Empty = struct {
-        fn list(_: *anyopaque) []const Catalog.Tool {
-            return &.{};
-        }
-        fn start(
-            _: *anyopaque,
-            _: []const u8,
-            _: []const u8,
-            _: bool,
-            _: *const std.atomic.Value(bool),
-        ) Catalog.StartError!Catalog.CallId {
-            return error.UnknownTool;
-        }
-        fn wait(
-            _: *anyopaque,
-            _: Catalog.CallId,
-            _: std.mem.Allocator,
-        ) error{OutOfMemory}!Catalog.Result {
-            unreachable; // No call started.
-        }
-    };
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             if (std.mem.eql(u8, call.id, "blocked")) return .{ .deny = "script not admitted" };
@@ -2115,7 +2306,8 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         // The second rewind can still use the checkpoint. Only its report takes effect.
         .{ .recorded = one_call("report", "codemode", "{\\\"code\\\":\\\"" ++
             "text(tools.rewind{report='discarded first report'}); " ++
-            "return tools.rewind{report='bug at a.zig:7', files=true, force=true}\\\"}") },
+            "return tools.rewind{report='bug at a.zig:7', brief='compact clue', " ++
+            "done=true, files=true, force=true}\\\"}") },
         .{ .script = .{ .text = "done" } },
     };
     for ([_]@import("../codemode/stream.zig").Mode{ .off, .on }) |mode| {
@@ -2123,17 +2315,20 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         var codemode_tool: AgentTool = .{
             .gpa = testing.allocator,
             .io = testing.io,
-            .catalog = .{ .context = &unused, .vtable = &.{
-                .list = Empty.list,
-                .start = Empty.start,
-                .wait = Empty.wait,
-            } },
+            .catalog = EmptyCatalog.catalog(&unused),
             .mode = mode,
         };
         defer codemode_tool.deinit();
         var h: Harness = undefined;
         try h.start(&replies, false);
         defer h.close();
+        const criteria: []const []const u8 = if (mode == .off) &.{"Shows the fix"} else &.{};
+        var plan = try open_rewind_plan("main", criteria);
+        defer plan.db.close();
+        h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .main = .{
+            .cwd = "/p",
+            .session = "s_test",
+        } } };
         h.native.tools = codemode_tool.tools();
         h.native.gate = .{ .check_fn = Gate.check };
         h.native.set_tools_mode(.codemode);
@@ -2148,7 +2343,8 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         try h.finish();
         const bodies = h.server.bodies.items;
         try testing.expectEqual(replies.len, bodies.len);
-        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") != null);
+        // The codemode description is the reference's: it adds no checkpoint line.
+        try testing.expect(std.mem.find(u8, bodies[0], "tools.checkpoint{goal=...}") == null);
         try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
         try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
         try testing.expect(std.mem.find(u8, bodies[1], "checkpoint did not run") != null);
@@ -2160,8 +2356,67 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
         try testing.expect(std.mem.find(u8, last, "discarded first report") == null);
         try testing.expect(std.mem.find(u8, last, "checkpoint script finished") != null);
         try testing.expect(std.mem.find(u8, last, "Checkpoint set (find it)") != null);
-        try testing.expect(std.mem.find(u8, last, "bug at a.zig:7\\n" ++ rewind.FILES_OFF) != null);
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const step_outcome = if (mode == .off)
+            "still active (not done: criterion 1 is unchecked.)"
+        else
+            "done; next: step 2 \"Continue\" is active";
+        try testing.expectEqualStrings(try arena.print(
+            "<system-reminder>Exploration report (the 4 messages since the checkpoint left " ++
+                "the context):\nbug at a.zig:7\nFiles: file snapshots are off in this session; " ++
+                "nothing was restored.\n(Rewind done: do not call rewind again. " ++
+                "P1 step 1 \"Explore\": brief saved; {s}.)</system-reminder>",
+            .{step_outcome},
+        ), try last_user_text(arena, last));
+        const saved = (try rewind_planner.load(plan.db, arena, plan.id)).?;
+        try testing.expectEqualStrings(if (mode == .off) "" else "compact clue", saved.steps[0].brief);
+        const first_state: rewind_planner.StepState = if (mode == .off) .active else .done;
+        const next_state: rewind_planner.StepState = if (mode == .off) .todo else .active;
+        try testing.expectEqual(first_state, saved.steps[0].state);
+        try testing.expectEqual(next_state, saved.steps[1].state);
     }
+}
+
+test "agent core: the first codemode call of an answer runs streamed; a later call runs whole" {
+    const AgentTool = @import("../codemode/agent_tool.zig");
+    const two_scripts =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"first\",\"type\":\"function\",\"function\":{\"name\":" ++
+        "\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"local x = 1\\\\nerror('one')\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"second\",\"type\":\"function\",\"function\":{\"name\":" ++
+        "\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"local x = 1\\\\nerror('two')\\\"}\"}}" ++
+        "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{ .{ .recorded = two_scripts }, .{ .script = .{ .text = "done" } } };
+    var unused: u8 = 0;
+    var codemode_tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = EmptyCatalog.catalog(&unused),
+        .mode = .on,
+    };
+    defer codemode_tool.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.tools = codemode_tool.tools();
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run both" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 2), bodies.len);
+    errdefer std.debug.print("request 2:\n{s}\n", .{bodies[1]});
+    // A streamed run quotes no source line of its error, as the reference's streamed run.
+    try testing.expect(std.mem.find(u8, bodies[1], ":2: one") != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "| error('one')") == null);
+    // The later call of the same answer runs whole and quotes its line.
+    try testing.expect(std.mem.find(u8, bodies[1], "| error('two')") != null);
 }
 
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
@@ -2182,7 +2437,7 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     );
     try testing.expect(h.native.rewind.mark == .none);
     try testing.expect(h.native.rewind.rewound);
-    try testing.expectEqual(@as(usize, 4), h.native.history.items().len);
+    try testing.expectEqual(@as(usize, 5), h.native.history.items().len);
     // A fresh prefix follows the rewritten history.
     try testing.expectEqual(prompt.Why.rewrite, h.native.pin_why.?);
     try h.finish();
@@ -2193,12 +2448,104 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     try testing.expect(std.mem.find(u8, bodies[2], "explore-cmd") != null);
     try testing.expect(std.mem.find(u8, bodies[3], "explore-cmd") == null);
     try testing.expect(std.mem.find(u8, bodies[3], "Checkpoint set (find the bug).") != null);
-    try testing.expect(std.mem.find(u8, bodies[3], "[ymir rewind] Exploration report (the 4 " ++
-        "messages since the checkpoint left the context):\\nthe bug is at a.zig:7\\n(Rewind " ++
-        "done: do not call rewind again.)") != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (the 4 messages since the checkpoint left " ++
+            "the context):\nthe bug is at a.zig:7\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[3]),
+    );
 }
 
-test "agent core: rewind: the log keeps the exploration; a reopened session has it and the report" {
+test "agent core: rewind keeps the exploration after a fold and sends the reminder" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("r1", "rewind", "{\\\"report\\\":\\\"found it\\\"}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.rewind.mark = .folded;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "keep this exploration" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "keep this exploration") != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (kept):\nfound it\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[1]),
+    );
+}
+
+const rewind_planner = @import("../workers/planner.zig");
+
+fn open_rewind_plan(
+    who: []const u8,
+    criteria: []const []const u8,
+) !struct { db: rewind_planner.Db, id: i64 } {
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    errdefer db.close();
+    const created = try rewind_planner.create(db, "/p", "s_test", "Plan", "", &.{
+        .{ .title = "Explore", .who = who, .accept = criteria },
+        .{ .title = "Continue", .needs = &.{1} },
+    }, 1);
+    return .{ .db = db, .id = switch (created) {
+        .ok => |id| id,
+        .refused => return error.TestUnexpectedResult,
+    } };
+}
+
+test "agent core: rewind keeps the exploration and reports unavailable file snapshots" {
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call(
+            "r1",
+            "rewind",
+            "{\\\"report\\\":\\\"found it\\\",\\\"files\\\":true}",
+        ) },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var plan = try open_rewind_plan("main", &.{});
+    defer plan.db.close();
+    h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .main = .{
+        .cwd = "/p",
+        .session = "s_test",
+    } } };
+    h.native.rewind.mark = .folded;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "keep this exploration" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[1], "keep this exploration") != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (kept):\nfound it\n" ++
+            "Files: file snapshots are off in this session; nothing was restored.\n" ++
+            "(Rewind done: do not call rewind again. P1 step 1 \"Explore\": brief saved; " ++
+            "still active: end it with plan step when its work is done.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[1]),
+    );
+    const saved = (try rewind_planner.load(plan.db, scratch.allocator(), plan.id)).?;
+    try testing.expectEqualStrings("found it", saved.steps[0].brief);
+    try testing.expectEqual(.active, saved.steps[0].state);
+}
+
+test "agent core: rewind: the log keeps the exploration but not the reminder" {
     var log: MemoryLog = .{};
     defer log.deinit();
     testing.allocator.free(try run_session(&log, &REWIND_REPLIES, &.{.{ .prompt = "fix it" }}));
@@ -2212,6 +2559,7 @@ test "agent core: rewind: the log keeps the exploration; a reopened session has 
         "the bug is at a.zig:7",
     ) orelse return error.TestUnexpectedResult;
     try testing.expect(explored < report and report < std.mem.find(u8, body, "second question").?);
+    try testing.expect(std.mem.find(u8, body, "<system-reminder>Exploration report") == null);
 }
 
 test "agent core: rewind with files and no file snapshots says so; a rewind with no checkpoint fails" {
@@ -2238,11 +2586,15 @@ test "agent core: rewind with files and no file snapshots says so; a rewind with
     try testing.expect(
         std.mem.find(u8, bodies[1], "rewind: no checkpoint (call checkpoint first)") != null,
     );
-    try testing.expect(std.mem.find(
-        u8,
-        bodies[3],
-        "the 2 messages since the checkpoint left the context):\\nit failed\\n" ++ rewind.FILES_OFF,
-    ) != null);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (the 2 messages since the checkpoint left " ++
+            "the context):\nit failed\n" ++
+            "Files: file snapshots are off in this session; nothing was restored.\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try last_user_text(scratch.allocator(), bodies[3]),
+    );
 }
 
 /// Tools whose `bash` call changes the files of `dir` as the shell command
@@ -2317,6 +2669,46 @@ fn start_undo(
     );
 }
 
+test "agent core: rewind sends distinct tails for a missing checkpoint snapshot and unchanged files" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var env = try testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    var undo = try start_undo(&tmp, arena, &env);
+    defer undo.deinit();
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_call("c", "checkpoint", "{\\\"goal\\\":\\\"look\\\"}") },
+        .{ .recorded = one_call("r", "rewind", "{\\\"report\\\":\\\"checked\\\",\\\"files\\\":true}") },
+        .{ .script = .{ .text = "done" } },
+    };
+    for ([_]bool{ false, true }) |snapshot| {
+        const requests: []const fake.Reply = if (snapshot) &replies else replies[1..];
+        var h: Harness = undefined;
+        try h.start(requests, false);
+        defer h.close();
+        h.native.hooks = undo.hooks();
+        if (!snapshot) h.native.rewind.mark = .folded;
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "look" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        const bodies = h.server.bodies.items;
+        try testing.expectEqual(requests.len, bodies.len);
+        const end = "\n(Rewind done: do not call rewind again.)</system-reminder>";
+        const wanted = if (snapshot)
+            "<system-reminder>Exploration report (the 2 messages since the checkpoint left " ++
+                "the context):\nchecked\nFiles: nothing to restore." ++ end
+        else
+            "<system-reminder>Exploration report (kept):\nchecked\n" ++
+                "Files: the checkpoint has no snapshot; nothing was restored." ++ end;
+        try testing.expectEqualStrings(wanted, try last_user_text(arena, bodies[bodies.len - 1]));
+    }
+}
+
 fn read_or_none(dir: std.Io.Dir, arena: std.mem.Allocator, name: []const u8) []const u8 {
     return dir.readFileAlloc(testing.io, name, arena, .limited(1 << 16)) catch "<none>";
 }
@@ -2344,6 +2736,13 @@ test "agent core: rewind with files puts back the files the exploration changed 
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
+    var plan = try open_rewind_plan("yw_test", &.{});
+    defer plan.db.close();
+    h.native.config.rewind_plan = .{ .db = plan.db, .target = .{ .worker = .{
+        .id = "yw_test",
+        .plan = plan.id,
+        .step = 1,
+    } } };
     var w: WritingTools = .{ .dir = tmp.dir };
     h.native.tools = w.tools();
     h.native.hooks = undo.hooks();
@@ -2357,11 +2756,16 @@ test "agent core: rewind with files puts back the files the exploration changed 
     try testing.expectEqualStrings("<none>", read_or_none(tmp.dir, arena, "made.txt"));
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 4), bodies.len);
-    try testing.expect(std.mem.find(
-        u8,
-        bodies[3],
-        "it did not work\\nFiles restored (3): f.txt, gone.txt, made.txt\\n",
-    ) != null);
+    try testing.expectEqualStrings(
+        "<system-reminder>Exploration report (the 4 messages since the checkpoint left " ++
+            "the context):\nit did not work\nFiles restored (3): f.txt, gone.txt, made.txt\n" ++
+            "(Rewind done: do not call rewind again. P1 step 1 \"Explore\": brief saved; " ++
+            "still active: end it with plan step when its work is done.)</system-reminder>",
+        try last_user_text(arena, bodies[3]),
+    );
+    const saved = (try rewind_planner.load(plan.db, arena, plan.id)).?;
+    try testing.expectEqualStrings("it did not work", saved.steps[0].brief);
+    try testing.expectEqual(.active, saved.steps[0].state);
 }
 
 test "agent core: file undo: a turn whose bash call writes is undone: the edit, the removal and the new file" {
@@ -3503,7 +3907,11 @@ test "runner restart restores saved answer usage for session stats and read" {
     options.agent = restarted.native.agent();
     var runner = try Runner.open(gpa, testing.io, &out.writer, options);
     defer runner.close();
-    try testing.expectEqualDeep(before, try read_usage_replies(&runner, &out));
+    const after = try read_usage_replies(&runner, &out);
+    try testing.expectEqual(null, after.context_tokens);
+    var expected = before;
+    expected.context_tokens = null;
+    try testing.expectEqualDeep(expected, after);
 }
 
 fn read_usage_replies(
@@ -4023,9 +4431,24 @@ test "agent history log: fold scaling survives a restart for threshold and compa
         defer testing.allocator.free(reopened);
         try testing.expectEqualStrings(live, reopened);
         try testing.expectEqual(uninterrupted.rows.items.len, restarted.rows.items.len);
-        for (uninterrupted.rows.items, restarted.rows.items) |left, right| {
+        try testing.expect(uninterrupted.rows.items.len > 0);
+        const last = uninterrupted.rows.items.len - 1;
+        for (uninterrupted.rows.items[0..last], restarted.rows.items[0..last]) |left, right| {
             try testing.expectEqualStrings(left, right);
         }
+        // The final request rewrites a held pin or makes a new pin after a restart.
+        const live_head, const live_tail = std.mem.cut(
+            u8,
+            uninterrupted.rows.items[last],
+            ",\"cacheWhy\":\"rewrite\"",
+        ) orelse return error.TestUnexpectedResult;
+        const reopened_head, const reopened_tail = std.mem.cut(
+            u8,
+            restarted.rows.items[last],
+            ",\"cacheWhy\":\"new\"",
+        ) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(live_head, reopened_head);
+        try testing.expectEqualStrings(live_tail, reopened_tail);
     }
 }
 
@@ -4049,6 +4472,8 @@ fn scaled_fold(log: *MemoryLog, forced: bool, reload: bool) ![]u8 {
     if (!reload) {
         try agent.prompt(.{ .text = &large });
         try pull(&h.native, &out, null);
+        try testing.expectStringEndsWith(out.written(), "done\n");
+        out.clearRetainingCapacity();
     }
     if (forced) {
         var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4059,8 +4484,8 @@ fn scaled_fold(log: *MemoryLog, forced: bool, reload: bool) ![]u8 {
     }
     try agent.prompt(.{ .text = "Next." });
     try pull(&h.native, &out, null);
-    try h.finish();
-    const bodies = h.server.bodies.items;
+    try testing.expectStringEndsWith(out.written(), "done\n");
+    const bodies = try h.finish_recovery();
     try testing.expectEqual(@as(usize, if (reload) 2 else 3), bodies.len);
     const summary = bodies[bodies.len - 2];
     const conversation = try std.mem.concat(testing.allocator, u8, &.{

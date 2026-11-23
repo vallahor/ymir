@@ -101,6 +101,7 @@ pub fn run(
     args_json: []const u8,
     structured: bool,
     stop: *const std.atomic.Value(bool),
+    presentation: bash.Presentation,
 ) Result {
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
     const args = files.Args.parse(arena, args_json);
@@ -121,7 +122,15 @@ pub fn run(
         .grep => files.grep(arena, context, args, structured, search),
         .find => files.find(arena, context, args, structured, search),
         .ls => files.ls(arena, context, args, structured),
-        .bash => bash.run(arena, harness.shells(), &harness.spill, args, structured, stop),
+        .bash => bash.run(
+            arena,
+            harness.shells(),
+            &harness.spill,
+            args,
+            structured,
+            stop,
+            presentation,
+        ),
     } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
     // The call was open at the interrupt (01 section 6.9).
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
@@ -216,6 +225,7 @@ fn run_call(harness: *Harness, index: usize) Result {
         call.args_json,
         call.structured,
         call.stop,
+        .script,
     );
 }
 

@@ -1487,7 +1487,30 @@ fn record_diff_row(
     try writer.writeByte('\n');
 }
 
-test "app Diff pixels: open rows use the panel, line fills, gutters and stripes" {
+fn expect_diff_ink(
+    frame: *const ymui.command.Frame,
+    row: ymui.metrics.Rect,
+    bytes: []const u8,
+    color: ymui.command.Rgba,
+    code: ymui.command.CodeRole,
+) !void {
+    for (frame.commands) |*command| {
+        if (command.box.x < row.x or command.box.y < row.y) continue;
+        if (command.box.x >= row.x + row.width) continue;
+        if (command.box.y >= row.y + row.height) continue;
+        const ink = switch (command.kind) {
+            .text => |ink| ink,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, bytes, std.mem.trimStart(u8, frame.bytes(ink.text), " "))) continue;
+        try testing.expectEqual(code, frame.user_data(command).?.code);
+        try testing.expectEqual(color, ink.color);
+        return;
+    }
+    return error.MissingDiffInk;
+}
+
+test "app Diff pixels: open rows use the panel, line fills, gutters and ink" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
@@ -1507,10 +1530,21 @@ test "app Diff pixels: open rows use the panel, line fills, gutters and stripes"
         try record.writer.print("{s} surface={x:0>8}\n", .{ name, surface_value(panel) });
         const tags = [_][]const u8{ "diff_line_0", "diff_line_1", "diff_line_2" };
         const kinds = [_][]const u8{ "context", "remove", "add" };
-        for (tags, kinds) |tag, kind| {
+        const theme = &ctx.options.theme;
+        const context_ink = if (std.mem.eql(u8, name, "targino"))
+            ymui.command.Rgba{ .r = 0x49, .g = 0x34, .b = 0x41, .a = 255 }
+        else
+            theme.rgba(.faint_text);
+        const numbers = [_][]const u8{ "1", "2", "2" };
+        const inks = [_]ymui.command.Rgba{ context_ink, theme.rgba(.danger), theme.rgba(.success) };
+        for (tags, kinds, numbers, inks) |tag, kind, number, ink| {
+            const row = try box_of(ctx, tag);
+            try expect_diff_ink(&frame, row, number, ink, .none);
             try record.writer.writeAll(kind);
-            try record_diff_row(&record.writer, &frame, try box_of(ctx, tag));
+            try record_diff_row(&record.writer, &frame, row);
         }
+        const added = try box_of(ctx, tags[2]);
+        try expect_diff_ink(&frame, added, "new", theme.code.get(.keyword), .keyword);
     }
     try expect_golden("diff_open_pixels.txt", record.written());
 }
@@ -1665,7 +1699,40 @@ test "app right pane: the tab strip, the toolbar and the file rows, in pixels" {
     try testing.expectEqual(36, toast.height);
     try testing.expectEqual(1400 - 16, toast.x + toast.width);
     try testing.expectEqual(900 - 16, toast.y + toast.height);
-    try expect_golden("right_pane_pixels.txt", t.recorded());
+    try expect_right_pane_pixels(t.recorded());
+}
+
+fn expect_right_pane_pixels(record: []const u8) !void {
+    // The reference insets the 380 px card by 12 px on each side, then cuts off
+    // the 20 px close control, two 12 px gaps and the measured 136 px action.
+    // That leaves 176 px for the message. Clay stops distributing space within
+    // 0.01 px of the target. Check those three coordinates, and no others, with
+    // that tolerance: both records paint the same pixels at density 1.
+    const message_x = 1004 + 12;
+    const message_width = 380 - 2 * 12 - 20 - 2 * 12 - 136;
+    const action_x = message_x + message_width + 12;
+    const close_x = action_x + 136 + 12 + (20 - 16) / 2;
+    var expected: []const u8 = @embedFile("testdata/right_pane_pixels.txt");
+    var actual = record;
+    const coordinates = [_]struct { golden: []const u8, end: u8, pixel: f32 }{
+        .{ .golden = "176.00684x16 z=5", .end = 'x', .pixel = message_width },
+        .{ .golden = "1204.0068,858", .end = ',', .pixel = action_x },
+        .{ .golden = "1354.0068,858", .end = ',', .pixel = close_x },
+    };
+    for (coordinates) |coordinate| {
+        const prefix = std.mem.find(u8, expected, coordinate.golden) orelse unreachable;
+        try testing.expect(actual.len >= prefix);
+        try testing.expectEqualStrings(expected[0..prefix], actual[0..prefix]);
+        expected = expected[prefix..];
+        actual = actual[prefix..];
+        const end = std.mem.findScalar(u8, actual, coordinate.end) orelse
+            return error.MissingCoordinate;
+        const value = try std.fmt.parseFloat(f32, actual[0..end]);
+        try testing.expectApproxEqAbs(coordinate.pixel, value, 0.01);
+        actual = actual[end..];
+        expected = expected[std.mem.findScalar(u8, expected, coordinate.end).?..];
+    }
+    try testing.expectEqualStrings(expected, actual);
 }
 
 test "app right pane: the terminal form at 150 columns" {

@@ -30,6 +30,8 @@ pub fn main(init: std.process.Init) !u8 {
     const out = &out_file.interface;
     var init_options: std.ArrayList(u8) = .empty;
     defer init_options.deinit(init.gpa);
+    var root_uri: std.ArrayList(u8) = .empty;
+    defer root_uri.deinit(init.gpa);
     var messages: u32 = 0;
     while (messages < MESSAGES_MAX) : (messages += 1) {
         var scratch: std.heap.ArenaAllocator = .init(init.gpa);
@@ -43,6 +45,7 @@ pub fn main(init: std.process.Init) !u8 {
         const params = message.object.get("params") orelse .null;
         if (std.mem.eql(u8, method, "exit")) return 0;
         if (std.mem.eql(u8, method, "initialize")) {
+            try root_uri.appendSlice(init.gpa, params.object.get("rootUri").?.string);
             const options = params.object.get("initializationOptions") orelse .null;
             try init_options.appendSlice(
                 init.gpa,
@@ -97,15 +100,11 @@ pub fn main(init: std.process.Init) !u8 {
         const document = (params.object.get("textDocument") orelse .null);
         const uri = if (document == .object) document.object.get("uri").?.string else "";
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
-            try arena.print("[{{\"targetUri\":{f},\"targetRange\":{{\"start\":{{\"line\":0," ++
-                "\"character\":0}},\"end\":{{\"line\":2,\"character\":1}}}},\"targetSelectionR" ++
-                "ange\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0," ++
-                "\"character\":8}}}}}}]", .{std.json.fmt(uri, .{})})
+            try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))
-            try arena.print("[{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0," ++
-                "\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}},{{\"uri\":{f}," ++
-                "\"range\":{{\"start\":{{\"line\":1,\"character\":7}},\"end\":{{\"line\":1," ++
-                "\"character\":12}}}}}}]", .{ std.json.fmt(uri, .{}), std.json.fmt(uri, .{}) })
+            try references(arena, uri)
+        else if (std.mem.eql(u8, method, "workspace/symbol"))
+            try workspace_symbols(arena, params, root_uri.items)
         else if (std.mem.eql(u8, method, "textDocument/hover"))
             try arena.print(
                 "{{\"contents\":{{\"kind\":\"plaintext\",\"value\":{f}}}}}",
@@ -118,12 +117,7 @@ pub fn main(init: std.process.Init) !u8 {
                 },
             )
         else if (std.mem.eql(u8, method, "textDocument/documentSymbol"))
-            "[{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0}," ++
-                "\"end\":{\"line\":2,\"character\":1}},\"selectionRange\":{\"start\":{\"line\"" ++
-                ":0,\"character\":3},\"end\":{\"line\":0,\"character\":8}},\"children\":[{\"na" ++
-                "me\":\"inner\",\"kind\":13,\"range\":{\"start\":{\"line\":1,\"character\":2}," ++
-                "\"end\":{\"line\":1,\"character\":13}},\"selectionRange\":{\"start\":{\"line" ++
-                "\":1,\"character\":2},\"end\":{\"line\":1,\"character\":6}}}]}]"
+            try document_symbols(arena, uri)
         else {
             try send(arena, out, try arena.print(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32601,\"message\":\"unkn" ++
@@ -138,6 +132,71 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 /// The next message body, or null at the end of the input.
+fn definition(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, uri, "/empty.fk")) return "[]";
+    if (std.mem.endsWith(u8, uri, "/many_locations.fk")) {
+        const item = try arena.print("{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0," ++
+            "\"character\":4}},\"end\":{{\"line\":0,\"character\":9}}}}}}", .{std.json.fmt(uri, .{})});
+        return repeated_rows(arena, item, 201);
+    }
+    const long = std.mem.endsWith(u8, uri, "/long.zig");
+    const line: u32 = if (long) 1 else 0;
+    const last: u32 = if (long) 43 else 2;
+    return arena.print("[{{\"targetUri\":{f},\"targetRange\":{{\"start\":{{\"line\":{d}," ++
+        "\"character\":0}},\"end\":{{\"line\":{d},\"character\":1}}}},\"targetSelectionR" ++
+        "ange\":{{\"start\":{{\"line\":{d},\"character\":3}},\"end\":{{\"line\":{d}," ++
+        "\"character\":8}}}}}}]", .{ std.json.fmt(uri, .{}), line, last, line, line });
+}
+
+fn references(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
+    const decl = try arena.print("{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0," ++
+        "\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}", .{std.json.fmt(uri, .{})});
+    const use = try arena.print("{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":1," ++
+        "\"character\":7}},\"end\":{{\"line\":1,\"character\":12}}}}}}", .{std.json.fmt(uri, .{})});
+    if (std.mem.endsWith(u8, uri, "/decl.zig")) return arena.print("[{s}]", .{decl});
+    if (std.mem.endsWith(u8, uri, "/use.zig")) return arena.print("[{s}]", .{use});
+    return arena.print("[{s},{s}]", .{ decl, use });
+}
+
+fn workspace_symbols(arena: std.mem.Allocator, params: std.json.Value, root_uri: []const u8) ![]const u8 {
+    const query = params.object.get("query") orelse return error.MissingQuery;
+    const outside = "{\"name\":\"outside\",\"kind\":12,\"location\":{\"uri\":\"file:///other/library.zig\"," ++
+        "\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":10}}}}";
+    if (std.mem.eql(u8, query.string, "absent")) return "[]";
+    if (std.mem.eql(u8, query.string, "outside")) return "[" ++ outside ++ "]";
+    const uri = try arena.print("{s}/a.fk", .{root_uri});
+    const hit = try arena.print("{{\"name\":\"alpha\",\"kind\":12,\"location\":{{\"uri\":{f}," ++
+        "\"range\":{{\"start\":{{\"line\":0,\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}}}", .{std.json.fmt(uri, .{})});
+    if (std.mem.eql(u8, query.string, "many")) return repeated_rows(arena, hit, 51);
+    if (std.mem.eql(u8, query.string, "mixed")) return arena.print(
+        "[{s},{s},{{\"name\":\"no_uri\",\"kind\":12,\"location\":{{}}}}]",
+        .{ hit, outside },
+    );
+    return error.UnexpectedQuery;
+}
+
+const SINGLE_SYMBOL = "{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0}," ++
+    "\"end\":{\"line\":0,\"character\":8}}}";
+const RANGED_SYMBOL = "{\"name\":\"alpha\",\"kind\":12,\"range\":{\"start\":{\"line\":0,\"character\":0}," ++
+    "\"end\":{\"line\":2,\"character\":1}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":3}," ++
+    "\"end\":{\"line\":0,\"character\":8}}";
+
+fn document_symbols(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, uri, "/empty.fk")) return "[]";
+    if (std.mem.endsWith(u8, uri, "/one_line.fk")) return "[" ++ SINGLE_SYMBOL ++ "]";
+    if (std.mem.endsWith(u8, uri, "/ranged.fk")) return "[" ++ RANGED_SYMBOL ++ "}]";
+    if (std.mem.endsWith(u8, uri, "/many_symbols.fk")) return repeated_rows(arena, SINGLE_SYMBOL, 201);
+    return "[" ++ RANGED_SYMBOL ++ ",\"children\":[{\"name\":\"inner\",\"kind\":13," ++
+        "\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":13}}," ++
+        "\"selectionRange\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":6}}}]}]";
+}
+
+fn repeated_rows(arena: std.mem.Allocator, row: []const u8, count: u32) ![]const u8 {
+    const items = try arena.alloc([]const u8, count);
+    @memset(items, row);
+    return arena.print("[{s}]", .{try std.mem.join(arena, ",", items)});
+}
+
 fn read_message(arena: std.mem.Allocator, in: *std.Io.Reader) !?[]const u8 {
     var length: ?usize = null;
     var lines: u32 = 0;

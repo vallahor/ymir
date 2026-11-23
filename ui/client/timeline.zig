@@ -191,6 +191,8 @@ pub const Row = struct {
     detail: Detail = .text,
     /// A user message that came into its running turn, after another row of the turn.
     steer: bool = false,
+    /// A user-role message the host added, not a prompt submitted by the user.
+    automatic: bool = false,
     /// The code spans of the body, the block and the patch.
     code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
@@ -246,6 +248,7 @@ pub const RowView = struct {
     patch: []const u8,
     detail: Detail,
     steer: bool = false,
+    automatic: bool = false,
     /// The code spans of `body`, `block` and `patch`.
     body_code: []const CodeSpan,
     block_code: []const CodeSpan,
@@ -279,6 +282,7 @@ pub const Timeline = struct {
     turn: Span = .{},
     /// Null: no turn yet.
     turn_status: ?wire.TurnStatus = null,
+    running_compactions: u32 = 0,
     /// The seq of the last durable event applied, or of the loaded snapshot.
     last_seq: i64 = 0,
     /// Each change of a row and each clear takes the next revision (it wraps at maxInt).
@@ -311,6 +315,7 @@ pub const Timeline = struct {
         timeline.session_status = .idle;
         timeline.turn = .{};
         timeline.turn_status = null;
+        timeline.running_compactions = 0;
         timeline.last_seq = 0;
         // Every row of a reader's cache is gone.
         timeline.revision +%= 1;
@@ -356,6 +361,10 @@ pub const Timeline = struct {
         timeline.change_next = (timeline.change_next + 1) % CHANGES_MAX;
     }
 
+    pub fn busy(timeline: *const Timeline) bool {
+        return timeline.turn_status == .running or timeline.running_compactions > 0;
+    }
+
     pub fn row_count(timeline: *const Timeline) u32 {
         return @intCast(timeline.rows.len);
     }
@@ -392,6 +401,7 @@ pub const Timeline = struct {
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
             .steer = data.steer,
+            .automatic = data.automatic,
             .body_code = timeline.code_of(data.code.get(.body)),
             .block_code = timeline.code_of(data.code.get(.block)),
             .patch_code = timeline.code_of(data.code.get(.patch)),
@@ -500,10 +510,14 @@ pub const Timeline = struct {
             if (data.answer) |answer| _ = try timeline.resolve(scratch, answer);
             return;
         }
-        const index = timeline.find(item.id) orelse try timeline.append_row(item.id, item.kind);
+        const previous = timeline.find(item.id);
+        const index = previous orelse try timeline.append_row(item.id, item.kind);
         var data = timeline.rows.get(index);
+        const was_compacting = previous != null and data.kind == .compaction and
+            data.state == .running;
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
+        data.automatic = false;
         data.at_s = @import("time.zig").epoch_seconds(item.at);
         data.state = state_of(item.status);
         const detail_old = data.detail;
@@ -514,7 +528,8 @@ pub const Timeline = struct {
                 const fields = try decode(wire.UserMessageData, scratch, item.data);
                 try timeline.set(&data.body, fields.text);
                 data.detail = .text;
-                data.steer = !fields.@"x-ymir/notice" and timeline.in_turn(index, data.turn);
+                data.automatic = fields.@"x-ymir/notice";
+                data.steer = !data.automatic and timeline.in_turn(index, data.turn);
             },
             .reasoning => {
                 const fields = try decode(wire.TextData, scratch, item.data);
@@ -654,6 +669,9 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.block);
             timeline.drop(detail_old.tool.patch);
         }
+        const is_compacting = data.kind == .compaction and data.state == .running;
+        if (was_compacting) timeline.running_compactions -= 1;
+        if (is_compacting) timeline.running_compactions += 1;
         timeline.rows.set(index, data);
         timeline.touch(index);
     }

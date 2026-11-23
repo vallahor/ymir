@@ -202,7 +202,11 @@ test "settings window: nav pages are inset round cards; icons and headings start
             if (general.contains(cmd.box.center())) {
                 if (data.icon != .none) icon_x = cmd.box.x else label_x = cmd.box.x;
             }
-            if (std.mem.eql(u8, bytes, "Agent")) heading_x = cmd.box.x;
+            // The General page also has a row named Agent. Measure the navigation heading.
+            if (nav.contains(cmd.box.center()) and std.mem.eql(u8, bytes, "Agent")) {
+                try testing.expectEqual(null, heading_x);
+                heading_x = cmd.box.x;
+            }
         },
         else => {},
     };
@@ -551,6 +555,29 @@ test "settings window: an empty result list explains the miss and ignores Enter"
     try testing.expectEqual(.none, s.app.take_intent());
 }
 
+test "settings window: undo a paste without changing the prompt draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.query("theme");
+    const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+        .{ .super = true }
+    else
+        .{ .ctrl = true };
+    try s.renderer.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = command } });
+    try s.settle();
+    try s.renderer.paste("font");
+    try s.settle();
+    const field = try s.rect("settings_search");
+    _ = try s.text_rect("font", field);
+    try s.renderer.push(.{ .key = .{ .code = .codepoint, .codepoint = 'z', .mods = command } });
+    try s.settle();
+    _ = try s.text_rect("theme", field);
+    try testing.expectEqualStrings("Keep my draft", s.app.composer.text());
+    try s.press(.escape);
+    try testing.expectEqual(0, s.app.settings_window.search_undo.undo_count());
+}
+
 test "settings window: Escape clears the query then releases focus before closing" {
     var s: Screen = undefined;
     try s.init();
@@ -806,6 +833,30 @@ test "settings window: the rich block toggle changes only the client preference"
     try testing.expect(screen.app.view.chat_rich_blocks);
 }
 
+test "settings window: Reduce motion changes the live context without a host write" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 900 }, 1);
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try testing.expect(!screen.ctx.reduce_motion);
+    const rows = try screen.rect("settings_rows");
+    const title = try screen.text_rect("Reduce motion", rows);
+    try screen.renderer.click(.{ .x = 813, .y = title.center().y });
+    try screen.settle();
+    try testing.expect(screen.ctx.reduce_motion);
+    try testing.expect(screen.app.reduce_motion_changed);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    try screen.click("settings_close");
+    try testing.expect(screen.ctx.reduce_motion);
+    try screen.click("side_settings");
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try screen.click("settings_restore");
+    try testing.expect(!screen.ctx.reduce_motion);
+}
+
 test "app settings window: Shadows is on by default and does not send a host write" {
     var screen: Screen = undefined;
     try screen.init();
@@ -819,6 +870,53 @@ test "app settings window: Shadows is on by default and does not send a host wri
     try testing.expectEqual(.none, screen.app.take_intent());
     try screen.click("settings_restore");
     try testing.expect(screen.app.shadows);
+}
+
+test "fff settings: the release buttons send only the command and render the host reply" {
+    var s: Screen = undefined;
+    try s.workspace();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1400 }, 1);
+    const fff = &s.app.settings_window.fff;
+    // A live GUI starts without a current session. The Settings gear needs an open main one.
+    try s.click("side_settings");
+    try testing.expect(!s.has("settings_window"));
+    try testing.expectEqual(null, fff.take_command());
+    try s.app.set_sessions(&.{.{ .id = "s_settings", .title = "Draft", .status = .idle }});
+    try s.app.set_current("s_settings");
+    try s.settle();
+    try s.click("side_settings");
+    try testing.expectEqual(.palette_load, s.app.take_intent());
+    try s.query("Search with");
+    try s.press(.enter);
+    try testing.expectEqual(.status, fff.take_command());
+    fff.accept(.{ .local = .{ .version = "0.11.0", .installed = false, .loads = false } });
+    try s.settle();
+    try testing.expect(s.shows("Version 0.11.0"));
+    try testing.expect(s.shows("not found:"));
+    try s.click("fff_check");
+    try testing.expectEqual(.check, fff.take_command());
+    try testing.expectEqual(.none, s.app.take_intent());
+    fff.accept(.{ .busy = true });
+    try s.settle();
+    try testing.expect(s.shows("Checking…"));
+    fff.accept(.{ .latest = "nightly", .nightly = true, .notice = .checked });
+    try s.settle();
+    try testing.expect(s.shows("fff nightly is available"));
+    try testing.expect(s.shows("fff publishes only nightly builds now"));
+    try s.click("fff_install");
+    try testing.expectEqual(.install, fff.take_command());
+    fff.accept(.{
+        .local = .{ .version = "nightly", .installed = true, .loads = true },
+        .latest = "nightly",
+        .notice = .changed,
+    });
+    try s.settle();
+    try testing.expect(s.shows("Version nightly"));
+    try testing.expect(s.shows("installed from GitHub"));
+    try testing.expect(!s.has("fff_install"));
+    try s.click("fff_previous");
+    try testing.expectEqual(.previous, fff.take_command());
 }
 
 test "settings window: a click on a segment writes the setting" {

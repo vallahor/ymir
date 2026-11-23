@@ -364,6 +364,11 @@ pub fn actions_of(
             return .{ .actions = out.items };
         },
         .spawn, .consult => {
+            // A consultant's start and consult reach the tool, which refuses each one with its
+            // own text before any effect (as the reference, whose gate passes them: they write
+            // nothing).
+            if (policy.role == .consultant and (known == .consult or
+                !std.mem.eql(u8, tool, "worker"))) return .{};
             const verb = string_member(&document, "action") orelse "start";
             if (std.meta.stringToEnum(SpawnVerb, verb) == .cancel or
                 string_member(&document, "cancel") != null)
@@ -461,6 +466,24 @@ pub fn check_call(
 ) Error!Outcome {
     if (try inline_code_outcome(arena, io, policy, call)) |refused| return refused;
     return check(arena, policy, call, session, resolver, grants);
+}
+
+/// The hard lock for a Scout source path. Scout checks the canonical target of each read
+/// and supplies its own result framing. It does not run a separate grep call.
+pub fn scout_read_lock(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    target: []const u8,
+) Error![]const u8 {
+    const item: Action = .{ .kind = .file_read, .target = target };
+    const home = try resolver.resolve(arena, policy.roots.home);
+    if (try path_refusal(arena, home, "grep", .read, item)) |lock| return lock.why;
+    if (policy.roots.account_home.len == 0) return "";
+    const account = try resolver.resolve(arena, policy.roots.account_home);
+    if (std.mem.eql(u8, home, account)) return "";
+    if (try path_refusal(arena, account, "grep", .read, item)) |lock| return lock.why;
+    return "";
 }
 
 /// Check the exact path a background read will open. Do not parse or rewrite the target.
@@ -898,6 +921,47 @@ test "one check: tools become actions, unknown tools are denied" {
     }, .main, .{}, .{});
     try testing.expectEqual(Decision.deny, locked.decision);
     try testing.expectEqual(action.Layer.floor, locked.verdict.layer);
+}
+
+test "one check: a consultant's start and consult reach the tool; its worker cancel is checked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var policy = try Policy.load(testing.allocator, &.{}, .{
+        .home = "/h",
+        .project = "/p",
+        .workspace = "/p",
+    });
+    defer policy.deinit();
+    policy.role = .consultant;
+    policy.mode = .read_only;
+    const a = arena.allocator();
+    for ([_][]const u8{ "consult", "start", "worker_start" }) |tool| {
+        const outcome = try check(a, &policy, .{
+            .tool = tool,
+            .args = "{\"task\":\"x\",\"question\":\"y\"}",
+        }, .worker, .{}, .{});
+        try testing.expectEqual(Decision.allow, outcome.decision);
+        try testing.expectEqual(0, outcome.actions.len);
+    }
+    const status = try check(a, &policy, .{
+        .tool = "worker",
+        .args = "{\"id\":\"yw_1\"}",
+    }, .worker, .{}, .{});
+    try testing.expectEqual(1, status.actions.len);
+    // A reviewer asks a consultant; it starts no worker.
+    policy.role = .reviewer;
+    policy.mode = .auto;
+    const asked = try check(a, &policy, .{
+        .tool = "consult",
+        .args = "{\"question\":\"y\"}",
+    }, .worker, .{}, .{});
+    try testing.expectEqual(Decision.allow, asked.decision);
+    const started = try check(a, &policy, .{
+        .tool = "start",
+        .args = "{\"task\":\"x\"}",
+    }, .worker, .{}, .{});
+    try testing.expectEqual(Decision.deny, started.decision);
+    try testing.expectEqual(action.Layer.role, started.verdict.layer);
 }
 
 test "one check: a floor hard lock denies with the hard-lock text; the audit row keeps the rule" {

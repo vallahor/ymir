@@ -904,6 +904,148 @@ const Harness = struct {
     }
 };
 
+// Read the bytes directly. An HTTP parser can hide a malformed header line.
+fn receive_raw_request(
+    listener: *std.Io.net.Server,
+    head: []u8,
+    body: []u8,
+) !usize {
+    const io = testing.io;
+    const connection = try listener.accept(io);
+    defer connection.close(io);
+    var input_buffer: [4096]u8 = undefined;
+    var input = connection.reader(io, &input_buffer);
+    const reader = &input.interface;
+    for (head, 1..) |*byte, length| {
+        byte.* = try reader.takeByte();
+        if (!std.mem.endsWith(u8, head[0..length], "\r\n\r\n")) continue;
+        try reader.readSliceAll(body);
+        var output_buffer: [128]u8 = undefined;
+        var output = connection.writer(io, &output_buffer);
+        // A terminal status keeps retries out of the wire test.
+        try output.interface.writeAll(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        try output.interface.flush();
+        return length;
+    }
+    return error.RequestHeadTooLong;
+}
+
+fn expect_raw_provider_request(
+    entry: *const Descriptor,
+    endpoint: []const u8,
+    expected_headers: []const u8,
+    secret: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const request = request_of(entry, FIXTURES[0]);
+    const expected_body = try body_of(gpa, request, entry);
+    defer gpa.free(expected_body);
+    const body = try gpa.alloc(u8, expected_body.len);
+    defer gpa.free(body);
+
+    const loopback = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var listener = try loopback.listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var url_buffer: [64]u8 = undefined;
+    const base = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/v1", .{port});
+    var head: [4096]u8 = undefined;
+    var receiver = try io.concurrent(receive_raw_request, .{ &listener, &head, body });
+    defer if (receiver.cancel(io)) |_| {} else |err| std.log.debug("raw receiver: {t}", .{err});
+
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var detached: std.Io.Group = .init;
+    defer detached.cancel(io);
+    var lookups: transport.Lookups = .{};
+    var collector: Collector = .{ .out = .init(gpa) };
+    defer collector.out.deinit();
+    const outcome = try transport.call(
+        &client,
+        &detached,
+        &lookups,
+        gpa,
+        &request,
+        entry,
+        .{ .secret = secret },
+        &collector.abort,
+        collector.sink(),
+        .{ .base_url = base },
+    );
+    try testing.expectEqual(400, outcome.status);
+    try testing.expectEqual(1, outcome.attempts);
+    const length = try receiver.await(io);
+
+    var expected_buffer: [4096]u8 = undefined;
+    const expected_head = try std.mem.print(
+        &expected_buffer,
+        "POST /v1/{s} HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\nconnection: keep-alive\r\n" ++
+            "content-length: {d}\r\ncontent-type: application/json\r\naccept: text/event-stream\r\n" ++
+            "{s}\r\n",
+        .{ endpoint, port, expected_body.len, expected_headers },
+    );
+    try testing.expectEqualStrings(expected_head, head[0..length]);
+    var lines = std.mem.splitSequence(u8, head[0 .. length - 4], "\r\n");
+    _ = lines.next(); // Request line.
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse return error.HeaderMissingColon;
+        try testing.expect(colon > 0);
+        try testing.expect(std.mem.startsWith(u8, line[colon..], ": "));
+    }
+    try testing.expectEqualStrings(expected_body, body);
+}
+
+test "providers http: raw request heads and bodies match for each provider" {
+    try expect_raw_provider_request(
+        descriptor.find("anthropic").?,
+        "messages",
+        "x-api-key: fixture-only\r\nanthropic-version: 2023-06-01\r\n",
+        "fixture-only",
+    );
+    try expect_raw_provider_request(
+        descriptor.find("claude-subscription").?,
+        "messages",
+        "authorization: Bearer fixture-only\r\nanthropic-version: 2023-06-01\r\n" ++
+            "anthropic-beta: claude-code-20250219,oauth-2025-04-20\r\nx-app: cli\r\n" ++
+            "user-agent: claude-cli/2.1.322\r\n",
+        "fixture-only",
+    );
+    try expect_raw_provider_request(
+        descriptor.find("openai").?,
+        "chat/completions",
+        "authorization: Bearer fixture-only\r\n",
+        "fixture-only",
+    );
+    try expect_raw_provider_request(
+        descriptor.find("openai-chatgpt").?,
+        "responses",
+        "authorization: Bearer fixture-only\r\nsession_id: session-1\r\n",
+        "fixture-only",
+    );
+
+    // The optional Codex headers also keep their order on the Responses wire.
+    var codex = descriptor.find("openai-chatgpt").?.*;
+    codex.quirks.codex_headers = true;
+    const payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_9\"}}";
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    var encoded: [encoder.calcSize(payload.len)]u8 = undefined;
+    var token_buffer: [encoded.len + "e30..sig".len]u8 = undefined;
+    const token = try std.mem.print(&token_buffer, "e30.{s}.sig", .{
+        encoder.encode(&encoded, payload),
+    });
+    var headers_buffer: [256]u8 = undefined;
+    const codex_headers = try std.mem.print(
+        &headers_buffer,
+        "authorization: Bearer {s}\r\nOpenAI-Beta: responses=experimental\r\noriginator: ymir\r\n" ++
+            "ChatGPT-Account-Id: acct_9\r\nsession_id: session-1\r\n",
+        .{token},
+    );
+    try expect_raw_provider_request(&codex, "responses", codex_headers, token);
+}
+
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
 
 fn call_fake(
@@ -1226,7 +1368,6 @@ test "providers transport: a refused user key sends one request and asks for no 
     const target = descriptor.find("anthropic").?;
     const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
     try testing.expectEqual(@as(u32, 1), result.requests);
-    try testing.expect(!result.outcome.renewed);
     const end = result.outcome.end.?;
     try testing.expectEqual(types.FailClass.auth, end.class);
     try testing.expect(!end.exhausted);
@@ -1261,95 +1402,46 @@ test "providers transport: a login provider with no credential strategy is not s
     }
 }
 
-const Renewer = struct {
-    calls: u32 = 0,
-    /// The prepare step renews: the call gets no second renewal.
-    prepare_renews: bool = false,
-    /// The prepare step finds no credential.
-    prepare_failure: ?[]const u8 = null,
-    prepared: u32 = 0,
-
-    fn login(renewer: *Renewer) transport.Login {
-        return .{ .context = renewer, .prepare_fn = prepare, .renew_fn = renew };
-    }
-
-    fn prepare(
-        context: *anyopaque,
-        _: transport.Link,
-        current: adapter.Credential,
-        _: []u8,
-    ) transport.Login.Prepared {
-        const renewer: *Renewer = @ptrCast(@alignCast(context));
-        renewer.prepared += 1;
-        return .{
-            .credential = current,
-            .renewed = renewer.prepare_renews,
-            .failure = renewer.prepare_failure,
-        };
-    }
-
-    fn renew(
-        context: *anyopaque,
-        _: transport.Link,
-        _: adapter.Credential,
-        _: []u8,
-    ) ?adapter.Credential {
-        const renewer: *Renewer = @ptrCast(@alignCast(context));
-        renewer.calls += 1;
-        return .{ .secret = "fresh-token" };
-    }
-};
-
-test "providers transport: a 401 on a login renews once and sends the same body" {
+test "providers transport: a refused login ends at once so its caller renews it" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    var renewer: Renewer = .{};
-    const replies = [_]fake.Reply{
-        .{ .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" } },
-        .{ .recorded = STREAMS[7].bytes },
-    };
     var pace: Pace = .{};
+    const replies = [_]fake.Reply{ REFUSED, .{ .recorded = STREAMS[7].bytes } };
     const result = try call_fake(
-        &replies,
+        replies[0..1],
         descriptor.find("openai-chatgpt").?,
         &collector,
-        pace.options(.{ .login = renewer.login() }),
+        pace.options(.{ .renewal = .ready }),
         0,
     );
-    try testing.expectEqual(@as(u32, 1), renewer.prepared);
-    try testing.expectEqual(@as(u32, 1), renewer.calls);
-    try testing.expect(result.outcome.renewed);
-    try testing.expect(result.bodies_equal);
-    try testing.expectEqual(@as(u32, 2), result.requests);
-    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
-    try testing.expectEqualStrings(
-        "retry_start 1/2 2000ms auth \"HTTP 401: token expired\"\n" ++ STREAMS[7].events ++
-            "retry_end ok 1 auth\n",
-        collector.out.written(),
-    );
+    try testing.expectEqual(@as(u32, 1), result.requests);
+    try testing.expectEqual(@as(usize, 0), pace.waited().len);
+    const end = result.outcome.end.?;
+    try testing.expectEqual(types.FailClass.auth, end.class);
+    try testing.expect(!end.exhausted);
+    try testing.expectEqual(@as(usize, 0), count_of(collector.out.written(), "retry_"));
 }
 
 const REFUSED: fake.Reply = .{
     .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
 };
 
-test "providers transport: refusals after the renewal end at AUTH_RETRIES with one renewal" {
+test "providers transport: refusals after the renewal end at AUTH_RETRIES" {
     const gpa = testing.allocator;
     var collector: Collector = .{ .out = .init(gpa) };
     defer collector.out.deinit();
-    var renewer: Renewer = .{};
     var pace: Pace = .{};
     const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
     const result = try call_fake(
         &replies,
         descriptor.find("openai-chatgpt").?,
         &collector,
-        pace.options(.{ .login = renewer.login() }),
+        pace.options(.{ .renewal = .spent }),
         0,
     );
-    try testing.expectEqual(@as(u32, 1), renewer.calls);
     try testing.expectEqual(@as(u32, 3), result.requests);
+    try testing.expect(result.bodies_equal);
     try testing.expectEqualSlices(u32, &.{ 2000, 4000 }, pace.waited());
     const end = result.outcome.end.?;
     try testing.expectEqual(types.FailClass.auth, end.class);
@@ -1358,43 +1450,6 @@ test "providers transport: refusals after the renewal end at AUTH_RETRIES with o
     try testing.expect(std.mem.endsWith(u8, collector.out.written(), "retry_end failed 2 auth " ++
         "\"HTTP 401: token expired\"\nerror auth \"HTTP 401: token expired " ++
         "[auth: refused after a login refresh and 2 retries]\"\n"));
-}
-
-test "providers transport: a login that renewed before the request gets no second renewal" {
-    const gpa = testing.allocator;
-    var collector: Collector = .{ .out = .init(gpa) };
-    defer collector.out.deinit();
-    var renewer: Renewer = .{ .prepare_renews = true };
-    var pace: Pace = .{};
-    const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
-    const result = try call_fake(
-        &replies,
-        descriptor.find("openai-chatgpt").?,
-        &collector,
-        pace.options(.{ .login = renewer.login() }),
-        0,
-    );
-    try testing.expectEqual(@as(u32, 0), renewer.calls);
-    try testing.expect(!result.outcome.renewed);
-    try testing.expectEqual(@as(u32, 3), result.outcome.attempts);
-    try testing.expectEqual(types.FailClass.auth, result.outcome.end.?.class);
-}
-
-test "providers transport: a login without a credential fails the call before a send" {
-    const gpa = testing.allocator;
-    var collector: Collector = .{ .out = .init(gpa) };
-    defer collector.out.deinit();
-    var renewer: Renewer = .{ .prepare_failure = "No Claude subscription login found" };
-    const result = try call_fake(&.{}, descriptor.find("claude-subscription").?, &collector, .{
-        .login = renewer.login(),
-    }, 0);
-    try testing.expectEqual(@as(u32, 0), result.outcome.attempts);
-    try testing.expect(result.outcome.failed);
-    try testing.expectEqual(@as(u32, 0), renewer.calls);
-    try testing.expectEqualStrings(
-        "error permanent \"No Claude subscription login found\"\n",
-        collector.out.written(),
-    );
 }
 
 test "providers transport: the abort flag stops the stream with one stop and no event after it" {

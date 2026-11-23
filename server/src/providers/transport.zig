@@ -375,32 +375,17 @@ pub const Link = struct {
     lookups: *Lookups,
 };
 
-/// The host's credential of a host-managed login. A function writes a new secret into
-/// `buffer` (`adapter.CREDENTIAL_BYTES_MAX` bytes), which lives to the end of the call.
-pub const Login = struct {
-    context: *anyopaque,
-    /// Before the first attempt: the credential to send, renewed when it ends soon.
-    prepare_fn: *const fn (
-        context: *anyopaque,
-        link: Link,
-        current: adapter.Credential,
-        buffer: []u8,
-    ) Prepared,
-    /// After a refused attempt: a new credential, or null when the renewal failed.
-    renew_fn: *const fn (
-        context: *anyopaque,
-        link: Link,
-        rejected: adapter.Credential,
-        buffer: []u8,
-    ) ?adapter.Credential,
-
-    pub const Prepared = struct {
-        credential: adapter.Credential,
-        /// The login has no credential: the call fails with this text and sends nothing.
-        failure: ?[]const u8 = null,
-        /// The login asked for a new credential: the call gets no second renewal.
-        renewed: bool = false,
-    };
+/// The call's host-managed login. The caller (the agent's request loop) renews a refused login
+/// and calls again; the transport only decides which failures it sends again.
+pub const Renewal = enum {
+    /// No host-managed login: a user's own key, or a plugin provider without a credential
+    /// strategy (which also gets no transient retry).
+    none,
+    /// A login that the caller renews: a refusal ends the call at once.
+    ready,
+    /// The caller renewed the login for this request: a refusal is sent again AUTH_RETRIES
+    /// times (a subscription refuses for a moment at times).
+    spent,
 };
 
 /// The wait before a retry, in place of the timed wait on the abort flag.
@@ -419,8 +404,7 @@ pub const Options = struct {
     wait: ?Wait = null,
     /// The jitter of each backoff in [0, 1); null: random.
     jitter: ?f64 = null,
-    /// Null: no renewal (a plugin provider without a credential strategy also gets no retry).
-    login: ?Login = null,
+    renewal: Renewal = .none,
     /// Overrides the descriptor's base URL (the fake provider, a proxy).
     base_url: ?[]const u8 = null,
     /// `YMIR_CALL_BODY`: each request body, not a ping's, replaces this file. Empty: off.
@@ -432,7 +416,6 @@ pub const Options = struct {
 /// What happened, for the caller's stats. The events went to the sink.
 pub const Outcome = struct {
     attempts: u32 = 0,
-    renewed: bool = false,
     cancelled: bool = false,
     /// The last event was an error.
     failed: bool = false,
@@ -508,11 +491,12 @@ fn jitter_of(io: std.Io, options: Options) f64 {
     return @as(f64, @floatFromInt(bits)) / @as(f64, 1 << 53);
 }
 
-/// One call: build once, send, stream the events to the sink, retry and renew as section 7 of
-/// the provider design says. The same URL, body and non-credential headers go on every attempt.
+/// One call: build once, send, stream the events to the sink, retry as section 7 of the
+/// provider design says. The same URL, body and non-credential headers go on every attempt.
 /// A failure is classified before a resend: a usage limit or a wrong request sends one request;
-/// a passing failure or a refused login is sent again after its wait (`recover.Series`), each
-/// retry announced with a `retry_start` and the series closed with a `retry_end`.
+/// a passing failure, or a refused login that the caller renewed, is sent again after its wait
+/// (`recover.Series`), each retry announced with a `retry_start` and the series closed with a
+/// `retry_end`.
 pub fn call(
     client: *std.http.Client,
     detached: *std.Io.Group,
@@ -520,7 +504,7 @@ pub fn call(
     gpa: std.mem.Allocator,
     request: *const Request,
     descriptor: *const Descriptor,
-    credential_first: adapter.Credential,
+    credential: adapter.Credential,
     abort: *Abort,
     sink: Sink,
     options: Options,
@@ -538,29 +522,9 @@ pub fn call(
     const uri = try std.Uri.parse(url);
 
     var outcome: Outcome = .{ .body_bytes = @intCast(@min(body.len, std.math.maxInt(u32))) };
-    var credential = credential_first;
-    // One buffer for the prepared secret, one for the renewed secret: the renewal reads the
-    // rejected one while it writes the new one.
-    var secret_buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
     var series: recover.Series = .{};
-    const link: Link = .{ .client = client, .detached = detached, .lookups = lookups };
-    var login_failure: ?[]const u8 = null;
-    if (options.login) |login| {
-        const prepared = login.prepare_fn(login.context, link, credential, &secret_buffers[0]);
-        credential = prepared.credential;
-        login_failure = prepared.failure;
-        // A login renewed before the request gets no second renewal in this series.
-        series.renewed = prepared.renewed;
-    }
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
-    if (login_failure) |message| {
-        outcome.failed = true;
-        outcome.end = .{ .class = .permanent };
-        sink.send(.{ .@"error" = .{ .class = .permanent, .message = message } });
-        outcome.total_ns = elapsed(io, start);
-        return outcome;
-    }
     // Each pass is one attempt; the series ends before ATTEMPTS_MAX.
     while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
@@ -601,23 +565,14 @@ pub fn call(
                 break;
             },
             .failure => |failure| {
-                // A refused login is renewed once a series: one renewal across workers, a
-                // waiter adopts the other's credential. A user's own key has no login.
+                // The caller renews a refused login once a request; this call sends it again
+                // only after that renewal. A user's own key has no login.
                 const may_retry = switch (failure.class) {
-                    .auth => options.login != null,
+                    .auth => options.renewal == .spent,
                     // A login without a renewal strategy (a plugin provider) gets no retry.
-                    .transient => options.login != null or descriptor.auth != .subscription,
+                    .transient => options.renewal != .none or descriptor.auth != .subscription,
                     .quota, .permanent => false,
                 };
-                if (failure.class == .auth and may_retry and !series.renewed) {
-                    series.renewed = true;
-                    const login = options.login.?;
-                    const buffer = &secret_buffers[1];
-                    if (login.renew_fn(login.context, link, credential, buffer)) |fresh| {
-                        credential = fresh;
-                        outcome.renewed = true;
-                    }
-                }
                 const step = series.next(
                     failure.class,
                     failure.wait_ms,
@@ -731,20 +686,7 @@ fn attempt(
 ) Error!Attempt {
     const io = client.io;
     var header_buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const all = try adapter.headers(arena, &header_buffer, request, descriptor, credential);
-    // content-type is a standard header of the client; the rest go as they are.
-    var extra_buffer: [adapter.HEADERS_MAX]std.http.Header = undefined;
-    var extra_count: u32 = 0;
-    var user_agent: std.http.Client.Request.Headers.Value = .default;
-    for (all) |header| {
-        if (std.mem.eql(u8, header.name, "content-type")) continue;
-        if (std.mem.eql(u8, header.name, "user-agent")) {
-            user_agent = .{ .override = header.value };
-            continue;
-        }
-        extra_buffer[extra_count] = header;
-        extra_count += 1;
-    }
+    const headers = try adapter.headers(arena, &header_buffer, request, descriptor, credential);
     const attempt_start = std.Io.Timestamp.now(io, .awake);
     var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
@@ -780,10 +722,14 @@ fn attempt(
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
         .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .user_agent = user_agent,
+            // The adapter supplies the content type and any user agent.
+            .content_type = .omit,
+            .user_agent = .omit,
+            // The reference does not send Accept-Encoding. Zig 0.17.1 also writes a
+            // colonless line if its default writer has only identity enabled.
+            .accept_encoding = .omit,
         },
-        .extra_headers = extra_buffer[0..extra_count],
+        .extra_headers = headers,
         .connection = connection,
     }) catch |err| {
         http.rc = .connect;

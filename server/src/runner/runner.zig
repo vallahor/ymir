@@ -60,6 +60,7 @@ const bash_tool = @import("../harness/bash.zig");
 const Spill = @import("../harness/spill.zig").Spill;
 const harness_files = @import("../harness/files.zig");
 const Searcher = @import("../search/backends.zig");
+const fff_release = @import("../search/fff_release.zig");
 const search_rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const Finds = @import("finds.zig");
@@ -70,6 +71,7 @@ const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
 const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
+const SUBSCRIPTION_PROVIDER = @import("claude_login.zig").PROVIDER;
 const grammars = @import("../syntax/grammars.zig");
 const Store = @import("../syntax/installer.zig");
 const Undo = @import("../agent/file_undo.zig");
@@ -92,6 +94,7 @@ agent: Agent,
 grants: agent_module.GrantSink,
 policy: agent_module.PolicySink,
 trust: agent_module.TrustSink,
+backend_sink: agent_module.BackendSink,
 writer: session.Writer,
 project_db: store.Db,
 session_id: []u8,
@@ -177,6 +180,7 @@ shells: ?*Procs,
 gate: agent_module.Gate,
 undo: ?*Undo,
 search: ?*Searcher,
+fff_jobs: fff_release.Jobs = .{},
 highlighter: ?*highlight.Highlighter,
 /// When the streaming agent message is highlighted again.
 message_throttle: highlight.Throttle = .{},
@@ -425,6 +429,9 @@ pub const Options = struct {
     /// The backend that session/create named; null: none (ymir). A session keeps the backend of
     /// its first open.
     backend: ?Backend = null,
+    /// Where a claude-code session moves to ymir's agent before its first turn; none: it
+    /// keeps its backend.
+    backend_sink: agent_module.BackendSink = .none,
     /// The user's home folder: commands/list lists its skills too. Empty: none.
     home: []const u8 = "",
     /// The limit asked after each model call of the session; null: none (a worker run, whose
@@ -682,6 +689,7 @@ pub fn open(
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
+        .backend_sink = options.backend_sink,
         .writer = writer,
         .project_db = project_db,
         .session_id = session_id,
@@ -994,6 +1002,7 @@ pub fn end_jobs(runner: *Runner) void {
     runner.finds = null;
     if (runner.grammar_jobs) |jobs| jobs.destroy();
     runner.grammar_jobs = null;
+    runner.fff_jobs.deinit(runner.gpa, runner.io);
 }
 
 /// Ends a running turn as interrupted, then writes nothing more and releases the lock.
@@ -1957,6 +1966,11 @@ pub fn step(runner: *Runner) !void {
         .tool_end => |end| try runner.tool_ended(end),
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
+        .note => |note| try runner.publish_notice(.{
+            .level = note.level,
+            .text = note.text,
+            .code = "notify",
+        }),
         .compaction => |compaction| try runner.publish_compaction(compaction),
         .retry_start => |retry| try runner.publish_retry(retry),
         .retry_end => |end| try runner.publish_retry_end(end),
@@ -2850,7 +2864,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"x-ymir/settings/reload" => runner.settings_reload(arena, message),
         .@"x-ymir/plugin/inspect" => runner.plugin_inspect(arena, message),
         .@"x-ymir/plugin/reload" => runner.plugin_reload(arena, message),
-        .@"x-ymir/plugin/command" => runner.plugin_command(arena, message),
+        .@"x-ymir/plugin/command" => runner.plugin_command(arena, message, caller),
         .@"model/list" => runner.model_list(arena, message),
         .@"commands/list" => runner.commands_list(arena, message),
         .@"files/history" => runner.files_history(arena, message),
@@ -2990,15 +3004,16 @@ fn stats(runner: *const Runner) protocol.SessionStats {
     var out: protocol.SessionStats = .{
         .tokens = input +| output +| cache_read +| cache_write,
         .cost = of.cost + (saved.cost.reported + saved.cost.estimated),
-        .context_tokens = of.context_tokens orelse saved.context_tokens,
-        .context_window = if (of.context_window > 0) of.context_window else saved.context_window,
+        // Saved answers restore totals, not a measurement of the current context.
+        .context_tokens = of.context_tokens,
+        .context_window = of.context_window,
         .input = input,
         .output = output,
         .cache_read = cache_read,
         .cache_write = cache_write,
         .turns = runner.turns,
     };
-    if (of.model.len > 0 or saved.context_tokens != null) out.cost_accounting = .{
+    if (of.model.len > 0 or saved.has_answers) out.cost_accounting = .{
         .reported = of.cost - of.estimated + saved.cost.reported,
         .estimated = of.estimated + saved.cost.estimated,
         .known = of.reported +| saved.cost.known,
@@ -4966,8 +4981,16 @@ fn plugin_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
 
 /// x-ymir/plugin/command: runs `command.<id>` of the plugin with `args` (default `{}`); its
 /// JSON text is the value.
-fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+fn plugin_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+) !void {
     const params = try runner.params_of(protocol.PluginCommandParams, arena, message) orelse return;
+    if (std.mem.eql(u8, params.plugin, fff_release.COMMAND_NAMESPACE)) {
+        return runner.fff_command(arena, message, caller, params);
+    }
     const host = runner.plugins orelse return runner.reply_unsupported(
         message.id,
         message.method,
@@ -4979,6 +5002,43 @@ fn plugin_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     if (!try std.json.validate(arena, outcome.text))
         return runner.reply_kind(message.id, .internal, "the command result is not JSON");
     try runner.reply(message.id, protocol.XResult{ .value = .{ .json = outcome.text } });
+}
+
+fn fff_command(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+    caller: Caller,
+    params: protocol.PluginCommandParams,
+) !void {
+    if (!caller.drives()) return runner.reply_kind(message.id, .forbidden, "drive access required");
+    if (params.args.json.len > 0) {
+        return runner.reply_kind(message.id, .invalid_params, "fff commands take no arguments");
+    }
+    const command = std.meta.stringToEnum(fff_release.Command, params.command) orelse
+        return runner.reply_kind(message.id, .invalid_params, "unknown fff command");
+    const search = runner.search orelse return runner.reply_unsupported(
+        message.id,
+        message.method,
+        "this runner has no search backend",
+    );
+    const result = runner.fff_jobs.request(
+        arena,
+        runner.gpa,
+        runner.io,
+        search.places,
+        command,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConcurrencyUnavailable => {
+            return runner.reply_kind(message.id, .internal, "cannot start fff job");
+        },
+        error.NoRelease => {
+            return runner.reply_kind(message.id, .conflict, "check for an fff release first");
+        },
+    };
+    const json = try std.json.Stringify.valueAlloc(arena, result, .{});
+    try runner.reply(message.id, protocol.XResult{ .value = .{ .json = json } });
 }
 
 /// `/reload_settings`: the checked reload of `x-ymir/settings/reload`. The outcome goes out
@@ -5265,10 +5325,13 @@ fn settings_write(
     }
     switch (try runner.store_settings(arena, params.scope, pairs.items, caller.author)) {
         .refused => |refused| return runner.reply_kind(message.id, refused.kind, refused.text),
-        .seq => |seq| return runner.reply(
-            message.id,
-            protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
-        ),
+        .seq => |seq| {
+            try runner.move_on_pick(arena, params.scope, pairs.items);
+            return runner.reply(
+                message.id,
+                protocol.SettingsWriteResult{ .rev = runner.settings_rev, .seq = seq },
+            );
+        },
     }
 }
 
@@ -5375,6 +5438,48 @@ fn select_idle(runner: *Runner, arena: std.mem.Allocator) !void {
     try runner.agent.select_model(try runner.model_in_force(arena));
 }
 
+/// A claude-code session that no turn has started yet, with a sink to move it: it can still
+/// move to ymir's agent.
+fn cold_claude(runner: *const Runner) bool {
+    if (runner.backend != .@"claude-code") return false;
+    if (runner.turns > 0) return false;
+    return runner.backend_sink.can_move();
+}
+
+/// `value` (a setting's JSON text; null: removed) names a model of the Claude subscription's
+/// published list.
+fn subscription_model(value: ?[]const u8) bool {
+    const text = value orelse return false;
+    const model = layers.plain_string(text) orelse return false;
+    const id = std.mem.cutPrefix(u8, model, SUBSCRIPTION_PROVIDER ++ "/") orelse return false;
+    for (descriptor_module.CATALOG) |listed| {
+        if (!std.mem.eql(u8, listed.provider, SUBSCRIPTION_PROVIDER)) continue;
+        if (std.mem.eql(u8, listed.id, id)) return true;
+    }
+    return false;
+}
+
+/// After a stored settings/write: the user's own pick of a Claude subscription model (the
+/// session's `model`) in a cold claude-code session moves the session to ymir's agent. The
+/// stored backend row becomes ymir, so a reopen and a fork keep the move; the idle claude
+/// child ends and Claude Code never gets the model. Reads, an inherited value and a model
+/// that the subscription does not list move nothing; after the first turn nothing moves.
+fn move_on_pick(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    scope: protocol.WriteScope,
+    pairs: []const files.Pair,
+) !void {
+    if (scope != .session or !runner.cold_claude()) return;
+    const picked = for (pairs) |pair| {
+        if (std.mem.eql(u8, pair.key, "model")) break subscription_model(pair.value);
+    } else false;
+    if (!picked) return;
+    try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
+    runner.backend = .ymir;
+    runner.backend_sink.to_ymir();
+}
+
 /// model/list: the models that the agent lists, and the model that it runs.
 fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
@@ -5388,6 +5493,19 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .name = model.name,
             .context_window = model.context_window,
         });
+    }
+    // A cold claude-code session lists the Claude subscription's models too: a pick of one
+    // moves it to ymir's agent (`move_on_pick`).
+    if (runner.cold_claude()) {
+        for (descriptor_module.CATALOG) |model| {
+            if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
+            try models.append(arena, .{
+                .provider = model.provider,
+                .id = model.id,
+                .name = model.name,
+                .context_window = model.window,
+            });
+        }
     }
     const of = runner.agent.stats();
     if (of.provider.len > 0 and of.model.len > 0) {

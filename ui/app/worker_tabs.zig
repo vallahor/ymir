@@ -17,6 +17,14 @@ pub const State = enum(u8) {
     cancelled,
     died,
 
+    // A failed row does not say whether the scheduler recorded an end for that run.
+    pub fn known_end(state: State) bool {
+        return switch (state) {
+            .done, .cancelled, .died => true,
+            .queued, .running, .sleeping, .failed => false,
+        };
+    }
+
     pub fn caption(state: State) []const u8 {
         return switch (state) {
             .queued => "Queued",
@@ -85,6 +93,119 @@ pub const RunId = struct {
     }
 };
 
+/// UI state for one owner, keyed by run ID, not by a roster slot.
+pub const Dismissals = struct {
+    const Phase = enum { held, ended, reopen, closed };
+    const Entry = struct { id: RunId, phase: Phase };
+    const entries_max = 2 * WORKERS_MAX;
+    entries: std.MultiArrayList(Entry) = .empty,
+
+    pub const ReserveError = std.mem.Allocator.Error || error{TooManyWorkers};
+
+    pub fn reserve(list: *Dismissals, gpa: std.mem.Allocator, count: u32) ReserveError!void {
+        if (list.entries.len + count > entries_max) return error.TooManyWorkers;
+        try list.entries.ensureUnusedCapacity(gpa, count);
+    }
+
+    pub fn deinit(list: *Dismissals, gpa: std.mem.Allocator) void {
+        list.entries.deinit(gpa);
+    }
+
+    fn find(list: *const Dismissals, id: []const u8) ?usize {
+        for (list.entries.items(.id), 0..) |*entry, i| {
+            if (std.mem.eql(u8, id, entry.get())) return i;
+        }
+        return null;
+    }
+
+    pub fn hidden(list: *const Dismissals, id: []const u8) bool {
+        const i = list.find(id) orelse return false;
+        return switch (list.entries.items(.phase)[i]) {
+            .held, .ended => true,
+            .reopen, .closed => false,
+        };
+    }
+
+    pub fn blocks_tab(list: *const Dismissals, id: []const u8) bool {
+        const i = list.find(id) orelse return false;
+        return list.entries.items(.phase)[i] != .reopen;
+    }
+
+    pub fn close_tab(list: *Dismissals, id: []const u8) void {
+        list.set(id, .closed);
+    }
+
+    pub fn hide(list: *Dismissals, id: []const u8, state: State) void {
+        list.set(id, if (state.known_end()) .ended else .held);
+    }
+
+    fn set(list: *Dismissals, id: []const u8, phase: Phase) void {
+        if (list.find(id)) |i| {
+            list.entries.items(.phase)[i] = phase;
+        } else {
+            list.entries.appendAssumeCapacity(.{
+                .id = RunId.from(id) catch unreachable,
+                .phase = phase,
+            });
+        }
+    }
+
+    pub fn show(list: *Dismissals, id: []const u8) void {
+        if (list.find(id)) |i| list.entries.swapRemove(i);
+    }
+
+    /// A held dismissal survives both an ambiguous failure and a missing row.
+    fn observe(phase: *Phase, state: State) void {
+        if (phase.* == .closed) return;
+        if (state.known_end()) {
+            phase.* = .ended;
+        } else if (state == .running and phase.* == .ended) {
+            phase.* = .reopen;
+        }
+    }
+
+    pub fn update(list: *Dismissals, tabs: *Tabs, worker: Worker) void {
+        const index = @backingInt(worker);
+        const id = tabs.session_id(index);
+        const i = list.find(id) orelse return;
+        const phase = &list.entries.items(.phase)[i];
+        observe(phase, tabs.states[index]);
+        if (phase.* != .reopen) return;
+        tabs.reopen(worker);
+        list.entries.swapRemove(i);
+    }
+
+    pub fn load(list: *Dismissals, tabs: *Tabs, complete: bool) void {
+        var i = list.entries.len;
+        while (i > 0) {
+            i -= 1;
+            const id = list.entries.items(.id)[i].get();
+            if (tabs.find(id)) |worker| {
+                list.update(tabs, worker);
+            } else if (complete and list.entries.items(.phase)[i] != .held) {
+                list.entries.swapRemove(i);
+            }
+        }
+    }
+
+    pub fn load_background(list: *Dismissals, rows: *const Background, range: Range) void {
+        var i = list.entries.len;
+        while (i > 0) {
+            i -= 1;
+            const id = list.entries.items(.id)[i].get();
+            const phase = &list.entries.items(.phase)[i];
+            const end = range.start + range.count;
+            for (rows.ids[range.start..end], rows.states[range.start..end]) |*row, state| {
+                if (!std.mem.eql(u8, row.get(), id)) continue;
+                observe(phase, state);
+                break;
+            } else if (phase.* != .held) {
+                list.entries.swapRemove(i);
+            }
+        }
+    }
+};
+
 pub const Range = struct { start: u32 = 0, count: u32 = 0 };
 
 /// One page of sidebar rosters. Only the open owner has tabs and a live subscription.
@@ -127,16 +248,19 @@ pub const Background = struct {
 };
 
 pub const Tabs = struct {
+    const Kind = enum { pinned, automatic, preview };
+
     ids: [WORKERS_MAX][ID_MAX]u8 = undefined,
     lengths: [WORKERS_MAX]u8 = undefined,
     view_keys: [WORKERS_MAX]u64 = undefined,
     states: [WORKERS_MAX]State = undefined,
+    cleanup_at: [WORKERS_MAX]?u64 = undefined,
     identities: [WORKERS_MAX]Identity = undefined,
     plan_labels: [WORKERS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
     plan_lengths: [WORKERS_MAX]u8 = undefined,
     count: u16 = 0,
     opened: [WORKERS_MAX]Worker = undefined,
-    pinned: [WORKERS_MAX]bool = undefined,
+    kinds: [WORKERS_MAX]Kind = undefined,
     open_count: u16 = 0,
     active: ?u32 = null,
 
@@ -199,10 +323,13 @@ pub const Tabs = struct {
             self.lengths[i] = @intCast(data.session.len);
             self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
             self.identities[i] = .{};
+            self.cleanup_at[i] = null;
+            self.states[i] = next;
             self.count += 1;
             break :add @as(Worker, @fromBackingInt(i));
         };
         const i = @backingInt(worker);
+        if (self.states[i] != next) self.cleanup_at[i] = null;
         self.states[i] = next;
         const plan = data.plan orelse 0;
         const step = data.step orelse 0;
@@ -226,13 +353,17 @@ pub const Tabs = struct {
             };
             if (self.find(entry.session)) |old| {
                 const i = @backingInt(next.find(entry.session).?);
-                next.identities[i] = self.identities[@backingInt(old)];
+                const previous = @backingInt(old);
+                next.identities[i] = self.identities[previous];
+                if (next.states[i] == self.states[previous]) {
+                    next.cleanup_at[i] = self.cleanup_at[previous];
+                }
             }
         }
         for (0..self.open_count) |i| {
             const worker = next.find(self.session_id(self.index_at(@intCast(i)))) orelse continue;
             next.opened[next.open_count] = worker;
-            next.pinned[next.open_count] = self.pinned[i];
+            next.kinds[next.open_count] = self.kinds[i];
             if (self.active == @as(u32, @intCast(i))) next.active = next.open_count;
             next.open_count += 1;
         }
@@ -243,40 +374,75 @@ pub const Tabs = struct {
     pub fn restore(self: *Tabs, id: []const u8, pinned: bool) void {
         const worker = self.find(id) orelse return;
         for (self.opened[0..self.open_count]) |opened| if (opened == worker) return;
-        self.opened[self.open_count] = worker;
-        self.pinned[self.open_count] = pinned;
+        if (pinned) return self.add_tab(worker, .pinned);
+        if (self.states[@backingInt(worker)] == .running) {
+            return self.add_tab(worker, .automatic);
+        }
+        // The saved order records only the pin bit. Only its last unpinned tab is a preview.
+        if (self.preview_tab()) |tab| self.kinds[tab] = .automatic;
+        self.add_tab(worker, .preview);
+    }
+
+    pub fn adopt(self: *Tabs, list: *const Dismissals, index: u32) void {
+        std.debug.assert(index < self.count);
+        if (self.states[index] != .running) return;
+        if (list.blocks_tab(self.session_id(index))) return;
+        self.reopen(@fromBackingInt(@as(u16, @intCast(index))));
+    }
+
+    fn reopen(self: *Tabs, worker: Worker) void {
+        for (self.opened[0..self.open_count]) |opened| {
+            if (opened == worker) return;
+        }
+        self.add_tab(worker, .automatic);
+    }
+
+    fn preview_tab(self: *const Tabs) ?u32 {
+        if (self.open_count == 0) return null;
+        const last = self.open_count - 1;
+        return if (self.kinds[last] == .preview) last else null;
+    }
+
+    fn add_tab(self: *Tabs, worker: Worker, kind: Kind) void {
+        std.debug.assert(self.open_count < self.count);
+        const last = self.open_count;
+        const preview = self.preview_tab();
+        self.opened[last] = worker;
+        self.kinds[last] = kind;
         self.open_count += 1;
+        // A background tab does not replace the preview or take its selection.
+        if (preview) |tab| self.move(last, tab);
+    }
+
+    pub fn is_pinned(self: *const Tabs, tab: u32) bool {
+        return tab < self.open_count and self.kinds[tab] == .pinned;
     }
 
     pub fn open(self: *Tabs, index: u32) void {
         if (index >= self.count) return;
         const worker: Worker = @fromBackingInt(@intCast(index));
-        var preview: ?u16 = null;
         for (0..self.open_count) |i| {
             if (self.opened[i] == worker) {
                 self.active = @intCast(i);
                 return;
             }
-            if (!self.pinned[i]) preview = @intCast(i);
         }
+        const preview = self.preview_tab();
         const tab = preview orelse self.open_count;
         if (preview == null) self.open_count += 1;
         self.opened[tab] = worker;
-        self.pinned[tab] = false;
+        self.kinds[tab] = .preview;
         self.active = tab;
     }
 
     pub fn toggle_pin(self: *Tabs, tab: u32) void {
         if (tab >= self.open_count) return;
-        self.pinned[tab] = !self.pinned[tab];
-        if (self.pinned[tab]) return;
-        for (0..self.open_count) |i| {
-            if (i == tab or self.pinned[i]) continue;
-            self.close(@intCast(i));
-            const shifted = tab - @intFromBool(i < tab);
-            self.move(shifted, self.open_count - 1);
+        if (self.kinds[tab] != .pinned) {
+            self.kinds[tab] = .pinned;
             return;
         }
+        if (self.preview_tab()) |preview| self.close(preview);
+        self.kinds[tab] = .preview;
         self.move(tab, self.open_count - 1);
     }
 
@@ -284,10 +450,11 @@ pub const Tabs = struct {
     pub fn destination(self: *const Tabs, from: u32, slot: u32) u32 {
         std.debug.assert(from < self.open_count);
         std.debug.assert(slot <= self.open_count);
-        // All pinned tabs come first. At most one preview follows them.
-        if (!self.pinned[from]) return from;
-        const last = self.open_count - 1;
-        return @min(slot -| @intFromBool(from < slot), last - @intFromBool(!self.pinned[last]));
+        // Permanent tabs can move within their group. The preview stays last.
+        const preview = self.preview_tab();
+        if (preview == from) return from;
+        const last = self.open_count - 1 - @intFromBool(preview != null);
+        return @min(slot -| @intFromBool(from < slot), last);
     }
 
     pub fn move(self: *Tabs, from: u32, to: u32) void {
@@ -295,16 +462,16 @@ pub const Tabs = struct {
         std.debug.assert(to < self.open_count);
         // Pin changes can move the sole preview to the end of the strip.
         const worker = self.opened[from];
-        const pin = self.pinned[from];
+        const kind = self.kinds[from];
         if (from < to) {
             @memmove(self.opened[from..to], self.opened[from + 1 .. to + 1]);
-            @memmove(self.pinned[from..to], self.pinned[from + 1 .. to + 1]);
+            @memmove(self.kinds[from..to], self.kinds[from + 1 .. to + 1]);
         } else {
             @memmove(self.opened[to + 1 .. from + 1], self.opened[to..from]);
-            @memmove(self.pinned[to + 1 .. from + 1], self.pinned[to..from]);
+            @memmove(self.kinds[to + 1 .. from + 1], self.kinds[to..from]);
         }
         self.opened[to] = worker;
-        self.pinned[to] = pin;
+        self.kinds[to] = kind;
         if (self.active) |active| {
             if (active == from) self.active = to else if (active > from and active <= to)
                 self.active = active - 1
@@ -317,7 +484,7 @@ pub const Tabs = struct {
         self.open_count -= 1;
         const end = self.open_count;
         @memmove(self.opened[tab..end], self.opened[tab + 1 .. end + 1]);
-        @memmove(self.pinned[tab..end], self.pinned[tab + 1 .. end + 1]);
+        @memmove(self.kinds[tab..end], self.kinds[tab + 1 .. end + 1]);
         if (self.active) |active| {
             if (active == tab) self.active = null;
             if (active > tab) self.active = active - 1;

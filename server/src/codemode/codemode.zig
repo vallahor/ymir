@@ -1226,6 +1226,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.checks,
         runner.options.log_dir,
         runner.options.coordination,
+        if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,
     );
     try entry_helpers(ev, table);
@@ -3075,7 +3076,10 @@ fn give_result(
         "note",
         try value.str_copy(&ev.o, ev.arena, form.note),
     );
-    if (result.failed and form.expect == .ok and !form.structured) {
+    // A failed call raises, as data too; only a structured bash run gives a failed exit as
+    // its exit field.
+    const exit_field = form.structured and std.mem.eql(u8, name, "bash") and has_exit(ev, v);
+    if (result.failed and form.expect == .ok and !exit_field) {
         return tool_error(ev, name, result.text);
     }
     const missed =
@@ -3100,6 +3104,15 @@ fn give_result(
         };
     }
     return lib.ret1(ev, v);
+}
+
+/// A structured result whose outcome fields hold the run's exit.
+fn has_exit(ev: *Eval, v: Value) bool {
+    if (v.kind != .table) return false;
+    const mt = ev.o.tables.items(.mt)[@backingInt(v.u.t)];
+    const outcome = value.raw_get_str(&ev.o, mt, "__outcome");
+    if (outcome.kind != .table) return false;
+    return value.raw_get_str(&ev.o, outcome.u.t, "exit").kind != .nil;
 }
 
 /// A structured result: the details as a table, with `text`; its outcome fields (ok and the

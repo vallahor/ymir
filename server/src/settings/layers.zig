@@ -1046,6 +1046,8 @@ fn narrowable(key: table.Key) ?Narrowable {
         => null,
         .effort_escalate => null,
         .session_start,
+        .worker_start_context,
+        .driver,
         .claim_policy,
         .checks,
         .gate,

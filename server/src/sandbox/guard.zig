@@ -77,6 +77,8 @@ pub const Guard = struct {
     available: bool,
     /// Why the backend is not available (empty when it is).
     why: []const u8 = "",
+    /// Seatbelt refused to nest. The outer profile still applies, but is not ours to inspect.
+    nested: bool = false,
     /// Answers the bwrap backend's existence questions.
     probe: ?bwrap.Probe = null,
     /// The ymir-server binary that runs `net-relay` in a bwrap sandbox; empty: no relay, so an
@@ -176,6 +178,16 @@ pub const Status = struct {
     }
 };
 
+// The null operation asks whether this process has a Seatbelt profile, not whether a
+// specific operation is allowed. Errors and unknown results do not establish confinement.
+const SANDBOX_FILTER_NONE: c_int = 0;
+extern "c" fn sandbox_check(pid: std.c.pid_t, operation: ?[*:0]const u8, filter: c_int, ...) c_int;
+
+fn inherited_seatbelt() bool {
+    if (builtin.os.tag != .macos) return false;
+    return sandbox_check(std.c.getpid(), null, SANDBOX_FILTER_NONE) == 1;
+}
+
 /// Probes the running system: macOS needs `sandbox-exec` and must not already run inside a
 /// sandbox (Seatbelt refuses a second one; the outer one holds); Linux needs bwrap. The probe
 /// starts a process, so the caller's thread must not own a loop.
@@ -185,7 +197,7 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
             if (!file_exists(io, seatbelt.SANDBOX_EXEC))
                 return .{ .kind = kind, .available = false, .why = seatbelt.SANDBOX_EXEC ++
                     " is missing" };
-            const success = run_once(
+            const probe = run_once(
                 gpa,
                 io,
                 &.{ seatbelt.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true" },
@@ -196,12 +208,22 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
                     .available = false,
                     .why = "the sandbox probe could not run",
                 };
-            if (!success) return .{
+            defer gpa.free(probe.stdout);
+            defer gpa.free(probe.stderr);
+            if (probe.term.success()) return .{ .kind = kind, .available = true };
+            // Do not treat unrelated probe failures as proof of an outer sandbox.
+            const nested = inherited_seatbelt() and probe.term == .exited and std.mem.eql(
+                u8,
+                probe.stderr,
+                "sandbox-exec: sandbox_apply: Operation not permitted\n",
+            );
+            if (nested) return .{
                 .kind = kind,
                 .available = false,
                 .why = "already inside a sandbox (its rules apply)",
+                .nested = true,
             };
-            return .{ .kind = kind, .available = true };
+            return .{ .kind = kind, .available = false, .why = "the sandbox probe failed" };
         },
         .bwrap => {
             if (!file_exists(io, bwrap.BWRAP))
@@ -246,11 +268,14 @@ pub fn add_ps(
         &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
     };
     for (steps) |argv| {
-        const success = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| blk: {
+        const result = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| {
             std.log.debug("sandbox: {s}: {t}", .{ argv[0], err });
-            break :blk false;
+            remove_temp(io, temp);
+            return;
         };
-        if (!success) {
+        defer gpa.free(result.stdout);
+        defer gpa.free(result.stderr);
+        if (!result.term.success()) {
             remove_temp(io, temp);
             return;
         }
@@ -275,19 +300,19 @@ const PROBE_TIMEOUT_MS = 10 * std.time.ms_per_s;
 const PS_STEP_TIMEOUT_MS = 20 * std.time.ms_per_s;
 const ONE_SHOT_OUTPUT_MAX = 64 * 1024;
 
-/// Runs a one-shot command with an empty environment and waits at most `timeout_ms`; true:
-/// it exited with 0. These commands start no process tree, so std's run is enough.
+/// Runs a one-shot command with an empty environment. The caller frees the two streams.
+/// These commands start no process tree, so std's run is enough.
 fn run_once(
     gpa: std.mem.Allocator,
     io: std.Io,
     argv: []const []const u8,
     timeout_ms: i64,
-) std.process.RunError!bool {
+) std.process.RunError!std.process.RunResult {
     const no_environment: std.process.Environ.Map = .init(gpa);
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
         timeout_ms,
     ), .clock = .awake } };
-    const result = try std.process.run(gpa, io, .{
+    return std.process.run(gpa, io, .{
         .argv = argv,
         .environ_map = &no_environment,
         .stdout_limit = .limited(ONE_SHOT_OUTPUT_MAX),
@@ -295,9 +320,6 @@ fn run_once(
         // One deadline for the whole run, not one per read.
         .timeout = timeout.toDeadline(io),
     });
-    gpa.free(result.stdout);
-    gpa.free(result.stderr);
-    return result.term.success();
 }
 
 fn file_exists(io: std.Io, path: []const u8) bool {

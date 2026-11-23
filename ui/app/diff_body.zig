@@ -134,10 +134,11 @@ pub const Body = struct {
     ) Error!void {
         const row = store.row(i);
         const gutter = g.gutter(store.section(file).digits);
+        const neutral: Color = if (ctx.metrics.unit == .pixel) .faint_text else .faint;
         const fill: Color, const ink: Color = switch (row.kind) {
             .added => .{ .diff_add, .success },
             .removed => .{ .diff_remove, .danger },
-            .context, .note => .{ .none, .faint },
+            .context, .note => .{ .none, neutral },
             .gap => .{ if (ctx.metrics.unit == .pixel) .code else .raised, .faint },
         };
         const source = store.original(i);
@@ -184,7 +185,13 @@ pub const Body = struct {
         if (row.number > 0) {
             var buf: [10]u8 = undefined;
             const n = std.mem.print(&buf, "{d}", .{row.number}) catch unreachable;
-            _ = try ymui.label(ctx, @src(), n, .{ .role = .mono, .color = ink, .wrap = .none });
+            const context_number = row.kind == .context and ctx.metrics.unit == .pixel;
+            _ = try ymui.label(ctx, @src(), n, .{
+                .role = .mono,
+                .color = ink,
+                .ink_override = if (context_number) ctx.options.theme.diff_line_number else null,
+                .wrap = .none,
+            });
         }
         ymui.row_end(ctx);
         try stripe(ctx, @src(), g.number_pad, g.pitch, .none);
@@ -219,12 +226,10 @@ fn line_gutter(
     marked: bool,
 ) ?ymui.command.Rgba {
     if (marked) return theme.diff_selection_gutter;
-    // If the palette has no gutter color, give its row fill a stronger tint.
-    const mix = ymui.themes.mix;
+    // With no gutter override, the row fill continues through the gutter.
     return switch (kind) {
-        .added => theme.diff_add_gutter orelse mix(theme.rgba(.diff_add), theme.rgba(.success), 15),
-        .removed => theme.diff_remove_gutter orelse
-            mix(theme.rgba(.diff_remove), theme.rgba(.danger), 15),
+        .added => theme.diff_add_gutter,
+        .removed => theme.diff_remove_gutter,
         .context, .note, .gap => null,
     };
 }

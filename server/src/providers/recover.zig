@@ -175,8 +175,6 @@ pub fn delay_ms(attempt: u32, wait_ms: u32, random: f64) u32 {
 pub const Series = struct {
     /// The retries spent.
     attempt: u32 = 0,
-    /// The login was renewed in this series.
-    renewed: bool = false,
     /// The class of the series' last failure.
     class: FailClass = .transient,
     /// The monotonic time of the series' first failure.

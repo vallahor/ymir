@@ -582,6 +582,7 @@ pub const Translator = struct {
     notices: u32 = 0,
     customs: u32 = 0,
     compactions: u32 = 0,
+    compaction_open: bool = false,
     /// The seq of the last `queue.updated`: the app drops a queue update with none.
     queue_seq: u32 = 0,
     /// The name, arguments and output of each call id, by `CallId`.
@@ -622,10 +623,12 @@ pub const Translator = struct {
                 try line.end();
                 try line.session_status("running");
             },
-            .agent_end => {
-                try translator.close_turn(line, "completed");
+            // A run can still retry or compact. Only settlement ends the turn.
+            .agent_end => {},
+            .agent_settled => {
+                if (translator.turn_open) try translator.close_turn(line, "completed");
+                try line.session_status("idle");
             },
-            .agent_settled => try line.session_status("idle"),
             .message_start, .message_end => |item| {
                 const ended = list.get(index) == .message_end;
                 try translator.message(line, item, ended);
@@ -696,13 +699,19 @@ pub const Translator = struct {
             .queue_update => |queue| {
                 try translator.queue_update(line, queue.steering, queue.follow_up);
             },
-            .compaction_start => {},
-            .compaction_end => |compaction| {
-                translator.compactions += 1;
-                const count = translator.compactions;
-                try line.item(.@"item.completed", "k", count, "compaction", "completed");
-                const summary = list.text(compaction.summary);
-                try w.print("{{\"summary\":{f}}}", .{std.json.fmt(summary, .{})});
+            .compaction_start, .compaction_end => |compaction| {
+                const starting = list.get(index) == .compaction_start;
+                if (!translator.compaction_open) translator.compactions += 1;
+                translator.compaction_open = starting;
+                const status = if (starting) "running" else if (compaction.aborted or
+                    compaction.message.len != 0) "failed" else "completed";
+                const kind: WireEvent = if (starting) .@"item.started" else .@"item.completed";
+                try line.item(kind, "k", translator.compactions, "compaction", status);
+                try w.print("{{\"summary\":{f},\"tokens_before\":{d},\"tokens_after\":{d}}}", .{
+                    std.json.fmt(list.text(compaction.summary), .{}),
+                    compaction.tokens_before,
+                    compaction.tokens_after,
+                });
                 try line.end_item();
             },
             .retry_start => |retry| {
@@ -1077,10 +1086,17 @@ test "headless agent: a turn becomes wire session events" {
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.delta","turn":"t1","data":{"item":"a1","field":"text","offset":0,"text":"Hi"}}}
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.started","turn":"t1","item":"c0","data":{"id":"c0","kind":"tool_call","status":"running","turn":"t1","data":{"tool":"bash","x-ymir/call_id":"t1","args":{"command":"ls"}}}}}
         \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"item.completed","turn":"t1","item":"c0","data":{"id":"c0","kind":"tool_call","status":"completed","turn":"t1","data":{"tool":"bash","x-ymir/call_id":"t1","args":{"command":"ls"},"output":"ok"}}}}
-        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","type":"turn.completed","turn":"t1","data":{"status":"completed"}}}
-        \\
     ;
-    try std.testing.expectEqualStrings(expected, out.written());
+    try std.testing.expectEqualStrings(expected ++ "\n", out.written());
+    const settled = try decode_line(&list, gpa, "{\"type\":\"agent_settled\"}");
+    try translator.translate(gpa, &list, settled, "s_1", &out.writer);
+    const completion = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s_1\",\"type\":\"turn.completed\",\"turn\":\"t1\"," ++
+        "\"data\":{\"status\":\"completed\"}}}\n";
+    const idle = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+        "\"session\":\"s_1\",\"type\":\"session.updated\",\"turn\":\"t1\"," ++
+        "\"data\":{\"status\":\"idle\"}}}\n";
+    try std.testing.expectEqualStrings(expected ++ "\n" ++ completion ++ idle, out.written());
 }
 
 test "headless agent: the lines of a turn decode into typed events" {

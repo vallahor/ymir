@@ -16,6 +16,29 @@ const App = app_file.App;
 
 const TIMEOUT_MS: u32 = 10_000;
 
+test "link: a Context edit keeps the other members of the global object" {
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const original = try std.json.parseFromSliceLeaky(
+        ymir_client.wire.Value,
+        arena,
+        "{\"at\":100000,\"keep\":30000,\"other\":true}",
+        .{},
+    );
+    const edit = try link.edit_context(arena, original, .{ .limit = .at, .value = 150_000 });
+    try testing.expectEqual(150_000, edit.object.get("at").?.integer);
+    try testing.expectEqual(30_000, edit.object.get("keep").?.integer);
+    try testing.expect(edit.object.get("other").?.bool);
+    const reset = try link.edit_context(arena, edit, .{ .limit = .at, .value = null });
+    try testing.expectEqual(null, reset.object.get("at"));
+    try testing.expectEqual(30_000, reset.object.get("keep").?.integer);
+    try testing.expect(reset.object.get("other").?.bool);
+    const single = try link.edit_context(arena, .null, .{ .limit = .keep, .value = 30_000 });
+    const empty = try link.edit_context(arena, single, .{ .limit = .keep, .value = null });
+    try testing.expectEqual(.null, empty);
+}
+
 test "link: the thinking label source follows a settings read and a settings update" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

@@ -354,7 +354,6 @@ pub const Composer = struct {
             .remove = remove,
             .pitch = @max(ctx.metrics.chat.body_line, ctx.label_size(kind, " ").height),
             .advance = ctx.text_size(kind.role, chip).width,
-            .lead = ctx.text_size(kind.role, mention_file.TOK_PAD).width,
             .ink = .accent,
         });
         return true;
@@ -520,7 +519,7 @@ pub const Composer = struct {
         composer.history_bytes.clearRetainingCapacity();
         for (0..timeline.row_count()) |index| {
             const row = timeline.row(@intCast(index));
-            if (row.kind != .user_message) continue;
+            if (row.kind != .user_message or row.automatic) continue;
             const prompt = std.mem.trim(u8, row.body, " \t\r\n");
             try composer.push_history(gpa, markdown.clip_utf8(prompt, TEXT_BYTES_MAX));
         }

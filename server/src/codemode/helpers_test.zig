@@ -893,6 +893,13 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
                 "1): read missing; 0 ok; 1 not run (1 read-only)",
         },
+        // load and lines only read: their statements are counted, not listed
+        .{
+            .source = "text(read_lines{path='missing', lines=1}) text(load('k')) " ++
+                "text(lines('a.txt'))",
+            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
+                "1): read missing; 0 ok; 2 not run (2 read-only)",
+        },
         .{
             .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, " ++
                 "pcall(read_lines, t))",
@@ -2068,6 +2075,174 @@ test "codemode helpers: git case 43 reads one private repository through public 
         );
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
+    }
+}
+
+test "codemode helpers: git files bounds commit file lists" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const commit = "git -c user.name=test -c user.email=test@example.org commit -qm ";
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && touch original && git add original && " ++ commit ++
+            "first && git branch base && " ++
+            "touch f01 f02 f03 f04 f05 f06 f07 f08 f09 f10 f11 f12 f13 && " ++
+            "git add -- f* && " ++ commit ++ "second",
+    );
+    try testing.expect(!init.failed);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{
+            .source = "local l=git_data{files=true,log=1}.log; local c=l.items[1]; " ++
+                "return c.total_files..':'..#c.files..':'..c.files[12]..':'..tostring(l.more)",
+            .text = "13:12:f12:true",
+        },
+        .{
+            .source = "local s=git{files=true,log=1}; return " ++
+                "s:find('shown: 1 newest (log=2 shows more)',1,true) ~= nil and " ++
+                "s:find('commits[1]{hash,subject,files}:',1,true) ~= nil and " ++
+                "s:find('f12 … 1 more',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local l=git_data{files=true,base='base',paths={'f13'}}.log; " ++
+                "return l.items[1].total_files..':'..l.items[1].files[1]..':'..tostring(l.more)",
+            .text = "1:f13:false",
+        },
+        .{
+            .source = "return git_data{files=true,range='base..HEAD'}.log.items[1].files[1]",
+            .text = "f01",
+        },
+        .{
+            .source = "return git{files=true,range='base..HEAD'}:" ++
+                "find('commits[1]{hash,subject,files}:',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "return #git_data{files=true,rev='HEAD'}.log.items",
+            .text = "0",
+        },
+    }, 1..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i, fake.results.items.len);
+    }
+}
+
+test "codemode helpers: git audit returns classified hunks" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && printf 'a\nkeep\nkeep\n// old\n' > source.zig && " ++
+            "git add source.zig && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -qm init && " ++
+            "printf ' a\nkeep\nkeep\n// new\n' > source.zig",
+    );
+    try testing.expect(!init.failed);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{
+            .source = "local a=git_data{audit=true,base='main',paths={'source.zig'}}.audit; " ++
+                "return a.total..':'..a.items[1].kind..':'..a.items[2].kind..':'..a.items[2].line",
+            .text = "2:whitespace-only:comment-only:4",
+        },
+        .{
+            .source = "return git{audit=true}:find('source.zig:1 whitespace-only',1,true) == 1",
+            .text = "true",
+        },
+        .{
+            .source = "return git{audit=true,paths={'absent'}} == ''",
+            .text = "true",
+        },
+    }, 1..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i, fake.results.items.len);
+    }
+}
+
+test "codemode helpers: git symbols reports changed definitions and committed outlines" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && printf 'fn answer() u32 {\n    return 1;\n}\n' > a.zig && " ++
+            "printf 'hello\n' > b.unknown && git add a.zig b.unknown && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -qm init && " ++
+            "printf 'fn answer() u32 {\n    return 2;\n}\n' > a.zig && " ++
+            "printf 'hello\nworld\n' > b.unknown",
+    );
+    try testing.expect(!init.failed);
+    var trees: @import("../syntax/tree_finder.zig") = .{ .io = testing.io };
+    defer trees.deinit();
+    var explore: codemode.Explore = .{ .finder = trees.finder() };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{
+            .source = "local r=git_data{symbols=true}; local x=r.symbols.files[1].items[1]; " ++
+                "return r.symbols.total..':'..x.name..':'..x.change..':'..#r.hunks.items",
+            .text = "2:answer:modified:0",
+        },
+        .{
+            .source = "return git_data{symbols=true,paths={'b.unknown'}}.symbols.files[1].hunks[1]",
+            .text = "-1,0 +2,1",
+        },
+        .{
+            .source = "return git{symbols=true,paths={'a.zig'}}:find('~ function answer',1,true) ~= nil",
+            .text = "true",
+        },
+        .{
+            .source = "local d=git_data{show='HEAD:a.zig',symbols=true}.show; " ++
+                "return d.rev..':'..d.path..':'..d.items[1].name..':'..d.items[1].line",
+            .text = "HEAD:a.zig:answer:1",
+        },
+    }, 1..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop, .explore = &explore },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i, fake.results.items.len);
     }
 }
 
