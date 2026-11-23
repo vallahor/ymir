@@ -2407,6 +2407,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .text = made.text,
             .failed = made.failed,
             .refused = made.refused,
+            .structured = made.structured,
         };
         guide_calls[index] = .{
             .name = slot.call.name,

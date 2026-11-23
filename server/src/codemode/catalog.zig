@@ -81,6 +81,8 @@ pub const Nested = struct {
     failed: bool = false,
     /// The gate refused the call: it ran nothing.
     refused: bool = false,
+    /// The script asked for structured data instead of the display text.
+    structured: bool = false,
     /// The call's number in the script, from 1.
     number: u32 = 0,
     /// The unified patch of a write or an edit; else empty.

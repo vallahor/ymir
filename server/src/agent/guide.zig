@@ -148,6 +148,7 @@ pub const Call = struct {
     /// The gate refused the call (a deny, a denied ask): it ran nothing, so it is neither a
     /// verification nor a mutation, and no hint reads it.
     refused: bool = false,
+    structured: bool = false,
     /// A script's nested calls, in run order: the guide reads them as calls of the batch.
     nested: []const Call = &.{},
 };
@@ -1131,6 +1132,8 @@ fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u
     for (calls[index + 1 ..]) |call|
         if (tool_of(call) == .read or tool_of(call) == .scout) return "";
     const call = calls[index];
+    // Structured grep already returns the enclosing definitions as item fields.
+    if (call.structured) return "";
     const args = parse(arena, call.args) orelse return "";
     if (field(args, "expand")) |expand| {
         if (expand == .bool or (expand == .string and expand.string.len > 0)) return "";
@@ -1563,6 +1566,9 @@ test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
         .args = "{\"pattern\":\"send\"}",
         .text = "src/a.zig:10: send()  [in run 5-20]\nsrc/a.zig:30: send()  [in stop 25-40]",
     }};
+    var structured = two;
+    structured[0].structured = true;
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &structured));
     try testing.expectEqualStrings(
         PREFIX ++ comptime TEXT.get(
             .body,

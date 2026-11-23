@@ -400,6 +400,7 @@ pub fn finish(
         .text = try arena.dupe(u8, call.text),
         .failed = call.failed,
         .refused = call.refused,
+        .structured = call.structured,
     };
     return .{
         .text = try arena.dupe(u8, result.text),

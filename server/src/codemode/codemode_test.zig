@@ -608,6 +608,8 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "1\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "not reached") == null);
+    try testing.expectEqual(2, r.result.nested.len);
+    for (r.result.nested) |call| try testing.expect(call.structured);
 }
 
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
@@ -1536,7 +1538,7 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     const tools = tool.tools();
     var observed: Observed = .{};
     defer observed.lines.deinit(testing.allocator);
-    const args = "{\"code\":\"tools.read{path='a'}\\n" ++ WRITE_LINE ++
+    const args = "{\"code\":\"tools.read({path='a'}, {structured=true})\\n" ++ WRITE_LINE ++
         "local n = 1\\nprint(n)\\n\"}";
     stream_in_pieces(tools, "o2", args);
     // Nothing reaches the observer before the call runs: the call's item has not started.
@@ -1550,8 +1552,11 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1", result.text);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expectEqual(2, result.nested.len);
+    try testing.expect(result.nested[0].structured);
+    try testing.expect(!result.nested[1].structured);
     try testing.expectEqualStrings(
-        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
+        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} [{\"n\":1}]\n" ++
             "start 2 write {\"content\":\"x\",\"path\":\"b.txt\"}\n" ++
             "end 2 write {\"content\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
         observed.lines.items,

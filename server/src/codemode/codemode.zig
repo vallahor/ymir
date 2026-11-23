@@ -1733,6 +1733,7 @@ const NestedCall = struct {
     change: ?u32,
     untimed_from: i64,
     refused: bool,
+    structured: bool,
 };
 
 /// One catalog call of the script or of a helper, taken before the script goes on.
@@ -1826,6 +1827,7 @@ fn begin_nested(
         .change = change,
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,
+        .structured = structured,
     };
 }
 
@@ -2065,6 +2067,7 @@ fn record_nested(
         .text = kept_text,
         .failed = result.failed,
         .refused = call.refused,
+        .structured = call.structured,
         .number = call.number,
         .patch = patch,
     });
@@ -2115,6 +2118,7 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .text = try arena.dupe(u8, kept_text),
         .failed = call.failed,
         .refused = call.refused,
+        .structured = call.structured,
         .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
         .patch_omitted = kept_patch.len < call.patch.len,
