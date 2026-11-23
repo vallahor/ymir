@@ -9,7 +9,6 @@ a11y_keys_menus: needs host state: workers
 a11y_keys_palette: menus: the Actions menu: does not draw "Actions" (line 7)
 a11y_keys_skills: menus: the Actions menu: does not draw "Actions" (line 11)
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
-a11y_motion: Settings: does not draw "<Oct_Gear>" (line 6)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
 ask: timeline: no ask_user card (Other row, line 19)
 ask_long: timeline: no ask_user card (=Select, line 25)
