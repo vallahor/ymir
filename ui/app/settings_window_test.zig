@@ -158,7 +158,7 @@ test "settings window: the nav lists every page in its group; narrow shows the i
     s.renderer.frame_metrics = NARROW;
     try s.settle();
     try testing.expect((try s.rect("settings_nav")).width < before.width);
-    try testing.expect(s.shows("icon=eye") and !s.shows("\"Agent\""));
+    try testing.expect(s.shows("icon=layout_grid") and !s.shows("\"Agent\""));
     try s.nav("security");
     try testing.expect(s.has("mode") and !s.has("theme"));
     try testing.expectEqual(.none, s.app.take_intent());
