@@ -32,7 +32,7 @@ const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 const tool_fields = @import("tool_fields.zig");
-const trace_module = @import("trace.zig");
+const Trace = @import("trace.zig");
 const failure_module = @import("failure.zig");
 const executed = @import("executed.zig");
 const Revert = @import("revert.zig");
@@ -159,7 +159,7 @@ pub const Options = struct {
     /// folder, whose files go after SPILL_DAYS. "": a runner step has no log of its own.
     log_dir: []const u8 = "",
     /// The workspace files the trace of the run reads; null: the result has no trace.
-    files: ?trace_module.Files = null,
+    files: ?Trace.Files = null,
     /// The project folder whose `.ymir/notes.json` gives the hint lines of the nested calls;
     /// "" or no `io`: none.
     root: []const u8 = "",
@@ -323,7 +323,7 @@ const Runner = struct {
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
-    trace: ?trace_module.Trace = null,
+    trace: ?Trace = null,
     /// Why the run stopped; null: it did not stop. host_stop ends the run once it is set.
     stop: ?Stop = null,
     /// The run limit that stopped the run (`stop` run_limit), and where it stopped.
@@ -581,7 +581,7 @@ fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Erro
     return try std.fmt.allocPrint(ev.arena, "{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE });
 }
 
-fn trace_of(options: Options) ?trace_module.Trace {
+fn trace_of(options: Options) ?Trace {
     if (!options.outcome.contains(.trace)) return null;
     const files = options.files orelse return null;
     return .{ .files_io = files };
@@ -906,7 +906,7 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
 /// Each helper with effects is bound through `lua_entry`: with a trace its call is a call of its
 /// statement's row, and the calls it makes are not named; its failed outcome is a call's.
 fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
-    var it = trace_module.ENTRIES.iterator();
+    var it = Trace.ENTRIES.iterator();
     while (it.next()) |helper| {
         const name = @tagName(helper);
         const global = value.raw_get_str(&ev.o, ev.globals, name);
@@ -1090,7 +1090,7 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
     if (runner.top_ran.items.len < executed.RUNS_MAX) try runner.top_ran.append(runner.arena, ev.stmt_index);
 }
 
-fn at_of(ev: *const Eval) trace_module.At {
+fn at_of(ev: *const Eval) Trace.At {
     return .{ .stmt = ev.stmt_index, .line = ev.stmt_line };
 }
 
@@ -2361,7 +2361,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     }
     var line: u32 = 0;
     var open: u32 = 0;
-    var ending: trace_module.Ending = .{ .why = why_not_run(end) };
+    var ending: Trace.Ending = .{ .why = why_not_run(end) };
     switch (end) {
         .done, .exited => {},
         .failed => {
@@ -2396,7 +2396,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
                 failure_module.render(&out.writer, f) catch return error.OutOfMemory;
                 try w.print(arena, "\n{s}", .{out.written()});
                 ending.summary = true;
-                var not_run: std.ArrayList(trace_module.NotRun) = .empty;
+                var not_run: std.ArrayList(Trace.NotRun) = .empty;
                 for (f.not_run) |st| {
                     if (st.effect == .write) try not_run.append(arena, .{ .line = st.line, .code = st.head });
                 }
