@@ -1292,7 +1292,15 @@ pub const App = struct {
             .empty
         else
             .ready;
-        switch (try app.status.draw(ctx, app.turn_running(), button, center.width, availability)) {
+        const pixels = ctx.metrics.unit == .pixel;
+        var width = center.width;
+        if (pixels) {
+            const card = composer_file.Composer.card_width(&ctx.metrics, width);
+            width = @max(0, card - 24 * ctx.metrics.line / 20);
+            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        }
+        defer if (pixels) ymui.row_end(ctx);
+        switch (try app.status.draw(ctx, app.turn_running(), button, width, availability)) {
             .none => {},
             .opened => {
                 app.skills.close();

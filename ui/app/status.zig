@@ -344,7 +344,7 @@ pub const Status = struct {
         const line = ctx.metrics.line;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
-            .width = .grow,
+            .width = if (ctx.metrics.unit == .pixel) .{ .fixed = width } else .grow,
             .height = .{ .fixed = line },
             .gap = .sm,
             .align_y = .center,
@@ -381,39 +381,77 @@ pub const Status = struct {
             _ = try ymui.label(ctx, @src(), tokens, small);
             if (more_skills != null) leading += ctx.text_size(.small, tokens).width + gap;
         }
-        const counts = [_]i64{ status.input, status.output };
-        for (counts, [_][]const u8{ "↑", "↓" }, 0..) |count, arrow, index| {
-            if (count <= 0) continue;
-            var buffer: [PART_BYTES_MAX]u8 = undefined;
-            var w: std.Io.Writer = .fixed(&buffer);
+        // Reserve the handle before placing the optional totals. Keep their order. When the
+        // left flank fills, continue the totals on the right if the whole suffix fits there.
+        var buffers: [3][PART_BYTES_MAX]u8 = undefined;
+        var totals: [3][]const u8 = undefined;
+        var count: usize = 0;
+        for ([_]i64{ status.input, status.output }, [_][]const u8{ "↑", "↓" }) |value, arrow| {
+            if (value <= 0) continue;
+            var w: std.Io.Writer = .fixed(&buffers[count]);
             w.writeAll(arrow) catch unreachable;
-            write_count(&w, count) catch unreachable; // an arrow and a compact i64 fit
-            var part = small;
-            part.key = .{ .number = @intCast(index) };
-            _ = try ymui.label(ctx, @src(), w.buffered(), part);
-            if (more_skills != null) leading += ctx.text_size(.small, w.buffered()).width + gap;
+            write_count(&w, value) catch unreachable;
+            totals[count] = w.buffered();
+            count += 1;
         }
         if (status.cost) |amount| {
-            var buffer: [PART_BYTES_MAX]u8 = undefined;
-            const cost = std.mem.print(&buffer, "${d:.2}", .{amount}) catch "$?";
-            _ = try ymui.label(ctx, @src(), cost, small);
-            if (more_skills != null) leading += ctx.text_size(.small, cost).width + gap;
+            totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
+            count += 1;
+        }
+        var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
+        const skills_text = if (skills) |button|
+            std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills"
+        else
+            "";
+        var percent_buffer: [4]u8 = undefined;
+        const percent_text = if (status.weekly_percent) |percent|
+            std.mem.print(&percent_buffer, "{d}%", .{percent}) catch unreachable
+        else
+            "";
+        var insert_at = count;
+        var widths: [3]f32 = @splat(0);
+        if (more_skills != null) {
+            const room = StatusMore.flank(width, line / 20);
+            var right: f32 = 2 * gap; // the grow spacer and the next field
+            if (skills != null) {
+                const pad: f32 = @floatFromInt(ctx.metrics.space(.xs));
+                right += ctx.text_size(.ui, skills_text).width + 2 * pad + gap;
+            }
+            if (status.weekly_percent != null) {
+                right += ctx.text_size(.small, "wk").width + line * 3 +
+                    ctx.text_size(.small, percent_text).width + 3 * gap;
+            }
+            var left = leading;
+            for (totals[0..count], widths[0..count]) |label, *w| {
+                w.* = ctx.text_size(.small, label).width + gap;
+                left += w.*;
+            }
+            var split = count;
+            while (split > 0 and left > room) {
+                split -= 1;
+                left -= widths[split];
+                right += widths[split];
+            }
+            if (left <= room and right <= room) insert_at = split;
         }
         var action: StatusMore.Action = .none;
-        if (more_skills) |availability| {
-            action = try status.more.draw(ctx, availability, width, leading);
-        } else {
-            status.more = .{};
-            if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
+        for (0..count + 1) |i| {
+            if (i == insert_at) {
+                if (more_skills) |availability| {
+                    action = try status.more.draw(ctx, availability, width, leading);
+                } else {
+                    status.more = .{};
+                    if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
+                }
+            }
+            if (i == count) break;
+            var part = small;
+            part.key = .{ .number = @intCast(i) };
+            _ = try ymui.label(ctx, @src(), totals[i], part);
+            leading += widths[i];
         }
         try ymui.spacer(ctx, @src(), .none);
         if (skills) |button| {
-            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
-            const skills_text = std.mem.print(
-                &skills_buffer,
-                "Skills ({d})",
-                .{button.loaded},
-            ) catch "Skills";
             if (try ymui.button(ctx, @src(), skills_text, .{
                 .tag = "status_skills",
                 .style = .subtle,
@@ -438,8 +476,6 @@ pub const Status = struct {
             });
             ymui.box_end(ctx);
             ymui.row_end(ctx);
-            var buffer: [4]u8 = undefined;
-            const percent_text = std.mem.print(&buffer, "{d}%", .{percent}) catch unreachable;
             _ = try ymui.label(ctx, @src(), percent_text, small);
         }
         ymui.row_end(ctx);

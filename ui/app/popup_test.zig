@@ -962,7 +962,11 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     const hit = ctx.box_of(ctx.find_tag("status_more").?).?;
     const prompt = ctx.box_of(ctx.find_tag("prompt_card").?).?;
     const face_tag = if (plain) "more_plain" else "more_tab";
-    const face = ctx.box_of(ctx.find_tag(face_tag).?).?;
+    const face_id = ctx.find_tag(face_tag) orelse return error.WrongMoreShape;
+    const face = ctx.box_of(face_id).?;
+    const slot = ctx.box_of(ctx.find_tag("more_slot").?).?;
+    try testing.expectEqual(56 * scale, slot.width);
+    try testing.expectEqual(hit.center().x, slot.center().x);
     const width: f32 = if (plain) 24 else 32;
     try testing.expectApproxEqAbs(width * scale, hit.width, 0.01);
     try testing.expectApproxEqAbs(hit.center().x, face.center().x, 0.01);
@@ -979,6 +983,9 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     var dots: usize = 0;
     var squares: usize = 0;
     var hints: usize = 0;
+    var borders: usize = 0;
+    const tip = if (ctx.find_tag("subtle_tooltip")) |id| ctx.box_of(id) else null;
+    try testing.expectEqual(tooltip, tip != null);
     for (frame.commands) |*cmd| switch (cmd.kind) {
         .custom => |custom| if (custom == .composer_hill) {
             try testing.expectEqual(face, cmd.box);
@@ -986,8 +993,20 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
             try testing.expectEqual(scale, custom.composer_hill.scale);
             hills += 1;
         },
-        .rectangle => if (std.meta.eql(face, cmd.box)) {
-            squares += 1;
+        .rectangle => |ink| {
+            if (std.meta.eql(face, cmd.box)) squares += 1;
+            if (tip) |box| if (std.meta.eql(box, cmd.box)) {
+                try testing.expectEqual(ctx.options.theme.rgba(.background), ink.color);
+                try testing.expectEqual(4 * scale, ink.radius);
+            };
+        },
+        .border => |border| if (tip) |box| {
+            if (std.meta.eql(box, cmd.box)) {
+                try testing.expectEqual(ctx.options.theme.rgba(.raised), border.color);
+                try testing.expectEqual(@as(u16, @intFromFloat(scale)), border.width.left);
+                try testing.expectEqual(4 * scale, border.radius);
+                borders += 1;
+            }
         },
         .text => |label| {
             const data = frame.user_data(cmd) orelse continue;
@@ -1001,7 +1020,20 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
                 try testing.expectEqual(color, data.color);
                 dots += 1;
             } else if (std.mem.eql(u8, frame.bytes(label.text), "Skills, plugins")) {
-                try testing.expect(cmd.box.y + cmd.box.height < hit.y);
+                const box = tip orelse return error.MissingTooltip;
+                const inset = 4 * scale;
+                const left = std.math.clamp(
+                    hit.center().x - box.width / 2,
+                    inset,
+                    ctx.metrics.size.width - inset - box.width,
+                );
+                try testing.expectApproxEqAbs(left, box.x, 0.01);
+                try testing.expectEqual(hit.y - 4 * scale, box.y + box.height);
+                try testing.expectEqual(cmd.box.width + 16 * scale, box.width);
+                try testing.expectEqual(cmd.box.height + 6 * scale, box.height);
+                try testing.expectEqual(box.x + 8 * scale, cmd.box.x);
+                try testing.expectEqual(box.y + 3 * scale, cmd.box.y);
+                try testing.expectEqual(ctx.options.theme.rgba(.text), label.color);
                 hints += 1;
             }
         },
@@ -1011,6 +1043,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     try testing.expectEqual(1, dots);
     try testing.expectEqual(@intFromBool(plain and hot), squares);
     try testing.expectEqual(@intFromBool(tooltip), hints);
+    try testing.expectEqual(hints, borders);
 }
 
 fn more_pixels(scale: f32) !void {
@@ -1042,6 +1075,53 @@ fn more_pixels(scale: f32) !void {
     try screen.settle();
     screen.t.clock_ms += 501;
     try more_record(&screen, scale, true, true, true);
+}
+
+/// A 490 px window with the side panes hidden leaves a 470 px prompt card.
+fn more_composition(width: f32, density: f32) !void {
+    var screen: Screen = .{};
+    var metrics = Metrics.pixels(.{ .width = width, .height = 600 }, 1);
+    metrics.density = density;
+    try more_screen(&screen, metrics, &.{});
+    defer screen.deinit();
+    screen.app.status.set_stats(.{
+        .input = 12345,
+        .output = 1234,
+        .context_tokens = 12345,
+        .context_window = 200000,
+        .cost = 1.37,
+    });
+    try screen.settle();
+    const ctx = screen.ctx;
+    const prompt = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    const row = ctx.box_of(ctx.find_tag("status").?).?;
+    if (width == 490) try testing.expectEqual(470, prompt.width);
+    try testing.expectEqual(prompt.x + 12, row.x);
+    try testing.expectEqual(prompt.width - 24, row.width);
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const slot = ctx.box_of(ctx.find_tag("more_slot").?).?;
+    var fields: usize = 0;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .text or !row.contains(cmd.box.center())) continue;
+        const bytes = frame.bytes(cmd.kind.text.text);
+        if (std.mem.eql(u8, bytes, "⋯")) continue;
+        if (fields == 0) try testing.expectEqual(row.x, cmd.box.x);
+        try testing.expect(cmd.box.x + cmd.box.width <= slot.x or
+            cmd.box.x >= slot.x + slot.width);
+        fields += 1;
+    }
+    try testing.expectEqual(4, fields);
+    try more_record(&screen, 1, false, false, false);
+    try screen.t.move_to(ctx, "more_dots");
+    try screen.settle();
+    screen.t.clock_ms += 600;
+    try more_record(&screen, 1, true, true, false);
+}
+
+test "status More: 470 px composer and wide composer, two screen densities" {
+    for ([_]f32{ 490, 1200 }) |width| {
+        for ([_]f32{ 1, 2 }) |density| try more_composition(width, density);
+    }
 }
 
 test "status More: the fresh composer has a centered handle and no session skills" {
