@@ -19,6 +19,7 @@ const assert = std.debug.assert;
 
 pub const ITEMS_MAX = radio.items_max;
 const TAG_BYTES_MAX = 64;
+const CONTENT_GAP: metrics.Space = .sm;
 
 pub const Variant = enum(u8) { underline, pill };
 
@@ -43,10 +44,14 @@ pub const Content = struct {
     prefix: ?Slot = null,
     suffix: ?Slot = null,
 
-    fn width(content: Content, gap: f32) f32 {
+    fn has_slots(content: Content) bool {
+        return content.prefix != null or content.suffix != null;
+    }
+
+    fn width(content: Content, gap: f32, close: bool) f32 {
         const prefix = extent(content.prefix, gap);
         const suffix = extent(content.suffix, gap);
-        return prefix + suffix;
+        return prefix + suffix + (if (close and content.has_slots()) gap else 0);
     }
 
     fn extent(slot: ?Slot, gap: f32) f32 {
@@ -157,8 +162,9 @@ pub fn tabs(
             .{ .id = item_id };
         if (close_hit.clicked) result.closed = number;
         if (item_hit.clicked) selected.* = number;
-        const extra = options.content_at(number).width(ctx.metrics.gap(.xs));
-        const width = item_width(ctx, text, close_id != .none, options.size) + extra;
+        const close = close_id != .none;
+        const extra = options.content_at(number).width(ctx.metrics.gap(CONTENT_GAP), close);
+        const width = item_width(ctx, text, close, options.size) + extra;
         faces[index] = .{ .item = item_hit, .close = close_hit, .x = strip_width, .width = width };
         strip_width += width;
     }
@@ -349,13 +355,15 @@ fn draw_tab(
     defer ctx.close();
     const underline = options.variant == .underline and states.on and !states.disabled;
     {
+        const content = options.content_at(index);
+        const rich = content.has_slots();
         _ = try element.box_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,
             .align_y = .center,
             .padding_x = .md,
+            .gap = if (rich) CONTENT_GAP else .none,
         });
-        const content = options.content_at(index);
         defer ctx.close();
         var slot_context: SlotContext = .{
             .index = index,
@@ -372,7 +380,9 @@ fn draw_tab(
         });
         slot_context.position = .suffix;
         if (content.suffix) |slot| try draw_slot(ctx, slot, slot_context);
-        if (face.close.id != .none) try draw_close(ctx, face.close, tag, options, states.disabled);
+        if (face.close.id != .none) {
+            try draw_close(ctx, face.close, tag, options, states.disabled, rich);
+        }
     }
     if (pixel and underline) {
         _ = try element.box_begin(ctx, @src(), .{
@@ -387,10 +397,8 @@ fn draw_tab(
 fn draw_slot(ctx: *Context, slot: Slot, slot_context: SlotContext) Error!void {
     _ = try element.box_begin(ctx, @src(), .{
         .key = .{ .number = @backingInt(slot_context.position) },
-        .width = .{ .fixed = Content.extent(slot, ctx.metrics.gap(.xs)) },
+        .width = .{ .fixed = slot.width },
         .height = .grow,
-        .padding_left = if (slot_context.position == .suffix) .xs else .none,
-        .padding_right = if (slot_context.position == .prefix) .xs else .none,
         .align_y = .center,
         .clip_x = true,
         .clip_y = true,
@@ -405,6 +413,7 @@ fn draw_close(
     tab_tag: []const u8,
     options: TabsOptions,
     disabled: bool,
+    rich: bool,
 ) Error!void {
     const close: command.Icon = .close;
     var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
@@ -419,7 +428,8 @@ fn draw_close(
         .accessible_label = "Close tab",
         .width = .{ .fixed = ctx.metrics.control_height(options.size) },
         .height = .grow,
-        .align_x = .center,
+        // Keep the hit target wide, but put the glyph one gap after the content.
+        .align_x = if (rich) .start else .center,
         .align_y = .center,
     });
     _ = try element.label(ctx, @src(), close.glyph(), .{
