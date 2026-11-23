@@ -10,11 +10,11 @@ const lesson_hints = @import("../lessons/hints.zig");
 const status_push = @import("../workers/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
-const focus_module = @import("../agent/focus.zig");
+const FocusState = @import("../agent/focus.zig");
 
 /// The focus state of a worker or a reviewer, and the run's folder its paths are relative to.
 pub const Focus = struct {
-    state: focus_module.Focus,
+    state: FocusState,
     clock: Clock,
     io: std.Io,
     cwd: []const u8,
@@ -158,7 +158,10 @@ test "note sources: a worker's focus state gives the focus note of a batch; with
     const sources = note_sources.sources();
     const docs: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"docs/x.md\"}", .text = "", .is_error = false };
     const other: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"src/b.zig\"}", .text = "", .is_error = false };
-    for (0..focus_module.NOTE_GAP) |_| try testing.expectEqualStrings("", try sources.vtable.focus(sources.context, arena, &.{docs}));
+    for (0..FocusState.NOTE_GAP) |_| try testing.expectEqualStrings(
+        "",
+        try sources.vtable.focus(sources.context, arena, &.{docs}),
+    );
     var line: []const u8 = "";
     for (0..24) |_| line = try sources.vtable.focus(sources.context, arena, &.{other});
     try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names since your last edit, test or commit; task: Fix a.zig.", line);

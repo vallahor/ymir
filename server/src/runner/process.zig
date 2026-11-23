@@ -79,7 +79,7 @@ const AskCard = @import("ask_card.zig").Card;
 const oracle_seed = @import("oracle_seed.zig");
 const worker_tools = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
-const focus = @import("../agent/focus.zig");
+const Focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
@@ -241,7 +241,7 @@ fn open_asker_db(arena: std.mem.Allocator, root: []const u8) ?store.Db {
 }
 
 /// The focus role of a run's agent kind: a consultant answers one question and has none.
-fn focus_role_of(agent: anytype) focus.Role {
+fn focus_role_of(agent: anytype) Focus.Role {
     return switch (agent) {
         .worker => .worker,
         .reviewer => .reviewer,
@@ -251,21 +251,33 @@ fn focus_role_of(agent: anytype) focus.Role {
 
 /// The focus state of a worker: the paths its task names, then its resume text's, and the
 /// anchor of the latest. A first prompt's anchor is its plan step when it has one.
-fn worker_focus(gpa: std.mem.Allocator, arena: std.mem.Allocator, run_row: WorkerRun, planner_db: ?planner.Db, now_ms: i64) !focus.Focus {
-    var state: focus.Focus = .init(gpa, focus_role_of(run_row.agent), now_ms);
+fn worker_focus(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    run_row: WorkerRun,
+    planner_db: ?planner.Db,
+    now_ms: i64,
+) !Focus {
+    var state: Focus = .init(gpa, focus_role_of(run_row.agent), now_ms);
     errdefer state.deinit();
     try state.brief(run_row.task);
     if (run_row.resume_text.len > 0) {
         try state.brief(run_row.resume_text);
-        try state.set_anchor(try focus.anchor_of(arena, run_row.resume_text, null));
+        try state.set_anchor(try Focus.anchor_of(arena, run_row.resume_text, null));
     } else {
-        try state.set_anchor(try focus.anchor_of(arena, run_row.task, try step_anchor(arena, planner_db, run_row)));
+        try state.set_anchor(
+            try Focus.anchor_of(arena, run_row.task, try step_anchor(arena, planner_db, run_row)),
+        );
     }
     return state;
 }
 
 /// The plan step of a run as an anchor; null: no step, or its plan cannot be read.
-fn step_anchor(arena: std.mem.Allocator, planner_db: ?planner.Db, run_row: WorkerRun) std.mem.Allocator.Error!?focus.StepAnchor {
+fn step_anchor(
+    arena: std.mem.Allocator,
+    planner_db: ?planner.Db,
+    run_row: WorkerRun,
+) std.mem.Allocator.Error!?Focus.StepAnchor {
     const db = planner_db orelse return null;
     if (run_row.plan == 0 or run_row.step == 0) return null;
     const plan = (planner.load(db, arena, run_row.plan) catch |err| switch (err) {
@@ -3102,14 +3114,17 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
     const arena = arena_state.allocator();
     var first = try worker_focus(testing.allocator, arena, .{ .id = "yw_1", .task = "Fix src/a.zig.\nDetails." }, null, 0);
     defer first.deinit();
-    try testing.expectEqual(focus.Role.worker, first.role);
+    try testing.expectEqual(Focus.Role.worker, first.role);
     try testing.expectEqualStrings("Fix src/a.zig.", first.anchor);
     var resumed = try worker_focus(testing.allocator, arena, .{ .id = "yw_1", .agent = .reviewer, .task = "Fix src/a.zig.", .resume_text = "Now also lib/b.zig." }, null, 0);
     defer resumed.deinit();
-    try testing.expectEqual(focus.Role.reviewer, resumed.role);
+    try testing.expectEqual(Focus.Role.reviewer, resumed.role);
     try testing.expectEqualStrings("Now also lib/b.zig.", resumed.anchor);
     try testing.expectEqual(2, resumed.tokens.items.len);
-    try testing.expectEqual(focus.Role.off, focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent));
+    try testing.expectEqual(
+        Focus.Role.off,
+        focus_role_of(@as(WorkerRun, .{ .id = "yw_2", .agent = .consultant }).agent),
+    );
 }
 
 test "runner process: a worker's first prompt carries the start evidence; its first search gets no second block" {
