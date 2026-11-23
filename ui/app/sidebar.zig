@@ -691,7 +691,8 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .clip_x = true,
     });
     const name_color: ColorToken = if (card or hit.hovered) .strong else .text;
-    _ = try ymui.label(ctx, @src(), project_name(app, head.project), .{
+    const name = project_name(app, head.project);
+    _ = try ymui.label(ctx, @src(), if (name.len > 0) name else "Sessions", .{
         .role = .bold,
         .color = name_color,
         .wrap = .none,
@@ -770,14 +771,21 @@ fn draw_session(
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
     if (current and status != .interrupted) icon_color = .focus;
-    try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color);
+    const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
+    if (ungrouped and current) {
+        _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
+    } else {
+        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color);
+    }
+    const status_text = @tagName(app.session_status(index));
+    const detail_width = if (ungrouped) ctx.text_size(.small, status_text).width else sizes.age;
     // The title takes the room the icon, the project and the age leave, with a gap after
     // each box before it and before the age.
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     const inset = if (card and ctx.metrics.unit == .pixel) sizes.card_pad * 2 else 0;
     const cell_gap = if (ctx.metrics.unit == .cell and left > 0) gap else 0;
     var room = frame.width - inset - cell_gap - left - sizes.icon_tile - 2 * gap -
-        sizes.age - sizes.row_right;
+        detail_width - sizes.row_right;
     var project_buffer: [TEXT_BYTES_MAX]u8 = undefined;
     var project_text: []const u8 = "";
     if (session.show_project) {
@@ -807,12 +815,18 @@ fn draw_session(
         });
     }
     _ = try ymui.box_begin(ctx, @src(), .{
-        .width = .{ .fixed = sizes.age },
+        .width = .{ .fixed = detail_width },
         .align_x = .end,
         .align_y = .center,
     });
     const active_s = app.sessions.items[index].active_s;
-    if (app.side.now_s > 0 and active_s > 0) {
+    if (ungrouped) {
+        _ = try ymui.label(ctx, @src(), status_text, .{
+            .role = .small,
+            .color = status_color(status),
+            .wrap = .none,
+        });
+    } else if (app.side.now_s > 0 and active_s > 0) {
         var age_buffer: [TAG_BYTES_MAX]u8 = undefined;
         const age = age_short(app.side.now_s - active_s, &age_buffer);
         _ = try ymui.label(ctx, @src(), age, .{ .role = .small, .color = .faint, .wrap = .none });
