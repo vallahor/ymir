@@ -56,7 +56,14 @@ const INSTRUCTIONS_CLOSE = "\n</project_instructions>\n";
 /// each sorted by size, then by name.
 pub fn segments(arena: Allocator, request: *const types.Request) error{OutOfMemory}![]Segment {
     var list: std.ArrayList(Segment) = .empty;
-    for (request.tools) |tool| try add(arena, &list, .tool, tool.name, tool.name.len + tool.description.len + tool.schema.len, false);
+    for (request.tools) |tool| try add(
+        arena,
+        &list,
+        .tool,
+        tool.name,
+        tool.name.len + tool.description.len + tool.schema.len,
+        false,
+    );
     try system_segments(arena, &list, request.system);
     for (request.messages) |message| {
         var bytes: usize = 0;
@@ -83,18 +90,29 @@ pub fn segments(arena: Allocator, request: *const types.Request) error{OutOfMemo
 
 /// The system text cut at its fixed parts: the head (base), the working folder and date line,
 /// one segment per instruction file. Text after them (the policy and tooling blocks) is base.
-fn system_segments(arena: Allocator, list: *std.ArrayList(Segment), system: types.System) error{OutOfMemory}!void {
+fn system_segments(
+    arena: Allocator,
+    list: *std.ArrayList(Segment),
+    system: types.System,
+) error{OutOfMemory}!void {
     var base = system.head.len;
     var rest = system.tail;
     if (std.mem.find(u8, rest, "\nDate: ")) |date| {
-        const end = if (std.mem.findScalarPos(u8, rest, date + 1, '\n')) |line_end| line_end + 1 else rest.len;
+        const end = if (std.mem.findScalarPos(u8, rest, date + 1, '\n')) |line_end|
+            line_end + 1
+        else
+            rest.len;
         try add(arena, list, .workdir, "", end, false);
         rest = rest[end..];
     }
     while (std.mem.find(u8, rest, INSTRUCTIONS_OPEN)) |open| {
         base += open;
         const block = rest[open..];
-        const close = std.mem.find(u8, block, INSTRUCTIONS_CLOSE) orelse block.len - INSTRUCTIONS_CLOSE.len;
+        const close = std.mem.find(
+            u8,
+            block,
+            INSTRUCTIONS_CLOSE,
+        ) orelse block.len - INSTRUCTIONS_CLOSE.len;
         const length = @min(close + INSTRUCTIONS_CLOSE.len, block.len);
         const path_start = INSTRUCTIONS_OPEN.len;
         const path_end = std.mem.findScalarPos(u8, block, path_start, '"') orelse path_start;
@@ -107,7 +125,14 @@ fn system_segments(arena: Allocator, list: *std.ArrayList(Segment), system: type
 
 /// Adds `bytes / 4` tokens to the segment of `kind` and `name`, or a new segment. A tool
 /// always has its row; the others only when they have text.
-fn add(arena: Allocator, list: *std.ArrayList(Segment), kind: Kind, name: []const u8, bytes: usize, dynamic: bool) error{OutOfMemory}!void {
+fn add(
+    arena: Allocator,
+    list: *std.ArrayList(Segment),
+    kind: Kind,
+    name: []const u8,
+    bytes: usize,
+    dynamic: bool,
+) error{OutOfMemory}!void {
     const tokens: i64 = @intCast(bytes / 4);
     if (tokens == 0 and kind != .tool) return;
     for (list.items) |*segment| {
@@ -153,15 +178,29 @@ const Row = struct {
 /// Writes `last` as the `x-ymir/payload` value. The ratio of real to estimated tokens is 1:
 /// the estimate is not scaled.
 pub fn write(w: *Writer, last: Last) codec.EncodeError!void {
-    const usage: Usage = if (last.usage) |got| .{ .known = true, .input = got.input, .output = got.output, .cacheRead = got.cache_read, .cacheWrite = got.cache_write } else .{ .known = false };
+    const usage: Usage = if (last.usage) |got| .{
+        .known = true,
+        .input = got.input,
+        .output = got.output,
+        .cacheRead = got.cache_read,
+        .cacheWrite = got.cache_write,
+    } else .{ .known = false };
     try w.print("{{\"known\":{},\"why\":", .{last.known});
     try codec.encode(w, last.why);
-    try w.print(",\"pinned\":{},\"ratio\":1,\"estimate\":{d},\"usage\":", .{ last.pinned, last.estimate });
+    try w.print(
+        ",\"pinned\":{},\"ratio\":1,\"estimate\":{d},\"usage\":",
+        .{ last.pinned, last.estimate },
+    );
     try codec.encode(w, usage);
     try w.writeAll(",\"segments\":[");
     for (last.segments, 0..) |segment, index| {
         if (index > 0) try w.writeByte(',');
-        try codec.encode(w, Row{ .kind = segment.kind, .name = segment.name, .tokens = segment.tokens, .dynamic = segment.dynamic });
+        try codec.encode(w, Row{
+            .kind = segment.kind,
+            .name = segment.name,
+            .tokens = segment.tokens,
+            .dynamic = segment.dynamic,
+        });
     }
     try w.writeAll("]}");
 }
@@ -172,20 +211,32 @@ test "agent payload: the request's segments by group and size; instructions by p
     const arena = arena_state.allocator();
     const tools = [_]types.ToolSchema{
         .{ .name = "read", .description = "Read a file.", .schema = "{}" },
-        .{ .name = "bash", .description = "Run a shell command, with a long description.", .schema = "{\"type\":\"object\"}" },
+        .{
+            .name = "bash",
+            .description = "Run a shell command, with a long description.",
+            .schema = "{\"type\":\"object\"}",
+        },
     };
-    const call = [_]types.Block{.{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{\"command\":\"ls\"}" } }};
+    const call = [_]types.Block{
+        .{ .tool_call = .{ .id = "c1", .name = "bash", .args_json = "{\"command\":\"ls\"}" } },
+    };
     const parts = [_]types.ResultPart{.{ .text = "a.txt b.txt c.txt d.txt e.txt f.txt" }};
     const result = [_]types.Block{.{ .tool_result = .{ .call_id = "c1", .parts = &parts } }};
     const prompt_blocks = [_]types.Block{.{ .text = "list the files, please" }};
-    const messages = [_]types.Message{ .{ .role = .user, .blocks = &prompt_blocks }, .{ .role = .assistant, .blocks = &call }, .{ .role = .user, .blocks = &result } };
+    const messages = [_]types.Message{
+        .{ .role = .user, .blocks = &prompt_blocks },
+        .{ .role = .assistant, .blocks = &call },
+        .{ .role = .user, .blocks = &result },
+    };
     const request: types.Request = .{
         .model = "m",
         .system = .{
             .head = "You are ymir, a coding agent.\n",
             .tail = "Working directory: /p\nDate: 2026-11-21\n" ++
-                "\n<project_instructions path=\"/p/AGENTS.md\">\nrule one\n</project_instructions>\n" ++
-                "\n<project_instructions path=\"/h/AGENTS.md\">\na much longer rule text here\n</project_instructions>\n" ++
+                "\n<project_instructions path=\"/p/AGENTS.md\">\nrule one\n</project_instruction" ++
+                "s>\n" ++
+                "\n<project_instructions path=\"/h/AGENTS.md\">\na much longer rule text " ++
+                "here\n</project_instructions>\n" ++
                 "<policy>deny rm</policy>\n",
         },
         .messages = &messages,
@@ -194,7 +245,10 @@ test "agent payload: the request's segments by group and size; instructions by p
     const list = try segments(arena, &request);
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    for (list) |segment| try out.writer.print("{t} {s} {d}{s}\n", .{ segment.kind, segment.name, segment.tokens, if (segment.dynamic) " dynamic" else "" });
+    for (list) |segment| try out.writer.print(
+        "{t} {s} {d}{s}\n",
+        .{ segment.kind, segment.name, segment.tokens, if (segment.dynamic) " dynamic" else "" },
+    );
     try std.testing.expectEqualStrings(
         "tool bash 16\n" ++
             "tool read 4\n" ++
@@ -213,9 +267,21 @@ test "agent payload: the value names the usage and each segment; none before a r
     var out: Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try write(&out.writer, NONE);
-    try std.testing.expectEqualStrings("{\"known\":false,\"why\":\"cold\",\"pinned\":false,\"ratio\":1,\"estimate\":0,\"usage\":{\"known\":false,\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"segments\":[]}", out.written());
+    try std.testing.expectEqualStrings("{\"known\":false,\"why\":\"cold\",\"pinned\":false," ++
+        "\"ratio\":1,\"estimate\":0,\"usage\":{\"known\":false,\"input\":0,\"output\":0," ++
+        "\"cacheRead\":0,\"cacheWrite\":0},\"segments\":[]}", out.written());
     out.clearRetainingCapacity();
     const rows = [_]Segment{.{ .kind = .tool, .name = "bash", .tokens = 3 }};
-    try write(&out.writer, .{ .known = true, .why = "keep", .pinned = true, .estimate = 3, .usage = .{ .input = 10, .output = 2 }, .segments = &rows });
-    try std.testing.expectEqualStrings("{\"known\":true,\"why\":\"keep\",\"pinned\":true,\"ratio\":1,\"estimate\":3,\"usage\":{\"known\":true,\"input\":10,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0},\"segments\":[{\"kind\":\"tool\",\"name\":\"bash\",\"tokens\":3,\"dynamic\":false,\"pending\":false}]}", out.written());
+    try write(&out.writer, .{
+        .known = true,
+        .why = "keep",
+        .pinned = true,
+        .estimate = 3,
+        .usage = .{ .input = 10, .output = 2 },
+        .segments = &rows,
+    });
+    try std.testing.expectEqualStrings("{\"known\":true,\"why\":\"keep\",\"pinned\":true," ++
+        "\"ratio\":1,\"estimate\":3,\"usage\":{\"known\":true,\"input\":10,\"output\":2," ++
+        "\"cacheRead\":0,\"cacheWrite\":0},\"segments\":[{\"kind\":\"tool\",\"name\":\"bash\"," ++
+        "\"tokens\":3,\"dynamic\":false,\"pending\":false}]}", out.written());
 }

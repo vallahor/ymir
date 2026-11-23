@@ -130,12 +130,19 @@ pub const Diagnostics = struct {
 };
 
 /// The refusal line of `err`, in `arena`.
-pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+pub fn describe(
+    arena: Allocator,
+    err: LoadError,
+    diagnostics: Diagnostics,
+) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
         error.WindowsUnsupported => "plugin packages do not load on Windows yet",
         error.ManifestRefused => d.manifest,
-        error.EntryUnreadable => arena.print("{s}: entry {s} is not readable or over 1 MiB", .{ d.root, d.entry }),
+        error.EntryUnreadable => arena.print(
+            "{s}: entry {s} is not readable or over 1 MiB",
+            .{ d.root, d.entry },
+        ),
         error.EntryTooLarge,
         error.EntryParse,
         error.RemovedGlobal,
@@ -163,9 +170,22 @@ pub const Read = union(enum) {
 
 /// Reads the manifest in `dir` and checks every path of it; runs no plugin code. The
 /// manifest's strings live in `arena`; a refusal in `scratch`.
-pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.Io.Dir, root: []const u8) Allocator.Error!Read {
-    const text = try read_file(scratch, io, dir, MANIFEST_NAME, manifest_module.MANIFEST_BYTES_MAX) orelse
-        return .{ .refused = try scratch.print("{s}: no readable " ++ MANIFEST_NAME ++ " of at most 64 KiB", .{root}) };
+pub fn read_manifest(
+    arena: Allocator,
+    scratch: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    root: []const u8,
+) Allocator.Error!Read {
+    const text = try read_file(
+        scratch,
+        io,
+        dir,
+        MANIFEST_NAME,
+        manifest_module.MANIFEST_BYTES_MAX,
+    ) orelse
+        return .{ .refused = try scratch.print("{s}: no readable " ++ MANIFEST_NAME ++
+            " of at most 64 KiB", .{root}) };
     const manifest = switch (try manifest_module.parse(arena, text)) {
         .manifest => |manifest| manifest,
         .refused => |why| return .{ .refused = try scratch.print("{s}: {s}", .{ root, why }) },
@@ -173,11 +193,17 @@ pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.
     assert(text.len <= manifest_module.MANIFEST_BYTES_MAX + 1);
     var part: []const u8 = "";
     check_path(io, dir, manifest.entry, &part) catch |err| {
-        return .{ .refused = try scratch.print("{s}: entry {s}: {s}", .{ root, manifest.entry, try describe_path(scratch, err, part) }) };
+        return .{ .refused = try scratch.print(
+            "{s}: entry {s}: {s}",
+            .{ root, manifest.entry, try describe_path(scratch, err, part) },
+        ) };
     };
     for (manifest.modules) |module| {
         check_path(io, dir, module, &part) catch |err| {
-            return .{ .refused = try scratch.print("{s}: module {s}: {s}", .{ root, module, try describe_path(scratch, err, part) }) };
+            return .{ .refused = try scratch.print(
+                "{s}: module {s}: {s}",
+                .{ root, module, try describe_path(scratch, err, part) },
+            ) };
         };
     }
     return .{ .manifest = .{ .text = text, .manifest = manifest } };
@@ -187,12 +213,19 @@ pub fn read_manifest(arena: Allocator, scratch: Allocator, io: std.Io, dir: std.
 /// bad descriptor refuses the whole package.
 pub fn register(arena: Allocator, plugin: Plugin) Allocator.Error!descriptor_module.Parsed {
     const outcome = try plugin.invoke(arena, "register", "{}");
-    if (outcome.is_error) return .{ .refused = try arena.print("register failed: {s}", .{outcome.text}) };
+    if (outcome.is_error)
+        return .{ .refused = try arena.print("register failed: {s}", .{outcome.text}) };
     return descriptor_module.parse_batch(arena, outcome.text);
 }
 
 /// The file at `path` in `dir`, or null when it does not open or is over `bytes_max`.
-fn read_file(scratch: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, bytes_max: u32) Allocator.Error!?[]const u8 {
+fn read_file(
+    scratch: Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    bytes_max: u32,
+) Allocator.Error!?[]const u8 {
     return dir.readFileAlloc(io, path, scratch, .limited(bytes_max + 1)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -200,7 +233,15 @@ fn read_file(scratch: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8, 
 }
 
 /// Why a path of the package may not be read.
-const PathError = error{ PathLeaves, PathPartsMax, PartMissing, PartLink, PathFolder, PartNotFolder, PartNotFile };
+const PathError = error{
+    PathLeaves,
+    PathPartsMax,
+    PartMissing,
+    PartLink,
+    PathFolder,
+    PartNotFolder,
+    PartNotFile,
+};
 
 /// The refusal line of `err`; `part` is the part of the path it names.
 fn describe_path(arena: Allocator, err: PathError, part: []const u8) Allocator.Error![]const u8 {
@@ -227,7 +268,11 @@ fn check_path(io: std.Io, dir: std.Io.Dir, path: []const u8, part: *[]const u8) 
         end = if (std.mem.findScalarPos(u8, path, end, '/')) |at| at else path.len;
         const last = end == path.len;
         part.* = path[0..end];
-        const stat = dir.statFile(io, path[0..end], .{ .follow_symlinks = false }) catch return error.PartMissing;
+        const stat = dir.statFile(
+            io,
+            path[0..end],
+            .{ .follow_symlinks = false },
+        ) catch return error.PartMissing;
         switch (stat.kind) {
             .sym_link => return error.PartLink,
             .directory => if (last) return error.PathFolder,
@@ -242,7 +287,8 @@ fn check_path(io: std.Io, dir: std.Io.Dir, path: []const u8, part: *[]const u8) 
 
 const testing = std.testing;
 
-const LUA_MANIFEST = "{\"id\":\"hello\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"lib/plugin.lua\",\"roles\":\"server\"}";
+const LUA_MANIFEST = "{\"id\":\"hello\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+    "\"runtime\":\"lua\",\"entry\":\"lib/plugin.lua\",\"roles\":\"server\"}";
 const LUA_ENTRY =
     \\return function(operation)
     \\  return ymir.json.encode(ymir.json.array({{kind = "tool", id = "greet", description = "Greets", input_schema = "{}"}}))
@@ -257,7 +303,16 @@ fn write_package(dir: std.Io.Dir, manifest: []const u8) !void {
 fn load_test(scratch: Allocator, dir: std.Io.Dir) !?[]const u8 {
     var package: Package = undefined;
     var refused: Diagnostics = .{};
-    package.load(testing.allocator, scratch, testing.io, dir, ".", "{}", null, &refused) catch |err| switch (err) {
+    package.load(
+        testing.allocator,
+        scratch,
+        testing.io,
+        dir,
+        ".",
+        "{}",
+        null,
+        &refused,
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| return try describe(scratch, refusal, refused),
     };
@@ -283,7 +338,16 @@ test "plugin package: a Lua package registers its descriptors" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var package: Package = undefined;
-    try package.load(testing.allocator, arena.allocator(), testing.io, tmp.dir, ".", "{}", null, null);
+    try package.load(
+        testing.allocator,
+        arena.allocator(),
+        testing.io,
+        tmp.dir,
+        ".",
+        "{}",
+        null,
+        null,
+    );
     defer package.deinit();
     const parsed = try register(arena.allocator(), package.as_plugin());
     try testing.expectEqualStrings("greet", parsed.descriptors[0].tool.id);
@@ -297,7 +361,10 @@ test "plugin package: an entry behind a symbolic link is refused" {
     try tmp.dir.symLink(testing.io, "../outside.lua", "lib/plugin.lua", .{});
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const why = (try load_test(arena.allocator(), tmp.dir)) orelse return error.TestUnexpectedResult;
+    const why = (try load_test(
+        arena.allocator(),
+        tmp.dir,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.endsWith(u8, why, "lib/plugin.lua is a symbolic link"));
 }
 
@@ -310,7 +377,10 @@ test "plugin package: a folder behind a symbolic link is refused" {
     try tmp.dir.symLink(testing.io, "real", "lib", .{ .is_directory = true });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const why = (try load_test(arena.allocator(), tmp.dir)) orelse return error.TestUnexpectedResult;
+    const why = (try load_test(
+        arena.allocator(),
+        tmp.dir,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.endsWith(u8, why, "lib is a symbolic link"));
 }
 
@@ -338,7 +408,10 @@ test "plugin package: a Lua entry that uses io refuses the package" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/plugin.lua", .data = "return io.open" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const why = (try load_test(arena.allocator(), tmp.dir)) orelse return error.TestUnexpectedResult;
+    const why = (try load_test(
+        arena.allocator(),
+        tmp.dir,
+    )) orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.startsWith(u8, why, "lib/plugin.lua:1: io.open is not available"));
 }
 
@@ -346,11 +419,23 @@ test "plugin package: a harness call during registration fails the registration"
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try write_package(tmp.dir, LUA_MANIFEST);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib/plugin.lua", .data = "return function() ymir.call('read', {path = 'a'}) return '[]' end" });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "lib/plugin.lua",
+        .data = "return function() ymir.call('read', {path = 'a'}) return '[]' end",
+    });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var package: Package = undefined;
-    try package.load(testing.allocator, arena.allocator(), testing.io, tmp.dir, ".", "{}", null, null);
+    try package.load(
+        testing.allocator,
+        arena.allocator(),
+        testing.io,
+        tmp.dir,
+        ".",
+        "{}",
+        null,
+        null,
+    );
     defer package.deinit();
     try testing.expect((try register(arena.allocator(), package.as_plugin())) == .refused);
 }

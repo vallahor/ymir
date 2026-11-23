@@ -126,12 +126,20 @@ fn load(hints: *Hints, db: sqlite.Db) store.Error!void {
 
 /// "lesson 3 (2026-11-09): Title · lessons{id=3}".
 pub fn line(arena: Allocator, id: i64, created: i64, title: []const u8) Allocator.Error![]const u8 {
-    return arena.print("lesson {d} ({s}): {s} · lessons{{id={d}}}", .{ id, try lesson.day(arena, created), title, id });
+    return arena.print(
+        "lesson {d} ({s}): {s} · lessons{{id={d}}}",
+        .{ id, try lesson.day(arena, created), title, id },
+    );
 }
 
 /// The call's `path` is a Markdown file in the lessons folder.
 fn edits_lesson(arena: Allocator, top: []const u8, args_json: []const u8) Allocator.Error!bool {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -139,7 +147,11 @@ fn edits_lesson(arena: Allocator, top: []const u8, args_json: []const u8) Alloca
     const path = value.object.get("path") orelse return false;
     if (path != .string) return false;
     const relative = store.rel_of(top, path.string);
-    return std.mem.startsWith(u8, relative, lesson.DEFAULT_DIR ++ "/") and std.mem.endsWith(u8, relative, ".md");
+    return std.mem.startsWith(
+        u8,
+        relative,
+        lesson.DEFAULT_DIR ++ "/",
+    ) and std.mem.endsWith(u8, relative, ".md");
 }
 
 // ---- tests --------------------------------------------------------------------------------
@@ -179,14 +191,29 @@ const Fixture = struct {
     clock: FakeClock = .{ .wall = 1767323100000 },
 
     fn init(fixture: *Fixture) !void {
-        fixture.* = .{ .tmp = testing.tmpDir(.{}), .top = "", .db = undefined, .arena_state = .init(testing.allocator) };
+        fixture.* = .{
+            .tmp = testing.tmpDir(.{}),
+            .top = "",
+            .db = undefined,
+            .arena_state = .init(testing.allocator),
+        };
         errdefer fixture.arena_state.deinit();
         errdefer fixture.tmp.cleanup();
         const io = testing.io;
         try fixture.tmp.dir.createDirPath(io, "src");
-        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" });
-        try fixture.tmp.dir.writeFile(io, .{ .sub_path = "src/b.zig", .data = "pub fn b() void {}\n" });
-        fixture.top = try fixture.tmp.dir.realPathFileAlloc(io, ".", fixture.arena_state.allocator());
+        try fixture.tmp.dir.writeFile(
+            io,
+            .{ .sub_path = "src/a.zig", .data = "pub fn a() void {}\n" },
+        );
+        try fixture.tmp.dir.writeFile(
+            io,
+            .{ .sub_path = "src/b.zig", .data = "pub fn b() void {}\n" },
+        );
+        fixture.top = try fixture.tmp.dir.realPathFileAlloc(
+            io,
+            ".",
+            fixture.arena_state.allocator(),
+        );
         var refusal: store_module.Refusal = .{};
         fixture.db = try store_module.open(.project, ":memory:", .read_write, &refusal);
     }
@@ -210,7 +237,13 @@ test "lesson hints: a failure that matches a lesson gets its line once per sessi
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const id = try fixture.write(ATLAS);
-    var hints: Hints = .init(testing.allocator, testing.io, fixture.clock.clock(), fixture.db, fixture.top);
+    var hints: Hints = .init(
+        testing.allocator,
+        testing.io,
+        fixture.clock.clock(),
+        fixture.db,
+        fixture.top,
+    );
     defer hints.deinit();
     const want = try line(arena, id, fixture.clock.wall, "Atlas overflow");
     try testing.expectEqualStrings(want, try hints.hint(arena, "bash", "{}", ATLAS_FAILURE, true));
@@ -224,10 +257,19 @@ test "lesson hints: a call that worked, a text with few signature words and no s
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     _ = try fixture.write(ATLAS);
-    var hints: Hints = .init(testing.allocator, testing.io, fixture.clock.clock(), fixture.db, fixture.top);
+    var hints: Hints = .init(
+        testing.allocator,
+        testing.io,
+        fixture.clock.clock(),
+        fixture.db,
+        fixture.top,
+    );
     defer hints.deinit();
     try testing.expectEqualStrings("", try hints.hint(arena, "bash", "{}", ATLAS_FAILURE, false));
-    try testing.expectEqualStrings("", try hints.hint(arena, "codemode", "{}", "error: quokka atlas\n", true));
+    try testing.expectEqualStrings(
+        "",
+        try hints.hint(arena, "codemode", "{}", "error: quokka atlas\n", true),
+    );
     // A read names no failure.
     try testing.expectEqualStrings("", try hints.hint(arena, "read", "{}", ATLAS_FAILURE, true));
     var off: Hints = .init(testing.allocator, testing.io, fixture.clock.clock(), null, fixture.top);
@@ -242,7 +284,13 @@ test "lesson hints: a lesson whose cited file is gone gets no line" {
     const arena = fixture.arena_state.allocator();
     _ = try fixture.write(ORBIT);
     try fixture.tmp.dir.deleteFile(testing.io, "src/b.zig");
-    var hints: Hints = .init(testing.allocator, testing.io, fixture.clock.clock(), fixture.db, fixture.top);
+    var hints: Hints = .init(
+        testing.allocator,
+        testing.io,
+        fixture.clock.clock(),
+        fixture.db,
+        fixture.top,
+    );
     defer hints.deinit();
     try testing.expectEqualStrings("", try hints.hint(arena, "check", "{}", ORBIT_FAILURE, true));
 }
@@ -253,7 +301,13 @@ test "lesson hints: an edit of a lesson file reads the lessons again" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     _ = try fixture.write(ATLAS);
-    var hints: Hints = .init(testing.allocator, testing.io, fixture.clock.clock(), fixture.db, fixture.top);
+    var hints: Hints = .init(
+        testing.allocator,
+        testing.io,
+        fixture.clock.clock(),
+        fixture.db,
+        fixture.top,
+    );
     defer hints.deinit();
     try testing.expectEqualStrings("", try hints.hint(arena, "bash", "{}", ORBIT_FAILURE, true));
     const id = try fixture.write(ORBIT);
@@ -262,7 +316,13 @@ test "lesson hints: an edit of a lesson file reads the lessons again" {
     // An edit of a file outside the lessons folder keeps them.
     _ = try hints.hint(arena, "edit", "{\"path\":\"src/a.zig\"}", "ok", false);
     try testing.expectEqualStrings("", try hints.hint(arena, "bash", "{}", ORBIT_FAILURE, true));
-    const path = try arena.print("{{\"path\":\"{s}/" ++ lesson.DEFAULT_DIR ++ "/physics/orbit-drift.md\"}}", .{fixture.top});
+    const path = try arena.print(
+        "{{\"path\":\"{s}/" ++ lesson.DEFAULT_DIR ++ "/physics/orbit-drift.md\"}}",
+        .{fixture.top},
+    );
     _ = try hints.hint(arena, "edit", path, "ok", false);
-    try testing.expectEqualStrings(try line(arena, id, fixture.clock.wall, "Orbit drift"), try hints.hint(arena, "bash", "{}", ORBIT_FAILURE, true));
+    try testing.expectEqualStrings(
+        try line(arena, id, fixture.clock.wall, "Orbit drift"),
+        try hints.hint(arena, "bash", "{}", ORBIT_FAILURE, true),
+    );
 }

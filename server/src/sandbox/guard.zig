@@ -61,7 +61,9 @@ pub const Kind = enum {
         return switch (kind) {
             .seatbelt => .full,
             // `net_proxy_only` needs the relay into the network namespace: `Guard.relay_exe`.
-            .bwrap => .initMany(&.{ .file_write, .file_read_deny, .net_block, .limits, .kill_tree }),
+            .bwrap => .initMany(
+                &.{ .file_write, .file_read_deny, .net_block, .limits, .kill_tree },
+            ),
             // A process group (POSIX) or a job object (Windows) ends the tree and holds the limits.
             .passthrough => .initMany(&.{ .limits, .kill_tree }),
         };
@@ -116,7 +118,8 @@ pub const Guard = struct {
         if (net.http_port == 0 or net.socks_port == 0) return false;
         const have = guard.capabilities();
         if (have.contains(.net_block) and !have.contains(.net_proxy_only)) return false;
-        if (guard.available and guard.kind == .bwrap) return bwrap.relay_ready(guard.probe.?, profile, guard.relay_exe);
+        if (guard.available and guard.kind == .bwrap)
+            return bwrap.relay_ready(guard.probe.?, profile, guard.relay_exe);
         return true;
     }
 
@@ -139,14 +142,18 @@ pub const Guard = struct {
         return switch (guard.kind) {
             .seatbelt => "",
             .bwrap => if (guard.relay_exe.len > 0) "" else guard.relay_reason(),
-            .passthrough => "no OS sandbox on this system: commands run as they are, in a job object",
+            .passthrough => "no OS sandbox on this system: commands run as they are, in a job " ++
+                "object",
         };
     }
 };
 
-pub const NET_CLOSED_NO_PROXY = "the network proxy did not start: the allowlist network is closed (local addresses only)";
-pub const NET_CLOSED_NO_RELAY = "the network relay is missing: the allowlist network is closed (only the namespace loopback)";
-pub const NET_CLOSED_NO_SOCKET = "the proxy socket is missing: the allowlist network is closed (only the namespace loopback)";
+pub const NET_CLOSED_NO_PROXY =
+    "the network proxy did not start: the allowlist network is closed (local addresses only)";
+pub const NET_CLOSED_NO_RELAY =
+    "the network relay is missing: the allowlist network is closed (only the namespace loopback)";
+pub const NET_CLOSED_NO_SOCKET =
+    "the proxy socket is missing: the allowlist network is closed (only the namespace loopback)";
 
 /// What `get_state` and the session header show: the backend, what it confines and what it
 /// does not, and why.
@@ -175,17 +182,37 @@ pub const Status = struct {
 pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
     switch (kind) {
         .seatbelt => {
-            if (!file_exists(io, seatbelt.SANDBOX_EXEC)) return .{ .kind = kind, .available = false, .why = seatbelt.SANDBOX_EXEC ++ " is missing" };
-            const success = run_once(gpa, io, &.{ seatbelt.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true" }, PROBE_TIMEOUT_MS) catch
-                return .{ .kind = kind, .available = false, .why = "the sandbox probe could not run" };
-            if (!success) return .{ .kind = kind, .available = false, .why = "already inside a sandbox (its rules apply)" };
+            if (!file_exists(io, seatbelt.SANDBOX_EXEC))
+                return .{ .kind = kind, .available = false, .why = seatbelt.SANDBOX_EXEC ++
+                    " is missing" };
+            const success = run_once(
+                gpa,
+                io,
+                &.{ seatbelt.SANDBOX_EXEC, "-p", "(version 1)(allow default)", "/usr/bin/true" },
+                PROBE_TIMEOUT_MS,
+            ) catch
+                return .{
+                    .kind = kind,
+                    .available = false,
+                    .why = "the sandbox probe could not run",
+                };
+            if (!success) return .{
+                .kind = kind,
+                .available = false,
+                .why = "already inside a sandbox (its rules apply)",
+            };
             return .{ .kind = kind, .available = true };
         },
         .bwrap => {
-            if (!file_exists(io, bwrap.BWRAP)) return .{ .kind = kind, .available = false, .why = bwrap.BWRAP ++ " is missing" };
+            if (!file_exists(io, bwrap.BWRAP))
+                return .{ .kind = kind, .available = false, .why = bwrap.BWRAP ++ " is missing" };
             return .{ .kind = kind, .available = true };
         },
-        .passthrough => return .{ .kind = kind, .available = false, .why = "no OS sandbox on this system: commands run as they are, in a job object" },
+        .passthrough => return .{
+            .kind = kind,
+            .available = false,
+            .why = "no OS sandbox on this system: commands run as they are, in a job object",
+        },
     }
 }
 
@@ -193,7 +220,13 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
 /// the copy when it is missing. The folder is allocated in `arena`. Nothing when the copy cannot
 /// be made: a command in the sandbox then finds `/bin/ps`, which Seatbelt refuses to run. Starts
 /// processes, so the caller's thread must not own a loop.
-pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, home: []const u8) error{OutOfMemory}!void {
+pub fn add_ps(
+    guard: *Guard,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+) error{OutOfMemory}!void {
     if (builtin.os.tag != .macos) return;
     if (!guard.available or guard.kind != .seatbelt or home.len == 0) return;
     var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
@@ -231,7 +264,10 @@ pub fn add_ps(guard: *Guard, arena: std.mem.Allocator, gpa: std.mem.Allocator, i
 
 /// Best effort: a copy that stays is only a stale file next to the `ps` folder.
 fn remove_temp(io: std.Io, temp: []const u8) void {
-    std.Io.Dir.cwd().deleteFile(io, temp) catch |err| std.log.debug("sandbox: remove {s}: {t}", .{ temp, err });
+    std.Io.Dir.cwd().deleteFile(
+        io,
+        temp,
+    ) catch |err| std.log.debug("sandbox: remove {s}: {t}", .{ temp, err });
 }
 
 /// The time limits and the output limit of the one-shot commands of `detect` and `add_ps`.
@@ -241,9 +277,16 @@ const ONE_SHOT_OUTPUT_MAX = 64 * 1024;
 
 /// Runs a one-shot command with an empty environment and waits at most `timeout_ms`; true:
 /// it exited with 0. These commands start no process tree, so std's run is enough.
-fn run_once(gpa: std.mem.Allocator, io: std.Io, argv: []const []const u8, timeout_ms: i64) std.process.RunError!bool {
+fn run_once(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    argv: []const []const u8,
+    timeout_ms: i64,
+) std.process.RunError!bool {
     const no_environment: std.process.Environ.Map = .init(gpa);
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } };
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
+        timeout_ms,
+    ), .clock = .awake } };
     const result = try std.process.run(gpa, io, .{
         .argv = argv,
         .environ_map = &no_environment,
@@ -302,7 +345,10 @@ const MODE_WORD_MAX = 16;
 /// The session header of the two switches: `full · sandbox` or `full · no sandbox`.
 pub fn switch_header(buffer: *[SWITCH_HEADER_MAX]u8, mode_word: []const u8, on: bool) []const u8 {
     assert(mode_word.len <= MODE_WORD_MAX);
-    return std.mem.print(buffer, "{s} \u{b7} {s}", .{ mode_word, if (on) "sandbox" else "no sandbox" }) catch unreachable;
+    return std.mem.print(buffer, "{s} \u{b7} {s}", .{ mode_word, if (on)
+        "sandbox"
+    else
+        "no sandbox" }) catch unreachable;
 }
 
 pub const SpawnError = error{ CapabilityMissing, OutOfMemory };
@@ -337,7 +383,9 @@ pub fn prepare(
     // bwrap) gets a closed network: stricter than the allowlist, so no card is needed, and an
     // allowlist never becomes open by a missing piece. `net_warning` names the cause.
     var effective = profile.*;
-    if (effective.net.effective() == .allowlist and have.contains(.net_block) and !guard.proxy_route(profile)) {
+    if (effective.net.effective() == .allowlist and have.contains(.net_block) and
+        !guard.proxy_route(profile))
+    {
         effective.net.http_port = 0;
         effective.net.socks_port = 0;
     }
@@ -351,7 +399,13 @@ pub fn prepare(
     if (guard.available) {
         options.argv = switch (guard.kind) {
             .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_dir),
-            .bwrap => try bwrap.wrap(arena, guard.probe.?, &effective, options.argv, guard.relay_exe),
+            .bwrap => try bwrap.wrap(
+                arena,
+                guard.probe.?,
+                &effective,
+                options.argv,
+                guard.relay_exe,
+            ),
             .passthrough => options.argv,
         };
     }
@@ -428,8 +482,14 @@ pub fn environment(
     }
     if (proxy) {
         const net = profile.net;
-        const http = try arena.print("http://ymir:{s}@127.0.0.1:{d}", .{ net.token, net.http_port });
-        const socks = try arena.print("socks5h://ymir:{s}@127.0.0.1:{d}", .{ net.token, net.socks_port });
+        const http = try arena.print(
+            "http://ymir:{s}@127.0.0.1:{d}",
+            .{ net.token, net.http_port },
+        );
+        const socks = try arena.print(
+            "socks5h://ymir:{s}@127.0.0.1:{d}",
+            .{ net.token, net.socks_port },
+        );
         for ([_][]const u8{ "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" }) |key| {
             try out.append(arena, try arena.print("{s}={s}", .{ key, http }));
         }
@@ -439,7 +499,10 @@ pub fn environment(
         try out.append(arena, "no_proxy=localhost,127.0.0.1,::1");
         if (self_exe.len > 0) {
             // ssh reaches the SOCKS port through a stdio relay; ALL_PROXY names the port.
-            try out.append(arena, try arena.print("GIT_SSH_COMMAND=ssh -o ProxyCommand='{s} net-connect %h %p'", .{self_exe}));
+            try out.append(arena, try arena.print(
+                "GIT_SSH_COMMAND=ssh -o ProxyCommand='{s} net-connect %h %p'",
+                .{self_exe},
+            ));
         }
     }
     return out.items;
@@ -460,7 +523,8 @@ fn contains_key(keys: []const []const u8, key: []const u8) bool {
 /// refused it (the rule and its layer, a read-only tree, or no writable tree). A hidden path
 /// gets no line (its name stays private), and so does a path the profile allows.
 pub const HINT_GENERIC = "ymir sandbox: the OS sandbox refused an operation of this command " ++
-    "(writes go only to the workspace, its temp folder and tool caches; the network goes through the allowlist).\n";
+    "(writes go only to the workspace, its temp folder and tool caches; the network goes " ++
+    "through the allowlist).\n";
 
 /// The most bytes of a path the hint names.
 const HINT_PATH_MAX = 1024;
@@ -539,14 +603,28 @@ fn line_for(profile: *const Profile, path: []const u8, buffer: []u8) ?[]const u8
     for (profile.deny) |deny| {
         if (profile_module.in_tree(path, deny.path)) deny_why = deny.why;
     }
-    if (deny_why) |why| return std.mem.print(buffer, "ymir sandbox: {s}: refused by {s}.\n", .{ path, why }) catch null;
+    if (deny_why) |why| return std.mem.print(
+        buffer,
+        "ymir sandbox: {s}: refused by {s}.\n",
+        .{ path, why },
+    ) catch null;
     var read_only: ?[]const u8 = null;
     for (profile.write_rules) |rule| {
-        if (profile_module.in_tree(path, rule.path)) read_only = if (rule.write) null else rule.path;
+        if (profile_module.in_tree(path, rule.path))
+            read_only = if (rule.write) null else rule.path;
     }
-    if (read_only) |tree| return std.mem.print(buffer, "ymir sandbox: {s}: in the read-only tree {s}.\n", .{ path, tree }) catch null;
+    if (read_only) |tree| return std.mem.print(
+        buffer,
+        "ymir sandbox: {s}: in the read-only tree {s}.\n",
+        .{ path, tree },
+    ) catch null;
     if (!profile.writable(path)) {
-        return std.mem.print(buffer, "ymir sandbox: {s}: outside the writable trees (the workspace, its temp folder and tool caches).\n", .{path}) catch null;
+        return std.mem.print(
+            buffer,
+            "ymir sandbox: {s}: outside the writable trees (the workspace, its temp folder and " ++
+                "tool caches).\n",
+            .{path},
+        ) catch null;
     }
     return null;
 }
@@ -560,21 +638,35 @@ test "sandbox guard: the switch is off only for \"off\"; the header names the mo
     try testing.expect(sandbox_on("false"));
     var buffer: [SWITCH_HEADER_MAX]u8 = undefined;
     try testing.expectEqualStrings("full \u{b7} sandbox", switch_header(&buffer, "full", true));
-    try testing.expectEqualStrings("read-only \u{b7} no sandbox", switch_header(&buffer, "read-only", false));
+    try testing.expectEqualStrings(
+        "read-only \u{b7} no sandbox",
+        switch_header(&buffer, "read-only", false),
+    );
 }
 
 test "sandbox guard: capabilities, status and the header" {
     const mac: Guard = .{ .kind = .seatbelt, .available = true };
     try testing.expectEqualStrings("sandbox", mac.status().header());
     try testing.expect(mac.status().missing.count() == 0);
-    const nested: Guard = .{ .kind = .seatbelt, .available = false, .why = "already inside a sandbox (its rules apply)" };
+    const nested: Guard = .{
+        .kind = .seatbelt,
+        .available = false,
+        .why = "already inside a sandbox (its rules apply)",
+    };
     try testing.expectEqualStrings("no sandbox", nested.status().header());
     try testing.expectEqualStrings("passthrough", nested.status().backend);
-    try testing.expectEqualStrings("already inside a sandbox (its rules apply)", nested.status().why);
+    try testing.expectEqualStrings(
+        "already inside a sandbox (its rules apply)",
+        nested.status().why,
+    );
     const linux: Guard = .{ .kind = .bwrap, .available = true };
     try testing.expect(linux.status().missing.contains(.net_proxy_only));
     try testing.expect(linux.status().confines_writes());
-    const windows: Guard = .{ .kind = .passthrough, .available = false, .why = "no OS sandbox on this system: commands run as they are, in a job object" };
+    const windows: Guard = .{
+        .kind = .passthrough,
+        .available = false,
+        .why = "no OS sandbox on this system: commands run as they are, in a job object",
+    };
     const status = windows.status();
     try testing.expectEqualStrings("no sandbox", status.header());
     try testing.expect(!status.confines_writes());
@@ -589,7 +681,10 @@ test "sandbox guard: on by default in every mode, with the allowlist network" {
     const net_default = table.find("sandbox_net").?.default;
     try testing.expectEqualStrings("\"allowlist\"", net_default);
     const net_mode = profile_module.NetMode.parse(net_default[1 .. net_default.len - 1]).?;
-    const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = net_mode, .http_port = 1, .socks_port = 2, .token = "t" } };
+    const profile: Profile = .{
+        .write_roots = &.{"/w"},
+        .net = .{ .mode = net_mode, .http_port = 1, .socks_port = 2, .token = "t" },
+    };
     const mac: Guard = .{ .kind = .seatbelt, .available = true };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -597,7 +692,12 @@ test "sandbox guard: on by default in every mode, with the allowlist network" {
         _ = mode;
         try testing.expect(sandbox_on(sandbox_default));
         var missing: Capabilities = .empty;
-        const options = try prepare(arena_state.allocator(), &mac, .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
+        const options = try prepare(
+            arena_state.allocator(),
+            &mac,
+            .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } },
+            &missing,
+        );
         try testing.expectEqualStrings(seatbelt.SANDBOX_EXEC, options.argv[0]);
     }
     try testing.expect(!sandbox_on("\"off\""));
@@ -611,7 +711,9 @@ test "sandbox guard: what a profile needs" {
         .net = .{ .mode = .allowlist, .http_port = 1, .socks_port = 2 },
         .limits = .{ .file_size_bytes = 1 << 30 },
     };
-    try testing.expect(required(&full).eql(.initMany(&.{ .file_write, .file_read_deny, .net_block, .net_proxy_only, .limits })));
+    try testing.expect(required(
+        &full,
+    ).eql(.initMany(&.{ .file_write, .file_read_deny, .net_block, .net_proxy_only, .limits })));
     // An allowlist without a proxy only needs the closed network.
     const closed: Profile = .{ .net = .{ .mode = .allowlist } };
     try testing.expect(required(&closed).eql(.initMany(&.{ .file_write, .net_block })));
@@ -622,16 +724,33 @@ test "sandbox guard: the Windows safe default refuses a start until the user acc
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const windows: Guard = .{ .kind = .passthrough, .available = false, .why = "none" };
-    const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = .allowlist, .http_port = 7, .socks_port = 8, .token = "tok" } };
+    const profile: Profile = .{
+        .write_roots = &.{"/w"},
+        .net = .{ .mode = .allowlist, .http_port = 7, .socks_port = 8, .token = "tok" },
+    };
     const argv = [_][]const u8{ "cmd.exe", "/c", "dir" };
     var missing: Capabilities = .empty;
-    try testing.expectError(error.CapabilityMissing, prepare(arena, &windows, .{ .profile = &profile, .options = .{ .argv = &argv, .env = &.{} } }, &missing));
+    try testing.expectError(error.CapabilityMissing, prepare(
+        arena,
+        &windows,
+        .{ .profile = &profile, .options = .{ .argv = &argv, .env = &.{} } },
+        &missing,
+    ));
     try testing.expect(missing.contains(.file_write));
     try testing.expect(missing.contains(.net_block));
     // Accepted (the exec card was answered): the command runs as it is, with the proxy
     // environment, which tools may honour; nothing forces them.
     const accepted = Capabilities.initMany(&.{ .file_write, .net_block, .net_proxy_only });
-    const options = try prepare(arena, &windows, .{ .profile = &profile, .options = .{ .argv = &argv, .env = &.{"PATH=C:\\bin"} }, .accepted = accepted }, &missing);
+    const options = try prepare(
+        arena,
+        &windows,
+        .{
+            .profile = &profile,
+            .options = .{ .argv = &argv, .env = &.{"PATH=C:\\bin"} },
+            .accepted = accepted,
+        },
+        &missing,
+    );
     try testing.expectEqualStrings("cmd.exe", options.argv[0]);
     try testing.expectEqual(@as(usize, 3), options.argv.len);
     var has_proxy = false;
@@ -640,11 +759,20 @@ test "sandbox guard: the Windows safe default refuses a start until the user acc
     }
     try testing.expect(has_proxy);
     // A partial acceptance is not enough.
-    try testing.expectError(error.CapabilityMissing, prepare(arena, &windows, .{ .profile = &profile, .options = .{ .argv = &argv, .env = &.{} }, .accepted = .initOne(.file_write) }, &missing));
+    try testing.expectError(error.CapabilityMissing, prepare(arena, &windows, .{
+        .profile = &profile,
+        .options = .{ .argv = &argv, .env = &.{} },
+        .accepted = .initOne(.file_write),
+    }, &missing));
     try testing.expect(!missing.contains(.file_write));
     try testing.expect(missing.contains(.net_block));
     // The user turned the sandbox off: no profile, no requirement.
-    const off = try prepare(arena, &windows, .{ .profile = null, .options = .{ .argv = &argv, .env = &.{} } }, &missing);
+    const off = try prepare(
+        arena,
+        &windows,
+        .{ .profile = null, .options = .{ .argv = &argv, .env = &.{} } },
+        &missing,
+    );
     try testing.expectEqual(@as(usize, 3), off.argv.len);
 }
 
@@ -656,15 +784,28 @@ test "sandbox guard: the environment keeps the allowed keys and sets the proxy" 
         .net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "abc" },
         .env_allow = &.{ "PATH", "HOME", "HTTP_PROXY" },
     };
-    const env = try environment(arena, &profile, &.{ "PATH=/bin", "SECRET=x", "HOME=/h", "HTTP_PROXY=http://other" }, "/opt/ymir-server");
+    const env = try environment(
+        arena,
+        &profile,
+        &.{ "PATH=/bin", "SECRET=x", "HOME=/h", "HTTP_PROXY=http://other" },
+        "/opt/ymir-server",
+    );
     const joined = try std.mem.join(arena, "\n", env);
     try testing.expect(std.mem.find(u8, joined, "PATH=/bin") != null);
     try testing.expect(std.mem.find(u8, joined, "SECRET") == null);
     try testing.expect(std.mem.find(u8, joined, "http://other") == null);
-    try testing.expect(std.mem.find(u8, joined, "HTTP_PROXY=http://ymir:abc@127.0.0.1:4100") != null);
-    try testing.expect(std.mem.find(u8, joined, "ALL_PROXY=socks5h://ymir:abc@127.0.0.1:4101") != null);
+    try testing.expect(
+        std.mem.find(u8, joined, "HTTP_PROXY=http://ymir:abc@127.0.0.1:4100") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, joined, "ALL_PROXY=socks5h://ymir:abc@127.0.0.1:4101") != null,
+    );
     try testing.expect(std.mem.find(u8, joined, "NO_PROXY=localhost,127.0.0.1,::1") != null);
-    try testing.expect(std.mem.find(u8, joined, "GIT_SSH_COMMAND=ssh -o ProxyCommand='/opt/ymir-server net-connect %h %p'") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        joined,
+        "GIT_SSH_COMMAND=ssh -o ProxyCommand='/opt/ymir-server net-connect %h %p'",
+    ) != null);
     // No proxy: no proxy keys.
     const closed: Profile = .{ .net = .{ .mode = .localhost } };
     const plain = try environment(arena, &closed, &.{"PATH=/bin"}, "");
@@ -677,9 +818,17 @@ test "sandbox guard: bwrap gets a closed network for an allowlist" {
     const arena = arena_state.allocator();
     var system: bwrap.SystemProbe = .{ .io = testing.io };
     const linux: Guard = .{ .kind = .bwrap, .available = true, .probe = system.probe() };
-    const profile: Profile = .{ .write_roots = &.{"/"}, .net = .{ .mode = .allowlist, .http_port = 7, .socks_port = 8, .token = "t" } };
+    const profile: Profile = .{
+        .write_roots = &.{"/"},
+        .net = .{ .mode = .allowlist, .http_port = 7, .socks_port = 8, .token = "t" },
+    };
     var missing: Capabilities = .empty;
-    const options = try prepare(arena, &linux, .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
+    const options = try prepare(
+        arena,
+        &linux,
+        .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } },
+        &missing,
+    );
     try testing.expectEqualStrings(bwrap.BWRAP, options.argv[0]);
     var unshared = false;
     for (options.argv) |arg| {
@@ -707,16 +856,36 @@ test "sandbox guard: bwrap with the relay routes an allowlist to the proxy; with
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var all: AllProbe = .{};
-    const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "t", .socket = "/run/p.sock" } };
+    const profile: Profile = .{ .write_roots = &.{"/w"}, .net = .{
+        .mode = .allowlist,
+        .http_port = 4100,
+        .socks_port = 4101,
+        .token = "t",
+        .socket = "/run/p.sock",
+    } };
     var missing: Capabilities = .empty;
 
-    const relayed: Guard = .{ .kind = .bwrap, .available = true, .probe = all.probe(), .relay_exe = "/srv/ymir-server" };
+    const relayed: Guard = .{
+        .kind = .bwrap,
+        .available = true,
+        .probe = all.probe(),
+        .relay_exe = "/srv/ymir-server",
+    };
     try testing.expectEqualStrings("", relayed.status().why);
     try testing.expectEqual(@as(?[]const u8, null), relayed.net_warning(&profile));
-    const options = try prepare(arena, &relayed, .{ .profile = &profile, .options = .{ .argv = &.{ "/bin/bash", "-s" }, .env = &.{} } }, &missing);
+    const options = try prepare(
+        arena,
+        &relayed,
+        .{ .profile = &profile, .options = .{ .argv = &.{ "/bin/bash", "-s" }, .env = &.{} } },
+        &missing,
+    );
     const argv = try std.mem.join(arena, " ", options.argv);
     try testing.expect(std.mem.find(u8, argv, "--bind /run/p.sock /run/p.sock") != null);
-    try testing.expect(std.mem.endsWith(u8, argv, "/srv/ymir-server net-relay --socket /run/p.sock --listen 4100,4101 -- /bin/bash -s"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        argv,
+        "/srv/ymir-server net-relay --socket /run/p.sock --listen 4100,4101 -- /bin/bash -s",
+    ));
     // The proxy keys point at the relay's ports inside the namespace.
     const env = try std.mem.join(arena, "\n", options.env);
     try testing.expect(std.mem.find(u8, env, "HTTPS_PROXY=http://ymir:t@127.0.0.1:4100") != null);
@@ -726,10 +895,22 @@ test "sandbox guard: bwrap with the relay routes an allowlist to the proxy; with
     const bare: Guard = .{ .kind = .bwrap, .available = true, .probe = all.probe() };
     try testing.expectEqualStrings(NET_CLOSED_NO_RELAY, bare.net_warning(&profile).?);
     try testing.expectEqualStrings(NET_CLOSED_NO_RELAY, bare.status().why);
-    const closed = try prepare(arena, &bare, .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
-    try testing.expect(std.mem.find(u8, try std.mem.join(arena, " ", closed.argv), "net-relay") == null);
+    const closed = try prepare(
+        arena,
+        &bare,
+        .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } },
+        &missing,
+    );
+    try testing.expect(
+        std.mem.find(u8, try std.mem.join(arena, " ", closed.argv), "net-relay") == null,
+    );
     try testing.expectEqual(@as(usize, 0), closed.env.len);
-    const told: Guard = .{ .kind = .bwrap, .available = true, .probe = all.probe(), .relay_why = "the server binary is not readable: the allowlist network is closed" };
+    const told: Guard = .{
+        .kind = .bwrap,
+        .available = true,
+        .probe = all.probe(),
+        .relay_why = "the server binary is not readable: the allowlist network is closed",
+    };
     try testing.expectEqualStrings(told.relay_why, told.net_warning(&profile).?);
     // A relay but no socket: closed with its own cause.
     var no_socket = profile;
@@ -743,7 +924,12 @@ test "sandbox guard: bwrap with the relay routes an allowlist to the proxy; with
     var open = profile;
     open.net.mode = .on;
     try testing.expectEqual(@as(?[]const u8, null), bare.net_warning(&open));
-    const open_options = try prepare(arena, &bare, .{ .profile = &open, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } }, &missing);
+    const open_options = try prepare(
+        arena,
+        &bare,
+        .{ .profile = &open, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } },
+        &missing,
+    );
     const open_argv = try std.mem.join(arena, " ", open_options.argv);
     try testing.expect(std.mem.find(u8, open_argv, "--unshare-net") == null);
     try testing.expect(std.mem.find(u8, open_argv, "net-relay") == null);
@@ -758,27 +944,84 @@ test "sandbox guard: the hint names the path and what refused it" {
         .hide = &.{.{ .path = "/h/.tok", .tree = false }},
     };
     var buffer: [512]u8 = undefined;
-    const redirect = explain(&profile, "/p", false, "", "bash: line 1: locked/a: Operation not permitted\n", &buffer).?;
+    const redirect = explain(
+        &profile,
+        "/p",
+        false,
+        "",
+        "bash: line 1: locked/a: Operation not permitted\n",
+        &buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, redirect, rule) != null);
     try testing.expect(std.mem.find(u8, redirect, "/p/locked/a") != null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, redirect, "\n"));
-    const python = explain(&profile, "/p", false, "PermissionError: [Errno 1] Operation not permitted: '/p/locked/b'\n", "", &buffer).?;
+    const python = explain(
+        &profile,
+        "/p",
+        false,
+        "PermissionError: [Errno 1] Operation not permitted: '/p/locked/b'\n",
+        "",
+        &buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, python, "/p/locked/b") != null);
     try testing.expect(std.mem.find(u8, python, rule) != null);
-    const read_only_fs = explain(&profile, "/p", false, "", "bash: locked/c: Read-only file system\n", &buffer).?;
+    const read_only_fs = explain(
+        &profile,
+        "/p",
+        false,
+        "",
+        "bash: locked/c: Read-only file system\n",
+        &buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, read_only_fs, rule) != null);
-    const tree = explain(&profile, "/p", false, "", "touch: /p/.ymir/local/x: Operation not permitted\n", &buffer).?;
+    const tree = explain(
+        &profile,
+        "/p",
+        false,
+        "",
+        "touch: /p/.ymir/local/x: Operation not permitted\n",
+        &buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, tree, "read-only tree /p/.ymir/local") != null);
-    const up = explain(&profile, "/p", false, "", "touch: ../q/y: Operation not permitted\n", &buffer).?;
+    const up = explain(
+        &profile,
+        "/p",
+        false,
+        "",
+        "touch: ../q/y: Operation not permitted\n",
+        &buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, up, "/q/y: outside the writable trees") != null);
-    const outside = explain(&profile, "/p", false, "", "touch: /q/x: Operation not permitted\n", &buffer).?;
+    const outside = explain(
+        &profile,
+        "/p",
+        false,
+        "",
+        "touch: /q/x: Operation not permitted\n",
+        &buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, outside, "outside the writable trees") != null);
     try testing.expect(std.mem.find(u8, outside, "/q/x") != null);
     // A hidden path gets no line; a passed command, no refusal or no sandbox: none.
-    try testing.expectEqual(@as(?[]const u8, null), explain(&profile, "/p", false, "", "cat: /h/.tok: Operation not permitted\n", &buffer));
-    try testing.expectEqual(@as(?[]const u8, null), explain(&profile, "/p", true, "", "x: Operation not permitted\n", &buffer));
-    try testing.expectEqual(@as(?[]const u8, null), explain(&profile, "/p", false, "", "No such file\n", &buffer));
-    try testing.expectEqual(@as(?[]const u8, null), explain(null, "/p", false, "", "x: Operation not permitted\n", &buffer));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        explain(&profile, "/p", false, "", "cat: /h/.tok: Operation not permitted\n", &buffer),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        explain(&profile, "/p", true, "", "x: Operation not permitted\n", &buffer),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        explain(&profile, "/p", false, "", "No such file\n", &buffer),
+    );
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        explain(null, "/p", false, "", "x: Operation not permitted\n", &buffer),
+    );
     // A refusal without a path gets the generic line.
-    try testing.expectEqualStrings(HINT_GENERIC, explain(&profile, "/p", false, "", "Operation not permitted\n", &buffer).?);
+    try testing.expectEqualStrings(
+        HINT_GENERIC,
+        explain(&profile, "/p", false, "", "Operation not permitted\n", &buffer).?,
+    );
 }

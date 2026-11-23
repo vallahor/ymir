@@ -47,7 +47,11 @@ pub fn build_body(
 }
 
 /// The body as one allocation of `gpa`.
-pub fn body_alloc(gpa: std.mem.Allocator, request: *const Request, descriptor: *const Descriptor) BuildError![]u8 {
+pub fn body_alloc(
+    gpa: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+) BuildError![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -61,7 +65,11 @@ pub fn body_alloc(gpa: std.mem.Allocator, request: *const Request, descriptor: *
 
 /// The endpoint: the base URL and the wire's path.
 pub fn url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]const u8 {
-    return std.mem.print(buffer, "{s}{s}", .{ descriptor.base_url, descriptor_mod.path_of(descriptor.wire) }) catch
+    return std.mem.print(
+        buffer,
+        "{s}{s}",
+        .{ descriptor.base_url, descriptor_mod.path_of(descriptor.wire) },
+    ) catch
         error.UrlTooLong;
 }
 
@@ -89,14 +97,17 @@ pub fn headers(
         list.appendAssumeCapacity(.{ .name = "anthropic-version", .value = anthropic.VERSION });
     }
     if (descriptor.quirks.router_headers) {
-        list.appendAssumeCapacity(.{ .name = "HTTP-Referer", .value = "https://github.com/vallahor/ymir" });
+        list.appendAssumeCapacity(
+            .{ .name = "HTTP-Referer", .value = "https://github.com/vallahor/ymir" },
+        );
         list.appendAssumeCapacity(.{ .name = "X-Title", .value = "ymir" });
     }
     if (descriptor.quirks.codex_headers) {
         list.appendAssumeCapacity(.{ .name = "OpenAI-Beta", .value = "responses=experimental" });
         list.appendAssumeCapacity(.{ .name = "originator", .value = "ymir" });
         const account = try account_of(arena, secret);
-        if (account.len > 0) list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
+        if (account.len > 0)
+            list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
     }
     if (descriptor.quirks.session_header and request.cache_key.len > 0) {
         list.appendAssumeCapacity(.{ .name = "session_id", .value = request.cache_key });

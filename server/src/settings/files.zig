@@ -54,7 +54,8 @@ pub fn files_of(
         files.shared = try paths.project_file(arena, os, root, .shared_settings);
         files.local = try paths.project_file(arena, os, root, .local_settings);
     }
-    if (session_folder) |folder| files.session = try paths.join(arena, os, &.{ folder, paths.SETTINGS_FILE });
+    if (session_folder) |folder|
+        files.session = try paths.join(arena, os, &.{ folder, paths.SETTINGS_FILE });
     return files;
 }
 
@@ -70,11 +71,18 @@ pub const Parsed = union(enum) {
 pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!Parsed {
     var diagnostics: json5.Diagnostics = .{};
     // The values go through `compact`, so they nest no deeper than a wire document.
-    const options: json5.Options = .{ .bytes_max = FILE_BYTES_MAX, .depth_max = scan.DEPTH_MAX, .non_finite = false };
+    const options: json5.Options = .{
+        .bytes_max = FILE_BYTES_MAX,
+        .depth_max = scan.DEPTH_MAX,
+        .non_finite = false,
+    };
     const value = json5.parse(arena, text, options, &diagnostics) catch |err| {
         const why = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.DuplicateKey => try arena.print("the key {s} twice", .{try quoted(arena, diagnostics.key)}),
+            error.DuplicateKey => try arena.print(
+                "the key {s} twice",
+                .{try quoted(arena, diagnostics.key)},
+            ),
             else => json5.describe(err),
         };
         return .{ .failed = .{ .line = diagnostics.line, .why = why } };
@@ -83,11 +91,18 @@ pub fn parse_members(arena: std.mem.Allocator, text: []const u8) std.mem.Allocat
     if (value != .object) return .{ .failed = .{ .line = 1, .why = "not a JSON object" } };
     const object = value.object;
     if (object.count() > layers.MEMBERS_MAX) {
-        return .{ .failed = .{ .line = 1, .why = try arena.print("more than {d} keys", .{layers.MEMBERS_MAX}) } };
+        return .{ .failed = .{ .line = 1, .why = try arena.print(
+            "more than {d} keys",
+            .{layers.MEMBERS_MAX},
+        ) } };
     }
     const members = try arena.alloc(Member, object.count());
     for (object.keys(), object.values(), members) |key, member_value, *member| {
-        const json = std.json.Stringify.valueAlloc(arena, member_value, .{}) catch return error.OutOfMemory;
+        const json = std.json.Stringify.valueAlloc(
+            arena,
+            member_value,
+            .{},
+        ) catch return error.OutOfMemory;
         // `compact` gives the server's own form of the value; it refuses a number out of f64.
         const compact_value = compact(arena, json) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -110,7 +125,10 @@ fn quoted(arena: std.mem.Allocator, key: []const u8) std.mem.Allocator.Error![]c
 }
 
 /// One JSON value as compact text.
-pub fn compact(arena: std.mem.Allocator, text: []const u8) (Document.ParseError || error{NonFiniteFloat})![]const u8 {
+pub fn compact(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) (Document.ParseError || error{NonFiniteFloat})![]const u8 {
     var document = try Document.parse(arena, text);
     defer document.deinit(arena);
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -132,8 +150,18 @@ pub const Read = struct {
 };
 
 /// The layer in the file at `path`. Strings live in `arena`.
-pub fn read_layer(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) Error!Read {
-    const text = dir.readFileAlloc(io, path, arena, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+pub fn read_layer(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+) Error!Read {
+    const text = dir.readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return .{ .failure = try io_failure(arena, err, path, "not readable") },
     };
@@ -145,11 +173,17 @@ pub fn read_layer(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, path: [
     }
 }
 
-const WriteError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error || std.Io.File.Atomic.ReplaceError;
+const WriteError = std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error ||
+    std.Io.File.Atomic.ReplaceError;
 
 const IoError = std.Io.Dir.ReadFileAllocError || WriteError;
 
-fn io_failure(arena: std.mem.Allocator, err: IoError, path: []const u8, what: []const u8) Error![]const u8 {
+fn io_failure(
+    arena: std.mem.Allocator,
+    err: IoError,
+    path: []const u8,
+    what: []const u8,
+) Error![]const u8 {
     if (err == error.Canceled) return error.Canceled;
     if (err == error.OutOfMemory) return error.OutOfMemory;
     return arena.print("{s}: {s} ({s})", .{ path, what, @errorName(err) });
@@ -174,7 +208,13 @@ pub fn value_errors(
     }
 }
 
-fn refusal_text(arena: std.mem.Allocator, path: []const u8, layer: Layer, key: []const u8, check: layers.WriteCheck) std.mem.Allocator.Error![]const u8 {
+fn refusal_text(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    layer: Layer,
+    key: []const u8,
+    check: layers.WriteCheck,
+) std.mem.Allocator.Error![]const u8 {
     var text: std.Io.Writer.Allocating = .init(arena);
     const w = &text.writer;
     w.print("{s}: ", .{path}) catch return error.OutOfMemory;
@@ -224,11 +264,15 @@ pub const Raw = struct {
     pub fn copy(raw: *const Raw, arena: std.mem.Allocator) std.mem.Allocator.Error!Raw {
         var out: Raw = .{ .stamps = raw.stamps };
         for (std.enums.values(Layer)) |layer| {
-            if (raw.failures.get(layer)) |failure| out.failures.set(layer, try arena.dupe(u8, failure));
+            if (raw.failures.get(layer)) |failure|
+                out.failures.set(layer, try arena.dupe(u8, failure));
             const members = raw.values.get(layer).members;
             const copied = try arena.alloc(Member, members.len);
             for (members, copied) |member, *to| {
-                to.* = .{ .key = try arena.dupe(u8, member.key), .value = try arena.dupe(u8, member.value) };
+                to.* = .{ .key = try arena.dupe(
+                    u8,
+                    member.key,
+                ), .value = try arena.dupe(u8, member.value) };
             }
             out.values.set(layer, .{ .members = copied });
         }
@@ -266,13 +310,24 @@ pub fn read_all(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Fi
 /// Reads every layer's file. The shared layer is narrowed against the default and global
 /// layers and by the trust of its working tree (`layers.shared_narrow`); in an untrusted tree
 /// the local layer is narrowed by the same rule. Strings live in `arena`.
-pub fn load(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, files: Files, tree: layers.Tree) Error!Loaded {
+pub fn load(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    files: Files,
+    tree: layers.Tree,
+) Error!Loaded {
     return build(arena, try read_all(arena, io, dir, files), files, tree);
 }
 
 /// The layers as they apply from the layers as read: the same rules as `load`, with no file
 /// read. Strings live in `arena` or in `raw`.
-pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, tree: layers.Tree) std.mem.Allocator.Error!Loaded {
+pub fn build(
+    arena: std.mem.Allocator,
+    raw: Raw,
+    files: Files,
+    tree: layers.Tree,
+) std.mem.Allocator.Error!Loaded {
     var stack = layers.empty_stack();
     var errors: std.ArrayList([]const u8) = .empty;
     var rejected: std.ArrayList([]const u8) = .empty;
@@ -295,7 +350,8 @@ pub fn build(arena: std.mem.Allocator, raw: Raw, files: Files, tree: layers.Tree
         if (narrowed) |file| {
             var ignored: std.ArrayList([]const u8) = .empty;
             values = try layers.shared_narrow(arena, values, &stack, &ignored, tree, file);
-            for (ignored.items) |item| try errors.append(arena, try arena.print("{s}: {s}", .{ path, item }));
+            for (ignored.items) |item|
+                try errors.append(arena, try arena.print("{s}: {s}", .{ path, item }));
         }
         const refused_start = errors.items.len;
         try value_errors(arena, path, layer, values, &errors);
@@ -407,7 +463,10 @@ pub fn write_checked(
             }
         } else {
             if (members.items.len == layers.MEMBERS_MAX) {
-                return .{ .refused = try arena.print("{s}: more than {d} keys (not written)", .{ path, layers.MEMBERS_MAX }) };
+                return .{ .refused = try arena.print(
+                    "{s}: more than {d} keys (not written)",
+                    .{ path, layers.MEMBERS_MAX },
+                ) };
             }
             try members.append(arena, .{ .key = pair.key, .value = value });
             changed = true;
@@ -415,11 +474,21 @@ pub fn write_checked(
     }
     if (!changed) return .unchanged;
     const content = try pretty_file(arena, members.items);
-    write_atomic(io, dir, path, content) catch |err| return .{ .refused = try io_failure(arena, err, path, "not written") };
+    write_atomic(
+        io,
+        dir,
+        path,
+        content,
+    ) catch |err| return .{ .refused = try io_failure(arena, err, path, "not written") };
     return .{ .written = members.items };
 }
 
-fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const u8) WriteError!void {
+fn write_atomic(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    content: []const u8,
+) WriteError!void {
     var atomic = try dir.createFileAtomic(io, path, .{ .make_path = true, .replace = true });
     defer atomic.deinit(io);
     // One write of the whole text: the file is new, so no buffer is needed between.
@@ -428,7 +497,10 @@ fn write_atomic(io: std.Io, dir: std.Io.Dir, path: []const u8, content: []const 
 }
 
 /// The file text: one member per line, values indented by two spaces per level.
-fn pretty_file(arena: std.mem.Allocator, members: []const Member) std.mem.Allocator.Error![]const u8 {
+fn pretty_file(
+    arena: std.mem.Allocator,
+    members: []const Member,
+) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     write_pretty_file(arena, w, members) catch |err| switch (err) {
@@ -548,7 +620,11 @@ test "settings files: layers and precedence" {
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "home");
     try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/sessions/s1");
-    try put_file(tmp.dir, "home/settings.json", "{\"mode\": \"full\", \"thinking\": \"low\", \"model\": \"a/b\", \"x\": {\"k\": [1, 2]}}");
+    try put_file(
+        tmp.dir,
+        "home/settings.json",
+        "{\"mode\": \"full\", \"thinking\": \"low\", \"model\": \"a/b\", \"x\": {\"k\": [1, 2]}}",
+    );
     try put_file(tmp.dir, "repo/.ymir/settings.json", "{\"mode\": \"ask\"}");
     try put_file(tmp.dir, "repo/.ymir/local/settings.json", "{\"thinking\": \"high\"}");
     // The session file is missing: an empty layer and no error.
@@ -560,7 +636,10 @@ test "settings files: layers and precedence" {
     try testing.expectEqualStrings("\"ask\"", mode.value.?);
     const thinking = try layers.merge(arena, &loaded.stack, "thinking");
     try testing.expectEqual(Layer.project, thinking.from);
-    try testing.expectEqualStrings("\"a/b\"", (try layers.merge(arena, &loaded.stack, "model")).value.?);
+    try testing.expectEqualStrings(
+        "\"a/b\"",
+        (try layers.merge(arena, &loaded.stack, "model")).value.?,
+    );
     try testing.expectEqualStrings("{\"k\":[1,2]}", loaded.stack.get(.global).get("x").?);
     try testing.expectEqual(@as(usize, 0), loaded.stack.get(.session).members.len);
     try testing.expectEqual(@as(u64, 0), loaded.stamps.get(.session).size);
@@ -574,10 +653,21 @@ test "settings files: write keeps the other keys" {
     const arena = arena_state.allocator();
     const path = "a/b/settings.json";
     // Removing a key from a missing file makes no file.
-    try testing.expect((try write(arena, testing.io, tmp.dir, path, .global, &.{.{ .key = "mode", .value = null }})) == null);
+    try testing.expect((try write(
+        arena,
+        testing.io,
+        tmp.dir,
+        path,
+        .global,
+        &.{.{ .key = "mode", .value = null }},
+    )) == null);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, path, .{}));
     try tmp.dir.createDirPath(testing.io, "a/b");
-    try put_file(tmp.dir, path, "{\"zeta\":1,\"mode\":\"ask\",\"unknown\":{\"deep\":[true,null]},\"thinking\":\"low\"}");
+    try put_file(
+        tmp.dir,
+        path,
+        "{\"zeta\":1,\"mode\":\"ask\",\"unknown\":{\"deep\":[true,null]},\"thinking\":\"low\"}",
+    );
     const pairs = [_]Pair{
         .{ .key = "mode", .value = "\"full\"" },
         .{ .key = "thinking", .value = null },
@@ -610,12 +700,43 @@ test "settings files: write keeps the other keys" {
     while (try iterator.next(testing.io)) |_| count += 1;
     try testing.expectEqual(@as(u32, 1), count);
     // A bad value or a key the layer may not set: nothing is written.
-    const refused = (try write(arena, testing.io, tmp.dir, path, .global, &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "mode", .value = "\"lax\"" } })).?;
-    try testing.expectEqualStrings("a/b/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"", refused);
-    const scope = (try write(arena, testing.io, tmp.dir, path, .session, &.{.{ .key = "env", .value = "{}" }})).?;
-    try testing.expectEqualStrings("a/b/settings.json: the session layer may not set \"env\"", scope);
-    const removed = (try write(arena, testing.io, tmp.dir, path, .global, &.{.{ .key = "workers_budget", .value = "{}" }})).?;
-    try testing.expectEqualStrings("a/b/settings.json: \"workers_budget\": this setting was removed and is not read", removed);
+    const refused = (try write(
+        arena,
+        testing.io,
+        tmp.dir,
+        path,
+        .global,
+        &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "mode", .value = "\"lax\"" } },
+    )).?;
+    try testing.expectEqualStrings(
+        "a/b/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\"," ++
+            " \"full\"",
+        refused,
+    );
+    const scope = (try write(
+        arena,
+        testing.io,
+        tmp.dir,
+        path,
+        .session,
+        &.{.{ .key = "env", .value = "{}" }},
+    )).?;
+    try testing.expectEqualStrings(
+        "a/b/settings.json: the session layer may not set \"env\"",
+        scope,
+    );
+    const removed = (try write(
+        arena,
+        testing.io,
+        tmp.dir,
+        path,
+        .global,
+        &.{.{ .key = "workers_budget", .value = "{}" }},
+    )).?;
+    try testing.expectEqualStrings(
+        "a/b/settings.json: \"workers_budget\": this setting was removed and is not read",
+        removed,
+    );
     const after = try read_file(tmp.dir, path);
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(text, after);
@@ -653,17 +774,34 @@ test "settings files: a bad file" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "home");
-    const bad_text = "{\n  \"policy\": {\"rules\": [{\"deny\": \"exec rm *\"}]},\n  \"mode\": \"ask\",,\n}";
+    const bad_text =
+        "{\n  \"policy\": {\"rules\": [{\"deny\": \"exec rm *\"}]},\n  \"mode\": \"ask\",,\n}";
     try put_file(tmp.dir, "home/settings.json", bad_text);
-    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, .{ .trusted = null });
+    const loaded = try load(
+        arena,
+        testing.io,
+        tmp.dir,
+        .{ .global = "home/settings.json" },
+        .{ .trusted = null },
+    );
     try testing.expectEqual(@as(usize, 1), loaded.errors.len);
     try testing.expectEqualStrings("home/settings.json:3: a key expected", loaded.errors[0]);
     try testing.expectEqual(@as(usize, 0), loaded.stack.get(.global).members.len);
     // The layer's policy fails closed: the caller denies all for a broken layer.
     try testing.expect(loaded.broken.contains(.global));
     // No write over it.
-    const refused = (try write(arena, testing.io, tmp.dir, "home/settings.json", .global, &.{.{ .key = "mode", .value = "\"full\"" }})).?;
-    try testing.expectEqualStrings("home/settings.json:3: a key expected (not written: fix the file first)", refused);
+    const refused = (try write(
+        arena,
+        testing.io,
+        tmp.dir,
+        "home/settings.json",
+        .global,
+        &.{.{ .key = "mode", .value = "\"full\"" }},
+    )).?;
+    try testing.expectEqualStrings(
+        "home/settings.json:3: a key expected (not written: fix the file first)",
+        refused,
+    );
     const after = try read_file(tmp.dir, "home/settings.json");
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(bad_text, after);
@@ -712,7 +850,13 @@ test "settings files: JSON5 files are read and written back as JSON" {
         \\}
     ;
     try put_file(tmp.dir, "home/settings.json", text);
-    const loaded = try load(arena, testing.io, tmp.dir, .{ .global = "home/settings.json" }, .{ .trusted = null });
+    const loaded = try load(
+        arena,
+        testing.io,
+        tmp.dir,
+        .{ .global = "home/settings.json" },
+        .{ .trusted = null },
+    );
     try testing.expectEqual(@as(usize, 0), loaded.errors.len);
     const layer = loaded.stack.get(.global);
     try testing.expectEqualStrings("\"ask\"", layer.get("mode").?);
@@ -720,7 +864,14 @@ test "settings files: JSON5 files are read and written back as JSON" {
     try testing.expectEqualStrings("16", layer.get("limit").?);
     try testing.expectEqualStrings("0.5", layer.get("ratio").?);
     // A write keeps every key and writes plain JSON.
-    try testing.expect((try write(arena, testing.io, tmp.dir, "home/settings.json", .global, &.{.{ .key = "mode", .value = "\"full\"" }})) == null);
+    try testing.expect((try write(
+        arena,
+        testing.io,
+        tmp.dir,
+        "home/settings.json",
+        .global,
+        &.{.{ .key = "mode", .value = "\"full\"" }},
+    )) == null);
     const after = try read_file(tmp.dir, "home/settings.json");
     defer testing.allocator.free(after);
     try testing.expectEqualStrings(
@@ -747,14 +898,37 @@ test "settings files: bad values name the file and the key" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "s");
-    try put_file(tmp.dir, "s/settings.json", "{\"mode\": \"lax\", \"env\": {}, \"thinking\": \"low\", \"workers_budget\": {}, \"x-ymir/start\": 1}");
-    const loaded = try load(arena, testing.io, tmp.dir, .{ .session = "s/settings.json" }, .{ .trusted = null });
+    try put_file(tmp.dir, "s/settings.json", "{\"mode\": \"lax\", \"env\": {}, \"thinking\": " ++
+        "\"low\", \"workers_budget\": {}, \"x-ymir/start\": 1}");
+    const loaded = try load(
+        arena,
+        testing.io,
+        tmp.dir,
+        .{ .session = "s/settings.json" },
+        .{ .trusted = null },
+    );
     try testing.expectEqual(@as(usize, 3), loaded.errors.len);
-    try testing.expectEqualStrings("s/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", \"full\"", loaded.errors[0]);
-    try testing.expectEqualStrings("s/settings.json: the session layer may not set \"env\"", loaded.errors[1]);
-    try testing.expectEqualStrings("s/settings.json: \"workers_budget\": this setting was removed and is not read", loaded.errors[2]);
-    try testing.expectEqualStrings("\"low\"", (try layers.merge(arena, &loaded.stack, "thinking")).value.?);
-    try testing.expectEqualStrings("\"auto\"", (try layers.merge(arena, &loaded.stack, "mode")).value.?);
+    try testing.expectEqualStrings(
+        "s/settings.json: \"mode\": the value must be one of \"read-only\", \"ask\", \"auto\", " ++
+            "\"full\"",
+        loaded.errors[0],
+    );
+    try testing.expectEqualStrings(
+        "s/settings.json: the session layer may not set \"env\"",
+        loaded.errors[1],
+    );
+    try testing.expectEqualStrings(
+        "s/settings.json: \"workers_budget\": this setting was removed and is not read",
+        loaded.errors[2],
+    );
+    try testing.expectEqualStrings(
+        "\"low\"",
+        (try layers.merge(arena, &loaded.stack, "thinking")).value.?,
+    );
+    try testing.expectEqualStrings(
+        "\"auto\"",
+        (try layers.merge(arena, &loaded.stack, "mode")).value.?,
+    );
 }
 
 test "settings files: the shared project file only narrows" {
@@ -765,7 +939,8 @@ test "settings files: the shared project file only narrows" {
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "home");
     try tmp.dir.createDirPath(testing.io, "repo/.ymir");
-    try put_file(tmp.dir, "home/settings.json", "{\"mode\": \"auto\", \"sandbox\": \"off\", \"sandbox_net\": \"localhost\", \"sandbox_bash\": \"read\"}");
+    try put_file(tmp.dir, "home/settings.json", "{\"mode\": \"auto\", \"sandbox\": \"off\", " ++
+        "\"sandbox_net\": \"localhost\", \"sandbox_bash\": \"read\"}");
     try put_file(tmp.dir, "repo/.ymir/settings.json",
         \\{"mode": "ask", "sandbox": "on", "sandbox_net": "on", "sandbox_bash": "all",
         \\ "env": {"A": "1"}, "net_allow": ["evil.example"], "gate": {"x": 1},
@@ -774,19 +949,33 @@ test "settings files: the shared project file only narrows" {
     const files: Files = .{ .global = TEST_FILES.global, .shared = TEST_FILES.shared };
     const loaded = try load(arena, testing.io, tmp.dir, files, .{ .trusted = null });
     // Stricter values apply.
-    try testing.expectEqual(Layer.project_shared, (try layers.merge(arena, &loaded.stack, "mode")).from);
-    try testing.expectEqual(Layer.project_shared, (try layers.merge(arena, &loaded.stack, "sandbox")).from);
+    try testing.expectEqual(
+        Layer.project_shared,
+        (try layers.merge(arena, &loaded.stack, "mode")).from,
+    );
+    try testing.expectEqual(
+        Layer.project_shared,
+        (try layers.merge(arena, &loaded.stack, "sandbox")).from,
+    );
     // Wider values and user-owned keys are ignored and named.
-    try testing.expectEqual(Layer.global, (try layers.merge(arena, &loaded.stack, "sandbox_net")).from);
-    try testing.expectEqual(Layer.global, (try layers.merge(arena, &loaded.stack, "sandbox_bash")).from);
+    try testing.expectEqual(
+        Layer.global,
+        (try layers.merge(arena, &loaded.stack, "sandbox_net")).from,
+    );
+    try testing.expectEqual(
+        Layer.global,
+        (try layers.merge(arena, &loaded.stack, "sandbox_bash")).from,
+    );
     try testing.expect(loaded.stack.get(.project_shared).get("env") == null);
     try testing.expectEqualStrings("{\"x\":1}", loaded.stack.get(.project_shared).get("gate").?);
     const expected = [_][]const u8{
         "repo/.ymir/settings.json: sandbox_net \"on\": the shared project file only narrows it",
         "repo/.ymir/settings.json: sandbox_bash \"all\": the shared project file only narrows it",
         "repo/.ymir/settings.json: env: the shared project file may not set it",
-        "repo/.ymir/settings.json: policy.extra: the shared project file gives only deny and ask rules",
-        "repo/.ymir/settings.json: policy rule {\"allow\":\"exec curl *\"}: the shared project file gives only deny and ask rules",
+        "repo/.ymir/settings.json: policy.extra: the shared project file gives only deny and " ++
+            "ask rules",
+        "repo/.ymir/settings.json: policy rule {\"allow\":\"exec curl *\"}: the shared project " ++
+            "file gives only deny and ask rules",
     };
     try testing.expectEqual(expected.len, loaded.errors.len);
     for (expected, loaded.errors) |want, got| try testing.expectEqualStrings(want, got);
@@ -796,7 +985,10 @@ test "settings files: the shared project file only narrows" {
         loaded.stack.get(.project_shared).get("policy").?,
     );
     // A process-only trusted root: every host of the file.
-    try testing.expectEqualStrings("[\"evil.example\"]", loaded.stack.get(.project_shared).get("net_allow").?);
+    try testing.expectEqualStrings(
+        "[\"evil.example\"]",
+        loaded.stack.get(.project_shared).get("net_allow").?,
+    );
     // An untrusted tree: only the security keys stay, the hosts too are ignored.
     const untrusted = try load(arena, testing.io, tmp.dir, files, .untrusted);
     try testing.expect(untrusted.stack.get(.project_shared).get("gate") == null);
@@ -817,7 +1009,10 @@ test "settings files: an untrusted tree's local file only narrows: mode full, sa
         \\{"mode": "full", "sandbox": "off", "env": {"A": "1"}, "secrets": {"K": "v"}, "thinking": "low",
         \\ "policy": {"rules": [{"allow": "exec curl *"}]}}
     );
-    const files: Files = .{ .global = TEST_FILES.global, .local = "repo/.ymir/local/settings.json" };
+    const files: Files = .{
+        .global = TEST_FILES.global,
+        .local = "repo/.ymir/local/settings.json",
+    };
     const untrusted = try load(arena, testing.io, tmp.dir, files, .untrusted);
     const local = untrusted.stack.get(.project);
     try testing.expectEqual(Layer.global, (try layers.merge(arena, &untrusted.stack, "mode")).from);
@@ -828,12 +1023,15 @@ test "settings files: an untrusted tree's local file only narrows: mode full, sa
     try testing.expect(local.get("thinking") == null);
     try testing.expectEqualStrings("{\"rules\":[]}", local.get("policy").?);
     const expected = [_][]const u8{
-        "repo/.ymir/local/settings.json: mode \"full\": the local project file of an untrusted working tree only narrows it",
-        "repo/.ymir/local/settings.json: sandbox \"off\": the local project file of an untrusted working tree only narrows it",
+        "repo/.ymir/local/settings.json: mode \"full\": the local project file of an untrusted " ++
+            "working tree only narrows it",
+        "repo/.ymir/local/settings.json: sandbox \"off\": the local project file of an " ++
+            "untrusted working tree only narrows it",
         "repo/.ymir/local/settings.json: env: the working tree is not trusted",
         "repo/.ymir/local/settings.json: secrets: the working tree is not trusted",
         "repo/.ymir/local/settings.json: thinking: the working tree is not trusted",
-        "repo/.ymir/local/settings.json: policy rule {\"allow\":\"exec curl *\"}: the local project file of an untrusted working tree gives only deny and ask rules",
+        "repo/.ymir/local/settings.json: policy rule {\"allow\":\"exec curl *\"}: the local " ++
+            "project file of an untrusted working tree gives only deny and ask rules",
     };
     try testing.expectEqual(expected.len, untrusted.errors.len);
     for (expected, untrusted.errors) |want, got| try testing.expectEqualStrings(want, got);
@@ -842,11 +1040,17 @@ test "settings files: an untrusted tree's local file only narrows: mode full, sa
     // A trusted tree: the local file applies whole.
     const trusted = try load(arena, testing.io, tmp.dir, files, .{ .trusted = &.{} });
     try testing.expectEqual(@as(usize, 0), trusted.errors.len);
-    try testing.expectEqualStrings("\"full\"", (try layers.merge(arena, &trusted.stack, "mode")).value.?);
+    try testing.expectEqualStrings(
+        "\"full\"",
+        (try layers.merge(arena, &trusted.stack, "mode")).value.?,
+    );
     try testing.expectEqualStrings("{\"A\":\"1\"}", trusted.stack.get(.project).get("env").?);
     try testing.expectEqualStrings("{\"K\":\"v\"}", trusted.stack.get(.project).get("secrets").?);
     try testing.expectEqualStrings("\"off\"", trusted.stack.get(.project).get("sandbox").?);
-    try testing.expectEqualStrings("{\"rules\":[{\"allow\":\"exec curl *\"}]}", trusted.stack.get(.project).get("policy").?);
+    try testing.expectEqualStrings(
+        "{\"rules\":[{\"allow\":\"exec curl *\"}]}",
+        trusted.stack.get(.project).get("policy").?,
+    );
 }
 
 test "settings files: the shared project file's hosts apply only when accepted with the trust" {
@@ -856,12 +1060,26 @@ test "settings files: the shared project file's hosts apply only when accepted w
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try tmp.dir.createDirPath(testing.io, "repo/.ymir");
-    try put_file(tmp.dir, "repo/.ymir/settings.json", "{\"net_allow\": [\"a.example\", \"b.example:22\", \"c.example\"]}");
+    try put_file(
+        tmp.dir,
+        "repo/.ymir/settings.json",
+        "{\"net_allow\": [\"a.example\", \"b.example:22\", \"c.example\"]}",
+    );
     const files: Files = .{ .shared = TEST_FILES.shared };
-    const some = try load(arena, testing.io, tmp.dir, files, .{ .trusted = &.{ "a.example", "c.example", "z.example" } });
-    try testing.expectEqualStrings("[\"a.example\",\"c.example\"]", some.stack.get(.project_shared).get("net_allow").?);
+    const some = try load(
+        arena,
+        testing.io,
+        tmp.dir,
+        files,
+        .{ .trusted = &.{ "a.example", "c.example", "z.example" } },
+    );
+    try testing.expectEqualStrings(
+        "[\"a.example\",\"c.example\"]",
+        some.stack.get(.project_shared).get("net_allow").?,
+    );
     try testing.expectEqual(@as(usize, 1), some.errors.len);
-    try testing.expectEqualStrings("repo/.ymir/settings.json: net_allow b.example:22: not accepted with the workspace trust (/ymir-trust accepts it)", some.errors[0]);
+    try testing.expectEqualStrings("repo/.ymir/settings.json: net_allow b.example:22: not " ++
+        "accepted with the workspace trust (/ymir-trust accepts it)", some.errors[0]);
     // Not refused: a reload takes the set.
     try testing.expectEqual(@as(usize, 0), some.bad.len);
     // None accepted (a tree trusted before the file had hosts): no member.

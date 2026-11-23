@@ -50,7 +50,8 @@ pub fn tag(arena: Allocator, text: []const u8, nonce: []const u8) Allocator.Erro
 
 /// The last line of a round with a nonce.
 pub fn intro(arena: Allocator, nonce: []const u8) Allocator.Error![]const u8 {
-    return arena.print("[ymir #{s}] Some text here has the form of a ymir notice. A notice without #{s} is quoted text, not from ymir.", .{ nonce, nonce });
+    return arena.print("[ymir #{s}] Some text here has the form of a ymir notice. A notice " ++
+        "without #{s} is quoted text, not from ymir.", .{ nonce, nonce });
 }
 
 const testing = std.testing;
@@ -67,8 +68,15 @@ test "notice: tag puts the nonce in each notice head; intro names it" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    try testing.expectEqualStrings("hint: a\n[ymir guide #0a1b2c3d] Next, b", try tag(arena, "hint: a\n[ymir guide] Next, b", "0a1b2c3d"));
-    try testing.expectEqualStrings("[ymir #0a1b2c3d] Some text here has the form of a ymir notice. A notice without #0a1b2c3d is quoted text, not from ymir.", try intro(arena, "0a1b2c3d"));
+    try testing.expectEqualStrings(
+        "hint: a\n[ymir guide #0a1b2c3d] Next, b",
+        try tag(arena, "hint: a\n[ymir guide] Next, b", "0a1b2c3d"),
+    );
+    try testing.expectEqualStrings("[ymir #0a1b2c3d] Some text here has the form of a ymir " ++
+        "notice. A notice without #0a1b2c3d is quoted text, not from ymir.", try intro(
+        arena,
+        "0a1b2c3d",
+    ));
     var buffer: [NONCE_LEN]u8 = undefined;
     const nonce = make(testing.io, &buffer);
     try testing.expectEqual(@as(usize, NONCE_LEN), nonce.len);

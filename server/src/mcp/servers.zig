@@ -46,7 +46,8 @@ const NONE: u32 = std.math.maxInt(u32);
 /// Why a stdio server whose command was not found did not start. A stdio server gets no PATH,
 /// so a command without a slash is searched only in /usr/bin and /bin.
 pub const NOT_FOUND_TEXT = "the MCP server did not start: its command was not found";
-pub const BARE_NOT_FOUND_TEXT = "the MCP server did not start: its command was not found. A stdio server gets no PATH, " ++
+pub const BARE_NOT_FOUND_TEXT =
+    "the MCP server did not start: its command was not found. A stdio server gets no PATH, " ++
     "so a bare command resolves only in /usr/bin:/bin; give the command's full path in the config";
 
 pub const State = enum { ready, failed };
@@ -281,8 +282,24 @@ fn fake_server(id: []const u8, comptime mode: []const u8) config.Server {
     return .{ .id = id, .transport = .stdio, .argv = &.{ FAKE_MCP, mode }, .env = &.{} };
 }
 
-fn start_test(servers: *Servers, system: *SystemClock, configs: []const config.Server, limits: client_module.Limits, startup_ms: u32, stop: *const std.atomic.Value(bool)) !void {
-    try servers.start(testing.allocator, testing.io, system.clock(), configs, null, limits, startup_ms, stop);
+fn start_test(
+    servers: *Servers,
+    system: *SystemClock,
+    configs: []const config.Server,
+    limits: client_module.Limits,
+    startup_ms: u32,
+    stop: *const std.atomic.Value(bool),
+) !void {
+    try servers.start(
+        testing.allocator,
+        testing.io,
+        system.clock(),
+        configs,
+        null,
+        limits,
+        startup_ms,
+        stop,
+    );
 }
 
 test "mcp servers: stdio servers start and answer; a crash during a call reports and nothing hangs" {
@@ -291,7 +308,14 @@ test "mcp servers: stdio servers start and answer; a crash during a call reports
     var stop: std.atomic.Value(bool) = .init(false);
     const configs = [_]config.Server{ fake_server("good", "serve"), fake_server("more", "serve") };
     var servers: Servers = undefined;
-    try start_test(&servers, &system, &configs, .{ .timeout_ms = 2_000 }, STARTUP_TIMEOUT_MS, &stop);
+    try start_test(
+        &servers,
+        &system,
+        &configs,
+        .{ .timeout_ms = 2_000 },
+        STARTUP_TIMEOUT_MS,
+        &stop,
+    );
     defer servers.deinit();
     try testing.expect(servers.failure() == null);
     try testing.expectEqual(State.ready, servers.entries[0].state);
@@ -303,17 +327,36 @@ test "mcp servers: stdio servers start and answer; a crash during a call reports
     const arena = arena_state.allocator();
     const listed_tools = try servers.listed(arena);
     try testing.expectEqual(@as(usize, 2), listed_tools.len);
-    var set = try tools_module.Set.build(arena, @import("../agent/tools.zig").Tools.none, listed_tools);
+    var set = try tools_module.Set.build(
+        arena,
+        @import("../agent/tools.zig").Tools.none,
+        listed_tools,
+    );
     const tools = set.tools();
     try testing.expectEqualStrings("mcp__good__echo", tools.schemas()[0].name);
-    const first = tools.run(arena, .{ .id = "c1", .name = "mcp__good__echo", .args_json = "{}" }, &stop);
+    const first = tools.run(
+        arena,
+        .{ .id = "c1", .name = "mcp__good__echo", .args_json = "{}" },
+        &stop,
+    );
     try testing.expectEqualStrings("ok", first.text);
     // The server crashes during a call: the call reports it, the next call too, and nothing hangs.
-    const crashed = tools.run(arena, .{ .id = "c2", .name = "mcp__good__echo", .args_json = "{\"crash\":1}" }, &stop);
+    const crashed = tools.run(
+        arena,
+        .{ .id = "c2", .name = "mcp__good__echo", .args_json = "{\"crash\":1}" },
+        &stop,
+    );
     try testing.expect(crashed.is_error);
     try testing.expectEqualStrings("the MCP server ended the connection (good)", crashed.text);
-    try testing.expect(tools.run(arena, .{ .id = "c3", .name = "mcp__good__echo", .args_json = "{}" }, &stop).is_error);
-    try testing.expectEqualStrings("ok", tools.run(arena, .{ .id = "c4", .name = "mcp__more__echo", .args_json = "{}" }, &stop).text);
+    try testing.expect(tools.run(
+        arena,
+        .{ .id = "c3", .name = "mcp__good__echo", .args_json = "{}" },
+        &stop,
+    ).is_error);
+    try testing.expectEqualStrings(
+        "ok",
+        tools.run(arena, .{ .id = "c4", .name = "mcp__more__echo", .args_json = "{}" }, &stop).text,
+    );
 }
 
 test "mcp servers: the first failure stops the start of all: no catalog and no child stays" {
@@ -329,14 +372,22 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
         };
         var servers: Servers = undefined;
         const started = system.clock().monotonic_ns();
-        try start_test(&servers, &system, &configs, .{ .timeout_ms = 20_000 }, STARTUP_TIMEOUT_MS, &stop);
+        try start_test(
+            &servers,
+            &system,
+            &configs,
+            .{ .timeout_ms = 20_000 },
+            STARTUP_TIMEOUT_MS,
+            &stop,
+        );
         defer servers.deinit();
         try testing.expect(system.clock().monotonic_ns() - started < 5 * std.time.ns_per_s);
         const failed = servers.failure().?;
         try testing.expectEqualStrings("crash", failed.id);
         try testing.expectEqualStrings(protocol.error_text(error.Closed), failed.why);
         try testing.expect(!servers.host_live);
-        for (servers.entries[0..servers.count]) |entry| try testing.expectEqual(State.failed, entry.state);
+        for (servers.entries[0..servers.count]) |entry|
+            try testing.expectEqual(State.failed, entry.state);
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         try testing.expectEqual(@as(usize, 0), (try servers.listed(arena_state.allocator())).len);
@@ -345,7 +396,12 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
     {
         const configs = [_]config.Server{
             fake_server("good", "serve"),
-            .{ .id = "missing", .transport = .stdio, .argv = &.{"/nonexistent/mcp-server"}, .env = &.{} },
+            .{
+                .id = "missing",
+                .transport = .stdio,
+                .argv = &.{"/nonexistent/mcp-server"},
+                .env = &.{},
+            },
         };
         var servers: Servers = undefined;
         try start_test(&servers, &system, &configs, .{}, STARTUP_TIMEOUT_MS, &stop);
@@ -357,7 +413,12 @@ test "mcp servers: the first failure stops the start of all: no catalog and no c
     // A bare command is searched only in /usr/bin:/bin: the stdio server gets no PATH.
     {
         const configs = [_]config.Server{
-            .{ .id = "bare", .transport = .stdio, .argv = &.{"ymir-no-such-mcp-server"}, .env = &.{} },
+            .{
+                .id = "bare",
+                .transport = .stdio,
+                .argv = &.{"ymir-no-such-mcp-server"},
+                .env = &.{},
+            },
         };
         var servers: Servers = undefined;
         try start_test(&servers, &system, &configs, .{}, STARTUP_TIMEOUT_MS, &stop);
@@ -401,11 +462,19 @@ test "mcp servers: a request past its deadline is a timeout, also when the stop 
     // thread wakes after that must still report the timeout, not an interrupt.
     var system: SystemClock = .init(testing.io);
     var pair: [2]std.c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair),
+    );
     defer for (pair) |fd| {
         _ = std.c.close(fd);
     };
-    var line: stdio.LineChannel = .{ .gpa = testing.allocator, .clock = system.clock(), .fd = pair[0], .message_bytes = 1024 };
+    var line: stdio.LineChannel = .{
+        .gpa = testing.allocator,
+        .clock = system.clock(),
+        .fd = pair[0],
+        .message_bytes = 1024,
+    };
     defer line.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -413,7 +482,10 @@ test "mcp servers: a request past its deadline is a timeout, also when the stop 
     const channel = line.channel();
     try testing.expectError(error.Timeout, channel.receive(arena_state.allocator(), 0, &stop));
     // Before the deadline the stop ends the request.
-    try testing.expectError(error.Interrupted, channel.receive(arena_state.allocator(), std.math.maxInt(u64), &stop));
+    try testing.expectError(
+        error.Interrupted,
+        channel.receive(arena_state.allocator(), std.math.maxInt(u64), &stop),
+    );
 }
 
 test "mcp servers: a stdio server that breaks the protocol or a bound is refused" {
@@ -428,7 +500,14 @@ test "mcp servers: a stdio server that breaks the protocol or a bound is refused
     };
     for (cases) |case| {
         var servers: Servers = undefined;
-        try start_test(&servers, &system, &.{case.server}, .{ .timeout_ms = 2_000, .message_bytes = 1024 }, STARTUP_TIMEOUT_MS, &stop);
+        try start_test(
+            &servers,
+            &system,
+            &.{case.server},
+            .{ .timeout_ms = 2_000, .message_bytes = 1024 },
+            STARTUP_TIMEOUT_MS,
+            &stop,
+        );
         defer servers.deinit();
         try testing.expectEqualStrings(protocol.error_text(case.why), servers.failure().?.why);
     }
@@ -441,7 +520,16 @@ test "mcp servers: a stop ends a start that waits" {
     const configs = [_]config.Server{fake_server("hang", "sleep")};
     var servers: Servers = undefined;
     const started = system.clock().monotonic_ns();
-    try servers.start(testing.allocator, testing.io, system.clock(), &configs, null, .{ .timeout_ms = 20_000 }, STARTUP_TIMEOUT_MS, &stop);
+    try servers.start(
+        testing.allocator,
+        testing.io,
+        system.clock(),
+        &configs,
+        null,
+        .{ .timeout_ms = 20_000 },
+        STARTUP_TIMEOUT_MS,
+        &stop,
+    );
     defer servers.deinit();
     try testing.expect(system.clock().monotonic_ns() - started < 5 * std.time.ns_per_s);
     try testing.expectEqualStrings("interrupted", servers.failure().?.why);
@@ -454,7 +542,16 @@ test "mcp servers: call overhead with a local server" {
     var stop: std.atomic.Value(bool) = .init(false);
     const configs = [_]config.Server{fake_server("fake", "serve")};
     var servers: Servers = undefined;
-    try servers.start(testing.allocator, testing.io, system.clock(), &configs, null, .{}, STARTUP_TIMEOUT_MS, &stop);
+    try servers.start(
+        testing.allocator,
+        testing.io,
+        system.clock(),
+        &configs,
+        null,
+        .{},
+        STARTUP_TIMEOUT_MS,
+        &stop,
+    );
     defer servers.deinit();
     try testing.expectEqual(State.ready, servers.entries[0].state);
     const CALLS = 200;
@@ -464,12 +561,18 @@ test "mcp servers: call overhead with a local server" {
     for (&samples) |*sample| {
         _ = arena_state.reset(.retain_capacity);
         const started = system.clock().monotonic_ns();
-        const result = try servers.entries[0].client.call(arena_state.allocator(), "echo", "{\"text\":\"x\"}", &stop);
+        const result = try servers.entries[0].client.call(
+            arena_state.allocator(),
+            "echo",
+            "{\"text\":\"x\"}",
+            &stop,
+        );
         sample.* = system.clock().monotonic_ns() - started;
         try testing.expectEqualStrings("ok", result.text);
     }
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
-    try metric.line("mcp call overhead (Debug, stdio Zig server, {d} calls): p50 {d} us, p90 {d} us, max {d} us", .{
+    try metric.line("mcp call overhead (Debug, stdio Zig server, {d} calls): p50 {d} us, p90 " ++
+        "{d} us, max {d} us", .{
         CALLS, samples[CALLS / 2] / 1000, samples[CALLS * 9 / 10] / 1000, samples[CALLS - 1] / 1000,
     });
 }

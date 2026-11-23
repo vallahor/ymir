@@ -39,7 +39,16 @@ comptime {
 }
 
 /// Why a table, a start or a library is refused.
-pub const ApiError = error{ EntryNull, TableSize, AbiMajor, AbiMinor, ContractMajor, NoCreate, NoInvoke, NoDestroy };
+pub const ApiError = error{
+    EntryNull,
+    TableSize,
+    AbiMajor,
+    AbiMinor,
+    ContractMajor,
+    NoCreate,
+    NoInvoke,
+    NoDestroy,
+};
 pub const StartError = ApiError || error{CreateFailed};
 pub const LoadError = StartError || error{ LibraryOpen, EntryMissing };
 
@@ -53,19 +62,41 @@ pub const Diagnostics = struct {
 };
 
 /// The refusal line of `err`, in `arena`.
-pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+pub fn describe(
+    arena: Allocator,
+    err: LoadError,
+    diagnostics: Diagnostics,
+) Allocator.Error![]const u8 {
     const d = diagnostics;
     return switch (err) {
-        error.EntryNull => std.fmt.comptimePrint(ENTRY ++ " returned NULL: the plugin does not support ABI {d}.{d}", .{ ABI_MAJOR, ABI_MINOR }),
-        error.TableSize => arena.print("the api table is {d} bytes; ABI {d}.{d} needs {d}", .{ d.number, ABI_MAJOR, ABI_MINOR, @sizeOf(Api) }),
-        error.AbiMajor => arena.print("the plugin is built for ABI major {d}; the server reads {d}", .{ d.number, ABI_MAJOR }),
-        error.AbiMinor => arena.print("the plugin reports ABI minor {d}; the server reads at most {d}", .{ d.number, ABI_MINOR }),
-        error.ContractMajor => arena.print("the plugin is built for contract {d}; the server reads {d}", .{ d.number, CONTRACT_MAJOR }),
+        error.EntryNull => std.fmt.comptimePrint(
+            ENTRY ++ " returned NULL: the plugin does not support ABI {d}.{d}",
+            .{ ABI_MAJOR, ABI_MINOR },
+        ),
+        error.TableSize => arena.print(
+            "the api table is {d} bytes; ABI {d}.{d} needs {d}",
+            .{ d.number, ABI_MAJOR, ABI_MINOR, @sizeOf(Api) },
+        ),
+        error.AbiMajor => arena.print(
+            "the plugin is built for ABI major {d}; the server reads {d}",
+            .{ d.number, ABI_MAJOR },
+        ),
+        error.AbiMinor => arena.print(
+            "the plugin reports ABI minor {d}; the server reads at most {d}",
+            .{ d.number, ABI_MINOR },
+        ),
+        error.ContractMajor => arena.print(
+            "the plugin is built for contract {d}; the server reads {d}",
+            .{ d.number, CONTRACT_MAJOR },
+        ),
         error.NoCreate => "the api table has no create function",
         error.NoInvoke => "the api table has no invoke function",
         error.NoDestroy => "the api table has no destroy function",
         error.CreateFailed => arena.print("create returned {d}", .{d.number}),
-        error.LibraryOpen => arena.print("{s}: the library does not load ({s})", .{ d.path, d.cause }),
+        error.LibraryOpen => arena.print(
+            "{s}: the library does not load ({s})",
+            .{ d.path, d.cause },
+        ),
         error.EntryMissing => arena.print("{s}: the library exports no " ++ ENTRY, .{d.path}),
     };
 }
@@ -105,7 +136,10 @@ pub const Library = if (builtin.os.tag == .windows) struct {
     handle: *anyopaque,
 
     extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(
+        module: *anyopaque,
+        name: [*:0]const u8,
+    ) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
 
     pub fn open(scratch: Allocator, path: []const u8) !@This() {
@@ -326,7 +360,14 @@ const Fake = struct {
         return 0;
     }
 
-    fn invoke(context: ?*anyopaque, operation: String, input: String, config: String, emit_fn: c.ymir_plugin_emit, emit_context: ?*anyopaque) callconv(.c) i32 {
+    fn invoke(
+        context: ?*anyopaque,
+        operation: String,
+        input: String,
+        config: String,
+        emit_fn: c.ymir_plugin_emit,
+        emit_context: ?*anyopaque,
+    ) callconv(.c) i32 {
         _ = context;
         _ = input;
         _ = config;
@@ -388,7 +429,10 @@ test "native plugin: a null function is refused" {
 test "native plugin: a NULL entry result is refused" {
     var plugin: NativePlugin = undefined;
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.EntryNull, plugin.start(testing.allocator, Fake.null_entry, "{}", &diagnostics));
+    try testing.expectError(
+        error.EntryNull,
+        plugin.start(testing.allocator, Fake.null_entry, "{}", &diagnostics),
+    );
     const why = try describe(testing.allocator, error.EntryNull, diagnostics);
     try testing.expect(std.mem.startsWith(u8, why, ENTRY ++ " returned NULL"));
 }
@@ -401,7 +445,10 @@ test "native plugin: an invoke emits exactly once" {
     var plugin: NativePlugin = undefined;
     try plugin.start(testing.allocator, Fake.entry, "{}", null);
     defer plugin.deinit();
-    try testing.expectEqualStrings("register", (try plugin.invoke(arena.allocator(), "register", "{}")).text);
+    try testing.expectEqualStrings(
+        "register",
+        (try plugin.invoke(arena.allocator(), "register", "{}")).text,
+    );
 }
 
 test "native plugin: two emits fail the call" {
@@ -432,5 +479,8 @@ test "native plugin: a library with no entry is refused" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var plugin: NativePlugin = undefined;
-    try testing.expectError(error.LibraryOpen, plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", null));
+    try testing.expectError(
+        error.LibraryOpen,
+        plugin.load(testing.allocator, arena.allocator(), "/nonexistent/plugin.so", "{}", null),
+    );
 }

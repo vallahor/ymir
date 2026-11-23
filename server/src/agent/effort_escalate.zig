@@ -72,7 +72,12 @@ pub const State = struct {
     /// The effort of the next request: `base` (null sends none: the provider's default), or
     /// one level above it after a structured failure. The setting turned off clears a pending
     /// escalation.
-    pub fn request_effort(state: *State, descriptor: *const Descriptor, model: []const u8, base: ?Effort) ?Effort {
+    pub fn request_effort(
+        state: *State,
+        descriptor: *const Descriptor,
+        model: []const u8,
+        base: ?Effort,
+    ) ?Effort {
         const mode = state.mode.load(.acquire);
         switch (mode) {
             .off => {
@@ -90,7 +95,12 @@ pub const State = struct {
 /// The level above `from` (null: the provider's default) for this model; null when the model
 /// takes no effort levels, `from` is already its highest, or the change breaks the provider's
 /// prompt cache and `force` is false.
-pub fn effort_up(descriptor: *const Descriptor, model: []const u8, from: ?Effort, force: bool) ?Effort {
+pub fn effort_up(
+    descriptor: *const Descriptor,
+    model: []const u8,
+    from: ?Effort,
+    force: bool,
+) ?Effort {
     const range = thinking.effort_range(descriptor, model) orelse return null;
     if (!force and descriptor.flags.effort_cache_safe != .yes) return null;
     const start = from orelse range.default;
@@ -113,18 +123,57 @@ const Guide = @import("guide.zig");
 
 const Call = Guide.Call;
 
-const CHECK_FAIL: Call = .{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "src/a.zig:3:5: error: x", .failed = true };
+const CHECK_FAIL: Call = .{
+    .name = "check",
+    .args = "{\"paths\":[\"src\"]}",
+    .text = "src/a.zig:3:5: error: x",
+    .failed = true,
+};
 const CHECK_PASS: Call = .{ .name = "check", .args = "{\"paths\":[\"src\"]}", .text = "clean" };
 const EDIT: Call = .{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}" };
-const EDIT_FAIL: Call = .{ .name = "edit", .args = "{\"path\":\"src/a.zig\"}", .text = "oldText not found", .failed = true };
-const WRITE_FAIL: Call = .{ .name = "write", .args = "{\"path\":\"src/b.zig\"}", .text = "denied", .failed = true };
-const TESTS_FAIL: Call = .{ .name = "tests", .args = "{\"packages\":[\"src\"]}", .text = "{\"ok\":false,\"failures\":[{\"name\":\"a.test_x\",\"path\":\"src/a_test.zig\",\"line\":12}]}", .failed = true };
-const TESTS_PASS: Call = .{ .name = "tests", .args = "{\"packages\":[\"src\"]}", .text = "{\"ok\":true}" };
-const HEADLESS_FAIL: Call = .{ .name = "headless", .args = "{\"task\":\"t\"}", .text = "{\"ok\":false}", .failed = true };
+const EDIT_FAIL: Call = .{
+    .name = "edit",
+    .args = "{\"path\":\"src/a.zig\"}",
+    .text = "oldText not found",
+    .failed = true,
+};
+const WRITE_FAIL: Call = .{
+    .name = "write",
+    .args = "{\"path\":\"src/b.zig\"}",
+    .text = "denied",
+    .failed = true,
+};
+const TESTS_FAIL: Call = .{
+    .name = "tests",
+    .args = "{\"packages\":[\"src\"]}",
+    .text = "{\"ok\":false,\"failures\":[{\"name\":\"a.test_x\",\"path\":\"src/a_test.zig\"," ++
+        "\"line\":12}]}",
+    .failed = true,
+};
+const TESTS_PASS: Call = .{
+    .name = "tests",
+    .args = "{\"packages\":[\"src\"]}",
+    .text = "{\"ok\":true}",
+};
+const HEADLESS_FAIL: Call = .{
+    .name = "headless",
+    .args = "{\"task\":\"t\"}",
+    .text = "{\"ok\":false}",
+    .failed = true,
+};
 const GATE_RUNNING: Call = .{ .name = "gate", .args = "{\"state\":\"running\"}" };
-const GATE_FAIL: Call = .{ .name = "gate", .args = "{\"exit\":2}", .text = "exit 2", .failed = true };
+const GATE_FAIL: Call = .{
+    .name = "gate",
+    .args = "{\"exit\":2}",
+    .text = "exit 2",
+    .failed = true,
+};
 const GATE_PASS: Call = .{ .name = "gate", .args = "{\"exit\":0}", .text = "exit 0" };
-const GREP_MISS: Call = .{ .name = "bash", .args = "{\"command\":\"grep -q x a.txt\"}", .failed = true };
+const GREP_MISS: Call = .{
+    .name = "bash",
+    .args = "{\"command\":\"grep -q x a.txt\"}",
+    .failed = true,
+};
 
 /// One session's guide and escalation state, and the descriptor and model of its requests.
 const Fixture = struct {
@@ -135,7 +184,12 @@ const Fixture = struct {
 
     fn init(id: []const u8, model: []const u8, mode: Mode) Fixture {
         const found = descriptor_module.find(id) orelse unreachable;
-        return .{ .guide = .init(testing.allocator), .state = .init(mode), .descriptor = found.*, .model = model };
+        return .{
+            .guide = .init(testing.allocator),
+            .state = .init(mode),
+            .descriptor = found.*,
+            .model = model,
+        };
     }
 
     fn deinit(fixture: *Fixture) void {
@@ -144,7 +198,9 @@ const Fixture = struct {
 
     /// One codemode call with these nested calls; the next request's effort.
     fn script(fixture: *Fixture, nested: []const Call) !?Effort {
-        return fixture.batch(&.{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = nested }});
+        return fixture.batch(
+            &.{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = nested }},
+        );
     }
 
     fn batch(fixture: *Fixture, calls: []const Call) !?Effort {

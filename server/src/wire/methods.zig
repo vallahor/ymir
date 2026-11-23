@@ -152,7 +152,8 @@ pub const Index = blk: {
 
 const by_name = blk: {
     var pairs: [table.len]struct { []const u8, Index } = undefined;
-    for (table, 0..) |method, position| pairs[position] = .{ method.name, @fromBackingInt(position) };
+    for (table, 0..) |method, position|
+        pairs[position] = .{ method.name, @fromBackingInt(position) };
     break :blk std.StaticStringMap(Index).initComptime(pairs);
 };
 
@@ -187,7 +188,8 @@ comptime {
     for (table, 0..) |method, position| {
         if (method.side == .server) std.debug.assert(method.served == .none);
         for (table[0..position]) |earlier| {
-            if (std.mem.eql(u8, earlier.name, method.name)) @compileError("method twice: " ++ method.name);
+            if (std.mem.eql(u8, earlier.name, method.name))
+                @compileError("method twice: " ++ method.name);
         }
     }
 }
@@ -214,7 +216,12 @@ test "methods: table lookups and the advertised list" {
     try testing.expect(finder.flags.experimental);
     try testing.expectEqual(Served.runner, finder.served);
     // The backlog methods are x-ymir extensions: experimental, not mutating, served by the runner.
-    for ([_][]const u8{ "x-ymir/backlog/list", "x-ymir/backlog/answer", "x-ymir/backlog/set", "x-ymir/backlog/clear" }) |name| {
+    for ([_][]const u8{
+        "x-ymir/backlog/list",
+        "x-ymir/backlog/answer",
+        "x-ymir/backlog/set",
+        "x-ymir/backlog/clear",
+    }) |name| {
         const backlog = get(find(name).?);
         try testing.expect(backlog.flags.experimental);
         try testing.expect(!backlog.flags.mutating);

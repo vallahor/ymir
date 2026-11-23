@@ -6,7 +6,8 @@
 //! a queue under a mutex; the runner pulls it with `next` and the agent's `Wake` tells the runner
 //! when new output came. `next` never blocks: an empty queue gives `pending`.
 //!
-//! Recovery: `transport.call` sends a failed call again up to `transport.PROVIDER_RETRY_MAX` times. A
+//! Recovery: `transport.call` sends a failed call again up to `transport.PROVIDER_RETRY_MAX` times.
+//! A
 //! cancel sets the call's abort and the tools' stop flag, waits for the thread, and leaves a
 //! valid history: a call that never ran gets "cancelled before it started", a call that ran
 //! gets its own result (a stopped call ends with "interrupted").
@@ -190,11 +191,15 @@ pub const TOOL_PAYLOAD_DEFAULT_CEILING: usize = 3942;
 /// The name of the codemode tool.
 const CODEMODE_NAME = @import("../codemode/agent_tool.zig").NAME;
 
-pub const CODEMODE_ONLY_REFUSAL = "Direct tool calls are off for this model: {s} did not run. Call codemode and run it in the script: tools.{s}{{...}}.";
+pub const CODEMODE_ONLY_REFUSAL = "Direct tool calls are off for this model: {s} did not run. " ++
+    "Call codemode and run it in the script: tools.{s}{{...}}.";
 
 /// The schemas the provider gets in `mode`: in `codemode`, the codemode schema alone; all of
 /// them when the set has no codemode.
-pub fn schemas_for(schemas: []const types.ToolSchema, mode: tools_module.Mode) []const types.ToolSchema {
+pub fn schemas_for(
+    schemas: []const types.ToolSchema,
+    mode: tools_module.Mode,
+) []const types.ToolSchema {
     switch (mode) {
         .all => return schemas,
         .codemode => for (schemas, 0..) |schema, index| {
@@ -207,7 +212,8 @@ pub fn schemas_for(schemas: []const types.ToolSchema, mode: tools_module.Mode) [
 /// The estimated tokens of a tool set: (name + description + schema) / 4 per tool.
 pub fn tool_payload(schemas: []const types.ToolSchema) usize {
     var total: usize = 0;
-    for (schemas) |schema| total += (schema.name.len + schema.description.len + schema.schema.len) / 4;
+    for (schemas) |schema|
+        total += (schema.name.len + schema.description.len + schema.schema.len) / 4;
     return total;
 }
 
@@ -258,7 +264,17 @@ pub const Config = struct {
     tools_mode: tools_module.Mode = .all,
 };
 
-const Kind = enum { message_start, delta, message_end, tool_start, tool_end, approval, failure, done, notice };
+const Kind = enum {
+    message_start,
+    delta,
+    message_end,
+    tool_start,
+    tool_end,
+    approval,
+    failure,
+    done,
+    notice,
+};
 
 /// One queued output; its texts are owned by the agent's allocator.
 const Item = struct {
@@ -296,7 +312,13 @@ const Item = struct {
             .message_start => .message_start,
             .delta => .{ .delta = item.a },
             .message_end => .{ .message_end = item.a },
-            .tool_start => .{ .tool_start = .{ .call_id = item.a, .name = item.b, .args = item.c, .parent = item.d, .pending = item.flag } },
+            .tool_start => .{ .tool_start = .{
+                .call_id = item.a,
+                .name = item.b,
+                .args = item.c,
+                .parent = item.d,
+                .pending = item.flag,
+            } },
             .tool_end => .{ .tool_end = .{
                 .call_id = item.a,
                 .output = item.b,
@@ -304,7 +326,14 @@ const Item = struct {
                 .details = item.c,
                 .nested = item.d,
             } },
-            .approval => .{ .approval = .{ .call_id = item.a, .what = item.b, .tool = item.c, .policy = item.d, .asked = item.e, .audit_id = item.audit } },
+            .approval => .{ .approval = .{
+                .call_id = item.a,
+                .what = item.b,
+                .tool = item.c,
+                .policy = item.d,
+                .asked = item.e,
+                .audit_id = item.audit,
+            } },
             .failure => .{ .failure = item.a },
             .done => .done,
             .notice => .{ .notice = item.a },
@@ -318,10 +347,15 @@ const Task = enum { none, turn, ping };
 /// batch come after it. The details (JSON for the app and the session) and a script's nested
 /// call texts (the guide reads them) are masked too, without a count line, so they stay as their
 /// readers parse them.
-pub fn mask_result(arena: std.mem.Allocator, result: tools_module.Result, known: ?*secret_mask.Known) error{OutOfMemory}!tools_module.Result {
+pub fn mask_result(
+    arena: std.mem.Allocator,
+    result: tools_module.Result,
+    known: ?*secret_mask.Known,
+) error{OutOfMemory}!tools_module.Result {
     var masked = result;
     masked.text = (try secret_mask.mask(arena, result.text, known)).text;
-    if (result.details.len > 0) masked.details = (try secret_mask.mask_json(arena, result.details, known)).text;
+    if (result.details.len > 0)
+        masked.details = (try secret_mask.mask_json(arena, result.details, known)).text;
     if (result.nested.len == 0) return masked;
     const nested = try arena.dupe(tools_module.Nested, result.nested);
     for (nested) |*call| {
@@ -2156,15 +2190,23 @@ const Collect = struct {
                 collect.in_thinking = true;
                 collect.signature = try arena.dupe(u8, text);
             },
-            .redacted_thinking => |data| try collect.thinking.append(arena, .{ .redacted_thinking = try arena.dupe(u8, data) }),
+            .redacted_thinking => |data| try collect.thinking.append(
+                arena,
+                .{ .redacted_thinking = try arena.dupe(u8, data) },
+            ),
             .tool_start => |start| {
                 if (collect.call_count == CALLS_MAX) return;
-                collect.calls[collect.call_count] = .{ .index = start.index, .id = try arena.dupe(u8, start.id), .name = try arena.dupe(u8, start.name), .args = "" };
+                collect.calls[collect.call_count] = .{ .index = start.index, .id = try arena.dupe(
+                    u8,
+                    start.id,
+                ), .name = try arena.dupe(u8, start.name), .args = "" };
                 collect.call_count += 1;
             },
             .tool_args_delta => |args| {
                 for (collect.calls[0..collect.call_count]) |call| {
-                    if (call.index == args.index) collect.native.tools.stream(.{ .id = call.id, .name = call.name, .args_json = args.text });
+                    if (call.index == args.index) collect.native.tools.stream(
+                        .{ .id = call.id, .name = call.name, .args_json = args.text },
+                    );
                 }
             },
             .tool_end => |end| {
@@ -2180,7 +2222,10 @@ const Collect = struct {
 
     fn end_thinking(collect: *Collect) error{OutOfMemory}!void {
         if (!collect.in_thinking) return;
-        try collect.thinking.append(collect.arena, .{ .thinking = .{ .text = try collect.arena.dupe(u8, collect.thought.items), .signature = collect.signature } });
+        try collect.thinking.append(collect.arena, .{ .thinking = .{ .text = try collect.arena.dupe(
+            u8,
+            collect.thought.items,
+        ), .signature = collect.signature } });
         collect.thought.clearRetainingCapacity();
         collect.signature = "";
         collect.in_thinking = false;
@@ -2197,14 +2242,27 @@ const Collect = struct {
         }
         if (collect.text.items.len > 0) try out.append(arena, .{ .text = collect.text.items });
         for (collect.calls[0..collect.call_count]) |call| {
-            try out.append(arena, .{ .tool_call = .{ .id = call.id, .name = call.name, .args_json = call.args } });
+            try out.append(
+                arena,
+                .{ .tool_call = .{ .id = call.id, .name = call.name, .args_json = call.args } },
+            );
         }
         return out.items;
     }
 };
 
 fn copy_approval(gpa: Allocator) !void {
-    var item = try Item.copy(gpa, .approval, &.{ "c1", "out.txt", "write", "The global policy asks: ask file.write *", "file.write out.txt\x00" });
+    var item = try Item.copy(
+        gpa,
+        .approval,
+        &.{
+            "c1",
+            "out.txt",
+            "write",
+            "The global policy asks: ask file.write *",
+            "file.write out.txt\x00",
+        },
+    );
     defer item.free(gpa);
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);

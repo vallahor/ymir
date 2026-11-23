@@ -35,7 +35,10 @@ pub const Range = struct { default: Effort, highest: Effort };
 pub fn effort_range(descriptor: *const Descriptor, model: []const u8) ?Range {
     if (!descriptor.flags.effort_levels) return null;
     return switch (descriptor.wire) {
-        .anthropic => .{ .default = anthropic.effort_default(model), .highest = anthropic.effort_highest(model) },
+        .anthropic => .{
+            .default = anthropic.effort_default(model),
+            .highest = anthropic.effort_highest(model),
+        },
         .responses => .{ .default = .medium, .highest = .xhigh },
         .chat => .{ .default = .medium, .highest = .high },
         // A plugin's wire: its effort levels are not known.
@@ -52,7 +55,10 @@ fn takes_off(descriptor: *const Descriptor) bool {
 pub fn sent(descriptor: *const Descriptor, model: []const u8, level: Level) Sent {
     const effort: Effort = switch (level) {
         .adaptive => return .{},
-        .off => return if (takes_off(descriptor)) .{ .thinking = .off, .escalates = false } else .{ .escalates = false },
+        .off => return if (takes_off(descriptor))
+            .{ .thinking = .off, .escalates = false }
+        else
+            .{ .escalates = false },
         .low => .low,
         .medium => .medium,
         .high => .high,
@@ -67,7 +73,12 @@ pub fn sent(descriptor: *const Descriptor, model: []const u8, level: Level) Sent
 
 /// The effort a request sends for `level`: the level's own, or one above it after a structured
 /// failure (`state`) when the level escalates.
-pub fn request_effort(descriptor: *const Descriptor, model: []const u8, level: Level, state: *effort_escalate.State) ?Effort {
+pub fn request_effort(
+    descriptor: *const Descriptor,
+    model: []const u8,
+    level: Level,
+    state: *effort_escalate.State,
+) ?Effort {
     const out = sent(descriptor, model, level);
     if (!out.escalates) return out.effort;
     assert(out.thinking == .adaptive);
@@ -85,11 +96,23 @@ test "thinking: each provider gets the level in the form it takes" {
     // Adaptive: the model decides, no effort.
     try testing.expectEqual(Sent{}, sent_by("anthropic", "claude-opus-5-5", .adaptive));
     // Anthropic: off, and every level up to the model's highest; a 4.6 model stops at high.
-    try testing.expectEqual(Sent{ .thinking = .off, .escalates = false }, sent_by("anthropic", "claude-opus-5-5", .off));
-    try testing.expectEqual(Sent{ .effort = .xhigh }, sent_by("anthropic", "claude-opus-5-5", .xhigh));
+    try testing.expectEqual(
+        Sent{ .thinking = .off, .escalates = false },
+        sent_by("anthropic", "claude-opus-5-5", .off),
+    );
+    try testing.expectEqual(
+        Sent{ .effort = .xhigh },
+        sent_by("anthropic", "claude-opus-5-5", .xhigh),
+    );
     try testing.expectEqual(Sent{ .effort = .low }, sent_by("anthropic", "claude-haiku-4-5", .low));
-    try testing.expectEqual(Sent{ .escalates = false }, sent_by("anthropic", "claude-opus-4-6", .xhigh));
-    try testing.expectEqual(Sent{ .effort = .high }, sent_by("anthropic", "claude-opus-4-6", .high));
+    try testing.expectEqual(
+        Sent{ .escalates = false },
+        sent_by("anthropic", "claude-opus-4-6", .xhigh),
+    );
+    try testing.expectEqual(
+        Sent{ .effort = .high },
+        sent_by("anthropic", "claude-opus-4-6", .high),
+    );
     // Responses: every level; off is not offered.
     try testing.expectEqual(Sent{ .effort = .xhigh }, sent_by("openai-chatgpt", "gpt-6", .xhigh));
     try testing.expectEqual(Sent{ .escalates = false }, sent_by("openai-chatgpt", "gpt-6", .off));
@@ -97,7 +120,10 @@ test "thinking: each provider gets the level in the form it takes" {
     try testing.expectEqual(Sent{ .effort = .high }, sent_by("openai", "gpt-4.1", .high));
     try testing.expectEqual(Sent{ .escalates = false }, sent_by("openai", "gpt-4.1", .xhigh));
     // GLM: off or on, no effort levels.
-    try testing.expectEqual(Sent{ .thinking = .off, .escalates = false }, sent_by("zai", "glm-5", .off));
+    try testing.expectEqual(
+        Sent{ .thinking = .off, .escalates = false },
+        sent_by("zai", "glm-5", .off),
+    );
     try testing.expectEqual(Sent{ .escalates = false }, sent_by("zai", "glm-5", .high));
     // A plugin's custom wire: adaptive only.
     var custom = descriptor_module.find("openai-chatgpt").?.*;

@@ -43,7 +43,10 @@ pub const CACHE_READ_USD: f64 = 0.5;
 /// The ping interval of a cache that lives `ttl_ms`.
 pub fn every_ms(ttl_ms: i64) i64 {
     assert(ttl_ms > 0);
-    return @max(@min(@divTrunc(ttl_ms * KEEPWARM_PERCENT, 100), ttl_ms - KEEPWARM_MARGIN_MS), @divTrunc(ttl_ms, 2));
+    return @max(
+        @min(@divTrunc(ttl_ms * KEEPWARM_PERCENT, 100), ttl_ms - KEEPWARM_MARGIN_MS),
+        @divTrunc(ttl_ms, 2),
+    );
 }
 
 /// A context of `tokens` is worth a ping: the cache write it saves less the read it costs.

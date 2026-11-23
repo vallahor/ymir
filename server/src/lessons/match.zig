@@ -20,19 +20,110 @@ pub const SIG_MAX = 16;
 const WORD_MIN = 3;
 
 const COMMON = [_][]const u8{
-    "error", "errors", "fail",     "fails", "failed", "failure", "failures", "test",   "tests", "the",
-    "and",   "for",    "not",      "was",   "with",   "this",    "that",     "from",   "file",  "files",
-    "line",  "lines",  "expected", "got",   "src",    "zig",     "exit",     "code",   "true",  "false",
-    "nil",   "null",   "none",     "value", "found",  "cannot",  "into",     "has",    "are",   "but",
-    "you",   "can",    "use",      "out",   "all",    "one",     "two",      "its",    "may",   "run",
-    "see",   "new",    "set",      "get",   "when",   "then",    "after",    "before", "only",  "each",
-    "every", "still",  "never",    "same",  "other",  "what",    "which",    "while",  "there", "their",
-    "they",  "them",   "does",     "did",   "had",    "have",    "without",  "where",  "over",  "under",
-    "more",  "less",   "than",     "some",  "any",
+    "error",
+    "errors",
+    "fail",
+    "fails",
+    "failed",
+    "failure",
+    "failures",
+    "test",
+    "tests",
+    "the",
+    "and",
+    "for",
+    "not",
+    "was",
+    "with",
+    "this",
+    "that",
+    "from",
+    "file",
+    "files",
+    "line",
+    "lines",
+    "expected",
+    "got",
+    "src",
+    "zig",
+    "exit",
+    "code",
+    "true",
+    "false",
+    "nil",
+    "null",
+    "none",
+    "value",
+    "found",
+    "cannot",
+    "into",
+    "has",
+    "are",
+    "but",
+    "you",
+    "can",
+    "use",
+    "out",
+    "all",
+    "one",
+    "two",
+    "its",
+    "may",
+    "run",
+    "see",
+    "new",
+    "set",
+    "get",
+    "when",
+    "then",
+    "after",
+    "before",
+    "only",
+    "each",
+    "every",
+    "still",
+    "never",
+    "same",
+    "other",
+    "what",
+    "which",
+    "while",
+    "there",
+    "their",
+    "they",
+    "them",
+    "does",
+    "did",
+    "had",
+    "have",
+    "without",
+    "where",
+    "over",
+    "under",
+    "more",
+    "less",
+    "than",
+    "some",
+    "any",
 };
 
 /// The words that mark an error line, lowercase.
-const ERROR_MARKS = [_][]const u8{ "error", "fail", "panic", "assert", "expected", "leak", "bad free", "not found", "undefined", "cannot", "no such", "timed out", "refused", "denied" };
+const ERROR_MARKS = [_][]const u8{
+    "error",
+    "fail",
+    "panic",
+    "assert",
+    "expected",
+    "leak",
+    "bad free",
+    "not found",
+    "undefined",
+    "cannot",
+    "no such",
+    "timed out",
+    "refused",
+    "denied",
+};
 
 fn common(word: []const u8) bool {
     for (COMMON) |c| {
@@ -53,10 +144,17 @@ fn specific(word: []const u8) bool {
 
 /// Each lesson's signature words: its symptom's specific words that at most an eighth of the
 /// lessons hold (the title's when it has no symptom). In the arena.
-pub fn signatures(arena: Allocator, rows: []const lesson.Lesson) Allocator.Error![]const []const []const u8 {
+pub fn signatures(
+    arena: Allocator,
+    rows: []const lesson.Lesson,
+) Allocator.Error![]const []const []const u8 {
     var frequency: std.StringHashMapUnmanaged(u32) = .empty;
     for (rows) |l| {
-        const text = try std.mem.join(arena, "\n", &.{ l.title, l.symptom, l.cause, l.fix, l.body });
+        const text = try std.mem.join(
+            arena,
+            "\n",
+            &.{ l.title, l.symptom, l.cause, l.fix, l.body },
+        );
         for (try search.query_words(arena, text)) |word| {
             const slot = try frequency.getOrPut(arena, word);
             if (!slot.found_existing) slot.value_ptr.* = 0;
@@ -108,9 +206,14 @@ pub const Match = struct {
 };
 
 /// The lesson whose signature a failure text matches best.
-pub fn error_match(arena: Allocator, signatures_of: []const []const []const u8, text: []const u8) Allocator.Error!Match {
+pub fn error_match(
+    arena: Allocator,
+    signatures_of: []const []const []const u8,
+    text: []const u8,
+) Allocator.Error!Match {
     var have: std.StringHashMapUnmanaged(void) = .empty;
-    for (try search.query_words(arena, try error_text(arena, text))) |word| try have.put(arena, word, {});
+    for (try search.query_words(arena, try error_text(arena, text))) |word|
+        try have.put(arena, word, {});
     var found: Match = .{ .best = null, .hits = 0, .frac = 0, .ok = false };
     for (signatures_of, 0..) |signature, i| {
         if (signature.len == 0) continue;
@@ -119,8 +222,10 @@ pub fn error_match(arena: Allocator, signatures_of: []const []const []const u8, 
             if (have.contains(word)) n += 1;
         }
         const frac = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(signature.len));
-        const better = found.best == null or frac > found.frac or (frac == found.frac and n > found.hits);
-        if (n > 0 and better) found = .{ .best = @intCast(i), .hits = n, .frac = frac, .ok = false };
+        const better = found.best == null or frac > found.frac or (frac == found.frac and
+            n > found.hits);
+        if (n > 0 and better)
+            found = .{ .best = @intCast(i), .hits = n, .frac = frac, .ok = false };
     }
     found.ok = found.best != null and found.hits >= ERROR_HITS and found.frac >= ERROR_FRAC;
     return found;
@@ -129,14 +234,20 @@ pub fn error_match(arena: Allocator, signatures_of: []const []const []const u8, 
 const testing = std.testing;
 
 const SAMPLE = [_]lesson.Lesson{
-    .{ .title = "Credentials", .symptom = "credential validation failed for provider anthropic token expired refresh rejected" },
+    .{
+        .title = "Credentials",
+        .symptom = "credential validation failed for provider anthropic " ++
+            "token expired refresh rejected",
+    },
     .{ .title = "Painter leak", .symptom = "painter glyph cache leaks after resize" },
 };
 
 test "lesson match: common words, short words and numbers make no signature" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const rows = [_]lesson.Lesson{.{ .title = "t", .symptom = "the test failed at 12345 in quokka" }};
+    const rows = [_]lesson.Lesson{
+        .{ .title = "t", .symptom = "the test failed at 12345 in quokka" },
+    };
     const sigs = try signatures(arena_state.allocator(), &rows);
     try testing.expectEqual(1, sigs[0].len);
     try testing.expectEqualStrings("quokka", sigs[0][0]);
@@ -147,7 +258,11 @@ test "lesson match: a failure that holds enough signature words matches its less
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const sigs = try signatures(arena, &SAMPLE);
-    const found = try error_match(arena, sigs, "ok line\nerror: credential validation failed: provider anthropic token expired\n");
+    const found = try error_match(
+        arena,
+        sigs,
+        "ok line\nerror: credential validation failed: provider anthropic token expired\n",
+    );
     try testing.expectEqual(0, found.best.?);
     try testing.expect(found.ok);
 }

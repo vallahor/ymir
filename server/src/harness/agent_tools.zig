@@ -22,9 +22,16 @@ fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
     return catalog.lane_of(kind);
 }
 
-fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, stop: *const std.atomic.Value(bool)) tools_module.Result {
+fn run(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    call: tools_module.Call,
+    stop: *const std.atomic.Value(bool),
+) tools_module.Result {
     const harness: *Harness = @ptrCast(@alignCast(context));
-    const kind = catalog.kind_of(call.name) orelse return .{ .text = "no such tool", .is_error = true };
+    const kind = catalog.kind_of(
+        call.name,
+    ) orelse return .{ .text = "no such tool", .is_error = true };
     // A write and an edit give their details: the call's tool item shows their patch.
     const structured = switch (kind) {
         .write, .edit => true,
@@ -36,6 +43,10 @@ fn run(context: *anyopaque, arena: std.mem.Allocator, call: tools_module.Call, s
         return .{ .text = result.text, .is_error = result.failed, .details = details };
     }
     // Without memory for the navigation line, the text goes without it.
-    const text = std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, result.text, "\n"), "\n", result.nav }) catch result.text;
+    const text = std.mem.concat(
+        arena,
+        u8,
+        &.{ std.mem.trimEnd(u8, result.text, "\n"), "\n", result.nav },
+    ) catch result.text;
     return .{ .text = text, .is_error = result.failed, .details = details };
 }

@@ -55,7 +55,8 @@ pub const Table = struct {
             if (!std.mem.eql(u8, x.id, y.id)) return false;
             if (x.fields.len != y.fields.len) return false;
             for (x.fields, y.fields) |f, g| {
-                if (!std.mem.eql(u8, f.key, g.key) or !std.mem.eql(u8, f.value, g.value)) return false;
+                if (!std.mem.eql(u8, f.key, g.key) or !std.mem.eql(u8, f.value, g.value))
+                    return false;
             }
         }
         return true;
@@ -87,7 +88,10 @@ pub fn texts_of(gpa: std.mem.Allocator, stack: *const layers.Stack) std.mem.Allo
 }
 
 /// The table of a settings stack: the built-in list with each layer's valid value merged over it.
-pub fn of_stack(arena: std.mem.Allocator, stack: *const layers.Stack) std.mem.Allocator.Error!Table {
+pub fn of_stack(
+    arena: std.mem.Allocator,
+    stack: *const layers.Stack,
+) std.mem.Allocator.Error!Table {
     const texts = try texts_of(arena, stack);
     return merge(arena, texts.slice());
 }
@@ -114,7 +118,12 @@ pub fn merge(arena: std.mem.Allocator, texts: []const []const u8) std.mem.Alloca
 }
 
 /// Merges one value over `list`; new ids go at `at`. Returns where the next new id goes.
-fn apply(arena: std.mem.Allocator, list: *std.ArrayList(Building), text: []const u8, at_start: u32) std.mem.Allocator.Error!u32 {
+fn apply(
+    arena: std.mem.Allocator,
+    list: *std.ArrayList(Building),
+    text: []const u8,
+    at_start: u32,
+) std.mem.Allocator.Error!u32 {
     var document = Document.parse(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // The callers pass valid values only.
@@ -130,7 +139,10 @@ fn apply(arena: std.mem.Allocator, list: *std.ArrayList(Building), text: []const
         for (list.items, 0..) |entry, index| {
             if (std.mem.eql(u8, entry.id, id)) found = index;
         }
-        const remove = if (document.find(object, "remove")) |flag| document.tag(flag) == .true else false;
+        const remove = if (document.find(object, "remove")) |flag|
+            document.tag(flag) == .true
+        else
+            false;
         if (remove) {
             if (found) |index| {
                 _ = list.orderedRemove(index);
@@ -138,7 +150,10 @@ fn apply(arena: std.mem.Allocator, list: *std.ArrayList(Building), text: []const
             }
             continue;
         }
-        var entry: Building = if (found) |index| list.items[index] else .{ .id = try arena.dupe(u8, id), .fields = .empty };
+        var entry: Building = if (found) |index|
+            list.items[index]
+        else
+            .{ .id = try arena.dupe(u8, id), .fields = .empty };
         for (0..document.len(object)) |field| {
             const member = document.member(object, @intCast(field));
             const name = std.meta.stringToEnum(layers.LanguageField, member.name);
@@ -160,7 +175,12 @@ fn apply(arena: std.mem.Allocator, list: *std.ArrayList(Building), text: []const
 }
 
 /// Sets the field to the member's value, or removes it when the value is null.
-fn set_field(arena: std.mem.Allocator, fields: *std.ArrayList(Member), document: *const Document, member: Document.Member) std.mem.Allocator.Error!void {
+fn set_field(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Member),
+    document: *const Document,
+    member: Document.Member,
+) std.mem.Allocator.Error!void {
     var found: ?usize = null;
     for (fields.items, 0..) |field, index| {
         if (std.mem.eql(u8, field.key, member.name)) found = index;
@@ -196,20 +216,34 @@ test "settings languages: the default list, a new id first, an override, remove 
     const arena = arena_state.allocator();
     const default = try merge(arena, &.{});
     try testing.expectEqualStrings("go", default.entries[0].id);
-    try testing.expectEqualStrings("{\"run\":[\"go\",\"test\",\"{args}\"],\"format\":\"gotest\"}", default.entries[0].get("test").?);
+    try testing.expectEqualStrings(
+        "{\"run\":[\"go\",\"test\",\"{args}\"],\"format\":\"gotest\"}",
+        default.entries[0].get("test").?,
+    );
     const rust = default.find("rust").?;
 
     var stack = layers.empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"zq\",\"extensions\":[\".zq\"],\"comment\":\";\"},{\"id\":\"go\",\"test\":{\"run\":[\"go\",\"test\",\"-race\",\"{args}\"],\"format\":\"gotest\"}}]" }} });
-    stack.set(.project, .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"rust\",\"remove\":true},{\"id\":\"go\",\"icon\":null}]" }} });
-    stack.set(.session, .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"x\",\"extensions\":[\"noext\"]}]" }} });
+    stack.set(.global, .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"zq\"," ++
+        "\"extensions\":[\".zq\"],\"comment\":\";\"},{\"id\":\"go\",\"test\":{\"run\":[\"go\"," ++
+        "\"test\",\"-race\",\"{args}\"],\"format\":\"gotest\"}}]" }} });
+    stack.set(.project, .{ .members = &.{.{
+        .key = KEY,
+        .value = "[{\"id\":\"rust\",\"remove\":true},{\"id\":\"go\",\"icon\":null}]",
+    }} });
+    stack.set(
+        .session,
+        .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"x\",\"extensions\":[\"noext\"]}]" }} },
+    );
     const got = try of_stack(arena, &stack);
     // A new id goes first, with its fields.
     try testing.expectEqualStrings("zq", got.entries[0].id);
     try testing.expectEqualStrings("\";\"", got.entries[0].get("comment").?);
     // An override replaces only the fields it gives.
     try testing.expectEqualStrings("go", got.entries[1].id);
-    try testing.expectEqualStrings("{\"run\":[\"go\",\"test\",\"-race\",\"{args}\"],\"format\":\"gotest\"}", got.entries[1].get("test").?);
+    try testing.expectEqualStrings(
+        "{\"run\":[\"go\",\"test\",\"-race\",\"{args}\"],\"format\":\"gotest\"}",
+        got.entries[1].get("test").?,
+    );
     try testing.expectEqualStrings("[\".go\"]", got.entries[1].get("extensions").?);
     // A null field is gone.
     try testing.expectEqual(@as(?[]const u8, null), got.entries[1].get("icon"));
@@ -227,7 +261,10 @@ test "settings languages: the same layers give an equal table" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stack = layers.empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"zq\",\"extensions\":[\".zq\"]}]" }} });
+    stack.set(
+        .global,
+        .{ .members = &.{.{ .key = KEY, .value = "[{\"id\":\"zq\",\"extensions\":[\".zq\"]}]" }} },
+    );
     const a = try of_stack(arena, &stack);
     const b = try of_stack(arena, &stack);
     try testing.expect(a.equal(&b));

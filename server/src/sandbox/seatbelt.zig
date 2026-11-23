@@ -29,7 +29,9 @@ const PATH_FIRST = "PATH=\"$0:$PATH\" exec \"$@\"";
 
 /// Writes the SBPL text of a profile.
 pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
-    try w.writeAll("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\")");
+    try w.writeAll(
+        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (subpath \"/dev\")",
+    );
     for (profile.write_roots) |root| try write_filter(w, "subpath", root);
     for (profile.own) |tree| {
         try write_filter(w, "subpath", tree);
@@ -48,7 +50,8 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
     }
     if (profile.hide.len > 0) {
         try w.writeAll("(deny file-read* file-write*");
-        for (profile.hide) |hide| try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
+        for (profile.hide) |hide|
+            try write_filter(w, if (hide.tree) "subpath" else "literal", hide.path);
         try w.writeAll(")\n");
     }
     if (profile.guarded.len > 0) {
@@ -73,7 +76,8 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
             try w.writeAll("(deny network-outbound (remote ip \"*:*\"))\n");
             try w.writeAll("(deny mach-lookup (global-name \"" ++ DNS_SERVICE ++ "\"))\n");
             try w.writeAll("(deny network-outbound (literal \"" ++ DNS_SOCKET ++ "\"))\n");
-            try w.print("(allow network-outbound (remote ip \"localhost:{d}\") (remote ip \"localhost:{d}\"))\n", .{
+            try w.print("(allow network-outbound (remote ip \"localhost:{d}\") (remote ip " ++
+                "\"localhost:{d}\"))\n", .{
                 profile.net.http_port, profile.net.socks_port,
             });
         },
@@ -109,7 +113,12 @@ fn write_siblings(w: *Writer, path: []const u8) Writer.Error!void {
 }
 
 /// The argv that runs `argv` under the profile. `ps_dir` (empty: none) goes first on PATH.
-pub fn wrap(arena: std.mem.Allocator, profile: *const Profile, argv: []const []const u8, ps_dir: []const u8) error{OutOfMemory}![]const []const u8 {
+pub fn wrap(
+    arena: std.mem.Allocator,
+    profile: *const Profile,
+    argv: []const []const u8,
+    ps_dir: []const u8,
+) error{OutOfMemory}![]const []const u8 {
     var text: Writer.Allocating = .init(arena);
     write_profile(&text.writer, profile) catch return error.OutOfMemory;
     const path_first = [_][]const u8{ "/bin/bash", "-c", PATH_FIRST, ps_dir };
@@ -135,56 +144,108 @@ fn profile_text(profile: *const Profile) ![]u8 {
 test "sandbox seatbelt: profile text, rule order, hidden paths, guard and network" {
     var profile: Profile = .{
         .write_roots = &.{"/w/proj"},
-        .write_rules = &.{ .{ .path = "/w/proj/.ymir/local", .write = false }, .{ .path = "/w/proj/.ymir/local/worktrees", .write = true } },
-        .hide = &.{ .{ .path = "/w/secret", .tree = true }, .{ .path = "/w/token", .tree = false } },
+        .write_rules = &.{
+            .{ .path = "/w/proj/.ymir/local", .write = false },
+            .{ .path = "/w/proj/.ymir/local/worktrees", .write = true },
+        },
+        .hide = &.{
+            .{ .path = "/w/secret", .tree = true },
+            .{ .path = "/w/token", .tree = false },
+        },
         .deny = &.{.{ .path = "/w/proj/locked", .read = false, .why = "r" }},
         .guarded = &.{"/w"},
         .net = .{ .mode = .on },
     };
     const text = try profile_text(&profile);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.startsWith(u8, text, "(version 1)\n(allow default)\n(deny file-write*)\n" ++
-        "(allow file-write* (subpath \"/dev\") (subpath \"/w/proj\"))\n"));
-    const read_only = std.mem.find(u8, text, "(deny file-write* (subpath \"/w/proj/.ymir/local\"))").?;
-    const again = std.mem.find(u8, text, "(allow file-write* (subpath \"/w/proj/.ymir/local/worktrees\"))").?;
+    try testing.expect(std.mem.startsWith(
+        u8,
+        text,
+        "(version 1)\n(allow default)\n(deny file-write*)\n" ++
+            "(allow file-write* (subpath \"/dev\") (subpath \"/w/proj\"))\n",
+    ));
+    const read_only = std.mem.find(
+        u8,
+        text,
+        "(deny file-write* (subpath \"/w/proj/.ymir/local\"))",
+    ).?;
+    const again = std.mem.find(
+        u8,
+        text,
+        "(allow file-write* (subpath \"/w/proj/.ymir/local/worktrees\"))",
+    ).?;
     try testing.expect(again > read_only);
-    try testing.expect(std.mem.find(u8, text, "(deny file-write* (subpath \"/w/proj/locked\"))") != null);
-    try testing.expect(std.mem.find(u8, text, "(deny file-read* file-write* (subpath \"/w/secret\") (literal \"/w/token\"))") != null);
+    try testing.expect(
+        std.mem.find(u8, text, "(deny file-write* (subpath \"/w/proj/locked\"))") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        text,
+        "(deny file-read* file-write* (subpath \"/w/secret\") (literal \"/w/token\"))",
+    ) != null);
     try testing.expect(std.mem.find(u8, text, "(deny file-write-unlink (literal \"/w\"))") != null);
     try testing.expect(std.mem.find(u8, text, "network") == null);
 
     profile.net = .{ .mode = .off };
     const off = try profile_text(&profile);
     defer testing.allocator.free(off);
-    try testing.expect(std.mem.find(u8, off, "(deny network-outbound (remote ip \"*:*\"))") != null);
+    try testing.expect(
+        std.mem.find(u8, off, "(deny network-outbound (remote ip \"*:*\"))") != null,
+    );
     try testing.expect(std.mem.find(u8, off, "localhost") == null);
 
     profile.net = .{ .mode = .localhost };
     const local = try profile_text(&profile);
     defer testing.allocator.free(local);
-    try testing.expect(std.mem.find(u8, local, "(allow network-outbound (remote ip \"localhost:*\"))") != null);
+    try testing.expect(
+        std.mem.find(u8, local, "(allow network-outbound (remote ip \"localhost:*\"))") != null,
+    );
 
     // Allowlist: only the proxy's two ports, and no name service.
     profile.net = .{ .mode = .allowlist, .http_port = 4100, .socks_port = 4101, .token = "t" };
     const allow = try profile_text(&profile);
     defer testing.allocator.free(allow);
-    try testing.expect(std.mem.find(u8, allow, "(allow network-outbound (remote ip \"localhost:4100\") (remote ip \"localhost:4101\"))") != null);
-    try testing.expect(std.mem.find(u8, allow, "(deny mach-lookup (global-name \"com.apple.mDNSResponder\"))") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        allow,
+        "(allow network-outbound (remote ip \"localhost:4100\") (remote ip \"localhost:4101\"))",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        allow,
+        "(deny mach-lookup (global-name \"com.apple.mDNSResponder\"))",
+    ) != null);
     try testing.expect(std.mem.find(u8, allow, "localhost:*") == null);
     // Every network deny comes before the allow: a later deny would take the allow back.
-    try testing.expect(std.mem.findLast(u8, allow, "(deny network-outbound").? < std.mem.find(u8, allow, "(allow network-outbound").?);
+    try testing.expect(std.mem.findLast(
+        u8,
+        allow,
+        "(deny network-outbound",
+    ).? < std.mem.find(u8, allow, "(allow network-outbound").?);
 
     // An allowlist whose proxy did not start is closed to all but localhost.
     profile.net = .{ .mode = .allowlist };
     const closed = try profile_text(&profile);
     defer testing.allocator.free(closed);
-    try testing.expect(std.mem.find(u8, closed, "(allow network-outbound (remote ip \"localhost:*\"))") != null);
+    try testing.expect(
+        std.mem.find(u8, closed, "(allow network-outbound (remote ip \"localhost:*\"))") != null,
+    );
 
-    profile = .{ .sockets_deny = &.{"/w/agent.sock"}, .own = &.{"/h/.claude"}, .net = .{ .mode = .on } };
+    profile = .{
+        .sockets_deny = &.{"/w/agent.sock"},
+        .own = &.{"/h/.claude"},
+        .net = .{ .mode = .on },
+    };
     const sockets = try profile_text(&profile);
     defer testing.allocator.free(sockets);
-    try testing.expect(std.mem.find(u8, sockets, "(deny network-outbound (literal \"/w/agent.sock\"))") != null);
-    try testing.expect(std.mem.find(u8, sockets, "(subpath \"/h/.claude\") (regex #\"^/h/\\.claude\\.[^/]*$\")") != null);
+    try testing.expect(
+        std.mem.find(u8, sockets, "(deny network-outbound (literal \"/w/agent.sock\"))") != null,
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        sockets,
+        "(subpath \"/h/.claude\") (regex #\"^/h/\\.claude\\.[^/]*$\")",
+    ) != null);
 }
 
 test "sandbox seatbelt: quoting and the wrapped argv" {

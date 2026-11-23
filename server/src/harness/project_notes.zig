@@ -42,7 +42,11 @@ pub fn load(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]co
 
 /// The `focus` path prefixes of `<root>/.ymir/notes.json`, in `arena`: files that every task
 /// of the project may read (a guide, a shared header). An entry that is not a string is skipped.
-pub fn load_focus(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]const []const u8 {
+pub fn load_focus(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+) Allocator.Error![]const []const u8 {
     const object = try read_object(arena, io, root) orelse return &.{};
     const list = object.get("focus") orelse return &.{};
     if (list != .array) return &.{};
@@ -57,11 +61,21 @@ pub fn load_focus(arena: Allocator, io: std.Io, root: []const u8) Allocator.Erro
 fn read_object(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error!?std.json.ObjectMap {
     if (root.len == 0) return null;
     const path = try std.fs.path.join(arena, &.{ root, FILE });
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(BYTES_MAX)) catch |err| switch (err) {
+    const data = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(BYTES_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        data,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -105,7 +119,8 @@ fn match_hints(
             const command = bash_command orelse continue;
             if (std.mem.find(u8, command, h.command) == null) continue;
         } else if (!failed) continue;
-        if (std.mem.find(u8, text, h.match) == null or std.mem.find(u8, text, h.hint) != null) continue;
+        if (std.mem.find(u8, text, h.match) == null or std.mem.find(u8, text, h.hint) != null)
+            continue;
         if (out.items.len > 0) try out.append(arena, '\n');
         try out.print(arena, "hint: {s}", .{h.hint});
     }
@@ -114,7 +129,15 @@ fn match_hints(
 
 /// The project's hint lines for call `name` (`args_json`) and its result: none for a call that
 /// worked, unless it is a bash call (its command may match).
-pub fn hint(arena: Allocator, io: std.Io, root: []const u8, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) Allocator.Error![]const u8 {
+pub fn hint(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    text: []const u8,
+    failed: bool,
+) Allocator.Error![]const u8 {
     const bash_command: ?[]const u8 = if (catalog.kind_of(name) == .bash)
         try command_of(arena, args_json)
     else
@@ -145,12 +168,25 @@ pub const Source = struct {
 
     fn project(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
         const source: *Source = @ptrCast(@alignCast(context));
-        return hint(arena, source.io, source.root, call.name, call.args_json, call.text, call.is_error);
+        return hint(
+            arena,
+            source.io,
+            source.root,
+            call.name,
+            call.args_json,
+            call.text,
+            call.is_error,
+        );
     }
 };
 
 fn command_of(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return "",
     };
@@ -203,7 +239,10 @@ test "project notes: the focus prefixes of .ymir/notes.json; an entry that is no
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     try testing.expectEqual(@as(usize, 0), (try load_focus(arena, testing.io, root)).len);
     try tmp.dir.createDirPath(testing.io, ".ymir");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE, .data = "{\"focus\":[\"docs/guide.md\",3,\"\",\"src/common/\"]}" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = FILE, .data = "{\"focus\":[\"docs/guide.md\",3,\"\",\"src/common/\"]}" },
+    );
     const focus = try load_focus(arena, testing.io, root);
     try testing.expectEqual(@as(usize, 2), focus.len);
     try testing.expectEqualStrings("docs/guide.md", focus[0]);
@@ -220,17 +259,45 @@ test "project notes: hints_for joins the lines of the hints that apply" {
         .{ .command = "./test.sh", .hint = "use tests{}" },
     };
     // A match hint needs a failed call whose text holds the match, of its tool.
-    try testing.expectEqualStrings("hint: run the migration first", try hints_for(arena, &hints, "db", "error: no such table: run", true, ""));
-    try testing.expectEqualStrings("", try hints_for(arena, &hints, "db", "error: no such table: run", false, ""));
-    try testing.expectEqualStrings("", try hints_for(arena, &hints, "bash", "error: no such table: run", true, ""));
+    try testing.expectEqualStrings(
+        "hint: run the migration first",
+        try hints_for(arena, &hints, "db", "error: no such table: run", true, ""),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try hints_for(arena, &hints, "db", "error: no such table: run", false, ""),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try hints_for(arena, &hints, "bash", "error: no such table: run", true, ""),
+    );
     // A hint without a tool applies to any call; two lines join with "\n".
-    try testing.expectEqualStrings("hint: run the migration first\nhint: zig build check does not link", try hints_for(arena, &hints, "db", "no such table; linker", true, ""));
+    try testing.expectEqualStrings(
+        "hint: run the migration first\nhint: zig build check does not link",
+        try hints_for(arena, &hints, "db", "no such table; linker", true, ""),
+    );
     // A command hint: a bash call whose command holds it, failed or not.
-    try testing.expectEqualStrings("hint: use tests{}", try hints_for(arena, &hints, "bash", "ok", false, "cd x && ./test.sh -v"));
+    try testing.expectEqualStrings(
+        "hint: use tests{}",
+        try hints_for(arena, &hints, "bash", "ok", false, "cd x && ./test.sh -v"),
+    );
     try testing.expectEqualStrings("", try hints_for(arena, &hints, "bash", "ok", false, "make"));
-    try testing.expectEqualStrings("", try hints_for(arena, &hints, "codemode", "ok", false, "./test.sh"));
+    try testing.expectEqualStrings(
+        "",
+        try hints_for(arena, &hints, "codemode", "ok", false, "./test.sh"),
+    );
     // A hint the text holds already is not repeated.
-    try testing.expectEqualStrings("", try hints_for(arena, &hints, "codemode", "linker\nhint: zig build check does not link", true, ""));
+    try testing.expectEqualStrings(
+        "",
+        try hints_for(
+            arena,
+            &hints,
+            "codemode",
+            "linker\nhint: zig build check does not link",
+            true,
+            "",
+        ),
+    );
 }
 
 test "project notes: hint reads the bash command; a call that worked gets no match hint" {
@@ -244,9 +311,18 @@ test "project notes: hint reads the bash command; a call that worked gets no mat
     try tmp.dir.writeFile(testing.io, .{ .sub_path = FILE, .data =
         \\{"hints":[{"command":"./test.sh","hint":"use tests{}"},{"match":"boom","hint":"read the log"}]}
     });
-    try testing.expectEqualStrings("hint: use tests{}", try hint(arena, testing.io, root, "bash", "{\"command\":\"./test.sh\"}", "ok", false));
-    try testing.expectEqualStrings("", try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", false));
-    try testing.expectEqualStrings("hint: read the log", try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", true));
+    try testing.expectEqualStrings(
+        "hint: use tests{}",
+        try hint(arena, testing.io, root, "bash", "{\"command\":\"./test.sh\"}", "ok", false),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", false),
+    );
+    try testing.expectEqualStrings(
+        "hint: read the log",
+        try hint(arena, testing.io, root, "read", "{\"path\":\"a\"}", "boom", true),
+    );
 }
 
 test "project notes: the Source gives the project slot of the agent's notes, the other slots none" {
@@ -262,8 +338,16 @@ test "project notes: the Source gives the project slot of the agent's notes, the
     });
     var source: Source = .{ .io = testing.io, .root = root };
     const sources = source.sources();
-    const call: notes.Call = .{ .name = "bash", .args_json = "{\"command\":\"ls -l\"}", .text = "a.txt", .is_error = false };
-    try testing.expectEqualStrings("hint: list with tools.ls{}", try sources.vtable.project(sources.context, arena, call));
+    const call: notes.Call = .{
+        .name = "bash",
+        .args_json = "{\"command\":\"ls -l\"}",
+        .text = "a.txt",
+        .is_error = false,
+    };
+    try testing.expectEqualStrings(
+        "hint: list with tools.ls{}",
+        try sources.vtable.project(sources.context, arena, call),
+    );
     try testing.expectEqualStrings("", try sources.vtable.nav(sources.context, arena, call));
     try testing.expectEqualStrings("", try sources.vtable.lesson(sources.context, arena, call));
     try testing.expectEqualStrings("", try sources.vtable.status(sources.context, arena));

@@ -41,20 +41,39 @@ pub const Sources = struct {
 
     pub const VTable = struct {
         /// The navigation line of a read or bash result.
-        nav: *const fn (context: *anyopaque, arena: Allocator, call: Call) Allocator.Error![]const u8,
+        nav: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            call: Call,
+        ) Allocator.Error![]const u8,
         /// The lesson line of a failure that a lesson matches.
-        lesson: *const fn (context: *anyopaque, arena: Allocator, call: Call) Allocator.Error![]const u8,
+        lesson: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            call: Call,
+        ) Allocator.Error![]const u8,
         /// The project's own hints (`.ymir/notes.json`).
-        project: *const fn (context: *anyopaque, arena: Allocator, call: Call) Allocator.Error![]const u8,
+        project: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            call: Call,
+        ) Allocator.Error![]const u8,
         /// The workers of this agent that are queued, run or sleep.
         live_children: *const fn (context: *anyopaque) u32,
         /// The status lines of the workers that changed since the last push.
         status: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8,
         /// The focus note of the batch.
-        focus: *const fn (context: *anyopaque, arena: Allocator, calls: []const Call) Allocator.Error![]const u8,
+        focus: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            calls: []const Call,
+        ) Allocator.Error![]const u8,
     };
 
-    pub const none: Sources = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .vtable = &none_vtable };
+    pub const none: Sources = .{
+        .context = @ptrCast(@constCast(&NONE_STATE)),
+        .vtable = &none_vtable,
+    };
 };
 
 const NONE_STATE: u8 = 0;
@@ -130,7 +149,8 @@ pub fn check_args(arena: Allocator, text: []const u8) Allocator.Error!Args {
             try names.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, name, .{}));
         }
     }
-    const note = try arena.print("note: the arguments gave the key {s} more than once with different values; the last non-empty value was used.", .{names.items});
+    const note = try arena.print("note: the arguments gave the key {s} more than once with " ++
+        "different values; the last non-empty value was used.", .{names.items});
     return .{ .json = json, .note = note };
 }
 
@@ -142,7 +162,11 @@ const Frame = struct {
 
 /// The value of `text` with each key given twice kept once; `dups` gets the keys whose values
 /// differ. Null: not one JSON value, or nested deeper than ARGS_DEPTH_MAX.
-fn keep_last(arena: Allocator, text: []const u8, dups: *std.ArrayList([]const u8)) Allocator.Error!?std.json.Value {
+fn keep_last(
+    arena: Allocator,
+    text: []const u8,
+    dups: *std.ArrayList([]const u8),
+) Allocator.Error!?std.json.Value {
     var scanner: std.json.Scanner = .initCompleteInput(arena, text);
     var stack: std.ArrayList(Frame) = .empty;
     // Each token takes at least one byte.
@@ -154,7 +178,10 @@ fn keep_last(arena: Allocator, text: []const u8, dups: *std.ArrayList([]const u8
         var value: std.json.Value = switch (token) {
             .object_begin, .array_begin => {
                 if (stack.items.len == ARGS_DEPTH_MAX) return null;
-                const empty: std.json.Value = if (token == .object_begin) .{ .object = .empty } else .{ .array = .init(arena) };
+                const empty: std.json.Value = if (token == .object_begin)
+                    .{ .object = .empty }
+                else
+                    .{ .array = .init(arena) };
                 try stack.append(arena, .{ .value = empty });
                 assert(stack.items.len <= ARGS_DEPTH_MAX);
                 continue;
@@ -229,17 +256,39 @@ pub const Pattern = enum {
 };
 
 pub const PATTERN_TEXT = std.EnumArray(Pattern, []const u8).init(.{
-    .edit_check = "hint: next time in one codemode script: tools.edit{...}; local ok,o=check{paths={p}}",
-    .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok and tools.bash{command=\"<test>\"} or o)",
-    .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in one codemode script; main delegates and stays available",
-    .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; tools.edit{path=p,...}; check{paths={p}}",
-    .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) reads each grep hit with context",
-    .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; then the next step's first call",
-    .read_chain = "hint: one read-only call per request costs a round trip each; batch the next reads in one codemode script",
+    .edit_check = "hint: next time in one codemode script: tools.edit{...}; " ++
+        "local ok,o=check{paths={p}}",
+    .check_test = "hint: next time in one codemode script: local ok,o=check{paths={p}}; text(ok " ++
+        "and tools.bash{command=\"<test>\"} or o)",
+    .send_wait = "hint: only when blocked or asked to wait: send then wait_workers in one " ++
+        "codemode script; main delegates and stays available",
+    .claim_edit = "hint: next time in one codemode script: claim{paths={p}}; " ++
+        "tools.edit{path=p,...}; check{paths={p}}",
+    .grep_read = "hint: next time in one codemode script: text(around{path=p,pattern=...}) " ++
+        "reads each grep hit with context",
+    .step_next = "hint: next time in one codemode script: local s=step_done{step=n}; " ++
+        "then the next step's first call",
+    .read_chain = "hint: one read-only call per request costs a round trip each; batch the next " ++
+        "reads in one codemode script",
 });
 
 /// The direct tools a chain pattern names.
-const Direct = enum { edit, write, check, grep, read, bash, find, ls, lsp, msg, wait, worker, claim, plan };
+const Direct = enum {
+    edit,
+    write,
+    check,
+    grep,
+    read,
+    bash,
+    find,
+    ls,
+    lsp,
+    msg,
+    wait,
+    worker,
+    claim,
+    plan,
+};
 const ChainAction = enum { wait, send, claim, step, other };
 const CHAIN_ACTIONS = std.StaticStringMap(ChainAction).initComptime(.{
     .{ "wait", .wait },
@@ -261,13 +310,23 @@ pub const Chain = struct {
 
     /// The hint for a request that made only `call` (once per pattern); `calls`: the
     /// request's number of calls. Then `call` is the previous call. "" when none.
-    pub fn next(chain: *Chain, arena: Allocator, call: Call, calls: usize) Allocator.Error![]const u8 {
+    pub fn next(
+        chain: *Chain,
+        arena: Allocator,
+        call: Call,
+        calls: usize,
+    ) Allocator.Error![]const u8 {
         const name = std.meta.stringToEnum(Direct, call.name);
         if (calls != 1 or call.is_error or name == null) {
             chain.clear();
             return "";
         }
-        const args: ?std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{}) catch |err| switch (err) {
+        const args: ?std.json.Value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            call.args_json,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
@@ -320,12 +379,14 @@ pub const Chain = struct {
         if (prev == .claim and (name == .edit or name == .write)) {
             const path = string_of(args, "path");
             var claimed = std.mem.splitScalar(u8, key, '\n');
-            while (claimed.next()) |item| if (path.len > 0 and same_path(path, item)) return .claim_edit;
+            while (claimed.next()) |item|
+                if (path.len > 0 and same_path(path, item)) return .claim_edit;
             return null;
         }
         if (prev == .grep and name == .read) {
             const path = string_of(args, "path");
-            if (path.len > 0 and std.mem.find(u8, chain.seen[0..chain.seen_len], path) != null) return .grep_read;
+            if (path.len > 0 and std.mem.find(u8, chain.seen[0..chain.seen_len], path) != null)
+                return .grep_read;
             return null;
         }
         if (prev == .plan) return .step_next;
@@ -402,7 +463,11 @@ fn string_of(args: ?std.json.Value, field: []const u8) []const u8 {
     return if (got == .string) got.string else "";
 }
 
-fn strings_of(arena: Allocator, args: ?std.json.Value, field: []const u8) Allocator.Error![]const []const u8 {
+fn strings_of(
+    arena: Allocator,
+    args: ?std.json.Value,
+    field: []const u8,
+) Allocator.Error![]const []const u8 {
     const value = args orelse return &.{};
     if (value != .object) return &.{};
     const got = value.object.get(field) orelse return &.{};
@@ -434,7 +499,11 @@ fn slash_in(text: []const u8, part: []const u8) bool {
 
 /// `text` ends with "/" followed by `part`.
 fn slash_end(text: []const u8, part: []const u8) bool {
-    return text.len > part.len and std.mem.endsWith(u8, text, part) and text[text.len - part.len - 1] == '/';
+    return text.len > part.len and std.mem.endsWith(
+        u8,
+        text,
+        part,
+    ) and text[text.len - part.len - 1] == '/';
 }
 
 // The sleep hint.
@@ -468,7 +537,12 @@ fn sleeps(segment: []const u8) bool {
 
 /// The `command` of a bash call's arguments; "" when they hold none.
 pub fn command_of(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
-    const args: ?std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+    const args: ?std.json.Value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        args_json,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
@@ -478,7 +552,9 @@ pub fn command_of(arena: Allocator, args_json: []const u8) Allocator.Error![]con
 /// The hint a bash sleep gets while `live` workers of this agent run; "" when none run.
 pub fn sleep_hint(arena: Allocator, command: []const u8, live: u32) Allocator.Error![]const u8 {
     if (live == 0 or !is_sleep_poll(command)) return "";
-    return arena.print("hint: {d} of your workers run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.", .{live});
+    return arena.print("hint: {d} of your workers run. Their ends and messages come as mail and " ++
+        "their changes as [ymir status] lines in tool results: do other work, or end your " ++
+        "turn, instead of sleep polls.", .{live});
 }
 
 // Tests.
@@ -491,7 +567,8 @@ test "notes: a key given twice keeps its last non-empty value, and the note name
     const arena = arena_state.allocator();
     const twice = try check_args(arena, "{\"a\":\"x\",\"b\":1,\"a\":\"y\",\"a\":\"z\"}");
     try testing.expectEqualStrings("{\"a\":\"z\",\"b\":1}", twice.json);
-    try testing.expectEqualStrings("note: the arguments gave the key \"a\" more than once with different values; the last non-empty value was used.", twice.note);
+    try testing.expectEqualStrings("note: the arguments gave the key \"a\" more than once with " ++
+        "different values; the last non-empty value was used.", twice.note);
     // An empty last value keeps the earlier one.
     const empty = try check_args(arena, "{\"path\":\"a.txt\",\"path\":\"\"}");
     try testing.expectEqualStrings("{\"path\":\"a.txt\"}", empty.json);
@@ -499,7 +576,8 @@ test "notes: a key given twice keeps its last non-empty value, and the note name
     // The same value twice: no note; a nested key counts too.
     const same = try check_args(arena, "{\"a\":1,\"a\":1,\"o\":{\"k\":[1],\"k\":[2]}}");
     try testing.expectEqualStrings("{\"a\":1,\"o\":{\"k\":[2]}}", same.json);
-    try testing.expectEqualStrings("note: the arguments gave the key \"k\" more than once with different values; the last non-empty value was used.", same.note);
+    try testing.expectEqualStrings("note: the arguments gave the key \"k\" more than once with " ++
+        "different values; the last non-empty value was used.", same.note);
     // Valid arguments and text that is not JSON go on as they came.
     try testing.expectEqualStrings("{\"a\":1}", (try check_args(arena, "{\"a\":1}")).json);
     try testing.expectEqualStrings("{\"a\":", (try check_args(arena, "{\"a\":")).json);
@@ -511,27 +589,62 @@ test "notes: a chain of two direct calls gets its hint once; a batch or an error
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var chain: Chain = .{};
-    const edit: Call = .{ .name = "edit", .args_json = "{\"path\":\"/r/src/a.zig\"}", .text = "ok", .is_error = false };
-    const check: Call = .{ .name = "check", .args_json = "{\"paths\":[\"src/a.zig\"]}", .text = "ok", .is_error = false };
+    const edit: Call = .{
+        .name = "edit",
+        .args_json = "{\"path\":\"/r/src/a.zig\"}",
+        .text = "ok",
+        .is_error = false,
+    };
+    const check: Call = .{
+        .name = "check",
+        .args_json = "{\"paths\":[\"src/a.zig\"]}",
+        .text = "ok",
+        .is_error = false,
+    };
     try testing.expectEqualStrings("", try chain.next(arena, edit, 1));
     try testing.expectEqualStrings(PATTERN_TEXT.get(.edit_check), try chain.next(arena, check, 1));
-    const bash: Call = .{ .name = "bash", .args_json = "{\"command\":\"zig build test\"}", .text = "ok", .is_error = false };
+    const bash: Call = .{
+        .name = "bash",
+        .args_json = "{\"command\":\"zig build test\"}",
+        .text = "ok",
+        .is_error = false,
+    };
     try testing.expectEqualStrings(PATTERN_TEXT.get(.check_test), try chain.next(arena, bash, 1));
     // Once per pattern.
     _ = try chain.next(arena, edit, 1);
     try testing.expectEqualStrings("", try chain.next(arena, check, 1));
     // A batch of two clears the previous call.
-    const read: Call = .{ .name = "read", .args_json = "{\"path\":\"a.zig\"}", .text = "x", .is_error = false };
+    const read: Call = .{
+        .name = "read",
+        .args_json = "{\"path\":\"a.zig\"}",
+        .text = "x",
+        .is_error = false,
+    };
     _ = try chain.next(arena, read, 2);
     try testing.expectEqualStrings("", try chain.next(arena, read, 1));
     try testing.expectEqualStrings(PATTERN_TEXT.get(.read_chain), try chain.next(arena, read, 1));
     // A grep, then a read of a path it found.
-    const grep: Call = .{ .name = "grep", .args_json = "{\"pattern\":\"x\"}", .text = "src/b.zig:3: x", .is_error = false };
+    const grep: Call = .{
+        .name = "grep",
+        .args_json = "{\"pattern\":\"x\"}",
+        .text = "src/b.zig:3: x",
+        .is_error = false,
+    };
     try testing.expectEqualStrings("", try chain.next(arena, grep, 1));
-    const read_b: Call = .{ .name = "read", .args_json = "{\"path\":\"src/b.zig\"}", .text = "x", .is_error = false };
+    const read_b: Call = .{
+        .name = "read",
+        .args_json = "{\"path\":\"src/b.zig\"}",
+        .text = "x",
+        .is_error = false,
+    };
     try testing.expectEqualStrings(PATTERN_TEXT.get(.grep_read), try chain.next(arena, read_b, 1));
     // A codemode call never chains.
-    const codemode: Call = .{ .name = "codemode", .args_json = "{}", .text = "x", .is_error = false };
+    const codemode: Call = .{
+        .name = "codemode",
+        .args_json = "{}",
+        .text = "x",
+        .is_error = false,
+    };
     try testing.expectEqualStrings("", try chain.next(arena, codemode, 1));
     try testing.expectEqual(null, chain.prev);
 }
@@ -546,7 +659,9 @@ test "notes: a bash sleep of 5 s or more while workers run gets the sleep hint" 
     try testing.expect(!is_sleep_poll("sleep 4.5"));
     try testing.expect(!is_sleep_poll("sleep"));
     try testing.expect(!is_sleep_poll("echo sleep 10"));
-    try testing.expectEqualStrings("hint: 2 of your workers run. Their ends and messages come as mail and their changes as [ymir status] lines in tool results: do other work, or end your turn, instead of sleep polls.", try sleep_hint(arena, "sleep 10", 2));
+    try testing.expectEqualStrings("hint: 2 of your workers run. Their ends and messages come " ++
+        "as mail and their changes as [ymir status] lines in tool results: do other work, or " ++
+        "end your turn, instead of sleep polls.", try sleep_hint(arena, "sleep 10", 2));
     try testing.expectEqualStrings("", try sleep_hint(arena, "sleep 10", 0));
     try testing.expectEqualStrings("", try sleep_hint(arena, "sleep 1", 2));
 }
@@ -554,6 +669,9 @@ test "notes: a bash sleep of 5 s or more while workers run gets the sleep hint" 
 test "notes: join skips empty parts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expectEqualStrings("a\nb", try join(arena_state.allocator(), &.{ "", "a", "", "b", "" }));
+    try testing.expectEqualStrings(
+        "a\nb",
+        try join(arena_state.allocator(), &.{ "", "a", "", "b", "" }),
+    );
     try testing.expectEqualStrings("", try join(arena_state.allocator(), &.{ "", "" }));
 }

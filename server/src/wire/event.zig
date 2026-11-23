@@ -100,7 +100,12 @@ test "event: envelopes" {
         \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"bad JSON","data":{"kind":"parse"}}}
     , out.written());
     out.clearRetainingCapacity();
-    try write_request(&out.writer, 7, "request/approval", protocol.SessionParams{ .session = "s_1" });
+    try write_request(
+        &out.writer,
+        7,
+        "request/approval",
+        protocol.SessionParams{ .session = "s_1" },
+    );
     try testing.expectEqualStrings(
         \\{"jsonrpc":"2.0","id":7,"method":"request/approval","params":{"session":"s_1"}}
     , out.written());

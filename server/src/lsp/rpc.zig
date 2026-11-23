@@ -36,7 +36,11 @@ pub const Inbox = struct {
     }
 
     /// Adds bytes a server wrote; error.TooLarge past INBOX_BYTES_MAX.
-    pub fn push(inbox: *Inbox, gpa: Allocator, bytes: []const u8) (Allocator.Error || FrameError)!void {
+    pub fn push(
+        inbox: *Inbox,
+        gpa: Allocator,
+        bytes: []const u8,
+    ) (Allocator.Error || FrameError)!void {
         if (inbox.data.items.len + bytes.len > INBOX_BYTES_MAX) return error.TooLarge;
         try inbox.data.appendSlice(gpa, bytes);
     }
@@ -90,7 +94,10 @@ test "lsp rpc: a frame round-trips, split and joined messages, and bad headers" 
     try inbox.push(testing.allocator, one[10..]);
     try testing.expectEqualStrings("{\"id\":1}", (try inbox.next(arena)).?);
     // Two messages in one read, with another header field and a lower-case name.
-    try inbox.push(testing.allocator, "content-length: 2\r\nContent-Type: x\r\n\r\n[]Content-Length: 4\r\n\r\nnull");
+    try inbox.push(
+        testing.allocator,
+        "content-length: 2\r\nContent-Type: x\r\n\r\n[]Content-Length: 4\r\n\r\nnull",
+    );
     try testing.expectEqualStrings("[]", (try inbox.next(arena)).?);
     try testing.expectEqualStrings("null", (try inbox.next(arena)).?);
     try testing.expectEqual(@as(usize, 0), inbox.data.items.len);

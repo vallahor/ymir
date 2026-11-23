@@ -81,7 +81,17 @@ const REF_PARTS = 5;
 /// `undo_after`) and the refs of the turn it undid (`turn_before`, `turn_after`,
 /// `turn_files`), which a redo makes a turn again. A checkpoint's group: the state a rewind
 /// with files goes back to (`cp`, the ref name the store's format uses).
-pub const Kind = enum { before, after, files, undo_before, undo_after, turn_before, turn_after, turn_files, cp };
+pub const Kind = enum {
+    before,
+    after,
+    files,
+    undo_before,
+    undo_after,
+    turn_before,
+    turn_after,
+    turn_files,
+    cp,
+};
 
 pub const Error = error{
     OutOfMemory,
@@ -164,7 +174,11 @@ fn inherited_of(gpa: Allocator, parent: *const Environ.Map) error{OutOfMemory}![
 }
 
 fn git_inherits(name: []const u8) bool {
-    return name.len > 0 and !std.mem.startsWith(u8, name, "GIT_") and !std.mem.eql(u8, name, "LC_ALL");
+    return name.len > 0 and !std.mem.startsWith(
+        u8,
+        name,
+        "GIT_",
+    ) and !std.mem.eql(u8, name, "LC_ALL");
 }
 
 pub fn init(
@@ -951,7 +965,11 @@ const testing = std.testing;
 
 /// Skips the test when git does not run here.
 fn need_git() !void {
-    const result = std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
+    const result = std.process.run(
+        testing.allocator,
+        testing.io,
+        .{ .argv = &.{ "git", "--version" } },
+    ) catch return error.SkipZigTest;
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     if (!result.term.success()) return error.SkipZigTest;
@@ -970,7 +988,11 @@ const Fixture = struct {
         errdefer fixture.tmp.cleanup();
         fixture.arena_state = .init(testing.allocator);
         errdefer fixture.arena_state.deinit();
-        fixture.root = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", fixture.arena_state.allocator());
+        fixture.root = try fixture.tmp.dir.realPathFileAlloc(
+            testing.io,
+            ".",
+            fixture.arena_state.allocator(),
+        );
         fixture.env = try testing.environ.createMap(testing.allocator);
     }
 
@@ -989,7 +1011,8 @@ const Fixture = struct {
     }
 
     fn put(fixture: *Fixture, path: []const u8, data: []const u8) !void {
-        if (std.fs.path.dirname(path)) |parent| try fixture.tmp.dir.createDirPath(testing.io, parent);
+        if (std.fs.path.dirname(path)) |parent|
+            try fixture.tmp.dir.createDirPath(testing.io, parent);
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 
@@ -1005,10 +1028,25 @@ const Fixture = struct {
     /// The user's git in the work tree; reads take no optional lock, so they write no index.
     fn user_git(fixture: *Fixture, args: []const []const u8) ![]const u8 {
         var argv: [16][]const u8 = undefined;
-        const head = [_][]const u8{ "git", "--no-optional-locks", "-C", fixture.root, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false" };
+        const head = [_][]const u8{
+            "git",
+            "--no-optional-locks",
+            "-C",
+            fixture.root,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+        };
         @memcpy(argv[0..head.len], &head);
         @memcpy(argv[head.len..][0..args.len], args);
-        const result = try std.process.run(fixture.arena(), testing.io, .{ .argv = argv[0 .. head.len + args.len] });
+        const result = try std.process.run(
+            fixture.arena(),
+            testing.io,
+            .{ .argv = argv[0 .. head.len + args.len] },
+        );
         if (!result.term.success()) return error.GitFailed;
         return result.stdout;
     }
@@ -1131,7 +1169,10 @@ test "snapshot store: over the file or byte limit a take is refused with the rea
     var by_files = try f.store("s_1", .{ .files_max = 2 });
     defer by_files.deinit();
     try testing.expectError(error.TooMuch, by_files.take(f.arena()));
-    try testing.expectEqualStrings("too much to snapshot (over 2 files or 256 MiB): a home folder, not a project", by_files.why());
+    try testing.expectEqualStrings(
+        "too much to snapshot (over 2 files or 256 MiB): a home folder, not a project",
+        by_files.why(),
+    );
     var by_bytes = try f.store("s_2", .{ .bytes_max = 8 });
     defer by_bytes.deinit();
     try testing.expectError(error.TooMuch, by_bytes.take(f.arena()));
@@ -1197,7 +1238,10 @@ test "snapshot store: prune drops old groups, then the oldest over the byte boun
     try store.pin(f.arena(), now - 1, .before, tree);
     try testing.expect(f.exists(".ymir/local/snapshots/index-s_1"));
     const no_stop: std.atomic.Value(bool) = .init(false);
-    try testing.expectEqual(1, try store.prune(f.arena(), now, KEEP_AGE_NS, KEEP_BYTES_MAX, &no_stop));
+    try testing.expectEqual(
+        1,
+        try store.prune(f.arena(), now, KEEP_AGE_NS, KEEP_BYTES_MAX, &no_stop),
+    );
     const left = try store.list(f.arena(), .all);
     try testing.expectEqual(1, left.len);
     try testing.expectEqual(now - 1, left[0].group_ns);

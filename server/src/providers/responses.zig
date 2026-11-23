@@ -26,7 +26,12 @@ pub fn model_on_wire(model: []const u8) bool {
 
 pub const BuildError = Writer.Error || std.mem.Allocator.Error;
 
-pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Request, descriptor: *const Descriptor) BuildError!void {
+pub fn build_body(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+) BuildError!void {
     try w.writeAll("{\"model\":");
     try codec.write_string(w, request.model);
     try w.writeAll(",\"stream\":true,\"store\":false,\"instructions\":\"");
@@ -54,14 +59,16 @@ pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
         try w.writeAll(tool.schema);
         try w.writeAll(",\"strict\":false}");
     }
-    try w.writeAll("],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
+    try w.writeAll("],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true,\"include\":[\"reaso" ++
+        "ning.encrypted_content\"]");
     if (request.cache_key.len > 0 and !descriptor.quirks.no_cache_key) {
         // One session's turns reach one cache.
         try w.writeAll(",\"prompt_cache_key\":");
         try codec.write_string(w, request.cache_key);
     }
     if (!descriptor.quirks.no_max_output) {
-        if (request.max_output) |max_output| try w.print(",\"max_output_tokens\":{d}", .{max_output});
+        if (request.max_output) |max_output|
+            try w.print(",\"max_output_tokens\":{d}", .{max_output});
     }
     if (request.thinking == .adaptive) {
         if (request.effort) |effort| {
@@ -91,10 +98,19 @@ fn reasoning_item(scratch: std.mem.Allocator, signature: []const u8) std.mem.All
         else => return false,
     };
     defer doc.deinit(scratch);
-    return std.meta.stringToEnum(ItemKind, stream.string(&doc, stream.get(&doc, .root, "type"))) == .reasoning;
+    return std.meta.stringToEnum(
+        ItemKind,
+        stream.string(&doc, stream.get(&doc, .root, "type")),
+    ) == .reasoning;
 }
 
-fn write_item(w: *Writer, scratch: std.mem.Allocator, role: types.Role, block: types.Block, count: *u32) BuildError!void {
+fn write_item(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    role: types.Role,
+    block: types.Block,
+    count: *u32,
+) BuildError!void {
     switch (block) {
         .thinking => |thinking| {
             // The encrypted reasoning item goes back byte for byte as it came: a re-encode
@@ -118,15 +134,21 @@ fn write_item(w: *Writer, scratch: std.mem.Allocator, role: types.Role, block: t
         .text => |text| {
             try separator(w, count);
             if (role == .assistant) {
-                try w.writeAll("{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
-            } else try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":");
+                try w.writeAll(
+                    "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
+                );
+            } else try w.writeAll(
+                "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":",
+            );
             try codec.write_string(w, text);
             try w.writeAll("}]}");
         },
         .image => |image| {
             if (role != .user) return;
             try separator(w, count);
-            try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":");
+            try w.writeAll(
+                "{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":",
+            );
             try write_data_url(w, image);
             try w.writeAll("}]}");
         },
@@ -209,13 +231,18 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
     const doc = (try state.parse(frame)) orelse return;
     const root: Document.Index = .root;
     if (doc.tag(root) != .object) return;
-    const kind = std.meta.stringToEnum(EventKind, stream.string(&doc, stream.get(&doc, root, "type"))) orelse return;
+    const kind = std.meta.stringToEnum(
+        EventKind,
+        stream.string(&doc, stream.get(&doc, root, "type")),
+    ) orelse return;
     switch (kind) {
         .@"response.output_text.delta" => {
             try state.emit(.{ .text_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
         },
         .@"response.reasoning_text.delta" => {
-            try state.emit(.{ .thinking_delta = stream.string(&doc, stream.get(&doc, root, "delta")) });
+            try state.emit(
+                .{ .thinking_delta = stream.string(&doc, stream.get(&doc, root, "delta")) },
+            );
         },
         .@"response.reasoning_summary_text.delta" => {
             const delta = stream.string(&doc, stream.get(&doc, root, "delta"));
@@ -223,7 +250,8 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             const output = stream.integer(&doc, stream.get(&doc, root, "output_index")) orelse 0;
             const summary = stream.integer(&doc, stream.get(&doc, root, "summary_index")) orelse 0;
             // Summary parts join with one blank line.
-            const boundary = state.summary_pending or output != state.summary_output or summary != state.summary_index;
+            const boundary = state.summary_pending or output != state.summary_output or
+                summary != state.summary_index;
             if (state.has_summary and boundary) try state.emit(.{ .thinking_delta = "\n\n" });
             try state.emit(.{ .thinking_delta = delta });
             state.has_summary = true;
@@ -234,7 +262,10 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
         .@"response.reasoning_summary_part.added" => state.summary_pending = true,
         .@"response.output_item.added" => {
             const item = stream.get(&doc, root, "item");
-            const item_kind = std.meta.stringToEnum(ItemKind, stream.string(&doc, stream.get(&doc, item, "type"))) orelse return;
+            const item_kind = std.meta.stringToEnum(
+                ItemKind,
+                stream.string(&doc, stream.get(&doc, item, "type")),
+            ) orelse return;
             switch (item_kind) {
                 .reasoning => {
                     state.summary_pending = true;
@@ -244,20 +275,33 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             }
         },
         .@"response.function_call_arguments.delta" => {
-            const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
+            const index = stream.small_index(
+                &doc,
+                stream.get(&doc, root, "output_index"),
+            ) orelse return;
             try state.tool_args(index, stream.string(&doc, stream.get(&doc, root, "delta")));
         },
         .@"response.function_call_arguments.done" => {
-            const index = stream.small_index(&doc, stream.get(&doc, root, "output_index")) orelse return;
+            const index = stream.small_index(
+                &doc,
+                stream.get(&doc, root, "output_index"),
+            ) orelse return;
             const arguments = stream.get(&doc, root, "arguments");
-            if (stream.is_string(&doc, arguments)) try state.tool_end(index, stream.string(&doc, arguments));
+            if (stream.is_string(&doc, arguments))
+                try state.tool_end(index, stream.string(&doc, arguments));
         },
         .@"response.output_item.done" => {
             const item = stream.get(&doc, root, "item");
-            const item_kind = std.meta.stringToEnum(ItemKind, stream.string(&doc, stream.get(&doc, item, "type"))) orelse return;
+            const item_kind = std.meta.stringToEnum(
+                ItemKind,
+                stream.string(&doc, stream.get(&doc, item, "type")),
+            ) orelse return;
             switch (item_kind) {
                 .function_call => try tool_item(state, &doc, item, true),
-                .reasoning => if (stream.string(&doc, stream.get(&doc, item, "encrypted_content")).len > 0) {
+                .reasoning => if (stream.string(
+                    &doc,
+                    stream.get(&doc, item, "encrypted_content"),
+                ).len > 0) {
                     // The item as its bytes came: it goes back byte for byte.
                     var list: [32]members.Member = undefined;
                     const found = members.members(frame, &list) catch return;
@@ -270,8 +314,14 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
             const response = stream.get(&doc, root, "response");
             const status = stream.string(&doc, stream.get(&doc, response, "status"));
             if (std.meta.stringToEnum(enum { failed, cancelled }, status) != null) {
-                const message = stream.string(&doc, stream.get(&doc, stream.get(&doc, response, "error"), "message"));
-                return state.fail(.fatal, if (message.len > 0) message else "the response did not complete");
+                const message = stream.string(
+                    &doc,
+                    stream.get(&doc, stream.get(&doc, response, "error"), "message"),
+                );
+                return state.fail(.fatal, if (message.len > 0)
+                    message
+                else
+                    "the response did not complete");
             }
             state.usage = usage_of(&doc, stream.get(&doc, response, "usage"));
             try state.emit(.{ .usage = state.usage });
@@ -296,11 +346,19 @@ pub fn parse(state: *stream.State, frame: []const u8) stream.Error!void {
         },
         .@"response.failed", .@"error" => {
             var failure = stream.get(&doc, root, "error");
-            if (failure == null) failure = stream.get(&doc, stream.get(&doc, root, "response"), "error");
+            if (failure == null)
+                failure = stream.get(&doc, stream.get(&doc, root, "response"), "error");
             const message = stream.string(&doc, stream.get(&doc, failure, "message"));
             const code = stream.string(&doc, stream.get(&doc, failure, "code"));
-            const retryable = std.mem.find(u8, code, "rate_limit") != null or std.mem.find(u8, code, "server_error") != null;
-            try state.fail(if (retryable) .retryable else .fatal, if (message.len > 0) message else "the response failed");
+            const retryable = std.mem.find(
+                u8,
+                code,
+                "rate_limit",
+            ) != null or std.mem.find(u8, code, "server_error") != null;
+            try state.fail(if (retryable)
+                .retryable
+            else
+                .fatal, if (message.len > 0) message else "the response failed");
         },
     }
 }
@@ -319,7 +377,10 @@ fn tool_item(
     // The done item of a call that the stream already opened only ends it.
     if (final and state.has_tool(index)) {
         const arguments = stream.get(doc, item, "arguments");
-        return state.tool_end(index, if (stream.is_string(doc, arguments)) stream.string(doc, arguments) else null);
+        return state.tool_end(index, if (stream.is_string(doc, arguments))
+            stream.string(doc, arguments)
+        else
+            null);
     }
     try state.tool_start(index, id, name);
     const arguments = stream.get(doc, item, "arguments");

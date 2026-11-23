@@ -45,7 +45,12 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const untracked = try git(arena, io, cwd, &.{ "ls-files", "-o", "--exclude-standard", "-z" }) orelse return walk(arena, io, cwd);
+    const untracked = try git(
+        arena,
+        io,
+        cwd,
+        &.{ "ls-files", "-o", "--exclude-standard", "-z" },
+    ) orelse return walk(arena, io, cwd);
     var print: Print = .{ .git = true };
     if (from.git) {
         print.base = from.base;
@@ -59,7 +64,16 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
     }
     // Its commit is gone: the print differs from the earlier one.
     const differ = if (print.base_len > 0)
-        try git(arena, io, cwd, &.{ "diff", print.base_id(), "--name-only", "-z", "--relative", "--no-renames", "--no-ext-diff", "--no-textconv" }) orelse "\x00[base gone]"
+        try git(arena, io, cwd, &.{
+            "diff",
+            print.base_id(),
+            "--name-only",
+            "-z",
+            "--relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+        }) orelse "\x00[base gone]"
     else
         try git(arena, io, cwd, &.{ "ls-files", "-c", "-z" }) orelse "";
     var names: std.ArrayList([]const u8) = .empty;
@@ -81,7 +95,12 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
         if (std.Io.Dir.cwd().statFile(io, full, .{})) |stat| {
             if (stat.size > FILE_BYTES_MAX or stat.size > content_left) {
                 stamp = .{ @intCast(stat.size), @truncate(stat.mtime.nanoseconds) };
-            } else if (std.Io.Dir.cwd().readFileAlloc(io, full, gpa, .limited(FILE_BYTES_MAX + 1))) |data| {
+            } else if (std.Io.Dir.cwd().readFileAlloc(
+                io,
+                full,
+                gpa,
+                .limited(FILE_BYTES_MAX + 1),
+            )) |data| {
                 // One file's bytes at a time in memory.
                 defer gpa.free(data);
                 content_left -|= data.len;
@@ -107,7 +126,12 @@ pub fn changed(gpa: Allocator, io: Io, cwd: []const u8, before: Print) error{Out
     if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) return true;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
-    const ancestor = try git(arena_state.allocator(), io, cwd, &.{ "merge-base", "--is-ancestor", before.base_id(), now.base_id() }) != null;
+    const ancestor = try git(
+        arena_state.allocator(),
+        io,
+        cwd,
+        &.{ "merge-base", "--is-ancestor", before.base_id(), now.base_id() },
+    ) != null;
     return !ancestor or now.hash != before.hash;
 }
 
@@ -116,13 +140,20 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// The output of one git command in `cwd`; null when it fails, does not start or takes too long.
-fn git(arena: Allocator, io: Io, cwd: []const u8, args: []const []const u8) error{OutOfMemory}!?[]const u8 {
+fn git(
+    arena: Allocator,
+    io: Io,
+    cwd: []const u8,
+    args: []const []const u8,
+) error{OutOfMemory}!?[]const u8 {
     var argv: [GIT_ARGS_MAX][]const u8 = undefined;
     const head = [_][]const u8{ "git", "-C", cwd };
     assert(head.len + args.len <= GIT_ARGS_MAX);
     @memcpy(argv[0..head.len], &head);
     @memcpy(argv[head.len..][0..args.len], args);
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_TIMEOUT_MS), .clock = .awake } };
+    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
+        GIT_TIMEOUT_MS,
+    ), .clock = .awake } };
     const result = std.process.run(arena, io, .{
         .argv = argv[0 .. head.len + args.len],
         .stdout_limit = .limited(GIT_OUTPUT_MAX),
@@ -143,7 +174,11 @@ fn walk(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!Print {
     var seen: u32 = 0;
     var index: usize = 0;
     while (index < queue.items.len and seen < SCAN_ENTRIES_MAX) : (index += 1) {
-        var folder = std.Io.Dir.cwd().openDir(io, queue.items[index], .{ .iterate = true }) catch continue;
+        var folder = std.Io.Dir.cwd().openDir(
+            io,
+            queue.items[index],
+            .{ .iterate = true },
+        ) catch continue;
         defer folder.close(io);
         var entries = folder.iterate();
         while (seen < SCAN_ENTRIES_MAX) {
@@ -156,7 +191,10 @@ fn walk(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!Print {
                 continue;
             }
             const stat = folder.statFile(io, entry.name, .{}) catch continue;
-            const stamp = [2]i64{ @intCast(@min(stat.size, std.math.maxInt(i64))), @truncate(stat.mtime.nanoseconds) };
+            const stamp = [2]i64{ @intCast(@min(
+                stat.size,
+                std.math.maxInt(i64),
+            )), @truncate(stat.mtime.nanoseconds) };
             hash = XxHash3.hash(hash, full);
             hash = XxHash3.hash(hash, std.mem.asBytes(&stamp));
         }
@@ -170,7 +208,10 @@ fn run_git(io: Io, cwd: []const u8, args: []const []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena_state.allocator(), &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false" });
+    try argv.appendSlice(
+        arena_state.allocator(),
+        &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false" },
+    );
     try argv.appendSlice(arena_state.allocator(), args);
     if (try git(arena_state.allocator(), io, cwd, argv.items) == null) return error.GitFailed;
 }

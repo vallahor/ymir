@@ -77,12 +77,21 @@ fn plural(n: u64, one: []const u8, many: []const u8) []const u8 {
 
 /// read: `path`, `lines: A-B of T`, then `text[N\t]{line\ttext:raw}` rows, tab-delimited, each
 /// line's bytes as they are. No line shown: `lines: none of T`.
-pub fn read(w: *Writer, path: []const u8, first: u32, total: u32, lines: []const []const u8) Writer.Error!void {
+pub fn read(
+    w: *Writer,
+    path: []const u8,
+    first: u32,
+    total: u32,
+    lines: []const []const u8,
+) Writer.Error!void {
     try w.writeAll("path: ");
     try cell(w, path);
     if (lines.len == 0) return w.print("\nlines: none of {d}\n", .{total});
     const last = first + @as(u32, @intCast(lines.len)) - 1;
-    try w.print("\nlines: {d}-{d} of {d}\ntext[{d}\t]{{line\ttext:raw}}:\n", .{ first, last, total, lines.len });
+    try w.print(
+        "\nlines: {d}-{d} of {d}\ntext[{d}\t]{{line\ttext:raw}}:\n",
+        .{ first, last, total, lines.len },
+    );
     for (lines, 0..) |line, index| {
         try w.print("  {d}\t", .{first + index});
         try w.writeAll(line);
@@ -106,7 +115,14 @@ pub const Hit = struct {
 /// grep: summary, shown, then the hits grouped per file with `{line,role,enclosing,text:raw}`;
 /// a column unknown in every row is left out. The rows carry no byte column by default: the
 /// structured items keep it. `shown`: the matches within the limit.
-pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []const Hit, shown: usize) Writer.Error!void {
+pub fn grep(
+    w: *Writer,
+    pattern: []const u8,
+    total: u64,
+    files: u64,
+    hits: []const Hit,
+    shown: usize,
+) Writer.Error!void {
     var has_col = false;
     var has_role = false;
     var has_enclosing = false;
@@ -124,7 +140,8 @@ pub fn grep(w: *Writer, pattern: []const u8, total: u64, files: u64, hits: []con
     for (hits, 0..) |hit, index| {
         if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) {
             var count: usize = 1;
-            while (index + count < hits.len and std.mem.eql(u8, hits[index + count].path, hit.path)) count += 1;
+            while (index + count < hits.len and std.mem.eql(u8, hits[index + count].path, hit.path))
+                count += 1;
             assert(count <= hits.len - index);
             try key(w, hit.path);
             try w.print("[{d}]", .{count});
@@ -168,13 +185,26 @@ fn inline_array(w: *Writer, name: []const u8, items: []const []const u8) Writer.
 /// find: `summary: T files in D folders`, `shown: S of T files (limit=T shows all)` when cut,
 /// then the files per folder in order of first appearance, `"dir/"[n]: name,name`. `paths` are
 /// sorted, as the caller reaches them; "./" holds the files of the working folder.
-pub fn find(w: *Writer, scratch: std.mem.Allocator, paths: []const []const u8, total: u64) (Writer.Error || error{OutOfMemory})!void {
+pub fn find(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    paths: []const []const u8,
+    total: u64,
+) (Writer.Error || error{OutOfMemory})!void {
     var folders: u64 = 0;
     for (paths, 0..) |path, index| {
-        if (index == 0 or !std.mem.eql(u8, folder_of(paths[index - 1]), folder_of(path))) folders += 1;
+        if (index == 0 or !std.mem.eql(u8, folder_of(paths[index - 1]), folder_of(path)))
+            folders += 1;
     }
-    try w.print("summary: {d} {s} in {d} {s}\n", .{ total, plural(total, "file", "files"), folders, plural(folders, "folder", "folders") });
-    if (total > paths.len) try w.print("shown: {d} of {d} files (limit={d} shows all)\n", .{ paths.len, total, total });
+    try w.print(
+        "summary: {d} {s} in {d} {s}\n",
+        .{ total, plural(total, "file", "files"), folders, plural(folders, "folder", "folders") },
+    );
+    if (total > paths.len)
+        try w.print(
+            "shown: {d} of {d} files (limit={d} shows all)\n",
+            .{ paths.len, total, total },
+        );
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(scratch);
     var start: usize = 0;
@@ -208,8 +238,16 @@ pub const Entry = struct {
 
 /// ls (no summary: the arrays' counts say it): `shown: S of T entries (limit=T shows all)` when
 /// cut, then `dirs[D]: a,b` (left out when none) and `files[F]: x,y`, each in name order.
-pub fn ls(w: *Writer, scratch: std.mem.Allocator, entries: []const Entry, total: u64) (Writer.Error || error{OutOfMemory})!void {
-    if (total > entries.len) try w.print("shown: {d} of {d} entries (limit={d} shows all)\n", .{ entries.len, total, total });
+pub fn ls(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    entries: []const Entry,
+    total: u64,
+) (Writer.Error || error{OutOfMemory})!void {
+    if (total > entries.len) try w.print(
+        "shown: {d} of {d} entries (limit={d} shows all)\n",
+        .{ entries.len, total, total },
+    );
     var folders: std.ArrayList([]const u8) = .empty;
     defer folders.deinit(scratch);
     var files: std.ArrayList([]const u8) = .empty;
@@ -299,13 +337,15 @@ fn escape_end(bytes: []const u8, start: usize) usize {
     switch (bytes[index]) {
         '[' => {
             index += 1;
-            while (index < bytes.len and (bytes[index] < 0x40 or bytes[index] > 0x7e) and bytes[index] >= 0x20) index += 1;
+            while (index < bytes.len and (bytes[index] < 0x40 or bytes[index] > 0x7e) and
+                bytes[index] >= 0x20) index += 1;
             if (index < bytes.len and bytes[index] >= 0x40 and bytes[index] <= 0x7e) index += 1;
         },
         ']' => {
             index += 1;
             while (index < bytes.len and bytes[index] != 0x07 and
-                !(bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '\\')) index += 1;
+                !(bytes[index] == 0x1b and index + 1 < bytes.len and
+                    bytes[index + 1] == '\\')) index += 1;
             if (index < bytes.len) index += if (bytes[index] == 0x07) 1 else 2;
         },
         else => {
@@ -345,7 +385,8 @@ fn render(comptime kind: RenderKind, args: RenderArgs(kind)) ![]u8 {
 test "harness model text: read numbers every line" {
     const text = try render(.read, .{ "src/a.zig", 9, 40, &.{ "const a = 1;", "", "\tb" } });
     defer testing.allocator.free(text);
-    try testing.expectEqualStrings("path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{line\ttext:raw}:\n  9\tconst a = 1;\n  10\t\n  11\t\tb\n", text);
+    try testing.expectEqualStrings("path: src/a.zig\nlines: 9-11 of 40\ntext[3\t]{line\ttext:raw" ++
+        "}:\n  9\tconst a = 1;\n  10\t\n  11\t\tb\n", text);
     const none = try render(.read, .{ "a b.txt", 1, 0, &.{} });
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("path: a b.txt\nlines: none of 0\n", none);
@@ -358,7 +399,13 @@ test "harness model text: grep rows have no column" {
         .{ .path = "b/c.zig", .line = 1, .text = "// main" },
     };
     const known = [_]Hit{
-        .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main" },
+        .{
+            .path = "a.zig",
+            .line = 3,
+            .text = "fn main() void {",
+            .role = .def,
+            .enclosing = "main",
+        },
         .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment },
     };
     const both = try render(.grep, .{ "main", 2, 1, &known, known.len });
@@ -373,7 +420,14 @@ test "harness model text: grep rows have no column" {
     , both);
     // The bench's control arm: the column comes back after the line.
     const columns = [_]Hit{
-        .{ .path = "a.zig", .line = 3, .text = "fn main() void {", .role = .def, .enclosing = "main", .col = 4 },
+        .{
+            .path = "a.zig",
+            .line = 3,
+            .text = "fn main() void {",
+            .role = .def,
+            .enclosing = "main",
+            .col = 4,
+        },
         .{ .path = "a.zig", .line = 9, .text = "// main", .role = .comment, .col = 4 },
     };
     const with_col = try render(.grep, .{ "main", 2, 1, &columns, columns.len });
@@ -412,7 +466,11 @@ test "harness model text: find groups per folder, ls splits folders and files" {
         \\"src/"[2]: c.zig,"x,y.zig"
         \\
     , found.written());
-    const entries = [_]Entry{ .{ .name = "src", .folder = true }, .{ .name = "README.md", .folder = false }, .{ .name = "1", .folder = false } };
+    const entries = [_]Entry{
+        .{ .name = "src", .folder = true },
+        .{ .name = "README.md", .folder = false },
+        .{ .name = "1", .folder = false },
+    };
     var listed: Writer.Allocating = .init(testing.allocator);
     defer listed.deinit();
     try ls(&listed.writer, testing.allocator, &entries, 3);

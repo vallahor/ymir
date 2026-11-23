@@ -72,7 +72,11 @@ fn append_bytes(io: std.Io, path: []const u8, bytes: []const u8) AppendError!voi
     if (path.len >= buffer.len) return error.NameTooLong;
     @memcpy(buffer[0..path.len], path);
     buffer[path.len] = 0;
-    const fd = std.c.open(buffer[0..path.len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+    const fd = std.c.open(
+        buffer[0..path.len :0],
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+        @as(std.c.mode_t, 0o600),
+    );
     if (fd < 0) return error.OpenFailed;
     defer _ = std.c.close(fd);
     const written = std.c.write(fd, bytes.ptr, bytes.len);
@@ -82,12 +86,18 @@ fn append_bytes(io: std.Io, path: []const u8, bytes: []const u8) AppendError!voi
 /// Replaces the file at `path` with `bytes`. Empty path: nothing.
 pub fn replace(io: std.Io, kind: Kind, path: []const u8, bytes: []const u8) void {
     if (path.len == 0) return;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch |err| warn_once(kind, path, err);
+    std.Io.Dir.cwd().writeFile(
+        io,
+        .{ .sub_path = path, .data = bytes },
+    ) catch |err| warn_once(kind, path, err);
 }
 
 fn warn_once(kind: Kind, path: []const u8, err: WriteError) void {
     if (warned.getPtr(kind).swap(true, .monotonic)) return;
-    std.log.warn("telemetry: {s} ({s}) was not written: {t}; later failures are not logged", .{ ENV_NAMES.get(kind), path, err });
+    std.log.warn(
+        "telemetry: {s} ({s}) was not written: {t}; later failures are not logged",
+        .{ ENV_NAMES.get(kind), path, err },
+    );
 }
 
 /// Milliseconds from `from` to `to` (nanoseconds of one clock); -1 when a point is missing.
@@ -298,25 +308,63 @@ pub const RunStats = struct {
         try w.writeAll(",\"cwd\":");
         try codec.write_string(w, meta.cwd);
         const elapsed_ms = (now_ns -| stats.started_ns) / std.time.ns_per_ms;
-        try w.print(",\"ms\":{d},\"requests\":{d},\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"cost\":{d:.6},\"ctxMax\":{d},", .{ elapsed_ms, stats.requests, stats.tokens.input, stats.tokens.output, stats.tokens.cache_read, stats.tokens.cache_write, stats.cost, stats.ctx_max });
-        try w.print("\"costAccounting\":{{\"reported\":{d:.9},\"estimated\":{d:.9},\"known\":{d},\"estimates\":{d},\"unknown\":{d}}},", .{ stats.cost_reported, stats.cost_estimated, stats.known, stats.estimates, stats.unknown });
+        try w.print(
+            ",\"ms\":{d},\"requests\":{d},\"input\":{d},\"output\":{d},\"cacheRead\":{d}," ++
+                "\"cacheWrite\":{d},\"cost\":{d:.6},\"ctxMax\":{d},",
+            .{
+                elapsed_ms,
+                stats.requests,
+                stats.tokens.input,
+                stats.tokens.output,
+                stats.tokens.cache_read,
+                stats.tokens.cache_write,
+                stats.cost,
+                stats.ctx_max,
+            },
+        );
+        try w.print(
+            "\"costAccounting\":{{\"reported\":{d:.9},\"estimated\":{d:.9},\"known\":{d}," ++
+                "\"estimates\":{d},\"unknown\":{d}}},",
+            .{
+                stats.cost_reported,
+                stats.cost_estimated,
+                stats.known,
+                stats.estimates,
+                stats.unknown,
+            },
+        );
         // The agent keeps no cache diagnostics: an empty object.
         try w.writeAll("\"cacheDiagnostics\":{},");
-        try w.print("\"folds\":{d},\"ctxFreed\":0,\"summaryInput\":{d},\"summaryOutput\":{d},", .{ stats.folds, stats.summary_input, stats.summary_output });
+        try w.print(
+            "\"folds\":{d},\"ctxFreed\":0,\"summaryInput\":{d},\"summaryOutput\":{d},",
+            .{ stats.folds, stats.summary_input, stats.summary_output },
+        );
         // Keepwarm pings run only between turns, so a run has none.
-        try w.writeAll("\"pings\":0,\"pingRead\":0,\"pingWrite\":0,\"pingErrors\":0,\"pingInput\":0,\"pingOutput\":0,\"pingCost\":0.000000,\"gapWrites\":0,\"gapWriteTokens\":0,");
-        try w.print("\"retries\":{d},\"fallbacks\":0,\"stops\":0,\"rules\":0,\"rewinds\":{d},\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0,\"reviewSkipped\":0,\"tools\":{{", .{ stats.retries, stats.rewinds, stats.rewound_messages });
+        try w.writeAll("\"pings\":0,\"pingRead\":0,\"pingWrite\":0,\"pingErrors\":0," ++
+            "\"pingInput\":0,\"pingOutput\":0,\"pingCost\":0.000000,\"gapWrites\":0," ++
+            "\"gapWriteTokens\":0,");
+        try w.print("\"retries\":{d},\"fallbacks\":0,\"stops\":0,\"rules\":0,\"rewinds\":{d}," ++
+            "\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0,\"reviewSkipped\":0," ++
+            "\"tools\":{{", .{ stats.retries, stats.rewinds, stats.rewound_messages });
         for (stats.tools[0..stats.tool_count], 0..) |*stat, index| {
             if (index > 0) try w.writeByte(',');
             try codec.write_string(w, stat.name());
-            try w.print(":{{\"calls\":{d},\"errors\":{d},\"bytes\":{d}}}", .{ stat.calls, stat.errors, stat.bytes });
+            try w.print(
+                ":{{\"calls\":{d},\"errors\":{d},\"bytes\":{d}}}",
+                .{ stat.calls, stat.errors, stat.bytes },
+            );
         }
         try w.writeAll("}}\n");
     }
 };
 
 /// The `call_stats` line of `call`, measured from `clock`.
-pub fn write_call(w: *Writer, clock: *const CallClock, call: *const Call, meta: Meta) Writer.Error!void {
+pub fn write_call(
+    w: *Writer,
+    clock: *const CallClock,
+    call: *const Call,
+    meta: Meta,
+) Writer.Error!void {
     try w.print("{{\"type\":\"call_stats\",\"ts\":{d},\"model\":", .{meta.ts_ms});
     try codec.write_string(w, meta.model);
     try w.writeAll(",\"session\":");
@@ -324,14 +372,16 @@ pub fn write_call(w: *Writer, clock: *const CallClock, call: *const Call, meta: 
     try w.print(",\"n\":{d},\"status\":{d},\"error\":", .{ clock.n, call.status });
     try codec.write_string(w, call.error_text());
     const send = call.send_ns;
-    try w.print(",\"build_ms\":{d:.1},\"pre_ms\":{d:.1},\"prepare_ms\":{d:.1},\"body_ms\":{d:.1},", .{
+    try w.print(",\"build_ms\":{d:.1},\"pre_ms\":{d:.1},\"prepare_ms\":{d:.1}," ++
+        "\"body_ms\":{d:.1},", .{
         span_ms(call.build_ns, send),
         span_ms(call.build_ns, call.pre_end_ns),
         span_ms(call.pre_end_ns, call.prepare_end_ns),
         span_ms(call.prepare_end_ns, send),
     });
     const stream_ms = call.stream_ms();
-    try w.print("\"ttfb_ms\":{d:.1},\"ttft_ms\":{d:.1},\"first_delta_ms\":{d:.1},\"stream_ms\":{d:.1},\"post_ms\":{d:.1},", .{
+    try w.print("\"ttfb_ms\":{d:.1},\"ttft_ms\":{d:.1},\"first_delta_ms\":{d:.1}," ++
+        "\"stream_ms\":{d:.1},\"post_ms\":{d:.1},", .{
         seen_ms(call.first_frame_ns),
         seen_ms(call.first_block_ns),
         seen_ms(call.first_delta_ns),
@@ -341,16 +391,24 @@ pub fn write_call(w: *Writer, clock: *const CallClock, call: *const Call, meta: 
     const after = span_ms(clock.prev_end_ns, call.build_ns);
     const tool: f64 = if (clock.prev_end_ns != null) ns_ms(clock.tool_ns) else -1;
     const ymir: f64 = if (after >= 0) after - tool else -1;
-    const emit_after: f64 = if (clock.prev_end_ns != null) ns_ms(call.emit_at_send -| clock.emit_at_prev) else -1;
-    try w.print("\"after_ms\":{d:.1},\"tool_ms\":{d:.1},\"ymir_ms\":{d:.1},\"emit_stream_ms\":{d:.1},\"emit_after_ms\":{d:.1},", .{
+    const emit_after: f64 = if (clock.prev_end_ns != null)
+        ns_ms(call.emit_at_send -| clock.emit_at_prev)
+    else
+        -1;
+    try w.print("\"after_ms\":{d:.1},\"tool_ms\":{d:.1},\"ymir_ms\":{d:.1},\"emit_stream_ms\":" ++
+        "{d:.1},\"emit_after_ms\":{d:.1},", .{
         after,
         tool,
         ymir,
         ns_ms(call.emit_at_end -| call.emit_at_send),
         emit_after,
     });
-    const out_rate: f64 = if (stream_ms > 0) @as(f64, @floatFromInt(call.usage.output)) / (stream_ms / 1000) else 0;
-    try w.print("\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"thinkingChars\":{d},\"textChars\":{d},\"bodyBytes\":{d},\"outTokS\":{d:.1},", .{
+    const out_rate: f64 = if (stream_ms > 0)
+        @as(f64, @floatFromInt(call.usage.output)) / (stream_ms / 1000)
+    else
+        0;
+    try w.print("\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d}," ++
+        "\"thinkingChars\":{d},\"textChars\":{d},\"bodyBytes\":{d},\"outTokS\":{d:.1},", .{
         call.usage.input,
         call.usage.output,
         call.usage.cache_read,
@@ -373,7 +431,13 @@ fn seen_ms(ns: u64) f64 {
 }
 
 /// Appends the `call_stats` line of `call`.
-pub fn append_call(io: std.Io, path: []const u8, clock: *const CallClock, call: *const Call, meta: Meta) void {
+pub fn append_call(
+    io: std.Io,
+    path: []const u8,
+    clock: *const CallClock,
+    call: *const Call,
+    meta: Meta,
+) void {
     if (path.len == 0) return;
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
     var w: Writer = .fixed(&buffer);
@@ -382,7 +446,13 @@ pub fn append_call(io: std.Io, path: []const u8, clock: *const CallClock, call: 
 }
 
 /// Appends the `run_stats` line of `stats`.
-pub fn append_run(io: std.Io, path: []const u8, stats: *const RunStats, meta: Meta, now_ns: u64) void {
+pub fn append_run(
+    io: std.Io,
+    path: []const u8,
+    stats: *const RunStats,
+    meta: Meta,
+    now_ns: u64,
+) void {
     if (path.len == 0) return;
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
     var w: Writer = .fixed(&buffer);
@@ -423,7 +493,9 @@ pub const Http = struct {
     pub fn write(http: *const Http, w: *Writer) Writer.Error!void {
         try w.writeAll("{\"origin\":");
         try codec.write_string(w, http.origin);
-        try w.print(",\"status\":{d},\"rc\":{d},\"new_conns\":{d},\"dns_ms\":{d:.1},\"connect_ms\":{d:.1},\"tls_ms\":{d:.1},\"ttfb_ms\":{d:.1},\"total_ms\":{d:.1}}}\n", .{
+        try w.print(",\"status\":{d},\"rc\":{d},\"new_conns\":{d},\"dns_ms\":{d:.1}," ++
+            "\"connect_ms\":{d:.1},\"tls_ms\":{d:.1},\"ttfb_ms\":{d:.1}," ++
+            "\"total_ms\":{d:.1}}}\n", .{
             http.status,
             @backingInt(http.rc),
             http.new_conns,
@@ -462,20 +534,44 @@ test "telemetry: spans are -1 without a point; the origin is the URL before its 
     try testing.expectEqual(@as(f64, -1), span_ms(null, 5));
     try testing.expectEqual(@as(f64, -1), span_ms(5, null));
     try testing.expectEqual(@as(f64, 2.5), span_ms(1_000_000, 3_500_000));
-    try testing.expectEqualStrings("https://api.example.com", origin_of("https://api.example.com/v1/messages"));
-    try testing.expectEqualStrings("http://127.0.0.1:8080", origin_of("http://127.0.0.1:8080/v1/chat/completions"));
+    try testing.expectEqualStrings(
+        "https://api.example.com",
+        origin_of("https://api.example.com/v1/messages"),
+    );
+    try testing.expectEqualStrings(
+        "http://127.0.0.1:8080",
+        origin_of("http://127.0.0.1:8080/v1/chat/completions"),
+    );
     try testing.expectEqualStrings("http://h", origin_of("http://h"));
 }
 
 test "telemetry: the first call of a run has no after, tool or emit-after time (-1)" {
     const clock: CallClock = .{};
-    var call: Call = .{ .build_ns = 10 * std.time.ns_per_ms, .send_ns = 12 * std.time.ns_per_ms, .first_frame_ns = 3 * std.time.ns_per_ms, .total_ns = 5 * std.time.ns_per_ms, .end_ns = 18 * std.time.ns_per_ms };
+    var call: Call = .{
+        .build_ns = 10 * std.time.ns_per_ms,
+        .send_ns = 12 * std.time.ns_per_ms,
+        .first_frame_ns = 3 * std.time.ns_per_ms,
+        .total_ns = 5 * std.time.ns_per_ms,
+        .end_ns = 18 * std.time.ns_per_ms,
+    };
     call.usage.output = 20;
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
     var w: Writer = .fixed(&buffer);
     try write_call(&w, &clock, &call, .{ .ts_ms = 1, .model = "m", .session = "s" });
     const line = w.buffered();
-    for ([_][]const u8{ "\"n\":0,", "\"build_ms\":2.0,", "\"pre_ms\":-1.0,", "\"ttfb_ms\":3.0,", "\"ttft_ms\":-1.0,", "\"stream_ms\":2.0,", "\"post_ms\":1.0,", "\"after_ms\":-1.0,\"tool_ms\":-1.0,\"ymir_ms\":-1.0,", "\"emit_after_ms\":-1.0,", "\"outTokS\":10000.0,", "\"cacheWhy\":\"\",\"cacheWhyBytes\":0,\"effort\":\"\"}\n" }) |part| {
+    for ([_][]const u8{
+        "\"n\":0,",
+        "\"build_ms\":2.0,",
+        "\"pre_ms\":-1.0,",
+        "\"ttfb_ms\":3.0,",
+        "\"ttft_ms\":-1.0,",
+        "\"stream_ms\":2.0,",
+        "\"post_ms\":1.0,",
+        "\"after_ms\":-1.0,\"tool_ms\":-1.0,\"ymir_ms\":-1.0,",
+        "\"emit_after_ms\":-1.0,",
+        "\"outTokS\":10000.0,",
+        "\"cacheWhy\":\"\",\"cacheWhyBytes\":0,\"effort\":\"\"}\n",
+    }) |part| {
         if (std.mem.find(u8, line, part) == null) {
             std.debug.print("line: {s}\nmissing: {s}\n", .{ line, part });
             return error.TestExpectedEqual;
@@ -489,7 +585,9 @@ test "telemetry: the first call of a run has no after, tool or emit-after time (
     w = .fixed(&buffer);
     try write_call(&w, &next_clock, &next, .{ .ts_ms = 1, .model = "m", .session = "s" });
     try testing.expect(std.mem.find(u8, w.buffered(), "\"n\":1,") != null);
-    try testing.expect(std.mem.find(u8, w.buffered(), "\"after_ms\":7.0,\"tool_ms\":4.0,\"ymir_ms\":3.0,") != null);
+    try testing.expect(
+        std.mem.find(u8, w.buffered(), "\"after_ms\":7.0,\"tool_ms\":4.0,\"ymir_ms\":3.0,") != null,
+    );
 }
 
 test "telemetry: the run line counts tools by name up to the limit; missing features are 0" {
@@ -505,9 +603,22 @@ test "telemetry: the run line counts tools by name up to the limit; missing feat
     try testing.expectEqual(@as(u8, TOOLS_MAX), stats.tool_count);
     var buffer: [LINE_BYTES_MAX]u8 = undefined;
     var w: Writer = .fixed(&buffer);
-    try stats.write(&w, .{ .ts_ms = 5, .model = "m", .session = "s", .cwd = "/p" }, 3 * std.time.ns_per_ms);
+    try stats.write(
+        &w,
+        .{ .ts_ms = 5, .model = "m", .session = "s", .cwd = "/p" },
+        3 * std.time.ns_per_ms,
+    );
     const line = w.buffered();
-    for ([_][]const u8{ "{\"type\":\"run_stats\",\"ts\":5,\"model\":\"m\",\"session\":\"s\",\"cwd\":\"/p\",\"ms\":3,\"requests\":2,\"input\":30,\"output\":5,\"cacheRead\":100,\"cacheWrite\":0,\"cost\":0.500000,\"ctxMax\":110,", "\"known\":1,\"estimates\":0,\"unknown\":1}", "\"cacheDiagnostics\":{},", "\"pings\":0,", "\"fallbacks\":0,\"stops\":0,\"rules\":0,", "\"tools\":{\"bash\":{\"calls\":2,\"errors\":1,\"bytes\":10},\"t0\":" }) |part| {
+    for ([_][]const u8{
+        "{\"type\":\"run_stats\",\"ts\":5,\"model\":\"m\",\"session\":\"s\",\"cwd\":\"/p\"," ++
+            "\"ms\":3,\"requests\":2,\"input\":30,\"output\":5,\"cacheRead\":100," ++
+            "\"cacheWrite\":0,\"cost\":0.500000,\"ctxMax\":110,",
+        "\"known\":1,\"estimates\":0,\"unknown\":1}",
+        "\"cacheDiagnostics\":{},",
+        "\"pings\":0,",
+        "\"fallbacks\":0,\"stops\":0,\"rules\":0,",
+        "\"tools\":{\"bash\":{\"calls\":2,\"errors\":1,\"bytes\":10},\"t0\":",
+    }) |part| {
         if (std.mem.find(u8, line, part) == null) {
             std.debug.print("line: {s}\nmissing: {s}\n", .{ line, part });
             return error.TestExpectedEqual;

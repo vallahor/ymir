@@ -32,14 +32,25 @@ pub const Spill = struct {
     /// Writes `bytes`, its secrets masked, to a new spill file named for `kind`. The path is in
     /// `arena`; null when the harness has no spill folder or the file could not be written (the
     /// cut then names no file).
-    pub fn write(spill: *Spill, arena: std.mem.Allocator, kind: []const u8, bytes: []const u8) error{OutOfMemory}!?[]const u8 {
+    pub fn write(
+        spill: *Spill,
+        arena: std.mem.Allocator,
+        kind: []const u8,
+        bytes: []const u8,
+    ) error{OutOfMemory}!?[]const u8 {
         assert(kind.len > 0);
         if (spill.dir.len == 0) return null;
         const masked = try secret_mask.replace(arena, bytes, spill.secrets);
         const number = spill.number.fetchAdd(1, .monotonic) + 1;
-        const path = try arena.print("{s}{c}{s}-{d}-{d}.log", .{ spill.dir, std.fs.path.sep, kind, spill.run, number });
+        const path = try arena.print(
+            "{s}{c}{s}-{d}-{d}.log",
+            .{ spill.dir, std.fs.path.sep, kind, spill.run, number },
+        );
         Io.Dir.cwd().createDirPath(spill.io, spill.dir) catch |err| return lost(path, err);
-        Io.Dir.cwd().writeFile(spill.io, .{ .sub_path = path, .data = masked.text }) catch |err| return lost(path, err);
+        Io.Dir.cwd().writeFile(
+            spill.io,
+            .{ .sub_path = path, .data = masked.text },
+        ) catch |err| return lost(path, err);
         return path;
     }
 
@@ -60,7 +71,11 @@ pub fn root_of(arena: std.mem.Allocator, io: Io, temp: []const u8) error{OutOfMe
 
 /// The spill folder of session `session` in root `root` (`root_of`), in `arena`. "" when
 /// there is no root: then nothing spills.
-pub fn session_folder(arena: std.mem.Allocator, root: []const u8, session: []const u8) error{OutOfMemory}![]const u8 {
+pub fn session_folder(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    session: []const u8,
+) error{OutOfMemory}![]const u8 {
     if (root.len == 0) return "";
     return std.fs.path.join(arena, &.{ root, session });
 }
@@ -150,14 +165,28 @@ test "harness spill: the session folder is <temp>/ymir-out/<session>; the prune 
         const old_path = (try old_spill.write(arena, "tool", "old text")).?;
         var file = try Io.Dir.cwd().openFile(io, old_path, .{ .mode = .read_write });
         defer file.close(io);
-        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now.nanoseconds - days * std.time.ns_per_day } } });
+        try file.setTimestamps(
+            io,
+            .{ .modify_timestamp = .{
+                .new = .{ .nanoseconds = now.nanoseconds - days * std.time.ns_per_day },
+            } },
+        );
     }
     try testing.expectEqual(@as(u32, 1), prune(io, root, now));
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, old, .{}));
-    try testing.expectEqualStrings("whole text", try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64)));
+    try testing.expectEqualStrings(
+        "whole text",
+        try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(64)),
+    );
     // Six days on the recent folder stays; eight days on it goes too.
-    try testing.expectEqual(@as(u32, 0), prune(io, root, .{ .nanoseconds = now.nanoseconds + 6 * std.time.ns_per_day }));
-    try testing.expectEqual(@as(u32, 1), prune(io, root, .{ .nanoseconds = now.nanoseconds + 8 * std.time.ns_per_day }));
+    try testing.expectEqual(
+        @as(u32, 0),
+        prune(io, root, .{ .nanoseconds = now.nanoseconds + 6 * std.time.ns_per_day }),
+    );
+    try testing.expectEqual(
+        @as(u32, 1),
+        prune(io, root, .{ .nanoseconds = now.nanoseconds + 8 * std.time.ns_per_day }),
+    );
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().statFile(io, recent, .{}));
     try testing.expectEqual(@as(u32, 0), prune(io, "/no/such/ymir/folder", now));
 }
@@ -173,10 +202,18 @@ test "harness spill: a spill file holds the text with its secrets masked" {
     defer known.deinit(testing.allocator);
     try known.add(testing.allocator, "hunter2" ++ "xyz", "my_key");
     known.sort();
-    var spill: Spill = .{ .io = io, .dir = try tmp.dir.realPathFileAlloc(io, ".", arena), .run = 1, .secrets = &known };
+    var spill: Spill = .{ .io = io, .dir = try tmp.dir.realPathFileAlloc(
+        io,
+        ".",
+        arena,
+    ), .run = 1, .secrets = &known };
     // The parts keep a whole token out of the source.
-    const path = (try spill.write(arena, "tool", "a ghp" ++ "_ab12ab12ab12ab12ab12 b hunter2" ++ "xyz c")).?;
-    try testing.expectEqualStrings("a [secret: github_token] b [secret: my_key] c", try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256)));
+    const path = (try spill.write(arena, "tool", "a ghp" ++ "_ab12ab12ab12ab12ab12 b hunter2" ++
+        "xyz c")).?;
+    try testing.expectEqualStrings(
+        "a [secret: github_token] b [secret: my_key] c",
+        try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256)),
+    );
 }
 
 test "harness spill: a root open to others is refused: nothing spills" {

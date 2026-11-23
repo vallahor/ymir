@@ -61,16 +61,32 @@ pub const Catalog = struct {
         /// Starts one call; it runs on another thread. `args_json` lives only for this call.
         /// `stop` turns true on a cancel: a running call then ends failed with "interrupted".
         /// `stop` must outlive the call. Every started call is waited for once.
-        start: *const fn (context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId,
+        start: *const fn (
+            context: *anyopaque,
+            name: []const u8,
+            args_json: []const u8,
+            structured: bool,
+            stop: *const std.atomic.Value(bool),
+        ) StartError!CallId,
         /// Blocks until the call ended and frees its slot; the texts go in `arena`.
-        wait: *const fn (context: *anyopaque, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result,
+        wait: *const fn (
+            context: *anyopaque,
+            id: CallId,
+            arena: std.mem.Allocator,
+        ) error{OutOfMemory}!Result,
     };
 
     pub fn list(catalog: Catalog) []const Tool {
         return catalog.vtable.list(catalog.context);
     }
 
-    pub fn start(catalog: Catalog, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) StartError!CallId {
+    pub fn start(
+        catalog: Catalog,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) StartError!CallId {
         return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
     }
 
@@ -90,7 +106,11 @@ pub const INTERRUPTED = agent_tools.INTERRUPTED;
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
-        .description = "Read a text file; every line is numbered. offset: first line (1-based); limit: lines (at most 2000). raw=true: the exact bytes; with offset, a page of whole lines (details next and next_byte; byte: where line offset starts). symbol or symbols: definitions by name (a folder path searches it); outline=true: the definitions; region=N: the one holding line N; callers=true: who calls symbol.",
+        .description = "Read a text file; every line is numbered. offset: first line (1-based); " ++
+            "limit: lines (at most 2000). raw=true: the exact bytes; with offset, a page of " ++
+            "whole lines (details next and next_byte; byte: where line offset starts). symbol " ++
+            "or symbols: definitions by name (a folder path searches it); outline=true: the " ++
+            "definitions; region=N: the one holding line N; callers=true: who calls symbol.",
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"path\":{\"type\":\"string\"}," ++
             "\"offset\":{\"type\":\"integer\"}," ++
@@ -129,7 +149,10 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "edit",
-        .description = "Replace text in a file. oldText must match exactly once. edits: several replacements, in order, written once. near=LINE picks the match closest to that line. An edits item written against the original file applies there when it overlaps no earlier item.",
+        .description = "Replace text in a file. oldText must match exactly once. edits: several " ++
+            "replacements, in order, written once. near=LINE picks the match closest to that " ++
+            "line. An edits item written against the original file applies there when it " ++
+            "overlaps no earlier item.",
         .schema_json =
         \\{"type":"object","properties":{"path":{"type":"string"},"near":{"type":"integer","description":"line of the wanted match when oldText repeats"},"oldText":{"type":"string"},"newText":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"near":{"type":"integer","description":"line of the wanted match when oldText repeats"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path"]}
         ,
@@ -138,7 +161,10 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "bash",
-        .description = "Run a bash command in the working folder (sandboxed). timeout: seconds (default 120). background=true: returns a job id; job=ID with wait=seconds or kill=true: its state, exit and output tail; status_only=true requires job, reads its state and keeps it (kill=true still ends it).",
+        .description = "Run a bash command in the working folder (sandboxed). timeout: seconds " ++
+            "(default 120). background=true: returns a job id; job=ID with wait=seconds or " ++
+            "kill=true: its state, exit and output tail; status_only=true requires job, reads " ++
+            "its state and keeps it (kill=true still ends it).",
         .schema_json =
         \\{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"},"background":{"type":"boolean"},"job":{"type":"string"},"wait":{"type":"number"},"kill":{"type":"boolean"},"status_only":{"type":"boolean"}}}
         ,
@@ -147,7 +173,9 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "grep",
-        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file or folder; glob: file filter; limit: matches shown; context: lines around each match; expand=\"definition\": each match's enclosing definition.",
+        .description = "Search file contents with a regex (RE2-like) or a literal. path: a file " ++
+            "or folder; glob: file filter; limit: matches shown; context: lines around each " ++
+            "match; expand=\"definition\": each match's enclosing definition.",
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"pattern\":{\"type\":\"string\"}," ++
             "\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"}," ++
@@ -174,7 +202,8 @@ pub const TOOLS = [KIND_COUNT]Tool{
     },
     .{
         .name = "find",
-        .description = "Find files by glob (* in a name, ** across folders). path: the folder; limit: paths shown.",
+        .description = "Find files by glob (* in a name, ** across folders). " ++
+            "path: the folder; limit: paths shown.",
         .schema_json =
         \\{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}
         ,
@@ -204,7 +233,11 @@ comptime {
 pub const SCHEMAS: [KIND_COUNT]types.ToolSchema = blk: {
     var out: [KIND_COUNT]types.ToolSchema = undefined;
     for (TOOLS, 0..) |tool, index| {
-        out[index] = .{ .name = tool.name, .description = tool.description, .schema = tool.schema_json };
+        out[index] = .{
+            .name = tool.name,
+            .description = tool.description,
+            .schema = tool.schema_json,
+        };
     }
     break :blk out;
 };
@@ -242,7 +275,12 @@ test "harness catalog: names, lanes and effects agree" {
             .agents => return error.TestUnexpectedResult,
         }
         // Each schema is one JSON object.
-        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, tool.schema_json, .{});
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            testing.allocator,
+            tool.schema_json,
+            .{},
+        );
         defer parsed.deinit();
         try testing.expect(parsed.value == .object);
     }
@@ -251,7 +289,9 @@ test "harness catalog: names, lanes and effects agree" {
 
 test "harness catalog: the tool payload stays under its ceilings" {
     // Each request also sends the agent's own checkpoint and rewind schemas.
-    const payload = agent_module.tool_payload(&SCHEMAS) + agent_module.tool_payload(&@import("../agent/rewind.zig").SCHEMAS);
+    const payload = agent_module.tool_payload(
+        &SCHEMAS,
+    ) + agent_module.tool_payload(&@import("../agent/rewind.zig").SCHEMAS);
     try testing.expect(payload <= agent_module.TOOL_PAYLOAD_CEILING);
     try testing.expect(payload <= agent_module.TOOL_PAYLOAD_DEFAULT_CEILING);
 }

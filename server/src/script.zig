@@ -29,19 +29,34 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, er
     }
     const path = args[0];
     const gpa = init.gpa;
-    const source = Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(ast.SOURCE_MAX + 1)) catch |e| {
+    const source = Io.Dir.cwd().readFileAlloc(
+        init.io,
+        path,
+        gpa,
+        .limited(ast.SOURCE_MAX + 1),
+    ) catch |e| {
         try err.print("error: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         return EXIT_USAGE;
     };
     defer gpa.free(source);
     const chunk = try gpa.print("@{s}", .{path});
     defer gpa.free(chunk);
-    var ctx: script_lib.Context = .{ .gpa = gpa, .io = init.io, .env = init.environ_map, .args = args };
+    var ctx: script_lib.Context = .{
+        .gpa = gpa,
+        .io = init.io,
+        .env = init.environ_map,
+        .args = args,
+    };
     defer ctx.deinit();
     // Each line goes out when it is printed: a program that reads the script (proc.spawn) gets
     // it then, not at the end.
     var w: host.WriterHost = .{ .text = out, .console = err, .err = err, .flush_text = true };
-    const end = try engine.run(gpa, w.host(), source, .{ .chunk = chunk, .setup = script_lib.setup, .lib_ctx = &ctx });
+    const end = try engine.run(
+        gpa,
+        w.host(),
+        source,
+        .{ .chunk = chunk, .setup = script_lib.setup, .lib_ctx = &ctx },
+    );
     return switch (end) {
         .done => 0,
         .failed, .stopped => EXIT_FAILED,

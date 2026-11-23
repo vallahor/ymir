@@ -58,7 +58,11 @@ pub fn parse(line: []const u8, arena: std.mem.Allocator) error{OutOfMemory}!Pars
             return failure(.parse, "not JSON", .{});
         },
         error.TooManyMembers => return failure(.invalid_request, "too many members", .{}),
-        error.SyntaxError, error.TooDeep, error.TrailingData => return failure(.parse, "not JSON", .{}),
+        error.SyntaxError, error.TooDeep, error.TrailingData => return failure(
+            .parse,
+            "not JSON",
+            .{},
+        ),
     };
     assert(list.len <= buffer.len);
     if (members.find(list, "jsonrpc")) |version| {
@@ -80,10 +84,12 @@ pub fn parse(line: []const u8, arena: std.mem.Allocator) error{OutOfMemory}!Pars
         else => return failure(.invalid_request, "id is not a string or an integer", .{}),
     };
     if (members.find(list, "method")) |method_member| {
-        if (method_member.kind != .string) return failure(.invalid_request, "method is not a string", id);
+        if (method_member.kind != .string)
+            return failure(.invalid_request, "method is not a string", id);
         const method = try string(method_member, arena);
         if (method.len == 0) return failure(.invalid_request, "method is not a string", id);
-        if (id_member != null and id.json.len == 0) return failure(.invalid_request, "id is null", .{});
+        if (id_member != null and id.json.len == 0)
+            return failure(.invalid_request, "id is null", .{});
         var params: Raw = .{};
         if (members.find(list, "params")) |params_member| switch (params_member.kind) {
             .object => params = .{ .json = params_member.value },
@@ -103,7 +109,8 @@ pub fn parse(line: []const u8, arena: std.mem.Allocator) error{OutOfMemory}!Pars
     if ((result == null) == (error_member == null)) {
         return failure(.invalid_request, "a reply needs one of result and error", id);
     }
-    if (result) |member| return .{ .message = .{ .kind = .reply, .id = id, .result = .{ .json = member.value } } };
+    if (result) |member|
+        return .{ .message = .{ .kind = .reply, .id = id, .result = .{ .json = member.value } } };
     assert(error_member != null);
     const rpc_error = try decode_rpc_error(error_member.?.value, arena) orelse {
         return failure(.invalid_request, "error is not {code, message}", id);
@@ -128,7 +135,10 @@ fn string(member: members.Member, arena: std.mem.Allocator) error{OutOfMemory}![
 
 /// An error object; null when it has no integer code and string message. A `data` that this
 /// server cannot read (a kind it does not know) is dropped; code and message stay.
-fn decode_rpc_error(text: []const u8, arena: std.mem.Allocator) error{OutOfMemory}!?errors.RpcError {
+fn decode_rpc_error(
+    text: []const u8,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}!?errors.RpcError {
     const Head = struct { code: i64, message: []const u8, data: Raw = .{} };
     const head = codec.decode(Head, arena, text, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -136,7 +146,12 @@ fn decode_rpc_error(text: []const u8, arena: std.mem.Allocator) error{OutOfMemor
     };
     var rpc_error: errors.RpcError = .{ .code = head.code, .message = head.message };
     if (head.data.json.len > 0) {
-        rpc_error.data = codec.decode(errors.ErrorData, arena, head.data.json, null) catch |err| switch (err) {
+        rpc_error.data = codec.decode(
+            errors.ErrorData,
+            arena,
+            head.data.json,
+            null,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
@@ -153,7 +168,11 @@ pub fn ParamsOf(comptime T: type) type {
 
 /// Reads a message's params into a `T`. Absent params read as an empty object. A bad member
 /// gives `invalid_params` with `data.path` naming it and the message "path: reason".
-pub fn decode_params(comptime T: type, message: Message, arena: std.mem.Allocator) error{OutOfMemory}!ParamsOf(T) {
+pub fn decode_params(
+    comptime T: type,
+    message: Message,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}!ParamsOf(T) {
     const text = if (message.params.json.len == 0) "{}" else message.params.json;
     var diagnostic: codec.Diagnostic = .{};
     if (codec.decode(T, arena, text, &diagnostic)) |value| {
@@ -162,7 +181,10 @@ pub fn decode_params(comptime T: type, message: Message, arena: std.mem.Allocato
         if (err == error.OutOfMemory) return error.OutOfMemory;
     }
     const path = try arena.dupe(u8, diagnostic.path());
-    var rpc_error = errors.rpc_error(.invalid_params, try arena.print("{s}: {s}", .{ path, diagnostic.reason }));
+    var rpc_error = errors.rpc_error(
+        .invalid_params,
+        try arena.print("{s}: {s}", .{ path, diagnostic.reason }),
+    );
     assert(rpc_error.data != null);
     rpc_error.data.?.path = path;
     return .{ .failure = rpc_error };
@@ -194,28 +216,47 @@ test "envelope: requests, notifications and replies" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var message = try expect_message(try parse("{\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s\",\"input\":{\"text\":\"x\"}}}", arena));
+    var message = try expect_message(try parse(
+        "{\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s\",\"input\":{\"text\":" ++
+            "\"x\"}}}",
+        arena,
+    ));
     try testing.expectEqual(MessageKind.request, message.kind);
     try testing.expectEqualStrings("1", message.id.json);
     try testing.expectEqualStrings("turn/start", message.method);
-    try testing.expectEqualStrings("{\"session\":\"s\",\"input\":{\"text\":\"x\"}}", message.params.json);
-    message = try expect_message(try parse("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", arena));
+    try testing.expectEqualStrings(
+        "{\"session\":\"s\",\"input\":{\"text\":\"x\"}}",
+        message.params.json,
+    );
+    message = try expect_message(
+        try parse("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", arena),
+    );
     try testing.expectEqual(MessageKind.notification, message.kind);
     try testing.expectEqual(@as(usize, 0), message.id.json.len);
     try testing.expectEqual(@as(usize, 0), message.params.json.len);
     message = try expect_message(try parse("{\"method\":\"x\",\"params\":null}", arena));
     try testing.expectEqual(@as(usize, 0), message.params.json.len);
-    message = try expect_message(try parse("{\"id\":\"r_1\",\"result\":{\"decision\":\"once\"}}", arena));
+    message = try expect_message(
+        try parse("{\"id\":\"r_1\",\"result\":{\"decision\":\"once\"}}", arena),
+    );
     try testing.expectEqual(MessageKind.reply, message.kind);
     try testing.expectEqualStrings("\"r_1\"", message.id.json);
     try testing.expectEqualStrings("{\"decision\":\"once\"}", message.result.json);
-    message = try expect_message(try parse("{\"id\":2,\"error\":{\"code\":-32005,\"message\":\"gone\",\"data\":{\"kind\":\"cursor_gone\",\"last_seq\":9,\"new\":1}}}", arena));
+    message = try expect_message(try parse(
+        "{\"id\":2,\"error\":{\"code\":-32005," ++
+            "\"message\":\"gone\",\"data\":{\"kind\":\"cursor_gone\",\"last_seq\":9,\"new\":1}}}",
+        arena,
+    ));
     const gone = message.@"error".?;
     try testing.expectEqual(@as(i64, -32005), gone.code);
     try testing.expectEqualStrings("gone", gone.message);
     try testing.expectEqual(@as(i64, 9), gone.data.?.last_seq.?);
     // A data this server cannot read keeps the code and the message.
-    message = try expect_message(try parse("{\"id\":2,\"error\":{\"code\":-32050,\"message\":\"new\",\"data\":{\"kind\":\"from_v2\"}}}", arena));
+    message = try expect_message(try parse(
+        "{\"id\":2,\"error\":{\"code\":-32050,\"message\":\"new\",\"data\":{\"kind\":\"from_v2\"" ++
+            "}}}",
+        arena,
+    ));
     try testing.expect(message.@"error".?.data == null);
     try testing.expectEqualStrings("new", message.@"error".?.message);
     try testing.expect(errors.ErrorKind.from_code(message.@"error".?.code) == null);
@@ -238,10 +279,22 @@ test "envelope: bad lines" {
         .{ .line = "{\"id\":null,\"method\":\"x\"}", .kind = .invalid_request },
         .{ .line = "{\"id\":1,\"method\":\"\"}", .kind = .invalid_request, .id = "1" },
         .{ .line = "{\"id\":1,\"method\":7}", .kind = .invalid_request, .id = "1" },
-        .{ .line = "{\"id\":1,\"method\":\"x\",\"params\":[1]}", .kind = .invalid_request, .id = "1" },
-        .{ .line = "{\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"\"}}", .kind = .invalid_request, .id = "1" },
+        .{
+            .line = "{\"id\":1,\"method\":\"x\",\"params\":[1]}",
+            .kind = .invalid_request,
+            .id = "1",
+        },
+        .{
+            .line = "{\"id\":1,\"result\":1,\"error\":{\"code\":1,\"message\":\"\"}}",
+            .kind = .invalid_request,
+            .id = "1",
+        },
         .{ .line = "{\"id\":1}", .kind = .invalid_request, .id = "1" },
-        .{ .line = "{\"id\":\"a\",\"error\":{\"code\":\"x\",\"message\":\"\"}}", .kind = .invalid_request, .id = "\"a\"" },
+        .{
+            .line = "{\"id\":\"a\",\"error\":{\"code\":\"x\",\"message\":\"\"}}",
+            .kind = .invalid_request,
+            .id = "\"a\"",
+        },
         .{ .line = "{\"result\":1}", .kind = .invalid_request },
     };
     for (cases) |case| {
@@ -274,7 +327,10 @@ test "envelope: unknown method, bad params and the request writer" {
         \\{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"unknown method","data":{"kind":"method_not_found","method":"nope/x"}}}
     , out.written());
     // Bad params name the member.
-    const bad = try expect_message(try parse("{\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s\",\"input\":{}}}", arena));
+    const bad = try expect_message(try parse(
+        "{\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s\",\"input\":{}}}",
+        arena,
+    ));
     switch (try decode_params(protocol.TurnStartParams, bad, arena)) {
         .params => return error.TestUnexpectedResult,
         .failure => |rpc_error| {
@@ -293,7 +349,9 @@ test "envelope: unknown method, bad params and the request writer" {
         .params => return error.TestUnexpectedResult,
         .failure => |rpc_error| try testing.expectEqualStrings("session", rpc_error.data.?.path.?),
     }
-    const good = try expect_message(try parse("{\"id\":6,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}", arena));
+    const good = try expect_message(
+        try parse("{\"id\":6,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}", arena),
+    );
     switch (try decode_params(protocol.SessionParams, good, arena)) {
         .params => |params| try testing.expectEqualStrings("s_1", params.session),
         .failure => return error.TestUnexpectedResult,

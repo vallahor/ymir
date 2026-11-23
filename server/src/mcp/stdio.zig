@@ -70,7 +70,14 @@ pub const Host = struct {
 
     /// Starts every server and returns when each one started or failed. `host` must not move
     /// until `deinit`; `spawns` is read only during this call.
-    pub fn start(host: *Host, gpa: std.mem.Allocator, io: std.Io, clock: Clock, spawns: []const Spawn, sandbox: ?Sandbox) error{SystemResources}!void {
+    pub fn start(
+        host: *Host,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        clock: Clock,
+        spawns: []const Spawn,
+        sandbox: ?Sandbox,
+    ) error{SystemResources}!void {
         assert(spawns.len <= SERVERS_MAX);
         host.* = .{ .gpa = gpa, .io = io, .clock = clock, .spawns = spawns, .sandbox = sandbox };
         if (IS_WINDOWS or spawns.len == 0) return;
@@ -227,7 +234,12 @@ pub const LineChannel = struct {
         return @intCast(@min(left, POLL_MS));
     }
 
-    fn send(context: *anyopaque, bytes: []const u8, _: protocol.Outgoing, deadline_ns: u64) Error!void {
+    fn send(
+        context: *anyopaque,
+        bytes: []const u8,
+        _: protocol.Outgoing,
+        deadline_ns: u64,
+    ) Error!void {
         if (IS_WINDOWS) return error.Unsupported;
         const line: *LineChannel = @ptrCast(@alignCast(context));
         if (line.closed) return error.Closed;
@@ -249,7 +261,9 @@ pub const LineChannel = struct {
                     .AGAIN => {
                         const wait = line.wait_ms(deadline_ns);
                         if (wait == 0) return error.Timeout;
-                        var poll_fd = [1]std.c.pollfd{.{ .fd = line.fd, .events = std.c.POLL.OUT, .revents = 0 }};
+                        var poll_fd = [1]std.c.pollfd{
+                            .{ .fd = line.fd, .events = std.c.POLL.OUT, .revents = 0 },
+                        };
                         _ = std.c.poll(&poll_fd, 1, wait);
                     },
                     else => {
@@ -261,7 +275,12 @@ pub const LineChannel = struct {
         }
     }
 
-    fn receive(context: *anyopaque, arena: std.mem.Allocator, deadline_ns: u64, stop: *const std.atomic.Value(bool)) Error![]const u8 {
+    fn receive(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        deadline_ns: u64,
+        stop: *const std.atomic.Value(bool),
+    ) Error![]const u8 {
         if (IS_WINDOWS) return error.Unsupported;
         const line: *LineChannel = @ptrCast(@alignCast(context));
         while (true) {
@@ -277,7 +296,9 @@ pub const LineChannel = struct {
             const wait = line.wait_ms(deadline_ns);
             if (wait == 0) return error.Timeout;
             if (stop.load(.acquire)) return error.Interrupted;
-            var poll_fd = [1]std.c.pollfd{.{ .fd = line.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            var poll_fd = [1]std.c.pollfd{
+                .{ .fd = line.fd, .events = std.c.POLL.IN, .revents = 0 },
+            };
             if (std.c.poll(&poll_fd, 1, wait) <= 0) continue;
             try line.pending.ensureUnusedCapacity(line.gpa, READ_CHUNK);
             const free = line.pending.unusedCapacitySlice();

@@ -41,13 +41,24 @@ pub fn takes_images(descriptor: *const Descriptor, model: []const u8) bool {
 
 const Pending = struct { message: u32, block: u32 };
 
-pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Request, descriptor: *const Descriptor) BuildError!void {
+pub fn build_body(
+    w: *Writer,
+    scratch: std.mem.Allocator,
+    request: *const Request,
+    descriptor: *const Descriptor,
+) BuildError!void {
     const glm = descriptor.quirks.glm;
     try w.writeAll("{\"model\":");
     try codec.write_string(w, request.model);
     try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    const default_output = if (glm and request.thinking != .off) OUTPUT_GLM_THINKING else OUTPUT_DEFAULT;
-    const field = if (descriptor.quirks.completion_tokens_field) "max_completion_tokens" else "max_tokens";
+    const default_output = if (glm and request.thinking != .off)
+        OUTPUT_GLM_THINKING
+    else
+        OUTPUT_DEFAULT;
+    const field = if (descriptor.quirks.completion_tokens_field)
+        "max_completion_tokens"
+    else
+        "max_tokens";
     try w.print(",\"{s}\":{d}", .{ field, request.max_output orelse default_output });
     if (glm) {
         const kind = if (request.thinking == .off) "disabled" else "enabled";
@@ -104,7 +115,10 @@ pub fn build_body(w: *Writer, scratch: std.mem.Allocator, request: *const Reques
                     const has_image = result_has_image(result);
                     if (has_image and images) {
                         if (pending.items.len >= PENDING_MAX) return error.TooManyImages;
-                        try pending.append(scratch, .{ .message = @intCast(message_index), .block = @intCast(block_index) });
+                        try pending.append(
+                            scratch,
+                            .{ .message = @intCast(message_index), .block = @intCast(block_index) },
+                        );
                     }
                     try write_tool_message(w, result, has_image and !images);
                 }
@@ -258,7 +272,12 @@ fn write_tool_message(w: *Writer, result: types.ToolResult, image_omitted: bool)
 
 /// The images of the tool results just written, in one user message after them: each call's
 /// images behind a text part that names its id.
-fn flush_images(w: *Writer, count: *u32, request: *const Request, pending: *std.ArrayList(Pending)) Writer.Error!void {
+fn flush_images(
+    w: *Writer,
+    count: *u32,
+    request: *const Request,
+    pending: *std.ArrayList(Pending),
+) Writer.Error!void {
     if (pending.items.len == 0) return;
     try separator(w, count);
     try w.writeAll("{\"role\":\"user\",\"content\":[");
@@ -339,11 +358,21 @@ fn choice(state: *stream.State, doc: *const Document, at: Document.Index) stream
         if (doc.tag(calls) == .array) {
             for (0..doc.len(calls)) |position| {
                 const call = doc.element(calls, @intCast(position));
-                const index = stream.small_index(doc, stream.get(doc, call, "index")) orelse continue;
+                const index = stream.small_index(
+                    doc,
+                    stream.get(doc, call, "index"),
+                ) orelse continue;
                 const function = stream.get(doc, call, "function");
                 const id = stream.string(doc, stream.get(doc, call, "id"));
-                if (id.len > 0) try state.tool_start(index, id, stream.string(doc, stream.get(doc, function, "name")));
-                try state.tool_args(index, stream.string(doc, stream.get(doc, function, "arguments")));
+                if (id.len > 0) try state.tool_start(
+                    index,
+                    id,
+                    stream.string(doc, stream.get(doc, function, "name")),
+                );
+                try state.tool_args(
+                    index,
+                    stream.string(doc, stream.get(doc, function, "arguments")),
+                );
             }
         }
     }
@@ -351,7 +380,11 @@ fn choice(state: *stream.State, doc: *const Document, at: Document.Index) stream
     if (reason.len == 0) return;
     const known = std.meta.stringToEnum(FinishReason, reason);
     if (known == .content_filter) {
-        return state.fail(.fatal, "content_filter: the provider stopped the answer (content flagged by its safety filters)");
+        return state.fail(
+            .fatal,
+            "content_filter: the provider stopped the answer (content flagged by its safety " ++
+                "filters)",
+        );
     }
     try state.tool_end_all();
     // The usage chunk comes after the finish reason: the stop waits for it.
@@ -373,7 +406,8 @@ fn class_of_event(doc: *const Document, failure: Document.Index) types.ErrorClas
     const code_text = stream.string(doc, stream.get(doc, failure, "code"));
     const retryable = [_][]const u8{ "rate_limit", "overloaded", "server_error", "timeout" };
     for (retryable) |word| {
-        if (std.mem.find(u8, kind, word) != null or std.mem.find(u8, code_text, word) != null) return .retryable;
+        if (std.mem.find(u8, kind, word) != null or std.mem.find(u8, code_text, word) != null)
+            return .retryable;
     }
     return .fatal;
 }
@@ -399,7 +433,8 @@ pub fn usage_of(doc: *const Document, usage: Document.Index) types.Usage {
     const prompt_count = stream.count(doc, stream.get(doc, usage, "prompt_tokens"));
     out.input = prompt_count -| out.cache_read;
     // Without a reported cache part the uncached input is unknown.
-    out.reported.input = prompt != null and out.reported.cache_read and prompt_count >= out.cache_read;
+    out.reported.input = prompt != null and out.reported.cache_read and
+        prompt_count >= out.cache_read;
     out.output = stream.count(doc, stream.get(doc, usage, "completion_tokens"));
     out.reported.output = stream.integer(doc, stream.get(doc, usage, "completion_tokens")) != null;
     out.cost = stream.number(doc, stream.get(doc, usage, "cost"));

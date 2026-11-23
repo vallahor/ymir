@@ -69,7 +69,12 @@ pub const Channel = struct {
     inbox: std.ArrayList([]u8) = .empty,
     inbox_next: u32 = 0,
 
-    pub fn init(web: *Web, url: []const u8, headers: []const config.Header, message_bytes: u32) Error!Channel {
+    pub fn init(
+        web: *Web,
+        url: []const u8,
+        headers: []const config.Header,
+        message_bytes: u32,
+    ) Error!Channel {
         if (url.len > adapter.URL_BYTES_MAX or headers.len + 3 > HEADERS_MAX) return error.Config;
         const gpa = web.client.allocator;
         const owned_url = try gpa.dupe(u8, url);
@@ -93,7 +98,14 @@ pub const Channel = struct {
             slot.* = .{ .name = name, .value = value };
             done += 1;
         }
-        return .{ .web = web, .gpa = gpa, .url = owned_url, .uri = uri, .headers = owned, .message_bytes = message_bytes };
+        return .{
+            .web = web,
+            .gpa = gpa,
+            .url = owned_url,
+            .uri = uri,
+            .headers = owned,
+            .message_bytes = message_bytes,
+        };
     }
 
     pub fn deinit(channel_state: *Channel) void {
@@ -128,7 +140,12 @@ pub const Channel = struct {
         channel_state.inbox_next = 0;
     }
 
-    fn send(context: *anyopaque, bytes: []const u8, kind: protocol.Outgoing, deadline_ns: u64) Error!void {
+    fn send(
+        context: *anyopaque,
+        bytes: []const u8,
+        kind: protocol.Outgoing,
+        deadline_ns: u64,
+    ) Error!void {
         const channel_state: *Channel = @ptrCast(@alignCast(context));
         try channel_state.finish(deadline_ns, null);
         const gpa = channel_state.gpa;
@@ -143,9 +160,15 @@ pub const Channel = struct {
     /// Ends the session with a DELETE; 200, 202 or 405 is a success. Without a session id
     /// nothing is sent.
     pub fn close(channel_state: *Channel, timeout_ms: u32) Error!void {
-        const deadline_ns = now_ns(channel_state.web.client.io) +| @as(u64, timeout_ms) * std.time.ns_per_ms;
+        const deadline_ns = now_ns(channel_state.web.client.io) +| @as(
+            u64,
+            timeout_ms,
+        ) * std.time.ns_per_ms;
         // The request in flight ends first; its outcome has no reader.
-        channel_state.finish(deadline_ns, null) catch |err| std.log.debug("mcp http: close: {t}", .{err});
+        channel_state.finish(
+            deadline_ns,
+            null,
+        ) catch |err| std.log.debug("mcp http: close: {t}", .{err});
         if (channel_state.session_id_len == 0) return;
         channel_state.gpa.free(channel_state.body);
         channel_state.body = &.{};
@@ -159,12 +182,21 @@ pub const Channel = struct {
     fn start_request(channel_state: *Channel) Error!void {
         channel_state.abort = .{};
         channel_state.finished = .unset;
-        channel_state.request = channel_state.web.client.io.concurrent(post, .{channel_state}) catch return error.Transport;
+        channel_state.request = channel_state.web.client.io.concurrent(
+            post,
+            .{channel_state},
+        ) catch return error.Transport;
     }
 
-    fn receive(context: *anyopaque, arena: std.mem.Allocator, deadline_ns: u64, stop: *const std.atomic.Value(bool)) Error![]const u8 {
+    fn receive(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        deadline_ns: u64,
+        stop: *const std.atomic.Value(bool),
+    ) Error![]const u8 {
         const channel_state: *Channel = @ptrCast(@alignCast(context));
-        if (channel_state.inbox_next == channel_state.inbox.items.len) try channel_state.finish(deadline_ns, stop);
+        if (channel_state.inbox_next == channel_state.inbox.items.len)
+            try channel_state.finish(deadline_ns, stop);
         if (channel_state.inbox_next == channel_state.inbox.items.len) return error.Closed;
         const message = channel_state.inbox.items[channel_state.inbox_next];
         channel_state.inbox_next += 1;
@@ -172,15 +204,24 @@ pub const Channel = struct {
     }
 
     /// Waits for the POST in flight; a stop or the deadline aborts it.
-    fn finish(channel_state: *Channel, deadline_ns: u64, stop: ?*const std.atomic.Value(bool)) Error!void {
+    fn finish(
+        channel_state: *Channel,
+        deadline_ns: u64,
+        stop: ?*const std.atomic.Value(bool),
+    ) Error!void {
         var request = channel_state.request orelse return;
         const io = channel_state.web.client.io;
         var ended: ?Error = null;
         // With a stop flag, each pass waits up to POLL_MS to look at it; the deadline bounds
         // the passes. With none, one wait runs to the deadline.
         while (true) {
-            const until_ns = if (stop == null) deadline_ns else @min(deadline_ns, now_ns(io) +| @as(u64, POLL_MS) * std.time.ns_per_ms);
-            const until: std.Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(until_ns), .clock = .awake } };
+            const until_ns = if (stop == null) deadline_ns else @min(
+                deadline_ns,
+                now_ns(io) +| @as(u64, POLL_MS) * std.time.ns_per_ms,
+            );
+            const until: std.Io.Timeout = .{ .deadline = .{ .raw = .fromNanoseconds(
+                until_ns,
+            ), .clock = .awake } };
             // The flag and the deadline below decide; the wait only blocks.
             channel_state.finished.waitTimeout(io, until) catch |err| switch (err) {
                 error.Timeout, error.Canceled => {},
@@ -216,7 +257,14 @@ pub const Channel = struct {
         var arena_state: std.heap.ArenaAllocator = .init(channel_state.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const connection = switch (transport.connect(client, &web.detached, &web.lookups, channel_state.url, &channel_state.abort, transport.CONNECT_TIMEOUT_MS) catch |err| switch (err) {
+        const connection = switch (transport.connect(
+            client,
+            &web.detached,
+            &web.lookups,
+            channel_state.url,
+            &channel_state.abort,
+            transport.CONNECT_TIMEOUT_MS,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Transport,
         }) {
@@ -240,12 +288,18 @@ pub const Channel = struct {
             count += 1;
         }
         if (channel_state.session_id_len > 0) {
-            headers[count] = .{ .name = "mcp-session-id", .value = channel_state.session_id[0..channel_state.session_id_len] };
+            headers[count] = .{
+                .name = "mcp-session-id",
+                .value = channel_state.session_id[0..channel_state.session_id_len],
+            };
             count += 1;
         }
         var request = client.request(channel_state.method, channel_state.uri, .{
             .redirect_behavior = .not_allowed,
-            .headers = if (deleting) .{} else .{ .content_type = .{ .override = "application/json" } },
+            .headers = if (deleting)
+                .{}
+            else
+                .{ .content_type = .{ .override = "application/json" } },
             .extra_headers = headers[0..count],
             .connection = connection,
         }) catch {
@@ -273,7 +327,8 @@ pub const Channel = struct {
             else => error.Transport,
         };
         var event_stream = false;
-        if (response.head.content_type) |kind| event_stream = std.ascii.startsWithIgnoreCase(kind, "text/event-stream");
+        if (response.head.content_type) |kind|
+            event_stream = std.ascii.startsWithIgnoreCase(kind, "text/event-stream");
         var headers_seen = response.head.iterateHeaders();
         var session: []const u8 = "";
         while (headers_seen.next()) |header| {
@@ -291,7 +346,11 @@ pub const Channel = struct {
                 for (session) |byte| if (byte < 0x21 or byte > 0x7e) return error.Protocol;
                 @memcpy(channel_state.session_id[0..session.len], session);
                 channel_state.session_id_len = @intCast(session.len);
-            } else if (!std.mem.eql(u8, session, channel_state.session_id[0..channel_state.session_id_len])) {
+            } else if (!std.mem.eql(
+                u8,
+                session,
+                channel_state.session_id[0..channel_state.session_id_len],
+            )) {
                 return error.Protocol;
             }
         }
@@ -300,7 +359,10 @@ pub const Channel = struct {
             .notification => {
                 if (status != .accepted) return error.Protocol;
                 const reader = response.reader(&transfer_buffer);
-                const rest = reader.allocRemaining(arena, .limited(EMPTY_BODY_READ_MAX)) catch |err| switch (err) {
+                const rest = reader.allocRemaining(
+                    arena,
+                    .limited(EMPTY_BODY_READ_MAX),
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.StreamTooLong => return error.Protocol,
                     error.ReadFailed => return error.Transport,
@@ -320,7 +382,10 @@ pub const Channel = struct {
         const body = reader.allocRemaining(arena, .limited(limit)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return error.Limit,
-            error.ReadFailed => return if (channel_state.abort.is_set()) error.Interrupted else error.Transport,
+            error.ReadFailed => return if (channel_state.abort.is_set())
+                error.Interrupted
+            else
+                error.Transport,
         };
         channel_state.clear_inbox();
         if (!event_stream) return channel_state.keep(body);
@@ -430,11 +495,14 @@ const FakeHttp = struct {
                 var versioned = false;
                 var headers = request.iterateHeaders();
                 while (headers.next()) |header| {
-                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id") and header.value.len <= session_buffer.len) {
+                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id") and
+                        header.value.len <= session_buffer.len)
+                    {
                         @memcpy(session_buffer[0..header.value.len], header.value);
                         session = session_buffer[0..header.value.len];
                     }
-                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-protocol-version")) versioned = true;
+                    if (std.ascii.eqlIgnoreCase(header.name, "mcp-protocol-version"))
+                        versioned = true;
                 }
                 const method = request.head.method;
                 var body_buffer: [4096]u8 = undefined;
@@ -444,7 +512,13 @@ const FakeHttp = struct {
                 else
                     0;
                 served += 1;
-                fake.respond(&request, method, body_storage[0..length], session, versioned) catch break;
+                fake.respond(
+                    &request,
+                    method,
+                    body_storage[0..length],
+                    session,
+                    versioned,
+                ) catch break;
             }
         }
     }
@@ -461,7 +535,14 @@ const FakeHttp = struct {
         return body[at..end];
     }
 
-    fn respond(fake: *FakeHttp, request: *std.http.Server.Request, method: std.http.Method, body: []const u8, session: []const u8, versioned: bool) !void {
+    fn respond(
+        fake: *FakeHttp,
+        request: *std.http.Server.Request,
+        method: std.http.Method,
+        body: []const u8,
+        session: []const u8,
+        versioned: bool,
+    ) !void {
         var text_buffer: [512]u8 = undefined;
         const json: std.http.Header = .{ .name = "content-type", .value = "application/json" };
         const initialize = has(body, "\"method\":\"initialize\"");
@@ -476,24 +557,46 @@ const FakeHttp = struct {
             fake.sessions += 1;
             var id_buffer: [8]u8 = undefined;
             const id = try std.mem.print(&id_buffer, "s-{d}", .{fake.sessions});
-            const answer = try std.mem.print(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"web\",\"version\":\"1\"}}}}}}", .{id_of(body)});
-            if (fake.mode == .late_id) return request.respond(answer, .{ .extra_headers = &.{json} });
-            return request.respond(answer, .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = id } } });
+            const answer = try std.mem.print(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s}," ++
+                "\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":" ++
+                "{{}}}},\"serverInfo\":{{\"name\":\"web\",\"version\":\"1\"}}}}}}", .{id_of(body)});
+            if (fake.mode == .late_id)
+                return request.respond(answer, .{ .extra_headers = &.{json} });
+            return request.respond(
+                answer,
+                .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = id } } },
+            );
         }
         var current_buffer: [8]u8 = undefined;
         const current = try std.mem.print(&current_buffer, "s-{d}", .{fake.sessions});
         const matches = std.mem.eql(u8, session, current);
         if (matches) fake.session_seen += 1;
         if (!has(body, "\"id\":")) {
-            if (fake.mode == .notification_body) return request.respond("{}", .{ .extra_headers = &.{json} });
+            if (fake.mode == .notification_body)
+                return request.respond("{}", .{ .extra_headers = &.{json} });
             return request.respond("", .{ .status = .accepted });
         }
-        if (!matches and fake.mode != .late_id) return request.respond("", .{ .status = .bad_request });
+        if (!matches and fake.mode != .late_id)
+            return request.respond("", .{ .status = .bad_request });
         if (has(body, "\"method\":\"tools/list\"")) {
-            const name = if (fake.mode == .gone_changed and fake.sessions > 1) "fetch2" else "fetch";
-            const events = try std.mem.print(&text_buffer, "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{s},\ndata: \"result\":{{\"tools\":[{{\"name\":\"{s}\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}\n\n", .{ id_of(body), name });
-            const stream: std.http.Header = .{ .name = "content-type", .value = "text/event-stream" };
-            if (fake.mode == .late_id) return request.respond(events, .{ .extra_headers = &.{ stream, .{ .name = "mcp-session-id", .value = "s-1" } } });
+            const name = if (fake.mode == .gone_changed and fake.sessions > 1)
+                "fetch2"
+            else
+                "fetch";
+            const events = try std.mem.print(&text_buffer, "event: message\ndata: " ++
+                "{{\"jsonrpc\":\"2.0\",\"id\":{s},\ndata: \"result\":{{\"tools\":[{{\"name\":" ++
+                "\"{s}\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}\n\n", .{
+                id_of(body),
+                name,
+            });
+            const stream: std.http.Header = .{
+                .name = "content-type",
+                .value = "text/event-stream",
+            };
+            if (fake.mode == .late_id) return request.respond(
+                events,
+                .{ .extra_headers = &.{ stream, .{ .name = "mcp-session-id", .value = "s-1" } } },
+            );
             return request.respond(events, .{ .extra_headers = &.{stream} });
         }
         fake.calls += 1;
@@ -505,11 +608,18 @@ const FakeHttp = struct {
                 };
                 return;
             },
-            .gone_once, .gone_changed => if (fake.calls == 1) return request.respond("", .{ .status = .not_found }),
+            .gone_once, .gone_changed => if (fake.calls == 1)
+                return request.respond("", .{ .status = .not_found }),
             else => {},
         }
-        const answer = try std.mem.print(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"fetched\"}}]}}}}", .{id_of(body)});
-        if (fake.mode == .other_id) return request.respond(answer, .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = "s-9" } } });
+        const answer = try std.mem.print(&text_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s}," ++
+            "\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"fetched\"}}]}}}}", .{id_of(
+            body,
+        )});
+        if (fake.mode == .other_id) return request.respond(
+            answer,
+            .{ .extra_headers = &.{ json, .{ .name = "mcp-session-id", .value = "s-9" } } },
+        );
         return request.respond(answer, .{ .extra_headers = &.{json} });
     }
 };
@@ -529,16 +639,33 @@ const HttpFixture = struct {
         const io = testing.io;
         fixture.fake = try FakeHttp.init(io);
         fixture.fake.mode = mode;
-        fixture.serving = io.concurrent(FakeHttp.serve, .{ &fixture.fake, io, requests }) catch |err| {
+        fixture.serving = io.concurrent(
+            FakeHttp.serve,
+            .{ &fixture.fake, io, requests },
+        ) catch |err| {
             fixture.fake.listener.deinit(io);
             return err;
         };
         fixture.web = .init(testing.allocator, io);
         var url_buffer: [64]u8 = undefined;
-        const url = std.mem.print(&url_buffer, "http://127.0.0.1:{d}/mcp", .{fixture.fake.port}) catch unreachable;
-        fixture.channel_state = Channel.init(&fixture.web, url, &.{.{ .name = "Authorization", .value = "Bearer t" }}, client_module.MESSAGE_BYTES_DEFAULT) catch unreachable;
+        const url = std.mem.print(
+            &url_buffer,
+            "http://127.0.0.1:{d}/mcp",
+            .{fixture.fake.port},
+        ) catch unreachable;
+        fixture.channel_state = Channel.init(
+            &fixture.web,
+            url,
+            &.{.{ .name = "Authorization", .value = "Bearer t" }},
+            client_module.MESSAGE_BYTES_DEFAULT,
+        ) catch unreachable;
         fixture.system = .init(io);
-        fixture.client = .init(io, fixture.system.clock(), fixture.channel_state.channel(), .{ .timeout_ms = timeout_ms });
+        fixture.client = .init(
+            io,
+            fixture.system.clock(),
+            fixture.channel_state.channel(),
+            .{ .timeout_ms = timeout_ms },
+        );
         fixture.arena_state = .init(testing.allocator);
         fixture.stop = .init(false);
     }

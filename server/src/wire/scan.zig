@@ -203,7 +203,8 @@ pub fn unescape(inner: []const u8, out: []u8) usize {
         var code_point: u21 = hex4(inner[index + 2 .. index + 6]);
         index += 6;
         if (code_point >= 0xd800 and code_point <= 0xdbff) {
-            const pair = index + 6 <= inner.len and inner[index] == '\\' and inner[index + 1] == 'u';
+            const pair = index + 6 <= inner.len and inner[index] == '\\' and
+                inner[index + 1] == 'u';
             const low: u21 = if (pair) hex4(inner[index + 2 .. index + 6]) else 0;
             if (low >= 0xdc00 and low <= 0xdfff) {
                 code_point = 0x10000 + ((code_point - 0xd800) << 10) + (low - 0xdc00);

@@ -79,7 +79,8 @@ pub const Net = struct {
 
     /// The mode the process gets: an allowlist without a proxy is the closed `localhost`.
     pub fn effective(net: Net) NetMode {
-        if (net.mode == .allowlist and (net.http_port == 0 or net.socks_port == 0)) return .localhost;
+        if (net.mode == .allowlist and (net.http_port == 0 or net.socks_port == 0))
+            return .localhost;
         return net.mode;
     }
 };
@@ -166,7 +167,10 @@ pub fn in_tree(path: []const u8, tree: []const u8) bool {
 pub fn glob_tree(glob: []const u8, folder: bool) ?[]const u8 {
     if (!std.fs.path.isAbsolute(glob)) return null;
     const suffix = "/**";
-    const literal = if (std.mem.endsWith(u8, glob, suffix)) glob[0 .. glob.len - suffix.len] else glob;
+    const literal = if (std.mem.endsWith(u8, glob, suffix))
+        glob[0 .. glob.len - suffix.len]
+    else
+        glob;
     if (literal.len == 0 or std.mem.eql(u8, literal, "/")) return null;
     if (std.mem.findAny(u8, literal, "*?[{|") != null) return null;
     if (literal.len == glob.len and folder) return null;
@@ -243,7 +247,8 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         }
     }
     if (builtin.os.tag != .windows) {
-        if (exists(io, "/tmp")) try append_unique(arena, &write, try real_path_lenient_abs(arena, io, "/tmp"));
+        if (exists(io, "/tmp"))
+            try append_unique(arena, &write, try real_path_lenient_abs(arena, io, "/tmp"));
     }
     var home: []const u8 = "";
     if (inputs.home.len > 0) {
@@ -254,12 +259,16 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         if (home.len > 0) {
             for (CACHE_TREES) |tree| {
                 const path = try std.fs.path.join(arena, &.{ home, tree });
-                if (exists(io, path)) try append_unique(arena, &write, try real_path_lenient_abs(arena, io, path));
+                if (exists(io, path))
+                    try append_unique(arena, &write, try real_path_lenient_abs(arena, io, path));
             }
         }
     }
     for (inputs.rules) |rule| {
-        try rules.append(arena, .{ .path = try real_path_lenient_abs(arena, io, rule.path), .write = rule.write });
+        try rules.append(
+            arena,
+            .{ .path = try real_path_lenient_abs(arena, io, rule.path), .write = rule.write },
+        );
     }
 
     var hide: std.ArrayList(Hide) = .empty;
@@ -272,12 +281,20 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     for (inputs.deny) |item| {
         const folder = is_folder(io, item.pattern);
         const tree = glob_tree(item.pattern, folder) orelse continue;
-        try deny.append(arena, .{ .path = try real_path_lenient_abs(arena, io, tree), .read = item.read, .why = item.why });
+        try deny.append(
+            arena,
+            .{ .path = try real_path_lenient_abs(
+                arena,
+                io,
+                tree,
+            ), .read = item.read, .why = item.why },
+        );
     }
     var own: std.ArrayList([]const u8) = .empty;
     for (inputs.own) |tree| try own.append(arena, try real_path_lenient_abs(arena, io, tree));
     var sockets: std.ArrayList([]const u8) = .empty;
-    for (inputs.sockets_deny) |socket| try sockets.append(arena, try real_path_lenient_abs(arena, io, socket));
+    for (inputs.sockets_deny) |socket|
+        try sockets.append(arena, try real_path_lenient_abs(arena, io, socket));
 
     if (write.items.len > LIST_MAX or rules.items.len > LIST_MAX or hide.items.len > LIST_MAX or
         deny.items.len > LIST_MAX or own.items.len > LIST_MAX or sockets.items.len > LIST_MAX)
@@ -311,11 +328,19 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
 /// linked worktree's `config.worktree` stay read-only. Git runs hooks and config commands
 /// later, outside the sandbox, and neither shows in a diff. Tracked hook folders (`.husky`)
 /// stay writable: they show in the diff.
-fn git_rules(arena: std.mem.Allocator, io: std.Io, root: []const u8, rules: *std.ArrayList(Rule)) BuildError!void {
+fn git_rules(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    rules: *std.ArrayList(Rule),
+) BuildError!void {
     const git = try std.fs.path.join(arena, &.{ root, ".git" });
     if (!is_folder(io, git)) return;
     for ([_][]const u8{ "hooks", "config", "config.worktree" }) |name| {
-        try rules.append(arena, .{ .path = try std.fs.path.join(arena, &.{ git, name }), .write = false });
+        try rules.append(
+            arena,
+            .{ .path = try std.fs.path.join(arena, &.{ git, name }), .write = false },
+        );
     }
     const worktrees = try std.fs.path.join(arena, &.{ git, "worktrees" });
     var dir = std.Io.Dir.cwd().openDir(io, worktrees, .{ .iterate = true }) catch return;
@@ -339,7 +364,11 @@ fn is_own(own: []const []const u8, path: []const u8) bool {
     return false;
 }
 
-fn append_unique(arena: std.mem.Allocator, list: *std.ArrayList([]const u8), item: []const u8) BuildError!void {
+fn append_unique(
+    arena: std.mem.Allocator,
+    list: *std.ArrayList([]const u8),
+    item: []const u8,
+) BuildError!void {
     for (list.items) |existing| {
         if (std.mem.eql(u8, existing, item)) return;
     }
@@ -384,7 +413,10 @@ fn guarded_folders(
             if (is_link(io, at)) {
                 const parent = std.fs.path.dirname(at) orelse break;
                 const real_parent = try real_path_lenient_abs(arena, io, parent);
-                const link = try std.fs.path.join(arena, &.{ real_parent, std.fs.path.basename(at) });
+                const link = try std.fs.path.join(
+                    arena,
+                    &.{ real_parent, std.fs.path.basename(at) },
+                );
                 if (!contains(out.items, link)) try out.append(arena, link);
             }
             current = std.fs.path.dirname(at);
@@ -412,14 +444,22 @@ fn is_folder(io: std.Io, path: []const u8) bool {
 }
 
 fn is_link(io: std.Io, path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    const stat = std.Io.Dir.cwd().statFile(
+        io,
+        path,
+        .{ .follow_symlinks = false },
+    ) catch return false;
     return stat.kind == .sym_link;
 }
 
 /// The real path of `path`, also when its last parts do not exist yet: the longest existing
 /// prefix is resolved and the rest is joined to it, so a rule on a missing tree still holds
 /// when the tree appears.
-pub fn real_path_lenient(arena: std.mem.Allocator, io: std.Io, path: []const u8) error{ OutOfMemory, NotAbsolute }![]const u8 {
+pub fn real_path_lenient(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) error{ OutOfMemory, NotAbsolute }![]const u8 {
     if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
     var head: []const u8 = path;
     var depth: u32 = 0;
@@ -438,7 +478,11 @@ pub fn real_path_lenient(arena: std.mem.Allocator, io: std.Io, path: []const u8)
     return arena.dupe(u8, path);
 }
 
-fn real_path_lenient_abs(arena: std.mem.Allocator, io: std.Io, path: []const u8) BuildError![]const u8 {
+fn real_path_lenient_abs(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) BuildError![]const u8 {
     return real_path_lenient(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A relative path stays as given: it matches nothing, and the code check holds.
@@ -479,7 +523,10 @@ test "sandbox profile: the key tells profiles apart" {
 test "sandbox profile: writable follows the roots, the rules in order and the denials" {
     const profile: Profile = .{
         .write_roots = &.{"/p"},
-        .write_rules = &.{ .{ .path = "/p/.ymir/local", .write = false }, .{ .path = "/p/.ymir/local/worktrees", .write = true } },
+        .write_rules = &.{
+            .{ .path = "/p/.ymir/local", .write = false },
+            .{ .path = "/p/.ymir/local/worktrees", .write = true },
+        },
         .deny = &.{.{ .path = "/p/locked", .read = false, .why = "r" }},
     };
     try testing.expect(profile.writable("/p/a"));
@@ -511,7 +558,11 @@ test "sandbox profile: build resolves roots, adds git rules, lowers denials and 
         .write = &.{root},
         .hide = &.{.{ .path = hidden, .tree = true }},
         .deny = &.{
-            .{ .pattern = locked, .read = false, .why = "the project policy rule \"deny file.write locked/**\"" },
+            .{
+                .pattern = locked,
+                .read = false,
+                .why = "the project policy rule \"deny file.write locked/**\"",
+            },
             .{ .pattern = wide, .read = true, .why = "wide" },
         },
     });
@@ -522,19 +573,32 @@ test "sandbox profile: build resolves roots, adds git rules, lowers denials and 
     var worktree_config = false;
     for (profile.write_rules) |rule| {
         if (std.mem.endsWith(u8, rule.path, ".git/hooks") and !rule.write) hooks = true;
-        if (std.mem.endsWith(u8, rule.path, "worktrees/w1/config.worktree") and !rule.write) worktree_config = true;
+        if (std.mem.endsWith(u8, rule.path, "worktrees/w1/config.worktree") and !rule.write)
+            worktree_config = true;
     }
     try testing.expect(hooks);
     try testing.expect(worktree_config);
     // The wide glob stays with the code check; the tree glob becomes a denial (missing tree).
     try testing.expectEqual(@as(usize, 1), profile.deny.len);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ real_root, "locked" }), profile.deny[0].path);
+    try testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ real_root, "locked" }),
+        profile.deny[0].path,
+    );
     // The hidden path is stored by its real spelling.
     const real_base = try paths.real_path(arena, io, base);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ real_base, "lreal/.hidden" }), profile.hide[0].path);
+    try testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ real_base, "lreal/.hidden" }),
+        profile.hide[0].path,
+    );
     // Guarded: the folder above the hidden path, the link on its way, the folder above .git/hooks.
-    try testing.expect(contains(profile.guarded, try std.fs.path.join(arena, &.{ real_base, "lreal" })));
-    try testing.expect(contains(profile.guarded, try std.fs.path.join(arena, &.{ real_base, "lsub" })));
-    try testing.expect(contains(profile.guarded, try std.fs.path.join(arena, &.{ real_root, ".git" })));
+    try testing.expect(
+        contains(profile.guarded, try std.fs.path.join(arena, &.{ real_base, "lreal" })),
+    );
+    try testing.expect(
+        contains(profile.guarded, try std.fs.path.join(arena, &.{ real_base, "lsub" })),
+    );
+    try testing.expect(
+        contains(profile.guarded, try std.fs.path.join(arena, &.{ real_root, ".git" })),
+    );
     try testing.expect(contains(profile.guarded, real_root));
 }

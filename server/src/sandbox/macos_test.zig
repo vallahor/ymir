@@ -44,7 +44,11 @@ const Fixture = struct {
         try fixture.tmp.dir.createDirPath(io, "home");
         try fixture.tmp.dir.writeFile(io, .{ .sub_path = "home/.secret", .data = "s3cret\n" });
         // The kernel sees real paths: `/var/folders` is `/private/var/folders`.
-        fixture.base = try paths.real_path(arena, io, try fixture.tmp.dir.realPathFileAlloc(io, ".", arena));
+        fixture.base = try paths.real_path(
+            arena,
+            io,
+            try fixture.tmp.dir.realPathFileAlloc(io, ".", arena),
+        );
         fixture.root = try std.fs.path.join(arena, &.{ fixture.base, "root" });
         fixture.home = try std.fs.path.join(arena, &.{ fixture.base, "home" });
         return true;
@@ -60,7 +64,10 @@ const Fixture = struct {
         return profile_module.build(arena, testing.io, .{
             .write = &.{fixture.root},
             .home = fixture.home,
-            .hide = &.{.{ .path = try std.fs.path.join(arena, &.{ fixture.home, ".secret" }), .tree = false }},
+            .hide = &.{.{ .path = try std.fs.path.join(
+                arena,
+                &.{ fixture.home, ".secret" },
+            ), .tree = false }},
             .deny = &.{.{
                 .pattern = try std.fs.path.join(arena, &.{ fixture.root, "locked/**" }),
                 .read = false,
@@ -75,14 +82,22 @@ const Fixture = struct {
         const arena = fixture.arena_state.allocator();
         const home_entry = try arena.print("HOME={s}", .{fixture.home});
         var missing: guard.Capabilities = .empty;
-        return guard.run(testing.allocator, testing.io, fixture.system.clock(), &fixture.seatbelt, .{
-            .profile = p,
-            .options = .{
-                .argv = &.{ "/bin/bash", "-c", script },
-                .env = &.{ "PATH=/usr/bin:/bin", home_entry },
-                .cwd = fixture.root,
+        return guard.run(
+            testing.allocator,
+            testing.io,
+            fixture.system.clock(),
+            &fixture.seatbelt,
+            .{
+                .profile = p,
+                .options = .{
+                    .argv = &.{ "/bin/bash", "-c", script },
+                    .env = &.{ "PATH=/usr/bin:/bin", home_entry },
+                    .cwd = fixture.root,
+                },
             },
-        }, TIMEOUT_NS, &missing);
+            TIMEOUT_NS,
+            &missing,
+        );
     }
 
     fn exists(fixture: *Fixture, sub_path: []const u8) bool {
@@ -92,7 +107,11 @@ const Fixture = struct {
 };
 
 fn refused(output: *const process.Child.Output) bool {
-    return !output.end.success() and std.mem.find(u8, output.stderr, "Operation not permitted") != null;
+    return !output.end.success() and std.mem.find(
+        u8,
+        output.stderr,
+        "Operation not permitted",
+    ) != null;
 }
 
 test "sandbox macos: writes stay in the root" {
@@ -111,7 +130,14 @@ test "sandbox macos: writes stay in the root" {
     try testing.expect(refused(&outside));
     try testing.expect(!fixture.exists("out/a"));
     var hint_buffer: [1024]u8 = undefined;
-    const hint = guard.explain(&p, fixture.root, false, outside.stdout, outside.stderr, &hint_buffer).?;
+    const hint = guard.explain(
+        &p,
+        fixture.root,
+        false,
+        outside.stdout,
+        outside.stderr,
+        &hint_buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, hint, "outside the writable trees") != null);
 }
 
@@ -126,7 +152,13 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
     defer plain.deinit(testing.allocator);
     try testing.expect(!plain.end.success());
 
-    try guard.add_ps(&fixture.seatbelt, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.home);
+    try guard.add_ps(
+        &fixture.seatbelt,
+        fixture.arena_state.allocator(),
+        testing.allocator,
+        testing.io,
+        fixture.home,
+    );
     try testing.expect(fixture.exists("home/Library/Caches/ymir/sandbox-bin/ps"));
     var copied = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
     defer copied.deinit(testing.allocator);
@@ -135,7 +167,13 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
 
     // The second guard finds the copy and makes none.
     var again = guard.detect(testing.allocator, testing.io, .seatbelt);
-    try guard.add_ps(&again, fixture.arena_state.allocator(), testing.allocator, testing.io, fixture.home);
+    try guard.add_ps(
+        &again,
+        fixture.arena_state.allocator(),
+        testing.allocator,
+        testing.io,
+        fixture.home,
+    );
     try testing.expectEqualStrings(fixture.seatbelt.ps_dir, again.ps_dir);
 }
 
@@ -168,7 +206,14 @@ test "sandbox macos: python, nested bash and a link do not leave the root" {
         try testing.expect(refused(&python));
         try testing.expect(!fixture.exists("out/p"));
         var hint_buffer: [1024]u8 = undefined;
-        const hint = guard.explain(&p, fixture.root, false, python.stdout, python.stderr, &hint_buffer).?;
+        const hint = guard.explain(
+            &p,
+            fixture.root,
+            false,
+            python.stdout,
+            python.stderr,
+            &hint_buffer,
+        ).?;
         try testing.expect(std.mem.find(u8, hint, "/out/p") != null);
     }
 }
@@ -184,12 +229,22 @@ test "sandbox macos: hidden paths, deny rules and git hooks" {
     try testing.expect(refused(&hidden));
     try testing.expect(std.mem.find(u8, hidden.stdout, "s3cret") == null);
     var hint_buffer: [1024]u8 = undefined;
-    try testing.expectEqual(@as(?[]const u8, null), guard.explain(&p, fixture.root, false, hidden.stdout, hidden.stderr, &hint_buffer));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        guard.explain(&p, fixture.root, false, hidden.stdout, hidden.stderr, &hint_buffer),
+    );
 
     var locked = try fixture.bash(&p, "touch locked/x");
     defer locked.deinit(testing.allocator);
     try testing.expect(refused(&locked));
-    const hint = guard.explain(&p, fixture.root, false, locked.stdout, locked.stderr, &hint_buffer).?;
+    const hint = guard.explain(
+        &p,
+        fixture.root,
+        false,
+        locked.stdout,
+        locked.stderr,
+        &hint_buffer,
+    ).?;
     try testing.expect(std.mem.find(u8, hint, "deny file.write locked/**") != null);
 
     // A move of the guarded folder would take the denied tree from under its rule.
@@ -219,7 +274,9 @@ fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
             const line = reader.interface.takeDelimiterInclusive('\n') catch return;
             if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
         }
-        writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+        writer.interface.writeAll(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ) catch return;
         writer.interface.flush() catch return;
     }
 }
@@ -254,13 +311,24 @@ test "sandbox macos: the network is closed, or open only through the proxy" {
     try proxy.start(io);
     const shell = try proxy.add_token(io);
     const token = try arena.dupe(u8, &shell.token);
-    const open = try fixture.profile(.{ .mode = .allowlist, .http_port = proxy.http_port, .socks_port = proxy.socks_port, .token = token });
+    const open = try fixture.profile(.{
+        .mode = .allowlist,
+        .http_port = proxy.http_port,
+        .socks_port = proxy.socks_port,
+        .token = token,
+    });
 
     // The environment names the proxy; `--noproxy ''` makes curl use it for 127.0.0.1 too.
-    var plain = try fixture.bash(&open, try arena.print("curl -sS --max-time 15 --noproxy '' {s}", .{url}));
+    var plain = try fixture.bash(
+        &open,
+        try arena.print("curl -sS --max-time 15 --noproxy '' {s}", .{url}),
+    );
     defer plain.deinit(gpa);
     try testing.expectEqualStrings("ok", plain.stdout);
-    var tunnel = try fixture.bash(&open, try arena.print("curl -sS --max-time 15 --noproxy '' -p {s}", .{url}));
+    var tunnel = try fixture.bash(
+        &open,
+        try arena.print("curl -sS --max-time 15 --noproxy '' -p {s}", .{url}),
+    );
     defer tunnel.deinit(gpa);
     try testing.expectEqualStrings("ok", tunnel.stdout);
     // Past the proxy (NO_PROXY has 127.0.0.1): the sandbox refuses the port.
@@ -268,7 +336,10 @@ test "sandbox macos: the network is closed, or open only through the proxy" {
     defer direct.deinit(gpa);
     try testing.expect(!direct.end.success());
     // Off the list: the proxy answers 403.
-    var off_list = try fixture.bash(&open, try arena.print("curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/", .{port +% 1}));
+    var off_list = try fixture.bash(&open, try arena.print(
+        "curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/",
+        .{port +% 1},
+    ));
     defer off_list.deinit(gpa);
     try testing.expectEqualStrings("403", off_list.stdout);
 }
@@ -293,7 +364,13 @@ test "sandbox macos: start time per shell" {
         try testing.expect(output.end.success());
         output.deinit(testing.allocator);
         const plain_start = clock.monotonic_ns();
-        var bare = try process.Child.run(testing.allocator, testing.io, clock, .{ .argv = &.{"/usr/bin/true"}, .env = &.{} }, TIMEOUT_NS);
+        var bare = try process.Child.run(
+            testing.allocator,
+            testing.io,
+            clock,
+            .{ .argv = &.{"/usr/bin/true"}, .env = &.{} },
+            TIMEOUT_NS,
+        );
         plain_ns += clock.monotonic_ns() - plain_start;
         bare.deinit(testing.allocator);
     }

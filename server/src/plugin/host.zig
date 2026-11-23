@@ -79,7 +79,8 @@ pub const Found = struct {
     @"error": []const u8 = "",
 
     fn selected(found: Found) bool {
-        return found.@"error".len == 0 and found.trusted and found.enabled and found.roles.? != .client;
+        return found.@"error".len == 0 and found.trusted and found.enabled and
+            found.roles.? != .client;
     }
 };
 
@@ -104,9 +105,23 @@ pub const InstallError = error{
     PackagePublish,
 };
 /// Why a trust, enable, disable or configuration change is refused.
-pub const ChangeError = error{ ConfigInvalid, IdInvalid, StoreOpen, StoreBusy, StoreRead, PluginUnusable, ContentUnreadable, TrustMissing, ConsentWrite, ConsentCommit };
+pub const ChangeError = error{
+    ConfigInvalid,
+    IdInvalid,
+    StoreOpen,
+    StoreBusy,
+    StoreRead,
+    PluginUnusable,
+    ContentUnreadable,
+    TrustMissing,
+    ConsentWrite,
+    ConsentCommit,
+};
 /// Why a reload is refused: a step of one plugin, or the publish of the set.
-pub const ReloadError = error{ PluginFolderOpen, RegisterRefused } || Package.LoadError || Registry.PublishError;
+pub const ReloadError = error{
+    PluginFolderOpen,
+    RegisterRefused,
+} || Package.LoadError || Registry.PublishError;
 pub const Error = InstallError || ChangeError || ReloadError;
 
 /// The detail of a refusal.
@@ -129,7 +144,10 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
         error.SourceRefused, error.PluginUnusable => d.cause,
         error.FolderMake => "the plugin folder cannot be made",
         error.FolderRead => "the plugin folder cannot be read",
-        error.FolderNotFolder => arena.print("{s} is not a folder (a link is refused)", .{d.subject}),
+        error.FolderNotFolder => arena.print(
+            "{s} is not a folder (a link is refused)",
+            .{d.subject},
+        ),
         error.FolderOpen => "the plugin folder does not open",
         error.AlreadyInstalled => arena.print("the plugin {s} is already installed", .{d.subject}),
         error.StageMake => "the install stage cannot be made",
@@ -158,7 +176,10 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
         error.ProviderTwice,
         error.DescriptorTwice,
         => |publish_error| Registry.describe(arena, publish_error, d.publish),
-        else => |load_error| arena.print("plugin {s}: {s}", .{ d.subject, try Package.describe(arena, load_error, d.package) }),
+        else => |load_error| arena.print(
+            "plugin {s}: {s}",
+            .{ d.subject, try Package.describe(arena, load_error, d.package) },
+        ),
     };
 }
 
@@ -688,7 +709,12 @@ fn copy_file(
     path: []const u8,
     diagnostics: ?*Diagnostics,
 ) (CopyError || Allocator.Error)!void {
-    const bytes = from.readFileAlloc(io, path, scratch, .limited(FILE_BYTES_MAX)) catch |err| switch (err) {
+    const bytes = from.readFileAlloc(
+        io,
+        path,
+        scratch,
+        .limited(FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refuse(CopyError, diagnostics, .{ .subject = path }, error.FileRead),
     };
@@ -730,7 +756,8 @@ fn hash_file(hash: *std.crypto.hash.sha2.Sha256, io: Io, dir: Io.Dir, path: []co
 }
 const testing = std.testing;
 
-const MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+const MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
+    "\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 const ENTRY =
     \\return function(operation, input, config)
     \\  if operation == "register" then
@@ -778,8 +805,14 @@ const Fixture = struct {
     }
 
     fn write_source(fixture: *Fixture, manifest: []const u8, entry: []const u8) !void {
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.json", .data = manifest });
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "source/plugin.lua", .data = entry });
+        try fixture.tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "source/plugin.json", .data = manifest },
+        );
+        try fixture.tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "source/plugin.lua", .data = entry },
+        );
     }
 
     fn path(fixture: *Fixture, name: []const u8) ![]const u8 {
@@ -810,7 +843,12 @@ const Fixture = struct {
 
 const AnyError = Error || Allocator.Error;
 
-fn expect_refused(arena: Allocator, result: AnyError!void, diagnostics: *const Diagnostics, part: []const u8) !void {
+fn expect_refused(
+    arena: Allocator,
+    result: AnyError!void,
+    diagnostics: *const Diagnostics,
+    part: []const u8,
+) !void {
     result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |refusal| {
@@ -849,7 +887,12 @@ test "plugin host: an installed package is a copy in the plugin folder" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
-    const copied = try fixture.tmp.dir.readFileAlloc(testing.io, "state/plugins/demo/plugin.lua", fixture.arena(), .limited(1 << 16));
+    const copied = try fixture.tmp.dir.readFileAlloc(
+        testing.io,
+        "state/plugins/demo/plugin.lua",
+        fixture.arena(),
+        .limited(1 << 16),
+    );
     try testing.expectEqualStrings(ENTRY, copied);
 }
 
@@ -860,9 +903,16 @@ test "plugin host: a manifest with an unknown field does not install" {
     defer fixture.deinit();
     var host = try fixture.host("/p");
     defer host.deinit();
-    try fixture.write_source("{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\",\"extra\":1}", ENTRY);
+    try fixture.write_source("{\"id\":\"demo\",\"version\":\"1\",\"contract\":1," ++
+        "\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server" ++
+        "\",\"extra\":1}", ENTRY);
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.install(fixture.arena(), try fixture.path("source"), &refused), &refused, "unknown field");
+    try expect_refused(
+        fixture.arena(),
+        host.install(fixture.arena(), try fixture.path("source"), &refused),
+        &refused,
+        "unknown field",
+    );
 }
 
 test "plugin host: an entry behind a symbolic link does not install" {
@@ -876,7 +926,12 @@ test "plugin host: an entry behind a symbolic link does not install" {
     try fixture.tmp.dir.deleteFile(testing.io, "source/plugin.lua");
     try fixture.tmp.dir.symLink(testing.io, "../outside.lua", "source/plugin.lua", .{});
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.install(fixture.arena(), try fixture.path("source"), &refused), &refused, "symbolic link");
+    try expect_refused(
+        fixture.arena(),
+        host.install(fixture.arena(), try fixture.path("source"), &refused),
+        &refused,
+        "symbolic link",
+    );
 }
 
 test "plugin host: a second install of one id is refused" {
@@ -888,7 +943,12 @@ test "plugin host: a second install of one id is refused" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.install(fixture.arena(), try fixture.path("source"), &refused), &refused, "already installed");
+    try expect_refused(
+        fixture.arena(),
+        host.install(fixture.arena(), try fixture.path("source"), &refused),
+        &refused,
+        "already installed",
+    );
 }
 
 test "plugin host: enable needs trust" {
@@ -900,7 +960,12 @@ test "plugin host: enable needs trust" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.set(fixture.arena(), "demo", .enable, &refused), &refused, "needs the trust");
+    try expect_refused(
+        fixture.arena(),
+        host.set(fixture.arena(), "demo", .enable, &refused),
+        &refused,
+        "needs the trust",
+    );
 }
 
 test "plugin host: a trusted and enabled plugin loads and its tool runs" {
@@ -911,7 +976,11 @@ test "plugin host: a trusted and enabled plugin loads and its tool runs" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try fixture.activate(&host);
-    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{\"name\":\"Ada\"}");
+    const outcome = try host.call_tool(
+        fixture.arena(),
+        "plugin__demo__greet",
+        "{\"name\":\"Ada\"}",
+    );
     try testing.expectEqualStrings("{\"text\":\"tool.greet Ada {}\"}", outcome.text);
 }
 
@@ -951,7 +1020,12 @@ test "plugin host: a configuration that is not an object is refused" {
     var host = try fixture.host("/p");
     defer host.deinit();
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.configure(fixture.arena(), "demo", "[1]", &refused), &refused, "JSON object");
+    try expect_refused(
+        fixture.arena(),
+        host.configure(fixture.arena(), "demo", "[1]", &refused),
+        &refused,
+        "JSON object",
+    );
 }
 
 test "plugin host: a content change drops the trust" {
@@ -963,9 +1037,17 @@ test "plugin host: a content change drops the trust" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     try host.set(fixture.arena(), "demo", .trust, null);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" },
+    );
     var refused: Diagnostics = .{};
-    try expect_refused(fixture.arena(), host.set(fixture.arena(), "demo", .enable, &refused), &refused, "needs the trust");
+    try expect_refused(
+        fixture.arena(),
+        host.set(fixture.arena(), "demo", .enable, &refused),
+        &refused,
+        "needs the trust",
+    );
 }
 
 test "plugin host: a changed package does not load at the next reload" {
@@ -976,7 +1058,10 @@ test "plugin host: a changed package does not load at the next reload" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try fixture.activate(&host);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = ENTRY ++ "\n" },
+    );
     try host.reload(fixture.arena(), null);
     try testing.expectEqual(@as(usize, 0), host.tool_entries().len);
 }
@@ -1003,11 +1088,18 @@ test "plugin host: a failed reload keeps the old set and its plugins" {
     var host = try fixture.host("/p");
     defer host.deinit();
     try fixture.activate(&host);
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/plugins/demo/plugin.lua", .data = BAD_ENTRY });
+    try fixture.tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "state/plugins/demo/plugin.lua", .data = BAD_ENTRY },
+    );
     try host.set(fixture.arena(), "demo", .trust, null);
     var refused: Diagnostics = .{};
     try expect_refused(fixture.arena(), host.reload(fixture.arena(), &refused), &refused, "twice");
-    const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{\"name\":\"Ada\"}");
+    const outcome = try host.call_tool(
+        fixture.arena(),
+        "plugin__demo__greet",
+        "{\"name\":\"Ada\"}",
+    );
     try testing.expect(!outcome.is_error);
 }
 
@@ -1033,8 +1125,13 @@ test "plugin host: inspect lists the consent and makes no consent store" {
     defer host.deinit();
     try host.install(fixture.arena(), try fixture.path("source"), null);
     const report = try host.inspect(fixture.arena());
-    try testing.expect(std.mem.find(u8, report, "\"id\":\"demo\",\"version\":\"1\",\"runtime\":\"lua\",\"roles\":\"server\",\"trusted\":false,\"enabled\":false,\"active\":false") != null);
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "state/plugins.db", .{}));
+    try testing.expect(std.mem.find(u8, report, "\"id\":\"demo\",\"version\":\"1\"," ++
+        "\"runtime\":\"lua\",\"roles\":\"server\",\"trusted\":false,\"enabled\":false," ++
+        "\"active\":false") != null);
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "state/plugins.db", .{}),
+    );
 }
 
 test "plugin host: inspect shows an active plugin" {
@@ -1046,7 +1143,9 @@ test "plugin host: inspect shows an active plugin" {
     defer host.deinit();
     try fixture.activate(&host);
     const report = try host.inspect(fixture.arena());
-    try testing.expect(std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true,\"active\":true") != null);
+    try testing.expect(
+        std.mem.find(u8, report, "\"trusted\":true,\"enabled\":true,\"active\":true") != null,
+    );
 }
 /// A service tool: `tool.search` builds two GET requests from the arguments, and
 /// `tool.search.response` returns what it got.
@@ -1086,15 +1185,25 @@ const FakeTransport = struct {
         return .{ .context = fake, .send_fn = send };
     }
 
-    fn send(context: *anyopaque, arena: Allocator, request: service_module.Send) service_module.Transport.Error!service_module.Response {
+    fn send(
+        context: *anyopaque,
+        arena: Allocator,
+        request: service_module.Send,
+    ) service_module.Transport.Error!service_module.Response {
         const fake: *FakeTransport = @ptrCast(@alignCast(context));
         fake.sends += 1;
         if (fake.fail) return error.Transport;
         fake.url_len = @intCast(@min(request.url.len, fake.url.len));
         @memcpy(fake.url[0..fake.url_len], request.url[0..fake.url_len]);
         fake.authorization_len = @intCast(@min(request.authorization.len, fake.authorization.len));
-        @memcpy(fake.authorization[0..fake.authorization_len], request.authorization[0..fake.authorization_len]);
-        return .{ .status = if (request.method == .POST) 201 else 200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
+        @memcpy(
+            fake.authorization[0..fake.authorization_len],
+            request.authorization[0..fake.authorization_len],
+        );
+        return .{ .status = if (request.method == .POST)
+            201
+        else
+            200, .body = try arena.dupe(u8, request.url[request.origin.len..]) };
     }
 };
 
@@ -1127,13 +1236,24 @@ test "plugin host: a service tool sends its requests with the credential and map
     var fake: FakeTransport = .{};
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a%20b\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a%20b\"}",
+    );
     try testing.expect(!outcome.is_error);
     try testing.expectEqual(@as(u32, 2), fake.sends);
     try testing.expectEqualStrings("https://jira.example/rest/issue", fake.url[0..fake.url_len]);
-    try testing.expectEqualStrings("Bearer secret-token", fake.authorization[0..fake.authorization_len]);
+    try testing.expectEqualStrings(
+        "Bearer secret-token",
+        fake.authorization[0..fake.authorization_len],
+    );
     // The response callback gets the statuses and bodies in request order, never the credential.
-    try testing.expect(std.mem.find(u8, outcome.text, "{\\\"status\\\":200,\\\"body\\\":\\\"/rest/search?q=a%20b\\\"},{\\\"status\\\":201") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        outcome.text,
+        "{\\\"status\\\":200,\\\"body\\\":\\\"/rest/search?q=a%20b\\\"},{\\\"status\\\":201",
+    ) != null);
     try testing.expect(std.mem.find(u8, outcome.text, "secret-token") == null);
 }
 
@@ -1159,7 +1279,11 @@ test "plugin host: a service tool with no credential sends nothing" {
     var fake: FakeTransport = .{};
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_UNSET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a\"}",
+    );
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, service_module.NO_CREDENTIAL_TEXT) != null);
     try testing.expectEqual(@as(u32, 0), fake.sends);
@@ -1173,7 +1297,11 @@ test "plugin host: a failed service request stops the operation and is not sent 
     var fake: FakeTransport = .{ .fail = true };
     var host_state = try service_host(&fixture, &fake, &CREDENTIAL_SET);
     defer host_state.deinit();
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a\"}",
+    );
     try testing.expect(outcome.is_error);
     try testing.expect(std.mem.find(u8, outcome.text, "request 1 failed (Transport)") != null);
     try testing.expectEqual(@as(u32, 1), fake.sends);
@@ -1200,7 +1328,14 @@ test "plugin host: a service tool on a host with no service I/O fails" {
     var host_state = try fixture.host(fixture.base);
     defer host_state.deinit();
     try fixture.activate(&host_state);
-    const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__search", "{\"q\":\"a\"}");
+    const outcome = try host_state.call_tool(
+        fixture.arena(),
+        "plugin__demo__search",
+        "{\"q\":\"a\"}",
+    );
     try testing.expect(outcome.is_error);
-    try testing.expectEqualStrings("this server sends no service requests for plugin tools", outcome.text);
+    try testing.expectEqualStrings(
+        "this server sends no service requests for plugin tools",
+        outcome.text,
+    );
 }
