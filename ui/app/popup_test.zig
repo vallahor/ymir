@@ -872,6 +872,70 @@ test "status More: the ellipsis opens Skills for the session and the skill edits
     try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
 
+/// Opens the Skills list from the More bar: the bar, its Skills tab and the list.
+fn open_more_skills(screen: *Screen) ![3]ymui.metrics.Rect {
+    try open_more(screen);
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    const ctx = screen.ctx;
+    const tab = ctx.box_of(ctx.find_tag("status_more_skills").?).?;
+    const bar = ctx.box_of(screen.app.status.more.card).?;
+    const list = ctx.box_of(screen.app.status.more.list).?;
+    return .{ bar, tab, list };
+}
+
+test "status More: Skills sits above its tab; a press outside, Escape or the tab close it" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    const bar, const tab, const list = try open_more_skills(&screen);
+    // The bar stays in sight under the list: a gap, no overlap. The list ends at the tab's
+    // right end unless the status row's left end stops it, as the reference does; either way
+    // it spans the tab.
+    try testing.expect(list.y + list.height + 4 <= bar.y + 0.01);
+    try testing.expect(list.x <= tab.x);
+    try testing.expect(list.x + list.width >= tab.x + tab.width - 0.01);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+
+    // A press elsewhere closes the list and the bar.
+    for ([_][]const u8{ "timeline", "prompt_card", "session_0" }, 0..) |tag, i| {
+        if (i > 0) _ = try open_more_skills(&screen);
+        try screen.t.click_tag(screen.ctx, tag);
+        try screen.settle();
+        try testing.expect(!screen.app.skills.shown);
+        try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    }
+
+    // Escape closes the list and the bar.
+    _ = try open_more_skills(&screen);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    // A second click on the tab closes the list; the bar stays.
+    _ = try open_more_skills(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try testing.expect(screen.ctx.find_tag("skills_body") == null);
+}
+
+test "app skills menu: in cells a press outside the menu closes it" {
+    var screen: Screen = .{};
+    try more_screen(&screen, cells, &MORE_COMMANDS);
+    defer screen.deinit();
+    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    try screen.t.click_tag(screen.ctx, "timeline");
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+}
+
 test "status More: Escape closes only More during a turn" {
     var screen: Screen = .{};
     try more_screen(&screen, pixels, &MORE_COMMANDS);

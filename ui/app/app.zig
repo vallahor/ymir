@@ -184,6 +184,9 @@ pub const App = struct {
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
+    /// The card of the skills popup that the status row's "Skills (N)" opens; none before it
+    /// was drawn.
+    skills_card: ymui.Id = .none,
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     /// The item of the last shell line this app sent, for Escape.
@@ -786,6 +789,8 @@ pub const App = struct {
             app.status.more = .{};
         } else if (app.status.more.card != .none) {
             app.more_input(ctx);
+        } else if (app.skills.shown) {
+            app.skills_dismiss(ctx, false);
         }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
@@ -813,8 +818,11 @@ pub const App = struct {
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
                 if (!app.skills.shown) app.status.more.card = .none;
-                // A press that waited for the list's keys: the More bar takes it now.
+                // A press that waited for the list's keys: the More bar or the popup takes it now.
                 if (app.status.more.card != .none and !app.palette.shown) app.more_input(ctx);
+                if (app.skills.shown and app.status.more.card == .none) {
+                    app.skills_dismiss(ctx, true);
+                }
             } else if (!finding and app.focus == .composer) {
                 if (app.composer.editing == .none) {
                     try app.menu_keys(ctx);
@@ -1061,6 +1069,27 @@ pub const App = struct {
             .closed => app.skills.close(),
             .none => {},
             .opened, .trust => unreachable,
+        }
+    }
+
+    /// A press outside the skills popup closes it, and nothing under it takes the press. A
+    /// press on "Skills (N)" also closes it, so the button does not open it again. A press
+    /// after a key waits until the list took its keys (`keys_taken`): a key can open a modal
+    /// that takes the press.
+    fn skills_dismiss(app: *App, ctx: *Context, keys_taken: bool) void {
+        const card = ctx.box_of(app.skills_card) orelse return;
+        for (ctx.frame_events()) |event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                .key => if (keys_taken) continue else return,
+                else => continue,
+            };
+            if (mouse.action != .press or card.contains(mouse.position)) continue;
+            ctx.drop_presses(@src());
+            app.skills.close();
+            ctx.refresh(@src());
+            return;
         }
     }
 
@@ -1522,14 +1551,15 @@ pub const App = struct {
             app.menu.place(ctx, &app.palette, &app.status, &options);
         }
         options.card.tag = @tagName(popup);
-        switch (app.popup_style) {
-            .modal => _ = try ymui.layer_begin(ctx, @src(), options),
-            .flow => {
+        const card_id = switch (app.popup_style) {
+            .modal => try ymui.layer_begin(ctx, @src(), options),
+            .flow => flow: {
                 var card = options.card;
                 card.width = .grow;
-                _ = try ymui.box_begin(ctx, @src(), card);
+                break :flow try ymui.box_begin(ctx, @src(), card);
             },
-        }
+        };
+        if (popup == .skills) app.skills_card = card_id;
         switch (popup) {
             .none => unreachable,
             .card => {
