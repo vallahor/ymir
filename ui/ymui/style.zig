@@ -3,7 +3,7 @@
 //! under it. `resolve` is the one place that turns the states of an element into colors, so a
 //! theme reaches every component through its style table.
 //!
-//! The precedence, from low to high: normal, hover, active, on, focus, disabled. A disabled
+//! The precedence, from low to high: normal, hover, active, focus, on, disabled. A disabled
 //! element drops hover and active.
 
 const std = @import("std");
@@ -12,7 +12,7 @@ const command = @import("command.zig");
 
 const ColorToken = command.ColorToken;
 
-pub const State = enum(u8) { normal, hover, active, on, focus, disabled };
+pub const State = enum(u8) { normal, hover, active, focus, on, disabled };
 
 /// The states of an element in one frame. `focus` is the focus look: the focus ring of a tab
 /// stop (after Tab only), or the focus of a text field.
@@ -45,9 +45,8 @@ pub const Style = struct {
     looks: std.EnumArray(State, Look),
     /// Animate the hover fill of buttons and list rows that use this style.
     hover_fade: bool = false,
+    /// A field swaps its hairline for the thicker focus edge. Other controls stay thin.
     border: metrics.BorderKind = .none,
-    /// Only fields replace their normal frame with the wider editing ring.
-    ring: metrics.BorderKind = .thin,
     radius: metrics.Radius = .none,
 
     pub fn look(style: *const Style, state: State) Look {
@@ -61,25 +60,24 @@ pub const Style = struct {
             if (states.hover) result = result.with(style.look(.hover));
             if (states.active) result = result.with(style.look(.active));
         }
-        if (states.on) result = result.with(style.look(.on));
         if (states.focus) result = result.with(style.look(.focus));
+        if (states.on) result = result.with(style.look(.on));
         if (states.disabled) result = result.with(style.look(.disabled));
         return result;
     }
 
-    /// The border kind of an element in `states` with `padding`: the ring is a border kind,
-    /// and it never moves the content. A framed style swaps its frame for the ring; a style
-    /// without a frame draws the ring only when the padding is as wide as the ring.
+    /// Pixel edges overlay the shape. Cell edges need space next to the label.
     pub fn border_kind(
         style: *const Style,
         frame_metrics: *const metrics.Metrics,
         padding: metrics.Space,
         states: States,
     ) metrics.BorderKind {
-        if (!states.focus or states.disabled) return style.border;
-        const ring = if (frame_metrics.unit == .cell) .focus else style.ring;
-        if (style.border != .none) return ring;
-        if (frame_metrics.border(ring) <= frame_metrics.space(padding)) return ring;
+        if (style.border == .hairline and states.focus) return .focus;
+        if (style.border != .none) return style.border;
+        if (style.resolve(states).border == .none) return .none;
+        if (frame_metrics.unit == .pixel) return .thin;
+        if (frame_metrics.space(padding) >= frame_metrics.border(.thin)) return .thin;
         return .none;
     }
 };
@@ -88,6 +86,8 @@ pub const Style = struct {
 pub const StyleId = enum(u8) {
     /// A framed button: the default action look.
     filled,
+    tinted,
+    transparent,
     /// No fill until hovered: a quiet action.
     subtle,
     /// A subtle button with a muted glyph.
@@ -113,15 +113,35 @@ fn looks(values: std.enums.EnumFieldStruct(State, Look, @as(?Look, .{}))) std.En
 pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
     .filled = .{
         .looks = looks(.{
-            .normal = .{ .fill = .surface, .text = .text, .border = .border },
-            .hover = .{ .fill = .hover, .text = .strong, .border = .border_focus },
+            .normal = .{ .fill = .input, .text = .strong, .border = .border },
+            .hover = .{ .fill = .hover, .border = .border_focus },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .border = .focus, .text = .strong },
-            .disabled = .{ .fill = .surface, .text = .faint },
+            .focus = .{ .border = .focus },
+            .disabled = .{ .text = .faint, .border = .border },
         }),
         .border = .thin,
         .radius = .round,
+    },
+    .tinted = .{
+        .looks = looks(.{
+            .normal = .{ .fill = .accent, .text = .strong },
+            .hover = .{ .border = .strong },
+            .active = .{ .fill = .focus },
+            .focus = .{ .border = .strong },
+            .disabled = .{ .fill = .off, .text = .faint },
+        }),
+        .radius = .round,
+    },
+    .transparent = .{
+        .looks = looks(.{
+            .normal = .{ .text = .muted },
+            .hover = .{ .text = .strong },
+            .active = .{ .text = .text },
+            .on = .{ .text = .accent },
+            .focus = .{ .border = .focus },
+            .disabled = .{ .text = .faint },
+        }),
     },
     .subtle = .{
         .looks = looks(.{
@@ -129,7 +149,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .fill = .hover, .text = .strong },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .text = .strong, .border = .focus },
+            .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .radius = .round,
@@ -140,7 +160,7 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .fill = .hover, .text = .strong },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .text = .strong, .border = .focus },
+            .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .radius = .round,
@@ -151,47 +171,48 @@ pub const defaults: std.EnumArray(StyleId, Style) = .init(.{
             .hover = .{ .fill = .hover },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
-            .focus = .{ .text = .strong, .border = .focus },
+            .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
         }),
         .radius = .round,
     },
     .toggle = .{
         .looks = looks(.{
-            .normal = .{ .fill = .border, .text = .muted },
+            .normal = .{ .fill = .border, .text = .strong },
             .hover = .{ .fill = .border_focus },
-            .on = .{ .fill = .accent, .text = .strong },
             .focus = .{ .border = .focus },
+            .on = .{ .fill = .accent, .text = .strong },
             .disabled = .{ .fill = .border, .text = .faint },
         }),
-        .radius = .round,
+        .radius = .bubble,
     },
     .segmented = .{
         .looks = looks(.{
-            .normal = .{ .fill = .surface, .border = .border },
+            .normal = .{ .fill = .input, .border = .border },
+            .focus = .{ .border = .focus },
             .disabled = .{ .border = .border },
         }),
         .border = .thin,
-        .radius = .round,
+        .radius = .group,
     },
     .segment = .{
         .looks = looks(.{
             .normal = .{ .text = .muted },
-            .focus = .{ .border = .focus },
-            .hover = .{ .fill = .hover, .text = .text },
+            .hover = .{ .fill = .hover },
             .active = .{ .fill = .selection },
             .on = .{ .fill = .selection, .text = .strong },
             .disabled = .{ .text = .faint },
         }),
+        .radius = .inner,
     },
     .input = .{
         .looks = looks(.{
-            .normal = .{ .fill = .surface, .text = .text, .border = .border },
+            .normal = .{ .fill = .input, .text = .text, .border = .border },
             .focus = .{ .border = .focus },
             .disabled = .{ .text = .faint },
         }),
-        .border = .thin,
-        .ring = .focus,
+        .border = .hairline,
+        .radius = .field,
     },
 });
 
@@ -201,8 +222,11 @@ test "ymui style: the looks stack from normal to disabled" {
     const list = defaults.get(.list);
     try testing.expectEqual(Look{ .text = .text }, list.resolve(.{}));
     try testing.expectEqual(Look{ .fill = .hover, .text = .text }, list.resolve(.{ .hover = true }));
-    try testing.expectEqual(Look{ .fill = .selection, .text = .strong }, list.resolve(.{ .on = true, .hover = true }));
-    // The focus look is over the selected look.
+    try testing.expectEqual(
+        Look{ .fill = .selection, .text = .strong },
+        list.resolve(.{ .on = true, .hover = true }),
+    );
+    // Selection supplies the fill. Focus supplies only the edge.
     try testing.expectEqual(
         Look{ .fill = .selection, .text = .strong, .border = .focus },
         list.resolve(.{ .on = true, .focus = true }),
@@ -216,19 +240,145 @@ test "ymui style: the looks stack from normal to disabled" {
     try testing.expectEqual(ColorToken.border_focus, filled.resolve(.{ .hover = true }).border);
 }
 
-test "ymui style: the ring is a border kind that never moves the content" {
+test "ymui style: fields alone replace their hairline with a wide ring" {
     const cells: metrics.Metrics = .cells(20, 5);
     const pixels: metrics.Metrics = .pixels(.{ .width = 100, .height = 100 }, 1);
+    const focused: States = .{ .focus = true };
     const filled = defaults.get(.filled);
     const list = defaults.get(.list);
-    // A framed style swaps its frame for the ring, in both metric sets.
-    try testing.expectEqual(metrics.BorderKind.thin, filled.border_kind(&cells, .xs, .{}));
-    try testing.expectEqual(metrics.BorderKind.focus, filled.border_kind(&cells, .xs, .{ .focus = true }));
-    const filled_focus = filled.border_kind(&pixels, .xs, .{ .focus = true });
-    try testing.expectEqual(metrics.BorderKind.thin, filled_focus);
-    // A style without a frame: a ring in pixels (the padding holds it), its colors only in cells.
-    const list_focus = list.border_kind(&pixels, .xs, .{ .focus = true });
-    try testing.expectEqual(metrics.BorderKind.thin, list_focus);
-    try testing.expectEqual(metrics.BorderKind.none, list.border_kind(&cells, .xs, .{ .focus = true }));
-    try testing.expectEqual(metrics.BorderKind.none, list.border_kind(&pixels, .xs, .{}));
+    const field = defaults.get(.input);
+    try testing.expectEqual(metrics.BorderKind.thin, filled.border_kind(&pixels, .xs, focused));
+    try testing.expectEqual(metrics.BorderKind.thin, list.border_kind(&pixels, .xs, focused));
+    try testing.expectEqual(metrics.BorderKind.none, list.border_kind(&cells, .xs, focused));
+    try testing.expectEqual(metrics.BorderKind.hairline, field.border_kind(&pixels, .xs, .{}));
+    try testing.expectEqual(metrics.BorderKind.focus, field.border_kind(&pixels, .xs, focused));
+}
+
+test "ymui style: the renderer receives each control state without a focus fill" {
+    const Context = @import("context.zig").Context;
+    const element = @import("element.zig");
+    const Screen = struct {
+        id: StyleId,
+        states: States,
+        fill: ColorToken = .none,
+        text: ColorToken,
+        edge: ColorToken = .none,
+        radius: metrics.Radius,
+
+        pub fn run(screen: @This(), ctx: *Context) @import("context.zig").Error!void {
+            const id = try ctx.make_id(@src(), .none);
+            const resolved = element.resolve(ctx, screen.id, .md, screen.states);
+            try element.styled_open(ctx, id, resolved, .{ .padding = .md });
+            defer ctx.close();
+            _ = try element.label(ctx, @src(), "Action", .{ .color = resolved.text() });
+        }
+    };
+    const ctx = try Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    const size: metrics.Size = .{ .width = 300, .height = 150 };
+    var t: @import("testing.zig").Testing = .init(testing.allocator, .pixels(size, 1.5));
+    defer t.deinit();
+    const cases = [_]Screen{
+        .{
+            .id = .icon,
+            .states = .{ .focus = true },
+            .text = .muted,
+            .edge = .focus,
+            .radius = .round,
+        },
+        .{
+            .id = .list,
+            .states = .{ .on = true, .focus = true },
+            .fill = .selection,
+            .text = .strong,
+            .edge = .focus,
+            .radius = .round,
+        },
+        .{
+            .id = .filled,
+            .states = .{},
+            .fill = .input,
+            .text = .strong,
+            .edge = .border,
+            .radius = .round,
+        },
+        .{
+            .id = .filled,
+            .states = .{ .hover = true },
+            .fill = .hover,
+            .text = .strong,
+            .edge = .border_focus,
+            .radius = .round,
+        },
+        .{
+            .id = .filled,
+            .states = .{ .disabled = true, .hover = true },
+            .fill = .input,
+            .text = .faint,
+            .edge = .border,
+            .radius = .round,
+        },
+        .{
+            .id = .tinted,
+            .states = .{ .active = true },
+            .fill = .focus,
+            .text = .strong,
+            .radius = .round,
+        },
+        .{
+            .id = .transparent,
+            .states = .{ .on = true },
+            .text = .accent,
+            .radius = .none,
+        },
+        .{
+            .id = .toggle,
+            .states = .{ .hover = true },
+            .fill = .border_focus,
+            .text = .strong,
+            .radius = .bubble,
+        },
+        .{
+            .id = .segmented,
+            .states = .{},
+            .fill = .input,
+            .text = .text,
+            .edge = .border,
+            .radius = .group,
+        },
+        .{
+            .id = .segment,
+            .states = .{ .hover = true },
+            .fill = .hover,
+            .text = .muted,
+            .radius = .inner,
+        },
+    };
+    for (cases) |item| {
+        const frame = try @import("renderer.zig").run_frame(ctx, &t, item);
+        var fills: u32 = 0;
+        var edges: u32 = 0;
+        var labels: u32 = 0;
+        const theme = &ctx.options.theme;
+        for (frame.commands) |cmd| switch (cmd.kind) {
+            .rectangle => |rect| {
+                try testing.expectEqual(theme.rgba(item.fill), rect.color);
+                try testing.expectEqual(frame.metrics.radius(item.radius), rect.radius);
+                fills += 1;
+            },
+            .border => |edge| {
+                try testing.expectEqual(theme.rgba(item.edge), edge.color);
+                try testing.expectEqual(2, edge.width.left); // round(1.5) logical points
+                edges += 1;
+            },
+            .text => |ink| {
+                try testing.expectEqual(theme.rgba(item.text), ink.color);
+                labels += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual(@intFromBool(item.fill != .none), fills);
+        try testing.expectEqual(@intFromBool(item.edge != .none), edges);
+        try testing.expectEqual(1, labels);
+    }
 }

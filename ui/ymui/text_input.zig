@@ -313,7 +313,7 @@ pub const InputOptions = struct {
     width: element.Sizing = .grow,
     /// Null sizes the field from its visible lines; a container can supply the height.
     height: ?element.Sizing = null,
-    frame_padding: metrics.Space = .xs,
+    frame_padding: metrics.Space = .text_pad,
     embedded_padding: metrics.Space = .none,
     /// The parent draws the border.
     embedded: bool = false,
@@ -447,7 +447,7 @@ pub fn text_input(
     const padding: f32 = if (options.embedded)
         @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
-        @floatFromInt(element.box_padding(&ctx.metrics, options.frame_padding, .thin));
+        @floatFromInt(element.box_padding(&ctx.metrics, options.frame_padding, .hairline));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     if (hit.target) |target| {
         const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
@@ -531,7 +531,11 @@ pub fn text_input(
         try element.styled_open(ctx, id, resolved, box);
     }
     if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
-        _ = try element.label(ctx, src, options.placeholder, .{ .role = options.role, .color = .faint, .wrap = .none });
+        _ = try element.label(ctx, src, options.placeholder, .{
+            .role = options.role,
+            .color = .faint_text,
+            .wrap = .none,
+        });
     } else {
         const composition = if (hit.focused) ctx.composition()[0] else "";
         try draw_lines(ctx, src, buffer.text(), edit.*, .{
@@ -551,7 +555,7 @@ pub fn text_input(
         const prefix = ctx.text_size(options.role, text[start..edit.caret]).width +
             ctx.text_size(options.role, composition[0..composition_cursor]).width;
         const row: f32 = @floatFromInt(caret_line - edit.top_line);
-        ctx.set_caret(id, .{ .box = .{
+        ctx.set_caret(id, .{ .role = options.role, .box = .{
             .x = padding + prefix - edit.scroll_x,
             .y = padding + row * line_height,
             .width = caret_width,

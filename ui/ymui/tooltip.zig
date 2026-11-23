@@ -13,7 +13,7 @@ const COLD_MS = 500;
 const WARM_MS = 300;
 const LINES_MAX = 20;
 
-pub const Side = enum { above, below };
+pub const Side = enum { above, below, beside };
 pub const Appearance = enum { standard, subtle };
 pub const Request = struct {
     appearance: Appearance,
@@ -99,7 +99,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     const pad_y: f32 = if (subtle)
         @round(3 * scale)
     else
-        @floatFromInt(element.box_padding(&ctx.metrics, .xs, .thin));
+        @floatFromInt(element.box_padding(&ctx.metrics, .tab_gap, .thin));
     const limit = @min(28 * ctx.metrics.line, window.width - 2 * gap) - 2 * pad;
     if (limit <= 0) return;
     const bytes = ctx.event_text(ask.text);
@@ -118,28 +118,44 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     }
     var width: f32 = 0;
     var height: f32 = 2 * pad_y;
-    for (lines.items) |line| {
+    for (lines.items, 0..) |line, i| {
         const size = ctx.text_size(.small, bytes[line.start..line.end]);
+        if (height + size.height > window.height - 2 * gap) {
+            lines.shrinkRetainingCapacity(i);
+            break;
+        }
         width = @max(width, size.width);
         height += size.height;
     }
+    if (lines.items.len == 0) return;
     width = @min(limit, width) + 2 * pad;
+    const beside = ctx.metrics.gap(.lg);
+    const right = ask.box.x + ask.box.width + beside;
     const below = ask.box.y + ask.box.height + gap;
     const above = ask.box.y - gap - height;
     const room_above = ask.box.y - 2 * gap;
     const room_below = window.height - gap - below;
     const use_above = switch (ask.side) {
+        .beside => false,
         .above => room_above >= height or room_above >= room_below,
         .below => room_below < height and room_above > room_below,
     };
+    const x = switch (ask.side) {
+        .above, .below => ask.box.center().x - width / 2,
+        .beside => if (right + width <= window.width - gap) right else ask.box.x - beside - width,
+    };
+    const y = if (ask.side == .beside) ask.box.center().y - height / 2 else if (use_above)
+        above
+    else
+        below;
     const card: element.BoxOptions = .{
         .direction = .column,
         .width = .{ .fixed = width },
-        .padding = .xs,
+        .padding_y = .tab_gap,
         .padding_x = .md,
-        .fill = if (subtle) .background else .raised,
+        .fill = if (subtle) .background else .bubble,
         .border = .thin,
-        .border_color = if (subtle) .border_focus else .focus,
+        .border_color = .border_focus,
         .radius = .chip,
     };
     var decl = element.box_declaration(ctx, card);
@@ -152,8 +168,8 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     decl.floating = .{
         .attach_to = .root,
         .offset = .{
-            .x = @max(gap, @min(ask.box.center().x - width / 2, window.width - width - gap)),
-            .y = @max(gap, @min(if (use_above) above else below, window.height - height - gap)),
+            .x = @max(gap, @min(x, window.width - width - gap)),
+            .y = @max(gap, @min(y, window.height - height - gap)),
         },
         .z_index = Layer.tooltip.z(),
         .pointer_capture_mode = .passthrough,
@@ -174,5 +190,120 @@ fn draw(ctx: *Context, ask: Request) Error!void {
             .color = if (subtle) .text else .strong,
             .wrap = .none,
         });
+    }
+}
+
+test "ymui tooltip: real commands bound and flip all sides, then a press mutes the owner" {
+    const testing = std.testing;
+    const frame_run = @import("renderer.zig").run_frame;
+    const Rect = @import("metrics.zig").Rect;
+    const Screen = struct {
+        side: Side,
+        x: element.Align = .center,
+        y: element.Align = .center,
+        hint: []const u8 = "Tip\nTwo",
+
+        pub fn run(screen: @This(), ctx: *Context) Error!void {
+            _ = try element.box_begin(ctx, @src(), .{
+                .width = .grow,
+                .height = .grow,
+                .align_x = screen.x,
+                .align_y = screen.y,
+            });
+            defer element.box_end(ctx);
+            const id = try element.box_begin(ctx, @src(), .{
+                .tag = "owner",
+                .width = .{ .fixed = 30 },
+                .height = .{ .fixed = 20 },
+            });
+            defer element.box_end(ctx);
+            try request(ctx, id, screen.hint, screen.side);
+        }
+    };
+    const long_hint: [800]u8 = @splat('w');
+    const cases = [_]Screen{
+        .{ .side = .below },
+        .{ .side = .above },
+        .{ .side = .beside },
+        .{ .side = .beside, .x = .end },
+        .{ .side = .above, .x = .start, .y = .start },
+        .{ .side = .below, .hint = &long_hint },
+    };
+    for (cases) |screen| {
+        const ctx = try Context.create(testing.allocator, .{});
+        defer ctx.destroy(testing.allocator);
+        const size: @import("metrics.zig").Size = .{ .width = 800, .height = 120 };
+        var t: @import("testing.zig").Testing = .init(testing.allocator, .pixels(size, 1));
+        defer t.deinit();
+        t.frame_ms = 0;
+        _ = try frame_run(ctx, &t, screen);
+        try t.move_to(ctx, "owner");
+        const waiting = try frame_run(ctx, &t, screen);
+        try testing.expectEqual(500, waiting.wake_at_ms.?);
+        t.clock_ms = 499;
+        const cold = try frame_run(ctx, &t, screen);
+        try testing.expectEqual(0, cold.commands.len);
+        t.clock_ms = 500;
+        const frame = try frame_run(ctx, &t, screen);
+        const theme = &ctx.options.theme;
+        const owner = ctx.box_of(ctx.find_tag("owner").?).?;
+        var box: Rect = undefined;
+        var edges: u32 = 0;
+        var fills: u32 = 0;
+        var labels: u32 = 0;
+        for (frame.commands) |cmd| switch (cmd.kind) {
+            .rectangle => |rect| {
+                try testing.expectEqual(theme.rgba(.bubble), rect.color);
+                try testing.expectEqual(4, rect.radius);
+                box = cmd.box;
+                fills += 1;
+            },
+            .border => |edge| {
+                try testing.expectEqual(theme.rgba(.border_focus), edge.color);
+                try testing.expectEqual(1, edge.width.left);
+                edges += 1;
+            },
+            .text => |ink| {
+                try testing.expectEqual(1, fills);
+                try testing.expectEqual(theme.rgba(.strong), ink.color);
+                const role = frame.user_data(&cmd).?.role;
+                try testing.expectEqual(@import("metrics.zig").TextRole.small, role);
+                try testing.expectEqual(box.x + 8, cmd.box.x);
+                const row: f32 = @floatFromInt(labels);
+                try testing.expectEqual(box.y + 3 + row * 14, cmd.box.y);
+                labels += 1;
+            },
+            else => return error.UnexpectedTooltipCommand,
+        };
+        try testing.expectEqual(1, fills);
+        try testing.expectEqual(1, edges);
+        try testing.expect(box.x >= 4 and box.x + box.width <= 796);
+        try testing.expect(box.y >= 4 and box.y + box.height <= 116);
+        if (screen.hint.len <= 7) {
+            try testing.expectEqual(2, labels);
+            try testing.expectEqual(34, box.height);
+            try testing.expectEqual(37, box.width);
+            switch (screen.side) {
+                .above, .below => {
+                    if (screen.x == .start) try testing.expectEqual(4, box.x);
+                    if (screen.side == .below or screen.y == .start) {
+                        try testing.expectEqual(owner.y + owner.height + 4, box.y);
+                    } else try testing.expectEqual(owner.y - 4 - box.height, box.y);
+                },
+                .beside => {
+                    try testing.expectEqual(owner.center().y, box.center().y);
+                    if (screen.x == .end) {
+                        try testing.expectEqual(owner.x - 12 - box.width, box.x);
+                    } else try testing.expectEqual(owner.x + owner.width + 12, box.x);
+                },
+            }
+        } else {
+            try testing.expect(labels > 2);
+            try testing.expect(box.width <= 560);
+        }
+        try t.click(owner.center());
+        const muted = try frame_run(ctx, &t, screen);
+        try testing.expectEqual(0, muted.commands.len);
+        try testing.expectEqual(null, muted.wake_at_ms);
     }
 }
