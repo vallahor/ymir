@@ -6314,6 +6314,51 @@ fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u
     return rows.items;
 }
 
+test "runner process: git{} returns the fixture status" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try safe_root.create(arena, io, null);
+    const dir = std.Io.Dir.cwd();
+    defer dir.deleteTree(io, base) catch |err| std.log.warn("git fixture: {t}", .{err});
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    try dir.createDir(io, root, .default_dir);
+    try dir.createDir(io, home, .default_dir);
+    try safe_root.init_git(testing.allocator, io, base, root);
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("TMPDIR", base);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const commit = try std.process.run(arena, io, .{
+        .argv = &.{
+            "/usr/bin/git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Fixture",
+        },
+        .cwd = .{ .path = root },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
+    });
+    try testing.expect(commit.term.success());
+    const file = try std.fs.path.join(arena, &.{ root, "fixture-status.txt" });
+    try dir.writeFile(io, .{ .sub_path = file, .data = "untracked" });
+    const result = try run_policy_script(arena, base, "{}", "text(git{})");
+    errdefer std.debug.print("git receiver:\n{s}\n", .{result.output});
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.find(u8, result.output, "fixture-status.txt") != null);
+}
+
 test "runner process: bash inherits Seatbelt and keeps the outer denial" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;

@@ -120,6 +120,11 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
         .table => {
             const values = ast.span_ids(node.list);
             const keys = ast.span_ids(node.list2);
+            // The tool's argument envelope is an object. Values in it keep their Lua shape.
+            if (depth == 0 and values.len == 0) {
+                try w.writeAll("{}");
+                return true;
+            }
             var positional = true;
             for (keys) |key| {
                 if (key != 0) positional = false;
@@ -355,6 +360,19 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     defer open.deinit();
     const opened = try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, "c1");
     try testing.expectEqualStrings("", opened.text);
+}
+
+test "policy_prerun: empty tool arguments are an object; nested lists stay arrays" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    try testing.expect(try parser.parse("git{}; git{paths={}}", .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(2, calls.len);
+    try testing.expectEqualStrings("{}", calls[0].args);
+    try testing.expectEqualStrings("{\"paths\":[]}", calls[1].args);
 }
 
 test "policy_prerun: keep the literal table depth boundary" {
