@@ -102,7 +102,7 @@ local cases = {}
 local tree = {}
 -- The cases each filter selects: a filter that selects none stops the run.
 local selected = {}
-local function add(set, name, code)
+local function add(set, name, code, kind)
   local id = set .. "/" .. name
   local keep = #filters == 0
   for i, f in ipairs(filters) do
@@ -113,7 +113,7 @@ local function add(set, name, code)
   end
   if keep then
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
-    cases[#cases + 1] = { set = set, name = name, code = code }
+    cases[#cases + 1] = { set = set, name = name, code = code, kind = kind }
   end
 end
 local function lines_of(file)
@@ -145,6 +145,16 @@ add("harness", "query_where", 'local r = query{from="runs", where={state="runnin
   'text(r.text)\ntext(tostring(r.count))')
 add("harness", "store_load", { 'store("parity", {n = 7, s = "seven"})\ntext("stored")',
   'local v = load("parity")\ntext(type(v))\ntext(tostring(v and v.n) .. " " .. tostring(v and v.s))' })
+-- The text of this case is the codemode tool's description in the first request of a main session, not a result.
+add("harness", "description_main", 'text("x")', "description")
+-- The registry set: the generated cases (tools/codemode_cases.lua writes the file from the reference's registry).
+local CASES_FILE = "tools/codemode_cases.jsonl"
+if fs.exists(CASES_FILE) then
+  for _, line in ipairs(lines_of(CASES_FILE)) do
+    local v = json.decode(line)
+    if v.id then add("registry", v.id, v.code) end
+  end
+end
 for i, f in ipairs(filters) do
   if not selected[i] then
     io.stderr:write("codemode_parity: the filter " .. f .. " selects no case\n")
@@ -246,6 +256,22 @@ local function provider_texts(log)
   end
   if not found then return nil, "no request holds the tool result" end
   return found
+end
+
+-- The description of the codemode tool in the first logged request that has tools.
+local function description_text(log)
+  local data = fs.read(log)
+  if not data then return nil, "the fake provider logged no request" end
+  for line in data:gmatch("[^\n]+") do
+    local ok, body = pcall(json.decode, line)
+    if ok and type(body) == "table" and type(body.tools) == "table" then
+      for _, t in ipairs(body.tools) do
+        local f = type(t) == "table" and (t["function"] or t) or {}
+        if f.name == "codemode" and type(f.description) == "string" then return f.description end
+      end
+    end
+  end
+  return nil, "no request has the codemode tool"
 end
 
 -- The user text of call `i`: the fake provider's rule for that call matches it and no other call's text.
@@ -361,6 +387,11 @@ local function run_arm(bin, case, dir)
       end
     end
     if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
+    if case.kind == "description" then
+      local text, missing = description_text(log)
+      if not text then return nil, missing end
+      return { text = normal(text, { repo }), is_error = false }
+    end
     local texts, missing = provider_texts(log)
     if not texts then return nil, missing end
     if #texts ~= #items or #items ~= #codes then
@@ -397,7 +428,8 @@ end
 local function keep(case, arm, text)
   if not out_dir then return end
   assert(fs.mkdir(out_dir))
-  assert(fs.write(path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, case.name, arm)), text))
+  local name = case.name:gsub("[^%w_.-]", "_")
+  assert(fs.write(path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, name, arm)), text))
 end
 
 -- The reference line ranges identify the assertions in docs/parity/provider-assertions.md.
