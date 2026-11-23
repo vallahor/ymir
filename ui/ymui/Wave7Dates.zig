@@ -10,6 +10,7 @@ const Context = context.Context;
 const Error = context.Error;
 
 const NOVEMBER: calendar.Date = .{ .year = 2026, .month = 11, .day = 23 };
+const APPOINTMENT_FORMAT = picker.DatePattern.parse("%a, %d %b %Y") catch unreachable;
 
 const APPOINTMENT_PRESETS: []const picker.Preset = &.{
     .{ .label = "November 23", .value = .{ .date = NOVEMBER } },
@@ -48,7 +49,7 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
     _ = try picker.date_picker(ctx, @src(), &page.appointment, .{
         .tag = "wave7_date_picker",
         .placeholder = "Appointment date",
-        .format = .day_first,
+        .format = .{ .pattern = &APPOINTMENT_FORMAT },
         .presets = APPOINTMENT_PRESETS,
         .cleanable = true,
         .calendar = .{ .initial_date = NOVEMBER },
