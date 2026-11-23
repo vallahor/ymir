@@ -194,7 +194,8 @@ pub const App = struct {
     launcher_menu: ymui.Id = .none,
     pane_ids: std.EnumArray(Pane, ymui.Id) = .initFill(.none),
     /// The theme the context has; null: the app set none yet.
-    theme_shown: ?ymui.themes.ThemeId = null,
+    contrast: i32 = 100,
+    theme_shown: ?struct { id: ymui.themes.ThemeId, contrast: i32 } = null,
     /// The last frame showed a modal popup (the card or the palette in a layer): its box is
     /// in the last layout and keeps the presses from the panes under it.
     modal_shown: bool = false,
@@ -638,9 +639,11 @@ pub const App = struct {
     /// The theme of the palette's preview, else the theme in force, into the context.
     fn show_theme(app: *App, ctx: *Context) void {
         const wanted = app.palette.preview(&app.status) orelse app.status.theme();
-        if (app.theme_shown == wanted) return;
-        app.theme_shown = wanted;
-        const chosen = ymui.themes.theme(wanted);
+        if (app.theme_shown) |shown| {
+            if (shown.id == wanted and shown.contrast == app.contrast) return;
+        }
+        app.theme_shown = .{ .id = wanted, .contrast = app.contrast };
+        const chosen = ymui.themes.theme_at_contrast(wanted, app.contrast);
         const theme = &ctx.options.theme;
         theme.colors = chosen.colors;
         theme.code = chosen.code;
@@ -774,9 +777,14 @@ pub const App = struct {
         if (worker_view or card_row != null or grammars_shown or app.palette.shown) {
             app.status.more = .{};
         } else if (app.status.more.card != .none) {
-            if (app.status.more.take_input(ctx, app.skills_button() != null) == .skills) {
-                ctx.focus = .none;
-                app.toggle_skills(ctx);
+            switch (app.status.more.take_input(ctx, app.skills_button() != null, app.skills.shown)) {
+                .skills => {
+                    ctx.focus = .none;
+                    app.toggle_skills(ctx);
+                },
+                .closed => app.skills.close(),
+                .none => {},
+                .opened => unreachable,
             }
         }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
@@ -804,6 +812,7 @@ pub const App = struct {
                     ctx,
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
+                if (!app.skills.shown) app.status.more.card = .none;
             } else if (!finding and app.focus == .composer) {
                 if (app.composer.editing == .none) {
                     try app.menu_keys(ctx);
@@ -828,7 +837,7 @@ pub const App = struct {
             .grammars
         else if (app.palette.shown)
             .palette
-        else if (app.skills_shown())
+        else if (app.skills_shown() and app.status.more.card == .none)
             .skills
         else if (app.composer.field_menu.open)
             .none
@@ -1037,6 +1046,7 @@ pub const App = struct {
     ) Allocator.Error!void {
         ctx.refresh(@src());
         app.skills.close();
+        app.status.more.card = .none;
         switch (choice) {
             .insert => |index| {
                 const label = app.palette.text(app.palette.entries.items[index].name);
@@ -1300,13 +1310,25 @@ pub const App = struct {
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
-        switch (try app.status.draw(ctx, app.turn_running(), button, width, availability)) {
+        const action = try app.status.draw(ctx, app.turn_running(), button, width, availability);
+        switch (action) {
             .none => {},
             .opened => {
                 app.skills.close();
                 app.focus = .composer;
             },
+            .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
+        }
+        if (action == .opened or app.status.more.card != .none) {
+            if (try app.status.more.draw_bar(
+                ctx,
+                app.status.row_id,
+                availability.?,
+                if (button) |b| b.loaded else 0,
+                &app.skills,
+                &app.palette,
+            )) |choice| try app.skills_choice(ctx, choice);
         }
     }
 

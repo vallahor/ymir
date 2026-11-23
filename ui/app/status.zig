@@ -217,6 +217,7 @@ pub const StatusMore = @import("status_more.zig");
 
 pub const Status = struct {
     more: StatusMore = .{},
+    row_id: ymui.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
@@ -340,13 +341,15 @@ pub const Status = struct {
         more_skills: ?StatusMore.Skills,
     ) Error!StatusMore.Action {
         var leading: f32 = 0;
-        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
+        const pixels = ctx.metrics.unit == .pixel;
+        const gap_token: ymui.metrics.Space = if (pixels) .row_gap else .sm;
+        const gap: f32 = @floatFromInt(ctx.metrics.space(gap_token));
         const line = ctx.metrics.line;
-        _ = try ymui.row_begin(ctx, @src(), .{
+        status.row_id = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
             .width = if (ctx.metrics.unit == .pixel) .{ .fixed = width } else .grow,
             .height = .{ .fixed = line },
-            .gap = .sm,
+            .gap = gap_token,
             .align_y = .center,
             // The center card clips horizontally. Leave the plain 24 px face its full height.
             .clip_x = more_skills == null,
@@ -355,24 +358,26 @@ pub const Status = struct {
             const glyph = spinner_glyph(ymui.animation.step_at(ctx, @src(), SPIN_MS));
             const spinner: ymui.element.LabelOptions = .{
                 .tag = "spinner",
+                .role = if (pixels) .small else .ui,
                 .color = .accent,
                 .wrap = .none,
             };
             _ = try ymui.label(ctx, @src(), glyph, spinner);
-            if (more_skills != null) leading += ctx.text_size(.ui, glyph).width + gap;
+            if (more_skills != null) leading += ctx.text_size(spinner.role, glyph).width + gap;
         }
         if (status.no_key) {
             const options: ymui.element.LabelOptions = .{
                 .tag = "status_no_key",
+                .role = if (pixels) .small else .ui,
                 .color = .warning,
                 .wrap = .none,
             };
             _ = try ymui.label(ctx, @src(), "no key", options);
-            if (more_skills != null) leading += ctx.text_size(.ui, "no key").width + gap;
+            if (more_skills != null) leading += ctx.text_size(options.role, "no key").width + gap;
         }
         const small: ymui.element.LabelOptions = .{
             .role = .small,
-            .color = .muted,
+            .color = if (pixels) .faint_text else .muted,
             .wrap = .none,
         };
         if (status.context_window > 0) {
@@ -414,11 +419,10 @@ pub const Status = struct {
             const room = StatusMore.flank(width, line / 20);
             var right: f32 = 2 * gap; // the grow spacer and the next field
             if (skills != null) {
-                const pad: f32 = @floatFromInt(ctx.metrics.space(.xs));
-                right += ctx.text_size(.ui, skills_text).width + 2 * pad + gap;
+                right += ctx.text_size(.small, skills_text).width + 12 * line / 20 + gap;
             }
             if (status.weekly_percent != null) {
-                right += ctx.text_size(.small, "wk").width + line * 3 +
+                right += ctx.text_size(.small, "wk").width + 24 * line / 20 +
                     ctx.text_size(.small, percent_text).width + 3 * gap;
             }
             var left = leading;
@@ -437,8 +441,8 @@ pub const Status = struct {
         var action: StatusMore.Action = .none;
         for (0..count + 1) |i| {
             if (i == insert_at) {
-                if (more_skills) |availability| {
-                    action = try status.more.draw(ctx, availability, width, leading);
+                if (more_skills != null) {
+                    action = try status.more.draw(ctx, width, leading);
                 } else {
                     status.more = .{};
                     if (ctx.metrics.unit == .cell) _ = try ymui.label(ctx, @src(), "…", small);
@@ -452,14 +456,16 @@ pub const Status = struct {
         }
         try ymui.spacer(ctx, @src(), .none);
         if (skills) |button| {
-            if (try ymui.button(ctx, @src(), skills_text, .{
+            if (pixels) {
+                if (try skills_control(ctx, skills_text, button.open)) action = .skills;
+            } else if (try ymui.button(ctx, @src(), skills_text, .{
                 .tag = "status_skills",
                 .style = .subtle,
                 .on = button.open,
             })) action = .skills;
         }
         if (status.weekly_percent) |percent| {
-            const meter_width = ctx.metrics.line * 3;
+            const meter_width = if (pixels) 24 * line / 20 else line * 3;
             const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
             _ = try ymui.label(ctx, @src(), "wk", small);
             _ = try ymui.row_begin(ctx, @src(), .{
@@ -469,9 +475,11 @@ pub const Status = struct {
                 .radius = .round,
             });
             _ = try ymui.box_begin(ctx, @src(), .{
-                .width = .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
+                .width = if (pixels) .{ .fixed = if (percent > 0)
+                    @min(meter_width, @max(height, meter_width * @as(f32, @floatFromInt(percent)) / 100))
+                else 0 } else .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
                 .height = .grow,
-                .fill = .accent,
+                .fill = if (!pixels) .accent else if (percent < 70) .muted else if (percent < 90) .warning else .danger,
                 .radius = .round,
             });
             ymui.box_end(ctx);
@@ -482,6 +490,33 @@ pub const Status = struct {
         return action;
     }
 };
+
+/// The Skills chip belongs to the status baseline, not to the larger toolbar controls.
+fn skills_control(ctx: *Context, label: []const u8, on: bool) Error!bool {
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .tag = "status_skills",
+        .semantic = .button,
+        .accessible_label = label,
+        .states = hit.states(on, false),
+        .padding_x = .toolbar_pad,
+        .height = .{ .fixed = ctx.metrics.line },
+        .align_y = .center,
+        .fill = if (on) .selection else if (hit.hovered) .hover else .none,
+        .border = if (hit.ring) .thin else .none,
+        .border_color = .focus,
+        .overlay_border = true,
+        .radius = .inner,
+    });
+    defer ymui.box_end(ctx);
+    _ = try ymui.label(ctx, @src(), label, .{
+        .role = .small,
+        .color = if (hit.hovered or on) .strong else .faint_text,
+        .wrap = .none,
+    });
+    return hit.fired();
+}
 
 /// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.
 fn model_usable(state: wire.Value) bool {

@@ -543,6 +543,50 @@ fn background_of(id: ymui.themes.ThemeId) ymui.command.Rgba {
     return ymui.themes.theme(id).colors.get(.background);
 }
 
+test "app panes: only a theme with a pane outline paints it around the bodies" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1500, .height = 650 }, 1));
+    defer screen.deinit();
+    const color = screen.ctx.options.theme.rgba(.warning);
+    for ([_]u8{ 0, 255 }) |alpha| {
+        var ink = color;
+        ink.a = alpha;
+        screen.ctx.options.theme.colors.set(.pane_border, ink);
+        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        var outlines: usize = 0;
+        for (frame.commands) |*cmd| {
+            if (cmd.kind != .border) continue;
+            const data = frame.user_data(cmd) orelse continue;
+            if (data.border_color != .pane_border) continue;
+            try testing.expectEqual(ink, cmd.kind.border.color);
+            try testing.expectEqual(1, cmd.kind.border.width.left);
+            try testing.expectEqual(8, cmd.kind.border.radius);
+            outlines += 1;
+        }
+        try testing.expectEqual(if (alpha == 0) @as(usize, 0) else 3, outlines);
+    }
+}
+
+test "app themes: changing contrast alone updates status ink in the frame" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const id = screen.app.status.theme();
+    var previous: ?ymui.command.Rgba = null;
+    screen.app.status.cost = 1;
+    for ([_]i32{ 100, 50, 150 }) |pct| {
+        screen.app.contrast = pct;
+        const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+        const color = for (frame.commands) |cmd| {
+            if (cmd.kind == .text and std.mem.eql(u8, frame.bytes(cmd.kind.text.text), "$1.00"))
+                break cmd.kind.text.color;
+        } else return error.NoStatusInk;
+        try testing.expectEqual(ymui.themes.theme_at_contrast(id, pct).rgba(.faint_text), color);
+        if (previous) |old| try testing.expect(!std.meta.eql(old, color));
+        previous = color;
+    }
+}
+
 test "app themes: the picker shows its chip and placeholder; names match in any case" {
     var screen: Screen = .{};
     try screen.init(cells);
@@ -805,7 +849,9 @@ test "status More: the ellipsis opens Skills for the session and the skill edits
     try open_more(&screen);
     try screen.t.click_tag(screen.ctx, "status_more_skills");
     try screen.settle();
-    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    const bar = screen.ctx.box_of(screen.app.status.more.card).?;
+    const list = screen.ctx.box_of(screen.app.status.more.list).?;
+    try testing.expect(list.y + list.height <= bar.y + 3);
     try testing.expect(screen.ctx.find_tag("skills_body") != null);
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"lint\"") != null);
     try screen.t.click_tag(screen.ctx, "skill_selected");
@@ -897,6 +943,10 @@ test "status More: empty Skills gives a reason and accepts neither click nor Ent
     defer screen.deinit();
     try testing.expect(screen.ctx.find_tag("status_skills") == null);
     try open_more(&screen);
+    try screen.t.move_to(screen.ctx, "status_more_skills");
+    try screen.settle();
+    screen.t.clock_ms += 600;
+    try screen.settle();
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
     try screen.t.click_tag(screen.ctx, "status_more_skills");
     try screen.settle();
@@ -926,8 +976,23 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const opener = screen.ctx.box_of(screen.ctx.find_tag("status_more").?).?;
     const menu = screen.ctx.box_of(screen.ctx.find_tag("status_more_menu").?).?;
     try testing.expect(!opener.contains(wide));
-    try testing.expectApproxEqAbs(opener.x, menu.x, 0.01);
-    try testing.expectApproxEqAbs(opener.y, menu.y + menu.height, 0.01);
+    const skill = screen.ctx.box_of(screen.ctx.find_tag("status_skills").?).?;
+    const baseline = screen.ctx.box_of(screen.app.status.row_id).?;
+    try testing.expectEqual(baseline.y, skill.y);
+    try testing.expectEqual(baseline.height, skill.height);
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    for (frame.commands) |cmd| {
+        if (cmd.kind == .rectangle and baseline.contains(cmd.box.center()) and
+            cmd.box.width == 24 and cmd.box.height == 4) {
+            try testing.expectEqual(screen.ctx.options.theme.rgba(.border), cmd.kind.rectangle.color);
+            break;
+        }
+    } else return error.MissingWeeklyMeter;
+    const row = screen.ctx.box_of(screen.app.status.row_id).?;
+    const x = std.math.clamp(opener.center().x - menu.width / 2, row.x,
+        @max(row.x, row.x + row.width - menu.width));
+    try testing.expectApproxEqAbs(x, menu.x, 0.01);
+    try testing.expectEqual(opener.y - 4, menu.y + menu.height);
     const tags = [_][]const u8{ "timeline", "status", "status_more", "status_skills", "prompt" };
     var centers: [tags.len]ymui.metrics.Point = undefined;
     for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
@@ -1001,7 +1066,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
         .rectangle => |ink| {
             if (std.meta.eql(face, cmd.box)) squares += 1;
             if (tip) |box| if (std.meta.eql(box, cmd.box)) {
-                try testing.expectEqual(ctx.options.theme.rgba(.background), ink.color);
+                try testing.expectEqual(ctx.options.theme.rgba(.bubble), ink.color);
                 try testing.expectEqual(4 * scale, ink.radius);
                 fills += 1;
             };
@@ -1036,7 +1101,7 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
                 try testing.expectApproxEqAbs(left, box.x, 0.01);
                 try testing.expectEqual(hit.y - 4 * scale, box.y + box.height);
                 try testing.expectEqual(.small, data.role);
-                try testing.expectEqual(ctx.options.theme.rgba(.text), label.color);
+                try testing.expectEqual(ctx.options.theme.rgba(.strong), label.color);
                 hints += 1;
             }
         },
@@ -1120,6 +1185,34 @@ fn more_composition(width: f32, density: f32) !void {
     try screen.settle();
     screen.t.clock_ms += 600;
     try more_record(&screen, 1, true, true, false);
+    try open_more(&screen);
+    const opened = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    const bar = ctx.box_of(screen.app.status.more.card).?;
+    try testing.expectEqual(30, bar.height);
+    try testing.expectEqual(hit.y - 4, bar.y + bar.height);
+    try testing.expectEqual(hit.center().x, bar.center().x);
+    var x = bar.x + 3;
+    for ([_][]const u8{ "Skills (0)", "Plugins", "Payload", "Profiler" }) |label| {
+        const box = for (opened.commands) |cmd| {
+            if (cmd.kind == .text and bar.contains(cmd.box.center()) and
+                std.mem.eql(u8, opened.bytes(cmd.kind.text.text), label)) break cmd.box;
+        } else return error.MissingMoreTab;
+        try testing.expectEqual(x + 12, box.x);
+        try testing.expectEqual(bar.center().y, box.center().y);
+        x += box.width + 24;
+    }
+    try testing.expectEqual(bar.x + bar.width - 3, x);
+    for (opened.commands) |cmd| {
+        if (cmd.kind == .custom and cmd.kind.custom == .popup_shadow and
+            std.meta.eql(cmd.box, bar)) break;
+    } else return error.MissingBarShadow;
+    for ([_][]const u8{ "status_more_plugins", "status_more_payload", "status_more_profiler" }) |tag| {
+        try screen.t.click_tag(ctx, tag);
+        try screen.settle();
+        try testing.expect(ctx.find_tag("status_more_menu") != null);
+        try testing.expect(!screen.app.skills.shown);
+        try testing.expectEqual(Intent.none, screen.app.take_intent());
+    }
 }
 
 test "status More: 470 px composer and wide composer, two screen densities" {
@@ -1140,6 +1233,10 @@ test "status More: the fresh composer has a centered handle and no session skill
     try testing.expectEqual(null, screen.app.current());
     try more_record(&screen, 1, false, false, false);
     try open_more(&screen);
+    try screen.t.move_to(screen.ctx, "status_more_skills");
+    try screen.settle();
+    screen.t.clock_ms += 600;
+    try screen.settle();
     try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
     try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
