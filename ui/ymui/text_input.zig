@@ -337,6 +337,20 @@ pub const InputOptions = struct {
     chip_hook: ?ChipHook = null,
     paste_hook: ?PasteHook = null,
     drop_hook: ?DropHook = null,
+    /// Optional presentation for a multiline code field with no soft wrap or chips.
+    code: ?CodeLook = null,
+};
+
+pub const CodeLook = struct {
+    pub const Span = struct { start: u32, end: u32, role: command.CodeRole };
+    pub const Range = struct { start: u32, end: u32 };
+    pub const SPANS_MAX = 512;
+
+    line_numbers: bool = true,
+    current_line: bool = true,
+    /// Ordered byte ranges with non-overlapping UTF-8 boundaries.
+    spans: []const Span = &.{},
+    match: ?Range = null,
 };
 
 /// The caller's look at a paste before it goes in: the text that goes in its place (a chip), or
@@ -430,6 +444,12 @@ pub fn text_input(
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
     if (options.wrap_width != null) assert(options.multiline);
+    if (options.code) |code| {
+        assert(options.multiline);
+        assert(options.wrap_width == null);
+        assert(options.chips == null);
+        assert(code.spans.len <= CodeLook.SPANS_MAX);
+    }
     const id = try ctx.make_id(src, options.key);
     if (options.focus) |wanted| {
         if (wanted) {
@@ -464,8 +484,12 @@ pub fn text_input(
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    const gutter = gutter_width(ctx, options);
     if (hit.target) |target| {
-        const origin: Point = .{ .x = target.box.x + padding, .y = target.box.y + padding };
+        const origin: Point = .{
+            .x = target.box.x + padding + gutter,
+            .y = target.box.y + padding,
+        };
         var previous = options;
         previous.wrap_width = edit.previous_wrap_width;
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, previous);
@@ -565,6 +589,8 @@ pub fn text_input(
             .color = resolved.text(),
             .composition = composition,
             .caret_line = caret_line,
+            .changed = result.changed,
+            .gutter = gutter,
         }, options, line_height);
     }
     ctx.close();
@@ -578,7 +604,7 @@ pub fn text_input(
             ctx.text_size(options.role, composition[0..composition_cursor]).width;
         const row: f32 = @floatFromInt(caret_line - edit.top_line);
         ctx.set_caret(id, .{ .role = options.role, .box = .{
-            .x = padding + prefix - edit.scroll_x,
+            .x = padding + gutter + prefix - edit.scroll_x,
             .y = padding + row * line_height + (line_height - label_height) / 2,
             .width = caret_width,
             .height = label_height,
@@ -630,7 +656,15 @@ const LinesLook = struct {
     /// The IME's text that has not committed: it shows at the caret, underlined.
     composition: []const u8,
     caret_line: u32,
+    changed: bool,
+    gutter: f32,
 };
+
+fn gutter_width(ctx: *const Context, options: InputOptions) f32 {
+    const code = options.code orelse return 0;
+    if (!code.line_numbers) return 0;
+    return ctx.text_size(options.role, "00000").width + ctx.metrics.gap(.sm);
+}
 
 /// The lines in view; the selection on each line is a box with the text selection fill. A
 /// composition takes the place of the selection: it shows between the two parts of the
@@ -658,10 +692,17 @@ fn draw_lines(
             _ = try element.box_begin(ctx, src, .{
                 .key = .{ .number = line },
                 .align_y = if (options.min_line_height > 0) .center else .start,
-                .height = if (options.wrap_width != null) .{
-                    .fixed = line_height,
-                } else .fit,
+                .width = if (options.code != null) .grow else .fit,
+                .height = if (options.wrap_width != null or options.code != null)
+                    .{ .fixed = line_height }
+                else
+                    .fit,
+                .fill = if (options.code) |code|
+                    if (code.current_line and line == look.caret_line) .selection else .none
+                else
+                    .none,
             });
+            if (look.gutter > 0) try draw_line_number(ctx, line, look.gutter, options.role);
             // One line moved sideways starts at its first byte in view.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
             const caret_here = composing and line == look.caret_line;
@@ -694,24 +735,87 @@ fn draw_lines(
                         .fill = .text_selection,
                     });
                 }
-                const chips = if (caret_here) null else options.chips;
-                try draw_part(
-                    ctx,
-                    src,
-                    text,
-                    starts[index],
-                    part,
-                    index,
-                    color,
-                    .{ .role = options.role, .style = options.type_style },
-                    chips,
-                    options.chip_hook,
-                );
+                if (options.code != null and !look.changed and !caret_here) {
+                    try draw_code_part(ctx, part, starts[index], color, options);
+                } else {
+                    const chips = if (caret_here) null else options.chips;
+                    try draw_part(
+                        ctx,
+                        src,
+                        text,
+                        starts[index],
+                        part,
+                        index,
+                        color,
+                        .{ .role = options.role, .style = options.type_style },
+                        chips,
+                        options.chip_hook,
+                    );
+                }
                 if (chosen) element.box_end(ctx);
             }
             element.box_end(ctx);
         }
     }
+}
+
+fn draw_line_number(ctx: *Context, line: u32, width: f32, role: metrics.TextRole) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = width } });
+    defer element.box_end(ctx);
+    var bytes: [10]u8 = undefined; // Decimal u32.
+    const label = std.mem.print(&bytes, "{d}", .{line + 1}) catch unreachable;
+    _ = try element.label(ctx, @src(), label, .{ .role = role, .color = .muted, .wrap = .none });
+}
+
+fn draw_code_part(
+    ctx: *Context,
+    part: []const u8,
+    start: u32,
+    color: command.ColorToken,
+    options: InputOptions,
+) Error!void {
+    const code = options.code.?;
+    const end = start + @as(u32, @intCast(part.len));
+    var at = start;
+    var index: usize = 0;
+    // Each pass crosses a span edge, a search match edge, or the end of the line part.
+    for (0..2 * CodeLook.SPANS_MAX + 3) |_| {
+        if (at == end) return;
+        while (index < code.spans.len and code.spans[index].end <= at) : (index += 1) {}
+        var next = end;
+        var role: command.CodeRole = .none;
+        if (index < code.spans.len and !options.disabled) {
+            const span = code.spans[index];
+            if (at < span.start) {
+                next = @min(next, span.start);
+            } else {
+                next = @min(next, span.end);
+                role = span.role;
+            }
+        }
+        var marked = false;
+        if (code.match) |match| {
+            if (at < match.start) {
+                next = @min(next, match.start);
+            } else if (at < match.end) {
+                next = @min(next, match.end);
+                marked = true;
+            }
+        }
+        assert(next > at);
+        _ = try element.label(ctx, @src(), part[at - start .. next - start], .{
+            .key = .{ .number = at },
+            .role = options.role,
+            .type_style = options.type_style,
+            .color = if (marked) .accent else color,
+            .code = if (marked) .none else role,
+            .mods = .{ .underline = marked },
+            .text_width = .advance,
+            .wrap = .none,
+        });
+        at = next;
+    }
+    assert(at == end);
 }
 
 /// A part of a line at byte `start` of `text`: plain labels, and a chip (the raised fill, the
