@@ -323,6 +323,7 @@ local function continue_setup(vars, work, project, other)
   launch(other, { "-c" }, 'expect "=Open a session, or press n for a new one"\n' ..
     'expect-not "=Recorded"\n', 0)
   seed(other, "foreign zinc sample")
+  launch(project, { "--continue" }, 'expect "=new cobalt sample"\n', 0)
 end
 
 -- The real host and the fake provider for one script; they stop with the script.
