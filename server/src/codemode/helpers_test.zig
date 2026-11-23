@@ -302,6 +302,13 @@ const RULES = [_]Rule{
     },
     .{
         .name = "bash",
+        .has = "'table'",
+        .text = "no such file: table\n[exit 2 · 3 ms]",
+        .details = "{\"exit\":2,\"output\":\"no such file: table\\n\"}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
         .has = "'gone.log'",
         .text = "no such file: gone.log\n[exit 2 · 3 ms]",
         .details = "{\"exit\":2,\"output\":\"no such file: gone.log\\n\"}",
@@ -857,6 +864,10 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
         .{
             .source = "return select(2, pcall(read_lines, {path='a.txt', lines='1-401'}))",
             .text = "read_lines: more than 400 lines; ask for fewer",
+        },
+        .{
+            .source = "return select(2, pcall(read_lines, {lines={1}}))",
+            .text = "read_lines: path is required; fields: path, lines",
         },
         .{
             .source = "return select(2, pcall(read_lines, {path='', lines=1}))",
@@ -1486,8 +1497,10 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
             .text = "tail: path is required; fields: path, n, match, regex",
         },
         .{
-            .source = "return select(2, pcall(tail, {path=5}))",
-            .text = "tail: path is a file path",
+            .source = "return select(2, pcall(tail, {path={}}))",
+            .text = "tail: no such file: table\n[exit 2 · 3 ms]",
+            .calls = "bash {\"command\":\"[ -f 'table' ] || { echo \\\"no such file: " ++
+                "\\\"'table'; exit 2; }; awk 'END{print NR}' 'table' && tail -n 30 'table'\"}\n",
         },
         // a key one edit from a field that is not given is taken as that field
         .{
@@ -1725,8 +1738,15 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // msg is a tool of the fake: it serves the helper (below).
         if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
-        // A valid db request reaches the binding, not the missing-SQL check.
-        const args = if (std.mem.eql(u8, name, "db")) "{schema=true}" else "{}";
+        // Valid requests reach the binding, not the missing-field checks.
+        const helper = helpers.helper_of(name).?;
+        const args = switch (helper) {
+            .db => "{schema=true}",
+            .start => "{task='build it'}",
+            .review => "{verdict='approve'}",
+            .query => "{from='runs'}",
+            else => "{}",
+        };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
         const result = try codemode.run(
             testing.allocator,
@@ -1917,7 +1937,7 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
         },
         .{
             .source = "return select(2, pcall(stacks, 0))",
-            .text = "stacks: pid is a process id",
+            .text = "stacks: pid 0 is not a running process this agent started",
             .calls = "",
         },
     });

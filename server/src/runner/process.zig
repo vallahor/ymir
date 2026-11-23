@@ -5375,7 +5375,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued " ++
-        "reply 4 queued to yw_2|msg: text is required: msg{to=\"yw_...\", text=\"...\"}" ++
+        "reply 4 queued to yw_2|msg: text is required; fields: to, text, call, reply, urgent" ++
         comptime trace_tail(
             4,
             "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-",

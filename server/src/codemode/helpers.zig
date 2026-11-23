@@ -299,11 +299,11 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
             "path",
             "command",
             "pid",
+            "job",
             "match",
+            "regex",
             "seconds",
             "every",
-            "regex",
-            "job",
             "fail",
             "progress",
             "idle_seconds",
@@ -856,7 +856,6 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
         unknown[unknown_count] = try ev.arena.dupe(u8, k);
         unknown_count += 1;
     }
-    if (unknown_count == 0) return .{ .table = t.u.t };
     std.mem.sort([]const u8, unknown[0..unknown_count], {}, text_less);
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
@@ -883,6 +882,18 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
         }
     }
+    for (required_of(ev, helper, t.u.t)) |required| {
+        const given = get(ev, t.u.t, required.field).kind != .nil or for (
+            taken[0..taken_count],
+        ) |x| {
+            if (std.mem.eql(u8, x.field, required.field)) break true;
+        } else false;
+        if (given) continue;
+        try problems.append(ev.arena, if (required.choice.len > 0)
+            try ev.arena.print("{s} is required ({s})", .{ required.field, required.choice })
+        else
+            try ev.arena.print("{s} is required", .{required.field}));
+    }
     if (problems.items.len > 0) {
         const joined = try std.mem.join(ev.arena, "; ", problems.items);
         return fail_at(
@@ -893,6 +904,7 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
             .{ @tagName(helper), joined, FIELD_TEXT.get(helper) },
         );
     }
+    if (taken_count == 0) return .{ .table = t.u.t };
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -909,10 +921,29 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
         ev.arena,
         try ev.arena.print("{s} as {s}", .{ x.key, x.field }),
     );
-    if (took.items.len == 0) return .{ .table = copy };
     return .{
         .table = copy,
         .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}),
+    };
+}
+
+/// A field a helper cannot run without; `choice` names what it takes.
+const Required = struct { field: []const u8, choice: []const u8 = "" };
+
+/// The fields the helper needs, each named in the error of the field check when not given.
+fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
+    return switch (helper) {
+        .read_lines => &.{ .{ .field = "path" }, .{ .field = "lines" } },
+        .start => &.{.{ .field = "task" }},
+        .review => &.{.{ .field = "verdict" }},
+        .msg => &.{.{ .field = "text" }},
+        .query => &.{.{ .field = "from" }},
+        // schema=true lists the tables and needs no query.
+        .db => if (value.truthy(get(ev, t, "schema")))
+            &.{}
+        else
+            &.{.{ .field = "sql", .choice = "one SELECT, or schema=true" }},
+        else => &.{},
     };
 }
 
@@ -970,11 +1001,8 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
-    const named = try check_named(ev, helper, value.table_value(copy), true);
+    const named = try check_named(ev, helper, value.table_value(copy), ev.builtin_lua);
     switch (helper) {
-        .db => if (get(ev, named, "sql").kind == .nil) {
-            if (!value.truthy(get(ev, named, "schema"))) return eval.throw(ev, DB_NEEDS_SQL);
-        },
         .plan => if (get(ev, named, "title").kind != .nil) {
             if (get(ev, named, "steps").kind == .nil) {
                 return eval.throw(ev, "plan: steps is required; fields: title, steps, summary");
@@ -4064,13 +4092,18 @@ fn lua_tail(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     }
     const t = try c.named(given);
     const path = try c.required(t, "path");
-    if (path.kind != .string) return c.fail("tail: path is a file path");
     const n_value = either(get(ev, t, "n"), value.int_value(30));
     if (n_value.kind != .int or n_value.u.i < 1 or n_value.u.i > TAIL_MAX) return c.fail(
         "tail: n is a count of lines (30)",
     );
     const n = n_value.u.i;
-    const p = try quote(ev.arena, try text_of(ev, path));
+    // A path that is no text is its text form: a table or a function is its type name, and the
+    // file test of the command names it.
+    const path_text = switch (path.kind) {
+        .string, .int, .float, .bool => try tostring(ev, path),
+        else => value.type_name(path),
+    };
+    const p = try quote(ev.arena, path_text);
     const pattern = get(ev, t, "match");
     var command: std.ArrayList(u8) = .empty;
     try command.print(
@@ -4828,7 +4861,8 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         ) == pid_value.u.f and @abs(pid_value.u.f) < 1 << 31) @intFromFloat(pid_value.u.f) else 0,
         else => 0,
     };
-    if (pid < 1) return c.fail("stacks: pid is a process id");
+    // A pid that is no process id is pid 0, as the stack tool reads it.
+    if (pid < 1) return c.fail("stacks: pid 0 is not a running process this agent started");
     if (builtin.os.tag == .windows) return c.fail(
         "stacks: not available on Windows in this server yet",
     );
