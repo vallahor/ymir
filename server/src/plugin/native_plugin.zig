@@ -276,20 +276,22 @@ pub fn invoke(
         operation,
     ), string_of(input), string_of(native.config), emit, &sink);
     if (sink.out_of_memory) return error.OutOfMemory;
-    if (sink.count != 1) {
+    if (sink.count != 1) return .{
+        .is_error = true,
+        .text = "plugin must emit exactly one synchronous result",
+    };
+    if (sink.invalid_result) return .{
+        .is_error = true,
+        .text = "plugin result pointer or length invalid",
+    };
+    if (code != 0 and sink.error_text.len == 0) {
         return .{ .is_error = true, .text = try arena.print(
-            "the plugin emitted {d} times; the contract is exactly once",
-            .{sink.count},
-        ) };
-    }
-    if (sink.too_large) return .{ .is_error = true, .text = "the plugin's output is over 1 MiB" };
-    if (code != 0 and !sink.is_error) {
-        return .{ .is_error = true, .text = try arena.print(
-            "invoke returned {d}",
+            "native plugin returned status {d}",
             .{code},
         ) };
     }
-    return .{ .is_error = sink.is_error, .text = sink.text };
+    if (sink.error_text.len != 0) return .{ .is_error = true, .text = sink.error_text };
+    return .{ .is_error = false, .text = sink.text };
 }
 
 fn string_of(text: []const u8) String {
@@ -300,9 +302,9 @@ fn string_of(text: []const u8) String {
 const Sink = struct {
     arena: Allocator,
     count: u32 = 0,
-    is_error: bool = false,
     text: []const u8 = "",
-    too_large: bool = false,
+    error_text: []const u8 = "",
+    invalid_result: bool = false,
     out_of_memory: bool = false,
 };
 
@@ -310,16 +312,20 @@ fn emit(context: ?*anyopaque, is_error: i32, text: String) callconv(.c) void {
     const sink: *Sink = @ptrCast(@alignCast(context.?));
     sink.count +|= 1;
     if (sink.count != 1) return;
-    sink.is_error = is_error != 0;
-    if (text.len > Plugin.PAYLOAD_BYTES_MAX) {
-        sink.too_large = true;
+    if (text.len > Plugin.PAYLOAD_BYTES_MAX or (text.len != 0 and text.data == null)) {
+        sink.invalid_result = true;
         return;
     }
     const bytes: []const u8 = if (text.len == 0) "" else text.data[0..@intCast(text.len)];
-    sink.text = sink.arena.dupe(u8, bytes) catch {
+    const owned = sink.arena.dupe(u8, bytes) catch {
         sink.out_of_memory = true;
         return;
     };
+    if (is_error == 0) {
+        sink.text = owned;
+    } else {
+        sink.error_text = if (owned.len == 0) "plugin reported an error" else owned;
+    }
 }
 
 const testing = std.testing;

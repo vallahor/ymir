@@ -646,7 +646,9 @@ const AgentTools = struct {
         if (agent_tools.host) |host| {
             // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
             if (Registry.split_tool_name(call.name) != null) {
-                const outcome = host.call_tool(arena, call.name, call.args_json) catch return .{
+                const outcome = host.call_tool(arena, call.name, call.args_json, .{
+                    .stop = stop,
+                }) catch return .{
                     .text = "out of memory",
                     .is_error = true,
                 };
@@ -922,7 +924,7 @@ const PluginCatalog = struct {
             if (skills) |skill_session| {
                 slot.result = try skill_session.call(arena, args_json);
             } else {
-                const outcome = try host.?.call_tool(arena, name, args_json);
+                const outcome = try host.?.call_tool(arena, name, args_json, .{ .stop = stop });
                 slot.result = .{ .text = outcome.text, .failed = outcome.is_error };
             }
             slot.used = true;
@@ -1181,6 +1183,7 @@ const PLUGIN_ENTRY =
     \\      {kind = "tool", id = "write", description = "Writes", input_schema = "{}"},
     \\      {kind = "tool", id = "fetch", description = "Fetches", input_schema = "{}"}}))
     \\  end
+    \\  if input == '"invalid output"' then return 'not JSON' end
     \\  return ymir.json.encode({ran = operation, args = ymir.json.decode(input)})
     \\end
 ;
@@ -1553,12 +1556,29 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
         .name = greet.name,
         .args = greet.args_json,
     }) == .allow);
+    stop.store(true, .release);
+    const stopped = tools.run(arena, greet, &stop);
+    try testing.expect(stopped.is_error);
+    try testing.expectEqualStrings("plugin tool cancelled before dispatch", stopped.text);
+    stop.store(false, .release);
     const ran = tools.run(arena, greet, &stop);
     try testing.expect(!ran.is_error);
     try testing.expectEqualStrings(
         "{\"args\":{\"name\":\"Ada\"},\"ran\":\"tool.greet\"}",
         ran.text,
     );
+    var invalid = greet;
+    invalid.args_json = "{";
+    const invalid_input = tools.run(arena, invalid, &stop);
+    try testing.expect(invalid_input.is_error);
+    try testing.expectEqualStrings(
+        "plugin demo: plugin input is invalid or oversized JSON",
+        invalid_input.text,
+    );
+    invalid.args_json = "\"invalid output\"";
+    const invalid_output = tools.run(arena, invalid, &stop);
+    try testing.expect(invalid_output.is_error);
+    try testing.expectEqualStrings("plugin demo: plugin output is not valid JSON", invalid_output.text);
     // Ask: the approval names the action mcp demo/write.
     const asked = agent_gate.check(.{
         .id = "d2",
@@ -1572,10 +1592,16 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     // A direct call never reaches codemode's catalog.
     try testing.expectEqual(@as(u32, 0), echo.count);
 
-    // The reload that drops the plugin drops its tools.
+    // Revocation refuses calls from the previous catalog, even before a reload.
     try host.set(arena, "demo", .disable, null);
+    const revoked = tools.run(arena, greet, &stop);
+    try testing.expect(revoked.is_error);
+    try testing.expectEqualStrings("plugin tool is not active", revoked.text);
     try host.reload(arena, null);
     try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+    const gone = tools.run(arena, greet, &stop);
+    try testing.expect(gone.is_error);
+    try testing.expectEqualStrings("plugin tool is not active", gone.text);
 }
 
 /// The schemas the agent sends after `describe(options)`, with the project lines of a
