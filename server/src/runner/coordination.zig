@@ -31,6 +31,7 @@ const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
+const worker_query = @import("../workers/query.zig");
 const agent_module = @import("agent.zig");
 
 gpa: Allocator,
@@ -1339,18 +1340,18 @@ fn read_worker_look(
     args: LookArgs,
 ) !catalog_module.Result {
     const caller = coordination.coordinator.caller.id;
-    const columns = "SELECT id, name, state, coalesce(json_extract(data, '$.task'), ''), " ++
-        "answer, data FROM run ";
+    const columns = "SELECT data, answer FROM run ";
     const all = args.id.len == 0;
     var statement = try coordination.db.prepare(if (all)
-        columns ++ "WHERE parent = ?1 AND state IN ('running', 'sleeping') ORDER BY created, id"
+        columns ++ "WHERE parent = ?1 AND state IN ('running', 'sleeping') " ++
+            "ORDER BY created, id LIMIT ?2"
     else
         columns ++ "WHERE id = ?1 OR name = ?1 ORDER BY id = ?1 DESC, " ++
             "(state IN ('running', 'sleeping', 'queued')) DESC, parent = ?2 DESC, " ++
             "created DESC, id LIMIT 1");
     defer statement.finalize();
     try statement.bind_text(1, if (all) caller else args.id);
-    if (!all) try statement.bind_text(2, caller);
+    if (all) try statement.bind_int(2, db_module.ROWS_MAX) else try statement.bind_text(2, caller);
     if (!try statement.step()) {
         if (!all) return .{ .text = try arena.print("worker: no worker {s}", .{args.id}), .failed = true };
         return .{
@@ -1358,45 +1359,162 @@ fn read_worker_look(
             .details_json = "{\"workers\":[],\"text\":\"" ++ NO_LIVE_WORKERS ++ "\"}",
         };
     }
-    if (helper == .brief_of) return try worker_brief(arena, &statement);
-    return try coordination.worker_activity(arena, &statement, args);
+    if (helper == .brief_of) {
+        const run = try parse_args(run_module.Run, arena, statement.column_text(0));
+        const answer = try arena.dupe(u8, statement.column_text(1));
+        return coordination.worker_brief(arena, &run, answer);
+    }
+    return coordination.worker_activity(arena, &statement, args);
 }
 
-fn worker_brief(arena: Allocator, row: *sqlite.Statement) !catalog_module.Result {
-    const id = row.column_text(0);
-    const name = row.column_text(1);
-    const state = row.column_text(2);
-    const task = row.column_text(3);
-    const report = row.column_text(4);
-    const heading = if (name.len == 0) id else try arena.print("{s} ({s})", .{ id, name });
-    const text = try arena.print(
-        "Task of {s} ({s}):\n{s}\n\nSent later (0):\n\nLast report:\n{s}" ++
-            "\n\nResult: none (no report{{}} in this attempt)\n\nNo branch of its own.",
-        .{ heading, state, task, if (report.len == 0) "(none yet)" else report },
-    );
+const BriefLater = struct {
+    at: i64,
+    from: []const u8,
+    kind: enum { mail, call },
+    text: []const u8,
+    stamp: []const u8,
+};
+
+fn brief_mail(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const BriefLater {
+    var statement = try db.prepare(
+        \\SELECT id, at, sender, text, call, strftime('%Y-%m-%d %H:%M UTC', at / 1000, 'unixepoch')
+        \\FROM mail WHERE recipient = ?1 AND sender <> 'ymir' AND NOT
+    ++ " " ++ db_module.WAKE_SQL ++ " ORDER BY at, id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_int(2, db_module.ROWS_MAX);
+    var later: std.ArrayList(BriefLater) = .empty;
+    while (try statement.step()) try later.append(arena, .{
+        .at = statement.column_int(1),
+        .from = try arena.dupe(u8, statement.column_text(2)),
+        .kind = if (statement.column_int(4) != 0) .call else .mail,
+        .text = try arena.print("#{d} {s}", .{ statement.column_int(0), statement.column_text(3) }),
+        .stamp = try arena.dupe(u8, statement.column_text(5)),
+    });
+    return later.items;
+}
+
+const Commit = struct { hash: []const u8, subject: []const u8 };
+const BriefGit = struct { branch: []const u8 = "", base: []const u8 = "", ahead: u32 = 0, commits: []const Commit = &.{} };
+const BRIEF_COMMITS_MAX = 60;
+
+fn brief_git(io: std.Io, arena: Allocator, run: *const run_module.Run) Allocator.Error!BriefGit {
+    if (run.wt_branch.len == 0 or run.wt_base.len == 0) return .{};
+    const in_worktree = exists(io, run.wt_path);
+    const dir = if (in_worktree) run.wt_path else run.cwd;
+    if (!in_worktree and !exists(io, dir)) return .{};
+    const head = if (in_worktree) "HEAD" else run.wt_branch;
+    const range = try arena.print("{s}..{s}", .{ run.wt_base, head });
+    var facts: BriefGit = .{ .branch = run.wt_branch, .base = run.wt_base };
+    if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", "--end-of-options", range })) |text| {
+        facts.ahead = std.fmt.parseInt(u32, std.mem.trim(u8, text, " \r\n\t"), 10) catch 0;
+    }
+    const limit = std.fmt.comptimePrint("--max-count={d}", .{BRIEF_COMMITS_MAX});
+    const log = (try risk_review.git(arena, io, dir, &.{
+        "log", limit, "--format=%h%x1f%s", "--end-of-options", range, "--",
+    })) orelse return facts;
+    var commits: std.ArrayList(Commit) = .empty;
+    var lines = std.mem.tokenizeScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        const hash, const subject = std.mem.cutScalar(u8, line, 0x1f) orelse continue;
+        try commits.append(arena, .{ .hash = hash, .subject = subject });
+    }
+    facts.commits = commits.items;
+    facts.ahead = @max(facts.ahead, @as(u32, @intCast(commits.items.len)));
+    return facts;
+}
+
+fn exists(io: std.Io, path: []const u8) bool {
+    if (path.len == 0) return false;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
+fn worker_brief(
+    coordination: *Coordination,
+    arena: Allocator,
+    run: *const run_module.Run,
+    report: []const u8,
+) !catalog_module.Result {
+    // A project-wide worker lookup must not bypass the session tree's mail scope.
+    const place = coordination.coordinator.query_place();
+    const later = if (try worker_query.tree_id(place, run.id))
+        try brief_mail(coordination.db, arena, run.id)
+    else
+        &.{};
+    const git = try brief_git(coordination.io, arena, run);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    try writer.print("Task of {s}", .{run.id});
+    if (run.name.len > 0) try writer.print(" ({s})", .{run.name});
+    try writer.print(" ({t}):\n{s}\n\nSent later ({d}):", .{ run.state, run.task, later.len });
+    for (later) |item| try writer.print("\n- {s} {t} from {s}:\n{s}", .{
+        item.stamp, item.kind, item.from, item.text,
+    });
+    try writer.print("\n\nLast report:\n{s}", .{if (report.len == 0) "(none yet)" else report});
+    if (run.report == .none) {
+        try writer.writeAll("\n\nResult: none (no report{} in this attempt)");
+    } else {
+        // The host keeps the report's status and the answer, not its structured check list.
+        try writer.print("\n\nResult: {t}", .{run.report});
+    }
+    if (git.branch.len == 0) {
+        try writer.writeAll("\n\nNo branch of its own.");
+    } else {
+        try writer.print("\n\nBranch {s}, base {s}: {d} commits ahead", .{ git.branch, git.base, git.ahead });
+        for (git.commits) |item| try writer.print("\n{s} {s}", .{ item.hash, item.subject });
+        if (git.ahead > git.commits.len) try writer.print("\n({d} older not listed)", .{git.ahead - git.commits.len});
+    }
+    const Later = struct { at: i64, from: []const u8, kind: @FieldType(BriefLater, "kind"), text: []const u8 };
+    const items = try arena.alloc(Later, later.len);
+    for (later, items) |item, *value| value.* = .{
+        .at = item.at,
+        .from = item.from,
+        .kind = item.kind,
+        .text = item.text,
+    };
+    const text = out.written();
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(arena, .{
-        .id = id,
-        .name = name,
-        .state = state,
-        .task = task,
+        .id = run.id,
+        .name = run.name,
+        .state = run.state,
+        .task = run.task,
         .report = report,
-        .branch = "",
-        .base = "",
-        .later = &[0]struct {}{},
-        .ahead = 0,
-        .commits = &[0]struct {}{},
+        .branch = git.branch,
+        .base = git.base,
+        .later = items,
+        .ahead = git.ahead,
+        .commits = git.commits,
         .note = "",
         .text = text,
     }, .{}) };
 }
 
+const ActivityChild = struct { id: []const u8, name: []const u8, state: run_module.State };
+
+fn activity_children(db: sqlite.Db, arena: Allocator, id: []const u8) ![]const ActivityChild {
+    var statement = try db.prepare("SELECT id, name, state FROM run WHERE parent = ?1 " ++
+        "ORDER BY created, id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_int(2, db_module.ROWS_MAX);
+    var children: std.ArrayList(ActivityChild) = .empty;
+    while (try statement.step()) try children.append(arena, .{
+        .id = try arena.dupe(u8, statement.column_text(0)),
+        .name = try arena.dupe(u8, statement.column_text(1)),
+        .state = std.meta.stringToEnum(run_module.State, statement.column_text(2)) orelse return error.BadRow,
+    });
+    return children.items;
+}
+
 const WorkerActivity = struct {
     id: []const u8,
     name: []const u8,
-    state: []const u8,
+    state: run_module.State,
     minutes: i64,
     started_s: i64,
     attempt: u32,
+    children: []const ActivityChild,
     line: []const u8,
 };
 
@@ -1414,21 +1532,27 @@ fn worker_activity(
     const time = coordination.clock.wall_ms();
     const all = args.id.len == 0;
     while (true) {
-        const data = try parse_args(run_module.Run, arena, row.column_text(5));
-        const id = try arena.dupe(u8, row.column_text(0));
-        const name = try arena.dupe(u8, row.column_text(1));
-        const state = try arena.dupe(u8, row.column_text(2));
-        const line = try arena.print("{s} {s}", .{ if (name.len == 0) id else name, state });
+        const run = try parse_args(run_module.Run, arena, row.column_text(0));
+        const children = try activity_children(coordination.db, arena, run.id);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const writer = &out.writer;
+        try writer.print("{s} {t}", .{ if (run.name.len == 0) run.id else run.name, run.state });
+        for (children) |child| try writer.print(" · child {s} {t}", .{
+            if (child.name.len == 0) child.id else child.name, child.state,
+        });
+        if (run.report != .none) try writer.print(" · result {t}", .{run.report});
+        const line = out.written();
         const activity: WorkerActivity = .{
-            .id = id,
-            .name = name,
-            .state = state,
+            .id = run.id,
+            .name = run.name,
+            .state = run.state,
             .minutes = minutes,
-            .started_s = if (data.started_ms > 0)
-                @divTrunc(@max(time -| data.started_ms, 0), 1_000)
+            .started_s = if (run.started_ms > 0)
+                @divTrunc(@max(time -| run.started_ms, 0), 1_000)
             else
                 -1,
-            .attempt = data.attempts,
+            .attempt = run.attempts,
+            .children = children,
             .line = line,
         };
         if (!all) return .{
@@ -2798,6 +2922,85 @@ fn own_pid() i64 {
         .windows => std.os.windows.GetCurrentProcessId(),
         else => std.c.getpid(),
     };
+}
+
+test "codemode helpers: worker look reads the stored task, mail, branch and children" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try git_facts.test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(tree).?;
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_source",
+        .parent = "sup:s_1",
+        .name = "editor",
+        .task = "edit proof",
+        .state = .running,
+        .started_ms = 1000,
+        .attempts = 2,
+        .wt_path = tree,
+        .wt_branch = "ymir/w",
+        .wt_base = "main",
+        .cwd = root,
+    }, "s_1", "proof in progress");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_source",
+        .name = "reader",
+        .state = .sleeping,
+    }, "s_1", null);
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = "sup:s_1",
+        .recipient = "yw_source",
+        .text = "check the proof",
+        .call = true,
+    }, 60_000);
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = "ymir",
+        .recipient = "yw_source",
+        .text = "automatic notice",
+    }, 59_000);
+    const brief = try coordination.worker_look(arena, .brief_of, "{\"id\":\"editor\"}");
+    try testing.expect(!brief.failed);
+    const brief_data = (try parse_args(std.json.Value, arena, brief.details_json)).object;
+    try testing.expectEqualStrings("edit proof", brief_data.get("task").?.string);
+    try testing.expectEqualStrings("proof in progress", brief_data.get("report").?.string);
+    const later = brief_data.get("later").?.array.items;
+    try testing.expectEqual(1, later.len);
+    try testing.expectEqualStrings("call", later[0].object.get("kind").?.string);
+    try testing.expectEqualStrings("#1 check the proof", later[0].object.get("text").?.string);
+    try testing.expectEqualStrings("ymir/w", brief_data.get("branch").?.string);
+    try testing.expectEqual(2, brief_data.get("ahead").?.integer);
+    const commits = brief_data.get("commits").?.array.items;
+    try testing.expectEqual(2, commits.len);
+    try testing.expectEqualStrings("two", commits[0].object.get("subject").?.string);
+
+    const activity = try coordination.worker_look(arena, .worker_activity, "{\"minutes\":3}");
+    try testing.expect(!activity.failed);
+    const activity_data = (try parse_args(std.json.Value, arena, activity.details_json)).object;
+    const workers = activity_data.get("workers").?.array.items;
+    try testing.expectEqual(1, workers.len);
+    const active = workers[0].object;
+    try testing.expectEqual(3, active.get("minutes").?.integer);
+    try testing.expectEqual(60, active.get("started_s").?.integer);
+    try testing.expectEqual(2, active.get("attempt").?.integer);
+    const children = active.get("children").?.array.items;
+    try testing.expectEqual(1, children.len);
+    try testing.expectEqualStrings("reader", children[0].object.get("name").?.string);
+    try testing.expectEqualStrings("sleeping", children[0].object.get("state").?.string);
 }
 
 test "workers filters and bulk cleanup dry run keep rows, branches and files" {
