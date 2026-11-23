@@ -1242,7 +1242,7 @@ fn pair_surfaces(commands: []Command, slots: []PendingSurface, clips: []u32) voi
 test "cap ink: a size-only renderer does not report the line box as ink" {
     const SizeOnly = struct {
         pub fn measure_text(_: *@This(), _: TextRole, _: []const u8) Size {
-            return .{ .height = 20 };
+            return .{ .width = 0, .height = 20 };
         }
     };
     var measure: SizeOnly = .{};
