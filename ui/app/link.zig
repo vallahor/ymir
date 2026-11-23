@@ -425,6 +425,16 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     }
     try app.palette.fill(app.gpa, commands, models, settings);
+    // The providers' names and key states head the model groups.
+    if (client.serves(.@"x-ymir/providers/list")) {
+        const page = &app.palette.providers;
+        if (client.call(arena, .@"x-ymir/providers/list", params)) |listed| {
+            page.fill(listed, .list);
+        } else |err| switch (err) {
+            error.Remote => {},
+            else => |other| return other,
+        }
+    }
     // No keys: the values of every key.
     if (client.call(arena, .@"settings/read", .{ .session = session })) |values| {
         for (values.settings) |setting| app.take_setting(setting);
