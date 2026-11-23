@@ -327,6 +327,102 @@ pub const Composer = struct {
         composer.own_text();
     }
 
+    /// Put a project path after the draft text, without sending the draft.
+    pub fn append_file(
+        composer: *Composer,
+        gpa: Allocator,
+        path: []const u8,
+        now_ms: u64,
+    ) Allocator.Error!bool {
+        const draft = if (composer.history_cursor == null)
+            composer.text()
+        else
+            composer.draft.items;
+        var scratch: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined;
+        const end: u32 = @intCast(draft.len);
+        const insert = mention_file.format_path(&scratch, path, draft, end) orelse return false;
+        if (insert.len > TEXT_BYTES_MAX - draft.len) return false;
+        try composer.undo.reserve(gpa);
+        errdefer comptime unreachable;
+        if (composer.history_cursor != null) composer.history_cancel();
+        const caret = composer.caret_to orelse composer.caret;
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = caret,
+            .anchor = caret,
+            .typed_prefix = composer.typed_prefix,
+        }, .step, true, now_ms);
+        @memcpy(composer.bytes[composer.len..][0..insert.len], insert);
+        composer.len += @intCast(insert.len);
+        composer.caret_to = composer.len;
+        composer.undo_kept = true;
+        return true;
+    }
+
+    /// Attach the selected source to the draft, without sending it or changing its prefix.
+    pub fn append_diff(
+        composer: *Composer,
+        gpa: Allocator,
+        store: *const @import("diff_patch.zig").Store,
+        selection: @import("diff_selection.zig").Selection,
+        path: []const u8,
+        comment: []const u8,
+        now_ms: u64,
+    ) (Allocator.Error || std.Io.Writer.Error)!bool {
+        const diff = @import("diff_selection.zig");
+        const lines = diff.line_range(selection, store);
+        var label_buffer: [mention_file.LABEL_BYTES_MAX - 8]u8 = undefined;
+        var line_buffer: [48]u8 = undefined;
+        const suffix = if (lines.old) " (old)" else "";
+        const numbers = if (lines.first == lines.last)
+            std.mem.print(&line_buffer, " L{d}{s}", .{ lines.first, suffix }) catch unreachable
+        else
+            std.mem.print(&line_buffer, " L{d}–{d}{s}", .{
+                lines.first, lines.last, suffix,
+            }) catch unreachable;
+        const base = markdown.clip_utf8(std.fs.path.basename(path), label_buffer.len - numbers.len);
+        const label = std.mem.print(&label_buffer, "{s}{s}", .{ base, numbers }) catch unreachable;
+        const draft = if (composer.history_cursor == null)
+            composer.text()
+        else
+            composer.draft.items;
+        const separator = draft.len > 0 and !std.ascii.isWhitespace(draft[draft.len - 1]);
+        const comment_space = comment.len + @intFromBool(comment.len != 0);
+        const capacity = TEXT_BYTES_MAX - draft.len;
+        if (capacity < mention_file.CHIP_BYTES_MAX + comment_space + 2) return false;
+        var reference: std.Io.Writer.Allocating = .init(gpa);
+        defer reference.deinit();
+        try diff.reference(selection, store, path, lines, &reference.writer);
+        try composer.undo.reserve(gpa);
+        const body = reference.written();
+        const chip = try composer.tokens.add_diff(gpa, label, body, path, lines) orelse
+            return false;
+        if (composer.history_cursor != null) composer.history_cancel();
+        composer.undo.record(.{
+            .text = composer.text(),
+            .caret = composer.caret_to orelse composer.caret,
+            .anchor = composer.caret_to orelse composer.caret,
+            .typed_prefix = composer.typed_prefix,
+        }, .step, true, now_ms);
+        var unused = composer.bytes[composer.len..];
+        if (separator) {
+            unused[0] = ' ';
+            unused = unused[1..];
+        }
+        @memcpy(unused[0..chip.len], chip);
+        unused[chip.len] = ' ';
+        unused = unused[chip.len + 1 ..];
+        if (comment.len != 0) {
+            @memcpy(unused[0..comment.len], comment);
+            unused[comment.len] = ' ';
+            unused = unused[comment.len + 1 ..];
+        }
+        composer.len = @intCast(composer.bytes.len - unused.len);
+        composer.caret_to = composer.len;
+        composer.undo_kept = true;
+        return true;
+    }
+
     /// The text that goes to the server: each chip becomes "[Context #n]" and its text
     /// follows the prose.
     pub fn send_text(composer: *const Composer, arena: Allocator) Allocator.Error![]const u8 {

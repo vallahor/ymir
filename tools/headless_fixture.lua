@@ -197,6 +197,8 @@ local function git(fx, dir, args)
   if not r.ok then
     die("git " .. table.concat(args, " ") .. ": " .. tostring(r.error) .. " " .. tostring(r.stderr))
   end
+  assert(not r.truncated)
+  return r.stdout
 end
 
 -- A git repository in dir on branch main, with one commit of the files (name -> text).
@@ -408,6 +410,73 @@ function builders.claude_subscription(fx)
   fx.args[#fx.args + 1] = file
 end
 
+-- The checker gives this builder the case's private HOME, beside BASE.
+function builders.themes_custom(fx)
+  local home = assert(env.get("HOME"))
+  local case = path.dir(fx.base)
+  assert(home == path.join(case, "home"))
+  assert(safe_root.check(case, nil, home, fx.base))
+  local dir = path.join(home, ".ymir", "themes")
+  assert(fs.mkdir(dir))
+  assert(safe_root.check(case, nil, dir))
+  assert(fs.write(path.join(dir, "p.json"), json.encode({ version = 1, name = "Plum",
+    ui = { canvas = "#21192b" }, code = { string = "#ff99cc" } }) .. "\n"))
+  assert(fs.write(path.join(dir, "fixture-broken.json"), json.encode({ version = 1,
+    name = "Broken Fixture", ui = { unknown = "#ffffff" } }) .. "\n"))
+  builders.themes_matrix(fx)
+end
+
+-- Start with the same two palette choices as the matrix, not the window's own defaults.
+function builders.themes_matrix(fx)
+  write(fx, "state.json", json.encode({ version = 1,
+    settings = { theme_ui = "amp", theme_code = "amp" } }) .. "\n")
+end
+
+function builders.themes_diff(fx)
+  local file = "owner.odin"
+  repo(fx, "launch", { [file] = [[package demo
+// old comment remains readable
+Owner :: struct { count: int }
+main :: proc() {
+    value := false
+    if value { old_call("old") }
+}
+]] })
+  git(fx, "launch", { "checkout", "-qb", "feat" })
+  write(fx, path.join("launch", file), [[package demo
+// new comment remains readable
+Owner :: struct { count: int }
+main :: proc() {
+    value := true
+    if value { warm_call("rose", 42) }
+}
+]])
+  git(fx, "launch", { "add", "--", file })
+  git(fx, "launch", { "commit", "-qm", "change" })
+  local diff = git(fx, "launch", { "diff", "--no-color", "--no-ext-diff", "--no-renames",
+    "main", "feat", "--", file })
+  assert(diff and #diff > 0)
+  write(fx, "changes.patch", diff)
+  builders.themes_matrix(fx)
+end
+
+-- A clean repository with a nested file, a 60-line source file and two non-text files.
+function builders.files_tree(fx)
+  local lines = {}
+  for n = 1, 60 do lines[n] = ("line %d of main\n"):format(n) end
+  local png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489" ..
+    "0000000d4944415478da63fccfc0f01f00050102015fc8f1d20000000049454e44ae426082"
+  repo(fx, "launch", {
+    [".gitignore"] = "secret.log\n",
+    ["secret.log"] = "do not list me\n",
+    ["README.md"] = "# Title here\n\nSome **bold** words.\n",
+    ["src/main.txt"] = table.concat(lines),
+    ["src/nested/deep.txt"] = "hello deep\n",
+    ["logo.png"] = png:gsub("..", function(pair) return string.char(tonumber(pair, 16)) end),
+    ["blob.bin"] = string.rep("\0", 3000),
+  })
+end
+
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
@@ -427,6 +496,10 @@ local USES = {
   large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models", "claude_subscription_kept" },
+  themes_custom = { "themes_custom" },
+  themes_diff = { "themes_diff" },
+  themes_matrix = { "themes_matrix" },
+  files_tree = { "files_chip", "files_tree", "files_view", "wave1_files_btns" },
 }
 
 local builder_of = {}

@@ -56,6 +56,64 @@ pub const Selection = struct {
     }
 };
 
+pub const LineRange = struct {
+    first: u32,
+    last: u32,
+    old: bool,
+};
+
+/// Use new line numbers when the selection has any, else the removed lines' old numbers.
+pub fn line_range(selection: Selection, store: *const patch.Store) LineRange {
+    std.debug.assert(selection.lines);
+    const first = @min(selection.anchor.row, selection.end.row);
+    const last = @max(selection.anchor.row, selection.end.row);
+    var range: LineRange = .{ .first = 0, .last = 0, .old = true };
+    for (first..last + 1) |i| {
+        const row = store.row(@intCast(i));
+        switch (row.kind) {
+            .gap, .note => continue,
+            .removed => if (!range.old) continue,
+            .context, .added => if (range.old) {
+                range.first = 0;
+                range.old = false;
+            },
+        }
+        if (range.first == 0) range.first = row.number;
+        range.last = row.number;
+    }
+    std.debug.assert(range.first > 0);
+    return range;
+}
+
+pub fn reference(
+    selection: Selection,
+    store: *const patch.Store,
+    path: []const u8,
+    range: LineRange,
+    out: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    try out.print("<diff-ref file=\"{s}\" lines=\"{s}{d}-{d}\">\n", .{
+        path, if (range.old) "old " else "", range.first, range.last,
+    });
+    const first = @min(selection.anchor.row, selection.end.row);
+    const last = @max(selection.anchor.row, selection.end.row);
+    for (first..last + 1) |index| {
+        const i: u32 = @intCast(index);
+        const mark: u8 = switch (store.row(i).kind) {
+            .context => ' ',
+            .removed => '-',
+            .added => '+',
+            .note => continue,
+            .gap => {
+                try out.writeAll("…\n");
+                continue;
+            },
+        };
+        try out.print("{c}{s}\n", .{ mark, store.original(i) });
+    }
+    try out.writeAll("</diff-ref>");
+}
+
 /// First source byte at the indicated monospace column. Round a tab to the nearer edge.
 pub fn byte_at(source: []const u8, column: u32) u32 {
     var col: u32 = 0;

@@ -17,6 +17,7 @@ const testing = std.testing;
 const gpa = testing.allocator;
 
 const Field = struct {
+    multiline: bool = true,
     wrap_width: ?f32 = null,
     buffer: *text_input.TextBuffer,
     undo: ?*text_input.Undo = null,
@@ -26,8 +27,8 @@ const Field = struct {
     pub fn run(screen: Field, ctx: *Context) Error!void {
         _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
             .tag = "field",
-            .multiline = true,
-            .lines = 3,
+            .multiline = screen.multiline,
+            .lines = if (screen.multiline) 3 else 1,
             .embedded = screen.wrap_width != null,
             .wrap_width = screen.wrap_width,
             .focus = true,
@@ -39,6 +40,7 @@ const Field = struct {
 };
 
 const Harness = struct {
+    multiline: bool = true,
     wrap_width: ?f32 = null,
     ctx: *Context,
     t: Testing,
@@ -70,6 +72,7 @@ const Harness = struct {
 
     fn screen(harness: *Harness) Field {
         return .{
+            .multiline = harness.multiline,
             .buffer = &harness.buffer,
             .undo = &harness.undo,
             .word_scope = harness.word_scope,
@@ -278,6 +281,35 @@ test "ymui text keys: in a word scope Alt and Super step code words" {
     try harness.start(text, 3);
     try harness.key(.backspace, 0, .{ .alt = true });
     try harness.expect_marked("| @src/mainLoop.zig");
+}
+
+test "ymui text scroll: a pixel field moves the whole line inside its clip" {
+    const harness = try Harness.create();
+    defer harness.destroy();
+    harness.multiline = false;
+    harness.t.frame_metrics = .pixels(.{ .width = 96, .height = 40 }, 1);
+    const text = "abcdefghijklmnopqrstuvwxyz";
+    try harness.start(text, text.len);
+    const frame = try renderer.run_frame(harness.ctx, &harness.t, harness.screen());
+    const field = harness.ctx.box_of(harness.ctx.focus).?;
+    const caret = frame.extras.caret.?.box;
+    var viewport: ?@import("metrics.zig").Rect = null;
+    var line: ?@import("metrics.zig").Rect = null;
+    for (frame.commands) |cmd| switch (cmd.kind) {
+        .scissor_start => |scissor| if (scissor.horizontal and !scissor.vertical) {
+            viewport = cmd.box;
+        },
+        .text => |draw| if (std.mem.eql(u8, frame.bytes(draw.text), text)) {
+            line = cmd.box;
+        },
+        else => {},
+    };
+    const clip = viewport orelse return error.NoViewport;
+    const drawn = line orelse return error.NoLine;
+    try testing.expect(drawn.x < clip.x);
+    try testing.expect(clip.x > field.x);
+    try testing.expect(clip.contains(caret.center()));
+    try testing.expectEqual(caret.x, drawn.x + drawn.width);
 }
 
 test "ymui text wrap: the viewport, pointer and vertical keys use pixel rows; undo keeps bytes" {

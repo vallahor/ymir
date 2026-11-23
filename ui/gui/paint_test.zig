@@ -748,6 +748,77 @@ test "gui paint: Diff label measures and draws the same compact mono run" {
     try std.testing.expectEqual(run.pen / scale.density, size.width);
 }
 
+fn code_label_targets(
+    fixture: *Fixture,
+    scale: paint.Scale,
+    size: ymui.metrics.Size,
+) ![2]PixelRect {
+    const frame: Frame = .{
+        .metrics = .pixels(scale.logical, scale.ui),
+        .commands = &.{.{
+            .box = .{ .width = size.width, .height = size.height },
+            .data = @fromBackingInt(0),
+            .kind = .{ .text = .{ .text = .{ .start = 0, .len = 2 }, .color = WHITE } },
+        }},
+        .data = &.{.{ .role = .mono }},
+        .text = "HH",
+    };
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale, RED);
+    try std.testing.expectEqual(2, recorder.targets.items.len);
+    return recorder.targets.items[0..2].*;
+}
+
+test "gui paint: Code font receiver changes code measure and paint in one generation" {
+    const testing = std.testing;
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    const fonts = &fixture.fonts;
+    const scale = scale_of(2);
+    var state: paint.MeasureState = .of(fonts, scale);
+    const original_roles = fonts.roles;
+    const stat: ymui.metrics.LabelType = .{ .role = .mono, .style = .stat };
+    const stat_size = paint.measure_label(fonts, stat, "+3", scale);
+    const stat_font = fonts.label_font(stat, scale.ui, scale.density);
+    const original = paint.measure(fonts, .mono, "HH", scale);
+    const original_targets = try code_label_targets(&fixture, scale, original);
+
+    for ([_]i32{ 13, 10, 20, 20, 13 }, [_]u32{ 0, 1, 2, 2, 3 }) |size, generation| {
+        fonts.set_code_size(size);
+        state.update(fonts, scale);
+        try testing.expectEqual(generation, state.generation);
+        try testing.expectEqual(stat_size, paint.measure_label(fonts, stat, "+3", scale));
+        try testing.expectEqual(stat_font, fonts.label_font(stat, scale.ui, scale.density));
+        var roles = fonts.roles;
+        roles.set(.mono, original_roles.get(.mono));
+        try testing.expectEqual(original_roles, roles);
+
+        const measured = paint.measure(fonts, .mono, "HH", scale);
+        const targets = try code_label_targets(&fixture, scale, measured);
+        const step = targets[1].x - targets[0].x;
+        const original_step = original_targets[1].x - original_targets[0].x;
+        switch (size) {
+            10 => {
+                try testing.expect(measured.width < original.width);
+                try testing.expect(measured.height < original.height);
+                try testing.expect(step < original_step);
+                try testing.expect(targets[0].height < original_targets[0].height);
+            },
+            20 => {
+                try testing.expect(measured.width > original.width);
+                try testing.expect(measured.height > original.height);
+                try testing.expect(step > original_step);
+                try testing.expect(targets[0].height > original_targets[0].height);
+            },
+            else => {
+                try testing.expectEqual(original, measured);
+                try testing.expectEqualSlices(PixelRect, &original_targets, &targets);
+            },
+        }
+    }
+}
+
 test "gui paint: kerning narrows the measure, and the measure is the drawn width" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();

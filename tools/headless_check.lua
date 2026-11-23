@@ -385,11 +385,13 @@ local function guard_job(job, project, work, vars, ...)
   end
 end
 
-local function init_project(project, vars)
-  guard(nil, project, vars)
-  local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
-    { cwd = project, timeout = 10 })
-  assert(init.ok, "git init: " .. tostring(init.stderr))
+local function init_project(project, vars, prepared)
+  if not prepared then
+    guard(nil, project, vars)
+    local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+      { cwd = project, timeout = 10 })
+    assert(init.ok, "git init: " .. tostring(init.stderr))
+  end
   guard(project, project, vars)
   checked_dir(path.join(project, ".git"))
   local identity = line_of(proc.run(clean({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars),
@@ -432,9 +434,10 @@ local function build_fixture(job, index, vars, work)
   job.fixture = path.join(base, "fixture.jsonl")
   job.fixture_args = {}
   for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
-  local launch = path.join(base, "launch")
-  guard(nil, launch, vars, job.fixture)
-  job.project = init_project(checked_dir(launch), vars)
+  local launch = checked_dir(path.join(base, "launch"))
+  local prepared = fs.exists(path.join(launch, ".git"))
+  guard(prepared and launch or nil, launch, vars, job.fixture)
+  job.project = init_project(launch, vars, prepared)
   return job.project
 end
 
@@ -501,6 +504,17 @@ local function spawn_ready(argv, cwd, pattern, what)
   local value = line and line:match(pattern)
   assert(value, what .. " did not start: " .. tostring(line) .. " " .. h:stderr())
   return h, value
+end
+
+local function fixture_files_host(project, work, vars)
+  local listen = child_dir(child_dir(vars.YMIR_STATE_DIR, "run"), "host")
+  local socket = path.join(listen, "server.sock")
+  guard(project, work, vars, socket)
+  local host, address = spawn_ready(clean({ SERVER, "--host", "--state", vars.YMIR_STATE_DIR,
+    "--project", project }, vars), work, "^ready unix:(%S+)$", "the Files host")
+  assert(address == socket, "refuse unexpected Files host socket: " .. address)
+  vars.YMIR_HEADLESS_FILES = "1"
+  return { host }
 end
 
 -- Give the startup check three real transcripts on one host. Each second user turn has a
@@ -653,6 +667,11 @@ local function body()
           init_project(work, vars)
           local launch, why_not = build_fixture(job, next_index, vars, work)
           ready, why, work = launch ~= nil, why_not, launch or work
+          if ready and (job.name == "files_tree" or job.name == "themes_diff" or
+            job.name == "files_chip" or job.name == "files_view" or job.name == "wave1_files_btns")
+          then
+            ready, why = pcall(function() extra = fixture_files_host(launch, work, vars) end)
+          end
         else
           init_project(work, vars)
         end

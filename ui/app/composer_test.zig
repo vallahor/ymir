@@ -62,6 +62,263 @@ const Screen = struct {
     }
 };
 
+test "diff selection: Add to prompt puts the exact selected lines in the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.composer.set_text("Keep this");
+    const source = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
+    try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = source }}, "feat", "main");
+    try screen.settle();
+
+    const first = screen.ctx.box_of(screen.ctx.find_tag("diff_line_1") orelse
+        return error.MissingDiffRow) orelse return error.MissingDiffRow;
+    try screen.t.click(.{ .x = first.x + 5, .y = first.center().y });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "diff_selection_add");
+    try screen.settle();
+    try screen.t.write_text("  explain this  ");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{ .super = true });
+    try screen.settle();
+
+    try testing.expect(!screen.app.diff.body.comment_open);
+    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    const mention = @import("mention.zig");
+    try testing.expectEqualStrings(
+        "Keep this " ++ mention.TOK_PAD ++ "entry.zig L2 (old)" ++ mention.TOK_END ++
+            " explain this ",
+        screen.app.composer.text(),
+    );
+    try screen.t.write_text("and this");
+    try screen.settle();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const expanded = try screen.app.composer.send_text(scratch.allocator());
+    const envelope = "<diff-ref file=\"src/entry.zig\" lines=\"old 2-2\">\n-\told\n</diff-ref>";
+    const expected = try scratch.allocator().print(
+        "Keep this [Context #1] explain this and this" ++ mention.CONTEXT_HEADER ++
+            "context[1]{{ref,label,bytes,at}}:\n" ++
+            "  1,entry.zig L2 (old),{d},10\nref 1 diff src/entry.zig 2-2 old:\n{s}\n",
+        .{ envelope.len, envelope },
+    );
+    try testing.expectEqualStrings(expected, expanded);
+}
+
+test "file preview: a path click requests the file and draws its received text" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.diff.surface = .files;
+    screen.app.files.receive(&.{"src/example.zig"});
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "files_path");
+    try screen.settle();
+    try testing.expectEqualStrings("src/example.zig", screen.app.files.wanted_path().?);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+
+    const expected = "// A real comment\r\n  example_call(42);\nlast";
+    var input: [expected.len]u8 = expected.*;
+    try screen.app.files.receive_source(gpa, &input, input.len);
+    @memset(&input, 0);
+    try screen.settle();
+    try testing.expectEqualStrings(expected, screen.app.files.source.items);
+    try testing.expectEqualSlices(u32, &.{ 0, 19, 39, 43 }, screen.app.files.lines.items);
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+    try testing.expect(screen.app.files.wanted_path() == null);
+    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("files_path") != null);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+}
+
+test "file preview: a chat chip reveals the requested line without a tree listing" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":1,"session":{"id":"s_alpha","status":"idle","last_seq":1},
+        \\ "items":[{"id":"i_1","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(scratch, snapshot);
+    try screen.settle();
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const label = frame.bytes(command.kind.text.text);
+        if (!std.mem.eql(u8, label, "example.txt:40")) continue;
+        try screen.t.click(command.box.center());
+        break;
+    } else return error.ChipNotShown;
+    try screen.settle();
+    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqualStrings("src/example.txt", app.files.wanted_path().?);
+    try testing.expectEqual(@as(?u32, 40), app.files.reveal_line);
+    var content: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&content);
+    try writer.writeAll("first row\n");
+    for (0..38) |_| try writer.writeAll("interior row\n");
+    try writer.writeAll("requested row\nlast row\n");
+    const source = writer.buffered();
+    try app.files.receive_source(gpa, source, source.len);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"requested row\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"first row\"") == null);
+    try testing.expect(app.view.take_source() == null);
+}
+
+test "file preview: Add to prompt appends the exact path mention and keeps the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.diff.surface = .files;
+    app.files.receive(&.{"assets/logo mark.png"});
+    app.composer.set_text("Check this");
+    try screen.settle();
+    try screen.t.push(.{ .mouse = .{
+        .button = .right,
+        .action = .press,
+        .position = try Testing.center_of(screen.ctx, "files_path"),
+    } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "file_add_to_prompt");
+    try screen.settle();
+    try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", app.composer.text());
+    try testing.expectEqual(app.composer.len, app.composer.caret);
+    try testing.expectEqual(.composer, app.focus);
+    try testing.expect(app.files.wanted_path() == null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const expanded = try app.composer.send_text(arena.allocator());
+    try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", expanded);
+}
+
+fn file_key(screen: *Screen, codepoint: u21, shift: bool) !void {
+    var mods: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+        .{ .super = true }
+    else
+        .{ .ctrl = true };
+    mods.shift = shift;
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = mods } });
+    try screen.settle();
+}
+
+fn click_file_label(screen: *Screen, name: []const u8, button: ymui.event.MouseButton) !void {
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const label = frame.bytes(command.kind.text.text);
+        if (!std.mem.eql(u8, label, name)) continue;
+        const center = command.box.center();
+        if (button == .left) {
+            try screen.t.click(center);
+        } else {
+            try screen.t.push(.{ .mouse = .{
+                .button = button,
+                .action = .press,
+                .position = center,
+            } });
+        }
+        return screen.settle();
+    }
+    return error.FileLabelMissing;
+}
+
+fn expect_file_label(screen: *Screen, label: []const u8, shown: bool) !void {
+    var buffer: [80]u8 = undefined;
+    const needle = try std.mem.print(&buffer, "\"{s}\"", .{label});
+    const found = std.mem.find(u8, screen.t.recorded(), needle) != null;
+    if (shown != found) {
+        std.debug.print("File label {s}: expected visible={any}\n", .{ label, shown });
+    }
+    try testing.expectEqual(shown, found);
+}
+
+test "file tree receiver: shortcut, folders, filter, and project finder open real paths" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try file_key(&screen, 'e', true);
+    try testing.expectEqual(.files, app.diff.surface);
+    try expect_file_label(&screen, "Files", true);
+    app.files.receive(&.{ "README.md", "src/main.txt", "src/nested/deep.txt" });
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", false);
+    try click_file_label(&screen, "src", .left);
+    try click_file_label(&screen, "nested", .left);
+    try expect_file_label(&screen, "deep.txt", true);
+    try screen.t.press_key(.left, .{});
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", false);
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", true);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("src/nested/deep.txt", app.files.wanted_path().?);
+    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", true);
+
+    try screen.t.click_tag(screen.ctx, "files_filter");
+    try screen.t.write_text("rdme");
+    try screen.settle();
+    try expect_file_label(&screen, "README.md", true);
+    try expect_file_label(&screen, "main.txt", false);
+    try screen.t.write_text("zzz");
+    try screen.settle();
+    try expect_file_label(&screen, "No matching files", true);
+    try file_key(&screen, 'a', false);
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqual(0, app.files.filter.len);
+    try expect_file_label(&screen, "main.txt", true);
+
+    try file_key(&screen, 'k', false);
+    try testing.expect(screen.ctx.find_tag("files_finder") != null);
+    try screen.t.write_text("mntxt");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("src/main.txt", app.files.wanted_path().?);
+    try testing.expect(screen.ctx.find_tag("files_finder") == null);
+    try testing.expectEqualStrings("", app.composer.text());
+}
+
+test "file tree receiver: menu copies relative path and row drag adds it to the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.composer.set_text("Keep this");
+    try file_key(&screen, 'e', true);
+    app.files.receive(&.{"README.md"});
+    try screen.settle();
+    try click_file_label(&screen, "README.md", .right);
+    try screen.t.click_tag(screen.ctx, "file_copy");
+    try screen.settle();
+    try testing.expectEqualStrings("README.md", screen.t.clipboard_text());
+    const start = try Testing.center_of(screen.ctx, "files_path");
+    const end = try Testing.center_of(screen.ctx, "prompt_card");
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try screen.settle();
+    try screen.t.push(.{ .motion = .{ .button = .left, .position = end } });
+    try screen.settle();
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    try screen.settle();
+    try testing.expectEqualStrings("Keep this @README.md ", app.composer.text());
+    try testing.expect(app.files.wanted_path() == null);
+    try testing.expectEqual(.none, app.take_intent());
+}
+
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;

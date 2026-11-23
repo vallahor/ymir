@@ -70,6 +70,7 @@ pub const Action = enum(u8) {
     maximize,
     /// "Restore layout": the cards come back.
     restore,
+    add_selection,
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
@@ -260,9 +261,7 @@ pub const DiffView = struct {
         chip: ymui.Id,
         path_bytes: []const u8,
     ) Error!void {
-        for (0..view.count) |i| {
-            const index: u32 = @intCast(i);
-            if (!std.mem.eql(u8, view.path(index), path_bytes)) continue;
+        if (view.find_path(path_bytes)) |index| {
             try ymui.animation.animate(ctx, @src(), chip, 0, .{
                 .from = 32,
                 .to = 0,
@@ -273,8 +272,15 @@ pub const DiffView = struct {
             view.files[index].open = true;
             view.reveal = .{ .file = @fromBackingInt(index), .chip = chip };
             ctx.refresh(@src());
-            return;
         }
+    }
+
+    pub fn find_path(view: *const DiffView, path_bytes: []const u8) ?u32 {
+        for (0..view.count) |i| {
+            const index: u32 = @intCast(i);
+            if (std.mem.eql(u8, view.path(index), path_bytes)) return index;
+        }
+        return null;
     }
 
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
@@ -326,9 +332,12 @@ pub const DiffView = struct {
     }
 };
 
+pub const DrawOptions = struct { width: f32, code_font: i32 };
+
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
 /// strip offers "Restore layout" in place of the expand button.
-pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Action {
+pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) Error!Action {
+    const width = options.width;
     const sizes: Sizes = .of(&ctx.metrics);
     const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_view",
@@ -340,7 +349,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Actio
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    if (view.no_git) {
+    const files_action: Action = if (view.no_git) empty: {
         _ = try ymui.column_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,
@@ -352,10 +361,9 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Actio
             .color = .faint,
         });
         ymui.column_end(ctx);
-    } else {
-        if (try draw_files(view, ctx, sizes)) ctx.refresh(@src());
-        if (view.tree) try draw_tree(view, ctx, sizes);
-    }
+        break :empty .none;
+    } else try draw_files(view, ctx, sizes, options.code_font);
+    if (view.tree and !view.no_git) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     ymui.column_end(ctx);
@@ -363,7 +371,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, width: f32) Error!Actio
         view.wants_refresh = false;
         return .refresh;
     }
-    return action;
+    return if (action == .none) files_action else action;
 }
 
 fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
@@ -619,7 +627,17 @@ fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
-pub fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+    return panel_strip(view, ctx, sizes, maxed, null);
+}
+
+pub fn panel_strip(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    maxed: bool,
+    files: ?*@import("files_view.zig"),
+) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
     try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
@@ -632,18 +650,40 @@ pub fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Err
     });
     try space(ctx, @src(), sizes.tab_gap);
     const title = if (view.surface == .files) "Files" else "Diff";
-    _ = try ymui.label(ctx, @src(), title, .{
-        .color = .text,
-        .role = .small,
-        .type_style = .caption,
-        .wrap = .none,
-    });
+    const opened = if (files) |state| state.open_path() else null;
+    if (opened != null) {
+        if (try ymui.button(ctx, @src(), title, .{
+            .style = .subtle,
+            .tag = "files_back",
+            .role = .small,
+        })) {
+            files.?.open_len = 0;
+            ctx.refresh(@src());
+        }
+    } else {
+        _ = try ymui.label(ctx, @src(), title, .{
+            .color = .text,
+            .role = .small,
+            .type_style = .caption,
+            .wrap = .none,
+        });
+    }
     try space(ctx, @src(), sizes.tab_gap);
     if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
         action = .close;
     }
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
+    if (opened) |name| {
+        try tab_begin(ctx, sizes, "open_file_tab", .{ .top = .xs, .bottom = .tab_gap });
+        _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
+            .color = .text,
+            .role = .small,
+            .type_style = .caption,
+            .wrap = .none,
+        });
+        ymui.row_end(ctx);
+    }
     try ymui.spacer(ctx, @src(), .none);
     _ = try view_launcher(view, ctx, sizes, .right, null);
     if (maxed) {
@@ -704,11 +744,11 @@ fn view_launcher(
         .tag = "view_diff",
         .icon = .file_diff,
     });
-    if (try ymui.list_item(ctx, @src(), "Files", .{
+    const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
-        .disabled = owner != .right,
-    })) {
+    });
+    if (files_picked) {
         view.surface = .files;
         view.launcher = .closed;
         ctx.refresh(@src());
@@ -740,7 +780,7 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    return picked;
+    return picked or files_picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
@@ -800,7 +840,7 @@ fn draw_toolbar(
             const icon: Icon = if (open) .collapse_all else .expand_all;
             if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
                 for (view.files[0..view.count]) |*file| file.open = !open;
-                view.body.selection = null;
+                view.body.clear_selection();
             }
         }
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -870,9 +910,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
     _ = try label_button(ctx, @src(), sizes, "base", view.base(), .small);
 }
 
-/// Draws the rows; true when a click changed a row.
-fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
-    var changed = false;
+fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Error!Action {
     const list = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_list",
         .width = .grow,
@@ -883,9 +921,10 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
     const tint = try view.reveal_tint(ctx);
-    const g: body_file.Geometry = .of(ctx);
+    const g: body_file.Geometry = .of(ctx, code_font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
     const body = &view.body;
+    const add_selection = try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
     body.count = 0;
     // Work backwards in section-sized steps to find the last top row that fills the list.
@@ -921,7 +960,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
                 if (@backingInt(value.file) == index) value.percent else 0
             else
                 0;
-            if (try file_row(view, ctx, sizes, index, percent)) changed = true;
+            if (try file_row(view, ctx, sizes, index, percent)) ctx.refresh(@src());
             y += sizes.row;
         }
         if (!file.open) continue;
@@ -935,7 +974,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
         }
     }
     ymui.column_end(ctx);
-    return changed;
+    return if (add_selection) .add_selection else .none;
 }
 
 /// A file's row: the arrow, the file icon, the path, the copy and open buttons, the totals. A
@@ -1035,7 +1074,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.clicked and !copy_clicked and !open_clicked) {
         file.open = !file.open;
-        if (!file.open) view.body.selection = null;
+        if (!file.open) view.body.clear_selection();
     }
     return hit.clicked or copy_clicked;
 }

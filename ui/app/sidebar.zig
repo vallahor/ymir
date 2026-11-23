@@ -46,6 +46,7 @@ const PIXEL_LINE: f32 = 20;
 const Sizes = struct {
     search: f32,
     icon_tile: f32,
+    worker: f32,
     /// A project's header and the Pinned header.
     folder: f32,
     row: f32,
@@ -69,6 +70,7 @@ const Sizes = struct {
     const PIXELS: Sizes = .{
         .search = 32,
         .icon_tile = 16,
+        .worker = 48,
         .folder = 32,
         .row = 30,
         .more = 30,
@@ -87,6 +89,7 @@ const Sizes = struct {
     const CELLS: Sizes = .{
         .search = 1,
         .icon_tile = 1,
+        .worker = 2,
         .folder = 1,
         .row = 1,
         .more = 1,
@@ -311,6 +314,12 @@ fn kept(app: *const App, index: u32, current: ?u32) bool {
     return app.sessions.items[index].status == .running;
 }
 
+/// A worker in the open session's roster belongs under its owner, not in the flat page too.
+fn in_live_roster(app: *const App, index: u32, owner: ?u32) bool {
+    const root = owner orelse return false;
+    return index != root and app.workers.find(app.session_id(index)) != null;
+}
+
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more".
 pub fn plan(app: *App) void {
@@ -338,7 +347,7 @@ pub fn plan(app: *App) void {
         var status: RowStatus = .idle;
         for (app.sessions.items, 0..) |entry, index_usize| {
             const index: u32 = @intCast(index_usize);
-            if (entry.project != project) continue;
+            if (entry.project != project or in_live_roster(app, index, current)) continue;
             sessions += 1;
             if (entry.pinned) continue;
             if (current == index) holds_current = true;
@@ -367,6 +376,7 @@ pub fn plan(app: *App) void {
         for (app.sessions.items, 0..) |entry, index_usize| {
             const index: u32 = @intCast(index_usize);
             if (entry.project != project or entry.pinned) continue;
+            if (in_live_roster(app, index, current)) continue;
             if (side.active_only and !kept(app, index, current)) continue;
             seen += 1;
             const shown = if (folded)
@@ -397,6 +407,12 @@ fn add_children(app: *App, owner: u32, card: bool) void {
     const range = app.worker_rows(owner);
     for (range.start..range.start + range.count) |i| {
         if (!app.worker_listed(owner, @intCast(i))) continue;
+        if (app.is_current(owner)) {
+            const run = app.workers.session_id(@intCast(i));
+            if (app.find_session(run)) |session| {
+                if (session == owner or app.sessions.items[session].pinned) continue;
+            }
+        }
         app.side.add(.{
             .line = .{ .child = .{ .owner = owner, .index = @intCast(i) } },
             .card = card,
@@ -447,7 +463,8 @@ pub const Frame = struct {
 };
 
 pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
-    const sizes: Sizes = .of(&ctx.metrics);
+    var sizes: Sizes = .of(&ctx.metrics);
+    sizes.worker = app.spacing.worker_height(&ctx.metrics, sizes.worker);
     const cells = ctx.metrics.unit == .cell;
     plan(app);
     const padding: ymui.metrics.Space = if (cells) .none else .md;
@@ -548,7 +565,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     ymui.row_end(ctx);
 }
 
-/// The settings gear at the bottom left: it opens the settings navigation.
+/// The settings gear at the bottom left: it shows or hides Settings.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "side_foot",
@@ -558,7 +575,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     const button = @min(sizes.foot, sizes.search);
     if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
-        app.open_settings_window(ctx);
+        app.toggle_settings_window(ctx);
     }
     ymui.row_end(ctx);
 }
@@ -568,7 +585,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project => sizes.folder,
         .session => sizes.row,
-        .child => sizes.folder + sizes.icon_tile,
+        .child => sizes.worker,
         .more => sizes.more,
         .gap => |gap| switch (gap) {
             .folder => sizes.folder_gap,
@@ -953,7 +970,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
         .tag = std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable,
         .semantic = .button,
         .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.folder + sizes.icon_tile },
+        .height = .{ .fixed = sizes.worker },
         .align_y = .center,
         .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
         .radius = .round,

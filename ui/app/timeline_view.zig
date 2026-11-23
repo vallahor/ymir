@@ -40,6 +40,7 @@ const ymir_client = @import("ymir_client");
 const app_file = @import("app.zig");
 const Images = @import("Images.zig");
 const DiffView = @import("diff_view.zig").DiffView;
+const Spacing = @import("spacing.zig");
 const find_file = @import("timeline_find.zig");
 const Marks = find_file.Marks;
 pub const Find = find_file.Find;
@@ -244,6 +245,9 @@ pub const View = struct {
     link_epoch: u64 = 0,
     web_bytes: [markdown.WebUrl.BYTES_MAX + 1]u8 = undefined,
     web_len: u16 = 0,
+    source_bytes: [markdown.SourceTarget.PATH_BYTES_MAX]u8 = undefined,
+    source_len: u16 = 0,
+    source_line: ?u32 = null,
     copied_fence: ?struct { key: BlockKey, until_ms: u64 } = null,
     chat_rich_blocks: bool = true,
     rich_enabled: bool = true,
@@ -262,6 +266,7 @@ pub const View = struct {
     // Sum of measured band heights before pixel_first. A wheel visits only crossed bands.
     pixel_first: u32 = 0,
     pixel_offset: f64 = 0,
+    /// Frame metrics with the inventory gaps applied. Wrapping uses the original metrics.
     pixel_chat: ymui.metrics.ChatSpacing = .{},
     /// The columns the cursor row's code, output, diff and script lines start to the right of
     /// their start. The frame clamps it to the longest of those lines in view.
@@ -277,6 +282,21 @@ pub const View = struct {
         if (len == 0) return null;
         view.web_len = 0;
         return view.web_bytes[0..len :0];
+    }
+
+    /// Consume once after drawing the timeline. The view owns the path until the next click.
+    pub fn take_source(view: *View) ?markdown.SourceTarget {
+        const len = view.source_len;
+        if (len == 0) return null;
+        view.source_len = 0;
+        return .{ .path = view.source_bytes[0..len], .line = view.source_line };
+    }
+
+    fn open_source(view: *View, target: markdown.SourceTarget) void {
+        std.debug.assert(target.path.len <= view.source_bytes.len);
+        @memcpy(view.source_bytes[0..target.path.len], target.path);
+        view.source_len = @intCast(target.path.len);
+        view.source_line = target.line;
     }
 
     /// Consume once after the frame, before its text is released.
@@ -311,6 +331,7 @@ pub const View = struct {
         view.link_epoch +%= 1;
         view.rich_reset = true;
         view.web_len = 0;
+        view.source_len = 0;
         view.shift = 0;
         view.forget();
     }
@@ -691,14 +712,23 @@ pub const View = struct {
         }
     }
 
+    fn update_pixel_chat(view: *View, metrics: *const ymui.metrics.Metrics, spacing: Spacing) void {
+        var chat = metrics.chat;
+        inline for ([_]Spacing.Gap{ .message, .footer, .reply, .run, .tool_row, .notice }) |gap| {
+            const height = &@field(chat, @tagName(gap));
+            height.* = spacing.height(metrics, gap, height.*);
+        }
+        if (!std.meta.eql(view.pixel_chat, chat)) {
+            // Discard the prefix sum, not the list's logical scroll anchor.
+            view.invalidate_offset(0);
+            view.pixel_chat = chat;
+        }
+    }
+
     fn content_offset(view: *View, ctx: *const Context, first: u32) f32 {
         const cells = ctx.metrics.unit == .cell;
         if (cells and view.rich_count == 0) {
             return @as(f32, @floatFromInt(first)) * ctx.metrics.line;
-        }
-        if (!std.meta.eql(view.pixel_chat, ctx.metrics.chat)) {
-            view.invalidate_offset(0);
-            view.pixel_chat = ctx.metrics.chat;
         }
         while (view.pixel_first < first) : (view.pixel_first += 1)
             view.pixel_offset += band(view, ctx, view.pixel_first).height();
@@ -1313,6 +1343,7 @@ pub const DrawOptions = struct {
     /// Pixel clips meet the status row; rounding the viewport to lines leaves an extra gap.
     height: ?f32 = null,
     diff: ?*DiffView = null,
+    spacing: Spacing = .{},
     /// The timeline takes the keys: the cursor's row shows.
     focused: bool,
     /// A session is open.
@@ -1325,6 +1356,7 @@ const Band = struct {
     before: f32 = 0,
     body: f32,
     after: f32 = 0,
+    user_actions: bool = false,
 
     fn height(b: Band) f32 {
         return b.before + b.body + b.after;
@@ -1344,7 +1376,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
     if (ctx.metrics.unit == .cell) {
         return .{ .body = if (rich_height > 0) rich_height else ctx.metrics.line };
     }
-    const s = &ctx.metrics.chat;
+    const s = &view.pixel_chat;
     const scale = rich_scale(ctx);
     const prev: ?Line = if (index > 0) view.line_at(index - 1) else null;
     const next: ?Line = if (index + 1 < n) view.line_at(index + 1) else null;
@@ -1363,6 +1395,7 @@ fn band(view: *const View, ctx: *const Context, index: u32) Band {
             if (line.first and view.rows.items[line.row].steer) b.before += s.action_line;
             if (last) {
                 const another = index + 2 < n and view.line_at(index + 2).kind == .user;
+                b.user_actions = !another;
                 const gap = if (another) s.own_neighbor else s.action_line + s.footer;
                 b.after = bubble_edge(ctx, true) + gap;
             }
@@ -1545,6 +1578,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     else
         view.reveal(count);
     const measured_rows = !cells or view.rich_count > 0;
+    if (measured_rows) view.update_pixel_chat(&ctx.metrics, options.spacing);
     const wheel_mask = view.rich_wheels.mask_outer(ctx, view.last_list);
     var window = window: {
         defer rich_view.WheelRouter.unmask_inner(ctx, wheel_mask);
@@ -1611,21 +1645,28 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
             if (!cells and line.first and entry.steer) try steer_tag(ctx, row.index);
             if (cells) {
                 try cell_bubble(Marks.of(&view.find, row), ctx, row, lines, inset);
-            } else try bubble(
-                &view.selection,
-                timeline.row_revision(row.index),
-                Marks.of(&view.find, row),
-                ctx,
-                row,
-                lines,
-                @min(
-                    width * BUBBLE_FRACTION,
-                    ctx.metrics.text_width(entry.bubble_text_width) + bubble_padding(ctx),
-                ),
-                bubble_edge(ctx, line.first),
-                bubble_edge(ctx, last),
-                band(view, ctx, last_index).after - if (last) bubble_edge(ctx, true) else 0,
-            );
+            } else {
+                const trailing = band(view, ctx, last_index);
+                const bottom = bubble_edge(ctx, last);
+                try bubble(
+                    &view.selection,
+                    timeline.row_revision(row.index),
+                    Marks.of(&view.find, row),
+                    ctx,
+                    row,
+                    lines,
+                    @min(
+                        width * BUBBLE_FRACTION,
+                        ctx.metrics.text_width(entry.bubble_text_width) + bubble_padding(ctx),
+                    ),
+                    bubble_edge(ctx, line.first),
+                    bottom,
+                    .{
+                        .height = trailing.after - if (last) bottom else 0,
+                        .actions = trailing.user_actions,
+                    },
+                );
+            }
             index += offset - start - 1;
             continue;
         }
@@ -2304,7 +2345,7 @@ fn bubble(
     width: f32,
     top: f32,
     bottom: f32,
-    footer: f32,
+    footer: struct { height: f32, actions: bool },
 ) Error!void {
     assert(lines.len > 0 and lines.len <= LINES_MAX);
     assert(ctx.metrics.unit == .pixel);
@@ -2342,10 +2383,11 @@ fn bubble(
     }
     try vertical_gap(ctx, @src(), row.index, bottom - border);
     ymui.column_end(ctx);
-    if (footer <= 0) return;
-    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer }, .gap = .md });
+    if (footer.height <= 0) return;
+    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = footer.height }, .gap = .md });
     defer ymui.row_end(ctx);
-    if (footer < ctx.metrics.chat.action_line) return;
+    // The action line still shows when the configurable gap is zero.
+    if (!footer.actions) return;
     const copy = try ctx.make_id(@src(), .none);
     const group_hit = try ctx.tab_stop(group, .field, 0);
     const over = if (ctx.target_of(group)) |target| ctx.hovered(target) else false;
@@ -2956,11 +2998,7 @@ fn draw_inline_color(
                     });
                     try file_badge(ctx, @src(), shown);
                     if (pixels) ymui.row_end(ctx);
-                    if (pixels) if (diff) |changes| if (ctx.target_of(chip)) |target| {
-                        if (ymui.element.clicked(ctx, @src(), target)) {
-                            try changes.reveal_file(ctx, chip, shown);
-                        }
-                    };
+                    if (pixels) try file_chip_action(site.view, ctx, diff, chip, shown);
                 }
                 options.role = if (file) .ui else .mono;
                 try marks.label(
@@ -3005,6 +3043,28 @@ fn draw_inline_color(
             ymui.box_end(ctx);
         }
     }
+}
+
+fn file_chip_action(
+    view: *View,
+    ctx: *Context,
+    diff: ?*DiffView,
+    chip: ymui.Id,
+    text: []const u8,
+) Error!void {
+    const source = markdown.SourceTarget.parse(text) orelse return;
+    try ymui.tooltip(ctx, chip, source.path, .above);
+    const target = ctx.target_of(chip) orelse return;
+    if (!ymui.element.clicked(ctx, @src(), target)) return;
+    if (diff) |changes| {
+        if (changes.find_path(source.path) != null) {
+            try changes.reveal_file(ctx, chip, source.path);
+            changes.surface = .diff;
+            return;
+        }
+    }
+    view.open_source(source);
+    ctx.refresh(@src());
 }
 
 /// The code spans of the text a line shows: its row's spans of that text.

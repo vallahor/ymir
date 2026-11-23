@@ -922,6 +922,68 @@ fn open_more(screen: *Screen) !void {
     try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
 }
 
+test "status More: Plugins opens subscription setup without a plugin catalog" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &.{});
+    defer screen.deinit();
+    try screen.t.write_text("Keep this draft");
+    try screen.settle();
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_plugins");
+    try screen.settle();
+    const list = screen.ctx.box_of(screen.app.status.more.list).?;
+    const bar = screen.ctx.box_of(screen.app.status.more.card).?;
+    try testing.expect(list.y + list.height <= bar.y);
+    try testing.expect(screen.ctx.find_tag("plugin_subscription") != null);
+
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("plugin_subscription") == null);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_plugins");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "timeline");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_plugins");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "plugin_subscription");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    const output = screen.t.recorded();
+    try testing.expect(std.mem.find(u8, output, "claude setup-token") != null);
+    try testing.expect(std.mem.find(u8, output, "YMIR_CLAUDE_ACCESS_TOKEN") != null);
+    try testing.expectEqualStrings("Keep this draft", screen.app.composer.text());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
+test "status More: Right and Enter select the built-in plugin" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try open_more(&screen);
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("plugin_subscription") != null);
+    try testing.expect(!screen.app.skills.shown);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(screen.ctx.find_tag("settings_window") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "claude setup-token") != null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
 test "status More: the ellipsis opens Skills for the session and the skill edits the draft" {
     var screen: Screen = .{};
     try more_screen(&screen, pixels, &MORE_COMMANDS);
@@ -1485,7 +1547,6 @@ fn more_composition(width: f32, density: f32) !void {
             std.meta.eql(cmd.box, bar)) break;
     } else return error.MissingBarShadow;
     for ([_][]const u8{
-        "status_more_plugins",
         "status_more_payload",
         "status_more_profiler",
     }) |tag| {

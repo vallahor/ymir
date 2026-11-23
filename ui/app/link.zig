@@ -16,6 +16,7 @@ const ProviderUsage = @import("ProviderUsage.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const schema_file = @import("schema.zig");
+const model_tools = @import("model_tools.zig");
 const providers_file = @import("settings_providers.zig");
 
 const wire = ymir_client.wire;
@@ -66,26 +67,31 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
         .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
     };
     const listed = try client.call(arena, .@"project/sessions", params);
-    try app.set_sessions(listed.sessions);
-    app.side.background = .{};
-    app.side.folded_workers = @splat(false);
-    if (!client.serves(.@"workers/list")) return;
-    // Fetch the initial page when the session list changes, never from a draw call.
-    const limit = @min(listed.sessions.len, @TypeOf(app.side.background).OWNERS_MAX);
-    for (listed.sessions[0..limit]) |summary| {
+    const Background = @TypeOf(app.side.background);
+    var background: Background = .{};
+    var received: [Background.OWNERS_MAX]bool = @splat(false);
+    const limit = if (client.serves(.@"workers/list"))
+        @min(listed.sessions.len, Background.OWNERS_MAX)
+    else
+        0;
+    // The page and its rosters form one tree. A missing reply leaves the old tree intact.
+    for (listed.sessions[0..limit], 0..) |summary, index| {
         const rows = client.call(arena, .@"workers/list", .{ .session = summary.id }) catch |err|
             return report(app, client, "workers/list", err);
-        app.side.background.append(summary.id, rows.workers) catch {
+        background.append(summary.id, rows.workers) catch {
             app.composer.set_notice(.info, "Worker list is partial", .{});
             continue;
         };
-        if (app.current()) |current| {
-            if (std.mem.eql(u8, current, summary.id)) continue;
-        }
+        received[index] = true;
+    }
+    try app.set_sessions(listed.sessions);
+    app.side.background = background;
+    app.side.folded_workers = @splat(false);
+    for (listed.sessions[0..limit], 0..) |summary, index| {
+        if (!received[index] or app.is_current(@intCast(index))) continue;
         if (app.view_index(summary.id)) |view| {
-            const background = &app.side.background;
             const range = background.range(summary.id);
-            app.views.items[view].dismissed.load_background(background, range);
+            app.views.items[view].dismissed.load_background(&background, range);
         }
     }
 }
@@ -333,8 +339,8 @@ fn perform_intent(
             } else try write_setting(app, client, arena, chosen);
         },
         .find_files => try find_files(app, client, arena),
-        .list_paths => |owner| try list_paths(app, client, arena, owner.text()),
-        .read_path => |owner| try read_path(app, client, arena, owner.text()),
+        .list_paths => try list_paths(app, client, arena, app.files_session()),
+        .read_path => try read_path(app, client, arena, app.files_session()),
         .find_symbols => try find_symbols(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
@@ -621,6 +627,7 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
+    if (app.palette.model_tools.supported) try load_model_tools(app, client, arena, session);
     if (app.palette.schema.context != null) {
         const value = read_context(client, arena, session) catch |err| switch (err) {
             error.Remote => return app.composer.refused(&client.last_error),
@@ -698,7 +705,7 @@ fn write_project_draft(
     switch (chosen) {
         .setting => |setting| if (setting.setting != status_file.MODE_SETTING) return,
         .model, .typed, .thinking => {},
-        .toggle, .number, .text, .reset, .model_of, .context => return,
+        .toggle, .number, .text, .reset, .model_of, .context, .model_tools => return,
     }
     const write = app.palette.write_of(chosen) orelse return;
     var params: wire.SettingsWriteParams = .{
@@ -721,8 +728,75 @@ fn write_project_draft(
     }
 }
 
-/// `settings/write` of the palette's choice at the scope of its key. The notice says what was
-/// set and where.
+fn load_model_tools(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
+    const result = client.call(arena, .@"settings/read", .{
+        .session = session,
+        .scope = .global,
+        .keys = &.{ model_tools.DEFAULT_KEY, model_tools.KEY },
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    const settings = &app.palette.model_tools;
+    settings.take_default(.null);
+    settings.take_models(.null);
+    for (result.settings) |setting| settings.take(setting.key, setting.value);
+    settings.ready = true;
+}
+
+/// The same edit is used by the scripted link, backed by its own settings state.
+pub const edit_model_tools = model_tools.apply;
+
+fn write_model_tools(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    edit: model_tools.Edit,
+) Error!void {
+    const settings = &app.palette.model_tools;
+    if (!settings.supported or !settings.ready) return;
+    const key = switch (edit) {
+        .default => model_tools.DEFAULT_KEY,
+        .model => model_tools.KEY,
+    };
+    var current: wire.Value = .null;
+    if (edit == .model) {
+        const read = client.call(arena, .@"settings/read", .{
+            .session = session,
+            .scope = .global,
+            .keys = &.{key},
+        }) catch |err| switch (err) {
+            error.Remote => return app.composer.refused(&client.last_error),
+            else => |other| return other,
+        };
+        if (read.settings.len > 0) current = read.settings[0].value;
+    }
+    const value = model_tools.apply(arena, current, edit) catch |err| switch (err) {
+        error.InvalidToolsModes, error.TooManyToolsModes => return app.composer.set_notice(
+            .info,
+            "Cannot change the saved model tools modes: {t}",
+            .{err},
+        ),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    _ = client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .global,
+        .key = key,
+        .value = value,
+    }) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    switch (edit) {
+        .default => settings.take_default(value),
+        .model => settings.take_models(value),
+    }
+}
+
+/// `settings/write` of the palette's choice at the scope of its key. The value counts at once;
+/// the notice says what was set and where.
 fn write_setting(
     app: *App,
     client: *Client,
@@ -730,7 +804,11 @@ fn write_setting(
     chosen: palette_file.Chosen,
 ) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
-    if (chosen == .context) return write_context(app, client, arena, session, chosen.context);
+    switch (chosen) {
+        .context => |edit| return write_context(app, client, arena, session, edit),
+        .model_tools => |edit| return write_model_tools(app, client, arena, session, edit),
+        else => {},
+    }
     const write = app.palette.write_of(chosen) orelse return;
     // The palette's texts change with its lists: the call and the notice keep copies.
     const key = try arena.dupe(u8, write.key);
@@ -772,15 +850,15 @@ fn write_setting(
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
 }
 
-/// Do not send a queued refresh after its pane or session changes. The synchronous call
-/// completes before another frame can change the owner of the reply.
-fn list_paths(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
-    if (app.diff.surface != .files or !app.panels.shown(.right)) return;
-    if (!app.files.owns(session) or app.files.result != .loading) return;
-    const current = app.files_session() orelse return;
-    if (!std.mem.eql(u8, current, session)) return;
+/// The session selects the host's project for both Files operations.
+pub fn list_paths(app: *App, client: *Client, arena: Allocator, session: ?[]const u8) Error!void {
+    if (app.files.result != .loading) return;
+    const id = session orelse {
+        app.files.result = .{ .failed = .session_required };
+        return;
+    };
     const result = client.call(arena, .@"x-ymir/files/find", .{
-        .session = session,
+        .session = id,
         .query = "",
         .limit = @import("files_view.zig").PATHS_MAX,
     }) catch |err| {
@@ -790,26 +868,29 @@ fn list_paths(app: *App, client: *Client, arena: Allocator, session: []const u8)
     app.files.receive(result.paths);
 }
 
-/// The read, like the list, completes before another frame can change the Files owner.
-fn read_path(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
-    if (app.diff.surface != .files or !app.panels.shown(.right)) return;
-    if (!app.files.owns(session)) return;
-    const current = app.files_session() orelse return;
-    if (!std.mem.eql(u8, current, session)) return;
+pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const u8) Error!void {
     const path = app.files.wanted_path() orelse return;
-    if (!client.serves(.@"fs/read")) {
-        app.files.preview = .{ .failed = .unavailable };
-        return;
-    }
+    const id = session orelse return app.files.missing();
+    if (!client.serves(.@"fs/read")) return app.files.missing();
     const result = client.call(arena, .@"fs/read", .{
-        .session = session,
+        .session = id,
         .path = path,
-        .range = .{ .offset = 0, .length = @import("files_view.zig").PREVIEW_BYTES_MAX },
+        .range = .{ .offset = 0, .length = @import("files_view.zig").SOURCE_BYTES_MAX },
     }) catch |err| {
-        app.files.preview = .{ .failed = if (err == error.Remote) .refused else .unavailable };
+        app.files.missing();
         return err;
     };
-    app.files.receive_preview(result.size, result.text);
+    if (result.size < 0) return app.files.missing();
+    const size: u64 = @intCast(result.size);
+    const bytes = result.text orelse {
+        app.files.preview = .{ .binary = size };
+        return;
+    };
+    if (bytes.len > size) return app.files.missing();
+    app.files.receive_source(app.gpa, bytes, size) catch |err| {
+        app.files.missing();
+        return err;
+    };
 }
 
 /// `x-ymir/files/find` for the path of the composer's `@` mention. A refusal (a busy search)
@@ -1105,6 +1186,9 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     switch (event.type) {
         .@"settings.updated" => {
             const data = decode(wire.SettingsUpdatedData, scratch, event.data) orelse return change;
+            if (data.scope == .global and data.stored and app.palette.model_tools.ready) {
+                app.palette.model_tools.take(data.key, data.value);
+            }
             app.take_setting(.{
                 .key = data.key,
                 .value = data.value,
