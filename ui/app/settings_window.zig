@@ -51,6 +51,9 @@ const Sizes = struct {
     header: f32,
     row: f32,
     rail: f32,
+    /// A page of the nav, as the reference: 30 logical pixels, 2 between two.
+    nav_row: f32,
+    nav_gap: f32,
     narrow: bool,
     /// The search row above the body when narrow; 0 when wide.
     search: f32,
@@ -61,11 +64,16 @@ const Sizes = struct {
         const row = m.line + 2 * inset;
         const narrow = !m.side_panel_fits();
         const search_padding: f32 = @floatFromInt(m.space(.xs));
+        const scale = m.line / 20;
+        const pixel = m.unit == .pixel;
         return .{
             .header = row + 2 * inset,
             .row = row,
+            .nav_row = if (pixel) 30 * scale else m.line,
+            .nav_gap = m.gap(.xs),
             .narrow = narrow,
-            .rail = if (narrow) row + inset else m.side_panel_width,
+            // The icons-only nav of the reference: 52 logical pixels.
+            .rail = if (!narrow) m.side_panel_width else if (pixel) 52 * scale else row + inset,
             .search = if (narrow) row + 2 * search_padding else 0,
         };
     }
@@ -194,6 +202,9 @@ pub const Window = struct {
         defer ymui.row_end(ctx);
         const searching = window.len > 0;
         var clipped: ?u32 = null;
+        // The reference's nav padding: the pages are inset cards, their icons inside them. The
+        // terminal keeps a cell around the search field instead.
+        const pixel = ctx.metrics.unit == .pixel;
         _ = try ymui.column_begin(ctx, @src(), .{
             .tag = "settings_nav",
             .width = .{ .fixed = sizes.rail },
@@ -201,18 +212,23 @@ pub const Window = struct {
             .fill = .surface,
             .clip_x = true,
             .clip_y = true,
+            .padding_x = if (pixel) .md else .none,
+            .padding_top = if (pixel) .sm else .none,
+            .padding_bottom = if (pixel) .md else .none,
         });
         if (!sizes.narrow) {
             _ = try ymui.row_begin(ctx, @src(), .{
                 .width = .grow,
-                .padding_x = .sm,
-                .padding_y = .sm,
+                .padding_x = if (pixel) .none else .sm,
+                .padding_top = if (pixel) .none else .sm,
+                .padding_bottom = if (pixel) .toolbar_pad else .sm,
             });
             try window.search_field(ctx, palette, sizes);
             ymui.row_end(ctx);
         }
         if (searching and !sizes.narrow) {
-            clipped = try window.results(ctx, palette, sizes, sizes.rail);
+            const inner = if (pixel) sizes.rail - 2 * ctx.metrics.gap(.md) else sizes.rail;
+            clipped = try window.results(ctx, palette, sizes, inner);
         } else try window.pages(ctx, sizes);
         ymui.column_end(ctx);
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -412,23 +428,28 @@ pub const Window = struct {
         }
         if (window.schema_page == null) selected = @intCast(lines.items.len);
         lines.appendAssumeCapacity(.{ .page = null });
-        // The search row at the top of the nav when wide; `Sizes.rows` counts the narrow one.
-        const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
-        const reserve = if (sizes.narrow) 0 else sizes.row + 2 * padding;
+        // The nav's padding, and the search row at its top when wide; `Sizes.rows` counts the
+        // narrow one.
+        const m = &ctx.metrics;
+        const reserve = if (m.unit == .pixel)
+            m.gap(.sm) + m.gap(.md) + if (sizes.narrow) 0 else sizes.row + m.gap(.toolbar_pad)
+        else if (sizes.narrow) 0 else sizes.row + 2 * m.gap(.sm);
         const list = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(lines.items.len), .{
-            .rows = sizes.rows(ctx, reserve, sizes.row),
-            .row_height = sizes.row,
+            .rows = sizes.rows(ctx, reserve, sizes.nav_row + sizes.nav_gap),
+            .row_height = sizes.nav_row,
+            .gap = .xs,
             .reveal = selected,
         });
         defer ymui.scroll.scroll_list_end(ctx);
         for (lines.items[list.first..list.end]) |line| {
             if (line == .group) {
+                // The heading starts where a page's icon starts.
                 _ = try ymui.row_begin(ctx, @src(), .{
                     .key = .{ .number = @backingInt(line.group) },
                     .width = .grow,
-                    .height = .{ .fixed = sizes.row },
+                    .height = .{ .fixed = sizes.nav_row },
                     .align_y = .end,
-                    .padding_x = .sm,
+                    .padding_x = if (m.unit == .pixel) .md else .sm,
                 });
                 if (line.group.heading()) |heading| _ = try ymui.label(ctx, @src(), heading, .{
                     .role = .small,
@@ -444,7 +465,7 @@ pub const Window = struct {
                 @src(),
                 if (page) |p| @backingInt(p) else std.enums.values(Page).len,
                 if (page) |p| @tagName(p) else "about",
-                sizes.row,
+                sizes.nav_row,
                 window.schema_page == page,
             );
             const icon: ymui.command.Icon = if (page) |p| p.icon() else index.ABOUT_ICON;
@@ -508,9 +529,10 @@ pub const Window = struct {
                 .tag = if (selected) "settings_hit_selected" else "settings_hit",
                 .semantic = .list_item,
                 .clip_x = true,
-                .padding_x = .sm,
+                .padding_x = .md,
                 .align_y = .center,
                 .fill = look(hit, selected),
+                .radius = if (ctx.metrics.unit == .pixel) .round else .none,
             });
             _ = try ymui.label(ctx, @src(), title, .{ .wrap = .none });
             _ = try ymui.label(ctx, @src(), catalog.page_of(item).title(), .{
@@ -961,10 +983,11 @@ fn control(
         .width = .grow,
         .height = .{ .fixed = height },
         .align_y = .center,
-        .gap = .sm,
-        .padding_x = .sm,
+        .gap = .md,
+        .padding_x = .md,
         .clip_x = true,
         .fill = look(hit, selected),
+        .radius = if (ctx.metrics.unit == .pixel) .round else .none,
     });
     return hit;
 }
