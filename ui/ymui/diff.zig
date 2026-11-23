@@ -2,6 +2,7 @@
 const std = @import("std");
 const clipboard = @import("clipboard.zig");
 const command = @import("command.zig");
+const component = @import("component.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const id_file = @import("id.zig");
@@ -24,7 +25,10 @@ pub const Line = struct {
     old: ?u32 = null,
     new: ?u32 = null,
     text: []const u8,
+    annotation: []const u8 = "",
+    conflict: Conflict = .none,
 };
+pub const Conflict = enum { none, start, base, separator, end };
 
 /// The half-open line range in the model. Hunks partition `Model.lines` in source order.
 pub const Hunk = struct { first: u32, end: u32 };
@@ -68,11 +72,14 @@ pub fn parse(text: []const u8, lines: []Line, hunks: []Hunk) ParseError!Model {
             if (hunk_count == 0 or hunks[hunk_count - 1].first == line_count) {
                 return error.InvalidPatch;
             }
+            if (lines[line_count - 1].annotation.len != 0) return error.InvalidPatch;
+            lines[line_count - 1].annotation = "No newline at end of file";
             continue;
         }
         if (ranges.old.remaining != 0 or ranges.new.remaining != 0) {
             if (line_count == @min(lines.len, LINES_MAX)) return error.TooManyLines;
             lines[line_count] = try parse_line(line, &ranges);
+            lines[line_count].conflict = parse_conflict(lines[line_count].text);
             line_count += 1;
             hunks[hunk_count - 1].end = line_count;
         } else if (std.mem.startsWith(u8, line, "@@ ")) {
@@ -181,6 +188,19 @@ fn parse_line(line: []const u8, ranges: *Ranges) ParseError!Line {
     };
 }
 
+fn parse_conflict(text: []const u8) Conflict {
+    if (text.len < 7) return .none;
+    const marker = std.mem.readInt(u56, text[0..7], .little);
+    if (text.len > 7 and text[7] != ' ') return .none;
+    return switch (marker) {
+        std.mem.readInt(u56, "<<<<<<<", .little) => .start,
+        std.mem.readInt(u56, "|||||||", .little) => .base,
+        std.mem.readInt(u56, "=======", .little) => .separator,
+        std.mem.readInt(u56, ">>>>>>>", .little) => .end,
+        else => .none,
+    };
+}
+
 pub const Selection = struct {
     anchor: u32,
     active: u32,
@@ -194,18 +214,171 @@ pub const Selection = struct {
     }
 };
 
+pub const Mode = enum { unified, split };
+pub const PresentationOptions = struct {
+    mode: Mode = .unified,
+    /// Fold each context run longer than this threshold. Null shows all context.
+    fold_context: ?u32 = null,
+};
+pub const DisplayRow = union(enum) {
+    line: u32,
+    pair: struct { old: ?u32, new: ?u32 },
+    fold: Hunk,
+};
+pub const Presentation = struct {
+    mode: Mode,
+    rows: []const DisplayRow,
+    row_of_line: []const u32,
+};
+pub const PrepareError = error{ InvalidModel, OutputTooSmall };
+
+/// Build a reusable row index for a model. Both buffers need at most `model.lines.len` entries.
+/// Each split change run pairs removed and added lines in their respective source order.
+pub fn prepare(
+    model: *const Model,
+    rows: []DisplayRow,
+    row_of_line: []u32,
+    options: PresentationOptions,
+) PrepareError!Presentation {
+    if (model.lines.len > LINES_MAX or model.hunks.len > HUNKS_MAX) return error.InvalidModel;
+    if (rows.len < model.lines.len or row_of_line.len < model.lines.len) {
+        return error.OutputTooSmall;
+    }
+    var end: u32 = 0;
+    var count: u32 = 0;
+    for (model.hunks) |hunk| {
+        if (hunk.first != end or hunk.end <= end or hunk.end > model.lines.len) {
+            return error.InvalidModel;
+        }
+        var next = hunk.first;
+        while (next < hunk.end) {
+            const first = next;
+            const unchanged = model.lines[first].kind == .context;
+            next += 1;
+            while (next < hunk.end) : (next += 1) {
+                if ((model.lines[next].kind == .context) != unchanged) break;
+            }
+            const range: Hunk = .{ .first = first, .end = next };
+            if (unchanged and next - first > (options.fold_context orelse LINES_MAX)) {
+                rows[count] = .{ .fold = range };
+                @memset(row_of_line[first..next], count);
+                count += 1;
+            } else if (options.mode == .split and !unchanged) {
+                count += prepare_pairs(model.lines, range, rows, row_of_line, count);
+            } else {
+                for (first..next) |index| {
+                    const source: u32 = @intCast(index);
+                    rows[count] = context_row(source, options.mode);
+                    row_of_line[index] = count;
+                    count += 1;
+                }
+            }
+        }
+        end = hunk.end;
+    }
+    if (end != model.lines.len) return error.InvalidModel;
+    return .{ .mode = options.mode, .rows = rows[0..count], .row_of_line = row_of_line[0..end] };
+}
+
+fn prepare_pairs(
+    lines: []const Line,
+    range: Hunk,
+    rows: []DisplayRow,
+    row_of_line: []u32,
+    first: u32,
+) u32 {
+    assert(range.end <= lines.len);
+    assert(range.end <= LINES_MAX);
+    const length = range.end - range.first;
+    @memset(rows[first..][0..length], .{ .pair = .{ .old = null, .new = null } });
+    var removed = first;
+    var added = first;
+    for (range.first..range.end) |index| {
+        switch (lines[index].kind) {
+            .context => unreachable,
+            .removed => {
+                rows[removed].pair.old = @intCast(index);
+                row_of_line[index] = removed;
+                removed += 1;
+            },
+            .added => {
+                rows[added].pair.new = @intCast(index);
+                row_of_line[index] = added;
+                added += 1;
+            },
+        }
+    }
+    return @max(removed, added) - first;
+}
+
+fn context_row(index: u32, mode: Mode) DisplayRow {
+    return switch (mode) {
+        .unified => .{ .line = index },
+        .split => .{ .pair = .{ .old = index, .new = index } },
+    };
+}
+
+const Projection = struct {
+    view: ?Presentation,
+    source_count: u32,
+    expanded: ?u32 = null,
+
+    fn fold(projection: Projection) ?Hunk {
+        const index = projection.expanded orelse return null;
+        const view = projection.view orelse return null;
+        if (index >= view.rows.len or view.rows[index] != .fold) return null;
+        return view.rows[index].fold;
+    }
+
+    fn count(projection: Projection) u32 {
+        const base = if (projection.view) |view| view.rows.len else projection.source_count;
+        const extra = if (projection.fold()) |range| range.end - range.first else 0;
+        return @intCast(base + extra);
+    }
+
+    fn index_of(projection: Projection, source: u32) u32 {
+        const view = projection.view orelse return source;
+        const base = view.row_of_line[source];
+        if (projection.fold()) |range| {
+            const expanded = projection.expanded.?;
+            if (base == expanded) return expanded + 1 + source - range.first;
+            if (base > expanded) return base + range.end - range.first;
+        }
+        return base;
+    }
+
+    fn row(projection: Projection, position: u32) DisplayRow {
+        const view = projection.view orelse return .{ .line = position };
+        if (projection.fold()) |range| {
+            const expanded = projection.expanded.?;
+            if (position > expanded) {
+                const delta = position - expanded - 1;
+                const length = range.end - range.first;
+                if (delta < length) return context_row(range.first + delta, view.mode);
+                return view.rows[position - length];
+            }
+        }
+        return view.rows[position];
+    }
+};
+
 pub const Options = struct {
     key: id_file.Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
     tab_index: u16 = 0,
     visible_rows: u16 = 8,
+    /// Null draws an unfiltered unified view. Rebuild this index when the model changes.
+    presentation: ?Presentation = null,
 };
 
+/// The half-open visible display range, not source line indices.
 pub const Result = struct { first: u32, end: u32, copied: bool = false };
 
-/// Draw a unified diff. Selection indices refer to `model.lines`.
-/// With a tag, the viewport is `TAG.body`, the copy button `TAG.copy`, and lines `TAG.N`.
+/// Draw the diff. Selection indices refer to `model.lines`; navigation follows source order.
+/// One context fold can be open at a time. Give a changed file a new key to reset the viewport.
+/// Tags: `TAG.body`, `TAG.copy`, `TAG.N` (source index), and `TAG.fold.N` (first source index).
+/// A repeated context line in split view has a `.new` suffix on its right copy.
 pub fn diff(
     ctx: *Context,
     src: SourceLocation,
@@ -219,6 +392,10 @@ pub fn diff(
     assert(options.visible_rows <= VISIBLE_ROWS_MAX);
     assert(options.tag.len <= 96);
     const count: u32 = @intCast(model.lines.len);
+    if (options.presentation) |view| {
+        assert(view.row_of_line.len == count);
+        assert(view.rows.len <= count);
+    }
     if (selection.*) |value| {
         if (value.last() >= count) selection.* = null;
     }
@@ -237,14 +414,30 @@ pub fn diff(
         .tab_index = options.tab_index,
         .disabled = options.disabled or count == 0,
     });
+    const expanded = try ctx.state(?u32, root, 0, null);
+    const before = selection.*;
     const copy_key = if (hit.focused) read_keys(ctx, src, selection, count, options) else false;
+    if (!std.meta.eql(before, selection.*)) {
+        if (options.presentation) |view| {
+            if (selection.*) |selected| {
+                const index = view.row_of_line[selected.active];
+                if (view.rows[index] == .fold) expanded.* = index;
+            }
+        }
+    }
+    const projection: Projection = .{
+        .view = options.presentation,
+        .source_count = count,
+        .expanded = expanded.*,
+    };
     var copy_bytes: [COPY_BYTES_MAX]u8 = undefined;
     const value = selection_text(model, selection.*, &copy_bytes);
     if (copy_key and value != null) try ctx.copy(value.?);
     const copied = try header(ctx, model, value, options);
     var tag_bytes: [112]u8 = undefined;
     const tag = child_tag(&tag_bytes, options.tag, "body");
-    const rows: u16 = @intCast(@min(options.visible_rows, @max(1, count)));
+    const display_count = projection.count();
+    const rows: u16 = @intCast(@min(options.visible_rows, @max(1, display_count)));
     const height = ctx.metrics.control_height(.compact);
     const window = if (options.disabled) blk: {
         _ = try element.box_begin(ctx, body_source(), .{
@@ -252,24 +445,27 @@ pub fn diff(
             .width = .grow,
             .direction = .column,
         });
-        break :blk scroll.Window{ .id = body, .first = 0, .end = @min(count, rows) };
-    } else try scroll.scroll_list_begin(ctx, body_source(), count, .{
+        break :blk scroll.Window{ .id = body, .first = 0, .end = @min(display_count, rows) };
+    } else try scroll.scroll_list_begin(ctx, body_source(), display_count, .{
         .tag = tag,
         .rows = rows,
         .row_height = height,
-        .reveal = if (selection.*) |selected| selected.active else null,
+        .reveal = if (selection.*) |selected| projection.index_of(selected.active) else null,
     });
     defer ctx.close();
+    const paint: Paint = .{
+        .selection = selection,
+        .height = height,
+        .ring = hit.ring,
+        .options = options,
+    };
     for (window.first..window.end) |index| {
-        try draw_line(
-            ctx,
-            model.lines[index],
-            @intCast(index),
-            selection,
-            height,
-            hit.ring,
-            options,
-        );
+        const position: u32 = @intCast(index);
+        switch (projection.row(position)) {
+            .line => |line| try draw_line(ctx, model.lines[line], line, .both, false, paint),
+            .pair => |pair| try draw_pair(ctx, model, pair.old, pair.new, paint),
+            .fold => |range| try draw_fold(ctx, range, projection.view.?, expanded, paint),
+        }
     }
     return .{ .first = window.first, .end = window.end, .copied = copied or
         (copy_key and value != null) };
@@ -384,16 +580,85 @@ fn header(ctx: *Context, model: *const Model, value: ?[]const u8, options: Optio
     return copied;
 }
 
+const Paint = struct { selection: *?Selection, height: f32, ring: bool, options: Options };
+const Side = enum { both, old, new };
+
+fn draw_fold(
+    ctx: *Context,
+    range: Hunk,
+    view: Presentation,
+    expanded: *?u32,
+    paint: Paint,
+) Error!void {
+    var suffix_bytes: [15]u8 = undefined;
+    var tag_bytes: [112]u8 = undefined;
+    var label_bytes: [48]u8 = undefined;
+    const suffix = std.mem.print(&suffix_bytes, "fold.{d}", .{range.first}) catch unreachable;
+    const index = view.row_of_line[range.first];
+    const open = expanded.* == index;
+    const message = std.mem.print(&label_bytes, "{s} {d} context lines", .{
+        if (open) "Hide" else "Show",
+        range.end - range.first,
+    }) catch unreachable;
+    const selected = if (paint.selection.*) |selection|
+        range.first <= selection.active and selection.active < range.end
+    else
+        false;
+    if (try component.list_item(ctx, @src(), message, .{
+        .key = .{ .number = range.first },
+        .tag = child_tag(&tag_bytes, paint.options.tag, suffix),
+        .selected = selected and !open,
+        .icon = if (open) .chevron_down else .chevron_right,
+        .height = if (ctx.metrics.unit == .pixel) paint.height * 20 / ctx.metrics.line else 1,
+        .tab_index = paint.options.tab_index,
+        .disabled = paint.options.disabled,
+    })) {
+        expanded.* = if (open) null else index;
+        ctx.refresh(@src());
+    }
+}
+
+fn draw_pair(ctx: *Context, model: *const Model, old: ?u32, new: ?u32, paint: Paint) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{
+        .key = .{ .number = old orelse new.? },
+        .width = .grow,
+        .height = .{ .fixed = paint.height },
+        .semantic = .row,
+    });
+    defer ctx.close();
+    if (old) |index| {
+        try draw_line(ctx, model.lines[index], index, .old, false, paint);
+    } else {
+        try blank_half(ctx);
+    }
+    if (new) |index| {
+        try draw_line(ctx, model.lines[index], index, .new, old == new, paint);
+    } else {
+        try blank_half(ctx);
+    }
+}
+
+fn blank_half(ctx: *Context) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .{ .percent = 0.5 },
+        .height = .grow,
+        .fill = .surface,
+    });
+    ctx.close();
+}
+
 fn draw_line(
     ctx: *Context,
     line: Line,
     index: u32,
-    selection: *?Selection,
-    height: f32,
-    ring: bool,
-    options: Options,
+    side: Side,
+    duplicate: bool,
+    paint: Paint,
 ) Error!void {
-    const id = try ctx.make_id(@src(), .{ .number = index });
+    const selection = paint.selection;
+    const options = paint.options;
+    const number: u64 = @as(u64, index) * 3 + @backingInt(side);
+    const id = try ctx.make_id(@src(), .{ .number = number });
     const hit = try element.interact(ctx, @src(), id, .{
         .tab = null,
         .disabled = options.disabled,
@@ -406,17 +671,20 @@ fn draw_line(
         index >= value.first() and index <= value.last()
     else
         false;
-    const focused = ring and if (selection.*) |value| value.active == index else index == 0;
+    const focused = paint.ring and (!duplicate) and
+        if (selection.*) |value| value.active == index else index == 0;
     const fill, const ink, const marker = line_style(line.kind);
-    var number_bytes: [10]u8 = undefined;
-    const suffix = std.mem.print(&number_bytes, "{d}", .{index}) catch unreachable;
+    var number_bytes: [15]u8 = undefined;
+    const suffix = std.mem.print(&number_bytes, "{d}{s}", .{
+        index, if (duplicate) ".new" else "",
+    }) catch unreachable;
     var tag_bytes: [112]u8 = undefined;
     try element.box_open(ctx, id, .{
         .tag = child_tag(&tag_bytes, options.tag, suffix),
-        .semantic = .row,
+        .semantic = if (side == .both) .row else .cell,
         .states = .{ .on = selected, .focus = focused, .disabled = options.disabled },
-        .width = .grow,
-        .height = .{ .fixed = height },
+        .width = if (side == .both) .grow else .{ .percent = 0.5 },
+        .height = .{ .fixed = paint.height },
         .align_y = .center,
         .gap = .sm,
         .fill = if (selected) .selection else if (hit.hovered) .hover else fill,
@@ -427,10 +695,22 @@ fn draw_line(
         .clip_x = true,
     });
     defer ctx.close();
-    try gutter(ctx, line.old, ink, 0);
-    try gutter(ctx, line.new, ink, 1);
-    _ = try element.label(ctx, @src(), marker, .{ .role = .mono, .color = ink, .wrap = .none });
+    if (side != .new) try gutter(ctx, line.old, ink, 0);
+    if (side != .old) try gutter(ctx, line.new, ink, 1);
+    const marked = line.conflict != .none;
+    _ = try element.label(ctx, @src(), if (marked) "!" else marker, .{
+        .role = .mono,
+        .color = if (marked) .warning else ink,
+        .wrap = .none,
+    });
     _ = try element.label(ctx, @src(), display_text(line.text), .{ .role = .mono, .wrap = .none });
+    if (line.annotation.len > 0) {
+        _ = try element.label(ctx, @src(), display_text(line.annotation), .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
 }
 
 fn line_style(kind: Kind) struct { command.ColorToken, command.ColorToken, []const u8 } {
@@ -442,7 +722,7 @@ fn line_style(kind: Kind) struct { command.ColorToken, command.ColorToken, []con
 }
 
 fn gutter(ctx: *Context, number: ?u32, ink: command.ColorToken, index: u8) Error!void {
-    const width = ctx.text_size(.mono, "0000").width;
+    const width = ctx.text_size(.mono, "0000000000").width;
     _ = try element.box_begin(ctx, @src(), .{
         .key = .{ .number = index },
         .width = .{ .fixed = width },

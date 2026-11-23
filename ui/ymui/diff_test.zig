@@ -67,12 +67,14 @@ const Screen = struct {
     selection: ?Diff.Selection = null,
     result: Diff.Result = undefined,
     disabled: bool = false,
+    presentation: ?Diff.Presentation = null,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
         screen.result = try Diff.diff(ctx, @src(), &screen.model, &screen.selection, .{
             .tag = "patch",
             .visible_rows = 3,
             .disabled = screen.disabled,
+            .presentation = screen.presentation,
         });
     }
 };
@@ -149,4 +151,55 @@ test "ymui diff: virtual wheel, pointer selection, keyboard extension and copy" 
     try testing.press_key(.home, .{});
     _ = try testing.settle(ctx, &screen);
     try equal(997, screen.selection.?.active);
+}
+
+const SPLIT_PATCH = "@@ -1,5 +1,6 @@\n one\n two\n three\n-old longer text\n" ++
+    "+new\n+<<<<<<< branch\n tail\n";
+
+test "ymui diff: pair split changes, fold context and preserve source indices" {
+    var lines: [7]Diff.Line = undefined;
+    var hunks: [1]Diff.Hunk = undefined;
+    const model = try Diff.parse(SPLIT_PATCH, &lines, &hunks);
+    try equal(.start, lines[5].conflict);
+    var rows: [lines.len]Diff.DisplayRow = undefined;
+    var indices: [lines.len]u32 = undefined;
+    const options: Diff.PresentationOptions = .{ .mode = .split, .fold_context = 2 };
+    try std.testing.expectError(
+        error.OutputTooSmall,
+        Diff.prepare(&model, rows[0..1], &indices, options),
+    );
+    const view = try Diff.prepare(&model, &rows, &indices, options);
+    try equal(4, view.rows.len);
+    try equal(Diff.Hunk{ .first = 0, .end = 3 }, view.rows[0].fold);
+    try equal(@as(?u32, 3), view.rows[1].pair.old);
+    try equal(@as(?u32, 4), view.rows[1].pair.new);
+    try equal(null, view.rows[2].pair.old);
+    try equal(@as(?u32, 5), view.rows[2].pair.new);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 1, 2, 3 }, view.row_of_line);
+    for ([_]metrics.Metrics{ .cells(76, 12), .pixels(.{ .width = 760, .height = 230 }, 1) }) |m| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, m);
+        defer testing.deinit();
+        var screen: Screen = .{ .model = model, .presentation = view };
+        _ = try testing.settle(ctx, &screen);
+        const left = ctx.box_of(ctx.find_tag("patch.3").?).?;
+        const right = ctx.box_of(ctx.find_tag("patch.4").?).?;
+        try equal(left.y, right.y);
+        try equal(left.x + left.width, right.x);
+        try equal(left.width, right.width);
+        try expect(std.mem.find(u8, testing.recorded(), "Show 3 context lines") != null);
+        try expect(std.mem.find(u8, testing.recorded(), "color=warning") != null);
+        try testing.click_tag(ctx, "patch.fold.0");
+        _ = try testing.settle(ctx, &screen);
+        try expect(ctx.find_tag("patch.0.new") != null);
+        try expect(std.mem.find(u8, testing.recorded(), "Hide 3 context lines") != null);
+        try testing.click_tag(ctx, "patch.fold.0");
+        _ = try testing.settle(ctx, &screen);
+        try equal(null, ctx.find_tag("patch.0"));
+        try testing.press_key(.home, .{});
+        _ = try testing.settle(ctx, &screen);
+        try equal(0, screen.selection.?.active);
+        try expect(ctx.find_tag("patch.0.new") != null);
+    }
 }
