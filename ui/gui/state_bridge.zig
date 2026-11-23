@@ -2,6 +2,8 @@
 const std = @import("std");
 const screens = @import("ymir_app");
 const saved = @import("state.zig");
+const draft_images = @import("draft_images.zig");
+const Db = @import("state_db").Db;
 const App = screens.App;
 const State = saved.State;
 const Allocator = std.mem.Allocator;
@@ -12,6 +14,15 @@ fn valid_id(bytes: []const u8) bool {
 
 /// Call once on a new App. The App owns its copy; no parsed JSON escapes.
 pub fn restore(app: *App, state: *const State, project_root: []const u8) Allocator.Error!void {
+    try restore_with_images(app, state, project_root, null);
+}
+
+pub fn restore_with_images(
+    app: *App,
+    state: *const State,
+    project_root: []const u8,
+    db: ?Db,
+) Allocator.Error!void {
     std.debug.assert(app.current() == null and app.views.items.len == 0);
     app.contrast = state.settings.contrast;
     app.shadows = state.settings.shadows;
@@ -44,11 +55,27 @@ pub fn restore(app: *App, state: *const State, project_root: []const u8) Allocat
         }
     }
     app.new_draft_key = try app.gpa.print("new:{s}", .{project_root});
-    for (state.drafts) |draft| {
-        const value = screens.markdown.clip_utf8(draft.text, screens.composer.TEXT_BYTES_MAX);
-        const room = screens.composer.DRAFTS_BYTES_MAX - value.len;
-        if (draft.key.bytes.len == 0 or draft.key.bytes.len > room) continue;
-        const caret: u32 = @intCast(@max(0, draft.caret));
+    var scratch: std.heap.ArenaAllocator = .init(app.gpa);
+    defer scratch.deinit();
+    const first = state.drafts.len -| screens.composer.DRAFTS_MAX;
+    for (state.drafts[first..]) |draft| {
+        _ = scratch.reset(.retain_capacity);
+        const key = draft.key.bytes;
+        const room = screens.composer.DRAFTS_BYTES_MAX - screens.composer.TEXT_BYTES_MAX;
+        if (key.len == 0 or key.len > room) continue;
+        const restored = if (db) |database|
+            draft_images.load(database, scratch.allocator(), app, key) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => blk: {
+                    std.log.warn("cannot load draft images: {t}", .{err});
+                    break :blk null;
+                },
+            }
+        else
+            null;
+        const value = restored orelse
+            screens.markdown.clip_utf8(draft.text, screens.composer.TEXT_BYTES_MAX);
+        const caret: u32 = if (restored != null) @intCast(value.len) else @intCast(@max(0, draft.caret));
         // A stored draft has no typed prefix: a leading "!" stays prompt text, not a shell line.
         try app.composer.put_draft(app.gpa, draft.key.bytes, value, caret, 0);
     }
@@ -112,14 +139,14 @@ pub fn capture(
         const key = composer.draft_bytes.items[draft.key.start..][0..draft.key.len];
         const value = composer.draft_bytes.items[draft.text.start..][0..draft.text.len];
         const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = draft.caret });
-        try capture_draft(arena, &drafts, state, key, stored.text, stored.caret, now_ms);
+        try capture_draft(arena, &drafts, state, key, stored, value.len, now_ms);
     }
     const browsing = composer.history_cursor != null;
     const value = if (browsing) composer.draft.items else composer.text();
     const caret = if (browsing) composer.draft_caret else composer.caret_to orelse composer.caret;
     const key = app.current() orelse try arena.print("new:{s}", .{project_root});
     const stored = try composer.images.draft_text(arena, .{ .text = value, .caret = caret });
-    try capture_draft(arena, &drafts, state, key, stored.text, stored.caret, now_ms);
+    try capture_draft(arena, &drafts, state, key, stored, value.len, now_ms);
     next.drafts = drafts.items;
     if (next.drafts.len > screens.composer.DRAFTS_MAX) next.drafts = next.drafts[1..];
     state.* = next;
@@ -130,12 +157,13 @@ fn capture_draft(
     drafts: *std.ArrayList(saved.Draft),
     state: *const State,
     key: []const u8,
-    value: []const u8,
-    caret: u32,
+    stored: @FieldType(screens.composer.Composer, "images").Draft,
+    original_len: usize,
     now_ms: i64,
 ) Allocator.Error!void {
-    if (std.mem.trim(u8, value, " \t\r\n").len == 0) return;
-    const pos: i32 = @intCast(@min(caret, value.len));
+    const value = stored.text;
+    if (original_len == value.len and std.mem.trim(u8, value, " \t\r\n").len == 0) return;
+    const pos: i32 = @intCast(@min(stored.caret, value.len));
     for (state.drafts) |old| {
         if (!std.mem.eql(u8, old.key.bytes, key)) continue;
         if (old.caret == pos and std.mem.eql(u8, old.text, value)) return drafts.append(arena, old);

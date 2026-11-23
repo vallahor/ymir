@@ -41,6 +41,83 @@ const Fixture = struct {
     }
 };
 
+test "GUI state: a saved image draft reaches the next prompt after reopen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const data = "\x89PNG\r\n\x1a\n" ++ "image draft";
+    const base64 = "iVBORw0KGgppbWFnZSBkcmFmdA==";
+    const jpeg = "\xff\xd8\xff";
+    const literal = "Type [Image #2] before the attachments: ";
+    const expected = literal ++ "[Image #1] [Image #2]";
+    {
+        var p = try Persistence.open(gpa, io, &f.env, false);
+        defer p.close(io);
+        var app = App.init(gpa);
+        defer app.deinit();
+        try p.restore(&app, f.root);
+        try app.switch_session("s_draft", .created);
+        var buffer: [256]u8 = undefined;
+        const chip = try app.composer.images.insert(gpa, &buffer, .{
+            .data = data,
+            .source = "blue.png",
+            .text = "",
+            .caret = 0,
+        });
+        var next_buffer: [256]u8 = undefined;
+        const next_chip = try app.composer.images.insert(gpa, &next_buffer, .{
+            .data = jpeg,
+            .source = "orange.jpeg",
+            .text = chip,
+            .caret = @intCast(chip.len),
+        });
+        var body_buffer: [512]u8 = undefined;
+        const body = try std.mem.print(&body_buffer, "{s}{s}{s}", .{ literal, chip, next_chip });
+        app.composer.set_text(body);
+        try app.switch_session("s_other", .created);
+        try p.save(io, gpa, &app, f.root);
+    }
+    var p = try Persistence.open(gpa, io, &f.env, false);
+    defer p.close(io);
+    {
+        const db = p.store.?.db.?;
+        var row = try db.prepare("SELECT q.text, i.name, i.data FROM queue q " ++
+            "JOIN queue_image i USING (session,pos) WHERE q.session='s_draft' AND q.pos=-1 " ++
+            "ORDER BY i.k");
+        defer row.finalize();
+        try testing.expect(try row.step());
+        try testing.expectEqualStrings(expected ++ " ", row.column_text(0));
+        try testing.expectEqualStrings("blue.png", row.column_text(1));
+        try testing.expectEqualStrings(data, row.column_blob(2));
+        try testing.expect(try row.step());
+        try testing.expectEqualStrings("orange.jpeg", row.column_text(1));
+        try testing.expectEqualStrings(jpeg, row.column_blob(2));
+        try testing.expect(!try row.step());
+    }
+    var app = App.init(gpa);
+    defer app.deinit();
+    try p.restore(&app, f.root);
+    try app.switch_session("s_draft", .existing);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const input = try app.composer.images.payload(scratch.allocator(), app.composer.text());
+    try testing.expectEqualStrings(expected, input.text);
+    const attachments = input.images orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(2, attachments.len);
+    try testing.expectEqualStrings("image/png", attachments[0].mime_type);
+    try testing.expectEqualStrings(base64, attachments[0].base64);
+    try testing.expectEqualStrings("image/jpeg", attachments[1].mime_type);
+    try testing.expectEqualStrings("/9j/", attachments[1].base64);
+    try testing.expect(std.mem.startsWith(u8, app.composer.text(), literal));
+
+    app.composer.set_text("");
+    try p.save(io, gpa, &app, f.root);
+    var removed = try p.store.?.db.?.prepare(
+        "SELECT data FROM queue_image WHERE session='s_draft' AND pos=-1",
+    );
+    defer removed.finalize();
+    try testing.expect(!try removed.step());
+}
+
 test "GUI state Zig decision: interactive uses the server root, not SDL preferences" {
     var f = try Fixture.init();
     defer f.deinit();
