@@ -474,7 +474,7 @@ const FRUITS = [_][]const u8{
     "Orange",     "Papaya",  "Peach",     "Pear",       "Pineapple",   "Plum",
 };
 
-/// Button variants and sizes, badges, key caps, spinners and progress bars.
+/// Button variants and sizes, badges, key caps, and progress indicators.
 fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     for (std.enums.values(buttons.Variant)) |variant| {
         _ = try component.row_begin(ctx, @src(), .{
@@ -534,6 +534,21 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
         try progress.progress_bar(ctx, @src(), value, .{ .key = .{ .number = index } });
     }
     component.column_end(ctx);
+    try action_ring(ctx);
+}
+
+fn action_ring(ctx: *Context) Error!void {
+    progress.progress_ring_begin(ctx, @src(), 0.72, .{
+        .tag = "upload_ring",
+        .tone = .success,
+        .accessible_label = "Upload, 72% complete",
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.CanvasFull => return error.CommandsFull,
+        error.InvalidGeometry => unreachable,
+        else => |rest| return rest,
+    };
+    defer progress.progress_ring_end(ctx);
+    _ = try element.label(ctx, @src(), "72%", .{ .role = .bold, .wrap = .none });
 }
 /// Native rectangles and labels, geometry, a clipped group and a scaled group.
 fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
