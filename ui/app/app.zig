@@ -784,6 +784,13 @@ pub const App = struct {
         } else {
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 try timeline_view.Find.keys(&app.view, ctx, &app.focus);
+            try app.view.selection.input(
+                ctx,
+                &app.timeline,
+                app.view.last_list,
+                &app.view.cursor,
+                !finding and !app.panel_maxed and !app.skills.shown and app.focus == .timeline,
+            );
             if (app.skills.shown) {
                 if (app.skills.take_keys(
                     ctx,
