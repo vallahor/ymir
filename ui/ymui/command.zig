@@ -349,6 +349,13 @@ pub const Sweep = struct {
     }
 };
 
+/// The bounded paint list of one custom effect. A clipped label keeps its original box.
+pub const PaintBand = union(enum) {
+    fill: struct { box: Rect, ink: @FieldType(Command.Kind, "rectangle") },
+    label: struct { box: Rect, clip: Rect, ink: @FieldType(Command.Kind, "text") },
+};
+pub const PaintBands = [9]PaintBand;
+
 /// A second draw of the same shaped label, through nine narrow clips. This changes only
 /// its ink; line breaking, glyph positions, accessibility and hit testing stay unchanged.
 pub const Shimmer = struct {
@@ -357,69 +364,53 @@ pub const Shimmer = struct {
     base: Rgba,
     peak: Rgba,
 
-    pub fn draw(shine: Shimmer, target: anytype, frame: *const Frame, item: *const Command) @TypeOf(target.*).Error!void {
-        const left = item.box.x + shine.sweep.left(item.box.width);
+    pub fn bands(shine: Shimmer, box: Rect, out: *PaintBands) []const PaintBand {
+        const left = box.x + shine.sweep.left(box.width);
         const slices = [_]u8{ 22, 67, 100, 100, 100, 100, 100, 67, 22 };
+        comptime std.debug.assert(slices.len == out.len);
         const width = shine.sweep.width / slices.len;
+        var count: u8 = 0;
         for (slices, 0..) |percent, i| {
             const start = left + @as(f32, @floatFromInt(i)) * width;
-            const x = @max(item.box.x, start);
-            const end = @min(item.box.x + item.box.width, start + width);
+            const x = @max(box.x, start);
+            const end = @min(box.x + box.width, start + width);
             if (end <= x) continue;
-            const clip: Command = .{
-                .box = .{ .x = x, .y = item.box.y, .width = end - x, .height = item.box.height },
-                .kind = .{ .scissor_start = .{ .horizontal = true, .vertical = true } },
-            };
-            try target.scissor_start(frame, &clip, clip.kind.scissor_start);
-            const label: Command = .{ .box = item.box, .data = item.data, .kind = .{ .text = .{
-                .text = shine.text,
-                .color = themes.mix(shine.base, shine.peak, percent),
-            } } };
-            try target.text(frame, &label, label.kind.text);
-            const close: Command = .{ .box = clip.box, .kind = .scissor_end };
-            try target.scissor_end(frame, &close, {});
+            out[count] = .{ .label = .{
+                .box = box,
+                .clip = .{ .x = x, .y = box.y, .width = end - x, .height = box.height },
+                .ink = .{
+                    .text = shine.text,
+                    .color = themes.mix(shine.base, shine.peak, percent),
+                },
+            } };
+            count += 1;
         }
+        return out[0..count];
     }
 };
 
 test "ymui shimmer: nine clipped draws keep one label origin and a bright core" {
-    const Sink = struct {
-        count: u8 = 0,
-        next_x: f32 = 0,
-        clipped: bool = false,
-        pub const Error = error{ TestUnexpectedResult, TestExpectedEqual };
-        pub fn scissor_start(sink: *@This(), _: *const Frame, item: *const Command, _: anytype) Error!void {
-            try std.testing.expect(!sink.clipped);
-            sink.clipped = true;
-            try std.testing.expectEqual(sink.next_x, item.box.x);
-            try std.testing.expectEqual(8, item.box.width);
-            sink.next_x += item.box.width;
-        }
-        pub fn text(sink: *@This(), frame: *const Frame, item: *const Command, ink: anytype) Error!void {
-            try std.testing.expect(sink.clipped);
-            try std.testing.expectEqual(0, item.box.x);
-            try std.testing.expectEqualStrings("Working", frame.bytes(ink.text));
-            const red = [_]u8{ 22, 67, 100, 100, 100, 100, 100, 67, 22 };
-            try std.testing.expectEqual(red[sink.count], ink.color.r);
-            sink.count += 1;
-        }
-        pub fn scissor_end(sink: *@This(), _: *const Frame, _: *const Command, _: void) Error!void {
-            try std.testing.expect(sink.clipped);
-            sink.clipped = false;
-        }
-    };
     const shine: Shimmer = .{
         .sweep = .{ .width = 72, .phase = 0.5 },
         .base = .{ .a = 255 },
         .peak = .{ .r = 100, .a = 255 },
         .text = .{ .start = 0, .len = 7 },
     };
-    const item: Command = .{ .box = .{ .width = 72, .height = 20 }, .kind = .{ .custom = .{ .shimmer = shine } } };
-    const frame: Frame = .{ .commands = &.{item}, .metrics = .pixels(.{ .width = 72, .height = 20 }, 1), .data = &.{}, .text = "Working" };
-    var sink: Sink = .{};
-    try shine.draw(&sink, &frame, &item);
-    try std.testing.expectEqual(9, sink.count);
-    try std.testing.expect(!sink.clipped);
+    const box: Rect = .{ .width = 72, .height = 20 };
+    const red = [_]u8{ 22, 67, 100, 100, 100, 100, 100, 67, 22 };
+    var storage: PaintBands = undefined;
+    const bands = shine.bands(box, &storage);
+    try std.testing.expectEqual(red.len, bands.len);
+    for (bands, red, 0..) |band, r, i| switch (band) {
+        .fill => return error.UnexpectedFill,
+        .label => |label| {
+            try std.testing.expectEqual(box, label.box);
+            try std.testing.expectEqual(@as(f32, @floatFromInt(8 * i)), label.clip.x);
+            try std.testing.expectEqual(8, label.clip.width);
+            try std.testing.expectEqual(shine.text, label.ink.text);
+            try std.testing.expectEqual(r, label.ink.color.r);
+        },
+    };
 }
 
 pub const CaretShape = enum(u8) { bar, block, underline };
