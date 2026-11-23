@@ -21,7 +21,7 @@ const pool_module = @import("../loop/pool.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 /// Preparations at once; more wait for a free job.
 pub const PREP_MAX = 8;

@@ -14,7 +14,7 @@ const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const requests = @import("requests.zig");
-const scheduler_module = @import("scheduler.zig");
+const Scheduler = @import("scheduler.zig");
 const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
 const approval_module = @import("../policy/approval.zig");
@@ -79,7 +79,7 @@ fn value_schema(comptime T: type) []const u8 {
 /// Sends a request to the scheduler and returns its reply: in the host process directly,
 /// in a runner process through request rows (`requests.zig`).
 /// The failures of a request: its rows, its reply, or no reply in time.
-pub const RequestError = db_module.Error || scheduler_module.Scheduler.Error || ArgsError || error{NoReply};
+pub const RequestError = db_module.Error || Scheduler.Error || ArgsError || error{NoReply};
 /// The failures of a context seed: no caller context here, its folder, or its session.db.
 pub const SeedError = store.OpenError || paths.Error || std.Io.Dir.CreateDirPathError || error{ NoContext, BadRow, TooLarge };
 /// The failures of the JSON arguments of a call.
@@ -579,7 +579,7 @@ fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) (db_module.Er
     if (!run.state.terminal()) return null;
     var footer: std.Io.Writer.Allocating = .init(arena);
     try footer.writer.print("[consultant {s} · {d} in · {d} cache read · {d} cache write · {d} out · ", .{ run.model, @max(0, run.input - run.cache_read - run.cache_write), run.cache_read, run.cache_write, run.output });
-    try scheduler_module.cost_text(&footer.writer, run.cost);
+    try Scheduler.cost_text(&footer.writer, run.cost);
     try footer.writer.writeByte(']');
     const answer = std.mem.trim(u8, statement.column_text(1), " \t\r\n");
     if (run.state == .done and answer.len != 0) return .{ .text = try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ answer, footer.written() }) };

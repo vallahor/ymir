@@ -15,7 +15,7 @@ const limit_module = @import("limit.zig");
 const scheduler_module = @import("scheduler.zig");
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 /// Decides on the run's own input tokens; a start by its task.
 const CAP_SOURCE =

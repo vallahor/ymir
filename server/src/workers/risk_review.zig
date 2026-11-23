@@ -19,7 +19,7 @@ const prep_module = @import("prep.zig");
 const Token = @import("../loop/loop.zig").Token;
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 /// Changed lines (added and removed) over this: a large diff.
 pub const LINES_MAX: u32 = 400;

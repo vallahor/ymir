@@ -12,14 +12,14 @@ const run_module = @import("run.zig");
 const db_module = @import("db.zig");
 const planner = @import("planner.zig");
 const requests = @import("requests.zig");
-const scheduler_module = @import("scheduler.zig");
+const Scheduler = @import("scheduler.zig");
 const tools = @import("tools.zig");
 
 const Run = run_module.Run;
 
 /// The host-process control: a request goes straight to the scheduler.
 const DirectControl = struct {
-    scheduler: *scheduler_module.Scheduler,
+    scheduler: *Scheduler,
     /// What a running consultant answers when the caller waits.
     answer: []const u8 = "",
 
@@ -70,7 +70,7 @@ const Rig = struct {
     planner_db: db_module.Db,
     fake_clock: clock_module.FakeClock = .{ .wall = 1_000 },
     context: u8 = 0,
-    scheduler: scheduler_module.Scheduler = undefined,
+    scheduler: Scheduler = undefined,
     direct: DirectControl = undefined,
     coordinator: tools.Coordinator = undefined,
     coord: tools.CoordCatalog = undefined,

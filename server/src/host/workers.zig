@@ -31,7 +31,7 @@ const plugin_host = @import("../plugin/host.zig");
 const plugin_consent = @import("../plugin/consent.zig");
 const providers_descriptor = @import("../providers/descriptor.zig");
 
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 const Run = run_module.Run;
 
 /// Rings one bell event drains at most.

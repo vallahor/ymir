@@ -12,7 +12,7 @@ const db_module = @import("db.zig");
 const scheduler_module = @import("scheduler.zig");
 
 const Run = run_module.Run;
-const Scheduler = scheduler_module.Scheduler;
+const Scheduler = scheduler_module;
 
 const Samples = struct {
     values: [ROUNDS]u64 = undefined,

@@ -1359,7 +1359,7 @@ fn own_pid() i64 {
 
 const testing = std.testing;
 const codemode = @import("../codemode/codemode.zig");
-const scheduler_module = @import("../workers/scheduler.zig");
+const Scheduler = @import("../workers/scheduler.zig");
 
 const Empty = struct {
     fn list(_: *anyopaque) []const catalog_module.Tool {
@@ -1378,7 +1378,7 @@ const Empty = struct {
 const TestHost = struct {
     db: db_module.Db,
     bell: bell_module.Bell,
-    scheduler: scheduler_module.Scheduler = undefined,
+    scheduler: Scheduler = undefined,
     context: u8 = 0,
     stop: std.atomic.Value(bool) = .init(false),
     /// Non-empty: each running consultant ends its turn with this answer.
