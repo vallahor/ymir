@@ -13,6 +13,7 @@ const lib = @import("../lua/lib.zig");
 const meta = @import("../lua/meta.zig");
 const json = @import("../lua/json.zig");
 const catalog_module = @import("catalog.zig");
+const help = @import("help.zig");
 const file_helpers = @import("file_helpers.zig");
 const check_items = @import("check_items.zig");
 const tool_fields = @import("tool_fields.zig");
@@ -2786,9 +2787,6 @@ fn where_body(c: Call, w: *std.ArrayList(u8), group: WhereDef) LuaFailure!void {
     );
 }
 
-/// The tool or helper a name means.
-const Named = union(enum) { tool: catalog_module.Tool, helper: Helper, none };
-
 /// NAME of tools.NAME or async.NAME, else the name itself.
 fn tool_part(name: []const u8) []const u8 {
     if (std.mem.startsWith(u8, name, "tools.") or std.mem.startsWith(
@@ -2799,22 +2797,12 @@ fn tool_part(name: []const u8) []const u8 {
     return name;
 }
 
-/// Bare names prefer helpers. tools.NAME follows the tools table; async.NAME names a tool.
-fn lookup(c: Call, name: []const u8) Named {
-    const tool_name = tool_part(name);
-    if (tool_name.len == name.len) {
-        if (helper_of(name)) |helper| return .{ .helper = helper };
+/// The catalog entry for a bare discovery name, including tools that are not nested.
+fn discovery_tool(c: Call, name: []const u8) ?catalog_module.Tool {
+    for (c.context.catalog) |tool| {
+        if (std.mem.eql(u8, tool.name, name)) return tool;
     }
-    // The plain tools.wait entry is always the helper, even with a wait tool in the catalog.
-    const alias = if (std.mem.startsWith(u8, name, "tools.")) helper_of(tool_name) else null;
-    if (alias == .wait) return .{ .helper = .wait };
-    for (c.context.catalog) |t| {
-        if (std.mem.eql(u8, t.name, tool_name)) return .{ .tool = t };
-    }
-    if (alias) |helper| {
-        if (helper != .parallel) return .{ .helper = helper };
-    }
-    return .none;
+    return null;
 }
 
 /// The error of a name that is no tool or helper; a name with "model" in it also says where the
@@ -2843,17 +2831,23 @@ pub const SchemaFields = struct {
 };
 
 pub fn schema_fields(arena: Allocator, schema_json: []const u8) Allocator.Error!?SchemaFields {
-    const parsed = std.json.parseFromSliceLeaky(
+    return schema_fields_of(arena, try parse_schema(arena, schema_json));
+}
+
+fn parse_schema(arena: Allocator, schema_json: []const u8) Allocator.Error!Schema {
+    return std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
         schema_json,
         .{},
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => return .null,
     };
-    if (parsed != .object) return null;
-    const properties = parsed.object.get("properties") orelse return null;
+}
+
+fn schema_fields_of(arena: Allocator, parsed: Schema) Allocator.Error!?SchemaFields {
+    const properties = schema_get(parsed, "properties");
     if (properties != .object) return null;
     const names = try arena.dupe([]const u8, properties.object.keys());
     std.mem.sort([]const u8, names, {}, text_less);
@@ -2872,166 +2866,326 @@ fn text_less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// The call form of a tool schema: {path:string, offset?:integer, ...}.
-fn schema_text(arena: Allocator, schema_json: []const u8) Allocator.Error![]const u8 {
-    const fields = try schema_fields(arena, schema_json) orelse return "{...}";
-    var out: std.ArrayList(u8) = .empty;
-    try out.append(arena, '{');
-    for (fields.names, 0..) |name, i| {
-        if (i > 0) try out.appendSlice(arena, ", ");
-        const needed = for (fields.required) |r| {
-            if (std.mem.eql(u8, r, name)) break true;
-        } else false;
-        const property = fields.properties.get(name).?;
-        const kind = if (property == .object) property.object.get("type") else null;
-        const type_text = if (kind != null and kind.? == .string) kind.?.string else "any";
-        try out.print(arena, "{s}{s}{s}", .{ name, if (needed) ":" else "?:", type_text });
-    }
-    try out.append(arena, '}');
-    return out.items;
+const Schema = std.json.Value;
+const Report = std.ArrayList(u8);
+
+fn schema_get(schema: Schema, key: []const u8) Schema {
+    return if (schema == .object) schema.object.get(key) orelse .null else .null;
 }
 
-/// signature(name): the call form of a tool or helper.
+/// Render the catalog's JSON Schema subset, with descriptions only on top-level fields.
+fn schema_type(arena: Allocator, schema: Schema, depth: u8, report: *Report) Allocator.Error!void {
+    // Deeper types are shown as unknown. At six levels the recursive walk has bounded stack use.
+    const depth_max = 5;
+    if (schema != .object or depth > depth_max) return report.appendSlice(arena, "unknown");
+    const any_of = schema_get(schema, "anyOf");
+    const variants = if (any_of == .null) schema_get(schema, "oneOf") else any_of;
+    const choices = schema_get(schema, "enum");
+    if (variants == .array) {
+        for (variants.array.items, 0..) |item, index| {
+            if (index > 0) try report.appendSlice(arena, " | ");
+            try schema_type(arena, item, depth + 1, report);
+        }
+        return;
+    }
+    if (choices == .array) {
+        for (choices.array.items, 0..) |item, index| {
+            if (index > 0) try report.appendSlice(arena, " | ");
+            try report.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, item, .{}));
+        }
+        return;
+    }
+    const kind = schema_get(schema, "type");
+    if (kind != .string) return report.appendSlice(arena, "unknown");
+    const compound = std.StaticStringMap(enum { array, object }).initComptime(.{
+        .{ "array", .array }, .{ "object", .object },
+    }).get(kind.string) orelse return report.appendSlice(arena, kind.string);
+    switch (compound) {
+        .array => {
+            try report.append(arena, '(');
+            try schema_type(arena, schema_get(schema, "items"), depth + 1, report);
+            try report.appendSlice(arena, ")[]");
+        },
+        .object => {
+            try report.append(arena, '{');
+            if (try schema_fields_of(arena, schema)) |fields| {
+                for (fields.names, 0..) |name, index| {
+                    if (index > 0) try report.appendSlice(arena, ", ");
+                    const property = fields.properties.get(name).?;
+                    const mark = if (contains_text(fields.required, name)) ":" else "?:";
+                    try report.print(arena, "{s}{s}", .{ name, mark });
+                    try schema_type(arena, property, depth + 1, report);
+                    if (depth == 0) {
+                        const description = schema_get(property, "description");
+                        if (description == .string) try report.print(arena, " ({s})", .{description.string});
+                    }
+                }
+            }
+            try report.append(arena, '}');
+        },
+    }
+}
+
+const VERB_TOOLS = std.StaticStringMap(void).initComptime(.{
+    .{"plan"}, .{"msg"}, .{"worker"}, .{"wait"},
+});
+const SIGNATURE_ALIAS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "re.find", "re" },        .{ "re.match", "re" }, .{ "re.gmatch", "re" }, .{ "re.gsub", "re" },
+    .{ "string.format", "fmt" },
+});
+
+/// signature(name): the call form and a pointer to contract() when it has discovery data.
 fn lua_signature(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const v = lib.arg(args, 0);
     if (v.kind != .string) return unknown_tool(ev, try text_of(ev, try meta.tostring_value(ev, v)));
     const name = try text_of(ev, v);
-    if (helper_of(tool_part(name)) == .parallel) {
-        return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, PARALLEL_HELP));
+    const bare = tool_part(name);
+    const native = bare.len < name.len;
+    const lookup_name = SIGNATURE_ALIAS.get(bare) orelse bare;
+    const signature = if (native and VERB_TOOLS.has(lookup_name)) null else help.SIGNATURES.get(lookup_name);
+    var report: Report = .empty;
+    if (signature) |text| {
+        try report.appendSlice(ev.arena, text);
+    } else if (discovery_tool(c, lookup_name)) |tool| {
+        try tool_signature(ev.arena, tool, &report);
+    } else return unknown_tool(ev, lookup_name);
+
+    const helper_args = help.ARGUMENTS.has(bare) or help.ARGS_OF.has(bare);
+    const returns = help.RETURNS.has(bare);
+    if (if (native) returns and !helper_args else returns or helper_args) {
+        const label = if (native) try ev.arena.print("tools.{s}", .{bare}) else bare;
+        try report.print(ev.arena, help.DATA_POINTER, .{label});
     }
-    if (RE_NAMES.has(name)) return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, RE_SIGNATURE));
-    // string.format and fmt name the same formatter in library help.
-    const named = if (std.mem.eql(u8, name, "string.format"))
-        Named{ .helper = .fmt }
-    else
-        lookup(c, name);
-    if (named == .none) return unknown_tool(ev, tool_part(name));
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, try signature_text(ev.arena, named)));
+    if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(ev.arena, help.SCOUT_RECIPES);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report.items));
 }
 
-/// The names signature() takes for the re library: its call forms and the regex syntax, with
-/// the lookaround rewrite a bad regex names.
-const RE_NAMES = std.StaticStringMap(void).initComptime(.{
-    .{"re"}, .{"re.find"}, .{"re.match"}, .{"re.gmatch"}, .{"re.gsub"},
-});
-const RE_SIGNATURE = "re.find(s, re, init?, flags?) -> start, end, captures... | nil; " ++
-    "re.match -> captures | nil; re.gmatch(s, re, flags?) -> iterator; " ++
-    "re.gsub(s, re, repl, n?, flags?) -> string, count (repl: string with %0-%9, table or " ++
-    "function). Regex: \\d \\w \\s \\b . [a-z] (...) (?:...) * + ? {n,m} *? | ^ $; " ++
-    "no backreferences or lookaround; " ++ regex_call.LOOKAROUND_HELP ++ "; at most 9 groups. " ++
-    "flags: i (ignore case), m (^ and $ at line bounds), x (ignore spaces). Linear time. " ++
-    "string.find/match/gmatch/gsub: Lua patterns.";
-
-/// The signature of a tool or helper: its call form, or why a script cannot call the tool.
-fn signature_text(arena: Allocator, named: Named) Allocator.Error![]const u8 {
-    return switch (named) {
-        .tool => |t| if (t.nested_refusal) |why|
-            try arena.print("{s}: {s}", .{ t.name, why })
-        else
-            try arena.print(
-                "tools.{s}{s}{s}{s}",
-                .{
-                    t.name,
-                    try schema_text(arena, t.schema_json),
-                    if (t.description.len > 0) ": " else "",
-                    t.description,
-                },
-            ),
-        .helper => |h| blk: {
-            if (h == .workers) break :blk WORKERS_HELP;
-            const spec = SPECS.get(h);
-            break :blk try arena.print("{s} -> {s}", .{ spec.usage, spec.returns });
-        },
-        .none => unreachable,
-    };
+fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) Allocator.Error!void {
+    if (tool.nested_refusal) |reason| return report.print(arena, "{s}: {s}", .{ tool.name, reason });
+    try report.print(arena, "tools.{s}(args:", .{tool.name});
+    try schema_type(arena, try parse_schema(arena, tool.schema_json), 0, report);
+    try report.appendSlice(arena, ", options?:{structured?:boolean}) -> string (default) | ");
+    if (help.STRUCTURED.get(tool.name)) |structured| {
+        try report.appendSlice(arena, structured);
+    } else {
+        try report.appendSlice(arena, "{text:string, metadata?:{outcome?:string, count?:integer, " ++
+            "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, plan?:integer}");
+        if (std.mem.eql(u8, tool.name, "lsp")) try report.appendSlice(arena, ", navigation?:{items:{path:string, line:integer, column?:integer, " ++
+            "name?:string, stale?:boolean}[], truncated:boolean}");
+        try report.append(arena, '}');
+    }
+    try report.appendSlice(arena, " (structured=true); errors raise.");
+    if (tool.strict or std.mem.eql(u8, tool.name, "scout")) {
+        try report.print(arena, "\n{s}", .{tool.description});
+    }
+    if (std.mem.eql(u8, tool.name, "plan")) try report.appendSlice(arena, help.PLAN_ACTIONS);
 }
 
 fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
     const list = try new_list(ev);
-    for (texts, 1..) |text, i| try set_at(
-        ev,
-        list,
-        @intCast(i),
-        try value.str_copy(&ev.o, ev.arena, text),
-    );
+    for (texts, 1..) |text, i| try set_at(ev, list, @intCast(i), try value.str_copy(&ev.o, ev.arena, text));
     return value.table_value(list);
 }
 
-/// contract(name): the fields and texts of a tool or helper as a table; its text is the signature.
+/// contract(name): the argument variants and return modes, as both data and text.
 fn lua_contract(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const v = lib.arg(args, 0);
     if (v.kind != .string) return c.failf("{s}(\"read\"): give a tool or helper name", .{c.name()});
-    const name = try text_of(ev, v);
+    const full_name = try text_of(ev, v);
+    const name = tool_part(full_name);
+    const native = name.len < full_name.len;
+    const args_of = help.ARGS_OF.get(name);
+    const want = if (native) name else args_of orelse name;
+    const tool = if (discovery_tool(c, want)) |entry|
+        (if (entry.nested_refusal == null) entry else null)
+    else
+        null;
+    const helper_args = if (native) null else help.ARGUMENTS.get(name);
+    const is_helper = !native and (helper_args != null or args_of != null or tool == null);
+    if (native and tool == null) return eval.throw(ev, try ev.arena.print(
+        "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools",
+        .{name},
+    ));
+    if (is_helper and helper_args == null and args_of == null and !help.SIGNATURES.has(name)) {
+        if (!value.truthy(get(ev, ev.globals, name))) return eval.throw(ev, try ev.arena.print(
+            "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, signature(NAME) the helpers",
+            .{name},
+        ));
+    }
+
     const out = try new_table(ev);
-    const named = lookup(c, name);
-    if (helper_of(name) == .parallel) return unknown_contract(ev, out, name);
-    const callable = switch (named) {
-        .tool => |t| t.nested_refusal == null,
-        .helper => true,
-        .none => false,
-    };
-    if (!callable) {
-        // json is a library, not a callable tool with a schema.
-        if (std.mem.eql(u8, name, "json")) return unknown_contract(ev, out, name);
-        const tool_name = tool_part(name);
-        if (tool_name.len < name.len) return eval.throw(
-            ev,
-            try ev.arena.print(
-                "contract: unknown tool tools.{s}; ALL_TOOLS lists the tools",
-                .{tool_name},
-            ),
-        );
-        return eval.throw(
-            ev,
-            try ev.arena.print(
-                "contract: unknown tool or helper {s}; ALL_TOOLS lists the tools, " ++
-                    "signature(NAME) the helpers",
-                .{name},
-            ),
-        );
+    const data = try new_table(ev);
+    var report: Report = .empty;
+    if (helper_args) |arguments| {
+        try helper_arguments(ev, data, name, arguments, &report);
+    } else {
+        const has_schema = if (tool) |t| try tool_arguments(ev, data, name, t, !native and args_of != null, &report) else false;
+        if (!has_schema) {
+            try put(ev, data, "unknown", bool_value(true));
+            try report.print(ev.arena, "{s} args: unknown (signature(\"{s}\") describes them)\n", .{ name, name });
+        }
     }
-    switch (named) {
-        .none => unreachable,
-        .tool => |t| {
-            const fields = try schema_fields(ev.arena, t.schema_json);
-            try put_text(ev, out, "name", try ev.arena.print("tools.{s}", .{t.name}));
-            try put_text(ev, out, "kind", "tool");
-            try put(ev, out, "fields", try text_list(ev, if (fields) |x| x.names else &.{}));
-            try put(ev, out, "required", try text_list(ev, if (fields) |x| x.required else &.{}));
-            try put_text(ev, out, "description", t.description);
-        },
-        .helper => |h| {
-            const spec = SPECS.get(h);
-            try put_text(ev, out, "name", @tagName(h));
-            try put_text(ev, out, "kind", "helper");
-            try put(ev, out, "fields", try text_list(ev, spec.fields orelse &.{}));
-            try put(ev, out, "positional", bool_value(spec.fields == null));
-            try put_text(ev, out, "usage", spec.usage);
-            try put_text(ev, out, "returns", spec.returns);
-        },
-    }
-    try put_text(ev, out, "text", try signature_text(ev.arena, named));
+    const own_returns = if (native and (args_of != null or help.ARGUMENTS.has(name))) null else help.RETURNS.get(name);
+    const returns_json = own_returns orelse if (is_helper) help.UNKNOWN_RETURNS_JSON else help.TOOL_RETURNS_JSON;
+    const returns = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, returns_json));
+    try contract_returns(ev, name, returns.u.t, &report);
+    try put_text(ev, out, "name", name);
+    try put_text(ev, out, "kind", if (is_helper) "helper" else "tool");
+    try put(ev, out, "args", value.table_value(data));
+    try put(ev, out, "returns", returns);
+    try put_text(ev, out, "text", report.items);
     return lib.ret1(ev, text_result(ev, out));
 }
 
-/// A known name with no argument or return schema.
-fn unknown_contract(ev: *Eval, out: TableId, name: []const u8) LuaFailure![]const Value {
-    const unknown = try new_table(ev);
-    try put(ev, unknown, "unknown", bool_value(true));
-    const returns = try new_list(ev);
-    try set_at(ev, returns, 1, value.table_value(unknown));
-    try put_text(ev, out, "name", name);
-    try put_text(ev, out, "kind", "helper");
-    try put(ev, out, "args", value.table_value(unknown));
-    try put(ev, out, "returns", value.table_value(returns));
-    try put_text(ev, out, "text", try ev.arena.print(
-        "{s} args: unknown (signature(\"{s}\") describes them)\n" ++
-            "{s} returns: unknown (signature(\"{s}\") describes it)",
-        .{ name, name, name, name },
-    ));
-    return lib.ret1(ev, text_result(ev, out));
+/// Build the structured helper variants and their display in declaration order.
+fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.Arguments, report: *Report) LuaFailure!void {
+    const source = "helper check";
+    try put_text(ev, data, "source", source);
+    try put(ev, data, "lenient", bool_value(arguments.lenient));
+    const variants = try new_list(ev);
+    for (arguments.variants, 1..) |variant, index| {
+        const row = try new_table(ev);
+        try put(ev, row, "fields", try text_list(ev, variant.fields));
+        const required = if (variant.required) |fields| try text_list(ev, fields) else value.table_value(ev.json_null);
+        try put(ev, row, "required", required);
+        try set_at(ev, variants, @intCast(index), value.table_value(row));
+        try report.print(ev.arena, "{s} args", .{name});
+        if (arguments.variants.len > 1) try report.print(ev.arena, " {d}", .{index});
+        try report.print(ev.arena, " ({s}{s}{s}): {{", .{
+            source,
+            if (variant.required == null) "; required: unknown" else "",
+            if (arguments.lenient) "; unknown fields dropped with a note" else "",
+        });
+        for (variant.fields, 0..) |field, field_index| {
+            if (field_index > 0) try report.appendSlice(ev.arena, ", ");
+            try report.appendSlice(ev.arena, field);
+            if (variant.required) |fields| {
+                if (!contains_text(fields, field)) try report.append(ev.arena, '?');
+            }
+        }
+        try report.appendSlice(ev.arena, "}\n");
+    }
+    try put(ev, data, "variants", value.table_value(variants));
+}
+
+fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_module.Tool, args_of: bool, report: *Report) LuaFailure!bool {
+    const schema = try parse_schema(ev.arena, tool.schema_json);
+    const fields = try schema_fields_of(ev.arena, schema) orelse return false;
+    const source = if (std.mem.eql(u8, name, "scout")) "scout discovery schema" else if (args_of)
+        try ev.arena.print("tools.{s} schema", .{tool.name})
+    else
+        "native schema";
+    const types = try new_table(ev);
+    const variant = try new_table(ev);
+    const variants = try new_list(ev);
+    const provided = schema_get(schema, "required");
+    try put(ev, variant, "fields", if (fields.names.len > 0) try text_list(ev, fields.names) else value.table_value(try new_table(ev)));
+    try put(ev, variant, "required", if (provided == .array) try text_list(ev, fields.required) else value.table_value(try new_table(ev)));
+    try set_at(ev, variants, 1, value.table_value(variant));
+    try report.print(ev.arena, "{s} args ({s}): {{", .{ name, source });
+    for (fields.names, 0..) |field, index| {
+        if (index > 0) try report.appendSlice(ev.arena, ", ");
+        const mark = if (contains_text(fields.required, field)) ":" else "?:";
+        try report.print(ev.arena, "{s}{s}", .{ field, mark });
+        const type_start = report.items.len;
+        try schema_type(ev.arena, fields.properties.get(field).?, 1, report);
+        try put_text(ev, types, field, report.items[type_start..]);
+    }
+    try report.appendSlice(ev.arena, "}\n");
+    try put_text(ev, data, "source", source);
+    try put(ev, data, "strict", bool_value(tool.strict));
+    try put(ev, data, "types", value.table_value(types));
+    try put(ev, data, "variants", value.table_value(variants));
+    return true;
+}
+
+// Return data is constant JSON. These readers do not change the Lua byte store.
+fn data_text(ev: *Eval, table: TableId, key: []const u8) []const u8 {
+    const v = get(ev, table, key);
+    return if (v.kind == .string) value.as_str(&ev.o, v) else "";
+}
+
+fn return_fields(ev: *Eval, report: *Report, description: TableId) Allocator.Error!void {
+    try report.append(ev.arena, '{');
+    var first = true;
+    for ([_][]const u8{ "required", "optional" }, [_][]const u8{ "", "?" }) |key, mark| {
+        const list = get(ev, description, key);
+        if (list.kind != .table) continue;
+        const count: usize = @intCast(value.raw_len(&ev.o, list.u.t));
+        for (0..count) |index| {
+            if (!first) try report.appendSlice(ev.arena, ", ");
+            first = false;
+            const field = at(ev, list.u.t, @intCast(index + 1));
+            try report.print(ev.arena, "{s}{s}", .{ value.as_str(&ev.o, field), mark });
+        }
+    }
+    try report.append(ev.arena, '}');
+}
+
+fn return_item(ev: *Eval, report: *Report, description: TableId) Allocator.Error!void {
+    const item = get(ev, description, "item");
+    if (item.kind == .table) {
+        try report.appendSlice(ev.arena, " item ");
+        try return_fields(ev, report, item.u.t);
+    }
+}
+
+const RETURN_SHAPES = std.StaticStringMap(enum { string, map, values }).initComptime(.{
+    .{ "string", .string }, .{ "map", .map }, .{ "values", .values },
+});
+
+fn contract_returns(ev: *Eval, name: []const u8, modes: TableId, report: *Report) Allocator.Error!void {
+    const count: usize = @intCast(value.raw_len(&ev.o, modes));
+    for (0..count) |index| {
+        if (index > 0) try report.append(ev.arena, '\n');
+        const description = at(ev, modes, @intCast(index + 1)).u.t;
+        const mode = data_text(ev, description, "mode");
+        const unknown = value.truthy(get(ev, description, "unknown"));
+        if (unknown and mode.len == 0) {
+            try report.print(ev.arena, "{s} returns: unknown (signature(\"{s}\") describes it)", .{ name, name });
+            continue;
+        }
+        try report.print(ev.arena, "{s} returns {s} ({s}): ", .{ name, mode, data_text(ev, description, "when") });
+        if (unknown) {
+            try report.appendSlice(ev.arena, "table, fields unknown");
+            continue;
+        }
+        switch (RETURN_SHAPES.get(data_text(ev, description, "shape")) orelse {
+            try return_fields(ev, report, description);
+            try return_item(ev, report, description);
+            continue;
+        }) {
+            .string => try report.appendSlice(ev.arena, "string"),
+            .map => {
+                try report.appendSlice(ev.arena, "{[id]=");
+                try return_fields(ev, report, description);
+                try report.append(ev.arena, '}');
+                try return_item(ev, report, description);
+            },
+            .values => try return_values(ev, report, get(ev, description, "values").u.t),
+        }
+    }
+    for (0..count) |index| {
+        const description = at(ev, modes, @intCast(index + 1)).u.t;
+        const note = get(ev, description, "note");
+        if (note.kind == .string) try report.print(ev.arena, "\n{s}", .{value.as_str(&ev.o, note)});
+    }
+}
+
+fn return_values(ev: *Eval, report: *Report, values: TableId) Allocator.Error!void {
+    const count: usize = @intCast(value.raw_len(&ev.o, values));
+    for (0..count) |index| {
+        if (index > 0) try report.appendSlice(ev.arena, ", ");
+        const result = at(ev, values, @intCast(index + 1)).u.t;
+        try report.print(ev.arena, "{s}:{s}", .{ data_text(ev, result, "name"), data_text(ev, result, "type") });
+        if (value.truthy(get(ev, result, "required"))) {
+            try report.append(ev.arena, ' ');
+            try return_fields(ev, report, result);
+        }
+        try return_item(ev, report, result);
+    }
 }
 
 // ---- processes and checks

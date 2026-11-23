@@ -310,7 +310,10 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         // A tool the script may not call: its signature says why.
         .{ .source = "return signature('tools.plan')", .text = "plan: plan is a direct call only" },
         // Case 56: read is listed here. A miss still has no position or excerpt.
-        .{ .source = "return signature('read')", .text = "tools.read{...}" },
+        .{
+            .source = "return signature('read'):match('^[^|]+')",
+            .text = "tools.read(args:unknown, options?:{structured?:boolean}) -> string (default) ",
+        },
         .{
             .source = "signature('nope')",
             .text = "[script error]\nunknown tool: nope; ALL_TOOLS lists available tool names " ++
@@ -511,11 +514,13 @@ test "codemode: discovery follows the helper binding in the tools table" {
     try testing.expectEqualStrings("true", r.result.text);
     try r.go("return signature('tools.check')", r.opts());
     try testing.expectEqualStrings(
-        "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items",
+        "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.",
         r.result.text,
     );
-    try r.go("return contract('tools.check').name..' '..contract('tools.wait').name", r.opts());
-    try testing.expectEqualStrings("check wait", r.result.text);
+    try r.go("return select(2, pcall(contract, 'tools.check'))", r.opts());
+    try testing.expectEqualStrings("contract: unknown tool tools.check; ALL_TOOLS lists the tools", r.result.text);
+    try r.go("return contract('tools.wait').name..' '..contract('tools.wait').kind", r.opts());
+    try testing.expectEqualStrings("wait tool", r.result.text);
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
