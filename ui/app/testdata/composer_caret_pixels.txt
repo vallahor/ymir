@@ -2,15 +2,21 @@ scale 1 empty
 caret 12,10 1x16
 paperclip 10,66 16x16
 scale 1 image
-caret 12,26 1x16
+caret 12,34.25 1x16
 paperclip 10,66 16x16
-chip 12,11 182x14 accent alpha=40 radius=5
-filename 60,10 96x16 accent pasted-1.png
+chip 12,11 182x19.5 accent alpha=40 radius=5
+label 60,12.75 96x16 accent pasted-1.png
+scale 1 sent
+chip 12,9 78x19.5 accent alpha=40 radius=5
+label 34,10.75 56x16 strong Image 1
 scale 2 empty
 caret 12,10 1x16
 paperclip 10,66 16x16
 scale 2 image
-caret 12,26 1x16
+caret 12,34.25 1x16
 paperclip 10,66 16x16
-chip 12,11 182x14 accent alpha=40 radius=5
-filename 60,10 96x16 accent pasted-1.png
+chip 12,11 182x19.5 accent alpha=40 radius=5
+label 60,12.75 96x16 accent pasted-1.png
+scale 2 sent
+chip 12,9 78x19.5 accent alpha=40 radius=5
+label 34,10.75 56x16 strong Image 1
