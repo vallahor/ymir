@@ -273,6 +273,7 @@ fn copy(arena: Allocator, descriptor: Descriptor) Allocator.Error!Descriptor {
             out.base = try arena.dupe(u8, provider.base);
             out.key_env = try arena.dupe(u8, provider.key_env);
             if (provider.usage_origin) |origin| out.usage_origin = try arena.dupe(u8, origin);
+            if (provider.models_origin) |origin| out.models_origin = try arena.dupe(u8, origin);
             out.description = try arena.dupe(u8, provider.description);
             const models = try arena.alloc(descriptor_module.Model, provider.models.len);
             for (provider.models, models) |model, *slot| slot.* = .{
@@ -332,6 +333,25 @@ test "plugin registry: a valid batch publishes" {
     try testing.expect(
         try publish_test(&registry, &.{.{ .plugin = "a", .descriptors = &.{ TOOL, WIRE } }}),
     );
+}
+
+test "plugin registry: the published catalog origin does not borrow registration memory" {
+    var registry: Registry = .init(testing.allocator, &.{});
+    defer registry.deinit();
+    const origin = "https://catalog.example.invalid";
+    var source = (origin ++ "/v1/messages").*;
+    const provider: Descriptor = .{ .provider = .{
+        .id = "test-catalog",
+        .wire = .anthropic,
+        .base = &source,
+        .models_origin = source[0..origin.len],
+    } };
+    try testing.expect(try publish_test(
+        &registry,
+        &.{.{ .plugin = "a", .descriptors = &.{provider} }},
+    ));
+    @memset(&source, 0);
+    try testing.expectEqualStrings(origin, registry.entries[0].descriptor.provider.models_origin.?);
 }
 
 test "plugin registry: two plugins cannot win the same provider id" {

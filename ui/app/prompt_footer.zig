@@ -135,7 +135,7 @@ pub fn draw(
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         const model = if (name.len == 0)
-            ""
+            "Select model ▾"
         else if (level) |value|
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
@@ -144,11 +144,9 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
-        if (model.len > 0) {
-            if (pixels) try gap(ctx, .attach_model, scale);
-            const chosen = try control(ctx, .model, .none, model, widths.model, true, "");
-            if (chosen != null) action = .model;
-        }
+        if (pixels) try gap(ctx, .attach_model, scale);
+        const picked_model = try control(ctx, .model, .none, model, widths.model, true, "");
+        if (picked_model != null) action = .model;
         if (pixels and (recalled or submission == .queue)) {
             // The hint can shrink to nothing. It must not push either chip or the send target.
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });

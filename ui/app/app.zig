@@ -1588,7 +1588,7 @@ pub const App = struct {
             .none => {},
             .model, .access => if (app.current() != null) {
                 app.palette.open_footer(if (typed.action == .model) .model else .access);
-                if (!app.palette.loaded) app.ask(.palette_load);
+                if (typed.action == .model or !app.palette.loaded) app.ask(.palette_load);
                 ctx.refresh(@src());
             },
             .pick_files => app.composer.pick_files = true,

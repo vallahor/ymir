@@ -2631,6 +2631,8 @@ const Models = struct {
         return models.select(if (models.worker_model.len > 0) models.worker_model else model);
     }
 
+    const CATALOG_READS_MAX: u8 = 2;
+
     fn vt_models(
         context: *anyopaque,
         arena: std.mem.Allocator,
@@ -2643,7 +2645,8 @@ const Models = struct {
             if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
             try list.append(arena, row);
         }
-        var budget: u8 = 1;
+        // Both subscription catalogs can be cold on the first call. Each read is timed.
+        var budget = CATALOG_READS_MAX;
         for (host.registry.entries, 0..) |entry, index| {
             if (entry.descriptor != .provider) continue;
             const provider = entry.descriptor.provider;
