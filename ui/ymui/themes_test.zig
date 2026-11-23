@@ -162,8 +162,10 @@ test "themes: an id parses from its name in the setting; another name is no id" 
     try testing.expectEqual(null, themes.parse("no_such_theme"));
 }
 
-test "themes: the window default is Catppuccin Mocha with its palette values" {
-    const mocha = command.Theme.default;
+test "themes: the window default is Targino; Catppuccin Mocha keeps its palette values" {
+    try testing.expectEqual(themes.ThemeId.targino, themes.default_of(.window));
+    try testing.expectEqualDeep(themes.theme(.targino), command.Theme.default);
+    const mocha = themes.theme(.catppuccin_mocha);
     try testing.expectEqual(try parse_hex("#1e1e2e"), mocha.rgba(.background)); // base
     try testing.expectEqual(try parse_hex("#cdd6f4"), mocha.rgba(.text)); // text
     try testing.expectEqual(try parse_hex("#a6adc8"), mocha.rgba(.muted)); // subtext0
@@ -198,8 +200,7 @@ test "themes: Tokyo Night and Gruvbox keep the values of their sources" {
 }
 
 test "themes: the window renderer separates ink, edges and fills on Mocha" {
-    try testing.expectEqual(themes.ThemeId.catppuccin_mocha, themes.default_of(.window));
-    const theme = &command.Theme.default;
+    const theme = &themes.theme(.catppuccin_mocha);
     const rows = [_]struct { ColorToken, []const u8 }{
         .{ .input, "#151520" },          .{ .bubble, "#232331" },
         .{ .border, "#282938" },         .{ .border_focus, "#424455" },

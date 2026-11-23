@@ -309,6 +309,9 @@ test "composer record: the focused line anchors the caret at both densities" {
         var screen: Screen = .{};
         try screen.init(pixels.with_density(density));
         defer screen.deinit();
+        // The field colors below are the Catppuccin Mocha ones.
+        screen.app.take_setting(.{ .key = "theme", .value = .{ .string = "catppuccin_mocha" } });
+        try screen.settle();
         const ctx = screen.ctx;
         const card = try bounds(ctx, .prompt_card);
         const left = card.x + 6 + 6 / density;
