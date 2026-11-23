@@ -679,6 +679,23 @@ test "codemode: a read helper accepts always=true after an outcome stop" {
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
+test "codemode: cleanup after an uncaught error keeps the first error" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\error("first failure")
+        \\tools.write{path="skip"}
+        \\do local opts = {always=true}; error("cleanup failure") end
+        \\tools.write{path="restore", always=true}
+    , r.opts());
+    errdefer std.debug.print("codemode output:\n{s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, ":1: first failure") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "[always] line 3 failed:") != null);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"path\":\"restore\"}", r.fake.calls.items[0]);
+}
+
 test "codemode: an explicit expect=ok failure stops even when read" {
     var r: Run = .init();
     defer r.deinit();

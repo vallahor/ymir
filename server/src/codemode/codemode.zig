@@ -400,6 +400,8 @@ const Runner = struct {
     gate_err: []const u8 = "",
     /// The line of the always=true statement that runs after the stop.
     always_line: u32 = 0,
+    /// The first cleanup error can also be the engine's final error; show it once.
+    cleanup_error: []const u8 = "",
 };
 
 /// The navigation lines one run shows.
@@ -1162,6 +1164,7 @@ fn runner_of(ev: *Eval) *Runner {
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
+    if (runner.options.outcome.contains(.expect)) ev.on_stmt_error = recover_cleanup;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     for (runner.tools, 0..) |tool, index| {
@@ -1423,11 +1426,6 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         // After an outcome stop only the statements that hold always=true run.
         const stmts = runner.statements;
         if (k >= stmts.len or !stmts[k].always) {
-            // A later batch can still contain cleanup; keep accepting the source.
-            if (!runner.streamed and !always_after(stmts, k)) {
-                ev.unsupported = true;
-                return eval.throw(ev, runner.gate_err);
-            }
             ev.skip_stmt = true;
             return;
         }
@@ -1438,6 +1436,31 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         runner.arena,
         ev.stmt_index,
     );
+}
+
+/// Keep the first error and admit only later cleanup statements. A stream may not have
+/// the next cleanup in its current batch.
+fn recover_cleanup(ev: *Eval) LuaFailure!bool {
+    const runner = runner_of(ev);
+    if (host_stop(runner)) return false;
+    if (runner.gate_err.len == 0 and !runner.streamed) {
+        if (!always_after(runner.statements, ev.stmt_index)) return false;
+    }
+    const failure = if (ev.err.kind == .string)
+        try @import("../lua/origin.zig").with_note(ev, value.as_str(&ev.o, ev.err))
+    else
+        "Lua failed";
+    if (runner.gate_err.len == 0) {
+        runner.gate_err = try runner.arena.dupe(u8, failure);
+        runner.gate_line = @intCast(ev.stmt_line);
+        runner.miss = .{};
+    } else {
+        if (runner.cleanup_error.len == 0) {
+            runner.cleanup_error = try runner.arena.dupe(u8, failure);
+        }
+        try append_cleanup_error(runner, failure);
+    }
+    return true;
 }
 
 fn at_of(ev: *const Eval) Trace.At {
@@ -2879,17 +2902,24 @@ fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
     if (runner.gate_err.len == 0) return end;
     switch (end) {
         .done => {},
-        .failed => if (!std.mem.eql(u8, runner.err, runner.gate_err)) {
-            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
-            try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
-                runner.always_line,
-                runner.err,
-            });
+        .failed => {
+            if (!std.mem.eql(u8, runner.err, runner.gate_err) and
+                !std.mem.eql(u8, runner.err, runner.cleanup_error))
+            {
+                try append_cleanup_error(runner, runner.err);
+            }
         },
         .exited, .stopped => return end,
     }
     runner.err = runner.gate_err;
     return .failed;
+}
+
+fn append_cleanup_error(runner: *Runner, failure: []const u8) Allocator.Error!void {
+    if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
+    try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
+        runner.always_line, failure,
+    });
 }
 
 /// The miss's outcome was read before the statement `k`: a field of its result, or (an outcome
