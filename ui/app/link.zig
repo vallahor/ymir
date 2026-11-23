@@ -589,8 +589,8 @@ fn grammars_status(
     app.grammars.fill(census, reason, never);
 }
 
-/// The Providers page's call: the list, or a key to set or remove. The reply is the new
-/// list; a refusal shows its reason on the page.
+/// The Providers page's call: the list, a key to set or remove, or a sign-in to start, stop or
+/// end. The reply is the new list; a refusal shows its reason on the page.
 fn provider_call(
     app: *App,
     client: *Client,
@@ -610,11 +610,34 @@ fn provider_call(
             };
             break :set client.call(arena, .@"x-ymir/providers/key", params);
         },
+        .sign_in => |index| signin_call(page, client, arena, session, index, .sign_in),
+        .cancel => |index| signin_call(page, client, arena, session, index, .cancel),
+        .sign_out => |index| signin_call(page, client, arena, session, index, .sign_out),
     } catch |err| switch (err) {
         error.Remote => return page.refused(client.last_error.message()),
         else => |other| return other,
     };
     page.fill(result, call);
+}
+
+/// `x-ymir/providers/signin` for the provider at `index`: a started sign-in's page goes to the
+/// browser after the frame.
+fn signin_call(
+    page: *providers_file.Providers,
+    client: *Client,
+    arena: Allocator,
+    session: []const u8,
+    index: u8,
+    action: wire.SigninAction,
+) ymir_client.client.Error!wire.ProvidersResult {
+    const params: wire.ProviderSigninParams = .{
+        .session = session,
+        .provider = try arena.dupe(u8, page.id(index)),
+        .action = action,
+    };
+    const signed = try client.call(arena, .@"x-ymir/providers/signin", params);
+    if (signed.url) |url| page.want_web_url(url);
+    return signed.list;
 }
 
 /// The project said `never` to the grammar offer.

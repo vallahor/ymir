@@ -381,7 +381,7 @@ fn choice(state: *stream.State, doc: *const Document, at: Document.Index) stream
     const known = std.meta.stringToEnum(FinishReason, reason);
     if (known == .content_filter) {
         return state.fail(
-            .fatal,
+            .permanent,
             "content_filter: the provider stopped the answer (content flagged by its safety " ++
                 "filters)",
         );
@@ -398,18 +398,18 @@ pub fn finish_stop(state: *stream.State) stream.Error!void {
     try state.emit(.{ .stop = reason });
 }
 
-fn class_of_event(doc: *const Document, failure: Document.Index) types.ErrorClass {
+fn class_of_event(doc: *const Document, failure: Document.Index) types.FailClass {
     if (stream.integer(doc, stream.get(doc, failure, "code"))) |code| {
-        if (code == 429 or code >= 500) return .retryable;
+        if (code == 429 or code >= 500) return .transient;
     }
     const kind = stream.string(doc, stream.get(doc, failure, "type"));
     const code_text = stream.string(doc, stream.get(doc, failure, "code"));
     const retryable = [_][]const u8{ "rate_limit", "overloaded", "server_error", "timeout" };
     for (retryable) |word| {
         if (std.mem.find(u8, kind, word) != null or std.mem.find(u8, code_text, word) != null)
-            return .retryable;
+            return .transient;
     }
-    return .fatal;
+    return .permanent;
 }
 
 /// The usage chunk. The cached tokens come in three dialects: OpenAI

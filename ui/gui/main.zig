@@ -756,6 +756,14 @@ fn app_loop(
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),
             };
+            // A started sign-in's page (Settings > Providers) opens in the browser.
+            if (app.palette.providers.take_web_url()) |url| {
+                const sdl = @import("sdl");
+                if (!sdl.SDL_OpenURL(url.ptr)) {
+                    const sdl_error = std.mem.span(sdl.SDL_GetError());
+                    std.log.warn("Could not open web link: {s}", .{sdl_error});
+                }
+            }
             if (frames_max) |limit| {
                 if (frames >= limit) return;
             }

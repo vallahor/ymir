@@ -28,6 +28,9 @@ pub const Credential = struct {
     secret: []const u8 = "",
 };
 
+/// The most bytes of a credential that a host-managed login renews.
+pub const CREDENTIAL_BYTES_MAX: u32 = 8192;
+
 pub const BuildError = anthropic.BuildError || chat.BuildError || responses.BuildError ||
     error{ CustomWire, UrlTooLong };
 
@@ -39,7 +42,12 @@ pub fn build_body(
     descriptor: *const Descriptor,
 ) BuildError!void {
     switch (descriptor.wire) {
-        .anthropic => try anthropic.build_body(w, scratch, request),
+        .anthropic => try anthropic.build_body(
+            w,
+            scratch,
+            request,
+            if (descriptor.quirks.claude_code) .claude_code else .api,
+        ),
         .responses => try responses.build_body(w, scratch, request, descriptor),
         .chat => try chat.build_body(w, scratch, request, descriptor),
         .custom => return error.CustomWire,
@@ -72,6 +80,10 @@ pub fn url(buffer: []u8, descriptor: *const Descriptor) error{UrlTooLong}![]cons
     ) catch
         error.UrlTooLong;
 }
+
+/// The betas of the Claude subscription login: Claude Code's requests and OAuth tokens.
+pub const CLAUDE_CODE_BETA = "claude-code-20250219,oauth-2025-04-20";
+pub const CLAUDE_CODE_USER_AGENT = "claude-cli/2.1.322";
 
 /// The request headers, in a fixed order. Strings that are not constants live in `arena`.
 pub fn headers(
@@ -108,6 +120,11 @@ pub fn headers(
         const account = try account_of(arena, secret);
         if (account.len > 0)
             list.appendAssumeCapacity(.{ .name = "ChatGPT-Account-Id", .value = account });
+    }
+    if (descriptor.quirks.claude_code) {
+        list.appendAssumeCapacity(.{ .name = "anthropic-beta", .value = CLAUDE_CODE_BETA });
+        list.appendAssumeCapacity(.{ .name = "x-app", .value = "cli" });
+        list.appendAssumeCapacity(.{ .name = "user-agent", .value = CLAUDE_CODE_USER_AGENT });
     }
     if (descriptor.quirks.session_header and request.cache_key.len > 0) {
         list.appendAssumeCapacity(.{ .name = "session_id", .value = request.cache_key });
@@ -196,7 +213,7 @@ pub const Parser = struct {
         try parser.state.begin();
         if (parser.wire == .chat) try chat.finish_stop(&parser.state);
         if (!parser.state.terminal) {
-            try parser.state.fail(.fatal, "the stream ended without a terminal event");
+            try parser.state.fail(.permanent, "the stream ended without a terminal event");
         }
         return parser.state.events.items;
     }
@@ -220,12 +237,12 @@ pub const MESSAGE_BYTES_MAX: u32 = 400;
 
 /// The class of an HTTP failure. `auth_renew` only for a complete 401 before any stream frame
 /// with a host-managed login: the host renews once and sends the same request again.
-pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.ErrorClass {
-    if (status == 401 and auth == .subscription) return .auth_renew;
+pub fn class_of_status(status: u16, auth: descriptor_mod.Auth) types.FailClass {
+    if (status == 401 and auth == .subscription) return .auth;
     return switch (status) {
-        408, 409, 425, 429 => .retryable,
-        500...599 => .retryable,
-        else => .fatal,
+        408, 409, 425, 429 => .transient,
+        500...599 => .transient,
+        else => .permanent,
     };
 }
 
@@ -247,6 +264,35 @@ pub fn message_of(arena: std.mem.Allocator, body: []const u8) std.mem.Allocator.
     return fallback;
 }
 
+/// The texts of an expired login token in a failure body (lowercase).
+const EXPIRED_TEXTS = [_][]const u8{
+    "token is expired", "token has expired", "token expired", "token_expired", "expired_token",
+};
+
+/// A failure body that refuses the login's token with another status than 401: an expired
+/// token text, or an `invalid_api_key` or `invalid_token` code, or an `authentication_error` or
+/// `invalid_token` type (in `error`, else at the top).
+pub fn refuses_login(arena: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!bool {
+    const lower = try std.ascii.allocLowerString(arena, body);
+    for (EXPIRED_TEXTS) |expired| {
+        if (std.mem.find(u8, lower, expired) != null) return true;
+    }
+    var doc = Document.parse(arena, std.mem.trim(u8, body, " \t\r\n")) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    const failure = stream.get(&doc, .root, "error") orelse .root;
+    const code = stream.string(&doc, stream.get(&doc, failure, "code"));
+    const kind = stream.string(&doc, stream.get(&doc, failure, "type"));
+    for ([_][]const u8{ "invalid_api_key", "invalid_token" }) |refused| {
+        if (std.mem.eql(u8, code, refused)) return true;
+    }
+    for ([_][]const u8{ "authentication_error", "invalid_token" }) |refused| {
+        if (std.mem.eql(u8, kind, refused)) return true;
+    }
+    return false;
+}
+
 /// An HTTP failure as a normalized error.
 pub fn failure_of(
     arena: std.mem.Allocator,
@@ -259,4 +305,81 @@ pub fn failure_of(
         .class = class_of_status(status, auth),
         .message = try arena.print("HTTP {d}: {s}", .{ status, message }),
     };
+}
+
+test "adapter: a login refusal is an expired text or an auth code or type, not other failures" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"error\":{\"message\":\"Your Token Has Expired\"}}",
+        "token_expired",
+        "{\"error\":{\"code\":\"invalid_api_key\"}}",
+        "{\"error\":{\"type\":\"authentication_error\"}}",
+        "{\"code\":\"invalid_token\"}",
+        "{\"type\":\"invalid_token\"}",
+    };
+    for (refused) |body| try std.testing.expect(try refuses_login(arena, body));
+    const other = [_][]const u8{
+        "{\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}",
+        "{\"error\":{\"code\":\"model_not_found\"}}",
+        "<html>bad gateway</html>",
+        "",
+    };
+    for (other) |body| try std.testing.expect(!try refuses_login(arena, body));
+}
+
+test "adapter: the Claude subscription speaks as Claude Code; Anthropic does not" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request: Request = .{ .model = "claude-opus-4-7" };
+    var buffer: [HEADERS_MAX]Header = undefined;
+    const subscription = descriptor_mod.find("claude-subscription").?;
+    const all = try headers(arena, &buffer, &request, subscription, .{ .secret = "tok" });
+    const expected = [_][2][]const u8{
+        .{ "authorization", "Bearer tok" },
+        .{ "anthropic-version", anthropic.VERSION },
+        .{ "anthropic-beta", "claude-code-20250219,oauth-2025-04-20" },
+        .{ "x-app", "cli" },
+        .{ "user-agent", "claude-cli/2.1.322" },
+    };
+    for (expected) |pair| {
+        var found = false;
+        for (all) |header| {
+            if (std.mem.eql(u8, header.name, pair[0])) {
+                try std.testing.expectEqualStrings(pair[1], header.value);
+                found = true;
+            }
+        }
+        try std.testing.expect(found);
+    }
+    const api = descriptor_mod.find("anthropic").?;
+    for (try headers(arena, &buffer, &request, api, .{ .secret = "key" })) |header| {
+        try std.testing.expect(!std.mem.eql(u8, header.name, "anthropic-beta"));
+        try std.testing.expect(!std.mem.eql(u8, header.name, "x-app"));
+        try std.testing.expect(!std.mem.eql(u8, header.name, "user-agent"));
+    }
+}
+
+test "adapter: a Claude Code tool name maps back only to a tool that the request offered" {
+    const tools = [_]types.ToolSchema{
+        .{ .name = "bash", .description = "", .schema = "{}" },
+        .{ .name = "mcp__other__x", .description = "", .schema = "{}" },
+    };
+    const code: anthropic.Identity = .claude_code;
+    const own = anthropic.tool_name_of(code, &tools, "mcp__ymir__bash");
+    try std.testing.expectEqualStrings("bash", own);
+    // A name with the MCP prefix goes as it is, both ways.
+    const other = anthropic.tool_name_of(code, &tools, "mcp__other__x");
+    try std.testing.expectEqualStrings("mcp__other__x", other);
+    // Not offered, or not prefixed: the name stays.
+    const unknown = anthropic.tool_name_of(code, &tools, "mcp__ymir__read");
+    try std.testing.expectEqualStrings("mcp__ymir__read", unknown);
+    try std.testing.expectEqualStrings("bash", anthropic.tool_name_of(code, &tools, "bash"));
+    const prefixed_other = anthropic.tool_name_of(code, &tools, "mcp__ymir__mcp__other__x");
+    try std.testing.expectEqualStrings("mcp__ymir__mcp__other__x", prefixed_other);
+    // The API identity renames nothing.
+    const api = anthropic.tool_name_of(.api, &tools, "mcp__ymir__bash");
+    try std.testing.expectEqualStrings("mcp__ymir__bash", api);
 }

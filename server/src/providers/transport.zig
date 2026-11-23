@@ -43,6 +43,7 @@ const assert = std.debug.assert;
 const types = @import("types.zig");
 const descriptor_mod = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
+const anthropic = @import("anthropic.zig");
 const telemetry = @import("../telemetry.zig");
 
 const Descriptor = descriptor_mod.Descriptor;
@@ -348,10 +349,39 @@ pub const Sink = struct {
     }
 };
 
-/// The host's renewal of a host-managed login: a new credential, or null when it failed.
-pub const Renew = struct {
+/// The HTTP client and its connect state, for a host exchange inside a call (a token renewal).
+pub const Link = struct {
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+};
+
+/// The host's credential of a host-managed login. A function writes a new secret into
+/// `buffer` (`adapter.CREDENTIAL_BYTES_MAX` bytes), which lives to the end of the call.
+pub const Login = struct {
     context: *anyopaque,
-    function: *const fn (context: *anyopaque) ?adapter.Credential,
+    /// Before the first attempt: the credential to send, renewed when it ends soon.
+    prepare_fn: *const fn (
+        context: *anyopaque,
+        link: Link,
+        current: adapter.Credential,
+        buffer: []u8,
+    ) Prepared,
+    /// After a refused attempt: a new credential, or null when the renewal failed.
+    renew_fn: *const fn (
+        context: *anyopaque,
+        link: Link,
+        rejected: adapter.Credential,
+        buffer: []u8,
+    ) ?adapter.Credential,
+
+    pub const Prepared = struct {
+        credential: adapter.Credential,
+        /// The login has no credential: the call fails with this text and sends nothing.
+        failure: ?[]const u8 = null,
+        /// The login asked for a new credential: the call gets no second renewal.
+        renewed: bool = false,
+    };
 };
 
 pub const Options = struct {
@@ -361,7 +391,7 @@ pub const Options = struct {
     backoff_ms_max: u32 = BACKOFF_MS_MAX,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
     /// Null: no renewal (a plugin provider without a credential strategy also gets no retry).
-    renew: ?Renew = null,
+    login: ?Login = null,
     /// Overrides the descriptor's base URL (the fake provider, a proxy).
     base_url: ?[]const u8 = null,
     /// `YMIR_CALL_BODY`: each request body, not a ping's, replaces this file. Empty: off.
@@ -386,10 +416,27 @@ pub const Outcome = struct {
     status: u16 = 0,
     /// Nanoseconds to build the body, before the send.
     body_ns: u64 = 0,
+    /// How a failed call ended; null: it was answered or cancelled.
+    end: ?Ended = null,
     /// Nanoseconds from the send to the first body bytes, and to the first delta of text,
     /// thinking, a signature or tool arguments.
     first_frame_ns: u64 = 0,
     first_data_ns: u64 = 0,
+};
+
+/// The end of a failed call: its class and what its series of retries spent.
+pub const Ended = struct {
+    class: types.FailClass,
+    /// The retries the series spent.
+    tried: u32 = 0,
+    /// A retryable series (transient or auth) stopped on its budget: its count, its span or a
+    /// retry-after over the cap. False for a usage limit or a wrong request (one request) and
+    /// for a login with no renewal strategy.
+    exhausted: bool = false,
+    /// The last failure's retry-after in milliseconds; 0: none.
+    wait_ms: u32 = 0,
+    /// A usage limit's reset in Unix milliseconds; 0: unknown.
+    reset_ms: i64 = 0,
 };
 
 pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocator.Error ||
@@ -446,8 +493,26 @@ pub fn call(
 
     var outcome: Outcome = .{ .body_bytes = @intCast(@min(body.len, std.math.maxInt(u32))) };
     var credential = credential_first;
+    // One buffer for the prepared secret, one for the renewed secret: the renewal reads the
+    // rejected one while it writes the new one.
+    var secret_buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    var renew_left = true;
+    const link: Link = .{ .client = client, .detached = detached, .lookups = lookups };
+    var login_failure: ?[]const u8 = null;
+    if (options.login) |login| {
+        const prepared = login.prepare_fn(login.context, link, credential, &secret_buffers[0]);
+        credential = prepared.credential;
+        login_failure = prepared.failure;
+        if (prepared.renewed) renew_left = false;
+    }
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
+    if (login_failure) |message| {
+        outcome.failed = true;
+        sink.send(.{ .@"error" = .{ .class = .permanent, .message = message } });
+        outcome.total_ns = elapsed(io, start);
+        return outcome;
+    }
     // Each pass is one attempt; the retry limit and one renewal bound the loop.
     while (outcome.attempts <= options.retry_max + 1) {
         if (abort.is_set()) {
@@ -480,9 +545,11 @@ pub fn call(
             .done => break,
             .failure => |failure| {
                 const retries_used = outcome.attempts - 1 - @intFromBool(outcome.renewed);
-                if (failure.class == .auth_renew and !outcome.renewed) {
-                    if (options.renew) |renew| {
-                        if (renew.function(renew.context)) |fresh| {
+                if (failure.class == .auth and renew_left and !outcome.renewed) {
+                    if (options.login) |login| {
+                        renew_left = false;
+                        const buffer = &secret_buffers[1];
+                        if (login.renew_fn(login.context, link, credential, buffer)) |fresh| {
                             credential = fresh;
                             outcome.renewed = true;
                             continue;
@@ -490,8 +557,8 @@ pub fn call(
                     }
                 }
                 // A login without a renewal strategy (a plugin provider) gets no retry.
-                const may_retry = options.renew != null or descriptor.auth != .subscription;
-                if (failure.class == .retryable and may_retry) {
+                const may_retry = options.login != null or descriptor.auth != .subscription;
+                if (failure.class == .transient and may_retry) {
                     if (retries_used < options.retry_max) {
                         // A cancel ends the wait at once; the next pass sends the stop.
                         try abort.wait_ms(io, backoff_ms(options, retries_used + 1));
@@ -499,8 +566,8 @@ pub fn call(
                     }
                 }
                 outcome.failed = true;
-                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth_renew)
-                    .fatal
+                sink.send(.{ .@"error" = .{ .class = if (failure.class == .auth)
+                    .permanent
                 else
                     failure.class, .message = failure.message } });
                 break;
@@ -548,8 +615,13 @@ fn attempt(
     // content-type is a standard header of the client; the rest go as they are.
     var extra_buffer: [adapter.HEADERS_MAX]std.http.Header = undefined;
     var extra_count: u32 = 0;
+    var user_agent: std.http.Client.Request.Headers.Value = .default;
     for (all) |header| {
         if (std.mem.eql(u8, header.name, "content-type")) continue;
+        if (std.mem.eql(u8, header.name, "user-agent")) {
+            user_agent = .{ .override = header.value };
+            continue;
+        }
         extra_buffer[extra_count] = header;
         extra_count += 1;
     }
@@ -587,7 +659,10 @@ fn attempt(
     }
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
-        .headers = .{ .content_type = .{ .override = "application/json" } },
+        .headers = .{
+            .content_type = .{ .override = "application/json" },
+            .user_agent = user_agent,
+        },
         .extra_headers = extra_buffer[0..extra_count],
         .connection = connection,
     }) catch |err| {
@@ -645,7 +720,11 @@ fn attempt(
             error.ReadFailed, error.StreamTooLong => "",
         };
         if (abort.is_set()) return cancel_early(sink, outcome);
-        return .{ .failure = try adapter.failure_of(arena, status, text, descriptor.auth) };
+        var failure = try adapter.failure_of(arena, status, text, descriptor.auth);
+        if (descriptor.quirks.login_refusal_text and try adapter.refuses_login(arena, text)) {
+            failure.class = .auth;
+        }
+        return .{ .failure = failure };
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
     defer parser.deinit();
@@ -665,7 +744,7 @@ fn attempt(
                 const cause = response.bodyErr() orelse error.ReadFailed;
                 if (forwarded == 0) return transport_failure(arena, "read", cause);
                 sink.send(.{ .@"error" = .{
-                    .class = .fatal,
+                    .class = .permanent,
                     .message = "the connection failed during the stream",
                 } });
                 outcome.failed = true;
@@ -683,7 +762,7 @@ fn attempt(
                 if (is_delta(event) and outcome.first_data_ns == 0)
                     outcome.first_data_ns = elapsed(io, start);
                 if (event == .@"error") outcome.failed = true;
-                sink.send(event);
+                sink.send(named(event, request, descriptor));
                 forwarded += 1;
             }
         }
@@ -692,15 +771,28 @@ fn attempt(
     while (try parser.next()) |events| {
         for (events) |event| {
             if (event == .@"error") outcome.failed = true;
-            sink.send(event);
+            sink.send(named(event, request, descriptor));
             forwarded += 1;
         }
     }
     for (try parser.finish()) |event| {
         if (event == .@"error") outcome.failed = true;
-        sink.send(event);
+        sink.send(named(event, request, descriptor));
     }
     return .done;
+}
+
+/// The event with the tool's own name where the wire renamed the request's tools.
+fn named(event: Event, request: *const Request, descriptor: *const Descriptor) Event {
+    if (!descriptor.quirks.claude_code) return event;
+    switch (event) {
+        .tool_start => |start| {
+            var out = start;
+            out.name = anthropic.tool_name_of(.claude_code, request.tools, start.name);
+            return .{ .tool_start = out };
+        },
+        else => return event,
+    }
 }
 
 /// A piece of the answer's text, thinking, signature or tool arguments.
@@ -714,6 +806,8 @@ fn is_delta(event: Event) bool {
         .usage,
         .stop,
         .@"error",
+        .retry_start,
+        .retry_end,
         => false,
     };
 }
@@ -1088,7 +1182,7 @@ fn transport_failure(
     err: TransportError,
 ) std.mem.Allocator.Error!Attempt {
     return .{ .failure = .{
-        .class = .retryable,
+        .class = .transient,
         .message = try arena.print("transport failure ({s}): {t}", .{ step, err }),
     } };
 }
@@ -1202,4 +1296,19 @@ test "transport: an address connects as text without a lookup" {
         "2001:db8:0:0:0:0:0:1",
         address_text(&buffer, try IpAddress.parse("2001:db8::1", 443)),
     );
+}
+
+test "transport: a Claude Code call gets the tool's own name; other providers keep the name" {
+    const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "", .schema = "{}" }};
+    const request: Request = .{ .model = "claude-opus-4-7", .tools = &tools };
+    const start: Event = .{ .tool_start = .{ .index = 0, .id = "c1", .name = "mcp__ymir__bash" } };
+    const subscription = descriptor_mod.find("claude-subscription").?;
+    const own = named(start, &request, subscription);
+    try testing.expectEqualStrings("bash", own.tool_start.name);
+    try testing.expectEqualStrings("c1", own.tool_start.id);
+    const api = named(start, &request, descriptor_mod.find("anthropic").?);
+    try testing.expectEqualStrings("mcp__ymir__bash", api.tool_start.name);
+    const text: Event = .{ .text_delta = "mcp__ymir__bash" };
+    const kept = named(text, &request, subscription);
+    try testing.expectEqualStrings("mcp__ymir__bash", kept.text_delta);
 }

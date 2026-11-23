@@ -2400,6 +2400,8 @@ const Collect = struct {
             .usage => |usage| collect.usage = usage,
             .stop => {},
             .@"error" => |failure| collect.failure = try arena.dupe(u8, failure.message),
+            // The agent's owner forwards them to the runner (seam `retry_start`, `retry_end`).
+            .retry_start, .retry_end => {},
         }
     }
 
