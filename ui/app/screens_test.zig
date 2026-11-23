@@ -1587,8 +1587,19 @@ test "app right pane: refresh requests the open session diff once" {
     try testing.expect(ctx.find_tag("diff_list") != null);
 }
 
+const ToastScreen = union(enum) {
+    app: *App,
+    gallery: *ymui.gallery.Gallery,
+
+    pub fn run(screen: ToastScreen, ctx: *Context) app_file.Error!void {
+        switch (screen) {
+            inline else => |view| try view.run(ctx),
+        }
+    }
+};
+
 fn expect_toast_record(
-    screen: anytype,
+    screen: ToastScreen,
     density: f32,
     close_tag: []const u8,
     page_tag: []const u8,
@@ -1665,10 +1676,10 @@ test "app toasts: the card keeps text and the dismiss target inside both pixel s
         defer app.deinit();
         app.toasts.observe_disk(15 << 30);
         const note = "Only 15.0 GB left on the disk";
-        try expect_toast_record(&app, density, "toast_x", "center_card", note);
+        try expect_toast_record(.{ .app = &app }, density, "toast_x", "center_card", note);
         try testing.expectEqual(0, app.toasts.count);
         var gallery: ymui.gallery.Gallery = .{};
-        try expect_toast_record(&gallery, density, "toast_close", "save", "Saved");
+        try expect_toast_record(.{ .gallery = &gallery }, density, "toast_close", "save", "Saved");
         try testing.expectEqualSlices(ymui.gallery.Action, &.{.toast_close}, gallery.log());
     }
 }
