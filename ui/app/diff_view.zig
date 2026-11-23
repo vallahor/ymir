@@ -61,7 +61,7 @@ pub const File = struct {
 };
 
 /// What a click in the pane asks of the frame.
-pub const Action = enum(u8) {
+pub const Action = union(enum) {
     none,
     refresh,
     /// The tab's ✕: the pane hides (as Cmd+D).
@@ -71,6 +71,7 @@ pub const Action = enum(u8) {
     /// "Restore layout": the cards come back.
     restore,
     add_selection,
+    open_file: FileIndex,
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
@@ -912,6 +913,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
     body.first = @min(body.first, total -| @max(1, tail));
     var skip = body.first;
     var y: f32 = 0;
+    var open_file: ?FileIndex = null;
     for (view.files[0..view.count], 0..) |*file, file_index| {
         if (y >= height) break;
         const index: u32 = @intCast(file_index);
@@ -922,7 +924,11 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
                 if (@backingInt(value.file) == index) value.percent else 0
             else
                 0;
-            if (try file_row(view, ctx, sizes, index, percent)) ctx.refresh(@src());
+            switch (try file_row(view, ctx, sizes, index, percent)) {
+                .none => {},
+                .changed => ctx.refresh(@src()),
+                .open => open_file = @fromBackingInt(index),
+            }
             y += sizes.row;
         }
         if (!file.open) continue;
@@ -936,12 +942,19 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
         }
     }
     ymui.column_end(ctx);
+    if (open_file) |file| return .{ .open_file = file };
     return if (add_selection) .add_selection else .none;
 }
 
 /// A file's row: the arrow, the file icon, the path, the copy and open buttons, the totals. A
-/// click on the row opens or closes its section; true when a click changed the row.
-fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u8) Error!bool {
+/// click on the row opens or closes its section.
+fn file_row(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    index: u32,
+    percent: u8,
+) Error!enum { none, changed, open } {
     const file = &view.files[index];
     const id = try ctx.make_id(@src(), .{ .number = index });
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
@@ -1013,7 +1026,6 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
         ctx.wake_at(ctx.now_ms + COPIED_MS, @src());
         copy_clicked = true;
     }
-    // The file's own tab comes with the surfaces.
     var open_tag: [TAG_BYTES_MAX]u8 = undefined;
     const open_name = std.mem.print(&open_tag, "open_{d}", .{index}) catch unreachable;
     if (ctx.metrics.unit == .pixel) try space(ctx, @src(), ctx.metrics.gap(.sm));
@@ -1038,7 +1050,8 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
         file.open = !file.open;
         if (!file.open) view.body.clear_selection();
     }
-    return hit.clicked or copy_clicked;
+    if (open_clicked) return .open;
+    return if (hit.clicked or copy_clicked) .changed else .none;
 }
 
 fn header_hover(ctx: *Context, height: f32) Error!void {

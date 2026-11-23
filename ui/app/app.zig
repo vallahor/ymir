@@ -1228,7 +1228,7 @@ pub const App = struct {
                         app.panel_maxed,
                         &app.files,
                     );
-                    try app.files.draw(ctx, .{
+                    try app.files.draw(ctx, cards.right, .{
                         .session = app.files_session(),
                         .font = app.code_font,
                         .focused = app.focus == .diff_view,
@@ -1251,6 +1251,11 @@ pub const App = struct {
                 .maximize => app.panel_maxed = true,
                 .restore => app.panel_maxed = false,
                 .add_selection => try app.add_diff_selection(ctx),
+                .open_file => |file| {
+                    if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
+                        app.show_files();
+                    }
+                },
             }
             frame_layout.card_end(ctx);
         } else app.files.owner = null;

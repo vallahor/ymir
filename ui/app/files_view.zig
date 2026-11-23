@@ -5,6 +5,7 @@ const ymui = @import("ymui");
 const Session = @import("session_views.zig").Id;
 const frame_layout = @import("frame_layout.zig");
 const SourceTarget = @import("markdown.zig").SourceTarget;
+const MarkdownPreview = @import("MarkdownPreview.zig");
 const Tree = @import("FileTree.zig");
 const palette = @import("palette.zig");
 const TREE_ROW_HEIGHT: f32 = 26;
@@ -28,6 +29,7 @@ open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
 reveal_line: ?u32 = null,
 pulse_pending: bool = false,
 preview: Preview = .loading,
+markdown: MarkdownPreview = .{},
 source: std.ArrayList(u8) = .empty,
 lines: std.ArrayList(u32) = .empty,
 bytes: [PATH_BYTES_MAX]u8 = undefined,
@@ -109,6 +111,7 @@ pub fn open(files: *Files, target: SourceTarget) bool {
     @memcpy(files.open_bytes[0..target.path.len], target.path);
     files.open_len = @intCast(target.path.len);
     files.preview = .loading;
+    files.markdown = .{ .mode = if (target.line == null) .rendered else .source };
     files.reveal_line = target.line;
     files.pulse_pending = target.line != null;
     files.menu = null;
@@ -226,7 +229,7 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
     files.result = .{ .ready = @intCast(paths.len) };
 }
 
-pub fn draw(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
+pub fn draw(files: *Files, ctx: *ymui.Context, width: f32, options: Options) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     _ = try ymui.column_begin(ctx, @src(), .{
@@ -250,7 +253,7 @@ pub fn draw(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
             files.result = .loading;
         }
     }
-    if (files.open_len != 0) return files.draw_preview(ctx, options.font);
+    if (files.open_len != 0) return files.draw_preview(ctx, width, options.font);
     if (files.backend == .host) {
         if (try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" })) {
             files.result = .loading;
@@ -633,7 +636,7 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
     }
 }
 
-fn draw_preview(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
+fn draw_preview(files: *Files, ctx: *ymui.Context, width: f32, font: i32) Error!void {
     const name = files.open_bytes[0..files.open_len];
     if (std.fs.path.dirnamePosix(name)) |folder| {
         var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
@@ -651,6 +654,14 @@ fn draw_preview(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
         },
         .ready => |cut| {
             if (cut) _ = try ymui.label(ctx, @src(), "Showing the start of this file", .{});
+            if (ctx.metrics.unit == .pixel and MarkdownPreview.supports(name) and
+                files.source.items.len <= MarkdownPreview.BYTES_MAX and
+                files.lines.items.len <= MarkdownPreview.LINES_MAX + 1)
+            {
+                const padding: f32 = @floatFromInt(ctx.metrics.space(.sm));
+                const inner = @max(1, width - 2 * padding);
+                if (try files.markdown.draw(ctx, name, files.source.items, inner)) return;
+            }
             try files.draw_lines(ctx, name, font);
         },
     }

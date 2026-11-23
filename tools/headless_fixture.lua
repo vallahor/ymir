@@ -482,8 +482,52 @@ function builders.files_tree(fx)
   })
 end
 
+-- A working file with flowcharts and a sequence diagram in the uncommitted changes.
+function builders.md_mermaid(fx)
+  repo(fx, "launch", { ["flow.md"] = "# Flow\n" })
+  write(fx, "launch/flow.md", [[
+# Flow
+
+```mermaid
+flowchart TD
+  A[Prompt typed] --> B{Agent busy?}
+  B -->|yes| Q[Queued]
+  B -->|no| S([Sent])
+  Q -. run ends .-> S
+  S --> D((Done))
+  D --> A
+```
+
+```mermaid
+graph LR
+  ui[ymir] ==> agent[agent rpc] --> llm[(model)]
+  agent --> tools & files
+```
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant Y as ymir
+  participant P as agent
+  U->>Y: Enter
+  Y->>P: prompt
+  loop streaming
+    P-->>Y: message_update
+  end
+  Note right of P: compaction
+  P-->>Y: agent_end
+  Y->>Y: queue_next
+```
+]])
+  local diff = git(fx, "launch", { "diff", "--no-color", "--no-ext-diff", "--no-renames",
+    "HEAD", "--", "flow.md" })
+  assert(diff and #diff > 0)
+  write(fx, "changes.patch", diff)
+end
+
 -- The scripts of each builder.
 local USES = {
+  md_mermaid = { "md_mermaid" },
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
     "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
   worker_menu = { "menu_covers", "dismiss_workers" },
