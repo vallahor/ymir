@@ -161,7 +161,7 @@ const Tagged = struct {
 };
 
 /// The declaration tree, including elements with no paint commands.
-const Declaration = struct {
+pub const Declaration = struct {
     source: SourceLocation,
     parent: Id,
     layout_id: u32,
@@ -644,8 +644,16 @@ pub const Context = struct {
         if (tag.len == 0) return .empty;
         if (ctx.tags.items.len >= ctx.tags.capacity) return error.ElementsFull;
         const span = try ctx.add_text(tag);
-        ctx.tags.appendAssumeCapacity(.{ .id = id, .key = .from_text(tag), .tag = span });
+        ctx.record_tag(id, span);
         return span;
+    }
+
+    pub fn record_tag(ctx: *Context, id: Id, span: Span) void {
+        ctx.tags.appendAssumeCapacity(.{
+            .id = id,
+            .key = .from_text(ctx.event_text(span)),
+            .tag = span,
+        });
     }
 
     /// The element with `tag` in the last frame.

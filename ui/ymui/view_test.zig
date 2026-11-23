@@ -63,6 +63,10 @@ fn compare_frame(full: *Probe, full_row: *Row, kept: *Probe, kept_row: *Row) !vo
     const expected = try Testing.center_of(full.ctx, "open");
     try kept.frame(kept_row);
     try std.testing.expectEqualStrings(full.screen.recorded(), kept.screen.recorded());
+    try std.testing.expectEqual(
+        full.screen.snapshot_hash(full.ctx),
+        kept.screen.snapshot_hash(kept.ctx),
+    );
     try std.testing.expectEqual(expected, try Testing.center_of(kept.ctx, "open"));
     const id = kept.ctx.find_tag("open") orelse return error.MissingTag;
     try std.testing.expectEqual(1, kept.ctx.tabs.stops.items.len);
