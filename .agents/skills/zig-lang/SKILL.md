@@ -44,6 +44,12 @@ read the std source, not memory: `$(zig env | grep lib_dir)`/std. The examples a
   -fincremental`. On macOS use `-fincremental` only for a step that emits no binary.
 - When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
   Read the first `error:` and its `note:` lines.
+- A bug or a crash near a std call: read the std code that the call reaches, then the whole
+  std module (its doc comments and its other functions), then grep the std for other uses of
+  the same function or declaration. The std uses its own API correctly: copy its pattern, and
+  compare it with yours to find the fault. Example: `Io.Reader.ending` is a `@constCast` of a
+  `const`, and `readSliceShort` writes `r.seek` through it (a fault on Linux, where the const
+  is read-only); `debug/Pdb.zig` copies `.ending_instance` into a `var` and uses that copy.
 - Release modes: `zig build -Doptimize=ReleaseFast` (or `--release=fast`), `zig test
   -OReleaseFast`. A performance claim needs a measurement in a release mode, never in Debug.
 
@@ -199,6 +205,8 @@ review commands are in performance-memory.md section 3.
 - Names: no abbreviations; `gpa` or `arena`, not `allocator`; follow the case convention of
   the project. At most 100 columns; comments say why. A trailing comma after the last item of
   a struct literal, an argument list or an array makes `zig fmt` put one item per line.
+- A file with one main type is that type: top-level fields and `const T = @This();`, never a
+  `pub const T = struct { ... }` wrapper inside it (style-safety.md section 6).
 
 ### Memory and allocators
 

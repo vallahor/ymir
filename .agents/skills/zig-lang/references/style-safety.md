@@ -193,6 +193,13 @@ because a problem found in design costs less than the same problem found in prod
 - Use the terms of Zig and its std: a `u21` is a `code_point` (`std.unicode`), a byte is a
   `byte`, a user-perceived character is a `grapheme`. The reader looks for the std name.
 - Order: the important part first. In a struct: fields, then types, then methods.
+- A file is a struct. When a file holds one main type, the file is that type: top-level
+  fields, `const Reader = @This();` at the top, then imports, fields, types and methods. The
+  user imports it as `const Reader = @import("Reader.zig");` (std: `lib/std/Io/Reader.zig`).
+  Do not wrap the type in `pub const Reader = struct { ... }` inside the file: every use then
+  reads `reader.Reader`, and the whole body takes one more indent. Keep a plain namespace file
+  (several types and free functions, no fields) as it is. Zig names a file with top-level
+  fields in `TitleCase` (`Reader.zig`); follow the file-name rule of the project.
 - Comments say why, in full sentences. A test starts with its goal and its method. A number
   that was measured once gets a comment with the method and the machine.
 - `zig fmt`, 4 spaces, at most 100 columns, braces unless the `if` fits on one line. A trailing
