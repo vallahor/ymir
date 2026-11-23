@@ -8,7 +8,8 @@
 //! (`agent-expect` reads the log), and turns each `agent {...}` line into the wire lines a host
 //! would send (`headless_agent.Translator`), which the app reads with the client's decoder and
 //! `link.apply`, as it reads a host's. `--fixture FILE` gives it the host's sessions to start
-//! with (`gui.headless_fixture`); `--backends FILE` the agent backends of the launch session
+//! with (`gui.headless_fixture`). An optional sibling `state.json` sets the initial GUI state.
+//! `--backends FILE` gives the agent backends of the launch session
 //! (`Backends`).
 
 const std = @import("std");
@@ -2194,6 +2195,33 @@ fn key_code(key: headless.Key) ymui.event.KeyCode {
     };
 }
 
+/// Read a snapshot into this run only; the window never opens the source database.
+fn load_gui_state(
+    io: std.Io,
+    persistence: *@import("state_store").Persistence,
+    fixture_path: []const u8,
+) !void {
+    const store = @import("state_store");
+    const parent = std.fs.path.dirname(fixture_path) orelse ".";
+    const dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+    defer dir.close(io);
+    const found = dir.statFile(io, "state.json", .{ .follow_symlinks = false }) catch |err|
+        switch (err) {
+            error.FileNotFound => return,
+            else => |rest| return rest,
+        };
+    if (found.kind != .file) return error.InvalidState;
+    const seed = try dir.openFile(io, "state.json", .{ .follow_symlinks = false });
+    defer seed.close(io);
+    const stat = try seed.stat(io);
+    if (stat.kind != .file or stat.size > store.schema.MAX_BYTES) return error.InvalidState;
+    const arena = persistence.arena.allocator();
+    const bytes = try arena.alloc(u8, @intCast(stat.size + 1));
+    const len = try seed.readPositionalAll(io, bytes, 0);
+    if (len != stat.size) return error.InvalidState;
+    persistence.state = try store.schema.decode(arena, bytes[0..len]);
+}
+
 /// Runs the script; the exit code: 0 passed, 1 a command failed (or the script does not parse).
 pub fn run(
     gpa: Allocator,
@@ -2247,6 +2275,10 @@ pub fn run(
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
+    if (!options.real) {
+        if (options.fixture) |path| try load_gui_state(io, &persistence, path);
+    }
+    try app.window_themes.start(gpa, io, options.environ_map.get("HOME"));
     try persistence.restore(&app, project_root);
     // The window starts with the keys in the prompt.
     app.focus = .composer;

@@ -413,6 +413,23 @@ function builders.claude_subscription(fx)
   fx.args[#fx.args + 1] = file
 end
 
+-- The checker gives this builder the case's private HOME, beside BASE.
+function builders.themes_custom(fx)
+  local home = assert(env.get("HOME"))
+  local case = path.dir(fx.base)
+  assert(home == path.join(case, "home"))
+  assert(safe_root.check(case, nil, home, fx.base))
+  local dir = path.join(home, ".ymir", "themes")
+  assert(fs.mkdir(dir))
+  assert(safe_root.check(case, nil, dir))
+  assert(fs.write(path.join(dir, "p.json"), json.encode({ version = 1, name = "Plum",
+    ui = { canvas = "#21192b" }, code = { string = "#ff99cc" } }) .. "\n"))
+  assert(fs.write(path.join(dir, "fixture-broken.json"), json.encode({ version = 1,
+    name = "Broken Fixture", ui = { unknown = "#ffffff" } }) .. "\n"))
+  write(fx, "state.json", json.encode({ version = 1,
+    settings = { theme_ui = "amp", theme_code = "amp" } }) .. "\n")
+end
+
 -- The scripts of each builder.
 local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
@@ -432,6 +449,7 @@ local USES = {
   large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models" },
+  themes_custom = { "themes_custom" },
 }
 
 local builder_of = {}

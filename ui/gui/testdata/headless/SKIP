@@ -181,7 +181,6 @@ terminal_close: the reference start screen (Main, the project header and Setting
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-themes_custom: settings: does not draw "<Oct_Gear>" (line 3)
 themes_diff: right pane: the Changes view (git): does not draw "=owner.odin" (line 4)
 themes_matrix: Settings: does not draw "<Oct_Gear>" (line 13)
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
