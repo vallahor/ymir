@@ -391,7 +391,8 @@ test "ymui wave8 slider: a vertical log slider follows height and multiplicative
         try probe.frame(screen);
         try std.testing.expectApproxEqAbs(10, value, tolerance);
         try probe.key(screen, .page_up);
-        try std.testing.expectApproxEqAbs(@as(f32, @exp(@log(@as(f32, 100)) * 0.6)), value, tolerance);
+        const expected: f32 = @exp(@log(@as(f32, 100)) * 0.6);
+        try std.testing.expectApproxEqAbs(expected, value, tolerance);
         try probe.t.click(.{ .x = track.center().x, .y = track.y });
         try probe.frame(screen);
         try std.testing.expectEqual(100, value);

@@ -339,7 +339,11 @@ test "ymui wave8 number_input: policy sets button and key steps, and a codec rou
     try probe.click(.field);
     try probe.key(.down);
     try std.testing.expectEqual(12, value);
-    try probe.t.push(.{ .key = .{ .code = .codepoint, .codepoint = 'a', .mods = .{ .ctrl = true } } });
+    try probe.t.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .ctrl = true },
+    } });
     try probe.write("27%");
     try probe.key(.enter);
     try std.testing.expectEqual(27, value);

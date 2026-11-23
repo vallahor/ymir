@@ -18,6 +18,14 @@ pub const Time = struct {
     pub fn valid(value: Time) bool {
         return value.hour < 24 and value.minute < 60 and value.second < 60;
     }
+
+    pub fn order(left: Time, right: Time) std.math.Order {
+        const hours = std.math.order(left.hour, right.hour);
+        if (hours != .eq) return hours;
+        const minutes = std.math.order(left.minute, right.minute);
+        if (minutes != .eq) return minutes;
+        return std.math.order(left.second, right.second);
+    }
 };
 
 pub const Format = enum { hour_24, hour_12 };
@@ -241,6 +249,22 @@ fn type_digit(
     }
 }
 
+fn segment_width(ctx: *const Context, text: []const u8) f32 {
+    return ctx.text_advance(.mono, text) + 2 * ctx.metrics.gap(.sm);
+}
+
+/// Width to reserve when a parent clips its content, including the longest period label.
+pub fn minimum_width(ctx: *const Context, format: Format, seconds: bool) f32 {
+    const count: f32 = if (seconds) 3 else 2;
+    const digits = count * segment_width(ctx, "00");
+    const separators = (count - 1) * ctx.text_advance(.ui, ":");
+    const period = if (format == .hour_12)
+        @max(segment_width(ctx, "AM"), segment_width(ctx, "PM"))
+    else
+        0;
+    return digits + separators + period;
+}
+
 fn draw_segment(
     ctx: *Context,
     value: Time,
@@ -267,8 +291,7 @@ fn draw_segment(
         .tag = tag,
         .semantic = .text_field,
         .accessible_label = segment.label(),
-        .width_min = ctx.text_advance(.mono, "00") +
-            @as(f32, @floatFromInt(2 * ctx.metrics.space(.sm))),
+        .width_min = segment_width(ctx, "00"),
         .padding_x = .sm,
         .height = .grow,
         .align_x = .center,

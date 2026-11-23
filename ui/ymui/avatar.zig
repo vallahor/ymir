@@ -18,7 +18,7 @@ pub const Size = enum { sm, md, lg };
 pub const Person = struct {
     initials: []const u8 = "",
     name: []const u8 = "",
-    /// Use transparent corners for a round photo. The renderer does not mask the image.
+    /// Draw a center-cropped circle. The source does not need transparent corners.
     photo: ?command.ImageId = null,
     photo_size: ?metrics.Size = null,
 };
@@ -77,12 +77,13 @@ pub fn avatar(
                 .image = .{ .box = crop.box, .payload = .{
                     .source = photo,
                     .uv = crop.uv,
+                    .mask = .circle,
                     .color = ctx.options.theme.rgba(.raised),
                     .fallback = .{
                         .text = fallback,
                         .text_size = ctx.text_size(.ui, initials),
                         .text_color = ctx.options.theme.rgba(color),
-                        .radius = ctx.metrics.radius(.pill),
+                        .radius = size.width / 2,
                     },
                 } },
             });

@@ -46,7 +46,11 @@ pub const Options = struct {
 };
 pub const Row = union(enum) { body: u32, footer };
 pub const RowOptions = struct { tag: []const u8 = "" };
-pub const CellOptions = struct { tag: []const u8 = "", text_tag: []const u8 = "" };
+pub const CellOptions = struct {
+    tag: []const u8 = "",
+    text_tag: []const u8 = "",
+    selected: bool = false,
+};
 
 // Context state stores small values. Use one slot per group of fit widths.
 const FitWidths = [@import("state.zig").value_bytes_max / @sizeOf(f32)]f32;
@@ -232,12 +236,16 @@ pub fn cell(table: *Table, ctx: *Context, text: []const u8, options: CellOptions
         table.measured[index] = @max(table.measured[index], natural + 2 * padding);
     }
     const inset: metrics.Space = if (width > 2 * padding) PADDING else .none;
+    const color = if (options.selected)
+        element.resolve(ctx, .table_row, .none, .{ .on = true }).text()
+    else
+        current.color;
     try paint_cell(ctx, .{
         .width = width,
         .inset = inset,
         .alignment = column.alignment,
         .role = current.role,
-        .color = current.color,
+        .color = color,
     }, &line, natural, index, options);
     current.next_column += 1;
 }
@@ -262,6 +270,8 @@ fn paint_cell(
         .key = .{ .number = index },
         .tag = options.tag,
         .semantic = .cell,
+        .states = .{ .on = options.selected },
+        .fill = if (options.selected) .selection else .none,
         .width = .{ .fixed = look.width },
         .height = .grow,
         .padding_x = look.inset,

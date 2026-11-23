@@ -137,7 +137,10 @@ test "ymui wave8 carousel: swipes capture, respect the axis and slide into place
         screen.options.orientation = .vertical;
         _ = try driver.settle(ctx, &screen);
         const vertical = ctx.box_of(ctx.find_tag("viewport").?).?;
-        const first: metrics.Point = .{ .x = vertical.center().x, .y = vertical.y + vertical.height - 0.1 };
+        const first: metrics.Point = .{
+            .x = vertical.center().x,
+            .y = vertical.y + vertical.height - 0.1,
+        };
         try drag_swipe(&driver, first, .{ .x = first.x, .y = vertical.y });
         _ = try run_frame(ctx, &driver, &screen);
         try equal(4, screen.page);

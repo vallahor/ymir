@@ -379,7 +379,10 @@ fn draw(
 
 fn draw_parts(ctx: *Context, geometry: Geometry, parts: []const Part) Error!void {
     for (0..parts.len) |position| {
-        const index = if (geometry.orientation == .horizontal) position else parts.len - 1 - position;
+        const index = if (geometry.orientation == .horizontal)
+            position
+        else
+            parts.len - 1 - position;
         const part = parts[index];
         switch (part) {
             .line => |line| try draw_line(ctx, geometry, line, index),

@@ -176,6 +176,44 @@ test "ymui chart: all kinds record the expected marks and clip in cells and pixe
     }
 }
 
+test "ymui chart: ordinal colors style marks and legend swatches" {
+    const series: []const chart.Series = &.{
+        .{ .name = "First", .y = &.{ 1, 2, 3 }, .category = @fromBackingInt(2) },
+        .{ .name = "Second", .y = &.{ 3, 2, 1 }, .category = @fromBackingInt(1) },
+        .{ .name = "Unknown", .y = &.{ 2, 3, 2 } },
+    };
+    const cases = [_]chart.Data{
+        .{ .line = series },
+        .{ .radar = .{ .axes = &.{ "A", "B", "C" }, .series = series, .maximum = 3 } },
+    };
+    for (cases, FRAMES) |data, metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var testing: Testing = .init(gpa, metrics);
+        defer testing.deinit();
+        var screen: Screen = .{ .data = data, .options = .{
+            .axes = false,
+            .legend = .show,
+            .series_colors = .{
+                .category_count = 3,
+                .outputs = &.{ .danger, .success },
+                .unknown = .muted,
+            },
+        } };
+        _ = try testing.settle(ctx, &screen);
+        const frame = try renderer.run_frame(ctx, &testing, &screen);
+        try equal(3, shape_commands(frame));
+        for (frame.shapes[0..3], [_]command.ColorToken{ .danger, .success, .muted }) |mark, color| {
+            try equal(color, mark.paint.stroke);
+            if (data == .radar) try equal(color, mark.paint.fill);
+        }
+        const record = testing.recorded();
+        try expect(has(record, "color=danger \"■\""));
+        try expect(has(record, "color=success \"■\""));
+        try expect(has(record, "color=muted \"■\""));
+    }
+}
+
 test "ymui chart: hover breaks ties by y, and one tab stop steps points in x order" {
     const ctx = try context.Context.create(gpa, .{});
     defer ctx.destroy(gpa);
