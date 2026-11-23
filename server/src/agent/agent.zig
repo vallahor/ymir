@@ -621,7 +621,7 @@ fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
     native.lock();
     defer native.unlock();
     if (native.steers.items.len >= STEERS_MAX) return;
-    try native.add_steer(.{ .text = value.text }, value.skill, null);
+    try native.add_steer(.{ .text = value.text }, value.skill, null, value.literal);
 }
 
 fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -771,7 +771,7 @@ fn queue_steer(native: *Native, input: protocol.Input, user: ?seam.UserItem) All
     if (!native.accepting_steers) return false;
     if (input.images.len > 0 and !native.takes_images()) return false;
     if (native.steers.items.len >= STEERS_MAX) return false;
-    try native.add_steer(input, null, user);
+    try native.add_steer(input, null, user, false);
     native.steered.store(true, .release);
     return true;
 }
@@ -1217,6 +1217,7 @@ const Steer = struct {
     owned: OwnedInput,
     skill: ?types.SkillProvenance,
     user: ?Item,
+    literal: bool,
 
     fn deinit(steer: *Steer, gpa: Allocator) void {
         steer.owned.deinit(gpa);
@@ -1231,6 +1232,7 @@ fn add_steer(
     input: protocol.Input,
     provenance: ?types.SkillProvenance,
     user: ?seam.UserItem,
+    literal: bool,
 ) error{OutOfMemory}!void {
     assert(native.steers.items.len < STEERS_MAX);
     assert(provenance == null or input.images.len == 0);
@@ -1241,7 +1243,12 @@ fn add_steer(
     errdefer if (skill) |origin| native.gpa.free(origin.name);
     var item: ?Item = if (user) |value| try Item.user_header(native.gpa, value) else null;
     errdefer if (item) |*value| value.free(native.gpa);
-    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill, .user = item });
+    try native.steers.append(native.gpa, .{
+        .owned = owned,
+        .skill = skill,
+        .user = item,
+        .literal = literal,
+    });
 }
 
 fn clear_steers(native: *Native) void {
@@ -1462,6 +1469,10 @@ fn take_steers(native: *Native) TurnError!void {
                 .text = input.text,
                 .provenance = origin,
             } });
+        } else if (steer.literal) {
+            try native.save(false);
+            try native.append_user_input(input);
+            try native.save(true);
         } else {
             var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
             defer mention_arena.deinit();
