@@ -10,6 +10,26 @@ const Client = client_file.Client;
 const Allocator = std.mem.Allocator;
 pub const Error = client_file.client.Error || queue.Error || error{ DraftTooLarge, FinishEdit };
 
+/// The host can report an internal error after a runner committed the request and died.
+/// Only a known precondition or admission failure proves that no mutation occurred.
+fn refused(client: *const Client, err: client_file.client.Error) bool {
+    if (err != error.Remote) return false;
+    return switch (client.last_error.kind orelse return false) {
+        .parse,
+        .invalid_request,
+        .method_not_found,
+        .invalid_params,
+        .overloaded,
+        .not_initialized,
+        .forbidden,
+        .unsupported,
+        .not_found,
+        .unauthorized,
+        => true,
+        .internal, .cursor_gone, .conflict, .setting_scope => false,
+    };
+}
+
 pub fn enqueue(app: *App, session: []const u8) Error!void {
     const q = try app.queues.get(app.gpa, session);
     const body = app.composer.text();
@@ -52,7 +72,7 @@ fn send(
         .mode = mode,
         .client_request_id = &q.hold.request,
     }) catch |err| {
-        if (err != error.Remote) {
+        if (!refused(client, err)) {
             q.hold.kind = .send;
             q.hold.bytes.appendSliceAssumeCapacity(body);
             q.remove(i, .local);
@@ -106,7 +126,7 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
         .mode = mode,
         .client_request_id = &q.hold.request,
     }) catch |err| {
-        if (err == error.Remote) return app.composer.refused(&client.last_error);
+        if (refused(client, err)) return app.composer.refused(&client.last_error);
         q.hold.kind = .send;
         q.hold.bytes.appendSliceAssumeCapacity(body);
         app.composer.sent(false);
@@ -164,7 +184,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 .id = q.id(i),
                 .client_request_id = &held.hold.request,
             }) catch |err| {
-                if (err != error.Remote) {
+                if (!refused(client, err)) {
                     held.hold.kind = .cancel;
                     held.hold.bytes.appendSliceAssumeCapacity(body);
                     q.remove(i, .remote);
@@ -247,7 +267,7 @@ pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {
         .session = session,
         .client_request_id = &q.hold.request,
     }) catch |err| {
-        if (err != error.Remote) {
+        if (!refused(client, err)) {
             q.hold.kind = .clear;
             for (0..app.pending.count) |i| {
                 if (i != 0) q.hold.bytes.appendSliceAssumeCapacity("\n\n");

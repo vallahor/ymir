@@ -140,7 +140,10 @@ const END =
 const EXIT =
     \\{"session":"s_1","type":"status.updated","data":{"busy":false,"x-ymir/exit":{}}}
 ;
-const REFUSED = "\"error\":{\"code\":-32000,\"message\":\"row refused\"}";
+const REFUSED = "\"error\":{\"code\":-32001,\"message\":\"row refused\"," ++
+    "\"data\":{\"kind\":\"overloaded\"}}";
+const INTERNAL = "\"error\":{\"code\":-32603,\"message\":\"the session runner exited\"," ++
+    "\"data\":{\"kind\":\"internal\"}}";
 const ACCEPTED = "\"result\":{\"item\":\"u_7\",\"queued\":true,\"seq\":7}";
 const CANCELLED = "\"result\":{\"seq\":6}";
 
@@ -409,13 +412,40 @@ test "queue controls: a lost send reply holds the prompt for review instead of r
     try s.requests(&.{&.{ "turn/start", "client_request_id", "check delivery" }});
 }
 
+test "queue controls: commit followed by host internal error cannot make a prompt runnable" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("committed");
+    // The client buffers the durable user item while waiting for the call's reply.
+    var writer = s.peer.writer(io, &.{});
+    try writer.interface.writeAll(
+        \\{"jsonrpc":"2.0","method":"event","params":{"session":"s_1","seq":6,
+    ++ "\"type\":\"item.completed\",\"item\":\"u\",\"data\":{\"id\":\"u\",\"kind\":\"user_message\"," ++
+        "\"status\":\"completed\",\"data\":{\"text\":\"committed\"}}}}\n");
+    try writer.interface.flush();
+    try s.reply(0, INTERNAL);
+    try s.click("queue_send");
+    const arena = s.arena.allocator();
+    _ = try link.apply(&s.app, arena, try s.client.next_message(arena));
+    try t.expect(s.app.timeline.find("u") != null);
+    _ = try s.event(END);
+    try s.dispatch();
+    const q = s.app.local_queue().?;
+    try t.expectEqual(0, q.count);
+    try t.expectEqual(.send, q.hold.kind);
+    try t.expectEqualStrings("committed", q.hold.bytes.items);
+    try t.expectEqualStrings("", s.app.composer.text());
+    try s.requests(&.{&.{ "turn/start", "client_request_id" }});
+}
+
 test "queue controls: unconfirmed cancel and clear never adopt or automatically resend text" {
     for ([_]bool{ false, true }) |clear| {
         var s: Screen = undefined;
         try s.init();
         defer s.deinit();
         try s.pending();
-        try s.reply(0, "\"result\":{}");
+        try s.reply(0, INTERNAL);
         if (clear) try s.key(.escape, .{}) else try s.click("steer_edit");
         const q = s.app.local_queue().?;
         try t.expect(if (clear) q.hold.kind == .clear else q.hold.kind == .cancel);
