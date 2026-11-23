@@ -346,7 +346,16 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
     t.advance_pending = true;
     // where Concatenate tokens go
     switch (kind) {
-        .close_paren, .alternate, .optional, .optional_lazy, .repeat_zero, .repeat_zero_lazy, .repeat_one, .repeat_one_lazy, .repeat_n => {},
+        .close_paren,
+        .alternate,
+        .optional,
+        .optional_lazy,
+        .repeat_zero,
+        .repeat_zero_lazy,
+        .repeat_one,
+        .repeat_one_lazy,
+        .repeat_n,
+        => {},
         else => switch (t.last_kind) {
             .invalid, .open_paren, .open_paren_non_capture, .alternate => {},
             else => {
@@ -380,9 +389,10 @@ const Tag = enum(u8) {
 };
 
 /// One AST node. code_point: a = the code point. class: flag = negating, (a, b) = code points
-/// span, (c, d) = ranges span. concat: (a, b) = its nodes in extra. alternation: a, b = left, right. repeats,
-/// optionals: a = inner. repeat_n: a = inner, lower, upper. group: a = inner, b = capture id,
-/// flag = capture. anchor: flag = start. word_boundary: flag = non-word. NONE: a nil node.
+/// span, (c, d) = ranges span. concat: (a, b) = its nodes in extra. alternation: a, b = left,
+/// right. repeats, optionals: a = inner. repeat_n: a = inner, lower, upper. group: a = inner, b =
+/// capture id, flag = capture. anchor: flag = start. word_boundary: flag = non-word. NONE: a nil
+/// node.
 const Node = struct {
     tag: Tag,
     flag: bool = false,
@@ -564,15 +574,30 @@ fn class_node(b: *Builder, text: []const u8) ParseError!u32 {
                 'd' => try e.ranges.append(a, .{ .lower = '0', .upper = '9' }),
                 's' => try e.code_points.appendSlice(a, &.{ '\t', '\n', 0x0c, '\r', ' ' }),
                 'w' => {
-                    try e.ranges.appendSlice(a, &.{ .{ .lower = '0', .upper = '9' }, .{ .lower = 'A', .upper = 'Z' } });
+                    try e.ranges.appendSlice(
+                        a,
+                        &.{ .{ .lower = '0', .upper = '9' }, .{ .lower = 'A', .upper = 'Z' } },
+                    );
                     try e.code_points.append(a, '_');
                     try e.ranges.append(a, .{ .lower = 'a', .upper = 'z' });
                 },
-                'D' => try e.ranges.appendSlice(a, &.{ .{ .lower = 0, .upper = '0' - 1 }, .{ .lower = '9' + 1, .upper = CODE_POINT_MAX } }),
+                'D' => try e.ranges.appendSlice(
+                    a,
+                    &.{
+                        .{ .lower = 0, .upper = '0' - 1 },
+                        .{ .lower = '9' + 1, .upper = CODE_POINT_MAX },
+                    },
+                ),
                 'S' => {
                     try e.ranges.append(a, .{ .lower = 0, .upper = '\t' - 1 });
                     try e.code_points.append(a, 0x0b);
-                    try e.ranges.appendSlice(a, &.{ .{ .lower = '\r' + 1, .upper = ' ' - 1 }, .{ .lower = ' ' + 1, .upper = CODE_POINT_MAX } });
+                    try e.ranges.appendSlice(
+                        a,
+                        &.{
+                            .{ .lower = '\r' + 1, .upper = ' ' - 1 },
+                            .{ .lower = ' ' + 1, .upper = CODE_POINT_MAX },
+                        },
+                    );
                 },
                 'W' => try e.ranges.appendSlice(a, &.{
                     .{ .lower = 0, .upper = '0' - 1 },
@@ -719,7 +744,10 @@ fn left_denotation(b: *Builder, token: Token, left: u32) ParseError!u32 {
     const tag: Tag = switch (token.kind) {
         .alternate => {
             // `(a|)`: parse_expression would fail
-            if (b.cur.kind == .close_paren) return add(b, .{ .tag = .alternation, .a = left, .b = NONE });
+            if (b.cur.kind == .close_paren) return add(
+                b,
+                .{ .tag = .alternation, .a = left, .b = NONE },
+            );
             const right = try alternate_side(b);
             return add(b, .{ .tag = .alternation, .a = left, .b = right });
         },
@@ -793,7 +821,10 @@ fn optimize_class(b: *Builder, tree: u32) Allocator.Error!Opt {
     }
     // Class Reduction: [a] => a
     if (!negating and e.code_points.items.len == 1 and e.ranges.items.len == 0) {
-        return .{ .node = try add(b, .{ .tag = .code_point, .a = @bitCast(e.code_points.items[0]) }), .changes = changes + 1 };
+        return .{
+            .node = try add(b, .{ .tag = .code_point, .a = @bitCast(e.code_points.items[0]) }),
+            .changes = changes + 1,
+        };
     }
     // Range Construction: [abc] => [a-c]. The code points left are moved down in one pass (the list
     // keeps its order).
@@ -951,9 +982,15 @@ fn optimize_alternation(b: *Builder, tree: u32) Allocator.Error!Opt {
     const left = lo.node;
     const right = ro.node;
     // `a|` => `a?`
-    if (left != NONE and right == NONE) return .{ .node = try add(b, .{ .tag = .optional, .a = left }), .changes = 1 };
+    if (left != NONE and right == NONE) return .{
+        .node = try add(b, .{ .tag = .optional, .a = left }),
+        .changes = 1,
+    };
     // `|a` => `a??`
-    if (right != NONE and left == NONE) return .{ .node = try add(b, .{ .tag = .optional_lazy, .a = right }), .changes = 1 };
+    if (right != NONE and left == NONE) return .{
+        .node = try add(b, .{ .tag = .optional_lazy, .a = right }),
+        .changes = 1,
+    };
     // `|` => nil
     if (left == NONE and right == NONE) return .{ .node = NONE, .changes = 1 };
     const lt = tag_of(b, left).?;
@@ -1079,9 +1116,19 @@ fn optimize_subtree(b: *Builder, tree: u32) Allocator.Error!Opt {
 
 fn optimize_node(b: *Builder, tree: u32) Allocator.Error!Opt {
     switch (b.nodes.items(.tag)[tree]) {
-        .code_point, .wildcard, .anchor, .word_boundary, .match_all => return .{ .node = tree, .changes = 0 },
+        .code_point, .wildcard, .anchor, .word_boundary, .match_all => return .{
+            .node = tree,
+            .changes = 0,
+        },
         .concat => return optimize_concat(b, tree),
-        .repeat_zero, .repeat_zero_lazy, .repeat_one, .repeat_one_lazy, .repeat_n, .optional, .optional_lazy => {
+        .repeat_zero,
+        .repeat_zero_lazy,
+        .repeat_one,
+        .repeat_one_lazy,
+        .repeat_n,
+        .optional,
+        .optional_lazy,
+        => {
             const o = try optimize_subtree(b, b.nodes.items(.a)[tree]);
             b.nodes.items(.a)[tree] = o.node;
             if (o.node == NONE) return .{ .node = NONE, .changes = o.changes + 1 };
@@ -1135,8 +1182,22 @@ pub const Opcode = enum(u8) {
 /// An opcode's size with its operands.
 fn op_size(op: Opcode) usize {
     return switch (op) {
-        .match, .wildcard, .assert_start, .assert_end, .assert_word_boundary, .assert_non_word_boundary, .match_all_and_escape => 1,
-        .byte, .code_point_class, .code_point_class_negated, .save, .wait_for_byte, .wait_for_code_point_class, .wait_for_code_point_class_negated => 2,
+        .match,
+        .wildcard,
+        .assert_start,
+        .assert_end,
+        .assert_word_boundary,
+        .assert_non_word_boundary,
+        .match_all_and_escape,
+        => 1,
+        .byte,
+        .code_point_class,
+        .code_point_class_negated,
+        .save,
+        .wait_for_byte,
+        .wait_for_code_point_class,
+        .wait_for_code_point_class_negated,
+        => 2,
         .jump => 3,
         .code_point, .wait_for_code_point, .split => 5,
     };
@@ -1145,7 +1206,8 @@ fn op_size(op: Opcode) usize {
 const SPLIT_SIZE = 5;
 const JUMP_SIZE = 3;
 
-pub const ClassSpan = struct { code_points_start: u32, code_points_len: u32, ranges_start: u32, ranges_len: u32 };
+pub const ClassSpan =
+    struct { code_points_start: u32, code_points_len: u32, ranges_start: u32, ranges_len: u32 };
 
 /// A compiled pattern. Its slices are of the arena given to compile.
 pub const Program = struct {
@@ -1199,8 +1261,15 @@ pub const Skip = struct {
 fn class_exact(b: *const Builder, span: ClassSpan, n: u32) bool {
     const x = b.nodes.get(n);
     if (span.code_points_len != x.b or span.ranges_len != x.d) return false;
-    if (!std.mem.eql(i32, b.code_points.items[span.code_points_start..][0..span.code_points_len], b.code_points.items[x.a..][0..x.b])) return false;
-    for (b.ranges.items[span.ranges_start..][0..span.ranges_len], b.ranges.items[x.c..][0..x.d]) |p, q| {
+    if (!std.mem.eql(
+        i32,
+        b.code_points.items[span.code_points_start..][0..span.code_points_len],
+        b.code_points.items[x.a..][0..x.b],
+    )) return false;
+    for (
+        b.ranges.items[span.ranges_start..][0..span.ranges_len],
+        b.ranges.items[x.c..][0..x.d],
+    ) |p, q| {
         if (p.lower != q.lower or p.upper != q.upper) return false;
     }
     return true;
@@ -1245,7 +1314,15 @@ fn map_all_classes(
                 }
             }
             b.class_index[tree] = @truncate(out.items.len);
-            try out.append(b.arena, .{ .code_points_start = x.a, .code_points_len = x.b, .ranges_start = x.c, .ranges_len = x.d });
+            try out.append(
+                b.arena,
+                .{
+                    .code_points_start = x.a,
+                    .code_points_len = x.b,
+                    .ranges_start = x.c,
+                    .ranges_len = x.d,
+                },
+            );
         },
     }
 }
@@ -1283,7 +1360,10 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
         .code_point => {
             const r: i32 = @bitCast(x.a);
             if (!b.flags.unicode or r < 0xFF) {
-                try code.appendSlice(a, &.{ @backingInt(Opcode.byte), @truncate(@as(u32, @bitCast(r))) });
+                try code.appendSlice(
+                    a,
+                    &.{ @backingInt(Opcode.byte), @truncate(@as(u32, @bitCast(r))) },
+                );
             } else {
                 var buf: [5]u8 = undefined;
                 buf[0] = @backingInt(Opcode.code_point);
@@ -1296,24 +1376,43 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
             try code.appendSlice(a, &.{ @backingInt(op), b.class_index[node] });
         },
         .wildcard => try code.append(a, @backingInt(Opcode.wildcard)),
-        .anchor => try code.append(a, @backingInt(if (x.flag) Opcode.assert_start else Opcode.assert_end)),
-        .word_boundary => try code.append(a, @backingInt(if (x.flag) Opcode.assert_non_word_boundary else Opcode.assert_word_boundary)),
+        .anchor => try code.append(
+            a,
+            @backingInt(if (x.flag) Opcode.assert_start else Opcode.assert_end),
+        ),
+        .word_boundary => try code.append(
+            a,
+            @backingInt(
+                if (x.flag) Opcode.assert_non_word_boundary else Opcode.assert_word_boundary,
+            ),
+        ),
         .group => {
             if (x.flag) try code.appendSlice(a, &.{ @backingInt(Opcode.save), @truncate(2 * x.b) });
             try emit(b, x.a, depth + 1);
-            if (x.flag) try code.appendSlice(a, &.{ @backingInt(Opcode.save), @truncate(2 * x.b + 1) });
+            if (x.flag) try code.appendSlice(
+                a,
+                &.{ @backingInt(Opcode.save), @truncate(2 * x.b + 1) },
+            );
         },
         .alternation => {
             const at = code.items.len;
             try code.appendNTimes(a, 0, SPLIT_SIZE);
             try emit(b, x.a, depth + 1);
             const left_len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
-            code.items[at..][0..SPLIT_SIZE].* = split_bytes(SPLIT_SIZE, SPLIT_SIZE + left_len + JUMP_SIZE);
+            code.items[at..][0..SPLIT_SIZE].* = split_bytes(
+                SPLIT_SIZE,
+                SPLIT_SIZE + left_len + JUMP_SIZE,
+            );
             try code.appendSlice(a, &.{ @backingInt(Opcode.jump), 0, 0 });
             const right_at = code.items.len;
             try emit(b, x.b, depth + 1);
             const right_len: i64 = @intCast(code.items.len - right_at);
-            std.mem.writeInt(i16, code.items[right_at - 2 ..][0..2], @truncate(right_len + JUMP_SIZE), ENDIAN);
+            std.mem.writeInt(
+                i16,
+                code.items[right_at - 2 ..][0..2],
+                @truncate(right_len + JUMP_SIZE),
+                ENDIAN,
+            );
         },
         .concat => for (list(b, node)) |n| {
             try emit(b, n, depth + 1);
@@ -1335,7 +1434,10 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
             const at = code.items.len;
             try emit(b, x.a, depth + 1);
             const len: i64 = @intCast(code.items.len - at);
-            const split = if (x.tag == .repeat_one) split_bytes(-len, SPLIT_SIZE) else split_bytes(SPLIT_SIZE, -len);
+            const split = if (x.tag == .repeat_one) split_bytes(-len, SPLIT_SIZE) else split_bytes(
+                SPLIT_SIZE,
+                -len,
+            );
             try code.appendSlice(a, &split);
         },
         .repeat_n => try emit_repeat(b, x, depth + 1),
@@ -1344,7 +1446,10 @@ fn emit(b: *Builder, node: u32, depth: u32) Error!void {
             try code.appendNTimes(a, 0, SPLIT_SIZE);
             try emit(b, x.a, depth + 1);
             const len: i64 = @intCast(code.items.len - at - SPLIT_SIZE);
-            code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .optional) split_bytes(SPLIT_SIZE, SPLIT_SIZE + len) else split_bytes(SPLIT_SIZE + len, SPLIT_SIZE);
+            code.items[at..][0..SPLIT_SIZE].* = if (x.tag == .optional) split_bytes(
+                SPLIT_SIZE,
+                SPLIT_SIZE + len,
+            ) else split_bytes(SPLIT_SIZE + len, SPLIT_SIZE);
         },
         .match_all => try code.append(a, @backingInt(Opcode.match_all_and_escape)),
     }
@@ -1379,11 +1484,23 @@ fn emit_repeat(b: *Builder, x: Node, depth: u32) Error!void {
     } else { // e{N,M} => e^N e?^(M-N), with a lazy split
         assert(lower >= 0 and upper > 0);
         try repeat_append(code, a, inside, &.{}, lower);
-        try repeat_append(code, a, inside, &split_bytes(SPLIT_SIZE + len, SPLIT_SIZE), upper - lower);
+        try repeat_append(
+            code,
+            a,
+            inside,
+            &split_bytes(SPLIT_SIZE + len, SPLIT_SIZE),
+            upper - lower,
+        );
     }
 }
 
-fn repeat_append(code: *Code, a: Allocator, inside: []const u8, head: []const u8, count: i64) Error!void {
+fn repeat_append(
+    code: *Code,
+    a: Allocator,
+    inside: []const u8,
+    head: []const u8,
+    count: i64,
+) Error!void {
     if (inside.len + head.len == 0) return;
     var i: i64 = 0;
     while (i < count) : (i += 1) {
@@ -1403,7 +1520,16 @@ fn compile(b: *Builder, tree: u32) Error!Program {
     var code: Code = .empty;
     var classes: std.ArrayList(ClassSpan) = .empty;
     if (tree == NONE) {
-        try code.appendSlice(a, &.{ @backingInt(Opcode.save), 0, @backingInt(Opcode.save), 1, @backingInt(Opcode.match) });
+        try code.appendSlice(
+            a,
+            &.{
+                @backingInt(Opcode.save),
+                0,
+                @backingInt(Opcode.save),
+                1,
+                @backingInt(Opcode.match),
+            },
+        );
     } else {
         b.class_index = try a.alloc(u8, b.nodes.len);
         try map_all_classes(b, tree, &classes, 0);
@@ -1436,14 +1562,26 @@ fn compile(b: *Builder, tree: u32) Error!Program {
     var ranges: std.ArrayList(Range) = .empty;
     const spans = try a.alloc(ClassSpan, classes.items.len);
     for (classes.items, spans) |c, *s| {
-        s.* = .{ .code_points_start = @intCast(code_points.items.len), .code_points_len = c.code_points_len, .ranges_start = @intCast(ranges.items.len), .ranges_len = c.ranges_len };
+        s.* = .{
+            .code_points_start = @intCast(code_points.items.len),
+            .code_points_len = c.code_points_len,
+            .ranges_start = @intCast(ranges.items.len),
+            .ranges_len = c.ranges_len,
+        };
         try code_points.appendSlice(
             a,
             b.code_points.items[c.code_points_start..][0..c.code_points_len],
         );
         try ranges.appendSlice(a, b.ranges.items[c.ranges_start..][0..c.ranges_len]);
     }
-    var program: Program = .{ .code = code.items, .class_code_points = code_points.items, .class_ranges = ranges.items, .classes = spans, .ops = ops, .save_top = save_top };
+    var program: Program = .{
+        .code = code.items,
+        .class_code_points = code_points.items,
+        .class_ranges = ranges.items,
+        .classes = spans,
+        .ops = ops,
+        .save_top = save_top,
+    };
     program.facts = try facts_of(a, &program, b.flags.unicode);
     return program;
 }
@@ -1497,7 +1635,9 @@ fn facts_of(arena: Allocator, p: *const Program, unicode: bool) Allocator.Error!
         facts.prefix_first_len = @intCast(first_len);
     }
     if (text.items.len == 0 or pc + 3 != code.len) return facts;
-    if (code[pc] != @backingInt(Opcode.save) or code[pc + 1] != 1 or code[pc + 2] != @backingInt(Opcode.match)) return facts;
+    if (code[pc] != @backingInt(Opcode.save) or code[pc + 1] != 1 or code[pc + 2] != @backingInt(
+        Opcode.match,
+    )) return facts;
     assert(first_len > 0 and first_len <= 4);
     facts.literal = text.items;
     facts.literal_first_len = @intCast(first_len);
@@ -1678,7 +1818,11 @@ fn extend_at(code: []u8, pc: usize, at: usize) bool {
 
 /// regex.create: parse, optimize and compile pattern into arena.
 pub fn create(arena: Allocator, pattern: []const u8, flags: Flags) Error!Program {
-    var b: Builder = .{ .arena = arena, .flags = flags, .t = .{ .ignore_whitespace = flags.ignore_whitespace, .src = "" } };
+    var b: Builder = .{
+        .arena = arena,
+        .flags = flags,
+        .t = .{ .ignore_whitespace = flags.ignore_whitespace, .src = "" },
+    };
     const ast = parse(&b, pattern) catch |e| return switch (e) {
         error.UnexpectedEof => error.BadRegex,
         error.BadRegex => error.BadRegex,
@@ -1725,7 +1869,12 @@ pub const Machine = struct {
         errdefer gpa.free(threads);
         const next_threads = try gpa.alloc(Thread, p.ops + 1);
         errdefer gpa.free(next_threads);
-        var m: Machine = .{ .busy = busy, .threads = threads, .next_threads = next_threads, .save_budget = 0 };
+        var m: Machine = .{
+            .busy = busy,
+            .threads = threads,
+            .next_threads = next_threads,
+            .save_budget = 0,
+        };
         try m.stack.ensureTotalCapacity(gpa, p.ops + 1);
         const fixed = words * 8 + 2 * @max(1, p.ops -| 1) * 16;
         m.save_budget = (bytes_max -| fixed) / @sizeOf(Saved);
@@ -1786,7 +1935,14 @@ fn new_save(gpa: Allocator, m: *Machine, from: u32) error{ OutOfMemory, Over }!u
 /// add_thread: follows jumps, splits, saves and assertions from pc; the threads that wait on
 /// a code point go to next_threads. The first branch of a split goes first (an explicit
 /// stack, no recursion).
-fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_in: u32, pc_in: usize) error{ OutOfMemory, Over }!void {
+fn add_thread(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    len: usize,
+    saved_in: u32,
+    pc_in: usize,
+) error{ OutOfMemory, Over }!void {
     const code = p.code;
     const base = m.stack.items.len;
     m.stack.appendAssumeCapacity(.{ .pc = @intCast(pc_in), .saved = saved_in });
@@ -1838,7 +1994,11 @@ fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_
                         continue :resolve;
                     }
                 },
-                .wait_for_byte, .wait_for_code_point, .wait_for_code_point_class, .wait_for_code_point_class_negated => {
+                .wait_for_byte,
+                .wait_for_code_point,
+                .wait_for_code_point_class,
+                .wait_for_code_point_class_negated,
+                => {
                     if (wait_passes(p, op, pc, m.next_code_point)) {
                         assert(m.stack.items.len < m.stack.capacity);
                         // add_thread runs before the wait thread is queued
@@ -1854,7 +2014,14 @@ fn add_thread(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved_
 }
 
 /// A nested add_thread (from a wait opcode): the same walk on the shared stack.
-fn add_thread_nested(gpa: Allocator, m: *Machine, p: *const Program, len: usize, saved: u32, pc: usize) error{ OutOfMemory, Over }!void {
+fn add_thread_nested(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    len: usize,
+    saved: u32,
+    pc: usize,
+) error{ OutOfMemory, Over }!void {
     return add_thread(gpa, m, p, len, saved, pc);
 }
 
@@ -1879,7 +2046,14 @@ fn decode_at(memory: []const u8, at: usize, unicode: bool) Decoded {
 /// no thread or at the end. error.Over: past the memory budget.
 /// A pure literal program takes a substring search; the others run the Pike VM, which skips
 /// the frames where only the opening wait thread lives and cannot start a match.
-pub fn run(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, pos: usize, unicode: bool) error{ OutOfMemory, Over }!RunResult {
+pub fn run(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    pos: usize,
+    unicode: bool,
+) error{ OutOfMemory, Over }!RunResult {
     assert(p.facts.unicode == unicode);
     if (p.facts.literal.len > 0) return run_literal(m, p, memory, pos);
     return run_pike(gpa, m, p, memory, pos, unicode, true);
@@ -1887,7 +2061,15 @@ pub fn run(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, p
 
 /// The Pike VM. skip: move past the frames where only the opening wait thread lives and the
 /// next code point cannot pass it (false: every frame, the reference of the tests).
-fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, pos: usize, unicode: bool, comptime skip: bool) error{ OutOfMemory, Over }!RunResult {
+fn run_pike(
+    gpa: Allocator,
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    pos: usize,
+    unicode: bool,
+    comptime skip: bool,
+) error{ OutOfMemory, Over }!RunResult {
     assert(pos <= memory.len);
     var result: RunResult = .{ .stop = pos };
     m.saves.clearRetainingCapacity();
@@ -1905,7 +2087,8 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
         m.next_code_point = d.r;
         m.next_code_point_size = d.size;
     } else if (memory.len > 0) {
-        // at the end the reference engine reads one byte past the subject; only threads never run see it
+        // at the end the reference engine reads one byte past the subject; only threads never run
+        // see it
         m.next_code_point = if (pos < memory.len) memory[pos] else 0;
         m.next_code_point_size = 1;
     }
@@ -1920,7 +2103,12 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
     const code = p.code;
     // bounded: one frame per code point of the subject
     while (true) {
-        if (skip and p.facts.skip.on and m.top == 1 and m.threads[0].pc == 0) try skip_quiet_frames(m, p, memory, unicode);
+        if (skip and p.facts.skip.on and m.top == 1 and m.threads[0].pc == 0) try skip_quiet_frames(
+            m,
+            p,
+            memory,
+            unicode,
+        );
         @memset(m.busy, 0);
         assert(m.string_pointer <= memory.len);
         const current = m.next_code_point;
@@ -1943,13 +2131,46 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
                     result.saved = m.saves.items[t.saved];
                     break :threads;
                 },
-                .byte => if (current == code[pc + 1]) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
-                .code_point => if (current == std.mem.readInt(i32, code[pc + 1 ..][0..4], ENDIAN)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 5),
-                .code_point_class => if (class_has(p, code[pc + 1], current)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
-                .code_point_class_negated => if (!class_has(p, code[pc + 1], current)) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
+                .byte => if (current == code[pc + 1]) try add_thread(
+                    gpa,
+                    m,
+                    p,
+                    memory.len,
+                    t.saved,
+                    pc + 2,
+                ),
+                .code_point => if (current == std.mem.readInt(
+                    i32,
+                    code[pc + 1 ..][0..4],
+                    ENDIAN,
+                )) try add_thread(gpa, m, p, memory.len, t.saved, pc + 5),
+                .code_point_class => if (class_has(p, code[pc + 1], current)) try add_thread(
+                    gpa,
+                    m,
+                    p,
+                    memory.len,
+                    t.saved,
+                    pc + 2,
+                ),
+                .code_point_class_negated => if (!class_has(
+                    p,
+                    code[pc + 1],
+                    current,
+                )) try add_thread(gpa, m, p, memory.len, t.saved, pc + 2),
                 .wildcard => try add_thread(gpa, m, p, memory.len, t.saved, pc + 1),
-                .wait_for_byte, .wait_for_code_point, .wait_for_code_point_class, .wait_for_code_point_class_negated => {
-                    if (wait_passes(p, op, pc, m.next_code_point)) try add_thread(gpa, m, p, memory.len, t.saved, pc + op_size(op));
+                .wait_for_byte,
+                .wait_for_code_point,
+                .wait_for_code_point_class,
+                .wait_for_code_point_class_negated,
+                => {
+                    if (wait_passes(p, op, pc, m.next_code_point)) try add_thread(
+                        gpa,
+                        m,
+                        p,
+                        memory.len,
+                        t.saved,
+                        pc + op_size(op),
+                    );
                     push_next(m, pc, t.saved);
                 },
                 .match_all_and_escape => {
@@ -1978,11 +2199,20 @@ fn run_pike(gpa: Allocator, m: *Machine, p: *const Program, memory: []const u8, 
 /// With a prefix the run moves to the next position that starts with it; the positions left
 /// out whose code point is the prefix's first start a thread each that dies inside the prefix after
 /// one capture copy (Save 0): saves_skipped counts these copies against the budget.
-fn skip_quiet_frames(m: *Machine, p: *const Program, memory: []const u8, unicode: bool) error{Over}!void {
+fn skip_quiet_frames(
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    unicode: bool,
+) error{Over}!void {
     const at = m.string_pointer;
     if (at + 1 >= memory.len) return;
     if (unicode and is_continuation(memory[at])) return;
-    const q = if (p.facts.prefix.len > 0) try skip_to_prefix(m, p, memory, at + 1) else skip_find(&p.facts.skip, memory, at + 1) orelse memory.len;
+    const q = if (p.facts.prefix.len > 0) try skip_to_prefix(m, p, memory, at + 1) else skip_find(
+        &p.facts.skip,
+        memory,
+        at + 1,
+    ) orelse memory.len;
     assert(q > at);
     var r = q - 1;
     if (unicode) {
@@ -2000,7 +2230,12 @@ fn skip_quiet_frames(m: *Machine, p: *const Program, memory: []const u8, unicode
 /// The first position >= from that starts with the prefix (memory.len: NONE); counts the
 /// starts of the prefix's first code point before it in saves_skipped. error.Over: the copies of
 /// these starts pass the budget, as they would in the plain run.
-fn skip_to_prefix(m: *Machine, p: *const Program, memory: []const u8, from: usize) error{Over}!usize {
+fn skip_to_prefix(
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    from: usize,
+) error{Over}!usize {
     const prefix = p.facts.prefix;
     const first = prefix[0..p.facts.prefix_first_len];
     var i = from;
@@ -2075,16 +2310,25 @@ fn find_literal(hay: []const u8, from: usize, needle: []const u8) ?usize {
         }
     }
     while (i + needle.len <= hay.len) : (i += 1) {
-        if (hay[i] == needle[0] and std.mem.eql(u8, hay[i + 1 .. i + needle.len], needle[1..])) return i;
+        if (hay[i] == needle[0] and std.mem.eql(
+            u8,
+            hay[i + 1 .. i + needle.len],
+            needle[1..],
+        )) return i;
     }
     return null;
 }
 
 /// A pure literal program without the VM. The VM's run: the wait thread starts a thread at
 /// each position whose code point is the literal's first, each with one capture copy (Save 0),
-/// until the leftmost match; the match takes one more (Save 1) and is the first thread of its frame,
-/// so the run stops at the match end; with no match the wait thread lives to the end.
-fn run_literal(m: *Machine, p: *const Program, memory: []const u8, pos: usize) error{Over}!RunResult {
+/// until the leftmost match; the match takes one more (Save 1) and is the first thread of its
+/// frame, so the run stops at the match end; with no match the wait thread lives to the end.
+fn run_literal(
+    m: *Machine,
+    p: *const Program,
+    memory: []const u8,
+    pos: usize,
+) error{Over}!RunResult {
     assert(pos <= memory.len);
     const literal = p.facts.literal;
     m.over = false;
@@ -2166,7 +2410,9 @@ test "bad patterns fail to compile" {
     // Method: each pattern breaks one parser rule.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for ([_][]const u8{ "(a", "a{0}", "a{2,1}", "[a", "()", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)" }) |pattern| {
+    for (
+        [_][]const u8{ "(a", "a{0}", "a{2,1}", "[a", "()", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)" },
+    ) |pattern| {
         try testing.expectError(error.BadRegex, create(arena.allocator(), pattern, .{}));
     }
     try testing.expectError(error.ProgramTooBig, create(arena.allocator(), "a{40000}", .{}));
@@ -2174,7 +2420,11 @@ test "bad patterns fail to compile" {
 
 /// A builder with one wildcard node, for the depth limit tests.
 fn test_builder(arena: Allocator) Allocator.Error!struct { Builder, u32 } {
-    var b: Builder = .{ .arena = arena, .flags = .{}, .t = .{ .ignore_whitespace = false, .src = "" } };
+    var b: Builder = .{
+        .arena = arena,
+        .flags = .{},
+        .t = .{ .ignore_whitespace = false, .src = "" },
+    };
     const node = try add(&b, .{ .tag = .wildcard });
     return .{ b, node };
 }
@@ -2211,9 +2461,31 @@ fn create_as_exec(arena: Allocator, pattern: []const u8, flags: Flags) Error!Pro
 }
 
 const GEN_CHARS = [_][]const u8{ "a", "b", "c", "A", "1", "_", " ", "é", "€" };
-const GEN_CLASSES = [_][]const u8{ "[ab]", "[^a ]", "[a-c1]", "[é€]", "[^é]", "\\d", "\\w", "\\s", "\\W", "\\D", "." };
-const GEN_QUANTIFIERS = [_][]const u8{ "*", "+", "?", "*?", "+?", "??", "{1,2}", "{2}", "{0,1}", "{1,}" };
-const GEN_SUBJECT_PIECES = [_][]const u8{ "a", "b", "c", "A", " ", "1", "_", "\n", "é", "€", "ab", "abc", "ba" };
+const GEN_CLASSES = [_][]const u8{
+    "[ab]", "[^a ]", "[a-c1]",
+    "[é€]",
+    "[^é]",
+    "\\d",  "\\w",   "\\s",
+    "\\W",  "\\D",   ".",
+};
+const GEN_QUANTIFIERS = [_][]const u8{
+    "*",
+    "+",
+    "?",
+    "*?",
+    "+?",
+    "??",
+    "{1,2}",
+    "{2}",
+    "{0,1}",
+    "{1,}",
+};
+const GEN_SUBJECT_PIECES = [_][]const u8{
+    "a",  "b",   "c",  "A", " ", "1", "_", "\n",
+    "é",
+    "€",
+    "ab", "abc", "ba",
+};
 const GEN_BYTE_PIECES = [_][]const u8{ "\x00", "\xff", "\x80", "\xc3" };
 
 fn pick(rng: std.Random, choices: []const []const u8) []const u8 {
@@ -2221,7 +2493,13 @@ fn pick(rng: std.Random, choices: []const []const u8) []const u8 {
 }
 
 /// A random pattern of the supported syntax. Recursion: bounded by depth (at most 3).
-fn gen_regex(rng: std.Random, gpa: Allocator, out: *std.ArrayList(u8), groups: *u32, depth: u32) Allocator.Error!void {
+fn gen_regex(
+    rng: std.Random,
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    groups: *u32,
+    depth: u32,
+) Allocator.Error!void {
     const items = rng.intRangeAtMost(u32, 1, 4);
     for (0..items) |_| {
         switch (rng.uintLessThan(u32, 20)) {
@@ -2257,9 +2535,17 @@ fn gen_pattern(rng: std.Random, gpa: Allocator, out: *std.ArrayList(u8)) Allocat
     if (shape >= 1) try gen_regex(rng, gpa, out, &groups, 0);
 }
 
-fn gen_subject(rng: std.Random, gpa: Allocator, out: *std.ArrayList(u8), unicode: bool) Allocator.Error!void {
+fn gen_subject(
+    rng: std.Random,
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    unicode: bool,
+) Allocator.Error!void {
     out.clearRetainingCapacity();
-    const pieces = if (rng.uintLessThan(u32, 5) == 0) rng.uintLessThan(u32, 120) else rng.uintLessThan(u32, 24);
+    const pieces = if (rng.uintLessThan(u32, 5) == 0) rng.uintLessThan(
+        u32,
+        120,
+    ) else rng.uintLessThan(u32, 24);
     for (0..pieces) |_| {
         if (!unicode and rng.uintLessThan(u32, 8) == 0) {
             try out.appendSlice(gpa, pick(rng, &GEN_BYTE_PIECES));
@@ -2312,19 +2598,31 @@ test "run's fast paths give the plain Pike VM's results" {
         if (p.facts.literal.len > 0) literals += 1;
         if (p.facts.skip.on) skips += 1;
         if (p.facts.prefix.len > 0 and p.facts.literal.len == 0) prefixes += 1;
-        const bytes_max: usize = if (rng.uintLessThan(u32, 4) == 0) rng.uintLessThan(usize, 4000) else 1 << 20;
+        const bytes_max: usize = if (rng.uintLessThan(u32, 4) == 0) rng.uintLessThan(
+            usize,
+            4000,
+        ) else 1 << 20;
         var m = try Machine.init(gpa, &p, bytes_max);
         defer m.deinit(gpa);
         for (0..3) |_| {
             try gen_subject(rng, gpa, &subject, flags.unicode);
             const s = subject.items;
-            errdefer std.debug.print("pattern \"{s}\" flags {any} subject \"{s}\"\n", .{ pattern.items, flags, s });
+            errdefer std.debug.print(
+                "pattern \"{s}\" flags {any} subject \"{s}\"\n",
+                .{ pattern.items, flags, s },
+            );
             if (s.len <= 48) {
                 for (0..s.len + 1) |pos| try expect_same_run(&m, &p, s, pos, flags.unicode);
             } else {
                 try expect_same_run(&m, &p, s, 0, flags.unicode);
                 try expect_same_run(&m, &p, s, s.len, flags.unicode);
-                for (0..12) |_| try expect_same_run(&m, &p, s, rng.uintAtMost(usize, s.len), flags.unicode);
+                for (0..12) |_| try expect_same_run(
+                    &m,
+                    &p,
+                    s,
+                    rng.uintAtMost(usize, s.len),
+                    flags.unicode,
+                );
             }
         }
     }
@@ -2333,14 +2631,56 @@ test "run's fast paths give the plain Pike VM's results" {
     try testing.expect(prefixes > 50);
 }
 
-const GOLDEN_ATOMS = [_][]const u8{ "a", "b", "c", "A", "1", "_", " ", "é", "€", "\\n", "\\t", "\\.", "\\(", ")", ".", "^", "$", "\\b", "\\B", "#", "\\q" };
-const GOLDEN_CLASSES = [_][]const u8{ "[ab]", "[ba]", "[aab]", "[abc]", "[a-c]", "[a-cc-e]", "[a-ca]", "[^a ]", "[a-c1]", "[é€]", "[^é]", "[a-zA-Z0-9_]", "[\\d\\s]", "[\\w-]", "[a-]", "[]", "[^]", "[\\]x]", "[é-ü]", "[zyx]", "[ac-eb]", "[a-ce-gc-f]", "\\d", "\\w", "\\s", "\\W", "\\D", "\\S", "[" };
-const GOLDEN_QUANTIFIERS = [_][]const u8{ "*", "+", "?", "*?", "+?", "??", "{1,2}", "{2}", "{0,1}", "{1,}", "{,3}", "{2,5}", "{0,}", "{3}", "{0}", "{2,1}", "{x}", "{1_0}", "{900}", "{40,}", "{" };
+const GOLDEN_ATOMS = [_][]const u8{
+    "a",   "b",   "c",   "A",   "1",   "_", " ",
+    "é",
+    "€",
+    "\\n", "\\t", "\\.", "\\(", ")",   ".", "^",
+    "$",   "\\b", "\\B", "#",   "\\q",
+};
+const GOLDEN_CLASSES = [_][]const u8{
+    "[ab]",         "[ba]",     "[aab]",       "[abc]", "[a-c]", "[a-cc-e]", "[a-ca]", "[^a ]",
+    "[a-c1]",
+    "[é€]",
+    "[^é]",
+    "[a-zA-Z0-9_]", "[\\d\\s]", "[\\w-]",      "[a-]",  "[]",    "[^]",      "[\\]x]",
+    "[é-ü]",
+    "[zyx]",        "[ac-eb]",  "[a-ce-gc-f]", "\\d",   "\\w",   "\\s",      "\\W",    "\\D",
+    "\\S",          "[",
+};
+const GOLDEN_QUANTIFIERS = [_][]const u8{
+    "*",
+    "+",
+    "?",
+    "*?",
+    "+?",
+    "??",
+    "{1,2}",
+    "{2}",
+    "{0,1}",
+    "{1,}",
+    "{,3}",
+    "{2,5}",
+    "{0,}",
+    "{3}",
+    "{0}",
+    "{2,1}",
+    "{x}",
+    "{1_0}",
+    "{900}",
+    "{40,}",
+    "{",
+};
 const GOLDEN_WORDS = [_][]const u8{ "a", "b", "ab", "abc", "ba", "é", "[ab]" };
 
 /// A random pattern for the compiler's golden test: every node kind, optimizer rule and
 /// limit, valid or not. Recursion: bounded by depth (at most 3).
-fn golden_regex(rng: std.Random, gpa: Allocator, out: *std.ArrayList(u8), depth: u32) Allocator.Error!void {
+fn golden_regex(
+    rng: std.Random,
+    gpa: Allocator,
+    out: *std.ArrayList(u8),
+    depth: u32,
+) Allocator.Error!void {
     const items = rng.intRangeAtMost(u32, 1, 5);
     for (0..items) |_| {
         switch (rng.uintLessThan(u32, 16)) {
@@ -2394,7 +2734,15 @@ fn program_digest(result: Error!Program) u64 {
     const f = p.facts;
     h.update(f.literal);
     h.update(f.prefix);
-    h.update(&.{ @intFromBool(f.unicode), f.literal_first_len, f.prefix_first_len, @intFromBool(f.skip.on), f.skip.ranges });
+    h.update(
+        &.{
+            @intFromBool(f.unicode),
+            f.literal_first_len,
+            f.prefix_first_len,
+            @intFromBool(f.skip.on),
+            f.skip.ranges,
+        },
+    );
     h.update(std.mem.asBytes(&f.skip.set.masks));
     h.update(&f.skip.ranges_lo);
     h.update(&f.skip.ranges_width);
@@ -2432,7 +2780,11 @@ test "the compiler gives the programs of the reference compiler" {
             error.BadRegex, error.ProgramTooBig => errors += 1,
         }
         const digest = program_digest(result);
-        const want = try std.fmt.parseInt(u64, lines.next() orelse return error.TestUnexpectedResult, 16);
+        const want = try std.fmt.parseInt(
+            u64,
+            lines.next() orelse return error.TestUnexpectedResult,
+            16,
+        );
         errdefer std.debug.print("pattern \"{s}\" flags {any}\n", .{ pattern.items, flags });
         try testing.expectEqual(want, digest);
     }
@@ -2459,7 +2811,10 @@ test "the literal search and the skip scan find every position" {
                 @memcpy(hay[at..][0..3], "xyz");
                 if (at >= 2) @memcpy(hay[at - 2 ..][0..2], "xy");
                 try testing.expectEqual(@as(?usize, at), find_literal(hay[0..len], 0, "xyz"));
-                try testing.expectEqual(@as(?usize, null), find_literal(hay[0..len], at + 1, "xyz"));
+                try testing.expectEqual(
+                    @as(?usize, null),
+                    find_literal(hay[0..len], at + 1, "xyz"),
+                );
             }
         }
     }

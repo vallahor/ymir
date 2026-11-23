@@ -46,7 +46,18 @@ pub const ExecError = error{
 /// b (bytes, not UTF-8), m (^ and $ at each line). strict: more than max_matches matches is
 /// an error. out_max bounds out's length. last: where the previous match of the same scan
 /// ended (-1: none): an empty match there is refused. Returns the groups per match.
-pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in: []const u8, init: isize, max_matches: usize, out: *std.ArrayList(i64), strict: bool, out_max: usize, last: isize) (ExecError || Allocator.Error)!usize {
+pub fn exec(
+    gpa: Allocator,
+    s: []const u8,
+    pattern_in: []const u8,
+    flag_text_in: []const u8,
+    init: isize,
+    max_matches: usize,
+    out: *std.ArrayList(i64),
+    strict: bool,
+    out_max: usize,
+    last: isize,
+) (ExecError || Allocator.Error)!usize {
     if (pattern_in.len > PATTERN_MAX) return error.PatternTooLong;
     if (init < 0 or init > s.len) return error.InitPastEnd;
     var pattern = pattern_in;
@@ -73,13 +84,17 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
     }
     try check_syntax(pattern);
     // Unicode mode must not see invalid UTF-8; byte mode reads one byte per step
-    if (!std.unicode.utf8ValidateSlice(s) or !std.unicode.utf8ValidateSlice(pattern)) flags.unicode = false;
+    if (!std.unicode.utf8ValidateSlice(s) or
+        !std.unicode.utf8ValidateSlice(pattern)) flags.unicode = false;
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     // the compile's memory: a stack buffer first (no locked arena call per node), then the arena
     var compile_buffer: [COMPILE_BUFFER_SIZE]u8 = undefined;
-    var compile_state: std.heap.BufferFirstAllocator = .init(&compile_buffer, arena_state.allocator());
+    var compile_state: std.heap.BufferFirstAllocator = .init(
+        &compile_buffer,
+        arena_state.allocator(),
+    );
     const arena = compile_state.allocator();
     var compiled = pattern;
     if (!flags.unicode) {
@@ -99,7 +114,16 @@ pub fn exec(gpa: Allocator, s: []const u8, pattern_in: []const u8, flag_text_in:
     const groups = program.save_top / 2 + 1;
     var m = try pike.Machine.init(gpa, &program, RUN_BYTES);
     defer m.deinit(gpa);
-    var scan: Scan = .{ .gpa = gpa, .m = &m, .p = &program, .groups = groups, .unicode = flags.unicode, .out = out, .out_max = out_max, .last_end = last };
+    var scan: Scan = .{
+        .gpa = gpa,
+        .m = &m,
+        .p = &program,
+        .groups = groups,
+        .unicode = flags.unicode,
+        .out = out,
+        .out_max = out_max,
+        .last_end = last,
+    };
     // m: each line (without its "\n") is a subject of its own, so ^ and $ hold at line bounds
     // and a match never spans a newline
     const limit = if (strict) max_matches + 1 else max_matches;
@@ -164,7 +188,14 @@ const Scan = struct {
 };
 
 /// The matches in s[start..end] (a subject of its own) from byte from; offsets in out are of s.
-fn segment(scan: *Scan, whole: []const u8, start: usize, end: usize, from: usize, max_matches: usize) (error{ SubjectTooLarge, MemoryLimit, WorkLimit, IntsLimit } || Allocator.Error)!void {
+fn segment(
+    scan: *Scan,
+    whole: []const u8,
+    start: usize,
+    end: usize,
+    from: usize,
+    max_matches: usize,
+) (error{ SubjectTooLarge, MemoryLimit, WorkLimit, IntsLimit } || Allocator.Error)!void {
     const s = whole[start..end];
     assert(from >= start);
     var pos = from - start;
@@ -230,12 +261,29 @@ test "exec reports matches, groups and errors" {
     const gpa = testing.allocator;
     var out: std.ArrayList(i64) = .empty;
     defer out.deinit(gpa);
-    const groups = try exec(gpa, "key = value", "(\\w+) = (\\w+)", "", 0, 1, &out, false, INTS_MAX, -1);
+    const groups = try exec(
+        gpa,
+        "key = value",
+        "(\\w+) = (\\w+)",
+        "",
+        0,
+        1,
+        &out,
+        false,
+        INTS_MAX,
+        -1,
+    );
     try testing.expectEqual(@as(usize, 3), groups);
     try testing.expectEqualSlices(i64, &.{ 0, 11, 0, 3, 6, 11 }, out.items);
     out.clearRetainingCapacity();
     _ = try exec(gpa, "a\nb", "^\\w$", "m", 0, 10, &out, false, INTS_MAX, -1);
     try testing.expectEqualSlices(i64, &.{ 0, 1, 2, 3 }, out.items);
-    try testing.expectError(error.PosixClass, exec(gpa, "x", "[[:alpha:]]", "", 0, 1, &out, false, INTS_MAX, -1));
-    try testing.expectError(error.BadRegex, exec(gpa, "x", "(", "", 0, 1, &out, false, INTS_MAX, -1));
+    try testing.expectError(
+        error.PosixClass,
+        exec(gpa, "x", "[[:alpha:]]", "", 0, 1, &out, false, INTS_MAX, -1),
+    );
+    try testing.expectError(
+        error.BadRegex,
+        exec(gpa, "x", "(", "", 0, 1, &out, false, INTS_MAX, -1),
+    );
 }
