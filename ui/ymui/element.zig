@@ -115,6 +115,7 @@ pub const LabelOptions = struct {
     role: metrics.TextRole = .ui,
     type_style: metrics.TypeStyle = .normal,
     color: ColorToken = .text,
+    ink_override: ?command.Rgba = null,
     /// The code role of the text: the theme's code color replaces `color`'s.
     code: command.CodeRole = .none,
     mods: metrics.Modifiers = .{},
@@ -307,6 +308,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         // Only a complete, unwrapped label can round its final advance.
         .text_width = if (options.wrap == .none) options.text_width else .advance,
         .color = options.color,
+        .ink_override = options.ink_override,
         .code = options.code,
         .shine = options.shine,
         .icon = options.icon,
