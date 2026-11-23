@@ -36,7 +36,11 @@ pub const WriterLock = struct {
     const Handle = if (is_windows) std.os.windows.HANDLE else std.c.fd_t;
 
     /// Takes the writer lock of the database at `db_path` without waiting.
-    pub fn acquire(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) AcquireError!WriterLock {
+    pub fn acquire(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        db_path: []const u8,
+    ) AcquireError!WriterLock {
         const name = try lock_name(gpa, io, db_path);
         defer gpa.free(name);
         return acquire_name(gpa, name);
@@ -53,7 +57,10 @@ pub const WriterLock = struct {
     }
 
     fn acquire_name(gpa: std.mem.Allocator, name: [:0]const u8) AcquireError!WriterLock {
-        const handle = if (is_windows) try windows_part.acquire(gpa, name) else try posix_part.acquire(name);
+        const handle = if (is_windows)
+            try windows_part.acquire(gpa, name)
+        else
+            try posix_part.acquire(name);
         var lock: WriterLock = .{ .handle = handle };
         lock.write_holder(current_pid());
         return lock;
@@ -69,7 +76,10 @@ pub const WriterLock = struct {
     fn write_holder(lock: WriterLock, pid: u32) void {
         const record = holder_record(pid);
         // Best effort: the record only tells who holds the lock.
-        if (is_windows) windows_part.write_at_zero(lock.handle, &record) else posix_part.write_at_zero(lock.handle, &record);
+        if (is_windows) windows_part.write_at_zero(
+            lock.handle,
+            &record,
+        ) else posix_part.write_at_zero(lock.handle, &record);
     }
 };
 
@@ -99,7 +109,10 @@ pub fn file_holder(gpa: std.mem.Allocator, lock_path: []const u8) u32 {
 
 fn holder_of_name(gpa: std.mem.Allocator, name: [:0]const u8) u32 {
     var buffer: [HOLDER_BYTES - 1]u8 = undefined;
-    const count = if (is_windows) windows_part.read_holder(gpa, name, &buffer) else posix_part.read_holder(name, &buffer);
+    const count = if (is_windows)
+        windows_part.read_holder(gpa, name, &buffer)
+    else
+        posix_part.read_holder(name, &buffer);
     assert(count <= buffer.len);
     const text = std.mem.trim(u8, buffer[0..count], " \n\r\t");
     return std.fmt.parseInt(u32, text, 10) catch 0;
@@ -119,7 +132,11 @@ pub fn holder_record(pid: u32) [HOLDER_BYTES]u8 {
 
 /// "<resolved path>.writer-lock", with links resolved; a missing file resolves through its
 /// folder. Owned by the caller, zero-terminated.
-fn lock_name(gpa: std.mem.Allocator, io: std.Io, db_path: []const u8) error{ OutOfMemory, Busy }![:0]u8 {
+fn lock_name(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    db_path: []const u8,
+) error{ OutOfMemory, Busy }![:0]u8 {
     if (db_path.len == 0 or std.mem.findScalar(u8, db_path, 0) != null) return error.Busy;
     const resolved = paths.real_path(gpa, io, db_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -158,7 +175,13 @@ const posix_part = struct {
     const UNLOCK_TRIES_MAX: u32 = 1000;
 
     fn acquire(name: [:0]const u8) AcquireError!c.fd_t {
-        const flags: c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
+        const flags: c.O = .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .CLOEXEC = true,
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        };
         const fd = c.open(name.ptr, flags, @as(c.mode_t, 0o600));
         if (fd < 0) return error.Busy;
         errdefer _ = c.close(fd);
@@ -188,7 +211,13 @@ const posix_part = struct {
     fn statx_id(dirfd: c.fd_t, name: [*:0]const u8, flags: u32) ?FileId {
         const linux = std.os.linux;
         var status: linux.Statx = undefined;
-        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .NLINK = true, .UID = true, .INO = true };
+        const mask: linux.STATX = .{
+            .TYPE = true,
+            .MODE = true,
+            .NLINK = true,
+            .UID = true,
+            .INO = true,
+        };
         if (c.statx(dirfd, name, flags, mask, &status) != 0) return null;
         return .{
             .mode = status.mode,
@@ -200,7 +229,13 @@ const posix_part = struct {
     }
 
     fn stat_id(status: c.Stat) FileId {
-        return .{ .mode = @intCast(status.mode), .uid = status.uid, .nlink = @intCast(status.nlink), .dev = @bitCast(@as(i64, @intCast(status.dev))), .ino = @intCast(status.ino) };
+        return .{
+            .mode = @intCast(status.mode),
+            .uid = status.uid,
+            .nlink = @intCast(status.nlink),
+            .dev = @bitCast(@as(i64, @intCast(status.dev))),
+            .ino = @intCast(status.ino),
+        };
     }
 
     fn fd_id(fd: c.fd_t) ?FileId {
@@ -301,7 +336,10 @@ const windows_part = struct {
         hTemplateFile: ?HANDLE,
     ) callconv(.winapi) HANDLE;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
-    extern "kernel32" fn GetFileInformationByHandle(hFile: HANDLE, info: *BY_HANDLE_FILE_INFORMATION) callconv(.winapi) BOOL;
+    extern "kernel32" fn GetFileInformationByHandle(
+        hFile: HANDLE,
+        info: *BY_HANDLE_FILE_INFORMATION,
+    ) callconv(.winapi) BOOL;
     extern "kernel32" fn LockFileEx(
         hFile: HANDLE,
         dwFlags: DWORD,
@@ -317,18 +355,43 @@ const windows_part = struct {
         nNumberOfBytesToUnlockHigh: DWORD,
         lpOverlapped: *OVERLAPPED,
     ) callconv(.winapi) BOOL;
-    extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, n: DWORD, read: ?*DWORD, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
-    extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, n: DWORD, written: ?*DWORD, lpOverlapped: ?*OVERLAPPED) callconv(.winapi) BOOL;
+    extern "kernel32" fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: [*]u8,
+        n: DWORD,
+        read: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: [*]const u8,
+        n: DWORD,
+        written: ?*DWORD,
+        lpOverlapped: ?*OVERLAPPED,
+    ) callconv(.winapi) BOOL;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) DWORD;
 
-    fn open(gpa: std.mem.Allocator, name: []const u8, access: DWORD, disposition: DWORD) error{ OutOfMemory, Busy }!HANDLE {
+    fn open(
+        gpa: std.mem.Allocator,
+        name: []const u8,
+        access: DWORD,
+        disposition: DWORD,
+    ) error{ OutOfMemory, Busy }!HANDLE {
         const wide = std.unicode.utf8ToUtf16LeAllocZ(gpa, name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidUtf8 => return error.Busy,
         };
         defer gpa.free(wide);
         // No security attributes: the handle is not inherited.
-        const handle = CreateFileW(wide.ptr, access, FILE_SHARE_READ | FILE_SHARE_WRITE, null, disposition, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, null);
+        const handle = CreateFileW(
+            wide.ptr,
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null,
+            disposition,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            null,
+        );
         if (handle == windows.INVALID_HANDLE_VALUE) return error.Busy;
         return handle;
     }
@@ -338,10 +401,18 @@ const windows_part = struct {
         errdefer _ = CloseHandle(handle);
         var info: BY_HANDLE_FILE_INFORMATION = undefined;
         if (GetFileInformationByHandle(handle, &info) == 0) return error.Busy;
-        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0) return error.Busy;
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            return error.Busy;
         if (info.nNumberOfLinks != 1) return error.Busy;
         var overlapped: OVERLAPPED = .{};
-        if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped) == 0) return error.Busy;
+        if (LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &overlapped,
+        ) == 0) return error.Busy;
         return handle;
     }
 
