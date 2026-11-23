@@ -4873,6 +4873,11 @@ test "runner process: the next provider request gets the interrupted command and
     try tmp.dir.createDirPath(io, ".ymir/local");
     try tmp.dir.createDir(io, "state", .default_dir);
     try tmp.dir.createDir(io, "home", .default_dir);
+    // This test checks command recovery, not the OS sandbox.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "state/settings.json",
+        .data = "{\"sandbox\":\"off\"}",
+    });
     var refusal: store.Refusal = .{};
     var db = try store.open(.project, try arena.printSentinel(
         "{s}/.ymir/local/project.db",
@@ -6640,6 +6645,13 @@ test "runner process: project scripts with -c in their arguments run" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    // The shell fixture uses this PATH. This test needs Python's script and module modes.
+    const probe = try std.process.run(arena, io, .{
+        .argv = &.{ "/bin/sh", "-c", "PATH=/usr/bin:/bin command -v python3 || exit 127" },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    if (probe.term == .exited and probe.term.exited == 127) return error.SkipZigTest;
+    try testing.expect(probe.term.success());
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "root");
