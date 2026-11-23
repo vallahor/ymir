@@ -76,7 +76,16 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
             return report(app, client, "workers/list", err);
         app.side.background.append(summary.id, rows.workers) catch {
             app.composer.set_notice(.info, "Worker list is partial", .{});
+            continue;
         };
+        if (app.current()) |current| {
+            if (std.mem.eql(u8, current, summary.id)) continue;
+        }
+        if (app.view_index(summary.id)) |view| {
+            const background = &app.side.background;
+            const range = background.range(summary.id);
+            app.views.items[view].dismissed.load_background(background, range);
+        }
     }
 }
 
@@ -175,8 +184,7 @@ fn open_session(
             return report(app, client, "workers/list", err);
         workers = list.workers;
     }
-    if (app.workers.load(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
-    app.restore_worker_order();
+    if (app.load_workers(workers)) app.composer.set_notice(.info, "Worker list is partial", .{});
 }
 
 /// After a gap, a missing pending ID is not proof of either delivery or withdrawal.
@@ -861,7 +869,7 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
     }
     if (event.type == .@"worker.updated") {
         const data = decode(wire.WorkerUpdatedData, scratch, event.data) orelse return .ignored;
-        app.workers.update(data) catch
+        app.update_worker(data) catch
             app.composer.set_notice(.info, "Worker list is partial", .{});
         _ = try app.timeline.apply(scratch, event);
         return .applied;

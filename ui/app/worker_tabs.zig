@@ -17,6 +17,14 @@ pub const State = enum(u8) {
     cancelled,
     died,
 
+    // A failed row does not say whether the scheduler recorded an end for that run.
+    pub fn known_end(state: State) bool {
+        return switch (state) {
+            .done, .cancelled, .died => true,
+            .queued, .running, .sleeping, .failed => false,
+        };
+    }
+
     pub fn caption(state: State) []const u8 {
         return switch (state) {
             .queued => "Queued",
@@ -85,6 +93,103 @@ pub const RunId = struct {
     }
 };
 
+/// UI state for one owner, keyed by run ID, not by a roster slot.
+pub const Dismissals = struct {
+    const Phase = enum { held, ended, reopen };
+    const Entry = struct { id: RunId, phase: Phase };
+    const entries_max = 2 * WORKERS_MAX;
+    entries: std.MultiArrayList(Entry) = .empty,
+
+    pub const ReserveError = std.mem.Allocator.Error || error{TooManyWorkers};
+
+    pub fn reserve(list: *Dismissals, gpa: std.mem.Allocator, count: u32) ReserveError!void {
+        if (list.entries.len + count > entries_max) return error.TooManyWorkers;
+        try list.entries.ensureUnusedCapacity(gpa, count);
+    }
+
+    pub fn deinit(list: *Dismissals, gpa: std.mem.Allocator) void {
+        list.entries.deinit(gpa);
+    }
+
+    fn find(list: *const Dismissals, id: []const u8) ?usize {
+        for (list.entries.items(.id), 0..) |*entry, i| {
+            if (std.mem.eql(u8, id, entry.get())) return i;
+        }
+        return null;
+    }
+
+    pub fn hidden(list: *const Dismissals, id: []const u8) bool {
+        const i = list.find(id) orelse return false;
+        return list.entries.items(.phase)[i] != .reopen;
+    }
+
+    pub fn hide(list: *Dismissals, id: []const u8, state: State) void {
+        const phase: Phase = if (state.known_end()) .ended else .held;
+        if (list.find(id)) |i| {
+            list.entries.items(.phase)[i] = phase;
+        } else {
+            list.entries.appendAssumeCapacity(.{
+                .id = RunId.from(id) catch unreachable,
+                .phase = phase,
+            });
+        }
+    }
+
+    pub fn show(list: *Dismissals, id: []const u8) void {
+        if (list.find(id)) |i| list.entries.swapRemove(i);
+    }
+
+    /// A held dismissal survives both an ambiguous failure and a missing row.
+    fn observe(phase: *Phase, state: State) void {
+        if (state.known_end()) {
+            phase.* = .ended;
+        } else if (state == .running and phase.* == .ended) {
+            phase.* = .reopen;
+        }
+    }
+
+    pub fn update(list: *Dismissals, tabs: *Tabs, worker: Worker) void {
+        const index = @backingInt(worker);
+        const id = tabs.session_id(index);
+        const i = list.find(id) orelse return;
+        const phase = &list.entries.items(.phase)[i];
+        observe(phase, tabs.states[index]);
+        if (phase.* != .reopen) return;
+        tabs.reopen(worker);
+        list.entries.swapRemove(i);
+    }
+
+    pub fn load(list: *Dismissals, tabs: *Tabs, complete: bool) void {
+        var i = list.entries.len;
+        while (i > 0) {
+            i -= 1;
+            const id = list.entries.items(.id)[i].get();
+            if (tabs.find(id)) |worker| {
+                list.update(tabs, worker);
+            } else if (complete and list.entries.items(.phase)[i] != .held) {
+                list.entries.swapRemove(i);
+            }
+        }
+    }
+
+    pub fn load_background(list: *Dismissals, rows: *const Background, range: Range) void {
+        var i = list.entries.len;
+        while (i > 0) {
+            i -= 1;
+            const id = list.entries.items(.id)[i].get();
+            const phase = &list.entries.items(.phase)[i];
+            const end = range.start + range.count;
+            for (rows.ids[range.start..end], rows.states[range.start..end]) |*row, state| {
+                if (!std.mem.eql(u8, row.get(), id)) continue;
+                observe(phase, state);
+                break;
+            } else if (phase.* != .held) {
+                list.entries.swapRemove(i);
+            }
+        }
+    }
+};
+
 pub const Range = struct { start: u32 = 0, count: u32 = 0 };
 
 /// One page of sidebar rosters. Only the open owner has tabs and a live subscription.
@@ -131,6 +236,7 @@ pub const Tabs = struct {
     lengths: [WORKERS_MAX]u8 = undefined,
     view_keys: [WORKERS_MAX]u64 = undefined,
     states: [WORKERS_MAX]State = undefined,
+    cleanup_at: [WORKERS_MAX]?u64 = undefined,
     identities: [WORKERS_MAX]Identity = undefined,
     plan_labels: [WORKERS_MAX][PLAN_LABEL_BYTES_MAX]u8 = undefined,
     plan_lengths: [WORKERS_MAX]u8 = undefined,
@@ -199,10 +305,13 @@ pub const Tabs = struct {
             self.lengths[i] = @intCast(data.session.len);
             self.view_keys[i] = std.hash.Wyhash.hash(0, data.session);
             self.identities[i] = .{};
+            self.cleanup_at[i] = null;
+            self.states[i] = next;
             self.count += 1;
             break :add @as(Worker, @fromBackingInt(i));
         };
         const i = @backingInt(worker);
+        if (self.states[i] != next) self.cleanup_at[i] = null;
         self.states[i] = next;
         const plan = data.plan orelse 0;
         const step = data.step orelse 0;
@@ -226,7 +335,11 @@ pub const Tabs = struct {
             };
             if (self.find(entry.session)) |old| {
                 const i = @backingInt(next.find(entry.session).?);
-                next.identities[i] = self.identities[@backingInt(old)];
+                const previous = @backingInt(old);
+                next.identities[i] = self.identities[previous];
+                if (next.states[i] == self.states[previous]) {
+                    next.cleanup_at[i] = self.cleanup_at[previous];
+                }
             }
         }
         for (0..self.open_count) |i| {
@@ -246,6 +359,17 @@ pub const Tabs = struct {
         self.opened[self.open_count] = worker;
         self.pinned[self.open_count] = pinned;
         self.open_count += 1;
+    }
+
+    fn reopen(self: *Tabs, worker: Worker) void {
+        for (self.opened[0..self.open_count]) |opened| if (opened == worker) return;
+        const last = self.open_count;
+        const has_preview = last > 0 and !self.pinned[last - 1];
+        // Keep the current preview and selection when a worker resumes on its own.
+        self.opened[last] = worker;
+        self.pinned[last] = has_preview;
+        self.open_count += 1;
+        if (has_preview) self.move(last, last - 1);
     }
 
     pub fn open(self: *Tabs, index: u32) void {

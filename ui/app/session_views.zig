@@ -25,6 +25,12 @@ pub const View = struct {
     session: Id,
     visited: bool = false,
     order: std.ArrayList(Tab) = .empty,
+    dismissed: @import("worker_tabs.zig").Dismissals = .{},
+
+    pub fn deinit(view: *View, gpa: Allocator) void {
+        view.order.deinit(gpa);
+        view.dismissed.deinit(gpa);
+    }
 
     pub fn keep(view: *View, gpa: Allocator, tabs: *const Tabs) Allocator.Error!void {
         try view.order.ensureTotalCapacity(gpa, tabs.open_count);
