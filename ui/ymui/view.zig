@@ -32,6 +32,7 @@ const Indexes = struct {
 const Hit = struct { id: Id, box: Rect };
 const Snapshot = struct {
     data: [ELEMENTS_MAX]cmd.UserData = undefined,
+    declarations: [ELEMENTS_MAX]context.Declaration = undefined,
     hits: [ELEMENTS_MAX]Hit = undefined,
     stops: [ELEMENTS_MAX]focus.TabStop = undefined,
     commands: [COMMANDS_MAX]cmd.Command = undefined,
@@ -183,7 +184,9 @@ fn shift_span(span: Span, from: u32, to: u32) Span {
 }
 fn shift_data(data: cmd.UserData, from: u32, to: u32) cmd.UserData {
     var out = data;
-    inline for (.{ "contents", "link", "tag" }) |field| @field(out, field) = shift_span(@field(data, field), from, to);
+    inline for (.{ "contents", "label", "link", "tag" }) |field| {
+        @field(out, field) = shift_span(@field(data, field), from, to);
+    }
     return out;
 }
 fn moved(box: Rect, x: f32, y: f32) Rect {
@@ -207,11 +210,14 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
         ctx.ids.count() + s.count.data > ctx.options.elements_max or
         row.first.stops + s.count.stops > ctx.tabs.stops.capacity) return error.ElementsFull;
     _ = try ctx.add_text(s.text[0..s.count.text]);
-    for (s.data[0..s.count.data]) |local| {
+    for (s.data[0..s.count.data], s.declarations[0..s.count.data]) |local, decl| {
         const data = shift_data(local, 0, row.first.text);
         ctx.data.appendAssumeCapacity(data);
-        ctx.ids.putAssumeCapacity(data.id, {});
-        if (data.tag.len > 0) ctx.tags.appendBounded(.{ .id = data.id, .tag = data.tag }) catch return error.ElementsFull;
+        ctx.ids.putAssumeCapacityNoClobber(data.id, decl);
+        if (data.tag.len != 0) {
+            if (ctx.tags.items.len == ctx.tags.capacity) return error.ElementsFull;
+            ctx.record_tag(data.id, data.tag);
+        }
     }
     ctx.tabs.stops.appendSliceAssumeCapacity(s.stops[0..s.count.stops]);
     const marker = @import("id.zig").make(row.id, @src(), .none);
@@ -255,10 +261,11 @@ fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool
     out.hits_len = 0;
     for (ctx.data.items[first.data..n.data], 0..) |data, i| {
         // A supplied span into another part of the frame is not replayable.
-        for ([_]Span{ data.contents, data.link, data.tag }) |span| {
+        for ([_]Span{ data.contents, data.label, data.link, data.tag }) |span| {
             if (span.len > 0 and (span.start < first.text or span.start + span.len > n.text)) return false;
         }
         out.data[i] = shift_data(data, first.text, 0);
+        out.declarations[i] = ctx.ids.get(data.id) orelse return false;
         if (ctx.clay_box(data.id)) |target| {
             out.hits[out.hits_len] = .{ .id = data.id, .box = moved(target, -box.x, -box.y) };
             out.hits_len += 1;
