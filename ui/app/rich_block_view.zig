@@ -16,6 +16,8 @@ const BLOCK_LINES = 12;
 const PLOT_PATH_POINTS_MAX = 116;
 const PLOT_ITEMS_MAX = 24;
 const HEAT_BATCH_MAX = Canvas.OPS_MAX - 96;
+// Match the chart component, which groups any remaining pie slices as Other.
+const PIE_SLICES_MAX = 64;
 const DrawError = chart.Error || plot.DrawError;
 const CELL_COLUMNS_MAX = 96;
 const CELL_DATA_ROWS_MAX = 8;
@@ -355,7 +357,88 @@ fn draw_chart(
         .stacked = spec.stacked,
     });
     if (view) |state| state.area = drawn.area;
+    if (drawn.hovered) |hit| try chart_tooltip(ctx, spec, id, hit);
     return if (zoomable) .{ .id = id, .kind = .chart } else null;
+}
+
+// Keep the chart's crosshair and anchor, but show all series at the selected x.
+fn chart_tooltip(
+    ctx: *Context,
+    spec: rich_block.ChartSpec,
+    id: ymui.Id,
+    hit: chart.Hit,
+) ymui.context.Error!void {
+    const request = if (ctx.tooltip_request) |*ask| ask else return;
+    if (request.owner != id or hit.series >= spec.series.len) return;
+    const picked = spec.series[hit.series].points;
+    if (hit.point >= picked.len) return;
+    const width = 10 * ctx.metrics.line;
+    if (spec.kind == .pie) {
+        request.text = try pie_tip(ctx, spec.x, picked, hit.point, width);
+        return;
+    }
+    if (spec.series.len <= 1) return;
+    std.debug.assert(spec.series.len <= rich_block.SERIES_MAX);
+    const line_bytes_max = rich_block.CELL_BYTES_MAX + plot.LABEL_BYTES_MAX + 16;
+    var storage: [rich_block.SERIES_MAX * line_bytes_max]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&storage);
+    const anchor = picked[hit.point];
+    for (spec.series, 0..) |series, index| {
+        if (series.points.len == 0) continue;
+        const point = if (index == hit.series) anchor else nearest_x(series.points, anchor.x);
+        var name_buffer: [16]u8 = undefined;
+        var name = series.name;
+        if (name.len == 0) {
+            name = std.mem.print(&name_buffer, "Series {d}", .{index + 1}) catch unreachable;
+        }
+        const title = plot.fit_text(ctx, .small, name, width);
+        var value: [plot.LABEL_BYTES_MAX]u8 = undefined;
+        if (writer.buffered().len > 0) writer.writeByte('\n') catch unreachable;
+        writer.print("{s}: {s}", .{ title, axis_text(spec.y, point.y, &value) }) catch unreachable;
+    }
+    request.text = try ctx.add_text(writer.buffered());
+}
+
+fn nearest_x(points: []const rich_block.Point, x: f64) rich_block.Point {
+    std.debug.assert(points.len > 0 and points.len <= rich_block.POINTS_PER_SERIES_MAX);
+    var best = points[0];
+    var distance = @abs(@as(f128, best.x) - x);
+    for (points[1..]) |point| {
+        const delta = @abs(@as(f128, point.x) - x);
+        if (delta < distance) {
+            best = point;
+            distance = delta;
+        }
+    }
+    return best;
+}
+
+fn pie_tip(
+    ctx: *Context,
+    axis: rich_block.Axis,
+    points: []const rich_block.Point,
+    index: u16,
+    width: f32,
+) ymui.context.Error!ymui.event.Span {
+    std.debug.assert(points.len <= rich_block.POINTS_PER_SERIES_MAX and index < points.len);
+    const grouped = index + 1 == PIE_SLICES_MAX and points.len > PIE_SLICES_MAX;
+    var total: f128 = 0;
+    var slice: f128 = points[index].y;
+    for (points, 0..) |point, offset| {
+        total += point.y;
+        if (grouped and offset > index) slice += point.y;
+    }
+    var name_buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    const name = if (grouped) "Other" else axis_text(axis, points[index].x, &name_buffer);
+    const title = plot.fit_text(ctx, .small, name, width);
+    const part: f64 = if (total > 0) @floatCast(100 * slice / total) else 0;
+    const value: f64 = @floatCast(@min(slice, std.math.floatMax(f64)));
+    var number_buffer: [plot.LABEL_BYTES_MAX]u8 = undefined;
+    var storage: [2 * plot.LABEL_BYTES_MAX + 24]u8 = undefined;
+    const text = std.mem.print(&storage, "{s}: {s} ({d:.1}%)", .{
+        title, number(value, &number_buffer), part,
+    }) catch unreachable;
+    return ctx.add_text(text);
 }
 
 // The native chart uses plain f64 slices; give sparse heatmaps their own canvas so a hole
