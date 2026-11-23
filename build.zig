@@ -230,6 +230,29 @@ pub fn build(b: *std.Build) void {
         "state_conformance",
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
     ).dependOn(&state_conformance.step);
+    // `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]`: the codemode results of
+    // this binary against the reference ymir-server BIN (tools/codemode_parity.lua).
+    const parity_reference = b.option(
+        []const u8,
+        "parity_reference",
+        "The reference ymir-server of the codemode_parity step",
+    );
+    const codemode_parity_step = b.step(
+        "codemode_parity",
+        "Compare codemode results with the reference (-Dparity_reference=BIN)",
+    );
+    if (parity_reference) |reference| {
+        const codemode_parity = b.addRunArtifact(exe);
+        codemode_parity.setCwd(b.path("."));
+        codemode_parity.addArgs(&.{ "script", "tools/codemode_parity.lua", reference });
+        codemode_parity.addArtifactArg(exe);
+        codemode_parity.addPassthruArgs();
+        codemode_parity.has_side_effects = true;
+        codemode_parity_step.dependOn(&codemode_parity.step);
+    } else {
+        const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
+        codemode_parity_step.dependOn(&missing.step);
+    }
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = b.addRunArtifact(exe);
