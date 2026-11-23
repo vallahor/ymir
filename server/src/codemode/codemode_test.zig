@@ -637,6 +637,8 @@ test "codemode: after an outcome stop only the statements that hold always=true 
     try testing.expect(std.mem.find(u8, r.fake.calls.items[1], "restored") != null);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
         "line 1: bash failed (expected ok); tools.write{path=\"skipped\"} not run"));
+    try testing.expect(std.mem.find(u8, r.result.text, "1 ok; 1 not run") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "not_run[1]") != null);
 }
 
 test "codemode: a read outcome field handles the failure; expect fail and any" {

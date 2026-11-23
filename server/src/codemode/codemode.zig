@@ -3505,8 +3505,11 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         } else try edited.append(runner.arena, call.path);
     }
     var not_run: std.ArrayList(failure_module.Stmt) = .empty;
-    for (stmts[at + 1 ..]) |st| {
-        if (st.effect != .none) try not_run.append(runner.arena, st);
+    for (stmts[at + 1 ..], at + 1..) |st, index| {
+        if (st.effect == .none) continue;
+        if (st.always and std.mem.findScalar(u32, runner.top_ran.items, @intCast(index)) != null)
+            continue;
+        try not_run.append(runner.arena, st);
     }
     return .{
         .failed = failed,
