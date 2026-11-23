@@ -774,11 +774,15 @@ const StepOut =
         scout: ?std.json.Value,
         scout_skip: ?[]const u8,
     };
-const PlanArgs = struct { title: ?[]const u8 = null, summary: []const u8 =
-    "",
-    steps: []const StepIn = &.{}, plan: i64 = 0, step: u32 = 0, state: []const u8 =
-        "",
-    brief: []const u8 = "" };
+const PlanArgs = struct {
+    title: ?std.json.Value = null,
+    summary: []const u8 = "",
+    steps: []const std.json.Value = &.{},
+    plan: i64 = 0,
+    step: u32 = 0,
+    state: []const u8 = "",
+    brief: []const u8 = "",
+};
 
 /// plan{title, steps} creates a plan (one accept text is one criterion) and starts its
 /// eligible tasks: details {plan, starts, text}. plan{step=N, state?, brief?}
@@ -791,10 +795,21 @@ fn plan(
     const args = parse_args(PlanArgs, arena, args_json) catch |err|
         return bad_args(arena, .plan, err);
     if (args.title) |title| {
-        if (args.steps.len != 0 and coordination.coordinator.caller.role == .reviewer)
+        if (title != .string) return .{ .text = "plan.title must be string", .failed = true };
+        if (args.steps.len == 0) return .{
+            .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
+            .failed = true,
+        };
+        if (args.steps.len > planner.PLAN_STEPS_MAX) {
+            return .{ .text = "plan refused: too_many_steps", .failed = true };
+        }
+        if (coordination.coordinator.caller.role == .reviewer) {
             return .{ .text = REVIEWER_STARTS, .failed = true };
+        }
         const steps = try arena.alloc(StepOut, args.steps.len);
-        for (args.steps, steps) |in, *out| {
+        for (args.steps, steps, 1..) |input, *out, number| {
+            const in = (parse_plan_step(arena, input) catch |err|
+                return bad_args(arena, .plan, err)) orelse return invalid_plan_step(arena, number);
             out.* = .{
                 .title = in.title,
                 .summary = in.summary,
@@ -826,7 +841,7 @@ fn plan(
             };
         }
         const result = try coordination.forward(arena, .{ .plan_create = .{
-            .title = title,
+            .title = title.string,
             .summary = args.summary,
             .steps = steps,
         } });
@@ -932,22 +947,12 @@ fn plan_create(
     }
     const steps = try arena.alloc(StepIn, list.len);
     for (list, steps, 1..) |val, *step, number| {
-        step.* = switch (val) {
-            .string => |name| .{ .title = name },
-            .object => std.json.parseFromValueLeaky(StepIn, arena, val, .{
-                .ignore_unknown_fields = true,
-            }) catch |err| return bad_args(arena, .plan_create, err),
-            else => return .{ .text = try arena.print(
-                "plan.steps[{d}] must be a string or step object. A step is a string or " ++
-                    "{{title=\"...\" (required), summary?=\"...\", accept?={{\"criterion\", ...}} " ++
-                    "(a list), needs?={{1}}, uses?={{1}}, who?=\"...\"}}.",
-                .{number},
-            ), .failed = true },
-        };
+        step.* = (parse_plan_step(arena, val) catch |err|
+            return bad_args(arena, .plan_create, err)) orelse return invalid_plan_step(arena, number);
         // A plan outline does not start its steps; each start has its own arguments.
         step.task = null;
     }
-    const shaped = try std.json.Stringify.valueAlloc(arena, PlanArgs{
+    const shaped = try std.json.Stringify.valueAlloc(arena, .{
         .title = title,
         .summary = summary,
         .steps = steps,
@@ -955,16 +960,26 @@ fn plan_create(
     const created = try coordination.plan(arena, shaped);
     if (created.failed) return created;
     const id = coordination.coordinator.caller.plan;
-    const loaded = (planner.load(coordination.planner_db, arena, id) catch |err|
-        return failed(arena, "plan", err)) orelse return created;
-    var text: std.ArrayList(u8) = .empty;
-    try text.print(arena, "P{d} \"{s}\" ({t}, 0/{d} done)", .{ id, loaded.title, loaded.state, steps.len });
-    const clean_summary = std.mem.trim(u8, summary, " \t\r\n");
-    if (clean_summary.len > 0) try text.print(arena, "\n  {s}", .{clean_summary});
-    for (loaded.steps) |step| try text.print(arena, "\n  [{c}] {d} {s}", .{
-        if (step.state == .active) @as(u8, '>') else ' ', step.n, step.title,
-    });
-    return .{ .text = text.items, .details_json = try arena.print("{{\"plan\":{d}}}", .{id}) };
+    return .{ .text = created.text, .details_json = try arena.print("{{\"plan\":{d}}}", .{id}) };
+}
+
+fn parse_plan_step(arena: Allocator, input: std.json.Value) std.json.ParseFromValueError!?StepIn {
+    return switch (input) {
+        .string => |name| .{ .title = name },
+        .object => try std.json.parseFromValueLeaky(StepIn, arena, input, .{
+            .ignore_unknown_fields = true,
+        }),
+        else => null,
+    };
+}
+
+fn invalid_plan_step(arena: Allocator, number: usize) Allocator.Error!catalog_module.Result {
+    return .{ .text = try arena.print(
+        "plan.steps[{d}] must be a string or step object. A step is a string or " ++
+            "{{title=\"...\" (required), summary?=\"...\", accept?={{\"criterion\", ...}} " ++
+            "(a list), needs?={{1}}, uses?={{1}}, who?=\"...\"}}.",
+        .{number},
+    ), .failed = true };
 }
 
 fn step_done(

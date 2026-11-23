@@ -447,7 +447,7 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     defer rig.deinit();
     const created = try rig.go("return tools.plan{title=\"Ship\", steps={{title=\"build\", " ++
         "accept={\"tests pass\"}}, {title=\"docs\", needs={1}}}}");
-    try testing.expect(std.mem.find(u8, created.text, "with 2 steps") != null);
+    try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)") != null);
     const unchecked = try rig.go("return tools.close({step=1}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, unchecked.text, "unchecked") != null);
     const early = try rig.go("return tools.plan({step=2, state=\"active\"}, {expect=\"fail\"})");

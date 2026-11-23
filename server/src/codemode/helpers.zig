@@ -1217,14 +1217,6 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
     const named = try check_named(ev, helper, value.table_value(copy), ev.builtin_lua);
-    switch (helper) {
-        .plan => if (get(ev, named, "title").kind != .nil) {
-            if (get(ev, named, "steps").kind == .nil) {
-                return eval.throw(ev, "plan: steps is required; fields: title, steps, summary");
-            }
-        },
-        else => {},
-    }
     return value.table_value(named);
 }
 

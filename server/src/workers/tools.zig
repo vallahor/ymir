@@ -684,7 +684,19 @@ fn check_start_step(
     if (n > current.steps.len) return "there is no such step";
     const step = current.steps[n - 1];
     if (planner.ended(step.state)) return "the step already ended";
-    if (current.waits_for(n) != 0) return "the step still needs other steps";
+    const waiting = current.waits_for(n);
+    if (waiting != 0) {
+        var response: std.ArrayList(u8) = .empty;
+        try response.print(arena, "step {d} needs step [", .{n});
+        var separator: []const u8 = "";
+        for (step.needs) |need| {
+            if (waiting & (@as(u32, 1) << @intCast(need)) == 0) continue;
+            try response.print(arena, "{s}{d}", .{ separator, need });
+            separator = ", ";
+        }
+        try response.appendSlice(arena, "] to end first");
+        return response.items;
+    }
     if (name.*.len == 0) name.* = step.title;
     return null;
 }
@@ -759,7 +771,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, args.steps);
+        return coordinator.start_steps(arena, id, args.summary, args.steps);
     }
     const id = coordinator.caller.plan;
     if (id == 0) return coordinator.refuse(
@@ -815,14 +827,45 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
 }
 
 const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
+fn write_plan_outline(out: *std.Io.Writer, plan_row: planner.Plan, summary: []const u8) std.Io.Writer.Error!void {
+    var done: u32 = 0;
+    for (plan_row.steps) |step| done += @intFromBool(planner.ended(step.state));
+    try out.print("P{d} {f} ({t}, {d}/{d} done)", .{
+        plan_row.id, std.json.fmt(plan_row.title, .{}), plan_row.state, done, plan_row.steps.len,
+    });
+    const clean = std.mem.trim(u8, summary, " \t\r\n");
+    if (clean.len > 0) try out.print("\n  {s}", .{clean});
+    for (plan_row.steps) |step| {
+        const mark: u8 = switch (step.state) {
+            .todo => ' ',
+            .active => '>',
+            .done => 'x',
+            .skipped => '-',
+            .blocked => '!',
+        };
+        try out.print("\n  [{c}] {d} {s}", .{ mark, step.n, step.title });
+        if (step.who.len > 0) try out.print(" · {s}", .{step.who});
+        for (step.needs, 0..) |need, index| {
+            try out.print("{s}{d}", .{ if (index == 0) " · needs " else ", ", need });
+        }
+        if (step.criteria.len > 0) {
+            var passed: u32 = 0;
+            for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
+            try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
+        }
+    }
+}
+
 fn start_steps(
     coordinator: *Coordinator,
     arena: Allocator,
     id: i64,
+    summary: []const u8,
     steps: []const StepArg,
 ) CallError!Result {
     var text: std.Io.Writer.Allocating = .init(arena);
-    try text.writer.print("created P{d} with {d} steps", .{ id, steps.len });
+    const created = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "plan: no plan P{d}.", .{id});
+    try write_plan_outline(&text.writer, created, summary);
     var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
     var len: u32 = 0;
     for (steps, 1..) |input, index| {

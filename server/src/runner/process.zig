@@ -5472,7 +5472,9 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     // state. Approve does not close. Step 2 is the worker's own work. A failing command is no
     // check: the refusal names the open criteria. A passing one checks the one open criterion.
     try testing.expectEqualStrings(
-        \\1|created P1 with 2 steps|P1 "ship" (open)
+        \\1|P1 "ship" (open, 0/2 done)
+        \\  [>] 1 build · 0/1 criteria passed
+        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open)
         \\  1 build [active]  0/1 criteria passed
         \\  2 test [todo]  0/2 criteria passed
         \\|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
@@ -5511,6 +5513,24 @@ test "runner process: plan helper names missing plans before it changes selectio
     errdefer std.debug.print("codemode output:\n{s}\n", .{result.text});
     try testing.expect(!result.failed);
     try testing.expectEqual(0, rig.coordination.coordinator.caller.plan);
+}
+
+test "runner process: plan accepts string steps and names unfinished dependencies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const created = try rig.run(
+        "local p = plan{title='short', plan=3, " ++
+            "steps={'one', {title='two', needs={1}, task='check', scout_skip='no files'}}}; " ++
+            "assert(p.plan == 1 and p.starts[1].step == 2); return p.text",
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{created.text});
+    try testing.expect(!created.failed);
+    try testing.expectEqualStrings("P1 \"short\" (open, 0/2 done)\n  [>] 1 one\n" ++
+        "  [ ] 2 two · needs 1\nstep 2: worker: not started: step 2 needs step [1] to end first" ++
+        comptime trace_tail(1, "  1,plan,ok,-"), created.text);
 }
 
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
