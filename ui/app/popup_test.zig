@@ -927,6 +927,122 @@ test "status More: Skills sits above its tab; a press outside, Escape or the tab
     try testing.expect(screen.ctx.find_tag("skills_body") == null);
 }
 
+/// The box of the `icon` drawn inside `box`, or null.
+fn icon_in(
+    frame: *const ymui.Frame,
+    box: ymui.metrics.Rect,
+    icon: ymui.command.Icon,
+) ?ymui.metrics.Rect {
+    for (frame.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        const data = frame.user_data(cmd) orelse continue;
+        if (data.icon == icon and box.contains(cmd.box.center())) return cmd.box;
+    }
+    return null;
+}
+
+const SKILLS_COMMANDS: wire.CommandsListResult = .{ .skills = &.{
+    .{ .name = "lint", .on = true },
+    .{ .name = "pdf" },
+} };
+
+test "status More: the bar and the Skills card outline round corners; rows match the reference" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &SKILLS_COMMANDS);
+    defer screen.deinit();
+    const bar, _, const list = try open_more_skills(&screen);
+    const ctx = screen.ctx;
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    // The bar is a pill and the card has the card radius: each outline takes its box's radius.
+    var outlines: u32 = 0;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .border) continue;
+        if (std.meta.eql(cmd.box, bar)) {
+            try testing.expectEqual(bar.height / 2, cmd.kind.border.radius);
+            outlines += 1;
+        } else if (std.meta.eql(cmd.box, list)) {
+            try testing.expectEqual(ctx.metrics.radius(.card), cmd.kind.border.radius);
+            outlines += 1;
+        }
+    }
+    try testing.expectEqual(2, outlines);
+    // Rows of 28 px. A line under the loaded skills, then "Available skills (1)" with its
+    // chevron 8 px from the right end, and "Manage skills…" with the layers icon 8 px in.
+    const skill = ctx.box_of(ctx.find_tag("skill_selected").?).?;
+    try testing.expectEqual(28, skill.height);
+    const separator = ctx.box_of(ctx.find_tag("skills_separator").?).?;
+    try testing.expectEqual(9, separator.height);
+    const available = ctx.box_of(ctx.find_tag("skills_available").?).?;
+    try testing.expectEqual(28, available.height);
+    try testing.expectEqual(separator.y + separator.height, available.y);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Available skills (1)\"") != null);
+    const chevron = icon_in(&frame, available, .chevron_right) orelse return error.MissingIcon;
+    try testing.expectEqual(available.x + available.width - 8, chevron.x + chevron.width);
+    const manage = ctx.box_of(ctx.find_tag("skills_manage").?).?;
+    try testing.expectEqual(28, manage.height);
+    const layers = icon_in(&frame, manage, .layers) orelse return error.MissingIcon;
+    try testing.expectEqual(manage.x + 8, layers.x);
+}
+
+test "status More: a loaded skill has a Remove button when the server serves skills/set" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &SKILLS_COMMANDS);
+    defer screen.deinit();
+    // Without `skills/set` the row has no button, as the reference without its extension.
+    _ = try open_more_skills(&screen);
+    try testing.expect(screen.ctx.find_tag("skill_remove") == null);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    screen.app.skills.removable = true;
+    _ = try open_more_skills(&screen);
+    const ctx = screen.ctx;
+    const row = ctx.box_of(ctx.find_tag("skill_selected").?).?;
+    const button = ctx.box_of(ctx.find_tag("skill_remove").?).?;
+    // A 20 px outlined button, 8 px before the row's right end and centered in it.
+    try testing.expectEqual(20, button.height);
+    try testing.expectEqual(row.x + row.width - 8, button.x + button.width);
+    try testing.expectEqual(row.y + 4, button.y);
+    const frame = try ymui.renderer.run_frame(ctx, &screen.t, &screen.app);
+    var outlined = false;
+    for (frame.commands) |cmd| {
+        if (cmd.kind != .border or !std.meta.eql(cmd.box, button)) continue;
+        try testing.expectEqual(ctx.metrics.radius(.inner), cmd.kind.border.radius);
+        outlined = true;
+    }
+    try testing.expect(outlined);
+    // The button asks the server and keeps the popup; the row itself still inserts.
+    try screen.t.click_tag(ctx, "skill_remove");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    const intent = screen.app.take_intent();
+    try testing.expectEqual(.remove_skill, std.meta.activeTag(intent));
+    const entry = screen.app.palette.entries.items[intent.remove_skill];
+    try testing.expectEqualStrings("skill:lint", screen.app.palette.text(entry.name));
+    try screen.t.click_tag(ctx, "skill_selected");
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expect(std.mem.startsWith(u8, screen.app.composer.text(), "/skill:lint "));
+}
+
+test "status More: with no loaded skill the Skills card says so in a row, 8 px in" {
+    var screen: Screen = .{};
+    const commands: wire.CommandsListResult = .{ .skills = &.{.{ .name = "pdf" }} };
+    try more_screen(&screen, pixels, &commands);
+    defer screen.deinit();
+    _, _, const list = try open_more_skills(&screen);
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const none = for (frame.commands) |cmd| {
+        if (cmd.kind == .text and std.mem.eql(
+            u8,
+            frame.bytes(cmd.kind.text.text),
+            "No skills loaded in this session",
+        )) break cmd.box;
+    } else return error.MissingEmptyText;
+    // The card's 4 px padding and the row's 8 px; the row is 28 px high, its text centered.
+    try testing.expectEqual(list.x + 4 + 8, none.x);
+    try testing.expectApproxEqAbs(list.y + 4 + 14, none.center().y, 0.5);
+}
+
 test "app skills menu: in cells a press outside the menu closes it" {
     var screen: Screen = .{};
     try more_screen(&screen, cells, &MORE_COMMANDS);

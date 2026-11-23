@@ -89,6 +89,8 @@ pub const Intent = union(enum) {
     interrupt,
     /// Answer the request of the card: `request/respond`.
     respond: card_file.Answer,
+    /// The loaded skill at this palette entry leaves the session: `skills/set` off.
+    remove_skill: u32,
     /// Load the palette's lists: `commands/list` and `model/list`.
     palette_load,
     /// The palette's choice: `settings/write` at the scope of its key.
@@ -1134,13 +1136,14 @@ pub const App = struct {
     }
 
     /// A skill row puts `/skill:NAME ` at the start of the prompt as one undo step; "Manage
-    /// skills…" opens the settings navigation.
+    /// skills…" opens the settings navigation. "Remove" asks the server and keeps the popup.
     fn skills_choice(
         app: *App,
         ctx: *Context,
         choice: skills_menu_file.Choice,
     ) Allocator.Error!void {
         ctx.refresh(@src());
+        if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
         app.skills.close();
         app.status.more.card = .none;
         switch (choice) {
@@ -1159,6 +1162,7 @@ pub const App = struct {
                 app.focus = .composer;
             },
             .manage => app.palette.open_settings(),
+            .remove => unreachable,
         }
     }
 

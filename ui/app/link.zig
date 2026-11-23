@@ -271,6 +271,7 @@ fn perform_intent(
         .queue_action => |action| try queue_link.act(app, client, arena, action),
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
+        .remove_skill => |index| try remove_skill(app, client, arena, index),
         .load_diff => try load_diff(app, client, arena),
         .trust => try trust(app, client, arena),
         .palette_load => try load_palette(app, client, arena),
@@ -410,6 +411,22 @@ fn respond(app: *App, client: *Client, arena: Allocator, answer: card_file.Answe
     };
 }
 
+/// `skills/set` off for the loaded skill at this palette entry, then the lists again: the
+/// popup shows it as available. A refusal shows its reason.
+fn remove_skill(app: *App, client: *Client, arena: Allocator, index: u32) Error!void {
+    const session = try arena.dupe(u8, app.current() orelse return);
+    const entries = app.palette.entries.items;
+    if (index >= entries.len or entries[index].kind != .skill) return;
+    const label = app.palette.text(entries[index].name);
+    const name = try arena.dupe(u8, @import("skills_menu.zig").skill_name(label));
+    const params: wire.SkillsSetParams = .{ .session = session, .name = name, .on = false };
+    _ = client.call(arena, .@"skills/set", params) catch |err| switch (err) {
+        error.Remote => return app.composer.refused(&client.last_error),
+        else => |other| return other,
+    };
+    try load_palette(app, client, arena);
+}
+
 /// The palette's lists of the open session: its commands and skills, the models, the settings
 /// and their values in force. A refusal of one shows its reason; the palette keeps what came.
 fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -437,6 +454,7 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         else => |other| return other,
     }
     try app.palette.fill(app.gpa, commands, models, settings);
+    app.skills.removable = client.serves(.@"skills/set");
     // The providers' names and key states head the model groups.
     if (client.serves(.@"x-ymir/providers/list")) {
         const page = &app.palette.providers;

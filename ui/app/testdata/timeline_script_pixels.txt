@@ -10,32 +10,32 @@ text 753,9 16x16 role=ui color=strong "◧" icon=panel_left
 text 775,9 16x16 role=ui color=muted "◨" icon=panel_right
 scissor_start 2,32 160x686
 rectangle 2,34 160x684 color=surface radius=card
-text 19,43 14x14 role=ui color=muted "⌕" icon=oct_search
-text 63,43 14x14 role=ui color=muted "◉" icon=eye
-text 97,43 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 131,43 14x14 role=ui color=muted "✎" icon=square_pen
-scissor_start 10,72 144x602
-rectangle 10,72 144x126 color=hover radius=card
-text 25,81 14x14 role=ui color=muted "▱" icon=oct_folder
-scissor_start 50,80 66x16
-text 50,80 64x16 role=bold color=strong "Sessions"
+text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
+text 67,55 14x14 role=ui color=muted "◉" icon=eye
+text 101,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 135,55 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,84 144x590
+rectangle 10,84 144x126 color=hover radius=card
+text 25,93 14x14 role=ui color=muted "▱" icon=oct_folder
+scissor_start 50,92 66x16
+text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
-text 127,81 14x14 role=ui color=faint "▾" icon=oct_chevron_down
-text 33,112 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,111 25x16
-text 58,111 24x16 role=medium color=text "Fi…"
+text 127,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
+text 33,124 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,123 25x16
+text 58,123 24x16 role=medium color=text "Fi…"
 scissor_end 0,0 0x0
-text 93,112 49x14 role=small color=accent "running"
-rectangle 14,134 136x30 color=selection radius=round tag=session_1
-text 32,141 8x16 role=ui color=focus "●"
-scissor_start 50,141 54x16
-text 50,141 40x16 role=medium color=strong "s_be…"
+text 93,124 49x14 role=small color=accent "running"
+rectangle 14,146 136x30 color=selection radius=round tag=session_1
+text 32,153 8x16 role=ui color=focus "●"
+scissor_start 50,153 54x16
+text 50,153 40x16 role=medium color=strong "s_be…"
 scissor_end 0,0 0x0
-text 114,142 28x14 role=small color=faint "idle"
-text 33,172 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,179 0x0
+text 114,154 28x14 role=small color=faint "idle"
+text 33,184 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,191 0x0
 scissor_end 0,0 0x0
-text 68,172 77x14 role=small color=warning "interrupted"
+text 68,184 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,689 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0
