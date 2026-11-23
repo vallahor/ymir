@@ -44,6 +44,7 @@ pub const Queue = struct {
     bytes: std.ArrayList(u8) = .empty,
     pieces: std.ArrayList(Piece) = .empty,
     recovered: std.ArrayList(u8) = .empty,
+    awaiting_steer: bool = false,
     continuation: bool = false,
     count: u32 = 0,
     next: u32 = 1,
@@ -66,8 +67,19 @@ pub const Queue = struct {
         q.width = -1;
         q.floor_seq = 0;
         q.due = false;
+        q.awaiting_steer = false;
         q.bytes.clearRetainingCapacity();
         q.pieces.clearRetainingCapacity();
+    }
+
+    pub fn delivered(q: *Queue, item: []const u8) void {
+        for (0..q.count) |i| {
+            const at: u32 = @intCast(i);
+            if (std.mem.eql(u8, q.id(at), item)) {
+                q.remove(at, .remote);
+                return;
+            }
+        }
     }
 
     pub fn find(q: *const Queue, key: Key) ?u32 {
@@ -328,26 +340,47 @@ pub const Queue = struct {
 /// A session keeps its prompts when another session opens. Empty slots are reused, never
 /// evicted while they hold unsent text.
 pub const Sessions = struct {
-    const Slot = struct { id: [64]u8, len: u32, queue: Queue };
+    pub const Slot = struct {
+        id: [64]u8,
+        len: u32,
+        queue: Queue,
+        pending: Queue = .{},
+        watching: bool = false,
+        last_seq: i64 = 0,
+        shell: [@import("app.zig").ITEM_ID_BYTES_MAX]u8 = undefined,
+        shell_len: u32 = 0,
+
+        pub fn session(slot: *const Slot) []const u8 {
+            return slot.id[0..slot.len];
+        }
+    };
     const SESSIONS_MAX = 50;
     slots: std.ArrayList(Slot) = .empty,
 
     pub fn deinit(s: *Sessions, gpa: Allocator) void {
-        for (s.slots.items) |*slot| slot.queue.deinit(gpa);
+        for (s.slots.items) |*slot| {
+            slot.pending.deinit(gpa);
+            slot.queue.deinit(gpa);
+        }
         s.slots.deinit(gpa);
     }
 
-    pub fn find(s: *Sessions, id: []const u8) ?*Queue {
+    pub fn slot_for(s: *Sessions, id: []const u8) ?*Slot {
         for (s.slots.items) |*slot| {
-            if (std.mem.eql(u8, id, slot.id[0..slot.len])) return &slot.queue;
+            if (std.mem.eql(u8, id, slot.id[0..slot.len])) return slot;
         }
         return null;
+    }
+
+    pub fn find(s: *Sessions, id: []const u8) ?*Queue {
+        const slot = s.slot_for(id) orelse return null;
+        return &slot.queue;
     }
 
     pub fn get(s: *Sessions, gpa: Allocator, id: []const u8) Error!*Queue {
         if (s.find(id)) |q| return q;
         const slot = for (s.slots.items) |*slot| {
-            if (slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
+            if (!slot.watching and slot.pending.count == 0 and slot.queue.count == 0 and slot.queue.recovered.items.len == 0 and
                 slot.queue.hold.kind == .none)
             {
                 slot.queue.reset();
@@ -357,7 +390,7 @@ pub const Sessions = struct {
         } else blk: {
             if (s.slots.items.len == SESSIONS_MAX) return error.QueueSessionsFull;
             const fresh = try s.slots.addOne(gpa);
-            fresh.queue = .{};
+            fresh.* = .{ .id = undefined, .len = 0, .queue = .{} };
             break :blk fresh;
         };
         std.debug.assert(id.len <= slot.id.len);

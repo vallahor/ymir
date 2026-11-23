@@ -476,12 +476,23 @@ pub const App = struct {
         if (!same) {
             if (app.intent == .queue_action) app.intent = .none;
             try app.keep_queue_edit();
+            if (app.current()) |old| {
+                if (app.pending.count != 0) _ = try app.queues.get(app.gpa, old);
+                try app.composer.leave(app.gpa, old);
+                if (app.queues.slot_for(old)) |slot| {
+                    slot.watching = slot.queue.count != 0 or app.pending.count != 0 or
+                        slot.queue.awaiting_steer;
+                    slot.last_seq = app.timeline.last_seq;
+                    slot.shell_len = @intCast(app.shell_item().len);
+                    @memcpy(slot.shell[0..slot.shell_len], app.shell_item());
+                    std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
+                }
+            }
             app.pending.reset();
             const at = app.view_index(id);
             if (at == null) try app.views.ensureUnusedCapacity(app.gpa, 1);
-            if (app.current()) |old| {
+            if (app.current() != null) {
                 if (!app.order_pending) try app.views.items[0].keep(app.gpa, &app.workers);
-                try app.composer.leave(app.gpa, old);
             } else if (app.new_draft_key.len != 0 and kind == .existing) {
                 try app.composer.leave(app.gpa, app.new_draft_key);
             }
@@ -497,6 +508,11 @@ pub const App = struct {
             app.views.insertAssumeCapacity(0, view);
             app.order_pending = view.order.items.len != 0;
             app.composer.arrive(id);
+            if (app.queues.slot_for(id)) |slot| {
+                slot.watching = false;
+                std.mem.swap(queue_file.Queue, &slot.pending, &app.pending);
+                app.composer.restore(&slot.queue.recovered, &slot.queue.continuation);
+            }
             app.diff.clear();
             app.diff_pending = false;
             app.crumb_title_len = 0;

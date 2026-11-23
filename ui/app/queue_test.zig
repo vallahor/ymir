@@ -68,6 +68,20 @@ const Screen = struct {
         try s.dispatch();
     }
 
+    fn click_row(s: *Screen, tag: []const u8, ordinal: u32) !void {
+        var index: u32 = 0;
+        for (s.ctx.tags.items) |entry| {
+            if (!std.mem.eql(u8, s.ctx.event_text(entry.tag), tag)) continue;
+            if (index == ordinal) {
+                const rect = s.ctx.box_of(entry.id) orelse return error.TestUnexpectedResult;
+                try s.view.click(rect.center());
+                return s.dispatch();
+            }
+            index += 1;
+        }
+        return error.TestUnexpectedResult;
+    }
+
     fn key(s: *Screen, code: ymui.event.KeyCode, mods: ymui.event.Modifiers) !void {
         try s.view.press_key(code, mods);
         try s.dispatch();
@@ -227,6 +241,30 @@ test "queue controls: save in place; an edit holds automatic advance" {
     try s.requests(&.{&.{ "turn/start", "longer edited body", "\"mode\":\"queue\"" }});
 }
 
+test "queue controls: a refused middle row keeps its edit, id and position" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("first");
+    try s.enqueue("middle");
+    try s.enqueue("last");
+    const q = s.app.local_queue().?;
+    const key = q.keys[1];
+    s.app.composer.set_text("draft");
+    try s.click_row("queue_edit", 1);
+    try t.expectEqualStrings("middle", s.app.composer.text());
+    s.app.composer.set_text("new middle");
+    try s.key(.enter, .{});
+    try t.expectEqualStrings("draft", s.app.composer.text());
+    try s.reply(0, REFUSED);
+    try s.click_row("queue_send", 1);
+    try t.expectEqual(key, q.keys[1]);
+    try t.expectEqualStrings("first", q.text(0));
+    try t.expectEqualStrings("new middle", q.text(1));
+    try t.expectEqualStrings("last", q.text(2));
+    try s.requests(&.{&.{ "turn/start", "new middle", "\"mode\":\"steer\"" }});
+}
+
 test "queue controls: Alt Up edits the newest item, and remove affects one id" {
     var s: Screen = undefined;
     try s.init();
@@ -380,7 +418,7 @@ test "queue controls: unconfirmed cancel and clear never adopt or automatically 
         try s.reply(0, "\"result\":{}");
         if (clear) try s.key(.escape, .{}) else try s.click("steer_edit");
         const q = s.app.local_queue().?;
-        try t.expect(q.hold.kind == (if (clear) .clear else .cancel));
+        try t.expect(if (clear) q.hold.kind == .clear else q.hold.kind == .cancel);
         try t.expectEqualStrings("steer text", q.hold.bytes.items);
         try t.expectEqual(0, q.count);
         try t.expectEqual(.none, s.app.composer.editing);
@@ -450,22 +488,75 @@ test "queue controls: a recovery continuation does not insert a paragraph inside
     try t.expectEqualStrings("abcdefgh", s.app.composer.text());
 }
 
+test "queue controls: an off-screen completion advances in its original session only" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("from A");
+    try s.enqueue("still waiting");
+    try s.app.set_current("s_2");
+    s.app.composer.set_text("B draft");
+    _ = try s.event(END);
+    try s.reply(0, "\"result\":{\"item\":\"u\",\"queued\":false,\"seq\":11}");
+    try s.dispatch();
+    try t.expectEqualStrings("B draft", s.app.composer.text());
+    try t.expectEqualStrings("still waiting", s.app.queues.find("s_1").?.text(0));
+    try t.expectEqual(.ignored, try s.event(END));
+    try s.dispatch();
+    try s.requests(&.{&.{ "turn/start", "s_1", "from A" }});
+}
+
+test "queue controls: switching preserves the unsaved edit and leaves the draft in its session" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.enqueue("one");
+    s.app.composer.set_text("stash");
+    try s.click("queue_edit");
+    s.app.composer.set_text("unsaved");
+    try s.app.set_current("s_2");
+    try t.expectEqualStrings("", s.app.composer.text());
+    try s.app.set_current("s_1");
+    try t.expectEqualStrings("stash", s.app.composer.text());
+    try t.expectEqualStrings("unsaved", s.app.local_queue().?.text(0));
+    try s.requests(&.{});
+}
+
+test "queue controls: a full session store does not end the frame loop or lose exit text" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    for (0..50) |i| {
+        var buf: [20]u8 = undefined;
+        const id = try std.mem.print(&buf, "full_{d}", .{i});
+        const q = try s.app.queues.get(gpa, id);
+        try q.reserve_prompt(gpa, "held");
+        _ = q.push("held");
+    }
+    try s.pending();
+    _ = try s.event(EXIT);
+    try s.frame();
+    try t.expect(s.visible("Recovery held"));
+    try t.expectEqualStrings("steer text", s.app.pending.text(0));
+    try t.expect(!s.app.turn_running());
+    try t.expectEqualStrings("held", s.app.queues.find("full_0").?.text(0));
+}
+
 test "queue controls: runner exit recovers once; switching does not mix session queues" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
     try s.enqueue("local");
+    try s.pending();
     try s.app.set_current("s_2");
     try s.frame();
     try t.expect(s.ctx.find_tag("queue_list") == null);
-    try t.expectEqual(.ignored, try s.event(EXIT));
-    try s.app.set_current("s_1");
-    try s.pending();
     try t.expectEqual(.ignored, try s.event(
         \\{"session":"s_1","type":"status.updated","data":{"busy":false}}
     ));
     try t.expectEqual(.applied, try s.event(EXIT));
-    try s.dispatch();
+    try t.expectEqualStrings("", s.app.composer.text());
+    try s.app.set_current("s_1");
     try t.expectEqualStrings("steer text\n\nlocal", s.app.composer.text());
     _ = try s.event(EXIT);
     try t.expectEqualStrings("steer text\n\nlocal", s.app.composer.text());

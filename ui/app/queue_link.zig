@@ -28,13 +28,15 @@ pub fn save(app: *App, client: *Client, arena: Allocator) Error!void {
     const index = q.find(key) orelse return;
     try q.replace(app.gpa, index, app.composer.text());
     app.composer.end_edit();
-    if (editor == .steer and app.turn_running()) try send(app, client, arena, q, index, .steer);
+    if (editor == .steer and app.turn_running()) try send(app, client, arena, app.current().?, &app.pending, q, index, .steer);
 }
 
 fn send(
     app: *App,
     client: *Client,
     arena: Allocator,
+    session: []const u8,
+    pending: *queue.Queue,
     q: *queue.Queue,
     i: u32,
     mode: wire.TurnMode,
@@ -45,7 +47,7 @@ fn send(
     const text = try app.composer.tokens.expand(arena, body);
     try q.hold.begin(client.io, app.gpa, body.len);
     const started = client.call(arena, .@"turn/start", .{
-        .session = app.current().?,
+        .session = session,
         .input = .{ .text = text },
         .mode = mode,
         .client_request_id = &q.hold.request,
@@ -59,9 +61,10 @@ fn send(
     };
     if (mode == .queue and started.queued) {
         // The host became busy after our last event. Do not leave a second local copy.
-        try take_raced_prompt(app, client, arena, q, i, started.item);
+        try take_raced_prompt(app, client, arena, session, pending, q, i, started.item);
         return;
     }
+    if (mode == .steer and started.queued) q.awaiting_steer = true;
     q.remove(i, .local);
 }
 
@@ -69,6 +72,8 @@ fn take_raced_prompt(
     app: *App,
     client: *Client,
     arena: Allocator,
+    session: []const u8,
+    pending: *queue.Queue,
     q: *queue.Queue,
     i: u32,
     item: []const u8,
@@ -76,7 +81,7 @@ fn take_raced_prompt(
     const body = q.text(i);
     try q.hold.begin(client.io, app.gpa, body.len);
     const reply = client.call(arena, .@"queue/cancel", .{
-        .session = app.current().?,
+        .session = session,
         .id = item,
         .client_request_id = &q.hold.request,
     }) catch |err| {
@@ -85,7 +90,7 @@ fn take_raced_prompt(
         q.remove(i, .local);
         return err;
     };
-    app.pending.floor_seq = reply.seq;
+    pending.floor_seq = reply.seq;
 }
 
 pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode) Error!void {
@@ -110,8 +115,11 @@ pub fn submit(app: *App, client: *Client, arena: Allocator, mode: wire.TurnMode)
     if (mode == .queue and started.queued) {
         _ = q.push(body);
         app.composer.sent(true);
-        try take_raced_prompt(app, client, arena, q, q.count - 1, started.item);
-    } else app.composer.sent(started.queued);
+        try take_raced_prompt(app, client, arena, app.current().?, &app.pending, q, q.count - 1, started.item);
+    } else {
+        if (mode == .steer and started.queued) q.awaiting_steer = true;
+        app.composer.sent(started.queued);
+    }
 }
 
 pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!void {
@@ -125,7 +133,7 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
                 .remove => q.remove(i, .local),
                 .send => {
                     const mode: wire.TurnMode = if (app.turn_running()) .steer else .queue;
-                    try send(app, client, arena, q, i, mode);
+                    try send(app, client, arena, session, &app.pending, q, i, mode);
                 },
                 .edit => {
                     try prepare_edit(app, q.text(i));
@@ -174,6 +182,33 @@ pub fn act(app: *App, client: *Client, arena: Allocator, a: queue.Action) Error!
             q.remove(i, .remote);
         },
     }
+}
+
+/// Service the retained subscriptions, never using the newly opened session as destination.
+/// Only one prompt advances per completion. Refusal leaves it in place without retry.
+pub fn advance_parked(app: *App, client: *Client, arena: Allocator) Error!void {
+    for (app.queues.slots.items) |*slot| {
+        if (!slot.watching) continue;
+        const q = &slot.queue;
+        if (q.count > 0 and q.due and q.hold.kind == .none) {
+            try send(app, client, arena, slot.session(), &slot.pending, q, 0, .queue);
+        }
+        if (q.count == 0 and !q.awaiting_steer and slot.pending.count == 0) {
+            try client.unsubscribe(arena, slot.session());
+            slot.watching = false;
+        }
+    }
+}
+
+pub fn recover_parked(gpa: Allocator, q: *queue.Queue, pending: *queue.Queue) Error!void {
+    q.due = false;
+    const need = q.bytes.items.len + pending.bytes.items.len + 4 * queue.ROWS_MAX;
+    if (q.recovered.items.len + need > 3 * wire.MESSAGE_BYTES_MAX) return error.QueueTooLarge;
+    try q.recovered.ensureUnusedCapacity(gpa, need);
+    for (0..pending.count) |i| append_recovered(q, pending.text(@intCast(i)));
+    for (0..q.count) |i| append_recovered(q, q.text(@intCast(i)));
+    pending.reset();
+    q.reset();
 }
 
 fn prepare_edit(app: *App, body: []const u8) Error!void {
@@ -231,6 +266,7 @@ pub fn clear(app: *App, client: *Client, arena: Allocator) Error!void {
 pub fn exited(app: *App) Error!void {
     try app.keep_queue_edit();
     const local = app.local_queue();
+    if (local) |q| q.awaiting_steer = false;
     if (app.pending.count == 0 and (local == null or local.?.count == 0)) return;
     const q = try reserve_recovery(app, app.pending.bytes.items.len + 2 * queue.ROWS_MAX);
     for (0..app.pending.count) |i| append_recovered(q, app.pending.text(@intCast(i)));
