@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("host.zig");
+const trust = @import("../settings/trust.zig");
 const runners = @import("runners.zig");
 const paths = @import("../platform/paths.zig");
 const project = @import("../platform/project.zig");
@@ -251,6 +252,7 @@ pub fn run(
         .home = home_real,
         .state_root = state_real,
         .settings_file = layout.settings_file,
+        .trust_roots = init.environ_map.get(trust.ENV) orelse "",
         .user = init.environ_map.get("USER") orelse "local",
         .out_limit = out_limit,
         .idle_exit_ns = idle_ns,

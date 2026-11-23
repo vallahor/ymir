@@ -41,6 +41,7 @@ pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
 const plans = @import("plans.zig");
+const project_settings = @import("project_settings.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -195,6 +196,8 @@ pub const Config = struct {
     home: []const u8 = "",
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
+    /// The same process-only trust roots that the host passes on to its runners.
+    trust_roots: []const u8 = "",
     /// The client author's name (USER).
     user: []const u8 = "local",
     /// Event bytes queued for one client before it resyncs.
@@ -1005,6 +1008,10 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     };
     if (index) |known_index| switch (known_index) {
+        .@"settings/read", .@"settings/write" => if (session.len == 0) {
+            const raw = members_module.find(list, "params").?.value;
+            return project_settings.serve(h, ref, id, known_index, params, raw, known);
+        },
         .@"session/fork" => return work.fork(h, ref, id, session, params, known),
         .@"workers/start" => return start_worker(h, ref, id, session, params),
         .@"workers/list" => return workers.serve_list(h, ref, id, session),
@@ -1304,7 +1311,9 @@ fn allowed(
     // settings/write of the project or the global layer reaches other sessions: admin.
     if (index == .@"settings/write") {
         const scope = string_member(h, params, "scope") orelse "";
-        if (std.meta.stringToEnum(protocol.WriteScope, scope) != .session) level = .admin;
+        const session = string_member(h, params, "session") orelse "";
+        if (session.len == 0 or std.meta.stringToEnum(protocol.WriteScope, scope) != .session)
+            level = .admin;
     }
     // A local drive client is the session's user: it may call the admin methods.
     const need: Level = if (level == .admin) .drive else level;
