@@ -74,9 +74,11 @@ pub const New = struct {
 pub fn add(db: Db, project: []const u8, new: New, now_ms: i64) Error!Result(i64) {
     const text = std.mem.trim(u8, new.text, " \t\r\n");
     if (text.len == 0) return .{ .refused = .empty_text };
-    if (text.len > TEXT_BYTES_MAX or new.source.len > REF_BYTES_MAX) return .{ .refused = .too_long };
+    if (text.len > TEXT_BYTES_MAX or
+        new.source.len > REF_BYTES_MAX) return .{ .refused = .too_long };
     try ensure(db);
-    var statement = try db.prepare("INSERT INTO backlog (project, kind, text, source, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?5)");
+    var statement = try db.prepare("INSERT INTO backlog (project, kind, text, source, created, " ++
+        "updated) VALUES (?1, ?2, ?3, ?4, ?5, ?5)");
     defer statement.finalize();
     try statement.bind_text(1, project);
     try statement.bind_text(2, @tagName(new.kind));
@@ -97,9 +99,11 @@ pub const Answer = struct {
 
 /// The user's answer: the item becomes approved or rejected with the answer.
 pub fn answer(db: Db, project: []const u8, id: i64, given: Answer, now_ms: i64) Error!Result(void) {
-    if (given.text.len > ANSWER_BYTES_MAX or given.ref.len > REF_BYTES_MAX) return .{ .refused = .too_long };
+    if (given.text.len > ANSWER_BYTES_MAX or
+        given.ref.len > REF_BYTES_MAX) return .{ .refused = .too_long };
     try ensure(db);
-    var statement = try db.prepare("UPDATE backlog SET state = ?1, answer = ?2, answer_ref = ?3, answer_by = ?4, updated = ?5 WHERE id = ?6 AND project = ?7");
+    var statement = try db.prepare("UPDATE backlog SET state = ?1, answer = ?2, answer_ref = " ++
+        "?3, answer_by = ?4, updated = ?5 WHERE id = ?6 AND project = ?7");
     defer statement.finalize();
     try statement.bind_text(1, @tagName(given.verdict));
     try statement.bind_text(2, given.text);
@@ -141,9 +145,12 @@ pub fn set(db: Db, project: []const u8, id: i64, change: Change, now_ms: i64) Er
     try ensure(db);
     const sql = switch (change) {
         .edit => "UPDATE backlog SET text = ?1, updated = ?2 WHERE id = ?3 AND project = ?4",
-        .done => "UPDATE backlog SET state = 'done', done_ref = ?1, need = '', updated = ?2 WHERE id = ?3 AND project = ?4",
-        .blocked => "UPDATE backlog SET state = 'blocked', need = ?1, updated = ?2 WHERE id = ?3 AND project = ?4",
-        .open => "UPDATE backlog SET state = 'open', answer = ?1, answer_ref = ?1, answer_by = ?1, need = ?1, done_ref = ?1, updated = ?2 WHERE id = ?3 AND project = ?4",
+        .done => "UPDATE backlog SET state = 'done', done_ref = ?1, need = '', updated = ?2 " ++
+            "WHERE id = ?3 AND project = ?4",
+        .blocked => "UPDATE backlog SET state = 'blocked', need = ?1, updated = ?2 WHERE id = " ++
+            "?3 AND project = ?4",
+        .open => "UPDATE backlog SET state = 'open', answer = ?1, answer_ref = ?1, answer_by = " ++
+            "?1, need = ?1, done_ref = ?1, updated = ?2 WHERE id = ?3 AND project = ?4",
     };
     var statement = try db.prepare(sql);
     defer statement.finalize();
@@ -186,7 +193,8 @@ pub fn clear(db: Db, project: []const u8, what: Clear) Error!i64 {
     return db.changes();
 }
 
-const COLUMNS = "id, kind, text, state, answer, answer_ref, answer_by, need, done_ref, source, created, updated";
+const COLUMNS = "id, kind, text, state, answer, answer_ref, answer_by, need, done_ref, source, " ++
+    "created, updated";
 
 fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
     const by = statement.column_text(6);
@@ -194,10 +202,16 @@ fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
         .id = statement.column_int(0),
         .kind = std.meta.stringToEnum(Kind, statement.column_text(1)) orelse return error.Mismatch,
         .text = try arena.dupe(u8, statement.column_text(2)),
-        .state = std.meta.stringToEnum(State, statement.column_text(3)) orelse return error.Mismatch,
+        .state = std.meta.stringToEnum(
+            State,
+            statement.column_text(3),
+        ) orelse return error.Mismatch,
         .answer = try arena.dupe(u8, statement.column_text(4)),
         .answer_ref = try arena.dupe(u8, statement.column_text(5)),
-        .answer_by = if (by.len == 0) null else std.meta.stringToEnum(AnswerBy, by) orelse return error.Mismatch,
+        .answer_by = if (by.len == 0)
+            null
+        else
+            std.meta.stringToEnum(AnswerBy, by) orelse return error.Mismatch,
         .need = try arena.dupe(u8, statement.column_text(7)),
         .done_ref = try arena.dupe(u8, statement.column_text(8)),
         .source = try arena.dupe(u8, statement.column_text(9)),
@@ -209,7 +223,8 @@ fn item_of(arena: Allocator, statement: sqlite.Statement) Error!Item {
 /// One item in full; null: the project has no such item.
 pub fn get(db: Db, arena: Allocator, project: []const u8, id: i64) Error!?Item {
     try ensure(db);
-    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE id = ?1 AND project = ?2");
+    var statement = try db.prepare("SELECT " ++ COLUMNS ++
+        " FROM backlog WHERE id = ?1 AND project = ?2");
     defer statement.finalize();
     try statement.bind_int(1, id);
     try statement.bind_text(2, project);
@@ -218,7 +233,13 @@ pub fn get(db: Db, arena: Allocator, project: []const u8, id: i64) Error!?Item {
 }
 
 /// The items of one state, or all; null: the `open` and `approved` ones. Newest first.
-pub fn list(db: Db, arena: Allocator, project: []const u8, filter: ?Filter, limit: u32) Error![]Item {
+pub fn list(
+    db: Db,
+    arena: Allocator,
+    project: []const u8,
+    filter: ?Filter,
+    limit: u32,
+) Error![]Item {
     assert(limit <= LIST_MAX);
     try ensure(db);
     // The states as ",a,b,"; empty: every state.
@@ -226,7 +247,8 @@ pub fn list(db: Db, arena: Allocator, project: []const u8, filter: ?Filter, limi
         .all => "",
         inline else => |tag| "," ++ @tagName(tag) ++ ",",
     } else ",open,approved,";
-    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 AND (?2 = '' OR instr(?2, ',' || state || ',') > 0) ORDER BY id DESC LIMIT ?3");
+    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
+        "AND (?2 = '' OR instr(?2, ',' || state || ',') > 0) ORDER BY id DESC LIMIT ?3");
     defer statement.finalize();
     try statement.bind_text(1, project);
     try statement.bind_text(2, states);
@@ -264,14 +286,18 @@ pub fn answered_in(db: Db, arena: Allocator, project: []const u8, text: []const 
 pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const u8 {
     try ensure(db);
     const pending: i64 = pending: {
-        var statement = try db.prepare("SELECT count(*) FROM backlog WHERE project = ?1 AND state IN ('open', 'approved')");
+        var statement = try db.prepare(
+            "SELECT count(*) FROM backlog WHERE project = ?1 AND state IN ('open', 'approved')",
+        );
         defer statement.finalize();
         try statement.bind_text(1, project);
         _ = try statement.step();
         break :pending statement.column_int(0);
     };
     if (pending == 0) return "";
-    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 AND (state = 'approved' OR (state = 'open' AND kind = 'question')) ORDER BY state = 'open', id LIMIT ?2");
+    var statement = try db.prepare("SELECT " ++ COLUMNS ++ " FROM backlog WHERE project = ?1 " ++
+        "AND (state = 'approved' OR (state = 'open' AND kind = 'question')) ORDER BY state = " ++
+        "'open', id LIMIT ?2");
     defer statement.finalize();
     try statement.bind_text(1, project);
     try statement.bind_int(2, BLOCK_ITEMS_MAX);
@@ -282,7 +308,11 @@ pub fn block_lines(db: Db, arena: Allocator, project: []const u8) Error![]const 
 
 /// The block's lines of `items` (approved first, then open questions); `pending` counts the
 /// open and approved items, shown or not.
-pub fn format_block(arena: Allocator, items: []const Item, pending: u32) Allocator.Error![]const u8 {
+pub fn format_block(
+    arena: Allocator,
+    items: []const Item,
+    pending: u32,
+) Allocator.Error![]const u8 {
     assert(items.len <= pending);
     if (pending == 0) return "";
     var out: std.ArrayList(u8) = .empty;
@@ -320,12 +350,28 @@ pub fn format_block(arena: Allocator, items: []const Item, pending: u32) Allocat
 }
 
 /// The one line a running agent gets after the user changed `item`.
-pub fn notice_line(arena: Allocator, change: protocol.BacklogChange, item: Item) Allocator.Error![]const u8 {
+pub fn notice_line(
+    arena: Allocator,
+    change: protocol.BacklogChange,
+    item: Item,
+) Allocator.Error![]const u8 {
     var line: std.ArrayList(u8) = .empty;
     switch (change) {
-        .added => try line.print(arena, "[ymir backlog] The user added #{d} ({t}): ", .{ item.id, item.kind }),
-        .answered => try line.print(arena, "[ymir backlog] The user answered #{d} ({t}): ", .{ item.id, item.state }),
-        .set, .cleared => try line.print(arena, "[ymir backlog] The user set #{d} to {t}: ", .{ item.id, item.state }),
+        .added => try line.print(
+            arena,
+            "[ymir backlog] The user added #{d} ({t}): ",
+            .{ item.id, item.kind },
+        ),
+        .answered => try line.print(
+            arena,
+            "[ymir backlog] The user answered #{d} ({t}): ",
+            .{ item.id, item.state },
+        ),
+        .set, .cleared => try line.print(
+            arena,
+            "[ymir backlog] The user set #{d} to {t}: ",
+            .{ item.id, item.state },
+        ),
     }
     try append_flat(arena, &line, item.text);
     if (change == .answered and item.answer.len > 0) {
@@ -367,14 +413,24 @@ const TestDb = struct {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
         var buffer: [256]u8 = undefined;
-        const path = try std.mem.printSentinel(&buffer, ".zig-cache/tmp/{s}/planner.db", .{&tmp.sub_path}, 0);
+        const path = try std.mem.printSentinel(
+            &buffer,
+            ".zig-cache/tmp/{s}/planner.db",
+            .{&tmp.sub_path},
+            0,
+        );
         var refusal: store.Refusal = .{};
         return .{ .tmp = tmp, .db = try store.open(.planner, path, .read_write, &refusal) };
     }
 
     /// A second connection to the same file, as another session or a restarted host opens it.
     fn reopen(t: *TestDb) !Db {
-        const path = try std.mem.printSentinel(&t.path_buffer, ".zig-cache/tmp/{s}/planner.db", .{&t.tmp.sub_path}, 0);
+        const path = try std.mem.printSentinel(
+            &t.path_buffer,
+            ".zig-cache/tmp/{s}/planner.db",
+            .{&t.tmp.sub_path},
+            0,
+        );
         var refusal: store.Refusal = .{};
         return store.open(.planner, path, .read_write, &refusal);
     }
@@ -412,11 +468,25 @@ test "backlog: add, answer, done, blocked, edit and open; an unknown id and empt
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const question = (try add(t.db, "p1", .{ .kind = .question, .text = " Use SQLite?\n", .source = "s_1" }, 100)).ok;
+    const question = (try add(
+        t.db,
+        "p1",
+        .{ .kind = .question, .text = " Use SQLite?\n", .source = "s_1" },
+        100,
+    )).ok;
     const task = (try add(t.db, "p1", .{ .text = "Write the docs" }, 101)).ok;
-    try testing.expectEqual(Refusal.empty_text, (try add(t.db, "p1", .{ .text = " \n" }, 102)).refused);
+    try testing.expectEqual(
+        Refusal.empty_text,
+        (try add(t.db, "p1", .{ .text = " \n" }, 102)).refused,
+    );
     // The answer: approved with its text, ref and author.
-    try testing.expect((try answer(t.db, "p1", question, .{ .verdict = .approved, .text = "yes, do it", .ref = "s_1:4" }, 200)) == .ok);
+    try testing.expect((try answer(
+        t.db,
+        "p1",
+        question,
+        .{ .verdict = .approved, .text = "yes, do it", .ref = "s_1:4" },
+        200,
+    )) == .ok);
     const answered = (try get(t.db, arena, "p1", question)).?;
     try testing.expectEqualStrings("Use SQLite?", answered.text);
     try testing.expectEqual(State.approved, answered.state);
@@ -429,13 +499,19 @@ test "backlog: add, answer, done, blocked, edit and open; an unknown id and empt
     // Done with its ref, blocked with its need; blocked needs the need.
     try testing.expect((try set(t.db, "p1", task, .{ .done = "abc123" }, 300)) == .ok);
     try testing.expectEqualStrings("abc123", (try get(t.db, arena, "p1", task)).?.done_ref);
-    try testing.expectEqual(Refusal.empty_text, (try set(t.db, "p1", task, .{ .blocked = "" }, 301)).refused);
+    try testing.expectEqual(
+        Refusal.empty_text,
+        (try set(t.db, "p1", task, .{ .blocked = "" }, 301)).refused,
+    );
     try testing.expect((try set(t.db, "p1", task, .{ .blocked = "an API key" }, 302)) == .ok);
     const blocked = (try get(t.db, arena, "p1", task)).?;
     try testing.expectEqual(State.blocked, blocked.state);
     try testing.expectEqualStrings("an API key", blocked.need);
     try testing.expect((try set(t.db, "p1", task, .{ .edit = "Write the user docs" }, 303)) == .ok);
-    try testing.expectEqualStrings("Write the user docs", (try get(t.db, arena, "p1", task)).?.text);
+    try testing.expectEqualStrings(
+        "Write the user docs",
+        (try get(t.db, arena, "p1", task)).?.text,
+    );
     // Open again clears the answer.
     try testing.expect((try set(t.db, "p1", question, .open, 400)) == .ok);
     const reopened = (try get(t.db, arena, "p1", question)).?;
@@ -443,7 +519,10 @@ test "backlog: add, answer, done, blocked, edit and open; an unknown id and empt
     try testing.expectEqualStrings("", reopened.answer);
     try testing.expect(reopened.answer_by == null);
     // An unknown id, and an id of another project.
-    try testing.expectEqual(Refusal.no_item, (try answer(t.db, "p1", 99, .{ .verdict = .rejected }, 500)).refused);
+    try testing.expectEqual(
+        Refusal.no_item,
+        (try answer(t.db, "p1", 99, .{ .verdict = .rejected }, 500)).refused,
+    );
     try testing.expectEqual(Refusal.no_item, (try set(t.db, "p2", task, .open, 500)).refused);
     try testing.expect(try get(t.db, arena, "p2", task) == null);
 }
@@ -455,7 +534,12 @@ test "backlog: list filters, clear forms, ids are not reused, and a second conne
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var ids: [5]i64 = undefined;
-    for (&ids, 0..) |*id, n| id.* = (try add(t.db, "p1", .{ .text = try arena.print("item {d}", .{n}) }, @intCast(n))).ok;
+    for (&ids, 0..) |*id, n| id.* = (try add(
+        t.db,
+        "p1",
+        .{ .text = try arena.print("item {d}", .{n}) },
+        @intCast(n),
+    )).ok;
     _ = try add(t.db, "p2", .{ .text = "other project" }, 9);
     _ = try answer(t.db, "p1", ids[1], .{ .verdict = .approved }, 10);
     _ = try answer(t.db, "p1", ids[2], .{ .verdict = .rejected, .text = "no" }, 10);
@@ -498,7 +582,13 @@ test "backlog: the fold block is absent with no items, lists approved items and 
     const db_question = (try add(t.db, "p1", .{ .kind = .question, .text = "Use SQLite?" }, 1)).ok;
     _ = try add(t.db, "p1", .{ .kind = .question, .text = "Ship on\nFriday?" }, 2);
     _ = try add(t.db, "p1", .{ .text = "Write the docs" }, 3);
-    _ = try answer(t.db, "p1", db_question, .{ .verdict = .approved, .text = "yes, do it, do not ask" }, 4);
+    _ = try answer(
+        t.db,
+        "p1",
+        db_question,
+        .{ .verdict = .approved, .text = "yes, do it, do not ask" },
+        4,
+    );
     try testing.expectEqualStrings(
         \\#1 approved: Use SQLite?; answer: yes, do it, do not ask
         \\#2 open question: Ship on Friday?
@@ -522,7 +612,14 @@ test "backlog: the fold block is absent with no items, lists approved items and 
     const long = try arena.alloc(u8, 1000);
     @memset(long, 'x');
     var items: [20]Item = undefined;
-    for (&items, 0..) |*item, n| item.* = .{ .id = @intCast(n + 1), .kind = .question, .text = long, .state = .open, .created = 0, .updated = 0 };
+    for (&items, 0..) |*item, n| item.* = .{
+        .id = @intCast(n + 1),
+        .kind = .question,
+        .text = long,
+        .state = .open,
+        .created = 0,
+        .updated = 0,
+    };
     const cut = try format_block(arena, &items, 25);
     try testing.expect(cut.len <= BLOCK_BYTES_MAX + "…".len * BLOCK_ITEMS_MAX + 40);
     try testing.expect(std.mem.endsWith(u8, cut, "more: query{from=\"backlog\"}"));

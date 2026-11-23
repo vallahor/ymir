@@ -62,7 +62,9 @@ fn kv_get(db: Db, arena: std.mem.Allocator, key: []const u8) Error!?[]const u8 {
 }
 
 fn kv_put(db: Db, key: []const u8, value: []const u8) Error!void {
-    var statement = try db.prepare("INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2");
+    var statement = try db.prepare(
+        "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+    );
     defer statement.finalize();
     try statement.bind_text(1, key);
     try statement.bind_text(2, value);
@@ -72,7 +74,12 @@ fn kv_put(db: Db, key: []const u8, value: []const u8) Error!void {
 /// The user's limits; a missing or bad row gives the defaults, a zero field its default.
 pub fn read(db: Db, arena: std.mem.Allocator) Error!Limits {
     const text = (try kv_get(db, arena, KEY_LIMITS)) orelse return .{};
-    const stored = std.json.parseFromSliceLeaky(struct { global: u32 = 0, session: u32 = 0 }, arena, text, .{ .ignore_unknown_fields = true }) catch return .{};
+    const stored = std.json.parseFromSliceLeaky(
+        struct { global: u32 = 0, session: u32 = 0 },
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true },
+    ) catch return .{};
     var limits: Limits = .{};
     if (stored.global > 0) limits.global = stored.global;
     if (stored.session > 0) limits.session = stored.session;
@@ -82,14 +89,23 @@ pub fn read(db: Db, arena: std.mem.Allocator) Error!Limits {
 pub fn write(db: Db, limits: Limits) Error!void {
     const value = limits.clamped();
     var buffer: [64]u8 = undefined;
-    const text = std.mem.print(&buffer, "{{\"global\":{d},\"session\":{d}}}", .{ value.global, value.session }) catch unreachable;
+    const text = std.mem.print(
+        &buffer,
+        "{{\"global\":{d},\"session\":{d}}}",
+        .{ value.global, value.session },
+    ) catch unreachable;
     try kv_put(db, KEY_LIMITS, text);
 }
 
 /// The tree limits; a bad row reads as none.
 pub fn trees_read(db: Db, arena: std.mem.Allocator) Error![]TreeLimit {
     const text = (try kv_get(db, arena, KEY_TREES)) orelse return &.{};
-    const trees = std.json.parseFromSliceLeaky([]TreeLimit, arena, text, .{ .ignore_unknown_fields = true }) catch return &.{};
+    const trees = std.json.parseFromSliceLeaky(
+        []TreeLimit,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true },
+    ) catch return &.{};
     return trees[0..@min(trees.len, TREES_MAX)];
 }
 
@@ -99,7 +115,14 @@ fn trees_write(db: Db, arena: std.mem.Allocator, trees: []const TreeLimit) Error
 }
 
 /// Sets the limit of the tree under session `root` (0: back to the settings).
-pub fn tree_set(db: Db, arena: std.mem.Allocator, root: []const u8, max: u32, plan: i64, now_ms: i64) Error!void {
+pub fn tree_set(
+    db: Db,
+    arena: std.mem.Allocator,
+    root: []const u8,
+    max: u32,
+    plan: i64,
+    now_ms: i64,
+) Error!void {
     const old = try trees_read(db, arena);
     var out: std.ArrayList(TreeLimit) = .empty;
     for (old) |tree| {
@@ -107,7 +130,10 @@ pub fn tree_set(db: Db, arena: std.mem.Allocator, root: []const u8, max: u32, pl
     }
     if (max > 0) {
         if (out.items.len >= TREES_MAX) return error.Constraint;
-        try out.append(arena, .{ .root = root, .max = @min(max, LIMIT_MAX), .plan = plan, .since = now_ms });
+        try out.append(
+            arena,
+            .{ .root = root, .max = @min(max, LIMIT_MAX), .plan = plan, .since = now_ms },
+        );
     }
     try trees_write(db, arena, out.items);
 }
@@ -135,7 +161,13 @@ pub const PlanEnded = struct {
 
 /// One scheduler step: drops the tree limits whose tree or plan ended and returns the ones
 /// that hold, for `Actor.Config.trees`. `live` names the roots that have a live run.
-pub fn trees_step(db: Db, arena: std.mem.Allocator, now_ms: i64, live: []const []const u8, plan_ended: ?PlanEnded) Error![]actor_module.TreeSlots {
+pub fn trees_step(
+    db: Db,
+    arena: std.mem.Allocator,
+    now_ms: i64,
+    live: []const []const u8,
+    plan_ended: ?PlanEnded,
+) Error![]actor_module.TreeSlots {
     const trees = try trees_read(db, arena);
     var keep: std.ArrayList(TreeLimit) = .empty;
     var slots: std.ArrayList(actor_module.TreeSlots) = .empty;
@@ -173,11 +205,17 @@ test "workers limits: settings limits read back clamped; missing or bad rows giv
     defer arena.deinit();
     try testing.expectEqual(Limits{}, try read(t.db, arena.allocator()));
     try write(t.db, .{ .global = 200, .session = 0 });
-    try testing.expectEqual(Limits{ .global = LIMIT_MAX, .session = 1 }, try read(t.db, arena.allocator()));
+    try testing.expectEqual(
+        Limits{ .global = LIMIT_MAX, .session = 1 },
+        try read(t.db, arena.allocator()),
+    );
     try kv_put(t.db, KEY_LIMITS, "not json");
     try testing.expectEqual(Limits{}, try read(t.db, arena.allocator()));
     try kv_put(t.db, KEY_LIMITS, "{\"global\":6}");
-    try testing.expectEqual(Limits{ .global = 6, .session = LIMIT_DEFAULT }, try read(t.db, arena.allocator()));
+    try testing.expectEqual(
+        Limits{ .global = 6, .session = LIMIT_DEFAULT },
+        try read(t.db, arena.allocator()),
+    );
 }
 
 const Plans = struct {

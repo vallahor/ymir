@@ -52,7 +52,11 @@ fn system_failure() StartFailure {
 /// The program path: argv[0] as given when it holds a slash, else the first executable
 /// match in the PATH of the child's environment. Empty PATH entries (the current folder)
 /// are skipped.
-fn resolve(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) error{ OutOfMemory, NotFound }![:0]const u8 {
+fn resolve(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    env: []const []const u8,
+) error{ OutOfMemory, NotFound }![:0]const u8 {
     if (std.mem.findScalar(u8, name, '/') != null) return arena.dupeSentinel(u8, name, 0);
     var path_value: []const u8 = PATH_DEFAULT;
     for (env) |entry| {
@@ -69,7 +73,10 @@ fn resolve(arena: std.mem.Allocator, name: []const u8, env: []const []const u8) 
     return error.NotFound;
 }
 
-fn strings_z(arena: std.mem.Allocator, items: []const []const u8) error{ OutOfMemory, ZeroByte }![:null]?[*:0]const u8 {
+fn strings_z(
+    arena: std.mem.Allocator,
+    items: []const []const u8,
+) error{ OutOfMemory, ZeroByte }![:null]?[*:0]const u8 {
     const out = try arena.allocSentinel(?[*:0]const u8, items.len, null);
     for (items, out) |item, *slot| {
         if (std.mem.findScalar(u8, item, 0) != null) return error.ZeroByte;
@@ -95,15 +102,31 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
         error.NotFound => failure_from_errno(.NOENT),
         error.OutOfMemory => system_failure(),
     };
-    const cwd: ?[*:0]const u8 = if (options.cwd) |dir| (arena.dupeSentinel(u8, dir, 0) catch return system_failure()) else null;
+    const cwd: ?[*:0]const u8 = if (options.cwd) |dir|
+        (arena.dupeSentinel(u8, dir, 0) catch return system_failure())
+    else
+        null;
 
     const devnull = c.open("/dev/null", .{ .CLOEXEC = true });
     if (devnull < 0) return failure_from_errno(errno_now());
     defer fd_module.close(devnull);
-    if (options.stdio) |stdio| return start_with_stdio(child, path, argv, envp, cwd, stdio.in_out, stdio.err orelse devnull, stdio.fd3 orelse -1, options.limits);
-    const input: c.fd_t = if (options.stdin.len > 0) (input_pipe(options.stdin) catch |err| switch (err) {
-        error.SystemResources => return system_failure(),
-    }) else devnull;
+    if (options.stdio) |stdio| return start_with_stdio(
+        child,
+        path,
+        argv,
+        envp,
+        cwd,
+        stdio.in_out,
+        stdio.err orelse devnull,
+        stdio.fd3 orelse -1,
+        options.limits,
+    );
+    const input: c.fd_t = if (options.stdin.len > 0)
+        (input_pipe(options.stdin) catch |err| switch (err) {
+            error.SystemResources => return system_failure(),
+        })
+    else
+        devnull;
     defer if (input != devnull) fd_module.close(input);
     const out = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const err_pipe = fd_module.pipe_cloexec() catch {
@@ -117,7 +140,18 @@ pub fn start(child: *Child, options: Options) ?StartFailure {
     };
 
     const pid = c.fork();
-    if (pid == 0) exec_in_child(path, argv, envp, cwd, input, out[1], err_pipe[1], -1, report[1], options.limits);
+    if (pid == 0) exec_in_child(
+        path,
+        argv,
+        envp,
+        cwd,
+        input,
+        out[1],
+        err_pipe[1],
+        -1,
+        report[1],
+        options.limits,
+    );
     fd_module.close(out[1]);
     fd_module.close(err_pipe[1]);
     fd_module.close(report[1]);
@@ -217,7 +251,8 @@ fn start_with_stdio(
 ) ?StartFailure {
     const report = fd_module.pipe_cloexec() catch return failure_from_errno(errno_now());
     const pid = c.fork();
-    if (pid == 0) exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, fd3, report[1], limits);
+    if (pid == 0)
+        exec_in_child(path, argv, envp, cwd, in_out, in_out, err_fd, fd3, report[1], limits);
     fd_module.close(report[1]);
     if (pid < 0) {
         const code = errno_now();
@@ -231,7 +266,10 @@ fn start_with_stdio(
         reap_blocking(child);
         return failure_from_errno(code);
     }
-    child.os.watch = child.loop.watch_process(pid, child.token_base + child_module.PART_EXIT) catch {
+    child.os.watch = child.loop.watch_process(
+        pid,
+        child.token_base + child_module.PART_EXIT,
+    ) catch {
         kill_group(child);
         reap_blocking(child);
         return system_failure();
@@ -333,10 +371,14 @@ pub fn on_stream(child: *Child, capture: *Capture, part: u32, ev: Event) void {
 }
 
 fn close_stream(child: *Child, part: u32) void {
-    const fd_slot = if (part == child_module.PART_STDOUT) &child.os.stdout_fd else &child.os.stderr_fd;
+    const fd_slot = if (part == child_module.PART_STDOUT)
+        &child.os.stdout_fd
+    else
+        &child.os.stderr_fd;
     const capture = if (part == child_module.PART_STDOUT) &child.stdout else &child.stderr;
     if (fd_slot.* >= 0) {
-        const watched = capture.open and !(part == child_module.PART_STDOUT and child.stdout_paused);
+        const watched = capture.open and !(part == child_module.PART_STDOUT and
+            child.stdout_paused);
         if (watched) child.loop.unwatch_fd(fd_slot.*) catch unreachable;
         fd_module.close(fd_slot.*);
         fd_slot.* = -1;
@@ -356,7 +398,11 @@ pub fn pause_stdout(child: *Child) void {
 
 /// Watches stdout again; a watch that fails ends the stream. Called while still paused.
 pub fn resume_stdout(child: *Child) void {
-    child.loop.watch_fd(child.os.stdout_fd, .{ .read = true }, child.token_base + child_module.PART_STDOUT) catch
+    child.loop.watch_fd(
+        child.os.stdout_fd,
+        .{ .read = true },
+        child.token_base + child_module.PART_STDOUT,
+    ) catch
         close_stream(child, child_module.PART_STDOUT);
 }
 

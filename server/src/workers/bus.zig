@@ -442,7 +442,8 @@ test "workers bus: a busy claim waits; release grants it with an urgent note; th
     // The holder learns who waits.
     try testing.expectEqual(@as(usize, 1), bus.notes.items.len);
     try testing.expectEqualStrings("yw_a", bus.notes.items[0].to);
-    try testing.expectEqualStrings("yw_b waits for src/a.zig, which you hold: release it (claim release) once you are done with it.", bus.notes.items[0].text);
+    try testing.expectEqualStrings("yw_b waits for src/a.zig, which you hold: release it (claim " ++
+        "release) once you are done with it.", bus.notes.items[0].text);
     try testing.expect(!bus.notes.items[0].urgent);
     // Asking again does not queue twice.
     _ = try bus.claim("yw_b", "src/a.zig", 0, 4);
@@ -454,14 +455,22 @@ test "workers bus: a busy claim waits; release grants it with an urgent note; th
     var again: Bus = try .decode(arena, try bus.encode());
     try testing.expectEqual(@as(usize, 1), again.holds.items.len);
     try testing.expectEqual(@as(usize, 2), again.wants.items.len);
-    try testing.expectEqualStrings("{\"holds\":[{\"pattern\":\"src/\",\"who\":\"yw_a\",\"since\":1,\"warned\":false,\"asked\":false}],\"wants\":[{\"pattern\":\"src/a.zig\",\"who\":\"yw_b\",\"prio\":0,\"since\":3},{\"pattern\":\"src/a.zig\",\"who\":\"yw_c\",\"prio\":0,\"since\":5}]}", try again.encode());
+    try testing.expectEqualStrings(
+        "{\"holds\":[" ++
+            "{\"pattern\":\"src/\",\"who\":\"yw_a\",\"since\":1,\"warned\":false,\"asked\":false" ++
+            "}],\"wants\":[{\"pattern\":\"src/a.zig\",\"who\":\"yw_b\",\"prio\":0,\"since\":" ++
+            "3},{\"pattern\":\"src/a.zig\",\"who\":\"yw_c\",\"prio\":0,\"since\":5}]}",
+        try again.encode(),
+    );
     // Its run ends: all of yw_a goes, and the oldest want gets the path with an urgent note.
     try testing.expectEqual(@as(u32, 1), try again.release("yw_a", "", 6));
     try testing.expectEqual(@as(usize, 1), again.holds.items.len);
     try testing.expectEqualStrings("yw_b", again.holds.items[0].who);
     try testing.expectEqual(@as(usize, 1), again.notes.items.len);
     try testing.expectEqualStrings("yw_b", again.notes.items[0].to);
-    try testing.expectEqualStrings("Your turn: src/a.zig is yours now. Release it (claim release) when you are done; it goes by itself when your run ends.", again.notes.items[0].text);
+    try testing.expectEqualStrings("Your turn: src/a.zig is yours now. Release it (claim " ++
+        "release) when you are done; it goes by itself when your run ends.", again.notes
+        .items[0].text);
     try testing.expect(again.notes.items[0].urgent);
     try testing.expectEqual(@as(u32, 0), try again.release("yw_a", "", 7));
 }
@@ -472,7 +481,12 @@ test "workers bus: the holds and wants together stop at CLAIMS_MAX; a long patte
     const arena = arena_state.allocator();
     var bus: Bus = try .decode(arena, "");
     for (0..CLAIMS_MAX - 1) |index| {
-        try testing.expect((try bus.claim("yw_a", try arena.print("f{d}", .{index}), 0, 1)).granted);
+        try testing.expect((try bus.claim(
+            "yw_a",
+            try arena.print("f{d}", .{index}),
+            0,
+            1,
+        )).granted);
     }
     // One place left: yw_b's want takes it.
     try testing.expect(!(try bus.claim("yw_b", "f0", 0, 2)).granted);

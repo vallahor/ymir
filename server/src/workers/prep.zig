@@ -237,14 +237,21 @@ pub fn retry(prep: *Prep, scheduler: *Scheduler) void {
 
 /// One deadline for a whole `git` run: std's run then bounds every read by the same time.
 pub fn git_deadline(io: Io) Io.Timeout {
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(GIT_TIMEOUT_MS), .clock = .awake } };
+    const timeout: Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(GIT_TIMEOUT_MS),
+        .clock = .awake,
+    } };
     return timeout.toDeadline(io);
 }
 
 /// `<state_root>/projects/<project folder>/worktree-include`; empty when `state_root` is.
 /// The project folder is `--<root>--` with the leading separators dropped and each `/`, `\`
 /// and `:` made `-`, the folder name of the project in the state root.
-pub fn private_list_path(gpa: std.mem.Allocator, state_root: []const u8, root: []const u8) error{OutOfMemory}![]u8 {
+pub fn private_list_path(
+    gpa: std.mem.Allocator,
+    state_root: []const u8,
+    root: []const u8,
+) error{OutOfMemory}![]u8 {
     if (state_root.len == 0) return gpa.dupe(u8, "");
     const trimmed = std.mem.trimStart(u8, root, "/\\");
     const folder = try gpa.print("--{s}--", .{trimmed});
@@ -260,13 +267,15 @@ fn run_job(context: *anyopaque) void {
     const job: *Job = @ptrCast(@alignCast(context));
     if (job.outcome != null) return;
     const sep = std.fs.path.sep_str;
-    job.path = std.mem.print(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++ "{s}", .{ job.root, job.id() }) catch |err| switch (err) {
+    job.path = std.mem.print(&job.path_buffer, "{s}" ++ sep ++ TREES_DIR ++ sep ++
+        "{s}", .{ job.root, job.id() }) catch |err| switch (err) {
         error.NoSpaceLeft => {
             job.outcome = .{ .failed = "the worktree path is too long" };
             return;
         },
     };
-    job.branch = std.mem.print(&job.branch_buffer, BRANCH_PREFIX ++ "{s}", .{job.id()}) catch unreachable;
+    job.branch = std.mem.print(&job.branch_buffer, BRANCH_PREFIX ++
+        "{s}", .{job.id()}) catch unreachable;
     const added = worktree_add(job) catch |err| return job_stopped(job, err);
     if (added) return job_ready(job);
     // git refused: an add of this run that a stop ended can have left its branch or tree.
@@ -574,7 +583,10 @@ fn include_copy(job: *Job) void {
     }
     if (dropped) {
         if (notice.end != 0) notice_write(&notice, "; ");
-        notice_write(&notice, std.fmt.comptimePrint("more than {d} lines: the rest was not read", .{LINES_MAX}));
+        notice_write(&notice, std.fmt.comptimePrint(
+            "more than {d} lines: the rest was not read",
+            .{LINES_MAX},
+        ));
     }
     job.notice = notice.buffered();
 }
@@ -595,9 +607,20 @@ fn notice_write(notice: *Io.Writer, text: []const u8) void {
 
 /// Adds the lines of the list at `path` that `lines` does not have yet. A missing file adds
 /// nothing; past LINES_MAX `dropped` is set.
-fn collect(io: Io, scratch: std.mem.Allocator, path: []const u8, lines: *std.ArrayList([]const u8), dropped: *bool) void {
+fn collect(
+    io: Io,
+    scratch: std.mem.Allocator,
+    path: []const u8,
+    lines: *std.ArrayList([]const u8),
+    dropped: *bool,
+) void {
     if (path.len == 0) return;
-    const data = Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(LIST_BYTES_MAX)) catch return;
+    const data = Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        scratch,
+        .limited(LIST_BYTES_MAX),
+    ) catch return;
     var it = std.mem.splitScalar(u8, data, '\n');
     next: while (it.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
@@ -627,7 +650,13 @@ fn has_meta(text: []const u8) bool {
 
 /// The paths under `root` that `pattern` names, relative to `root`. A pattern with no
 /// wildcard names itself, present or not; a glob names only what exists.
-fn expand(io: Io, scratch: std.mem.Allocator, root: []const u8, pattern: []const u8, matches: *std.ArrayList([]const u8)) void {
+fn expand(
+    io: Io,
+    scratch: std.mem.Allocator,
+    root: []const u8,
+    pattern: []const u8,
+    matches: *std.ArrayList([]const u8),
+) void {
     if (!has_meta(pattern)) {
         list_add(scratch, matches, pattern);
         return;
@@ -732,10 +761,16 @@ fn class_match(pattern: []const u8, c: u8) ?usize {
     return null;
 }
 
-const CopyError = Io.Dir.CreateDirPathError || Io.Dir.StatFileError || Io.Dir.CopyFileError || Io.Dir.OpenError || std.mem.Allocator.Error || error{TooManyEntries};
+const CopyError = Io.Dir.CreateDirPathError || Io.Dir.StatFileError || Io.Dir.CopyFileError ||
+    Io.Dir.OpenError || std.mem.Allocator.Error || error{TooManyEntries};
 
 /// Copies a file, or a folder with all it holds, to `target`, which does not exist yet.
-fn copy_path(io: Io, scratch: std.mem.Allocator, source: []const u8, target: []const u8) CopyError!void {
+fn copy_path(
+    io: Io,
+    scratch: std.mem.Allocator,
+    source: []const u8,
+    target: []const u8,
+) CopyError!void {
     const cwd = Io.Dir.cwd();
     if (std.fs.path.dirname(target)) |folder| try cwd.createDirPath(io, folder);
     const stat = try cwd.statFile(io, source, .{});
@@ -854,7 +889,11 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try git(io, root, &.{ "init", "-q" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = "old" });
     try git(io, root, &.{ "add", "tracked.txt" });
-    try git(io, root, &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init" });
+    try git(
+        io,
+        root,
+        &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init" },
+    );
     const state_root = try std.fs.path.join(testing.allocator, &.{ root, "state" });
     defer testing.allocator.free(state_root);
 
@@ -862,11 +901,21 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     defer t.deinit();
     var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
     var inline_executor: InlineExecutor = .{};
-    var prep: Prep = try .init(testing.allocator, io, inline_executor.executor(), root, state_root, 500);
+    var prep: Prep = try .init(
+        testing.allocator,
+        io,
+        inline_executor.executor(),
+        root,
+        state_root,
+        500,
+    );
     defer prep.deinit();
     var context: u8 = 0;
     var scheduler: Scheduler = .init(testing.allocator, t.db, fake_clock.clock(), .{
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = prep.preparer(),
     });
     defer scheduler.deinit();
@@ -889,7 +938,11 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try prep.finish(&scheduler, inline_executor.tokens[1]);
     try testing.expectEqual(run_module.State.failed, scheduler.actor.get(b).state);
     try testing.expectEqual(run_module.EndCause.start, scheduler.actor.get(b).cause);
-    try testing.expect(std.mem.startsWith(u8, scheduler.actor.get(b).@"error", "git worktree add failed"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        scheduler.actor.get(b).@"error",
+        "git worktree add failed",
+    ));
 
     // The two worktree-include lists: the repository one, then the private one under the
     // state root. Files git does not track go into the new tree; misses go in the notice,
@@ -903,12 +956,16 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try tmp.dir.writeFile(io, .{ .sub_path = "cache/deep/blob", .data = "b" });
     try tmp.dir.writeFile(io, .{ .sub_path = "private.env", .data = "P=1" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tracked.txt", .data = "new" });
-    try tmp.dir.writeFile(io, .{ .sub_path = INCLUDE_FILE, .data = "local.env\nconf/*.json\nmissing.txt\n# a comment\n\nnomatch/*.x\ntracked.txt\ncache\n../outside.txt\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = INCLUDE_FILE, .data = "local.env\nconf/*.json\n" ++
+        "missing.txt\n# a comment\n\nnomatch/*.x\ntracked.txt\ncache\n../outside.txt\n" });
     const named = try private_list_path(testing.allocator, "/state", "/Users/a/proj");
     defer testing.allocator.free(named);
     try testing.expectEqualStrings("/state/projects/--Users-a-proj--/worktree-include", named);
     try Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(prep.private_list).?);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = prep.private_list, .data = "private.env\nmissing.txt\n" });
+    try Io.Dir.cwd().writeFile(
+        io,
+        .{ .sub_path = prep.private_list, .data = "private.env\nmissing.txt\n" },
+    );
     const d = try scheduler.start(try owned("yw_d"));
     try prep.finish(&scheduler, inline_executor.tokens[2]);
     const copied = scheduler.actor.get(d);
@@ -930,7 +987,10 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try testing.expectEqualStrings("old", try tree.readFile(io, "tracked.txt", &read_buffer));
     // The notice: missing.txt is in both lists and shows once; a glob with no match and a
     // path outside the project are skipped too.
-    try testing.expectEqualStrings("skipped missing inputs: missing.txt, nomatch/*.x, ../outside.txt", copied.wt_notice);
+    try testing.expectEqualStrings(
+        "skipped missing inputs: missing.txt, nomatch/*.x, ../outside.txt",
+        copied.wt_notice,
+    );
 
     // A full executor: the run waits and starts when a job is free again.
     inline_executor.full = true;

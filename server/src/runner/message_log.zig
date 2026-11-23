@@ -30,7 +30,12 @@ fn append(context: ?*anyopaque, at_ms: i64, data: []const u8, ctx_window: u64) ?
     };
 }
 
-fn insert(message_log: *MessageLog, at_ms: i64, data: []const u8, ctx_window: u64) sqlite.Error!?i64 {
+fn insert(
+    message_log: *MessageLog,
+    at_ms: i64,
+    data: []const u8,
+    ctx_window: u64,
+) sqlite.Error!?i64 {
     const db = message_log.db;
     if (!message_log.has_rows_table) {
         // An existing table stays as it is, so a file with another definition text keeps
@@ -38,7 +43,9 @@ fn insert(message_log: *MessageLog, at_ms: i64, data: []const u8, ctx_window: u6
         if (!try has_table(db)) try db.exec(schema.in_place.agent_message.sql);
         message_log.has_rows_table = true;
     }
-    var statement = try db.prepare("INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n");
+    var statement = try db.prepare(
+        "INSERT INTO agent_message (at, data, ctx_window) VALUES (?, ?, ?) RETURNING n",
+    );
     defer statement.finalize();
     try statement.bind_int(1, at_ms);
     try statement.bind_text(2, data);
@@ -50,7 +57,9 @@ fn insert(message_log: *MessageLog, at_ms: i64, data: []const u8, ctx_window: u6
 fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
     const db = from(context).db;
     if (!(has_table(db) catch return error.LogFailed)) return;
-    var statement = db.prepare("SELECT n, data FROM agent_message ORDER BY n DESC") catch return error.LogFailed;
+    var statement = db.prepare(
+        "SELECT n, data FROM agent_message ORDER BY n DESC",
+    ) catch return error.LogFailed;
     defer statement.finalize();
     // The loader stops at its own row limit; this bound only ends the loop.
     var pass: u32 = 0;
@@ -62,7 +71,9 @@ fn newest(context: ?*anyopaque, visit: transcript.Visit) error{LogFailed}!void {
 }
 
 fn has_table(db: sqlite.Db) sqlite.Error!bool {
-    var statement = try db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'");
+    var statement = try db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'",
+    );
     defer statement.finalize();
     return statement.step();
 }
@@ -103,9 +114,24 @@ test "message log: the first append makes a missing table; the rows load again" 
     var db = try memory_db(false);
     defer db.close();
     var message_log: MessageLog = .{ .db = db };
-    const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = "one" }} }, null, .{}, 5);
-    const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} }, null, .{}, 6);
-    try testing.expectEqual(@as(?i64, 1), message_log.log().append_fn.?(&message_log, 5, user[0], 0));
+    const user = try transcript.rows_of(
+        arena,
+        .{ .role = .user, .blocks = &.{.{ .text = "one" }} },
+        null,
+        .{},
+        5,
+    );
+    const answer = try transcript.rows_of(
+        arena,
+        .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} },
+        null,
+        .{},
+        6,
+    );
+    try testing.expectEqual(
+        @as(?i64, 1),
+        message_log.log().append_fn.?(&message_log, 5, user[0], 0),
+    );
     // A new log on the same file (a reopened session) finds the table.
     var reopened: MessageLog = .{ .db = db };
     try testing.expectEqual(@as(?i64, 2), reopened.log().append_fn.?(&reopened, 6, answer[0], 0));
@@ -123,8 +149,20 @@ test "message log: rows go in with their window and come back in order; a bad ro
     defer db.close();
     var message_log: MessageLog = .{ .db = db };
     const transcript_log = message_log.log();
-    const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = "one" }} }, null, .{}, 5);
-    const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} }, null, .{}, 6);
+    const user = try transcript.rows_of(
+        arena,
+        .{ .role = .user, .blocks = &.{.{ .text = "one" }} },
+        null,
+        .{},
+        5,
+    );
+    const answer = try transcript.rows_of(
+        arena,
+        .{ .role = .assistant, .blocks = &.{.{ .text = "a" }} },
+        null,
+        .{},
+        6,
+    );
     try testing.expectEqual(@as(?i64, 1), transcript_log.append_fn.?(&message_log, 5, user[0], 0));
     try testing.expectEqual(
         @as(?i64, 2),
@@ -156,17 +194,42 @@ test "message log: metric: load 10k messages" {
     @memset(question, 'q');
     const reply = try arena.alloc(u8, 600);
     @memset(reply, 'a');
-    const user = try transcript.rows_of(arena, .{ .role = .user, .blocks = &.{.{ .text = question }} }, null, .{ .apart = true }, 5);
-    const answer = try transcript.rows_of(arena, .{ .role = .assistant, .blocks = &.{.{ .text = reply }} }, null, .{}, 6);
+    const user = try transcript.rows_of(
+        arena,
+        .{ .role = .user, .blocks = &.{.{ .text = question }} },
+        null,
+        .{ .apart = true },
+        5,
+    );
+    const answer = try transcript.rows_of(
+        arena,
+        .{ .role = .assistant, .blocks = &.{.{ .text = reply }} },
+        null,
+        .{},
+        6,
+    );
     try db.begin_immediate();
     for (0..MESSAGES / 2) |_| {
-        _ = message_log.log().append_fn.?(&message_log, 5, user[0], 0) orelse return error.NotStored;
-        _ = message_log.log().append_fn.?(&message_log, 6, answer[0], 0) orelse return error.NotStored;
+        _ = message_log.log().append_fn.?(
+            &message_log,
+            5,
+            user[0],
+            0,
+        ) orelse return error.NotStored;
+        _ = message_log.log().append_fn.?(
+            &message_log,
+            6,
+            answer[0],
+            0,
+        ) orelse return error.NotStored;
     }
     try db.commit();
     const start = std.Io.Timestamp.now(testing.io, .awake);
     const loaded = try load(arena, &message_log);
     const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake)).nanoseconds;
     try testing.expectEqual(@as(usize, MESSAGES), loaded.messages.len);
-    try metric.line("metric message log load {d} messages: {d:.3} ms", .{ MESSAGES, @as(f64, @floatFromInt(elapsed)) / 1e6 });
+    try metric.line(
+        "metric message log load {d} messages: {d:.3} ms",
+        .{ MESSAGES, @as(f64, @floatFromInt(elapsed)) / 1e6 },
+    );
 }

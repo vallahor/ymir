@@ -445,7 +445,10 @@ test "loop: calls from a thread without the loop are refused" {
     const thread = try std.Thread.spawn(.{}, call_from_other_thread, .{ &loop, &result });
     thread.join();
     try testing.expectError(error.WrongThread, result.timer);
-    try testing.expectError(error.LoopExists, Loop.init(testing.allocator, testing.io, fake.clock(), .{}));
+    try testing.expectError(
+        error.LoopExists,
+        Loop.init(testing.allocator, testing.io, fake.clock(), .{}),
+    );
     const other = try std.Thread.spawn(.{}, second_loop_on_thread, .{ fake.clock(), &result });
     other.join();
     try testing.expectError(error.LoopExists, result.second_loop);

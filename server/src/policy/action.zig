@@ -131,7 +131,13 @@ pub fn layer_name(layer: Layer) []const u8 {
 }
 
 /// The layers that come from a settings JSON text, in the order of `Policy.load`'s argument.
-pub const TEXT_LAYERS = [_]Layer{ .global, .project_shared, .project_local, .session, .worker_chain };
+pub const TEXT_LAYERS = [_]Layer{
+    .global,
+    .project_shared,
+    .project_local,
+    .session,
+    .worker_chain,
+};
 
 /// Does the layer belong to the user (it decides), or does it only narrow?
 pub fn is_user_owned(layer: Layer) bool {

@@ -152,7 +152,8 @@ const Lexer = struct {
             },
             ';', '(', ')', '{', '}' => {
                 // `{` and `}` only group when alone; a word like `{a,b}` stays a word.
-                if ((byte == '{' or byte == '}') and rest.len > 1 and !is_break(rest[1])) return lexer.word();
+                if ((byte == '{' or byte == '}') and rest.len > 1 and
+                    !is_break(rest[1])) return lexer.word();
                 lexer.at += if (std.mem.startsWith(u8, rest, ";;")) 2 else 1;
                 return .{ .separator = .sequence };
             },
@@ -176,7 +177,8 @@ const Lexer = struct {
             '0'...'9' => {
                 var end = lexer.at;
                 while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
-                if (end < text.len and (text[end] == '>' or text[end] == '<')) return lexer.redirect(end - lexer.at);
+                if (end < text.len and (text[end] == '>' or
+                    text[end] == '<')) return lexer.redirect(end - lexer.at);
                 return lexer.word();
             },
             else => return lexer.word(),
@@ -203,7 +205,8 @@ const Lexer = struct {
             lexer.at += if (std.mem.startsWith(u8, rest, "<>")) 2 else 1;
             return .{ .redirect = .read };
         }
-        lexer.at += if (std.mem.startsWith(u8, rest, ">>") or std.mem.startsWith(u8, rest, ">|")) 2 else 1;
+        lexer.at += if (std.mem.startsWith(u8, rest, ">>") or
+            std.mem.startsWith(u8, rest, ">|")) 2 else 1;
         return .{ .redirect = .write };
     }
 
@@ -511,7 +514,10 @@ fn redirect_action(
     switch (kind) {
         .write => {
             // A write to a standard device is no file write.
-            if (std.meta.stringToEnum(enum { @"/dev/null", @"/dev/stdout", @"/dev/stderr" }, target) != null) return;
+            if (std.meta.stringToEnum(
+                enum { @"/dev/null", @"/dev/stdout", @"/dev/stderr" },
+                target,
+            ) != null) return;
             try parser.add(.file_write, try resolve(parser, target));
         },
         .read => try parser.add(.file_read, try resolve(parser, target)),
@@ -599,14 +605,37 @@ pub const Program = enum {
 
     pub fn is_wrapper(program: Program) bool {
         return switch (program) {
-            .nohup, .time, .command, .exec, .builtin, .nice, .stdbuf, .caffeinate, .xargs, .timeout, .env => true,
+            .nohup,
+            .time,
+            .command,
+            .exec,
+            .builtin,
+            .nice,
+            .stdbuf,
+            .caffeinate,
+            .xargs,
+            .timeout,
+            .env,
+            => true,
             else => false,
         };
     }
 
     fn is_reader(program: Program) bool {
         return switch (program) {
-            .cat, .head, .tail, .less, .more, .wc, .source, .@".", .strings, .xxd, .od, .base64 => true,
+            .cat,
+            .head,
+            .tail,
+            .less,
+            .more,
+            .wc,
+            .source,
+            .@".",
+            .strings,
+            .xxd,
+            .od,
+            .base64,
+            => true,
             else => false,
         };
     }
@@ -1034,7 +1063,8 @@ fn git_action(parser: *Parser, args: []const []const u8) Error!void {
             if (known == .@"-d" or known == .@"-D" or known == .@"--delete") flag = "delete";
         },
         .clean => for (rest) |arg| {
-            if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'f') != null) flag = "force";
+            if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and
+                std.mem.findScalar(u8, arg, 'f') != null) flag = "force";
         },
         .checkout, .restore => {},
     };
@@ -1218,7 +1248,8 @@ fn file_actions(
         }
         const known = option_of(arg);
         if ((program == .curl or program == .wget) and
-            (known == .@"-o" or known == .@"--output" or known == .@"-O" or known == .@"--output-document"))
+            (known == .@"-o" or known == .@"--output" or known == .@"-O" or
+                known == .@"--output-document"))
         {
             if (i + 1 < args.len) try writes.append(parser.arena, args[i + 1]);
             skip_next = true;
@@ -1234,7 +1265,8 @@ fn file_actions(
     const items = plain.items;
     if (program) |known| switch (known) {
         .tee, .rm, .touch, .mkdir, .rmdir, .truncate, .shred, .unlink, .chmod, .chown => {
-            const first: usize = if ((known == .chmod or known == .chown) and items.len > 0) 1 else 0;
+            const first: usize = if ((known == .chmod or known == .chown) and
+                items.len > 0) 1 else 0;
             for (items[first..]) |item| try writes.append(parser.arena, item);
         },
         .cp, .mv, .install, .rsync, .ln, .scp => {
@@ -1246,7 +1278,8 @@ fn file_actions(
         .sed, .perl => {
             var in_place = false;
             for (args) |arg| {
-                if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findScalar(u8, arg, 'i') != null) in_place = true;
+                if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and
+                    std.mem.findScalar(u8, arg, 'i') != null) in_place = true;
                 if (std.mem.startsWith(u8, arg, "--in-place")) in_place = true;
             }
             if (in_place and items.len > 1) {
@@ -1264,7 +1297,8 @@ fn file_actions(
         if (!reader and !looks_like_path(item)) continue;
         if (std.mem.findScalar(u8, item, '`') != null) continue;
         if (std.mem.findScalar(u8, item, '$') != null and !std.mem.startsWith(u8, item, "$HOME") and
-            !std.mem.startsWith(u8, item, "${HOME}") and !std.mem.startsWith(u8, item, "$PWD")) continue;
+            !std.mem.startsWith(u8, item, "${HOME}") and
+            !std.mem.startsWith(u8, item, "$PWD")) continue;
         const path = try resolve(parser, item);
         if (listing) {
             const low = try lock_path(parser.arena, path);
@@ -1285,7 +1319,8 @@ fn rm_lock(parser: *Parser, args: []const []const u8, items: []const []const u8)
     var recursive = false;
     for (args) |arg| {
         if (option_of(arg) == .@"--recursive") recursive = true;
-        if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and std.mem.findAny(u8, arg, "rR") != null) recursive = true;
+        if (arg.len > 1 and arg[0] == '-' and arg[1] != '-' and
+            std.mem.findAny(u8, arg, "rR") != null) recursive = true;
     }
     if (!recursive) return;
     for (items) |item| {
@@ -1306,9 +1341,11 @@ fn rm_lock(parser: *Parser, args: []const []const u8, items: []const []const u8)
 }
 
 fn looks_like_path(word: []const u8) bool {
-    if (std.mem.startsWith(u8, word, "http://") or std.mem.startsWith(u8, word, "https://")) return false;
+    if (std.mem.startsWith(u8, word, "http://") or
+        std.mem.startsWith(u8, word, "https://")) return false;
     if (word[0] == '/' or word[0] == '~' or word[0] == '.') return true;
-    if (std.mem.startsWith(u8, word, "$HOME") or std.mem.startsWith(u8, word, "${HOME}")) return true;
+    if (std.mem.startsWith(u8, word, "$HOME") or
+        std.mem.startsWith(u8, word, "${HOME}")) return true;
     return std.mem.findScalar(u8, word, '/') != null and std.mem.findScalar(u8, word, '=') == null;
 }
 
@@ -1370,7 +1407,9 @@ pub fn resolve_path(arena: std.mem.Allocator, context: Context, word: []const u8
     var base: []const u8 = context.cwd;
     var rest: []const u8 = word;
     for ([_][]const u8{ "~", "$HOME", "${HOME}" }) |prefix| {
-        if (std.mem.eql(u8, word, prefix) or (std.mem.startsWith(u8, word, prefix) and word.len > prefix.len and word[prefix.len] == '/')) {
+        if (std.mem.eql(u8, word, prefix) or (std.mem.startsWith(u8, word, prefix) and
+            word.len > prefix.len and word[prefix.len] == '/'))
+        {
             base = context.home;
             rest = word[prefix.len..];
             break;
@@ -1417,7 +1456,10 @@ fn expect_action(parsed: Parsed, kind: action.Kind, target: []const u8) !void {
         if (item.kind == kind and std.mem.eql(u8, item.target, target)) return;
     }
     std.debug.print("missing {s} {s}; got:\n", .{ action.kind_word(kind), target });
-    for (parsed.actions) |item| std.debug.print("  {s} {s}\n", .{ action.kind_word(item.kind), item.target });
+    for (parsed.actions) |item| std.debug.print(
+        "  {s} {s}\n",
+        .{ action.kind_word(item.kind), item.target },
+    );
     return error.TestExpectedEqual;
 }
 
@@ -1425,7 +1467,11 @@ test "bash parse: simple commands, redirects and writers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .cwd = "/p", .home = "/h" };
-    const parsed = try parse(arena.allocator(), "git status && echo hi > out.txt; cp a b/c | tee -a log", context);
+    const parsed = try parse(
+        arena.allocator(),
+        "git status && echo hi > out.txt; cp a b/c | tee -a log",
+        context,
+    );
     try expect_action(parsed, .exec, "git status");
     try expect_action(parsed, .git, "status");
     try expect_action(parsed, .exec, "echo hi");
@@ -1439,13 +1485,16 @@ test "bash parse: nested texts and wrappers" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .cwd = "/p", .home = "/h" };
-    const parsed = try parse(arena.allocator(), "FOO=1 nohup sh -c 'sudo rm x' && echo $(git push -f origin) `cat ~/.ssh/id`; eval \"rm -rf build\"; env -S 'dd if=a of=/dev/disk'", context);
+    const parsed = try parse(arena.allocator(), "FOO=1 nohup sh -c 'sudo rm x' && echo $(git " ++
+        "push -f origin) `cat ~/.ssh/id`; eval \"rm -rf build\"; env -S 'dd if=a of=/dev/" ++
+        "disk'", context);
     try expect_action(parsed, .exec, "sudo rm x");
     try expect_action(parsed, .git, "push.force");
     try expect_action(parsed, .file_read, "/h/.ssh/id");
     try expect_action(parsed, .exec, "rm -rf build");
     try expect_action(parsed, .file_write, "/dev/disk");
-    for (parsed.actions) |item| try testing.expect(std.mem.findScalar(u8, item.target, '`') == null or item.kind == .exec);
+    for (parsed.actions) |item|
+        try testing.expect(std.mem.findScalar(u8, item.target, '`') == null or item.kind == .exec);
     const wrapped = try parse(arena.allocator(), "timeout -s KILL 5 xargs -n 1 make test", context);
     try expect_action(wrapped, .exec, "make test");
 }
@@ -1605,7 +1654,11 @@ test "bash parse: here-doc bodies are text, sqlite opens for writing" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .cwd = "/p", .home = "/h" };
-    const parsed = try parse(arena.allocator(), "cat <<EOF > notes.md\nrm -rf /\nEOF\nsqlite3 ~/.ymir/project.db 'select 1'", context);
+    const parsed = try parse(
+        arena.allocator(),
+        "cat <<EOF > notes.md\nrm -rf /\nEOF\nsqlite3 ~/.ymir/project.db 'select 1'",
+        context,
+    );
     try expect_action(parsed, .file_write, "/p/notes.md");
     try expect_action(parsed, .file_write, "/h/.ymir/project.db");
     for (parsed.actions) |item| try testing.expect(!std.mem.startsWith(u8, item.target, "rm "));
@@ -1615,8 +1668,14 @@ test "resolve: home, relative and dot dot" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const context: Context = .{ .cwd = "/p/w", .home = "/h" };
-    try testing.expectEqualStrings("/h/.ssh", try resolve_path(arena.allocator(), context, "~/.ssh"));
+    try testing.expectEqualStrings(
+        "/h/.ssh",
+        try resolve_path(arena.allocator(), context, "~/.ssh"),
+    );
     try testing.expectEqualStrings("/p/a", try resolve_path(arena.allocator(), context, "../a"));
-    try testing.expectEqualStrings("/etc/x", try resolve_path(arena.allocator(), context, "/etc/./x"));
+    try testing.expectEqualStrings(
+        "/etc/x",
+        try resolve_path(arena.allocator(), context, "/etc/./x"),
+    );
     try testing.expectEqualStrings("/h/a", try resolve_path(arena.allocator(), context, "$HOME/a"));
 }

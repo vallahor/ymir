@@ -79,7 +79,12 @@ pub const ProjectFile = enum {
     project_db,
 };
 
-pub fn project_file(gpa: std.mem.Allocator, os: Os, root: []const u8, which: ProjectFile) Error![]u8 {
+pub fn project_file(
+    gpa: std.mem.Allocator,
+    os: Os,
+    root: []const u8,
+    which: ProjectFile,
+) Error![]u8 {
     const parts: []const []const u8 = switch (which) {
         .config => &.{ root, STATE_FOLDER },
         .shared_settings => &.{ root, STATE_FOLDER, SETTINGS_FILE },
@@ -104,7 +109,13 @@ pub const RunFile = enum {
     worktree,
 };
 
-pub fn run_file(gpa: std.mem.Allocator, os: Os, root: []const u8, which: RunFile, id: []const u8) Error![]u8 {
+pub fn run_file(
+    gpa: std.mem.Allocator,
+    os: Os,
+    root: []const u8,
+    which: RunFile,
+    id: []const u8,
+) Error![]u8 {
     switch (which) {
         .session, .session_settings => if (!@import(
             "../wire/ids.zig",
@@ -118,7 +129,8 @@ pub fn run_file(gpa: std.mem.Allocator, os: Os, root: []const u8, which: RunFile
     const local = &[_][]const u8{ root, STATE_FOLDER, "local" };
     return switch (which) {
         .session => join(gpa, os, local ++ &[_][]const u8{ "sessions", id }),
-        .session_settings => join(gpa, os, local ++ &[_][]const u8{ "sessions", id, SETTINGS_FILE }),
+        .session_settings => join(gpa, os, local ++
+            &[_][]const u8{ "sessions", id, SETTINGS_FILE }),
         .run => join(gpa, os, local ++ &[_][]const u8{ "runs", id }),
         .scratch => join(gpa, os, local ++ &[_][]const u8{ "tmp", id }),
         .worktree => join(gpa, os, local ++ &[_][]const u8{ "worktrees", id }),
@@ -153,7 +165,12 @@ pub const FileSystemProbe = struct {
 /// The project root of a working folder (absolute, normal form): the first folder at or above
 /// it that holds a `.git` entry (a folder, or the file of a git worktree); with none up to the
 /// volume root, the working folder itself.
-pub fn project_root(gpa: std.mem.Allocator, os: Os, working_folder: []const u8, probe: Probe) Error![]u8 {
+pub fn project_root(
+    gpa: std.mem.Allocator,
+    os: Os,
+    working_folder: []const u8,
+    probe: Probe,
+) Error![]u8 {
     assert(is_absolute(os, working_folder));
     const candidate_buffer = try gpa.alloc(u8, working_folder.len + 5);
     defer gpa.free(candidate_buffer);
@@ -349,7 +366,12 @@ test "paths: temp, project and run folders" {
     const fallback = try temp_folder(gpa, .linux, &none, .{ .home = "/u" });
     defer gpa.free(fallback);
     try testing.expectEqualStrings("/tmp", fallback);
-    const win_temp = try temp_folder(gpa, .windows, &none, .{ .home = "C:\\u", .local_app_data = "C:\\l" });
+    const win_temp = try temp_folder(
+        gpa,
+        .windows,
+        &none,
+        .{ .home = "C:\\u", .local_app_data = "C:\\l" },
+    );
     defer gpa.free(win_temp);
     try testing.expectEqualStrings("C:\\l\\Temp", win_temp);
 
@@ -389,7 +411,12 @@ const ListProbe = struct {
     }
 };
 
-fn expect_root(os: Os, entries: []const []const u8, working: []const u8, expected: []const u8) !void {
+fn expect_root(
+    os: Os,
+    entries: []const []const u8,
+    working: []const u8,
+    expected: []const u8,
+) !void {
     const list: ListProbe = .{ .os = os, .entries = entries };
     const root = try project_root(testing.allocator, os, working, list.probe());
     defer testing.allocator.free(root);
@@ -402,7 +429,12 @@ test "paths: project root rule" {
     // The launch folder is the root itself.
     try expect_root(.linux, &.{"/w/repo/.git"}, "/w/repo", "/w/repo");
     // A worktree: its `.git` file stops the walk before the main repository.
-    try expect_root(.linux, &.{ "/w/repo/.git", "/w/repo/.ymir/local/worktrees/r1/.git" }, "/w/repo/.ymir/local/worktrees/r1/x", "/w/repo/.ymir/local/worktrees/r1");
+    try expect_root(
+        .linux,
+        &.{ "/w/repo/.git", "/w/repo/.ymir/local/worktrees/r1/.git" },
+        "/w/repo/.ymir/local/worktrees/r1/x",
+        "/w/repo/.ymir/local/worktrees/r1",
+    );
     // No git up to the volume root: the working folder.
     try expect_root(.macos, &.{}, "/w/plain/sub", "/w/plain/sub");
     // A `.git` at the volume root.
@@ -476,7 +508,13 @@ test "paths: folders and state layout" {
     try env.put(STATE_ENV, "dev-state");
     try testing.expectEqualStrings("dev-state", state_override(null, &env).?);
     try testing.expectEqualStrings("/s", state_override("/s", &env).?);
-    var moved = try state_layout(gpa, .linux, .{ .home = "/home/u" }, state_override(null, &env), "/w");
+    var moved = try state_layout(
+        gpa,
+        .linux,
+        .{ .home = "/home/u" },
+        state_override(null, &env),
+        "/w",
+    );
     defer moved.deinit(gpa);
     try testing.expectEqualStrings("/w/dev-state", moved.root);
     try testing.expectEqualStrings("/w/dev-state/settings.json", moved.settings_file);

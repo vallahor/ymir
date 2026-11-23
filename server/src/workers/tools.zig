@@ -41,24 +41,109 @@ last_refusal: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 
-pub const Name = enum { start, worker_start, plan, close, review, msg, wait, consult, query, approval };
+pub const Name =
+    enum { start, worker_start, plan, close, review, msg, wait, consult, query, approval };
 
-const START_FIELDS = [_][]const u8{ "task", "name", "step", "of", "policy", "model", "worktree", "group", "scout", "scout_skip", "lessons" };
+const START_FIELDS = [_][]const u8{
+    "task",
+    "name",
+    "step",
+    "of",
+    "policy",
+    "model",
+    "worktree",
+    "group",
+    "scout",
+    "scout_skip",
+    "lessons",
+};
 
 /// Each schema comes from the struct that the call parses, so the two stay in step; strict:
 /// codemode takes a typo of a field, drops an unknown field and fails a missing required one
 /// before the call (codemode/tool_fields.zig).
 pub const TOOLS = [_]Tool{
-    .{ .name = "start", .description = "Start a worker run. Without a step it needs a name.", .schema_json = schema_of(Coordinator.StartArgs), .effect = .agents, .fields = &START_FIELDS, .strict = true },
-    .{ .name = "worker_start", .description = "Start a worker run (the agent tool form of start).", .schema_json = schema_of(Coordinator.StartArgs), .effect = .agents, .fields = &START_FIELDS, .strict = true },
-    .{ .name = "plan", .description = "Create a plan, change a step, or show the plan.", .schema_json = schema_of(Coordinator.PlanArgs), .effect = .agents, .fields = &.{ "title", "summary", "steps", "step", "state", "brief" }, .strict = true },
-    .{ .name = "close", .description = "Close a step with one check per criterion.", .schema_json = schema_of(Coordinator.CloseArgs), .effect = .agents, .fields = &.{ "step", "checks" }, .strict = true },
-    .{ .name = "review", .description = "Write a review verdict on a step.", .schema_json = schema_of(Coordinator.ReviewArgs), .effect = .agents, .fields = &.{ "verdict", "text", "step" }, .strict = true },
-    .{ .name = "msg", .description = "Send mail, a call or a reply.", .schema_json = schema_of(Coordinator.MsgArgs), .effect = .agents, .fields = &.{ "to", "text", "call", "reply", "urgent" }, .strict = true },
-    .{ .name = "wait", .description = "End the turn and wait for workers or mail.", .schema_json = schema_of(Coordinator.WaitArgs), .effect = .agents, .fields = &.{ "ids", "mail", "seconds" }, .strict = true },
-    .{ .name = "consult", .description = "Ask a read-only consultant one question; its answer is this call's result. Blocks until it ends or you are stopped. No recursion.", .schema_json = schema_of(Coordinator.ConsultArgs), .effect = .agents, .fields = &.{ "question", "handoff", "context", "model" }, .strict = true },
-    .{ .name = "query", .description = "Read runs, mail or plans.", .schema_json = schema_of(Coordinator.QueryArgs), .effect = .read, .fields = &.{ "from", "limit" }, .strict = true },
-    .{ .name = "approval", .description = "Answer a worker's ask that ymir handed to you ([ymir approval item] #id): allow or deny, with a note.", .schema_json = schema_of(Coordinator.ApprovalArgs), .effect = .agents, .fields = &.{ "id", "answer", "note" }, .strict = true },
+    .{
+        .name = "start",
+        .description = "Start a worker run. Without a step it needs a name.",
+        .schema_json = schema_of(Coordinator.StartArgs),
+        .effect = .agents,
+        .fields = &START_FIELDS,
+        .strict = true,
+    },
+    .{
+        .name = "worker_start",
+        .description = "Start a worker run (the agent tool form of start).",
+        .schema_json = schema_of(Coordinator.StartArgs),
+        .effect = .agents,
+        .fields = &START_FIELDS,
+        .strict = true,
+    },
+    .{
+        .name = "plan",
+        .description = "Create a plan, change a step, or show the plan.",
+        .schema_json = schema_of(Coordinator.PlanArgs),
+        .effect = .agents,
+        .fields = &.{ "title", "summary", "steps", "step", "state", "brief" },
+        .strict = true,
+    },
+    .{
+        .name = "close",
+        .description = "Close a step with one check per criterion.",
+        .schema_json = schema_of(Coordinator.CloseArgs),
+        .effect = .agents,
+        .fields = &.{ "step", "checks" },
+        .strict = true,
+    },
+    .{
+        .name = "review",
+        .description = "Write a review verdict on a step.",
+        .schema_json = schema_of(Coordinator.ReviewArgs),
+        .effect = .agents,
+        .fields = &.{ "verdict", "text", "step" },
+        .strict = true,
+    },
+    .{
+        .name = "msg",
+        .description = "Send mail, a call or a reply.",
+        .schema_json = schema_of(Coordinator.MsgArgs),
+        .effect = .agents,
+        .fields = &.{ "to", "text", "call", "reply", "urgent" },
+        .strict = true,
+    },
+    .{
+        .name = "wait",
+        .description = "End the turn and wait for workers or mail.",
+        .schema_json = schema_of(Coordinator.WaitArgs),
+        .effect = .agents,
+        .fields = &.{ "ids", "mail", "seconds" },
+        .strict = true,
+    },
+    .{
+        .name = "consult",
+        .description = "Ask a read-only consultant one question; its answer is this call's " ++
+            "result. Blocks until it ends or you are stopped. No recursion.",
+        .schema_json = schema_of(Coordinator.ConsultArgs),
+        .effect = .agents,
+        .fields = &.{ "question", "handoff", "context", "model" },
+        .strict = true,
+    },
+    .{
+        .name = "query",
+        .description = "Read runs, mail or plans.",
+        .schema_json = schema_of(Coordinator.QueryArgs),
+        .effect = .read,
+        .fields = &.{ "from", "limit" },
+        .strict = true,
+    },
+    .{
+        .name = "approval",
+        .description = "Answer a worker's ask that ymir handed to you ([ymir approval item] " ++
+            "#id): allow or deny, with a note.",
+        .schema_json = schema_of(Coordinator.ApprovalArgs),
+        .effect = .agents,
+        .fields = &.{ "id", "answer", "note" },
+        .strict = true,
+    },
 };
 
 /// The JSON schema of the arguments struct `T`: one property per field, and a field with no
@@ -86,7 +171,10 @@ fn value_schema(comptime T: type) []const u8 {
         .bool => "{\"type\":\"boolean\"}",
         .int => "{\"type\":\"integer\"}",
         .optional => "{}",
-        .pointer => |pointer| if (pointer.child == u8) "{\"type\":\"string\"}" else "{\"type\":\"array\",\"items\":" ++ value_schema(pointer.child) ++ "}",
+        .pointer => |pointer| if (pointer.child == u8)
+            "{\"type\":\"string\"}"
+        else
+            "{\"type\":\"array\",\"items\":" ++ value_schema(pointer.child) ++ "}",
         .@"struct" => schema_of(T),
         else => @compileError("no schema for the field type " ++ @typeName(T)),
     };
@@ -97,15 +185,18 @@ fn value_schema(comptime T: type) []const u8 {
 /// The failures of a request: its rows, its reply, or no reply in time.
 pub const RequestError = db_module.Error || Scheduler.Error || ArgsError || error{NoReply};
 /// The failures of a context seed: no caller context here, its folder, or its session.db.
-pub const SeedError = store.OpenError || paths.Error || std.Io.Dir.CreateDirPathError || error{ NoContext, BadRow, TooLarge };
+pub const SeedError = store.OpenError || paths.Error || std.Io.Dir.CreateDirPathError ||
+    error{ NoContext, BadRow, TooLarge };
 /// The failures of the JSON arguments of a call.
 const ArgsError = std.json.ParseError(std.json.Scanner);
 /// The failures of one call; `call` makes the result text of each.
-const CallError = RequestError || SeedError || planner.Error || std.Io.Writer.Error || error{Refused};
+const CallError = RequestError || SeedError || planner.Error || std.Io.Writer.Error ||
+    error{Refused};
 
 pub const Control = struct {
     context: *anyopaque,
-    request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests.Request) RequestError!requests.Reply,
+    request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests
+        .Request) RequestError!requests.Reply,
 
     /// Sleeps until a ring or `timeout_ms`; a blocking tool (consult) reads its rows again
     /// after it. Null: no blocking tools here.
@@ -113,9 +204,14 @@ pub const Control = struct {
 
     /// Writes the caller's context as the history of run `id` before its start (consult
     /// `context=full`). Null: the caller's context is not here.
-    seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void = null,
+    seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void =
+        null,
 
-    fn request(control: Control, arena: Allocator, req: requests.Request) RequestError!requests.Reply {
+    fn request(
+        control: Control,
+        arena: Allocator,
+        req: requests.Request,
+    ) RequestError!requests.Reply {
         return control.request_fn(control.context, arena, req);
     }
 };
@@ -124,7 +220,10 @@ pub const Control = struct {
 pub const Role = enum { main, worker, reviewer, consultant, oracle };
 
 /// The brief at the head of a consultant's task.
-const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for your answer in the same step. Your final message is the answer: make it direct and complete, with file paths and line numbers where they help. Read what you need, but do not edit or write files, do not start workers and do not ask another consultant.";
+const CONSULT_BRIEF = "You are a read-only consultant. Another agent (the caller) waits for " ++
+    "your answer in the same step. Your final message is the answer: make it direct and " ++
+    "complete, with file paths and line numbers where they help. Read what you need, but do " ++
+    "not edit or write files, do not start workers and do not ask another consultant.";
 /// The brief's addition when the consultant starts from the caller's context.
 const CONSULT_FULL = " Your context above is the caller's own context up to this question.";
 /// What a consultant starts from: the handoff text only, or the caller's context too.
@@ -136,7 +235,8 @@ const CONSULT_SLICE_MS: i64 = 500;
 /// The head of the notice that tells main what its oracle answered.
 pub const ORACLE_PREFIX = "[ymir oracle] ";
 /// msg's refusal of an approval's wake mail or its prefix.
-pub const MSG_APPROVAL_REFUSED = "msg refused: ymir answers approvals in code; a message is never an approval";
+pub const MSG_APPROVAL_REFUSED =
+    "msg refused: ymir answers approvals in code; a message is never an approval";
 
 /// A text that a model could take for ymir's approval mail (a wake or an item): its head is
 /// `[ymir approval` in any case, after any leading white space.
@@ -868,7 +968,10 @@ fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) db_module.Error!?Ca
     defer statement.finalize();
     try statement.bind_int(1, call_id);
     if (!try statement.step()) return null;
-    return .{ .sender = try arena.dupe(u8, statement.column_text(0)), .text = try arena.dupe(u8, statement.column_text(1)) };
+    return .{
+        .sender = try arena.dupe(u8, statement.column_text(0)),
+        .text = try arena.dupe(u8, statement.column_text(1)),
+    };
 }
 
 /// The parent of run `id`; null for a session or an unknown run.
@@ -881,7 +984,12 @@ fn parent_of(db: db_module.Db, arena: Allocator, id: []const u8) db_module.Error
 }
 
 /// Run `id` is a child of `parent` that ended done: a send to it resumes it.
-fn ended_child(db: db_module.Db, arena: Allocator, id: []const u8, parent: []const u8) db_module.Error!bool {
+fn ended_child(
+    db: db_module.Db,
+    arena: Allocator,
+    id: []const u8,
+    parent: []const u8,
+) db_module.Error!bool {
     var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -891,7 +999,11 @@ fn ended_child(db: db_module.Db, arena: Allocator, id: []const u8, parent: []con
 }
 
 /// The consultant's end as the consult result; null while it runs.
-fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) (db_module.Error || std.Io.Writer.Error)!?Result {
+fn consult_end(
+    db: db_module.Db,
+    arena: Allocator,
+    id: []const u8,
+) (db_module.Error || std.Io.Writer.Error)!?Result {
     var statement = try db.prepare("SELECT data, answer FROM run WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -899,18 +1011,36 @@ fn consult_end(db: db_module.Db, arena: Allocator, id: []const u8) (db_module.Er
     const run = try Run.decode(arena, statement.column_text(0));
     if (!run.state.terminal()) return null;
     var footer: std.Io.Writer.Allocating = .init(arena);
-    try footer.writer.print("[consultant {s} · {d} in · {d} cache read · {d} cache write · {d} out · ", .{ run.model, @max(0, run.input - run.cache_read - run.cache_write), run.cache_read, run.cache_write, run.output });
+    try footer.writer.print(
+        "[consultant {s} · {d} in · {d} cache read · {d} cache write · {d} out · ",
+        .{
+            run.model,
+            @max(0, run.input - run.cache_read - run.cache_write),
+            run.cache_read,
+            run.cache_write,
+            run.output,
+        },
+    );
     try Scheduler.cost_text(&footer.writer, run.cost);
     try footer.writer.writeByte(']');
     const answer = std.mem.trim(u8, statement.column_text(1), " \t\r\n");
-    if (run.state == .done and answer.len != 0) return .{ .text = try arena.print("{s}\n\n{s}", .{ answer, footer.written() }) };
+    if (run.state == .done and answer.len != 0)
+        return .{ .text = try arena.print("{s}\n\n{s}", .{ answer, footer.written() }) };
     const why = if (run.@"error".len != 0) run.@"error" else "it gave no answer";
-    return .{ .text = try arena.print("consult: the consultant {s} ended {t}: {s}\n{s}", .{ id, run.state, why, footer.written() }), .failed = true };
+    return .{ .text = try arena.print(
+        "consult: the consultant {s} ended {t}: {s}\n{s}",
+        .{ id, run.state, why, footer.written() },
+    ), .failed = true };
 }
 
 fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T {
     const text = if (args_json.len == 0) "{}" else args_json;
-    return std.json.parseFromSliceLeaky(T, arena, text, .{ .ignore_unknown_fields = false, .allocate = .alloc_always });
+    return std.json.parseFromSliceLeaky(
+        T,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = false, .allocate = .alloc_always },
+    );
 }
 
 /// Joins two worker-chain policies: the rules of both, so the result is never wider
@@ -919,8 +1049,18 @@ pub fn chain_policy(arena: Allocator, parent: []const u8, own: []const u8) ArgsE
     if (own.len == 0) return parent;
     if (parent.len == 0) return own;
     const Layer = struct { rules: []const std.json.Value = &.{} };
-    const a = try std.json.parseFromSliceLeaky(Layer, arena, parent, .{ .ignore_unknown_fields = true });
-    const b = try std.json.parseFromSliceLeaky(Layer, arena, own, .{ .ignore_unknown_fields = true });
+    const a = try std.json.parseFromSliceLeaky(
+        Layer,
+        arena,
+        parent,
+        .{ .ignore_unknown_fields = true },
+    );
+    const b = try std.json.parseFromSliceLeaky(
+        Layer,
+        arena,
+        own,
+        .{ .ignore_unknown_fields = true },
+    );
     const rules = try arena.alloc(std.json.Value, a.rules.len + b.rules.len);
     @memcpy(rules[0..a.rules.len], a.rules);
     @memcpy(rules[a.rules.len..], b.rules);
@@ -953,12 +1093,22 @@ pub const CoordCatalog = struct {
         .wait = CoordCatalog.wait,
     };
 
-    pub fn init(gpa: Allocator, inner: Catalog, coordinator: *Coordinator) Allocator.Error!CoordCatalog {
+    pub fn init(
+        gpa: Allocator,
+        inner: Catalog,
+        coordinator: *Coordinator,
+    ) Allocator.Error!CoordCatalog {
         const inner_tools = inner.list();
         const all = try gpa.alloc(Tool, inner_tools.len + TOOLS.len);
         @memcpy(all[0..inner_tools.len], inner_tools);
         @memcpy(all[inner_tools.len..], &TOOLS);
-        var out: CoordCatalog = .{ .gpa = gpa, .inner = inner, .coordinator = coordinator, .tools = all, .slots = undefined };
+        var out: CoordCatalog = .{
+            .gpa = gpa,
+            .inner = inner,
+            .coordinator = coordinator,
+            .tools = all,
+            .slots = undefined,
+        };
         for (&out.slots) |*slot| slot.* = .{ .memory = .init(gpa) };
         return out;
     }
@@ -978,7 +1128,13 @@ pub const CoordCatalog = struct {
         return coord.tools;
     }
 
-    fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
+    fn start(
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        structured: bool,
+        stop: *const std.atomic.Value(bool),
+    ) catalog_module.StartError!CallId {
         const coord: *CoordCatalog = @ptrCast(@alignCast(context));
         const tool = std.meta.stringToEnum(Name, name) orelse {
             const id = try coord.inner.start(name, args_json, structured, stop);

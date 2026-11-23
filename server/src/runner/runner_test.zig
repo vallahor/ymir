@@ -66,7 +66,12 @@ const Fixture = struct {
     }
 
     fn open(fixture: *Fixture) !Runner {
-        return Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+        return Runner.open(
+            testing.allocator,
+            testing.io,
+            &fixture.out.writer,
+            fixture.options(fixture.root, null),
+        );
     }
 
     /// The output so far; the next call starts empty.
@@ -98,15 +103,21 @@ test "runner: host worker note: the host's worker.updated note is stored and goe
     defer fixture.deinit();
     var runner = try fixture.open();
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/worker.updated\",\"params\":{\"data\":{\"session\":\"yw_1\",\"state\":\"cancelled\",\"plan\":2}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/worker.updated\",\"params\":{" ++
+        "\"data\":{\"session\":\"yw_1\",\"state\":\"cancelled\",\"plan\":2}}}");
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     try testing.expectEqual(@as(usize, 1), count(lines, "\"params\":{\"seq\":1,"));
     try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"worker.updated\""));
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"session\":\"yw_1\",\"state\":\"cancelled\",\"plan\":2}"));
+    try testing.expectEqual(@as(usize, 1), count(
+        lines,
+        "\"data\":{\"session\":\"yw_1\",\"state\":\"cancelled\",\"plan\":2}",
+    ));
     try testing.expectEqual(@as(i64, 1), runner.last_seq());
     // A note with no data and an unknown note change nothing and get no reply.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/worker.updated\",\"params\":{}}");
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"host/worker.updated\",\"params\":{}}",
+    );
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"host/none\",\"params\":{}}");
     try testing.expectEqual(@as(usize, 0), fixture.out.written().len);
     try testing.expectEqual(@as(i64, 1), runner.last_seq());
@@ -121,9 +132,11 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         try runner.write_ready();
         const ready = try fixture.take();
         defer testing.allocator.free(ready);
-        try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":\"s_1\",\"last_seq\":0}}\n", ready);
+        try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"param" ++
+            "s\":{\"session\":\"s_1\",\"last_seq\":0}}\n", ready);
 
-        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
+            "\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
         try testing.expect(runner.busy());
         try run_turn(&runner);
         const lines = try fixture.take();
@@ -141,9 +154,14 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"queue.updated\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"busy\":true}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"busy\":false}"));
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"data\":{\"busy\":true,\"x-ymir/running\":false}"));
+        try testing.expectEqual(@as(usize, 1), count(
+            lines,
+            "\"data\":{\"busy\":true,\"x-ymir/running\":false}",
+        ));
         // Both events of the user message carry the completed item.
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"status\":\"completed\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"text\":\"hi\",\"mode\":\"steer\",\"client\":\"local\"}"));
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"status\":\"completed\",\"at\":\"2" ++
+            "026-01-02T03:05:00.000Z\",\"data\":" ++
+            "{\"text\":\"hi\",\"mode\":\"steer\",\"client\":\"local\"}"));
         try testing.expectEqual(@as(i64, 7), runner.last_seq());
         try testing.expect(!runner.busy());
     }
@@ -152,7 +170,8 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         defer runner.close();
         try testing.expectEqual(@as(i64, 7), runner.last_seq());
         try testing.expectEqual(@as(i64, 1), runner.turns);
-        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params" ++
+            "\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
         try run_turn(&runner);
         try testing.expectEqual(@as(i64, 14), runner.last_seq());
         const lines = try fixture.take();
@@ -172,12 +191,21 @@ const FakeLimit = struct {
         return .{ .context = limit, .ask_fn = ask };
     }
 
-    fn ask(context: *anyopaque, arena: std.mem.Allocator, input: []const u8) std.mem.Allocator.Error![]const limit_module.Answer {
+    fn ask(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        input: []const u8,
+    ) std.mem.Allocator.Error![]const limit_module.Answer {
         const limit: *FakeLimit = @ptrCast(@alignCast(context));
         limit.asked += 1;
         if (std.mem.find(u8, input, "\"request\":\"usage\"") == null) limit.usage_only = false;
         const answers = try arena.alloc(limit_module.Answer, 1);
-        answers[0] = .{ .plugin = "cap", .limit = "tokens", .decision = limit.decision, .reason = "over" };
+        answers[0] = .{
+            .plugin = "cap",
+            .limit = "tokens",
+            .decision = limit.decision,
+            .reason = "over",
+        };
         return answers;
     }
 };
@@ -193,35 +221,54 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
     // Two model calls per turn: the one that asks for the tool and the answer.
     fixture.fake.tool = .{ .id = "c1", .name = "ls", .args = "{}" };
     fixture.fake.call = .{ .input = 10, .output = 2, .cost = 0.5, .reported = 1 };
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"x-ymir/usage\""));
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"run\":\"sup:s_1\",\"session\":\"s_1\""));
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}"));
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"run_total\":{\"input\":20,\"output\":4,"));
+        try testing.expectEqual(@as(usize, 2), count(
+            lines,
+            "\"run\":\"sup:s_1\",\"session\":\"s_1\"",
+        ));
+        try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":" ++
+            "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls" ++
+            "\":1}"));
+        try testing.expectEqual(@as(usize, 1), count(
+            lines,
+            "\"run_total\":{\"input\":20,\"output\":4,",
+        ));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
         // turn.completed carries the usage of the turn's two calls.
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":" ++
+            "{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
         // The last call is reported before its turn ends.
-        try testing.expect(std.mem.findLast(u8, lines, "\"type\":\"x-ymir/usage\"").? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
+        try testing.expect(std.mem.findLast(
+            u8,
+            lines,
+            "\"type\":\"x-ymir/usage\"",
+        ).? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
     try testing.expect(limit.usage_only);
 
     limit.decision = .stop;
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         // The stop comes after the first call: the answer's call never runs.
         try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"x-ymir/usage\""));
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(
+            lines,
+            "\"status\":\"interrupted\",\"usage\"",
+        ));
         // The usage of this turn only: its one call, not the session's total.
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5}"));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage" ++
+            "\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5}"));
         try testing.expectEqual(@as(usize, 1), count(lines, "[ymir limit] cap/tokens stop: over"));
         try testing.expectEqual(@as(usize, 0), count(lines, "fake tool ran: ls"));
     }
@@ -243,13 +290,17 @@ test "runner: a limit hold ends a session's turn; the next turn asks again befor
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
     fixture.fake.call = .{ .input = 10, .output = 2, .reported = 1 };
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         // The hold after the first call ends the turn as interrupted.
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(
+            lines,
+            "\"status\":\"interrupted\",\"usage\"",
+        ));
         try testing.expectEqual(@as(usize, 1), count(lines, "[ymir limit] cap/tokens hold: over"));
     }
     try testing.expectEqual(@as(u32, 1), limit.asked);
@@ -257,20 +308,26 @@ test "runner: a limit hold ends a session's turn; the next turn asks again befor
 
     // The next prompt asks again before its first model call: a usage event of point hold
     // with a zero call; `hold` ends this turn too, with no model call.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"point\":\"hold\",\"call\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"calls\":0}"));
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"interrupted\",\"usage\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"point\":\"hold\",\"call\":" ++
+            "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"calls\":0}"));
+        try testing.expectEqual(@as(usize, 1), count(
+            lines,
+            "\"status\":\"interrupted\",\"usage\"",
+        ));
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
     try testing.expectEqual(calls, fixture.fake.totals.input);
 
     // A `continue` at the re-check lets the turn run.
     limit.decision = .@"continue";
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
@@ -280,7 +337,8 @@ test "runner: a limit hold ends a session's turn; the next turn asks again befor
     }
     try testing.expect(fixture.fake.totals.input > calls);
     // The turn after a `continue` is not asked again before its first call.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"more\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"more\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
@@ -310,7 +368,8 @@ test "runner: a second runner is busy while the first holds the writer lock" {
     var failed: std.Io.Writer.Allocating = .init(testing.allocator);
     defer failed.deinit();
     try Runner.write_failed(&failed.writer, "s_1", "no");
-    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":\"s_1\",\"message\":\"no\"}}\n", failed.written());
+    try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\"" ++
+        ":{\"session\":\"s_1\",\"message\":\"no\"}}\n", failed.written());
 }
 
 test "runner: a stale turn ends as interrupted when the runner opens" {
@@ -318,7 +377,8 @@ test "runner: a stale turn ends as interrupted when the runner opens" {
     defer fixture.deinit();
     {
         var runner = try fixture.open();
-        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
+            "\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
         // The process ends with the turn open: no close, only the lock goes.
         try testing.expect(runner.busy());
         runner.turn.clearRetainingCapacity();
@@ -345,11 +405,14 @@ test "runner: the queue holds QUEUE_MAX prompts, then turn/start is overloaded" 
     var buffer: [256]u8 = undefined;
     var id: u32 = 1;
     while (id <= Runner.QUEUE_MAX + 1) : (id += 1) {
-        const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"p{d}\"}},\"mode\":\"queue\"}}}}", .{ id, id });
+        const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"t" ++
+            "urn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"p{d}\"}},\"mode" ++
+            "\":\"queue\"}}}}", .{ id, id });
         try runner.handle_line(line);
     }
     try testing.expectEqual(@as(usize, Runner.QUEUE_MAX), runner.queue.len());
-    const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"over\"}}}}}}", .{});
+    const line = try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"turn/" ++
+        "start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"over\"}}}}}}", .{});
     try runner.handle_line(line);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
@@ -359,7 +422,8 @@ test "runner: the queue holds QUEUE_MAX prompts, then turn/start is overloaded" 
     try testing.expectEqual(@as(usize, Runner.QUEUE_MAX), runner.queue.len());
 
     // queue/clear withdraws them all; the turn then ends without a next one.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"queue/clear\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"queue/clear\",\"params" ++
+        "\":{\"session\":\"s_1\"}}");
     try testing.expectEqual(@as(usize, 0), runner.queue.len());
     try run_turn(&runner);
     try testing.expect(!runner.busy());
@@ -370,14 +434,18 @@ test "runner: replay after a turn sends the stored lines; the snapshot reads idl
     defer fixture.deinit();
     var runner = try fixture.open();
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hello there, a longer prompt\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hello there, a longer prompt\"}}}");
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     const path = try fixture.db_path();
     defer testing.allocator.free(path);
 
-    var replay = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "", .after_seq = 0 });
+    var replay = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "", .after_seq = 0 },
+    );
     defer replay.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, replay.failure);
     try testing.expect(!replay.more);
@@ -388,12 +456,24 @@ test "runner: replay after a turn sends the stored lines; the snapshot reads idl
         try testing.expect(std.mem.find(u8, lines, stored.line) != null);
     }
 
-    var tail = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "", .after_seq = runner.last_seq() - 1 });
+    var tail = try session.read_subscribe(testing.allocator, .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "",
+        .after_seq = runner.last_seq() - 1,
+    });
     defer tail.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), tail.events.len);
-    try testing.expect(std.mem.find(u8, tail.events[0].line, "\"type\":\"turn.completed\"") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        tail.events[0].line,
+        "\"type\":\"turn.completed\"",
+    ) != null);
 
-    var snapshot = try session.read_subscribe(testing.allocator, .{ .db_path = path, .session = "s_1", .project_id = "", .runner_ready = true });
+    var snapshot = try session.read_subscribe(
+        testing.allocator,
+        .{ .db_path = path, .session = "s_1", .project_id = "", .runner_ready = true },
+    );
     defer snapshot.deinit(testing.allocator);
     try testing.expectEqual(session.Failure.none, snapshot.failure);
     try testing.expect(std.mem.find(u8, snapshot.snapshot, "\"status\":\"idle\"") != null);
@@ -405,11 +485,14 @@ test "runner: a method that the runner does not serve answers unsupported" {
     defer fixture.deinit();
     var runner = try fixture.open();
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/subscribe\",\"par" ++
+        "ams\":{\"session\":\"s_1\"}}");
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"no/such\",\"params\":{}}");
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/stats\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/stats\",\"params" ++
+        "\":{\"session\":\"s_1\"}}");
     // The fake agent sends no request: the payload says that none went out.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/payload\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/payload\",\"params" ++
+        "\":{\"session\":\"s_1\"}}");
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lines, "\n"), '\n');
@@ -422,13 +505,21 @@ test "runner: a method that the runner does not serve answers unsupported" {
     const third = it.next().?;
     try testing.expect(std.mem.find(u8, third, "\"id\":7,\"result\":{") != null);
     const fourth = it.next().?;
-    try testing.expect(std.mem.find(u8, fourth, "\"id\":8,\"result\":{\"value\":{\"known\":false,") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        fourth,
+        "\"id\":8,\"result\":{\"value\":{\"known\":false,",
+    ) != null);
     try testing.expect(it.next() == null);
 }
 
 /// A runner whose fake agent writes `out.txt` through the policy in ask mode.
 fn approval_runner(fixture: *Fixture, gate: *PolicyGate) !Runner {
-    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "write",
+        .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}",
+    };
     fixture.fake.gate = gate.agent_gate();
     const runner = try fixture.open();
     gate.db = runner.writer.db;
@@ -436,7 +527,11 @@ fn approval_runner(fixture: *Fixture, gate: *PolicyGate) !Runner {
 }
 
 fn ask_gate(fixture: *Fixture) !PolicyGate {
-    var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
     policy.mode = .ask;
     return .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
 }
@@ -467,15 +562,32 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const body: approval_module.Body = .{ .call = "c9", .tool = "bash", .what = "make all", .actions = &.{"exec make all"}, .chain = &.{"yw_a"} };
-    const id = try approval_module.post(runner.project_db, T0, "yw_a", "sup:s_1", "n1", try body.encode(arena));
+    const body: approval_module.Body = .{
+        .call = "c9",
+        .tool = "bash",
+        .what = "make all",
+        .actions = &.{"exec make all"},
+        .chain = &.{"yw_a"},
+    };
+    const id = try approval_module.post(
+        runner.project_db,
+        T0,
+        "yw_a",
+        "sup:s_1",
+        "n1",
+        try body.encode(arena),
+    );
     // The session's mode asks: only its user can answer, so the card opens.
     try runner.approval_watch();
     const opened = try fixture.take();
     defer testing.allocator.free(opened);
-    try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        opened,
+        "\"id\":1,\"method\":\"request/approval\"",
+    ));
     try testing.expect(count(opened, "Allow for worker yw_a (bash): exec make all?") >= 1);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"au" ++
+        "thor\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
     try testing.expectEqualStrings("", runner.open_request());
     const row = (try approval_module.get(runner.project_db, arena, id)).?;
     try testing.expectEqual(approval_module.Answer.allow_once, row.answer);
@@ -492,7 +604,8 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     defer gate.deinit();
     var runner = try approval_runner(fixture, &gate);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"write out.txt\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"write out.txt\"}}}");
     try run_turn(&runner);
     // The turn waits on the card.
     try testing.expect(runner.busy());
@@ -500,29 +613,41 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     const opened = try fixture.take();
     defer testing.allocator.free(opened);
     try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 1), count(opened, "\"id\":1,\"method\":\"request/approval\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        opened,
+        "\"id\":1,\"method\":\"request/approval\"",
+    ));
     // request.opened and request/approval carry the same request.
     // The mode's card: the tool in the title, the path as message and reason, once or deny.
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"tool\",\"reason\":\"out.txt\",\"title\":\"Allow write?\",\"message\":\"out.txt\",\"available_decisions\":[\"once\",\"deny\"]"));
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"tool\",\"reason\":\"out.txt" ++
+        "\",\"title\":\"Allow write?\",\"message\":\"out.txt\",\"available_decisions\":[\"once\"" ++
+        ",\"deny\"]"));
     try testing.expectEqual(@as(usize, 0), count(opened, "\"type\":\"turn.completed\""));
     const request = try testing.allocator.dupe(u8, runner.open_request());
     defer testing.allocator.free(request);
 
     // The host's reply: the first client answer with its author.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"au" ++
+        "thor\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
     try testing.expectEqualStrings("", runner.open_request());
     try run_turn(&runner);
     const resolved = try fixture.take();
     defer testing.allocator.free(resolved);
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
-    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":\"once\",\"author\":{\"id\":\"u_b\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        resolved,
+        "\"decision\":\"once\",\"author\":{\"id\":\"u_b\"",
+    ));
     try testing.expect(count(resolved, "fake tool ran: write") >= 1);
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"turn.completed\""));
 
     // A late request/respond gets conflict; an unknown request gets not_found.
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{request}));
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"request/respond\",\"params\":{\"session\":\"s_1\",\"request\":\"rq_none\",\"decision\":\"deny\"}}");
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\"" ++
+        ":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":" ++
+        "\"deny\"}}}}", .{request}));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"request/respond\",\"param" ++
+        "s\":{\"session\":\"s_1\",\"request\":\"rq_none\",\"decision\":\"deny\"}}");
     const late = try fixture.take();
     defer testing.allocator.free(late);
     try testing.expectEqual(@as(usize, 1), count(late, "\"id\":2,\"error\":"));
@@ -545,13 +670,16 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
     defer gate.deinit();
     var runner = try approval_runner(fixture, &gate);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
     // The mode's card offers no grant: a session answer is refused and the card stays open.
     try respond(&runner, 5, "session");
     try testing.expect(runner.open_request().len > 0);
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"deny\"}}}}", .{runner.open_request()}));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\"" ++
+        ":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":" ++
+        "\"deny\"}}}}", .{runner.open_request()}));
     try run_turn(&runner);
     const denied = try fixture.take();
     defer testing.allocator.free(denied);
@@ -559,10 +687,12 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
     try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":2,\"result\":{\"seq\":"));
     try testing.expect(count(denied, "fake tool refused: the user denied it") >= 1);
 
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
     try run_turn(&runner);
     try testing.expect(runner.open_request().len > 0);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/interrupt\",\"params" ++
+        "\":{\"session\":\"s_1\"}}");
     const cancelled = try fixture.take();
     defer testing.allocator.free(cancelled);
     try testing.expectEqual(@as(usize, 1), count(cancelled, "\"decision\":\"cancel\""));
@@ -573,30 +703,56 @@ test "runner: request/respond deny refuses the call; an interrupt cancels an ope
 
 fn respond(runner: *Runner, id: u32, decision: []const u8) !void {
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}", .{ id, runner.open_request(), decision }));
+    try runner.handle_line(try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session" ++
+            "\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{s}\"}}}}",
+        .{ id, runner.open_request(), decision },
+    ));
 }
 
 /// A `request/respond` whose decision is the JSON `decision`.
 fn respond_json(runner: *Runner, id: u32, decision: []const u8) !void {
     var buffer: [256]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{s}}}}}", .{ id, runner.open_request(), decision }));
+    try runner.handle_line(try std.mem.print(
+        &buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"request/respond\",\"params\":{{\"session" ++
+            "\":\"s_1\",\"request\":\"{s}\",\"decision\":{s}}}}}",
+        .{ id, runner.open_request(), decision },
+    ));
 }
 
 fn start_turn(runner: *Runner, id: u32) !void {
     var buffer: [160]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"go\"}}}}}}", .{id}));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method" ++
+        "\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"go\"}}}}}" ++
+        "}", .{id}));
     try run_turn(runner);
 }
 
 test "runner: an allow_session answer leaves that action out of the next refusal and the next card" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"},{\"deny\":\"exec rm *\"}]}"}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"}," ++
+            "{\"deny\":\"exec rm *\"}]}"},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
     defer gate.deinit();
     fixture.fake.gate = gate.agent_gate();
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" };
-    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    const session_file = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, "session.json" },
+    );
     defer testing.allocator.free(session_file);
     var options = fixture.options(fixture.root, null);
     options.settings_files.session = session_file;
@@ -616,11 +772,21 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     try testing.expectEqual(@as(usize, 1), count(granted, "\"method\":\"request/dialog\""));
     try testing.expectEqual(@as(usize, 0), count(granted, "\"method\":\"request/approval\""));
     // The answer is matched by its label: the four labels are exact, in this order.
-    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"Allow once\",\"Allow for this session\",\"Always in this project\",\"Deny\"]"));
-    try testing.expectEqual(@as(usize, 1), count(granted, "\"decision\":{\"value\":\"Allow for this session\"}"));
+    try testing.expectEqual(@as(usize, 2), count(granted, "\"kind\":\"select\",\"title\":\"Allow" ++
+        " bash?\\n\\ngit push\\n\\nThe global policy asks: ask exec git push *\",\"options\":[\"" ++
+        "Allow once\",\"Allow for this session\",\"Always in this project\",\"Deny\"]"));
+    try testing.expectEqual(@as(usize, 1), count(
+        granted,
+        "\"decision\":{\"value\":\"Allow for this session\"}",
+    ));
     try testing.expect(count(granted, "fake tool ran: bash") >= 1);
     try testing.expectEqual(@as(usize, 1), count(granted, "\"type\":\"settings.updated\""));
-    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        session_file,
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(stored);
     try testing.expect(std.mem.find(u8, stored, "\"policy_grants\"") != null);
     try testing.expect(std.mem.find(u8, stored, "\"exec git push\"") != null);
@@ -633,20 +799,34 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     try testing.expect(count(again, "fake tool ran: bash") >= 1);
 
     // The next card names only the other asked action.
-    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push && npm publish\"}" };
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"git push && npm publish\"}",
+    };
     try start_turn(&runner, 4);
     const card = try fixture.take();
     defer testing.allocator.free(card);
     try testing.expectEqual(@as(usize, 1), count(card, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 2), count(card, "The global policy asks: ask exec npm publish *"));
+    try testing.expectEqual(@as(usize, 2), count(
+        card,
+        "The global policy asks: ask exec npm publish *",
+    ));
     try testing.expectEqual(@as(usize, 0), count(card, "asks: ask exec git push"));
     // The host's reply to the select: Deny.
     var reply_buffer: [96]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}", .{runner.approval_rpc}));
+    try runner.handle_line(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}",
+        .{runner.approval_rpc},
+    ));
     try run_turn(&runner);
     const refused_card = try fixture.take();
     defer testing.allocator.free(refused_card);
-    try testing.expectEqual(@as(usize, 1), count(refused_card, "\"decision\":{\"value\":\"Deny\"}"));
+    try testing.expectEqual(@as(usize, 1), count(
+        refused_card,
+        "\"decision\":{\"value\":\"Deny\"}",
+    ));
     try testing.expect(count(refused_card, "fake tool refused: the user denied it") >= 1);
 
     // The next refusal names the deny rule and leaves the granted action out.
@@ -661,13 +841,30 @@ test "runner: an allow_session answer leaves that action out of the next refusal
 test "runner: /ymir-mode writes the session mode, starts no turn and makes the next call ask" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
-    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    const session_file = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, "session.json" },
+    );
     defer testing.allocator.free(session_file);
-    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "write",
+        .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}",
+    };
     fixture.fake.gate = gate.agent_gate();
     var options = fixture.options(fixture.root, null);
     options.settings_files.session = session_file;
@@ -683,7 +880,8 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expect(count(auto, "fake tool ran: write") >= 1);
 
     // An unknown mode: an error, nothing written.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode lax\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode lax\"}}}");
     const bad = try fixture.take();
     defer testing.allocator.free(bad);
     try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":2,\"error\":"));
@@ -691,21 +889,31 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     try testing.expectEqual(@as(usize, 0), count(bad, "\"type\":"));
 
     // ask: a session write with item "", no turn and no user item.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
     try testing.expect(!runner.busy());
     const set = try fixture.take();
     defer testing.allocator.free(set);
-    try testing.expectEqual(@as(usize, 1), count(set, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        set,
+        "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 1), count(set, "\"type\":\"settings.updated\""));
     try testing.expectEqual(@as(usize, 0), count(set, "\"type\":\"turn.started\""));
     try testing.expectEqual(@as(usize, 0), count(set, "user_message"));
-    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        session_file,
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(stored);
     try testing.expect(std.mem.find(u8, stored, "\"mode\"") != null);
     try testing.expect(std.mem.find(u8, stored, "\"ask\"") != null);
 
     // The same write again changes no file and still holds.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode ask\"}}}");
     const again = try fixture.take();
     defer testing.allocator.free(again);
     try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"item\":\"\""));
@@ -725,7 +933,10 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
 test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses an agent's off and shows the header" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    const session_file = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, "session.json" },
+    );
     defer testing.allocator.free(session_file);
     var options = fixture.options(fixture.root, null);
     options.settings_files.session = session_file;
@@ -733,7 +944,8 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
     defer runner.close();
 
     // A bad word: an error that names it, nothing written.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox maybe\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox maybe\"}}}");
     const bad = try fixture.take();
     defer testing.allocator.free(bad);
     try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":1,\"error\":"));
@@ -741,36 +953,59 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
     try testing.expectEqual(@as(usize, 0), count(bad, "\"type\":"));
 
     // An agent's text (a worker's task) does not turn the sandbox off.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"},\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"},\"author\":" ++
+        "{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
     const refused = try fixture.take();
     defer testing.allocator.free(refused);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":2,\"error\":"));
     try testing.expectEqual(@as(usize, 1), count(refused, "only the user turns the sandbox off"));
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, session_file, .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        std.Io.Dir.cwd().statFile(testing.io, session_file, .{}),
+    );
 
     // The user's off: a session write with item "", no turn, and the header line.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox off\"}}}");
     try testing.expect(!runner.busy());
     const off = try fixture.take();
     defer testing.allocator.free(off);
-    try testing.expectEqual(@as(usize, 1), count(off, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        off,
+        "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 1), count(off, "\"type\":\"settings.updated\""));
     try testing.expectEqual(@as(usize, 0), count(off, "\"type\":\"turn.started\""));
-    try testing.expectEqual(@as(usize, 1), count(off, "\"status_line\":\"auto \u{b7} no sandbox\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        off,
+        "\"status_line\":\"auto \u{b7} no sandbox\"",
+    ));
     try testing.expectEqual(@as(usize, 1), count(off, "\"x-ymir/status_key\":\"switches\""));
-    const stored = try std.Io.Dir.cwd().readFileAlloc(testing.io, session_file, testing.allocator, .limited(4096));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        session_file,
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(stored);
     try testing.expect(std.mem.find(u8, stored, "\"sandbox\"") != null);
     try testing.expect(std.mem.find(u8, stored, "\"off\"") != null);
 
     // The mode is the other switch: the header shows both.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode full\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-mode full\"}}}");
     const mode = try fixture.take();
     defer testing.allocator.free(mode);
-    try testing.expectEqual(@as(usize, 1), count(mode, "\"status_line\":\"full \u{b7} no sandbox\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        mode,
+        "\"status_line\":\"full \u{b7} no sandbox\"",
+    ));
 
     // An agent may turn it on again.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox on\"},\"author\":{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-sandbox on\"},\"author\":" ++
+        "{\"id\":\"agent\",\"name\":\"\",\"via\":\"agent\"}}}");
     const on = try fixture.take();
     defer testing.allocator.free(on);
     try testing.expectEqual(@as(usize, 1), count(on, "\"id\":5,\"result\":{\"item\":\"\""));
@@ -780,24 +1015,37 @@ test "runner: /ymir-sandbox writes the session switch, starts no turn, refuses a
 test "runner: another /ymir- text is no prompt: idle or busy, the reply has item \"\" and no event" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
     defer runner.close();
 
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
     try testing.expect(!runner.busy());
     const idle = try fixture.take();
     defer testing.allocator.free(idle);
-    try testing.expectEqual(@as(usize, 1), count(idle, "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        idle,
+        "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 0), count(idle, "\"type\":"));
 
     // While a turn runs: no queue entry and no steer.
     try start_turn(&runner, 2);
     const started = try fixture.take();
     testing.allocator.free(started);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-workers {}\"}}}");
     const busy = try fixture.take();
     defer testing.allocator.free(busy);
-    try testing.expectEqual(@as(usize, 1), count(busy, "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        busy,
+        "\"id\":3,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 0), count(busy, "\"type\":"));
     try testing.expectEqual(@as(u32, 0), runner.queue.len());
     try run_turn(&runner);
@@ -812,10 +1060,16 @@ test "runner: session_start picks the working folder; session/read reports it an
     defer testing.allocator.free(launch);
     {
         // Default (launch_folder): a new session works where it was started.
-        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(launch, null));
+        var runner = try Runner.open(
+            testing.allocator,
+            testing.io,
+            &fixture.out.writer,
+            fixture.options(launch, null),
+        );
         defer runner.close();
         try testing.expectEqualStrings(launch, runner.work);
-        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"para" ++
+            "ms\":{\"session\":\"s_1\"}}");
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         try testing.expect(std.mem.find(u8, lines, Runner.WORK_DIR_KEY) != null);
@@ -824,17 +1078,33 @@ test "runner: session_start picks the working folder; session/read reports it an
     }
     {
         // A stored session keeps its folder whatever the setting says now.
-        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "settings.json", .data = "{\"session_start\":\"git_root\"}" });
-        const settings = try std.fs.path.join(testing.allocator, &.{ fixture.root, "settings.json" });
+        try fixture.tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = "settings.json", .data = "{\"session_start\":\"git_root\"}" },
+        );
+        const settings = try std.fs.path.join(
+            testing.allocator,
+            &.{ fixture.root, "settings.json" },
+        );
         defer testing.allocator.free(settings);
-        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, settings));
+        var runner = try Runner.open(
+            testing.allocator,
+            testing.io,
+            &fixture.out.writer,
+            fixture.options(fixture.root, settings),
+        );
         defer runner.close();
         try testing.expectEqualStrings(launch, runner.work);
 
         // A new session with git_root works in the project root.
         var other_options = fixture.options(launch, settings);
         other_options.session = "s_2";
-        var other = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, other_options);
+        var other = try Runner.open(
+            testing.allocator,
+            testing.io,
+            &fixture.out.writer,
+            other_options,
+        );
         defer other.close();
         try testing.expectEqualStrings(fixture.root, other.work);
     }
@@ -861,7 +1131,12 @@ test "runner: opening a session with events and no backend row writes no setting
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     {
-        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+        var runner = try Runner.open(
+            testing.allocator,
+            testing.io,
+            &fixture.out.writer,
+            fixture.options(fixture.root, null),
+        );
         defer runner.close();
         try start_turn(&runner, 1);
     }
@@ -876,7 +1151,12 @@ test "runner: opening a session with events and no backend row writes no setting
     }
     const before = try setting_rows(arena, path);
     {
-        var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, fixture.options(fixture.root, null));
+        var runner = try Runner.open(
+            testing.allocator,
+            testing.io,
+            &fixture.out.writer,
+            fixture.options(fixture.root, null),
+        );
         defer runner.close();
         try testing.expect(runner.writer.last_seq > 0);
         try testing.expect(runner.backend == .ymir);
@@ -896,7 +1176,10 @@ fn open_with_files(fixture: *Fixture, local: []const u8, session_file: []const u
 fn settings_paths(fixture: *Fixture) ![2][]u8 {
     const local = try std.fs.path.join(testing.allocator, &.{ fixture.root, "local.json" });
     errdefer testing.allocator.free(local);
-    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
+    const session_file = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, "session.json" },
+    );
     return .{ local, session_file };
 }
 
@@ -904,9 +1187,14 @@ fn put(fixture: *Fixture, name: []const u8, data: []const u8) !void {
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
 }
 
-const RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/settings/reload\",\"params\":{\"session\":\"s_1\"}}";
+const RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/settings/reload\",\"params\":" ++
+    "{\"session\":\"s_1\"}}";
 
-fn layer_value(runner: *const Runner, layer: @import("../settings/table.zig").Layer, key: []const u8) ?[]const u8 {
+fn layer_value(
+    runner: *const Runner,
+    layer: @import("../settings/table.zig").Layer,
+    key: []const u8,
+) ?[]const u8 {
     return runner.settings.stack.get(layer).get(key);
 }
 
@@ -919,7 +1207,10 @@ test "runner: a user language stays after a runner restart and after a reload; n
     try put(fixture, "local.json", "{\"languages\":" ++ languages_value ++ "}");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const expected = try @import("../settings/languages.zig").merge(arena_state.allocator(), &.{languages_value});
+    const expected = try @import("../settings/languages.zig").merge(
+        arena_state.allocator(),
+        &.{languages_value},
+    );
     {
         var runner = try open_with_files(fixture, names[0], names[1]);
         defer runner.close();
@@ -963,7 +1254,10 @@ test "runner: a reload reads checks.json again and names a file that is not vali
     try runner.handle_line(RELOAD);
     const bad = try fixture.take();
     defer testing.allocator.free(bad);
-    const member = try testing.allocator.print("\"changed\":false,\"x-ymir/checks\":\"checks: error: {s} is not valid JSON\"}}", .{checks});
+    const member = try testing.allocator.print(
+        "\"changed\":false,\"x-ymir/checks\":\"checks: error: {s} is not valid JSON\"}}",
+        .{checks},
+    );
     defer testing.allocator.free(member);
     try testing.expect(count(bad, member) == 1);
 }
@@ -1053,10 +1347,12 @@ test "runner: a turn that runs during a hand edit and a reload reads one whole s
     try put(fixture, "session.json", "{\"model\":\"a/b\"}");
     var runner = try open_with_files(fixture, names[0], names[1]);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try testing.expect(runner.busy());
     try runner.step();
-    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":{\"session\":\"s_1\",\"keys\":[\"mode\",\"model\"]}}";
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":" ++
+        "{\"session\":\"s_1\",\"keys\":[\"mode\",\"model\"]}}";
 
     // One file changes: the next read sees it with the other file as it is.
     try put(fixture, "local.json", "{\"mode\":\"full\"}");
@@ -1083,7 +1379,8 @@ test "runner: a turn that runs during a hand edit and a reload reads one whole s
     try testing.expect(!runner.busy());
 }
 
-const READ_MODE = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":{\"session\":\"s_1\",\"keys\":[\"mode\"]}}";
+const READ_MODE = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":" ++
+    "{\"session\":\"s_1\",\"keys\":[\"mode\"]}}";
 
 /// Sends `line` and returns the output it gave; the caller frees it.
 fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
@@ -1097,18 +1394,39 @@ test "runner: settings/schema lists every key of the table with its type, scopes
     defer fixture.deinit();
     var runner = try fixture.open();
     defer runner.close();
-    const out = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/schema\",\"params\":{\"session\":\"s_1\"}}");
+    const out = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/" ++
+        "schema\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(out);
     try testing.expect(count(out, "\"id\":4,\"result\":{\"settings\":[") == 1);
-    try testing.expectEqual(@as(usize, std.enums.values(@import("../settings/table.zig").Key).len), count(out, "{\"key\":"));
+    try testing.expectEqual(
+        @as(usize, std.enums.values(@import("../settings/table.zig").Key).len),
+        count(out, "{\"key\":"),
+    );
     // A choice with a default, at every layer that may set a value.
-    try testing.expect(count(out, "{\"key\":\"mode\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"project\",\"session\"],\"default\":\"auto\"}") == 1);
+    try testing.expect(count(
+        out,
+        "{\"key\":\"mode\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"proje" ++
+            "ct\",\"session\"],\"default\":\"auto\"}",
+    ) == 1);
     // No default: the field is left out.
-    try testing.expect(count(out, "{\"key\":\"model\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"project\",\"session\"]}") == 1);
-    try testing.expect(count(out, "{\"key\":\"secret_grants\",\"type\":\"array\",\"scopes\":[\"project\",\"session\"]}") == 1);
-    try testing.expect(count(out, "{\"key\":\"env\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}") == 1);
+    try testing.expect(count(
+        out,
+        "{\"key\":\"model\",\"type\":\"string\",\"scopes\":[\"global\",\"project_shared\",\"proj" ++
+            "ect\",\"session\"]}",
+    ) == 1);
+    try testing.expect(count(
+        out,
+        "{\"key\":\"secret_grants\",\"type\":\"array\",\"scopes\":[\"project\",\"session\"]}",
+    ) == 1);
+    try testing.expect(count(
+        out,
+        "{\"key\":\"env\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}",
+    ) == 1);
     // Any JSON value goes out as an object.
-    try testing.expect(count(out, "{\"key\":\"secrets\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}") == 1);
+    try testing.expect(count(
+        out,
+        "{\"key\":\"secrets\",\"type\":\"object\",\"scopes\":[\"global\",\"project\"]}",
+    ) == 1);
     try testing.expect(count(out, "{\"key\":\"review_timeout\",\"type\":\"integer\",") == 1);
     try testing.expect(count(out, "{\"key\":\"codemode_preferred\",\"type\":\"boolean\",") == 1);
 }
@@ -1131,7 +1449,11 @@ test "runner: a hand edit with a new mtime or size is seen by the next settings/
 
     // The same size with a new modification time.
     try put(fixture, "local.json", "{\"mode\":\"auto\"}");
-    try fixture.tmp.dir.setTimestamps(testing.io, "local.json", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    try fixture.tmp.dir.setTimestamps(
+        testing.io,
+        "local.json",
+        .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } },
+    );
     const timed = try send(fixture, &runner, READ_MODE);
     defer testing.allocator.free(timed);
     try testing.expect(count(timed, "\"value\":\"auto\"") >= 1);
@@ -1189,11 +1511,20 @@ test "runner: a reload that changes a policy rule changes the next decision; a b
     const src = try arena.print("{s}/src/a.zig", .{fixture.root});
     const deny_of = struct {
         fn file(a: std.mem.Allocator, root: []const u8, folder: []const u8) ![]u8 {
-            return a.print("{{\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}", .{ root, folder });
+            return a.print(
+                "{{\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/{s}/**\"}}]}}}}",
+                .{ root, folder },
+            );
         }
     };
     try put(fixture, "local.json", try deny_of.file(arena, fixture.root, "docs"));
-    var gate: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{}, .{}),
+        .main,
+        fixture.clock.clock(),
+    );
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     var options = fixture.options(fixture.root, null);
@@ -1231,7 +1562,14 @@ const NoticeAgent = struct {
         return .{ .context = notice_agent, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats };
+    const vtable: Agent.VTable = .{
+        .prompt = prompt,
+        .steer = steer,
+        .abort = abort,
+        .next = next,
+        .answer = answer,
+        .stats = stats,
+    };
 
     fn of(context: *anyopaque) *NoticeAgent {
         return @ptrCast(@alignCast(context));
@@ -1274,7 +1612,8 @@ fn notice_items(fixture: *Fixture) !i64 {
     defer testing.allocator.free(path);
     var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
     defer db.close();
-    var statement = try db.prepare("SELECT count(*) FROM item WHERE kind = 'user_message' AND data LIKE '%\"x-ymir/notice\":true%'");
+    var statement = try db.prepare("SELECT count(*) FROM item WHERE kind = 'user_message' AND " ++
+        "data LIKE '%\"x-ymir/notice\":true%'");
     defer statement.finalize();
     if (!try statement.step()) return error.TestUnexpectedResult;
     return statement.column_int(0);
@@ -1285,7 +1624,13 @@ test "runner: the agent's notice is stored once as a session item; the fake agen
     defer fixture.deinit();
     const names = try settings_paths(fixture);
     defer for (names) |name| testing.allocator.free(name);
-    var gate: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{}, .{}),
+        .main,
+        fixture.clock.clock(),
+    );
     defer gate.deinit();
     var notice_agent: NoticeAgent = .{ .fake = &fixture.fake };
     var options = fixture.options(fixture.root, null);
@@ -1300,21 +1645,28 @@ test "runner: the agent's notice is stored once as a session item; the fake agen
     const reloaded = try send(fixture, &runner, RELOAD);
     defer testing.allocator.free(reloaded);
     try testing.expect(count(reloaded, "\"changed\":true") == 1);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"one\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"one\"}}}");
     try run_turn(&runner);
     try testing.expectEqual(@as(i64, 0), try notice_items(fixture));
 
     // An agent notice: one completed item in the user role, marked as a notice.
-    notice_agent.notice = "[ymir policy] The security policy changed; this list replaces the one in the system prompt.";
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"two\"}}}");
+    notice_agent.notice = "[ymir policy] The security policy changed; this list replaces the " ++
+        "one in the system prompt.";
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"two\"}}}");
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
-    try testing.expectEqual(@as(usize, 1), count(lines, "\"text\":\"[ymir policy] The security policy changed"));
+    try testing.expectEqual(@as(usize, 1), count(
+        lines,
+        "\"text\":\"[ymir policy] The security policy changed",
+    ));
     try testing.expectEqual(@as(i64, 1), try notice_items(fixture));
 
     // The next turn stores no other notice.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"three\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"three\"}}}");
     try run_turn(&runner);
     try testing.expectEqual(@as(i64, 1), try notice_items(fixture));
 }
@@ -1331,8 +1683,17 @@ const ScriptCallsAgent = struct {
     step_ns: u64 = 0,
 
     const OUTPUTS = [_]agent_seam.Output{
-        .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{\"code\":\"tools.read{path='a'}\"}" } },
-        .{ .tool_start = .{ .call_id = "c1/1", .name = "read", .args = "{\"path\":\"a\"}", .parent = "c1" } },
+        .{ .tool_start = .{
+            .call_id = "c1",
+            .name = "codemode",
+            .args = "{\"code\":\"tools.read{path='a'}\"}",
+        } },
+        .{ .tool_start = .{
+            .call_id = "c1/1",
+            .name = "read",
+            .args = "{\"path\":\"a\"}",
+            .parent = "c1",
+        } },
         .{ .tool_end = .{ .call_id = "c1/1", .output = "alpha" } },
         .{ .tool_end = .{ .call_id = "c1", .output = "done" } },
     };
@@ -1341,7 +1702,14 @@ const ScriptCallsAgent = struct {
         return .{ .context = script_agent, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats };
+    const vtable: Agent.VTable = .{
+        .prompt = prompt,
+        .steer = steer,
+        .abort = abort,
+        .next = next,
+        .answer = answer,
+        .stats = stats,
+    };
 
     fn of(context: *anyopaque) *ScriptCallsAgent {
         return @ptrCast(@alignCast(context));
@@ -1387,16 +1755,32 @@ test "runner: nested script call: a script's call is its own tool item under the
     options.agent = script_agent.agent();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     // The item id of the script's call.
-    const script_at = std.mem.find(u8, lines, "\"tool\":\"codemode\"") orelse return error.TestUnexpectedResult;
+    const script_at = std.mem.find(
+        u8,
+        lines,
+        "\"tool\":\"codemode\"",
+    ) orelse return error.TestUnexpectedResult;
     const id_key = "\"item\":\"";
-    const id_at = (std.mem.findLast(u8, lines[0..script_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
-    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
-    const parent = try testing.allocator.print("\"parent\":\"{s}\",\"x-ymir/call_id\":\"c1/1\"", .{lines[id_at..id_end]});
+    const id_at = (std.mem.findLast(
+        u8,
+        lines[0..script_at],
+        id_key,
+    ) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = id_at + (std.mem.findScalar(
+        u8,
+        lines[id_at..],
+        '"',
+    ) orelse return error.TestUnexpectedResult);
+    const parent = try testing.allocator.print(
+        "\"parent\":\"{s}\",\"x-ymir/call_id\":\"c1/1\"",
+        .{lines[id_at..id_end]},
+    );
     defer testing.allocator.free(parent);
     // The nested call's started and completed events name the script's item as their parent.
     try testing.expectEqual(@as(usize, 2), count(lines, parent));
@@ -1407,7 +1791,9 @@ test "runner: nested script call: a script's call is its own tool item under the
 test "runner: a script's nested writes and edits go on its completed tool item as x-ymir/nested" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    const nested = "{\"calls\":[{\"id\":\"c1/1\",\"name\":\"edit\",\"status\":\"ok\",\"arguments\":{\"path\":\"a\"},\"details\":{\"patch\":\"-a\\n+b\\n\"}}],\"complete\":true,\"omitted\":0}";
+    const nested = "{\"calls\":[{\"id\":\"c1/1\",\"name\":\"edit\",\"status\":\"ok\",\"arguments" ++
+        "\":{\"path\":\"a\"},\"details\":{\"patch\":\"-a\\n+b\\n\"}}],\"complete\":true,\"omitte" ++
+        "d\":0}";
     const outputs = [_]agent_seam.Output{
         .{ .tool_start = .{ .call_id = "c1", .name = "codemode", .args = "{}" } },
         .{ .tool_end = .{ .call_id = "c1", .output = "done", .nested = nested } },
@@ -1417,7 +1803,8 @@ test "runner: a script's nested writes and edits go on its completed tool item a
     options.agent = script_agent.agent();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
@@ -1540,20 +1927,39 @@ test "runner: a call the model asked for opens its item as pending; its start re
     options.agent = batch_agent.agent();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     // Two pending starts, then a start of each call when it runs; the pending flag is only
     // on the first start.
     try testing.expectEqual(@as(usize, 2), count(lines, "\"x-ymir/pending\":true"));
-    try testing.expectEqual(@as(usize, 4), count(lines, "\"type\":\"item.started\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"id\":\"t"));
+    try testing.expectEqual(@as(usize, 4), count(
+        lines,
+        "\"type\":\"item.started\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"id\":\"t",
+    ));
     // The pending item and the running item of c1 are one item.
-    const pending_at = std.mem.find(u8, lines, "\"x-ymir/pending\":true,\"x-ymir/call_id\":\"c1\"") orelse return error.TestUnexpectedResult;
+    const pending_at = std.mem.find(
+        u8,
+        lines,
+        "\"x-ymir/pending\":true,\"x-ymir/call_id\":\"c1\"",
+    ) orelse return error.TestUnexpectedResult;
     const id_key = "\"item\":\"";
-    const id_at = (std.mem.findLast(u8, lines[0..pending_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
-    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
-    const c1_item = try testing.allocator.print("\"item\":\"{s}\",\"type\":\"item.", .{lines[id_at..id_end]});
+    const id_at = (std.mem.findLast(
+        u8,
+        lines[0..pending_at],
+        id_key,
+    ) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = id_at + (std.mem.findScalar(
+        u8,
+        lines[id_at..],
+        '"',
+    ) orelse return error.TestUnexpectedResult);
+    const c1_item = try testing.allocator.print(
+        "\"item\":\"{s}\",\"type\":\"item.",
+        .{lines[id_at..id_end]},
+    );
     defer testing.allocator.free(c1_item);
     try testing.expectEqual(@as(usize, 3), count(lines, c1_item));
     try testing.expectEqual(@as(usize, 1), count(lines, "\"output\":\"one\""));
@@ -1564,25 +1970,49 @@ test "runner: an approval names the item of the tool call that waits on it" {
     defer fixture.deinit();
     var gate = try ask_gate(fixture);
     defer gate.deinit();
-    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "write",
+        .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}",
+    };
     fixture.fake.gate = gate.agent_gate();
-    const outputs = [_]agent_seam.Output{.{ .tool_start = .{ .call_id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" } }};
+    const outputs = [_]agent_seam.Output{.{ .tool_start = .{
+        .call_id = "c1",
+        .name = "write",
+        .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}",
+    } }};
     var start_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
     var options = fixture.options(fixture.root, null);
     options.agent = start_agent.agent();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
     gate.db = runner.writer.db;
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"write out.txt\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"write out.txt\"}}}");
     try run_turn(&runner);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
     // The item id of the tool call.
-    const tool_at = std.mem.find(u8, lines, "\"x-ymir/call_id\":\"c1\"") orelse return error.TestUnexpectedResult;
+    const tool_at = std.mem.find(
+        u8,
+        lines,
+        "\"x-ymir/call_id\":\"c1\"",
+    ) orelse return error.TestUnexpectedResult;
     const id_key = "\"item\":\"";
-    const id_at = (std.mem.findLast(u8, lines[0..tool_at], id_key) orelse return error.TestUnexpectedResult) + id_key.len;
-    const id_end = id_at + (std.mem.findScalar(u8, lines[id_at..], '"') orelse return error.TestUnexpectedResult);
-    const item = try testing.allocator.print("\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"", .{lines[id_at..id_end]});
+    const id_at = (std.mem.findLast(
+        u8,
+        lines[0..tool_at],
+        id_key,
+    ) orelse return error.TestUnexpectedResult) + id_key.len;
+    const id_end = id_at + (std.mem.findScalar(
+        u8,
+        lines[id_at..],
+        '"',
+    ) orelse return error.TestUnexpectedResult);
+    const item = try testing.allocator.print(
+        "\"session\":\"s_1\",\"item\":\"{s}\",\"kind\":\"tool\"",
+        .{lines[id_at..id_end]},
+    );
     defer testing.allocator.free(item);
     // request.opened and request/approval both carry the item.
     try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"request.opened\""));
@@ -1599,8 +2029,18 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     const arena = arena_state.allocator();
     const docs = try arena.print("{s}/docs/a.md", .{fixture.root});
     const src = try arena.print("{s}/src/a.zig", .{fixture.root});
-    const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     // The start took the mode from the environment (YMIR_SECURITY).
@@ -1612,15 +2052,31 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
     const check = struct {
-        fn of(g: *PolicyGate, buffer: []u8, path: []const u8) !std.meta.Tag(@import("agent.zig").GateResult) {
-            const args = try std.mem.print(buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
-            return std.meta.activeTag(g.agent_gate().check(.{ .id = "c1", .name = "write", .args = args }));
+        fn of(
+            g: *PolicyGate,
+            buffer: []u8,
+            path: []const u8,
+        ) !std.meta.Tag(@import("agent.zig").GateResult) {
+            const args = try std.mem.print(
+                buffer,
+                "{{\"path\":\"{s}\",\"content\":\"\"}}",
+                .{path},
+            );
+            return std.meta.activeTag(g.agent_gate().check(.{
+                .id = "c1",
+                .name = "write",
+                .args = args,
+            }));
         }
     };
     var buffer: [512]u8 = undefined;
     try testing.expectEqual(.allow, try check.of(&gate, &buffer, docs));
     try testing.expectEqual(.allow, try check.of(&gate, &buffer, src));
-    const line = try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{{\"session\":\"s_1\",\"scope\":\"session\",\"values\":{{\"mode\":\"ask\",\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/docs/**\"}}]}}}}}}}}", .{fixture.root});
+    const line = try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/" ++
+        "write\",\"params\":{{\"session\":\"s_1\",\"scope\":\"session\",\"values\":{{\"mode\":\"" ++
+        "ask\",\"policy\":{{\"rules\":[{{\"deny\":\"file.write {s}/docs/**\"}}]}}}}}}}}", .{
+        fixture.root,
+    });
     const written = try send(fixture, &runner, line);
     defer testing.allocator.free(written);
     try testing.expectEqual(@as(usize, 2), count(written, "\"type\":\"settings.updated\""));
@@ -1636,14 +2092,17 @@ test "runner: a settings/write of model changes the model of the next turn" {
     defer for (names) |name| testing.allocator.free(name);
     var runner = try open_with_files(fixture, names[0], names[1]);
     defer runner.close();
-    const turn = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}";
+    const turn = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session" ++
+        "\":\"s_1\",\"input\":{\"text\":\"hi\"}}}";
 
     const first = try send(fixture, &runner, turn);
     testing.allocator.free(first);
     try run_turn(&runner);
     try testing.expectEqualStrings("", fixture.fake.model.items);
 
-    const written = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\",\"value\":\"a/b\"}}");
+    const written = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"setti" ++
+        "ngs/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\",\"value\":\"a/b\"}}");
     defer testing.allocator.free(written);
     try testing.expect(count(written, "\"id\":4,\"result\"") == 1);
     const second = try send(fixture, &runner, turn);
@@ -1651,7 +2110,9 @@ test "runner: a settings/write of model changes the model of the next turn" {
     try run_turn(&runner);
     try testing.expectEqualStrings("a/b", fixture.fake.model.items);
 
-    const rewritten = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\",\"value\":\"c/d\"}}");
+    const rewritten = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"set" ++
+        "tings/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\",\"value\":\"c/d\"}}");
     defer testing.allocator.free(rewritten);
     const third = try send(fixture, &runner, turn);
     testing.allocator.free(third);
@@ -1672,7 +2133,18 @@ const ListAgent = struct {
         return .{ .context = list_agent, .vtable = &vtable };
     }
 
-    const vtable: Agent.VTable = .{ .prompt = prompt, .steer = steer, .abort = abort, .next = next, .answer = answer, .stats = stats, .select_model = select_model, .models = models, .selected = selected_model, .notice = notice };
+    const vtable: Agent.VTable = .{
+        .prompt = prompt,
+        .steer = steer,
+        .abort = abort,
+        .next = next,
+        .answer = answer,
+        .stats = stats,
+        .select_model = select_model,
+        .models = models,
+        .selected = selected_model,
+        .notice = notice,
+    };
 
     fn notice(context: *anyopaque, text: []const u8) error{OutOfMemory}!void {
         const notices = of(context).notices orelse return;
@@ -1711,7 +2183,10 @@ const ListAgent = struct {
         return of(context).fake.agent().select_model(model);
     }
 
-    fn models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_seam.Model {
+    fn models(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_seam.Model {
         _ = arena;
         return of(context).list;
     }
@@ -1728,28 +2203,47 @@ test "runner: model/list lists the agent's models; commands/list lists the mode 
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, ".git");
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/probe-skill");
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/skills/probe-skill/SKILL.md", .data = "---\nname: probe-skill\ndescription: a probe skill\n---\nBODY\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/skills/probe-skill/SKILL.md",
+        .data = "---\nname: probe-skill\ndescription: a probe skill\n---\nBODY\n",
+    });
     var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST };
     var options = fixture.options(fixture.root, null);
     options.agent = list_agent.agent();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
 
-    const listed = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\",\"params\":{\"session\":\"s_1\"}}");
+    const listed = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(listed);
-    try testing.expectEqual(@as(usize, 1), count(listed, "\"id\":1,\"result\":{\"models\":[{\"provider\":\"fake\",\"id\":\"m\",\"name\":\"m\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        listed,
+        "\"id\":1,\"result\":{\"models\":[{\"provider\":\"fake\",\"id\":\"m\",\"name\":\"m\"",
+    ));
 
-    const commands = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}");
+    const commands = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"comm" ++
+        "ands/list\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(commands);
-    try testing.expectEqual(@as(usize, 1), count(commands, "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        commands,
+        "\"id\":2,\"result\":{\"commands\":[{\"name\":\"ymir-mode\"",
+    ));
     // The runner serves /ymir-undo itself, so the client offers it.
-    try testing.expectEqual(@as(usize, 1), count(commands, "},{\"name\":\"ymir-undo\",\"description\":\"put back the files the last turn changed"));
+    try testing.expectEqual(@as(usize, 1), count(
+        commands,
+        "},{\"name\":\"ymir-undo\",\"description\":\"put back the files the last turn changed",
+    ));
     // The runner serves /reload_settings itself too.
     const reload = "},{\"name\":\"reload_settings\"," ++
         "\"description\":\"Read the settings files and checks.json again\"," ++
         "\"source\":\"extension\"}";
     try testing.expectEqual(@as(usize, 1), count(commands, reload));
-    const skill = try testing.allocator.print("\"skills\":[{{\"name\":\"probe-skill\",\"description\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}}]", .{fixture.root});
+    const skill = try testing.allocator.print("\"skills\":[{{\"name\":\"probe-skill\",\"descript" ++
+        "ion\":\"a probe skill\",\"path\":\"{s}/.ymir/skills/probe-skill/SKILL.md\",\"on\":true}" ++
+        "}]", .{fixture.root});
     defer testing.allocator.free(skill);
     try testing.expectEqual(@as(usize, 1), count(commands, skill));
 }
@@ -1759,11 +2253,16 @@ test "runner: an untrusted tree lists no skills of the tree and its shared setti
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, ".git");
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/repo-skill");
-    try put(fixture, ".ymir/skills/repo-skill/SKILL.md", "---\nname: repo-skill-926\ndescription: from the repo\n---\nBODY\n");
+    try put(
+        fixture,
+        ".ymir/skills/repo-skill/SKILL.md",
+        "---\nname: repo-skill-926\ndescription: from the repo\n---\nBODY\n",
+    );
     try put(fixture, "shared.json", "{\"gate\":{\"x\":1},\"mode\":\"read-only\"}");
     const shared = try std.fs.path.join(testing.allocator, &.{ fixture.root, "shared.json" });
     defer testing.allocator.free(shared);
-    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}";
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
     for ([_]bool{ false, true }) |trusted| {
         var options = fixture.options(fixture.root, null);
         options.settings_files = .{ .shared = shared };
@@ -1804,9 +2303,16 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, ".git");
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/repo-skill");
-    try put(fixture, ".ymir/skills/repo-skill/SKILL.md", "---\nname: repo-skill-926\ndescription: from the repo\n---\nBODY\n");
+    try put(
+        fixture,
+        ".ymir/skills/repo-skill/SKILL.md",
+        "---\nname: repo-skill-926\ndescription: from the repo\n---\nBODY\n",
+    );
     try put(fixture, ".ymir/settings.json", "{\"gate\":{\"x\":1},\"net_allow\":[\"h.example\"]}");
-    const shared = try std.fs.path.join(testing.allocator, &.{ fixture.root, ".ymir", "settings.json" });
+    const shared = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "settings.json" },
+    );
     defer testing.allocator.free(shared);
     const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
     defer testing.allocator.free(state);
@@ -1819,13 +2325,17 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     options.trust = probe.sink();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}";
-    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}";
-    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
+    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"se" ++
+        "ssion\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
 
     const before = try send(fixture, &runner, read);
     defer testing.allocator.free(before);
-    const untrusted_state = try testing.allocator.print("\"workspaceTrust\":{{\"root\":\"{s}\",\"trusted\":false,\"x-ymir/hosts_pending\":[\"h.example\"]}}", .{fixture.root});
+    const untrusted_state = try testing.allocator.print("\"workspaceTrust\":{{\"root\":\"{s}\"," ++
+        "\"trusted\":false,\"x-ymir/hosts_pending\":[\"h.example\"]}}", .{fixture.root});
     defer testing.allocator.free(untrusted_state);
     try testing.expectEqual(@as(usize, 1), count(before, untrusted_state));
     const listed_before = try send(fixture, &runner, list);
@@ -1840,22 +2350,40 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     try testing.expect(!runner.busy());
     const reply = try fixture.take();
     defer testing.allocator.free(reply);
-    try testing.expectEqual(@as(usize, 1), count(reply, "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        reply,
+        "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 0), count(reply, "\"type\":\"turn.started\""));
     try testing.expectEqual(@as(u32, 1), probe.calls);
     try testing.expectEqual(@as(usize, 1), runner.checks_files.len);
     try testing.expectEqualStrings("/nowhere/checks.json", runner.checks_files[0]);
     try testing.expect(layer_value(&runner, .project_shared, "gate") != null);
-    try testing.expectEqualStrings("[\"h.example\"]", layer_value(&runner, .project_shared, "net_allow").?);
+    try testing.expectEqualStrings(
+        "[\"h.example\"]",
+        layer_value(&runner, .project_shared, "net_allow").?,
+    );
     try testing.expectEqual(rev + 1, runner.settings_rev);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const store_path = try std.fs.path.join(arena_state.allocator(), &.{ state, trust_module.STORE_FILE });
-    try testing.expect((try trust_module.check(arena_state.allocator(), testing.io, store_path, fixture.root, "")).trusted);
+    const store_path = try std.fs.path.join(
+        arena_state.allocator(),
+        &.{ state, trust_module.STORE_FILE },
+    );
+    try testing.expect((try trust_module.check(
+        arena_state.allocator(),
+        testing.io,
+        store_path,
+        fixture.root,
+        "",
+    )).trusted);
 
     const after = try send(fixture, &runner, read);
     defer testing.allocator.free(after);
-    try testing.expectEqual(@as(usize, 1), count(after, "\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}"));
+    try testing.expectEqual(@as(usize, 1), count(
+        after,
+        "\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}",
+    ));
     const listed_after = try send(fixture, &runner, list);
     defer testing.allocator.free(listed_after);
     try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
@@ -1864,7 +2392,10 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     // Again: the same reply, nothing loads again.
     const again = try send(fixture, &runner, trust_line);
     defer testing.allocator.free(again);
-    try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        again,
+        "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(u32, 1), probe.calls);
     try testing.expectEqual(rev + 1, runner.settings_rev);
 }
@@ -1876,7 +2407,10 @@ test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trus
     try fixture.tmp.dir.createDirPath(testing.io, ".git");
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
     try put(fixture, ".ymir/settings.json", "{\"net_allow\":[\"a.example\",\"b.example\"]}");
-    const shared = try std.fs.path.join(testing.allocator, &.{ fixture.root, ".ymir", "settings.json" });
+    const shared = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "settings.json" },
+    );
     defer testing.allocator.free(shared);
     const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
     defer testing.allocator.free(state);
@@ -1889,26 +2423,42 @@ test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trus
     options.trust = probe.sink();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
-    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":{\"session\":\"s_1\"}}";
-    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}";
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"commands/list\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
 
-    try testing.expectEqualStrings("[\"a.example\"]", layer_value(&runner, .project_shared, "net_allow").?);
+    try testing.expectEqualStrings(
+        "[\"a.example\"]",
+        layer_value(&runner, .project_shared, "net_allow").?,
+    );
     const before = try send(fixture, &runner, read);
     defer testing.allocator.free(before);
-    try testing.expectEqual(@as(usize, 1), count(before, "\"workspaceTrust\":{\"root\":\"\",\"trusted\":true,\"x-ymir/hosts_pending\":[\"b.example\"]}"));
+    try testing.expectEqual(@as(usize, 1), count(before, "\"workspaceTrust\":" ++
+        "{\"root\":\"\",\"trusted\":true,\"x-ymir/hosts_pending\":[\"b.example\"]}"));
     const listed_before = try send(fixture, &runner, list);
     defer testing.allocator.free(listed_before);
     try testing.expectEqual(@as(usize, 1), count(listed_before, "\"name\":\"ymir-trust\""));
 
-    const reply = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}");
+    const reply = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/" ++
+        "start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}");
     defer testing.allocator.free(reply);
-    try testing.expectEqual(@as(usize, 1), count(reply, "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
-    try testing.expectEqualStrings("[\"a.example\",\"b.example\"]", layer_value(&runner, .project_shared, "net_allow").?);
+    try testing.expectEqual(@as(usize, 1), count(
+        reply,
+        "\"id\":4,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
+    try testing.expectEqualStrings(
+        "[\"a.example\",\"b.example\"]",
+        layer_value(&runner, .project_shared, "net_allow").?,
+    );
     // The tree was trusted already: its files do not load again.
     try testing.expectEqual(@as(u32, 0), probe.calls);
     const after = try send(fixture, &runner, read);
     defer testing.allocator.free(after);
-    try testing.expectEqual(@as(usize, 1), count(after, "\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}"));
+    try testing.expectEqual(@as(usize, 1), count(
+        after,
+        "\"workspaceTrust\":{\"root\":\"\",\"trusted\":true}",
+    ));
     const listed_after = try send(fixture, &runner, list);
     defer testing.allocator.free(listed_after);
     try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
@@ -1918,7 +2468,10 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     const fixture = try Fixture.init();
     defer fixture.deinit();
     try fixture.tmp.dir.createDirPath(testing.io, "skills/probe-skill");
-    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "skills/probe-skill/SKILL.md", .data = "---\nname: probe-skill\n---\nPROBE SKILL BODY\n" });
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "skills/probe-skill/SKILL.md",
+        .data = "---\nname: probe-skill\n---\nPROBE SKILL BODY\n",
+    });
     var notices: std.ArrayList(u8) = .empty;
     defer notices.deinit(testing.allocator);
     var list_agent: ListAgent = .{ .fake = &fixture.fake, .list = &LIST, .notices = &notices };
@@ -1927,32 +2480,48 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
 
-    const load = try testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill {{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/skills/probe-skill/SKILL.md\\\"}}\"}}}}}}", .{fixture.root});
+    const load = try testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/" ++
+        "start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill " ++
+        "{{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"{s}/skills/probe-skill/" ++
+        "SKILL.md\\\"}}\"}}}}}}", .{fixture.root});
     defer testing.allocator.free(load);
     const loaded = try send(fixture, &runner, load);
     defer testing.allocator.free(loaded);
-    try testing.expectEqual(@as(usize, 1), count(loaded, "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        loaded,
+        "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 0), count(loaded, "\"type\":"));
     try testing.expect(!runner.busy());
     try testing.expectEqual(@as(usize, 1), count(notices.items, "<skill name=\"probe-skill\""));
     try testing.expectEqual(@as(usize, 1), count(notices.items, "\n\nPROBE SKILL BODY\n</skill>"));
 
-    const off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off {\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
+    const off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/" ++
+        "start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off " ++
+        "{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
     defer testing.allocator.free(off);
     try testing.expectEqual(@as(usize, 1), count(off, "\"id\":2,\"result\":{\"item\":\"\""));
-    try testing.expectEqual(@as(usize, 1), count(notices.items, "Stop using the probe-skill skill"));
+    try testing.expectEqual(@as(usize, 1), count(
+        notices.items,
+        "Stop using the probe-skill skill",
+    ));
 
     // An off of a skill taken out adds nothing; a load of a skill taken
     // out adds a short text, as its text is still in the context; a load of an active skill
     // adds nothing.
     const notices_before = notices.items.len;
-    const again_off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off {\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
+    const again_off = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tur" ++
+        "n/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill-off " ++
+        "{\\\"name\\\":\\\"probe-skill\\\",\\\"path\\\":\\\"\\\"}\"}}}");
     defer testing.allocator.free(again_off);
     try testing.expectEqual(@as(usize, 1), count(again_off, "\"id\":4,\"result\":{\"item\":\"\""));
     try testing.expectEqual(notices_before, notices.items.len);
     const reload = try send(fixture, &runner, load);
     defer testing.allocator.free(reload);
-    try testing.expectEqual(@as(usize, 1), count(notices.items, "Use the probe-skill skill again: its instructions above apply again."));
+    try testing.expectEqual(@as(usize, 1), count(
+        notices.items,
+        "Use the probe-skill skill again: its instructions above apply again.",
+    ));
     try testing.expectEqual(@as(usize, 1), count(notices.items, "PROBE SKILL BODY"));
     const notices_active = notices.items.len;
     const active = try send(fixture, &runner, load);
@@ -1960,7 +2529,9 @@ test "runner: /ymir-skill gives the agent the skill's text and /ymir-skill-off a
     try testing.expectEqual(@as(usize, 1), count(active, "\"id\":1,\"result\":{\"item\":\"\""));
     try testing.expectEqual(notices_active, notices.items.len);
 
-    const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill {\\\"name\\\":\\\"gone\\\",\\\"path\\\":\\\"/no/such/SKILL.md\\\"}\"}}}");
+    const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/" ++
+        "start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-skill " ++
+        "{\\\"name\\\":\\\"gone\\\",\\\"path\\\":\\\"/no/such/SKILL.md\\\"}\"}}}");
     defer testing.allocator.free(missing);
     try testing.expectEqual(@as(usize, 1), count(missing, "cannot read the skill gone"));
     try testing.expect(!runner.busy());
@@ -1978,34 +2549,50 @@ test "runner: x-ymir/start runs the fallback with a warning when the model canno
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
 
-    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"env\":{\"YMIR_PROBE\":\"secret-x\"},\"model\":\"gone/x\",\"fallback\":\"fake/m\"}}}");
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"setting" ++
+        "s/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/" ++
+        "start\",\"value\":{\"env\":{\"YMIR_PROBE\":\"secret-x\"},\"model\":\"gone/" ++
+        "x\",\"fallback\":\"fake/m\"}}}");
     defer testing.allocator.free(start);
     try testing.expectEqual(@as(usize, 1), count(start, "\"id\":2,\"result\":{\"rev\""));
-    try testing.expectEqual(@as(usize, 1), count(start, "gone/x is not available here: this session runs fake/m"));
+    try testing.expectEqual(@as(usize, 1), count(
+        start,
+        "gone/x is not available here: this session runs fake/m",
+    ));
     try testing.expectEqual(@as(usize, 1), count(start, "\"type\":\"settings.updated\""));
     try testing.expectEqual(@as(usize, 0), count(start, "secret-x"));
     try testing.expectEqual(@as(usize, 0), count(start, "x-ymir/start"));
     try testing.expectEqualStrings("\"fake/m\"", layer_value(&runner, .session, "model").?);
-    const file = try fixture.tmp.dir.readFileAlloc(testing.io, "session.json", testing.allocator, .limited(1 << 16));
+    const file = try fixture.tmp.dir.readFileAlloc(
+        testing.io,
+        "session.json",
+        testing.allocator,
+        .limited(1 << 16),
+    );
     defer testing.allocator.free(file);
     try testing.expectEqual(@as(usize, 0), count(file, "secret-x"));
     try testing.expectEqual(@as(usize, 0), count(file, "x-ymir/start"));
 
     // The next turn runs the kept model.
-    const turn = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    const turn = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/" ++
+        "start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     testing.allocator.free(turn);
     try run_turn(&runner);
     try testing.expectEqualStrings("fake/m", fixture.fake.model.items);
 
     // A model that runs: no notice, and the session's model setting stays.
-    const again = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"model\":\"fake/m\",\"fallback\":\"fake/m\"}}}");
+    const again = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"setting" ++
+        "s/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/" ++
+        "start\",\"value\":{\"model\":\"fake/m\",\"fallback\":\"fake/m\"}}}");
     defer testing.allocator.free(again);
     try testing.expectEqual(@as(usize, 1), count(again, "\"id\":4,\"result\":{\"rev\""));
     try testing.expectEqual(@as(usize, 0), count(again, "is not available here"));
     try testing.expectEqual(@as(usize, 0), count(again, "\"type\":\"settings.updated\""));
 
     // A value that is not an object is refused.
-    const bad = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
+    const bad = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"settings/" ++
+        "write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
     defer testing.allocator.free(bad);
     try testing.expectEqual(@as(usize, 1), count(bad, "\"id\":5,\"error\""));
 }
@@ -2034,7 +2621,11 @@ test "runner: x-ymir/start sets its env in the next shells, but no credential na
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
 
-    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"env\":{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\",\"YMIR_WORKERS_DIR\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"setting" ++
+        "s/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/" ++
+        "start\",\"value\":{\"env\":" ++
+        "{\"YMIR_SEARCH\":\"odin\",\"OPENAI_API_KEY\":\"k\",\"gh_token\":\"t\",\"YMIR_WORKERS_DI" ++
+        "R\":\"/app/w\",\"YMIR_OLD\":null,\"YMIR_NUMBER\":3,\"\":\"x\"}}}}");
     defer testing.allocator.free(start);
     try testing.expectEqual(@as(usize, 1), count(start, "\"id\":2,\"result\":{\"rev\""));
     try testing.expectEqualStrings("odin", procs.env_get("YMIR_SEARCH").?);
@@ -2089,14 +2680,28 @@ fn wait_command(runner: *Runner) !void {
 
 fn exec(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 {
     var buffer: [512]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\"}}}}", .{ id, command }));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method" ++
+        "\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\"}}}}", .{
+        id,
+        command,
+    }));
     return fixture.take();
 }
 
 fn mode_gate(fixture: *Fixture, mode: @import("../policy/layers.zig").Mode) !PolicyGate {
-    var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
     policy.mode = mode;
-    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     return gate;
 }
@@ -2121,16 +2726,21 @@ test "runner: a shell line runs in the working folder and streams its output; a 
     try testing.expectEqual(@as(usize, 1), count(started, "\"id\":1,\"result\":{\"item\":\"c1767"));
     try testing.expect(runner.command_runs());
     // A prompt waits in the queue while the line runs.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"after\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"after\"}}}");
     try testing.expect(!runner.busy());
     try wait_command(&runner);
     const ended = try fixture.take();
     defer testing.allocator.free(ended);
     try testing.expect(count(ended, "\"type\":\"item.delta\"") >= 1);
     try testing.expect(count(ended, "\"field\":\"output\",\"offset\":0,\"text\":\"hi\\n") == 1);
-    try testing.expectEqual(@as(usize, 1), count(ended, "\"status\":\"completed\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{\"command\":\"echo hi; pwd\""));
+    try testing.expectEqual(@as(usize, 1), count(ended, "\"status\":\"completed\",\"at\":\"2026-" ++
+        "01-02T03:05:00.000Z\",\"data\":{\"command\":\"echo hi; pwd\""));
     var folder_buffer: [512]u8 = undefined;
-    try testing.expectEqual(@as(usize, 1), count(ended, try std.mem.print(&folder_buffer, "\"output\":\"hi\\n{s}\\n\",\"exit\":0", .{fixture.root})));
+    try testing.expectEqual(@as(usize, 1), count(
+        ended,
+        try std.mem.print(&folder_buffer, "\"output\":\"hi\\n{s}\\n\",\"exit\":0", .{fixture.root}),
+    ));
     try testing.expectEqual(@as(usize, 1), count(ended, "\"type\":\"turn.started\""));
     try testing.expect(runner.busy());
 }
@@ -2145,7 +2755,11 @@ test "runner: command/exec and command/interrupt get conflict while a turn runs"
     defer procs.deinit();
     var gate = try mode_gate(fixture, .ask);
     defer gate.deinit();
-    fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"x\"}" };
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "write",
+        .args = "{\"path\":\"out.txt\",\"content\":\"x\"}",
+    };
     var runner = try shell_runner(fixture, &procs, &gate);
     defer runner.close();
     try start_turn(&runner, 1);
@@ -2153,7 +2767,8 @@ test "runner: command/exec and command/interrupt get conflict while a turn runs"
     testing.allocator.free(try fixture.take());
     const refused = try exec(fixture, &runner, 2, "echo hi");
     defer testing.allocator.free(refused);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"params\":{\"session\":\"s_1\",\"item\":\"c_x\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"par" ++
+        "ams\":{\"session\":\"s_1\",\"item\":\"c_x\"}}");
     const interrupt = try fixture.take();
     defer testing.allocator.free(interrupt);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":2,\"error\":"));
@@ -2185,7 +2800,10 @@ test "runner: a shell line that a hard lock denies ends failed with the lock tex
     const lock_text = "\"output\":\"Blocked by a hard lock: sudo\"";
     try testing.expectEqual(@as(usize, 1), count(denied, lock_text));
     try testing.expectEqual(@as(usize, 1), count(denied, "\"id\":1,\"result\":{\"item\":\"c1767"));
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "made.txt", .{}),
+    );
 }
 
 test "runner: a ! line with inline code is refused and audited; a !! line runs, user_bypass row" {
@@ -2263,7 +2881,9 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     const asked = try exec(fixture, &runner, 1, "touch made.txt");
     defer testing.allocator.free(asked);
     try testing.expectEqual(@as(usize, 1), count(asked, "\"type\":\"request.opened\""));
-    try testing.expectEqual(@as(usize, 1), count(asked, "\"method\":\"request/approval\",\"params\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\",\"kind\":\"tool\",\"reason\":\"touch made.txt\",\"title\":\"Allow bash?\""));
+    try testing.expectEqual(@as(usize, 1), count(asked, "\"method\":\"request/approval\",\"param" ++
+        "s\":{\"request\":\"rq1767323100000.2\",\"session\":\"s_1\",\"kind\":\"tool\",\"reason\"" ++
+        ":\"touch made.txt\",\"title\":\"Allow bash?\""));
     try testing.expect(runner.open_request().len > 0);
     try testing.expect(!runner.command_runs());
     try respond(&runner, 2, "once");
@@ -2286,7 +2906,10 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     );
     try testing.expectEqual(@as(usize, 1), count(refused, "\"status\":\"failed\""));
     try testing.expect(!runner.command_runs());
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "other.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "other.txt", .{}),
+    );
 }
 
 test "runner: command/interrupt ends a running shell line as interrupted" {
@@ -2305,8 +2928,10 @@ test "runner: command/interrupt ends a running shell line as interrupted" {
     defer testing.allocator.free(started);
     const item = runner.user_command.?.item;
     var buffer: [256]u8 = undefined;
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/interrupt\",\"params\":{\"session\":\"s_1\",\"item\":\"c_none\"}}");
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"command/interrupt\",\"params\":{{\"session\":\"s_1\",\"item\":\"{s}\"}}}}", .{item}));
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/interrupt\",\"par" ++
+        "ams\":{\"session\":\"s_1\",\"item\":\"c_none\"}}");
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\"" ++
+        ":\"command/interrupt\",\"params\":{{\"session\":\"s_1\",\"item\":\"{s}\"}}}}", .{item}));
     try wait_command(&runner);
     const ended = try fixture.take();
     defer testing.allocator.free(ended);
@@ -2361,11 +2986,15 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
     // A session with no !! line has no table: the file is valid without it.
     try testing.expect(!try has_bypass_table(db));
     // In ask mode `touch` asks; with bypass it runs at once.
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt; sleep 0.3; exit 3\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\"" ++
+        ":{\"session\":\"s_1\",\"command\":\"touch made.txt; sleep 0.3; exit 3\",\"x-ymir/" ++
+        "bypass\":true,\"author\":{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}");
     try testing.expect(runner.command_runs());
     // The row is there while the line runs: no exit and no end yet.
     {
-        var statement = try db.prepare("SELECT at, item, author, client, cwd, command, exit, ended_at FROM user_bypass");
+        var statement = try db.prepare(
+            "SELECT at, item, author, client, cwd, command, exit, ended_at FROM user_bypass",
+        );
         defer statement.finalize();
         try testing.expect(try statement.step());
         try testing.expectEqual(T0, statement.column_int(0));
@@ -2373,7 +3002,10 @@ test "runner: a !! shell line runs with no policy check, has x-ymir/bypass and w
         try testing.expectEqualStrings("u_a", statement.column_text(2));
         try testing.expectEqualStrings("local", statement.column_text(3));
         try testing.expectEqualStrings(fixture.root, statement.column_text(4));
-        try testing.expectEqualStrings("touch made.txt; sleep 0.3; exit 3", statement.column_text(5));
+        try testing.expectEqualStrings(
+            "touch made.txt; sleep 0.3; exit 3",
+            statement.column_text(5),
+        );
         try testing.expectEqual(.null, statement.column_type(6));
         try testing.expectEqual(@as(i64, 0), statement.column_int(7));
     }
@@ -2421,7 +3053,10 @@ const USER_BYPASS_DDL =
 ;
 
 test "runner: the user_bypass table text is the DDL of the state layout" {
-    try testing.expectEqualStrings(USER_BYPASS_DDL, @import("../store/schema.zig").in_place.user_bypass.sql);
+    try testing.expectEqualStrings(
+        USER_BYPASS_DDL,
+        @import("../store/schema.zig").in_place.user_bypass.sql,
+    );
 }
 
 fn has_bypass_table(db: @import("../store/sqlite.zig").Db) !bool {
@@ -2433,7 +3068,12 @@ fn has_bypass_table(db: @import("../store/sqlite.zig").Db) !bool {
 /// A `!!` line of a local author.
 fn exec_bypass(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 {
     var buffer: [512]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\",\"x-ymir/bypass\":true,\"author\":{{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}}}}", .{ id, command }));
+    try runner.handle_line(try std.mem.print(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method" ++
+        "\":\"command/exec\",\"params\":{{\"session\":\"s_1\",\"command\":\"{s}\",\"x-ymir/" ++
+        "bypass\":true,\"author\":{{\"id\":\"u_a\",\"name\":\"A\",\"via\":\"local\"}}}}}}", .{
+        id,
+        command,
+    }));
     return fixture.take();
 }
 
@@ -2493,14 +3133,21 @@ test "runner: a !! shell line whose user_bypass row is not written is refused wi
     defer runner.close();
     // The table is there with its DDL, but every insert fails.
     try runner.writer.db.exec(USER_BYPASS_DDL);
-    try runner.writer.db.exec("CREATE TRIGGER user_bypass_no BEFORE INSERT ON user_bypass BEGIN SELECT RAISE(ABORT, 'no'); END");
+    try runner.writer.db.exec("CREATE TRIGGER user_bypass_no BEFORE INSERT ON user_bypass BEGIN " ++
+        "SELECT RAISE(ABORT, 'no'); END");
     const refused = try exec_bypass(fixture, &runner, 1, "touch made.txt");
     defer testing.allocator.free(refused);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32603"));
-    try testing.expectEqual(@as(usize, 1), count(refused, "the !! line did not run: its user_bypass audit row was not written"));
+    try testing.expectEqual(@as(usize, 1), count(
+        refused,
+        "the !! line did not run: its user_bypass audit row was not written",
+    ));
     try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
     try testing.expect(!runner.command_runs());
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "made.txt", .{}),
+    );
 }
 
 test "runner: a !! shell line's command is redacted in its user_bypass row" {
@@ -2515,12 +3162,20 @@ test "runner: a !! shell line's command is redacted in its user_bypass row" {
     defer gate.deinit();
     var runner = try shell_runner(fixture, &procs, &gate);
     defer runner.close();
-    testing.allocator.free(try exec_bypass(fixture, &runner, 1, "curl -H 'Authorization: Bearer abc.def' -u sk-abcdef123456 x"));
+    testing.allocator.free(try exec_bypass(
+        fixture,
+        &runner,
+        1,
+        "curl -H 'Authorization: Bearer abc.def' -u sk-abcdef123456 x",
+    ));
     try wait_command(&runner);
     var statement = try runner.writer.db.prepare("SELECT command FROM user_bypass");
     defer statement.finalize();
     try testing.expect(try statement.step());
-    try testing.expectEqualStrings("curl -H 'Authorization: Bearer ***' -u sk-*** x", statement.column_text(0));
+    try testing.expectEqualStrings(
+        "curl -H 'Authorization: Bearer ***' -u sk-*** x",
+        statement.column_text(0),
+    );
 }
 
 test "runner: session/policy_log merges the user_bypass rows with the policy rows by time; the word user_bypass is only on the wire" {
@@ -2538,7 +3193,8 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     // A file with no user_bypass table: the policy rows only.
     testing.allocator.free(try exec(fixture, &runner, 1, "touch a.txt"));
     try respond(&runner, 2, "deny");
-    _ = try send_free(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/policy_log\",\"params\":{\"session\":\"s_1\"}}", "\"decision\":\"ask\"", 1);
+    _ = try send_free(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/" ++
+        "policy_log\",\"params\":{\"session\":\"s_1\"}}", "\"decision\":\"ask\"", 1);
     fixture.clock.wall += 1000;
     testing.allocator.free(try exec_bypass(fixture, &runner, 4, "exit 3"));
     try wait_command(&runner);
@@ -2547,7 +3203,8 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     try respond(&runner, 6, "deny");
     testing.allocator.free(try fixture.take());
 
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/policy_log\",\"params\":{\"session\":\"s_1\"}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/policy_log\",\"pa" ++
+        "rams\":{\"session\":\"s_1\"}}");
     const log = try fixture.take();
     defer testing.allocator.free(log);
     // Newest first: the second ask, the !! line, the first ask.
@@ -2559,19 +3216,33 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     try testing.expect(std.mem.find(u8, log, "\"decision\":\"ask\"").? < bypass);
     try testing.expect(std.mem.findLast(u8, log, "\"decision\":\"ask\"").? > bypass);
     try testing.expectEqual(@as(usize, 2), count(log, "\"decision\":\"ask\""));
-    try testing.expectEqual(@as(usize, 1), count(log, "\"at\":1767323101000,\"run\":\"\",\"call_id\":\"c1767"));
-    try testing.expectEqual(@as(usize, 1), count(log, "\"action\":\"exit 3\",\"decision\":\"user_bypass\",\"rule\":\"\",\"layer\":\"\",\"answer\":\"\",\"answered_by\":\"\",\"answered_at\":0,\"note\":\"{\\\"author\\\":\\\"u_a\\\",\\\"exit\\\":3}\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        log,
+        "\"at\":1767323101000,\"run\":\"\",\"call_id\":\"c1767",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(log, "\"action\":\"exit 3\",\"decision\":\"user" ++
+        "_bypass\",\"rule\":\"\",\"layer\":\"\",\"answer\":\"\",\"answered_by\":\"\",\"answered_" ++
+        "at\":0,\"note\":\"{\\\"author\\\":\\\"u_a\\\",\\\"exit\\\":3}\""));
     // The limit cuts the merged list.
-    _ = try send_free(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/policy_log\",\"params\":{\"session\":\"s_1\",\"limit\":2}}", "\"decision\":", 2);
+    _ = try send_free(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/" ++
+        "policy_log\",\"params\":{\"session\":\"s_1\",\"limit\":2}}", "\"decision\":", 2);
     // The db keeps no user_bypass decision.
-    var statement = try runner.writer.db.prepare("SELECT count(*) FROM policy_event WHERE decision = 'user_bypass'");
+    var statement = try runner.writer.db.prepare(
+        "SELECT count(*) FROM policy_event WHERE decision = 'user_bypass'",
+    );
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 0), statement.column_int(0));
 }
 
 /// Sends `line` and expects `needle` `times` in the output.
-fn send_free(fixture: *Fixture, runner: *Runner, line: []const u8, needle: []const u8, times: usize) !void {
+fn send_free(
+    fixture: *Fixture,
+    runner: *Runner,
+    line: []const u8,
+    needle: []const u8,
+    times: usize,
+) !void {
     try runner.handle_line(line);
     const out = try fixture.take();
     defer testing.allocator.free(out);
@@ -2592,16 +3263,23 @@ test "runner: the next turn's prompt has each ended shell line first, but not on
     defer runner.close();
     testing.allocator.free(try exec(fixture, &runner, 1, "echo seen"));
     try wait_command(&runner);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"echo hidden\",\"exclude\":true}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"command/exec\",\"params\"" ++
+        ":{\"session\":\"s_1\",\"command\":\"echo hidden\",\"exclude\":true}}");
     try wait_command(&runner);
     testing.allocator.free(try fixture.take());
     try start_turn(&runner, 3);
     const turn = try fixture.take();
     defer testing.allocator.free(turn);
     // The fake agent replies with the prompt it got; the user item keeps only "go".
-    try testing.expect(count(turn, "fake reply: [the user ran a shell line]\\n$ echo seen\\nseen\\n\\ngo") >= 1);
+    try testing.expect(count(
+        turn,
+        "fake reply: [the user ran a shell line]\\n$ echo seen\\nseen\\n\\ngo",
+    ) >= 1);
     try testing.expectEqual(@as(usize, 0), count(turn, "hidden"));
-    try testing.expectEqual(@as(usize, 2), count(turn, "\"data\":{\"text\":\"go\",\"mode\":\"steer\""));
+    try testing.expectEqual(@as(usize, 2), count(
+        turn,
+        "\"data\":{\"text\":\"go\",\"mode\":\"steer\"",
+    ));
     // The lines go to one turn only.
     try start_turn(&runner, 4);
     const next = try fixture.take();
@@ -2761,13 +3439,18 @@ test "runner: a !! shell line from a shared client gets forbidden; nothing runs"
     defer gate.deinit();
     var runner = try shell_runner(fixture, &procs, &gate);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true,\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"link:l_1\"}}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\"" ++
+        ":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true,\"author\":" ++
+        "{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"link:l_1\"}}}");
     const refused = try fixture.take();
     defer testing.allocator.free(refused);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32003"));
     try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
     try testing.expect(!runner.command_runs());
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "made.txt", .{}),
+    );
 }
 
 test "runner: a !! shell line with no author gets forbidden; nothing runs" {
@@ -2782,14 +3465,18 @@ test "runner: a !! shell line with no author gets forbidden; nothing runs" {
     defer gate.deinit();
     var runner = try shell_runner(fixture, &procs, &gate);
     defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true}}");
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"command/exec\",\"params\"" ++
+        ":{\"session\":\"s_1\",\"command\":\"touch made.txt\",\"x-ymir/bypass\":true}}");
     const refused = try fixture.take();
     defer testing.allocator.free(refused);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":1,\"error\":{\"code\":-32003"));
     try testing.expectEqual(@as(usize, 1), count(refused, "a !! shell line needs its author"));
     try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"item.started\""));
     try testing.expect(!runner.command_runs());
-    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "made.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "made.txt", .{}),
+    );
 }
 
 test "runner: x-ymir/start with no model: the fallback runs when the agent cannot run the model that it is set to run" {
@@ -2804,14 +3491,20 @@ test "runner: x-ymir/start with no model: the fallback runs when the agent canno
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
 
-    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/start\",\"value\":{\"fallback\":\"fake/m\"}}}");
+    const start = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"setting" ++
+        "s/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"x-ymir/" ++
+        "start\",\"value\":{\"fallback\":\"fake/m\"}}}");
     defer testing.allocator.free(start);
-    try testing.expectEqual(@as(usize, 1), count(start, "gone/x is not available here: this session runs fake/m"));
+    try testing.expectEqual(@as(usize, 1), count(
+        start,
+        "gone/x is not available here: this session runs fake/m",
+    ));
     try testing.expectEqualStrings("\"fake/m\"", layer_value(&runner, .session, "model").?);
 
     // The idle runner puts the new model in force before session/read shows the agent's model.
     try testing.expectEqualStrings("", fixture.fake.model.items);
-    const read = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
+    const read = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/" ++
+        "read\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(read);
     try testing.expectEqualStrings("fake/m", fixture.fake.model.items);
 }
@@ -2851,7 +3544,9 @@ test "runner: session/read shows the model that the agent is set to run before i
 }
 const Host = @import("../plugin/host.zig");
 
-const PLUGIN_MANIFEST = "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
+const PLUGIN_MANIFEST =
+    "{\"id\":\"demo\",\"version\":\"1\",\"contract\":1,\"experimental\":true,\"runtime\":\"lua\"" ++
+    ",\"entry\":\"plugin.lua\",\"roles\":\"server\"}";
 const PLUGIN_ENTRY =
     \\return function(operation, input)
     \\  if operation == "register" then
@@ -2881,9 +3576,13 @@ fn plugin_fixture(fixture: *Fixture, arena: std.mem.Allocator) !Host {
     return host;
 }
 
-const PLUGIN_INSPECT = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/plugin/inspect\",\"params\":{\"session\":\"s_1\"}}";
-const PLUGIN_RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/plugin/reload\",\"params\":{\"session\":\"s_1\"}}";
-const PLUGIN_COMMAND = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/plugin/command\",\"params\":{\"session\":\"s_1\",\"plugin\":\"demo\",\"command\":\"hello\",\"args\":{\"name\":\"Ada\"}}}";
+const PLUGIN_INSPECT = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/plugin/inspect\",\"par" ++
+    "ams\":{\"session\":\"s_1\"}}";
+const PLUGIN_RELOAD = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/plugin/reload\",\"param" ++
+    "s\":{\"session\":\"s_1\"}}";
+const PLUGIN_COMMAND = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/plugin/command\",\"par" ++
+    "ams\":{\"session\":\"s_1\",\"plugin\":\"demo\",\"command\":\"hello\",\"args\":" ++
+    "{\"name\":\"Ada\"}}}";
 
 fn plugin_runner(fixture: *Fixture, host: *Host) !Runner {
     var options = fixture.options(fixture.root, null);
@@ -2996,15 +3695,32 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
     try main.mail_watch();
     try testing.expect(!main.busy());
     // Mail for a worker or another session is not main's.
-    _ = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "yw_a", .text = "not main's" }, T0);
-    _ = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" }, T0);
+    _ = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "ymir", .recipient = "yw_a", .text = "not main's" },
+        T0,
+    );
+    _ = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "ymir", .recipient = "sup:s_2", .text = "not main's" },
+        T0,
+    );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(!main.busy());
     // Busy: the mail waits.
-    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
-    const notice = try worker_db.mail_send(main.project_db, .{ .sender = "ymir", .recipient = "sup:s_1", .text = "[ymir_worker completed] wa" }, T0);
-    const call = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"" ++
+        "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+    const notice = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "ymir", .recipient = "sup:s_1", .text = "[ymir_worker completed] wa" },
+        T0,
+    );
+    const call = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+        T0,
+    );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
@@ -3018,21 +3734,35 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
     try main.mail_watch();
     try testing.expect(!main.busy());
     main.oracle_cycle.asked_ms = 0;
-    try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""));
+    try testing.expectEqual(
+        @as(?u32, 0),
+        try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""),
+    );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(!main.busy());
     try testing.expectEqual(@as(u32, 2), try worker_db.mail_unread(main.project_db, "sup:s_1"));
-    try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"));
+    try testing.expectEqual(
+        @as(?u32, 0),
+        try worker_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"),
+    );
     // Idle: one turn with both rows, in id order; the call says how to answer.
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(main.busy());
     try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
     var buffer: [128]u8 = undefined;
-    const notice_head = try std.mem.print(&buffer, "#{d} from ymir:\\n[ymir_worker completed] wa", .{notice});
+    const notice_head = try std.mem.print(
+        &buffer,
+        "#{d} from ymir:\\n[ymir_worker completed] wa",
+        .{notice},
+    );
     try testing.expect(count(fixture.out.written(), notice_head) > 0);
-    const call_head = try std.mem.print(&buffer, "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?", .{ call, call });
+    const call_head = try std.mem.print(
+        &buffer,
+        "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?",
+        .{ call, call },
+    );
     try testing.expect(count(fixture.out.written(), call_head) > 0);
     try run_turn(&main);
     // Taken mail is not taken twice.
@@ -3065,18 +3795,37 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         var refusal: store.Refusal = .{};
         try store.ensure(main.writer.db, schema.in_place.agent_message, &refusal);
         var message_log: MessageLog = .{ .db = main.writer.db };
-        for ([_][]const u8{ "use project.db for the runs", "after the request" }, 0..) |text, index| {
-            const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = text }} }, null, .{ .apart = index > 0 }, 1);
+        for ([_][]const u8{
+            "use project.db for the runs",
+            "after the request",
+        }, 0..) |text, index| {
+            const rows = try transcript.rows_of(
+                arena_state.allocator(),
+                .{ .role = .user, .blocks = &.{.{ .text = text }} },
+                null,
+                .{ .apart = index > 0 },
+                1,
+            );
             for (rows) |row| {
-                const n = message_log.log().append_fn.?(&message_log, T0, row, 0) orelse return error.NotStored;
+                const n = message_log.log().append_fn.?(
+                    &message_log,
+                    T0,
+                    row,
+                    0,
+                ) orelse return error.NotStored;
                 if (index == 0) fixture.fake.capture_row = n;
             }
         }
     }
     // A turn runs: main is busy (the test does not step it).
-    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+    try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"" ++
+        "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
     try testing.expect(main.busy());
-    const call = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+    const call = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+        T0,
+    );
     fixture.out.clearRetainingCapacity();
 
     // Before the 30 s mark: no ask.
@@ -3096,9 +3845,19 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     // First the host's note of the capture, then the event for the clients.
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, fixture.out.written(), "\n"), '\n');
     const Note = struct { method: []const u8, params: oracle_seed.Note };
-    const note = try std.json.parseFromSliceLeaky(Note, arena, lines.next().?, .{ .ignore_unknown_fields = true });
+    const note = try std.json.parseFromSliceLeaky(
+        Note,
+        arena,
+        lines.next().?,
+        .{ .ignore_unknown_fields = true },
+    );
     const Line = struct { params: struct { data: protocol.XOracleData } };
-    const asked = try std.json.parseFromSliceLeaky(Line, arena, lines.next().?, .{ .ignore_unknown_fields = true });
+    const asked = try std.json.parseFromSliceLeaky(
+        Line,
+        arena,
+        lines.next().?,
+        .{ .ignore_unknown_fields = true },
+    );
     try testing.expectEqual(@as(?[]const u8, null), lines.next());
     try testing.expect(!asked.params.data.end);
     try testing.expectEqualStrings("s_1", asked.params.data.session);
@@ -3120,16 +3879,37 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     // The file holds the capture: main's id, the generation and a capture id, then the
     // capture's message (not the later row), then the end.
     {
-        const seed_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, asked.params.data.seed, arena, .limited(1 << 16));
+        const seed_text = try std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            asked.params.data.seed,
+            arena,
+            .limited(1 << 16),
+        );
         var seed_lines = std.mem.splitScalar(u8, seed_text, '\n');
-        const Session = struct { type: []const u8, oracleSeedVersion: i64, source: []const u8, generation: i64, id: []const u8, cacheKey: []const u8 };
+        const Session =
+            struct {
+                type: []const u8,
+                oracleSeedVersion: i64,
+                source: []const u8,
+                generation: i64,
+                id: []const u8,
+                cacheKey: []const u8,
+            };
         const head = try std.json.parseFromSliceLeaky(Session, arena, seed_lines.next().?, .{});
         try testing.expectEqualStrings("session", head.type);
         try testing.expectEqualStrings("s_1", head.source);
         try testing.expectEqual(@as(i64, 1), head.generation);
         try testing.expect(oracle_seed.valid_id(head.id));
-        try testing.expect(std.mem.find(u8, seed_lines.next().?, "use project.db for the runs") != null);
-        try testing.expect(std.mem.startsWith(u8, seed_lines.next().?, "{\"type\":\"oracleSeedEnd\",\"count\":1,"));
+        try testing.expect(std.mem.find(
+            u8,
+            seed_lines.next().?,
+            "use project.db for the runs",
+        ) != null);
+        try testing.expect(std.mem.startsWith(
+            u8,
+            seed_lines.next().?,
+            "{\"type\":\"oracleSeedEnd\",\"count\":1,",
+        ));
         try testing.expect(std.mem.find(u8, seed_text, "after the request") == null);
     }
     fixture.out.clearRetainingCapacity();
@@ -3149,10 +3929,15 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         defer db.close();
         try store.ensure(db, schema.in_place.agent_message, &refusal);
         try db.begin_immediate();
-        try testing.expectEqual(@as(u32, 1), try oracle_seed.write(arena, main.writer.db, db, note.params.row, T0));
+        try testing.expectEqual(
+            @as(u32, 1),
+            try oracle_seed.write(arena, main.writer.db, db, note.params.row, T0),
+        );
         var value: std.Io.Writer.Allocating = .init(arena);
         try oracle_seed.write_setting(&value.writer, asked.params.data.seed, "s_1", 1);
-        var insert = try db.prepare("INSERT INTO setting (key, value, at) VALUES ('x-ymir/oracle', ?1, 1)");
+        var insert = try db.prepare(
+            "INSERT INTO setting (key, value, at) VALUES ('x-ymir/oracle', ?1, 1)",
+        );
         defer insert.finalize();
         try insert.bind_text(1, value.written());
         _ = try insert.step();
@@ -3168,7 +3953,14 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     var oracle = try Runner.open(gpa, testing.io, &oracle_out.writer, oracle_options);
     defer oracle.close();
     const forked_ns = mark.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds;
-    try metric.line("[metric] oracle from the 30 s mark (fake clock): ask {d:.3} us, oracle open with its handler row {d:.3} us", .{ @as(f64, @floatFromInt(asked_ns)) / 1000.0, @as(f64, @floatFromInt(forked_ns)) / 1000.0 });
+    try metric.line(
+        "[metric] oracle from the 30 s mark (fake clock): ask {d:.3} us, oracle open with its " ++
+            "handler row {d:.3} us",
+        .{
+            @as(f64, @floatFromInt(asked_ns)) / 1000.0,
+            @as(f64, @floatFromInt(forked_ns)) / 1000.0,
+        },
+    );
     // The oracle reads its setting and its own rows, and handles main's calls.
     try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"ok\":true") != null);
     try testing.expect(std.mem.find(u8, oracle.oracle_import, "\"source\":\"s_1\"") != null);
@@ -3181,43 +3973,77 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
         try testing.expectEqual(@as(i64, 1), statement.column_int(0));
     }
     var handler_buffer: [64]u8 = undefined;
-    try testing.expectEqualStrings("o_1", (try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1")).?);
+    try testing.expectEqualStrings(
+        "o_1",
+        (try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1")).?,
+    );
 
     // The oracle takes the call into a turn; main sees it routed, not waiting.
     try oracle.oracle_check();
     try testing.expect(oracle.busy());
-    try testing.expect(std.mem.find(u8, oracle_out.written(), "[ymir oracle] Main is busy") != null);
-    try testing.expect(std.mem.find(u8, oracle_out.written(), "from yw_a (a call: answer with msg reply id") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        oracle_out.written(),
+        "[ymir oracle] Main is busy",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        oracle_out.written(),
+        "from yw_a (a call: answer with msg reply id",
+    ) != null);
     try run_turn(&oracle);
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.oracle_check();
     try testing.expectEqual(@as(usize, 0), count(fixture.out.written(), "x-ymir/oracle"));
 
     // The oracle's reply answers the call: nothing is left for it, the cycle ends.
-    _ = try worker_db.mail_send(main.project_db, .{ .sender = "sup:s_1", .recipient = "yw_a", .text = "project.db", .reply_to = call }, T0);
+    _ = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "sup:s_1", .recipient = "yw_a", .text = "project.db", .reply_to = call },
+        T0,
+    );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.oracle_check();
-    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"type\":\"x-ymir/oracle\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        fixture.out.written(),
+        "\"type\":\"x-ymir/oracle\"",
+    ));
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
-    try testing.expectEqual(@as(?[]const u8, null), try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1"));
+    try testing.expectEqual(
+        @as(?[]const u8, null),
+        try worker_db.oracle_handler(main.project_db, &handler_buffer, "sup:s_1"),
+    );
     // The end removes the seed file and its folder, which no fork can take now.
     try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
     fixture.out.clearRetainingCapacity();
 
     // A second cycle: the oracle takes a new call, then main goes idle. The end gives the
     // unanswered call back to main.
-    const second = try worker_db.mail_send(main.project_db, .{ .sender = "yw_b", .recipient = "sup:s_1", .text = "which port?", .call = true }, fixture.clock.wall);
+    const second = try worker_db.mail_send(
+        main.project_db,
+        .{ .sender = "yw_b", .recipient = "sup:s_1", .text = "which port?", .call = true },
+        fixture.clock.wall,
+    );
     fixture.clock.advance_ns(30 * std.time.ns_per_s);
     try main.oracle_check();
-    try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2,\"asking\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        fixture.out.written(),
+        "\"generation\":2,\"asking\"",
+    ));
     try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
-    try testing.expectEqual(@as(?u32, 0), try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""));
+    try testing.expectEqual(
+        @as(?u32, 0),
+        try worker_db.oracle_set(main.project_db, "sup:s_1", "o_1", ""),
+    );
     fixture.clock.advance_ns(std.time.ns_per_s);
     try oracle.oracle_check();
     try testing.expect(oracle.busy());
     try run_turn(&oracle);
     var ids: [4]i64 = undefined;
-    try testing.expectEqual(@as(usize, 0), (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids.len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids.len,
+    );
     try run_turn(&main);
     try testing.expect(!main.busy());
     fixture.out.clearRetainingCapacity();
@@ -3225,7 +4051,11 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.oracle_check();
     try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"end\":true"));
-    try testing.expectEqualSlices(i64, &.{second}, (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids);
+    try testing.expectEqualSlices(
+        i64,
+        &.{second},
+        (try worker_db.calls_waiting(main.project_db, "sup:s_1", &ids)).ids,
+    );
     try testing.expect(!main.oracle_wants_check());
     try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
 }
@@ -3254,11 +4084,27 @@ test "runner oracle: a new ask removes the seed of the ask before it; the close 
             var refusal: store.Refusal = .{};
             try store.ensure(main.writer.db, schema.in_place.agent_message, &refusal);
             var message_log: MessageLog = .{ .db = main.writer.db };
-            const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = "use project.db" }} }, null, .{ .apart = false }, 1);
-            for (rows) |row| fixture.fake.capture_row = message_log.log().append_fn.?(&message_log, T0, row, 0) orelse return error.NotStored;
+            const rows = try transcript.rows_of(
+                arena_state.allocator(),
+                .{ .role = .user, .blocks = &.{.{ .text = "use project.db" }} },
+                null,
+                .{ .apart = false },
+                1,
+            );
+            for (rows) |row| fixture.fake.capture_row = message_log.log().append_fn.?(
+                &message_log,
+                T0,
+                row,
+                0,
+            ) orelse return error.NotStored;
         }
-        try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
-        _ = try worker_db.mail_send(main.project_db, .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true }, T0);
+        try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\"" ++
+            ":{\"session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
+        _ = try worker_db.mail_send(
+            main.project_db,
+            .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+            T0,
+        );
         fixture.clock.advance_ns(30 * std.time.ns_per_s);
         try main.oracle_check();
         try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
@@ -3268,9 +4114,15 @@ test "runner oracle: a new ask removes the seed of the ask before it; the close 
         // No oracle came: the next ask writes a new seed, and the first one goes.
         fixture.clock.advance_ns(120 * std.time.ns_per_s);
         try main.oracle_check();
-        try testing.expectEqual(@as(usize, 1), count(fixture.out.written(), "\"generation\":2,\"asking\""));
+        try testing.expectEqual(@as(usize, 1), count(
+            fixture.out.written(),
+            "\"generation\":2,\"asking\"",
+        ));
         try testing.expectEqual(@as(u32, 1), try entry_count(oracle_folder));
-        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, first_folder, .{}));
+        try testing.expectError(
+            error.FileNotFound,
+            std.Io.Dir.cwd().access(testing.io, first_folder, .{}),
+        );
         fixture.out.clearRetainingCapacity();
     }
     try testing.expectEqual(@as(u32, 0), try entry_count(oracle_folder));
@@ -3300,7 +4152,11 @@ const UndoSetup = struct {
 
     /// Null: no git; the test is skipped.
     fn init(setup: *UndoSetup, fixture: *Fixture) !void {
-        const version = std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
+        const version = std.process.run(
+            testing.allocator,
+            testing.io,
+            .{ .argv = &.{ "git", "--version" } },
+        ) catch return error.SkipZigTest;
         testing.allocator.free(version.stdout);
         testing.allocator.free(version.stderr);
         try fixture.tmp.dir.createDir(testing.io, ".git", .default_dir);
@@ -3314,7 +4170,14 @@ const UndoSetup = struct {
             .home = null,
             .snapshots = null,
         };
-        setup.undo = try .init(testing.allocator, testing.io, agent, setup.file_system.probe(), "s_1", &setup.env);
+        setup.undo = try .init(
+            testing.allocator,
+            testing.io,
+            agent,
+            setup.file_system.probe(),
+            "s_1",
+            &setup.env,
+        );
         errdefer setup.undo.deinit();
         var options = fixture.options(fixture.root, null);
         options.undo = &setup.undo;
@@ -3329,7 +4192,11 @@ const UndoSetup = struct {
 
     /// One turn that writes `path` with `data` in one batch.
     fn turn(setup: *UndoSetup, fixture: *Fixture, path: []const u8, data: []const u8) !void {
-        const calls = [_]@import("../agent/tools.zig").Call{.{ .id = "c1", .name = "edit", .args_json = "{}" }};
+        const calls = [_]@import("../agent/tools.zig").Call{.{
+            .id = "c1",
+            .name = "edit",
+            .args_json = "{}",
+        }};
         const hooks = setup.undo.hooks();
         hooks.vtable.before_writes(hooks.context, &calls);
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
@@ -3353,12 +4220,23 @@ test "runner: files/history and files/undo with snapshots off: on false, unsuppo
     defer fixture.deinit();
     var runner = try fixture.open();
     defer runner.close();
-    const history = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
+    const history = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" ++
+        "files/history\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(history);
-    try testing.expectEqual(@as(usize, 1), count(history, "\"id\":1,\"result\":{\"on\":false,\"entries\":[]}"));
-    const undo = try undo_line(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
+    try testing.expectEqual(@as(usize, 1), count(
+        history,
+        "\"id\":1,\"result\":{\"on\":false,\"entries\":[]}",
+    ));
+    const undo = try undo_line(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(undo);
-    try testing.expectEqual(@as(usize, 1), count(undo, "\"message\":\"file snapshots are off in this session\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        undo,
+        "\"message\":\"file snapshots are off in this session\"",
+    ));
     try testing.expectEqual(@as(usize, 1), count(undo, "\"kind\":\"unsupported\""));
     try testing.expectEqual(@as(usize, 1), count(undo, "\"capability\":\"file_undo\""));
     try testing.expectEqual(@as(usize, 0), count(undo, "\"type\":"));
@@ -3373,17 +4251,23 @@ test "runner: files/undo puts the last turn back, writes the note and replies wi
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "a.txt", "2\n");
     const seq_before = setup.runner.last_seq();
-    const reply = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
+    const reply = try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(reply);
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
     try testing.expectEqual(seq_before + 1, setup.runner.last_seq());
-    const result = try testing.allocator.print("\"id\":1,\"result\":{{\"restored\":[\"a.txt\"],\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
+    const result = try testing.allocator.print("\"id\":1,\"result\":{{\"restored\":[\"a.txt\"]," ++
+        "\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
     defer testing.allocator.free(result);
     try testing.expectEqual(@as(usize, 1), count(reply, result));
     // The note: a completed notice item that other clients see.
     try testing.expectEqual(@as(usize, 1), count(reply, "\"type\":\"item.completed\""));
-    try testing.expectEqual(@as(usize, 1), count(reply, "\"data\":{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"file_undo\"}"));
+    try testing.expectEqual(@as(usize, 1), count(reply, "\"data\":" ++
+        "{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"file_undo\"}"));
 }
 
 test "runner: files/history lists the undo first, then the turn, with id, at and each change" {
@@ -3394,22 +4278,39 @@ test "runner: files/history lists the undo first, then the turn, with id, at and
     defer setup.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "b.txt", "new\n");
-    testing.allocator.free(try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/history\",\"params\":{\"session\":\"s_1\"}}"));
-    const history = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
+    testing.allocator.free(try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1," ++
+        "\"method\":\"files/history\",\"params\":{\"session\":\"s_1\"}}"));
+    const history = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"metho" ++
+        "d\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(history);
-    try testing.expectEqual(@as(usize, 1), count(history, "\"result\":{\"on\":true,\"entries\":[{\"id\":\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        history,
+        "\"result\":{\"on\":true,\"entries\":[{\"id\":\"",
+    ));
     try testing.expectEqual(@as(usize, 1), count(history, "\"kind\":\"turn\",\"at\":"));
-    try testing.expectEqual(@as(usize, 1), count(history, "\"files\":[{\"path\":\"b.txt\",\"change\":\"A\",\"uncertain\":false}]"));
-    testing.allocator.free(try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}"));
-    const after = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
+    try testing.expectEqual(@as(usize, 1), count(
+        history,
+        "\"files\":[{\"path\":\"b.txt\",\"change\":\"A\",\"uncertain\":false}]",
+    ));
+    testing.allocator.free(try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    ));
+    const after = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method" ++
+        "\":\"files/history\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(after);
     const undo_at = std.mem.find(u8, after, "\"kind\":\"undo\"").?;
     try testing.expect(std.mem.find(u8, after, "\"kind\":\"turn\"") == null);
     try testing.expect(undo_at > 0);
     // limit: 1 at least.
-    const bad = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"files/history\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
+    const bad = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":" ++
+        "\"files/history\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
     defer testing.allocator.free(bad);
-    try testing.expectEqual(@as(usize, 1), count(bad, "\"kind\":\"invalid_params\",\"path\":\"limit\""));
+    try testing.expectEqual(@as(usize, 1), count(
+        bad,
+        "\"kind\":\"invalid_params\",\"path\":\"limit\"",
+    ));
 }
 
 test "runner: files/undo with nothing to undo and redo with no undo are not_found" {
@@ -3418,12 +4319,23 @@ test "runner: files/undo with nothing to undo and redo with no undo are not_foun
     var setup: UndoSetup = undefined;
     try setup.init(fixture);
     defer setup.deinit();
-    const none = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
+    const none = try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(none);
-    try testing.expectEqual(@as(usize, 1), count(none, "\"message\":\"no turn to undo\",\"data\":{\"kind\":\"not_found\"}"));
-    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true}}");
+    try testing.expectEqual(@as(usize, 1), count(
+        none,
+        "\"message\":\"no turn to undo\",\"data\":{\"kind\":\"not_found\"}",
+    ));
+    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\"" ++
+        ":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true}}");
     defer testing.allocator.free(redo);
-    try testing.expectEqual(@as(usize, 1), count(redo, "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}"));
+    try testing.expectEqual(@as(usize, 1), count(
+        redo,
+        "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}",
+    ));
     try testing.expectEqual(@as(usize, 0), count(redo, "\"type\":"));
 }
 
@@ -3435,20 +4347,33 @@ test "runner: redo puts the undone turn back; redo with files and a certain name
     defer setup.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "a.txt", "2\n");
-    const certain = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"files\":[\"a.txt\"]}}");
+    const certain = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"metho" ++
+        "d\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"files\":[\"a.txt\"]}}");
     defer testing.allocator.free(certain);
-    try testing.expectEqual(@as(usize, 1), count(certain, "\"message\":\"not an uncertain file of the last turn: a.txt\",\"data\":{\"kind\":\"invalid_params\",\"path\":\"files\"}"));
+    try testing.expectEqual(@as(usize, 1), count(certain, "\"message\":\"not an uncertain file " ++
+        "of the last turn: a.txt\",\"data\":{\"kind\":\"invalid_params\",\"path\":\"files\"}"));
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
-    testing.allocator.free(try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}"));
+    testing.allocator.free(try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    ));
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-    const with_files = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true,\"files\":[\"a.txt\"]}}");
+    const with_files = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"me" ++
+        "thod\":\"files/undo\",\"params\":" ++
+        "{\"session\":\"s_1\",\"redo\":true,\"files\":[\"a.txt\"]}}");
     defer testing.allocator.free(with_files);
-    try testing.expectEqual(@as(usize, 1), count(with_files, "\"message\":\"redo takes no file names\",\"data\":{\"kind\":\"invalid_params\",\"path\":\"files\"}"));
+    try testing.expectEqual(@as(usize, 1), count(with_files, "\"message\":\"redo takes no file " ++
+        "names\",\"data\":{\"kind\":\"invalid_params\",\"path\":\"files\"}"));
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
-    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true}}");
+    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\"" ++
+        ":\"files/undo\",\"params\":{\"session\":\"s_1\",\"redo\":true}}");
     defer testing.allocator.free(redo);
-    try testing.expectEqual(@as(usize, 1), count(redo, "\"id\":4,\"result\":{\"restored\":[\"a.txt\"],\"left\":[],\"text\":\"Undo undone. "));
+    try testing.expectEqual(@as(usize, 1), count(
+        redo,
+        "\"id\":4,\"result\":{\"restored\":[\"a.txt\"],\"left\":[],\"text\":\"Undo undone. ",
+    ));
     try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
 }
 
@@ -3462,16 +4387,30 @@ test "runner: files/undo stops on a file changed outside unless forced" {
     try setup.turn(fixture, "a.txt", "2\n");
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "outside\n" });
     const seq_before = setup.runner.last_seq();
-    const stopped = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
+    const stopped = try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(stopped);
-    try testing.expectEqual(@as(usize, 1), count(stopped, "\"data\":{\"kind\":\"conflict\",\"reason\":\"changed_outside\",\"files\":[\"a.txt\"]}"));
-    try testing.expectEqual(@as(usize, 1), count(stopped, "Files not restored: changed outside ymir after its last write: a.txt."));
+    try testing.expectEqual(@as(usize, 1), count(
+        stopped,
+        "\"data\":{\"kind\":\"conflict\",\"reason\":\"changed_outside\",\"files\":[\"a.txt\"]}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(
+        stopped,
+        "Files not restored: changed outside ymir after its last write: a.txt.",
+    ));
     try testing.expectEqual(seq_before, setup.runner.last_seq());
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("outside\n", try file_text(fixture, "a.txt", &buffer));
-    const forced = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"force\":true}}");
+    const forced = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method" ++
+        "\":\"files/undo\",\"params\":{\"session\":\"s_1\",\"force\":true}}");
     defer testing.allocator.free(forced);
-    try testing.expectEqual(@as(usize, 1), count(forced, "\"id\":2,\"result\":{\"restored\":[\"a.txt\"]"));
+    try testing.expectEqual(@as(usize, 1), count(
+        forced,
+        "\"id\":2,\"result\":{\"restored\":[\"a.txt\"]",
+    ));
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
 }
 
@@ -3483,12 +4422,18 @@ test "runner: files/undo while a turn runs is conflict busy" {
     defer setup.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "a.txt", "2\n");
-    try setup.runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try setup.runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"para" ++
+        "ms\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
     try testing.expect(setup.runner.busy());
     testing.allocator.free(try fixture.take());
-    const busy = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
+    const busy = try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(busy);
-    try testing.expectEqual(@as(usize, 1), count(busy, "\"message\":\"a turn is running; undo after it ends\",\"data\":{\"kind\":\"conflict\",\"reason\":\"busy\"}"));
+    try testing.expectEqual(@as(usize, 1), count(busy, "\"message\":\"a turn is running; undo " ++
+        "after it ends\",\"data\":{\"kind\":\"conflict\",\"reason\":\"busy\"}"));
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
     try run_turn(&setup.runner);
@@ -3503,7 +4448,11 @@ test "runner: files/undo with a broken store is internal and restores nothing" {
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "a.txt", "2\n");
     try fixture.tmp.dir.deleteTree(testing.io, ".ymir/local/snapshots/git/objects");
-    const failed = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}");
+    const failed = try undo_line(
+        fixture,
+        &setup.runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files/undo\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(failed);
     try testing.expectEqual(@as(usize, 1), count(failed, "\"message\":\"Files not restored: git "));
     try testing.expectEqual(@as(usize, 1), count(failed, "\"data\":{\"kind\":\"internal\"}"));
@@ -3519,26 +4468,42 @@ test "runner: a /ymir-undo turn/start text is a files/undo with item \"\" and no
     defer setup.deinit();
     try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "1\n" });
     try setup.turn(fixture, "a.txt", "2\n");
-    const undone = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo\"}}}");
+    const undone = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method" ++
+        "\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo\"}}}");
     defer testing.allocator.free(undone);
     try testing.expect(!setup.runner.busy());
-    try testing.expectEqual(@as(usize, 1), count(undone, "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":"));
+    try testing.expectEqual(@as(usize, 1), count(
+        undone,
+        "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
+    ));
     try testing.expectEqual(@as(usize, 0), count(undone, "\"type\":\"turn.started\""));
     try testing.expectEqual(@as(usize, 1), count(undone, "\"code\":\"file_undo\""));
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
     // The words: redo with a path is refused; force and redo together redo.
-    const named = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo redo a.txt\"}}}");
+    const named = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method" ++
+        "\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":" ++
+        "{\"text\":\"/ymir-undo redo a.txt\"}}}");
     defer testing.allocator.free(named);
-    try testing.expectEqual(@as(usize, 1), count(named, "\"message\":\"redo takes no file names\""));
-    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo force redo\"}}}");
+    try testing.expectEqual(@as(usize, 1), count(
+        named,
+        "\"message\":\"redo takes no file names\"",
+    ));
+    const redo = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\"" ++
+        ":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":" ++
+        "{\"text\":\"/ymir-undo force redo\"}}}");
     defer testing.allocator.free(redo);
     try testing.expectEqual(@as(usize, 1), count(redo, "\"id\":3,\"result\":{\"item\":\"\""));
     try testing.expectEqualStrings("2\n", try file_text(fixture, "a.txt", &buffer));
     // An error: nothing to redo.
-    const none = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"/ymir-undo redo\"}}}");
+    const none = try undo_line(fixture, &setup.runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\"" ++
+        ":\"turn/start\",\"params\":{\"session\":\"s_1\",\"input\":" ++
+        "{\"text\":\"/ymir-undo redo\"}}}");
     defer testing.allocator.free(none);
-    try testing.expectEqual(@as(usize, 1), count(none, "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}"));
+    try testing.expectEqual(@as(usize, 1), count(
+        none,
+        "\"message\":\"redo: no undo to undo\",\"data\":{\"kind\":\"not_found\"}",
+    ));
 }
 
 test "runner: ask_user's card is a request/dialog select; its answer goes to the waiting call, a stop closes it" {
@@ -3556,8 +4521,14 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
         arena: std.heap.ArenaAllocator,
         text: []const u8 = "",
         fn run(call: *@This()) void {
-            const args = "{\"questions\":[{\"question\":\"Which database?\",\"options\":[{\"label\":\"SQLite\",\"recommended\":true},{\"label\":\"Postgres\"}]}]}";
-            const result = ask_card.ask_user(call.arena.allocator(), call.place, args, &call.stop) catch return;
+            const args = "{\"questions\":[{\"question\":\"Which database?\",\"options\":[" ++
+                "{\"label\":\"SQLite\",\"recommended\":true},{\"label\":\"Postgres\"}]}]}";
+            const result = ask_card.ask_user(
+                call.arena.allocator(),
+                call.place,
+                args,
+                &call.stop,
+            ) catch return;
             call.text = result.text;
         }
         fn wait_open(r: *Runner) !bool {
@@ -3569,7 +4540,13 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
             return false;
         }
     };
-    const place: ask_card.Place = .{ .card = &card, .answers = null, .cwd = fixture.root, .session = "s_1", .clock = fixture.clock.clock() };
+    const place: ask_card.Place = .{
+        .card = &card,
+        .answers = null,
+        .cwd = fixture.root,
+        .session = "s_1",
+        .clock = fixture.clock.clock(),
+    };
 
     var call: AskCall = .{ .place = place, .arena = .init(testing.allocator) };
     defer call.arena.deinit();
@@ -3581,18 +4558,28 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     var request_buffer: [64]u8 = undefined;
     const request = try std.mem.print(&request_buffer, "{s}", .{runner.ask_request.items});
     var line_buffer: [512]u8 = undefined;
-    try runner.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"value\":\"{{\\\"answers\\\":[{{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}}]}}\"}}}}}}", .{request}));
+    try runner.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"met" ++
+        "hod\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decisi" ++
+        "on\":{{\"value\":\"{{\\\"answers\\\":[{{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}}]" ++
+        "}}\"}}}}}}", .{request}));
     thread.join();
     try testing.expect(opened_ok);
     // The card: one select whose title is the prefix and the questions as JSON, in
     // request.opened and in the call to the host.
     try testing.expectEqual(@as(usize, 1), count(opened, "\"method\":\"request/dialog\""));
-    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"ymir.ask_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?\\\",\\\"options\\\":[{\\\"label\\\":\\\"SQLite\\\",\\\"recommended\\\":true},{\\\"label\\\":\\\"Postgres\\\"}]}]}\"}"));
-    try testing.expectEqualStrings("The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n", call.text);
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"ymir.a" ++
+        "sk_user {\\\"questions\\\":[{\\\"question\\\":\\\"Which database?\\\",\\\"options\\\":[" ++
+        "{\\\"label\\\":\\\"SQLite\\\",\\\"recommended\\\":true}," ++
+        "{\\\"label\\\":\\\"Postgres\\\"}]}]}\"}"));
+    try testing.expectEqualStrings(
+        "The user answered:\nQ: Which database?\nA: SQLite (your recommendation)\n",
+        call.text,
+    );
     const resolved = try fixture.take();
     defer testing.allocator.free(resolved);
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"request.resolved\""));
-    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":{\"value\":\"{\\\"answers\\\":[{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}]}\"}"));
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":{\"value\":\"{\\\"answe" ++
+        "rs\\\":[{\\\"picked\\\":[0],\\\"text\\\":\\\"\\\"}]}\"}"));
     try testing.expectEqual(@as(usize, 1), count(resolved, "\"id\":7,\"result\":{\"seq\":"));
     try testing.expectEqualStrings("", runner.ask_request.items);
 
@@ -3609,7 +4596,9 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     try runner.ask_poll();
     try testing.expectEqualStrings(ask_card.STOPPED, stopped.text);
     try testing.expectEqualStrings("", runner.ask_request.items);
-    try runner.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":{{\"cancelled\":true}}}}}}", .{second_request}));
+    try runner.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":8,\"met" ++
+        "hod\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":\"{s}\",\"decisi" ++
+        "on\":{{\"cancelled\":true}}}}}}", .{second_request}));
     const closed = try fixture.take();
     defer testing.allocator.free(closed);
     try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
@@ -3654,30 +4643,99 @@ test "runner: the backlog methods add, answer, set, list and clear; each change 
     const Case = struct { line: []const u8, has: []const []const u8 };
     const cases = [_]Case{
         // add ? TEXT: a question; the reply is the item, the event names it, and has no seq.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"kind\":\"question\",\"text\":\"Use SQLite?\"}}", .has = &.{ "\"type\":\"x-ymir/backlog.changed\"", "\"data\":{\"change\":\"added\",\"id\":1}", "\"id\":1,\"result\":{\"item\":{\"id\":1,\"kind\":\"question\",\"text\":\"Use SQLite?\",\"state\":\"open\",\"source\":\"s_1\"" } },
+        .{
+            .line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/backlog/set\",\"params\":" ++
+                "{\"session\":\"s_1\",\"op\":\"add\",\"kind\":\"question\",\"text\":\"Use " ++
+                "SQLite?\"}}",
+            .has = &.{
+                "\"type\":\"x-ymir/backlog.changed\"",
+                "\"data\":{\"change\":\"added\",\"id\":1}",
+                "\"id\":1,\"result\":{\"item\":{\"id\":1,\"kind\":\"question\",\"text\":\"Use " ++
+                    "SQLite?\",\"state\":\"open\",\"source\":\"s_1\"",
+            },
+        },
         // add TEXT: a task.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"text\":\"Write the docs\"}}", .has = &.{"\"item\":{\"id\":2,\"kind\":\"task\""} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/backlog/set\",\"params\":" ++
+            "{\"session\":\"s_1\",\"op\":\"add\",\"text\":\"Write the docs\"}}", .has = &.{
+            "\"item\":{\"id\":2,\"kind\":\"task\"",
+        } },
         // ID RESPONSE: approved with the answer, by the user.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/backlog/answer\",\"params\":{\"session\":\"s_1\",\"id\":1,\"state\":\"approved\",\"answer\":\"yes, do it\"}}", .has = &.{ "\"data\":{\"change\":\"answered\",\"id\":1}", "\"state\":\"approved\",\"answer\":\"yes, do it\",\"answer_by\":\"user\"" } },
+        .{
+            .line = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/backlog/answer\",\"params" ++
+                "\":{\"session\":\"s_1\",\"id\":1,\"state\":\"approved\",\"answer\":\"yes, do " ++
+                "it\"}}",
+            .has = &.{
+                "\"data\":{\"change\":\"answered\",\"id\":1}",
+                "\"state\":\"approved\",\"answer\":\"yes, do it\",\"answer_by\":\"user\"",
+            },
+        },
         // edit, done and blocked.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"edit\",\"id\":2,\"text\":\"Write the guide\"}}", .has = &.{"\"text\":\"Write the guide\""} },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"blocked\",\"id\":2,\"need\":\"a key\"}}", .has = &.{"\"state\":\"blocked\",\"need\":\"a key\""} },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"done\",\"id\":2,\"ref\":\"abc123\"}}", .has = &.{ "\"data\":{\"change\":\"set\",\"id\":2}", "\"state\":\"done\",\"done_ref\":\"abc123\"" } },
+        .{
+            .line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/backlog/set\",\"params\":" ++
+                "{\"session\":\"s_1\",\"op\":\"edit\",\"id\":2,\"text\":\"Write the guide\"}}",
+            .has = &.{"\"text\":\"Write the guide\""},
+        },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"x-ymir/backlog/set\",\"params\":" ++
+            "{\"session\":\"s_1\",\"op\":\"blocked\",\"id\":2,\"need\":\"a key\"}}", .has = &.{
+            "\"state\":\"blocked\",\"need\":\"a key\"",
+        } },
+        .{
+            .line = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/backlog/set\",\"params\":" ++
+                "{\"session\":\"s_1\",\"op\":\"done\",\"id\":2,\"ref\":\"abc123\"}}",
+            .has = &.{
+                "\"data\":{\"change\":\"set\",\"id\":2}",
+                "\"state\":\"done\",\"done_ref\":\"abc123\"",
+            },
+        },
         // list: open and approved; list ID: one item in full.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\"}}", .has = &.{"\"id\":7,\"result\":{\"items\":[{\"id\":1,"} },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\",\"state\":\"all\"}}", .has = &.{"\"id\":8,\"result\":{\"items\":[{\"id\":2,"} },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\",\"id\":2}}", .has = &.{"\"id\":9,\"result\":{\"items\":[{\"id\":2,"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"x-ymir/backlog/list\",\"params\":" ++
+            "{\"session\":\"s_1\"}}", .has = &.{"\"id\":7,\"result\":{\"items\":[{\"id\":1,"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/backlog/list\",\"params\":" ++
+            "{\"session\":\"s_1\",\"state\":\"all\"}}", .has = &.{
+            "\"id\":8,\"result\":{\"items\":[{\"id\":2,",
+        } },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/backlog/list\",\"params\":" ++
+            "{\"session\":\"s_1\",\"id\":2}}", .has = &.{
+            "\"id\":9,\"result\":{\"items\":[{\"id\":2,",
+        } },
         // An unknown id or state: an error that names the forms.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"done\",\"id\":99}}", .has = &.{ "\"id\":10,\"error\":", "no backlog item #99" } },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"x-ymir/backlog/list\",\"params\":{\"session\":\"s_1\",\"state\":\"later\"}}", .has = &.{"\"id\":11,\"error\":"} },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"x-ymir/backlog/set\",\"params\":" ++
+            "{\"session\":\"s_1\",\"op\":\"done\",\"id\":99}}", .has = &.{
+            "\"id\":10,\"error\":",
+            "no backlog item #99",
+        } },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"x-ymir/backlog/list\",\"params\"" ++
+            ":{\"session\":\"s_1\",\"state\":\"later\"}}", .has = &.{"\"id\":11,\"error\":"} },
         // clear all without confirm removes nothing.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\",\"state\":\"all\"}}", .has = &.{ "\"id\":12,\"error\":", "send confirm true" } },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"x-ymir/backlog/clear\",\"params" ++
+            "\":{\"session\":\"s_1\",\"state\":\"all\"}}", .has = &.{
+            "\"id\":12,\"error\":",
+            "send confirm true",
+        } },
         // clear: the done and rejected items.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\"}}", .has = &.{ "\"data\":{\"change\":\"cleared\",\"removed\":1}", "\"id\":13,\"result\":{\"removed\":1}" } },
+        .{
+            .line = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"x-ymir/backlog/clear\",\"params" ++
+                "\":{\"session\":\"s_1\"}}",
+            .has = &.{
+                "\"data\":{\"change\":\"cleared\",\"removed\":1}",
+                "\"id\":13,\"result\":{\"removed\":1}",
+            },
+        },
         // A new item after the clear gets a new id: 3, never 2 again.
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"x-ymir/backlog/set\",\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"text\":\"Again\"}}", .has = &.{"\"item\":{\"id\":3,"} },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\",\"state\":\"all\",\"confirm\":true}}", .has = &.{"\"id\":15,\"result\":{\"removed\":2}"} },
-        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"x-ymir/backlog/clear\",\"params\":{\"session\":\"s_1\",\"id\":1}}", .has = &.{ "\"id\":16,\"error\":", "no backlog item #1" } },
+        .{
+            .line = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"x-ymir/backlog/set\"," ++
+                "\"params\":{\"session\":\"s_1\",\"op\":\"add\",\"text\":\"Again\"}}",
+            .has = &.{"\"item\":{\"id\":3,"},
+        },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"x-ymir/backlog/clear\",\"params" ++
+            "\":{\"session\":\"s_1\",\"state\":\"all\",\"confirm\":true}}", .has = &.{
+            "\"id\":15,\"result\":{\"removed\":2}",
+        } },
+        .{ .line = "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"x-ymir/backlog/clear\",\"params" ++
+            "\":{\"session\":\"s_1\",\"id\":1}}", .has = &.{
+            "\"id\":16,\"error\":",
+            "no backlog item #1",
+        } },
     };
     for (cases) |case| {
         try runner.handle_line(case.line);
@@ -3705,17 +4763,27 @@ test "runner: x-ymir/files/find ranks the project's files for a query and checks
     var runner = try fixture.open();
     defer runner.close();
     // No searcher: the walk lists the files and the server ranks them.
-    const found = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"main\",\"limit\":2}}", "\"id\":1,", 1);
+    const found = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-" ++
+        "ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"main\",\"limit\":2}" ++
+        "}", "\"id\":1,", 1);
     defer testing.allocator.free(found);
-    try testing.expectEqual(@as(usize, 1), count(found, "\"id\":1,\"result\":{\"paths\":[\"src/main.zig\",\"src/deep/main.zig\"],\"backend\":\"builtin\"}"));
-    const all = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}", "\"id\":2,", 1);
+    try testing.expectEqual(@as(usize, 1), count(found, "\"id\":1,\"result\":" ++
+        "{\"paths\":[\"src/main.zig\",\"src/deep/main.zig\"],\"backend\":\"builtin\"}"));
+    const all = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ym" ++
+        "ir/files/find\",\"params\":{\"session\":\"s_1\"}}", "\"id\":2,", 1);
     defer testing.allocator.free(all);
-    try testing.expectEqual(@as(usize, 1), count(all, "\"paths\":[\"README.md\",\"src/main.zig\",\"src/deep/main.zig\"]"));
-    const bad_limit = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
+    try testing.expectEqual(@as(usize, 1), count(
+        all,
+        "\"paths\":[\"README.md\",\"src/main.zig\",\"src/deep/main.zig\"]",
+    ));
+    const bad_limit = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x-y" ++
+        "mir/files/find\",\"params\":{\"session\":\"s_1\",\"limit\":0}}");
     defer testing.allocator.free(bad_limit);
     try testing.expectEqual(@as(usize, 1), count(bad_limit, "\"path\":\"limit\""));
     var long: [300]u8 = @splat('a');
-    const long_line = try std.mem.concat(testing.allocator, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"", &long, "\"}}" });
+    const long_line = try std.mem.concat(testing.allocator, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\"" ++
+        ":4,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":" ++
+        "\"", &long, "\"}}" });
     defer testing.allocator.free(long_line);
     const bad_query = try send(fixture, &runner, long_line);
     defer testing.allocator.free(bad_query);
@@ -3789,7 +4857,13 @@ test "runner: x-ymir/symbols/find gives the definitions of a mention's file and 
 
 /// Sends `line`, then takes the ended finds until the output holds `needle` `times` times (at
 /// most 10 s); the caller frees the output.
-fn send_find(fixture: *Fixture, runner: *Runner, line: []const u8, needle: []const u8, times: usize) ![]u8 {
+fn send_find(
+    fixture: *Fixture,
+    runner: *Runner,
+    line: []const u8,
+    needle: []const u8,
+    times: usize,
+) ![]u8 {
     fixture.out.clearRetainingCapacity();
     try runner.handle_line(line);
     var polls: u32 = 0;
@@ -3826,22 +4900,32 @@ test "runner: x-ymir/files/find runs off the loop: a slow backend delays no othe
     var wakes: FindWakes = .{};
     runner.find_wake = .{ .context = &wakes, .function = FindWakes.wake };
     const started = std.Io.Clock.Timestamp.now(testing.io, .awake);
-    const sent = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"a\"}}");
+    const sent = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x-ymir/" ++
+        "files/find\",\"params\":{\"session\":\"s_1\",\"query\":\"a\"}}");
     defer testing.allocator.free(sent);
     // No reply yet: the search runs on its own thread.
     try testing.expectEqual(@as(usize, 0), count(sent, "\"id\":1,"));
-    const listed = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}");
+    const listed = try send(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}",
+    );
     defer testing.allocator.free(listed);
     try testing.expectEqual(@as(usize, 1), count(listed, "\"id\":2,\"result\""));
     // Three more finds fill the slots; the next one is refused at once.
     for ([_][]const u8{ "3", "4", "5" }) |id| {
-        const line = try std.mem.concat(testing.allocator, u8, &.{ "{\"jsonrpc\":\"2.0\",\"id\":", id, ",\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}" });
+        const line = try std.mem.concat(testing.allocator, u8, &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":",
+            id,
+            ",\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}",
+        });
         defer testing.allocator.free(line);
         const queued = try send(fixture, &runner, line);
         defer testing.allocator.free(queued);
         try testing.expectEqual(@as(usize, 0), count(queued, "\"id\":"));
     }
-    const refused = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymir/files/find\",\"params\":{\"session\":\"s_1\"}}");
+    const refused = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"x-ymi" ++
+        "r/files/find\",\"params\":{\"session\":\"s_1\"}}");
     defer testing.allocator.free(refused);
     try testing.expectEqual(@as(usize, 1), count(refused, "\"id\":6,\"error\""));
     try testing.expectEqual(@as(usize, 1), count(refused, "Too many file searches run"));
@@ -3849,7 +4933,13 @@ test "runner: x-ymir/files/find runs off the loop: a slow backend delays no othe
     // The loop's requests did not wait for the searches.
     try testing.expect(started.untilNow(testing.io).raw.toMilliseconds() < 1_000);
     // Each find ends at its deadline with a reply that asks again later, and wakes the loop.
-    const late = try send_find(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}", "did not end in time", 4);
+    const late = try send_find(
+        fixture,
+        &runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"queue/list\",\"params\":{\"session\":\"s_1\"}}",
+        "did not end in time",
+        4,
+    );
     defer testing.allocator.free(late);
     for ([_][]const u8{ "1", "3", "4", "5" }) |id| {
         const head = try std.mem.concat(testing.allocator, u8, &.{ "\"id\":", id, ",\"error\"" });

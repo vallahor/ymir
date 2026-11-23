@@ -1,4 +1,5 @@
-//! The worker rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite is the IPC between
+//! The worker rows of project.db: runs, mail, bells, and the claims in kv `bus`. SQLite is the IPC
+//! between
 //! the scheduler, the runners and the clients: a row is the message, a bell ring only says
 //! "look again". Every row survives a restart of any process.
 
@@ -24,7 +25,13 @@ const RUN_DATA_STACK_BYTES = 4096;
 /// Writes the whole run row. `session` and `supervisor` are the session id at the root of the
 /// run's tree (empty when unknown): the app finds a session's working runs by `supervisor`.
 /// `answer` is the full last answer, or null to keep it.
-pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const u8, answer: ?[]const u8) Error!void {
+pub fn run_put(
+    db: Db,
+    gpa: std.mem.Allocator,
+    run: *const Run,
+    session: []const u8,
+    answer: ?[]const u8,
+) Error!void {
     // Each model call writes the row: a row that fits encodes on the stack, with no allocation.
     var buffer: [RUN_DATA_STACK_BYTES]u8 = undefined;
     var fixed: std.Io.Writer = .fixed(&buffer);
@@ -52,7 +59,10 @@ pub fn run_put(db: Db, gpa: std.mem.Allocator, run: *const Run, session: []const
     try statement.bind_text(9, session);
     try statement.bind_text(10, session);
     var plan_buffer: [24]u8 = undefined;
-    const plan = if (run.plan == 0) "" else std.mem.print(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
+    const plan = if (run.plan == 0)
+        ""
+    else
+        std.mem.print(&plan_buffer, "{d}", .{run.plan}) catch unreachable;
     try statement.bind_text(11, plan);
     try statement.bind_int(12, run.step);
     _ = try statement.step();
@@ -127,8 +137,16 @@ fn runs_read(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error![]Run {
 pub const EventKind = enum { limit, adopted };
 
 /// Writes one `event` row of run `run`.
-pub fn event_add(db: Db, at_ms: i64, run: []const u8, kind: EventKind, text: []const u8) Error!void {
-    var statement = try db.prepare("INSERT INTO event (at, run, kind, text) VALUES (?1, ?2, ?3, ?4)");
+pub fn event_add(
+    db: Db,
+    at_ms: i64,
+    run: []const u8,
+    kind: EventKind,
+    text: []const u8,
+) Error!void {
+    var statement = try db.prepare(
+        "INSERT INTO event (at, run, kind, text) VALUES (?1, ?2, ?3, ?4)",
+    );
     defer statement.finalize();
     try statement.bind_int(1, at_ms);
     try statement.bind_text(2, run);
@@ -181,7 +199,8 @@ pub const COPY_PREFIX = "[ymir copy] ";
 /// The prefix of an approval's wake mail; `msg` refuses it (policy/approval.zig).
 pub const APPROVAL_PREFIX = "[ymir approval] ";
 /// SQL that is 1 for an approval's wake mail (`text` column): no model mail read takes it.
-pub const WAKE_SQL = "(substr(text, 1, " ++ std.fmt.comptimePrint("{d}", .{APPROVAL_PREFIX.len}) ++ ") = '" ++ APPROVAL_PREFIX ++ "')";
+pub const WAKE_SQL = "(substr(text, 1, " ++ std.fmt.comptimePrint("{d}", .{APPROVAL_PREFIX.len}) ++
+    ") = '" ++ APPROVAL_PREFIX ++ "')";
 
 /// The one derivation of a mail row's kind.
 pub fn mail_kind(sender: []const u8, call: bool, reply_to: i64, text: []const u8) MailKind {
@@ -222,9 +241,15 @@ pub const Mail = struct {
     /// answer; a reply names the call), then the text on the next line.
     pub fn write_prompt(mail: *const Mail, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         if (mail.reply_to != 0) {
-            try writer.print("#{d} from {s}, the answer to your #{d}", .{ mail.id, mail.sender, mail.reply_to });
+            try writer.print(
+                "#{d} from {s}, the answer to your #{d}",
+                .{ mail.id, mail.sender, mail.reply_to },
+            );
         } else if (mail.call) {
-            try writer.print("#{d} from {s} (a call: answer with msg reply id {d})", .{ mail.id, mail.sender, mail.id });
+            try writer.print(
+                "#{d} from {s} (a call: answer with msg reply id {d})",
+                .{ mail.id, mail.sender, mail.id },
+            );
         } else {
             try writer.print("#{d} from {s}", .{ mail.id, mail.sender });
         }
@@ -232,7 +257,13 @@ pub const Mail = struct {
     }
 
     pub fn deinit(mail: *Mail, gpa: std.mem.Allocator) void {
-        for ([_][]const u8{ mail.sender, mail.recipient, mail.text, mail.chain, mail.failed }) |text| gpa.free(text);
+        for ([_][]const u8{
+            mail.sender,
+            mail.recipient,
+            mail.text,
+            mail.chain,
+            mail.failed,
+        }) |text| gpa.free(text);
         mail.* = undefined;
     }
 
@@ -265,7 +296,8 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     return db.last_insert_rowid();
 }
 
-const MAIL_COLUMNS = "id, at, sender, recipient, text, urgent, call, reply_to, read, hops, chain, delivered, failed";
+const MAIL_COLUMNS =
+    "id, at, sender, recipient, text, urgent, call, reply_to, read, hops, chain, delivered, failed";
 
 fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) error{OutOfMemory}!Mail {
     var mail: Mail = .{
@@ -278,10 +310,16 @@ fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) error{OutOfMem
         .hops = @intCast(std.math.clamp(statement.column_int(9), 0, std.math.maxInt(u32))),
         .delivered = statement.column_int(11) != 0,
     };
-    const texts = [_]struct { []const u8, u31 }{ .{ "sender", 2 }, .{ "recipient", 3 }, .{ "text", 4 }, .{ "chain", 10 }, .{ "failed", 12 } };
+    const texts = [_]struct { []const u8, u31 }{ .{ "sender", 2 }, .{
+        "recipient",
+        3,
+    }, .{ "text", 4 }, .{ "chain", 10 }, .{ "failed", 12 } };
     inline for (texts) |entry| @field(mail, entry[0]) = "";
     errdefer mail.deinit(gpa);
-    inline for (texts) |entry| @field(mail, entry[0]) = try gpa.dupe(u8, statement.column_text(entry[1]));
+    inline for (texts) |entry| @field(mail, entry[0]) = try gpa.dupe(
+        u8,
+        statement.column_text(entry[1]),
+    );
     return mail;
 }
 
@@ -299,7 +337,9 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
         mails.deinit(gpa);
     }
     {
-        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient = ?1 AND read = 0 AND reply_to = 0 AND " ++ WAKE_SQL ++ " = 0 ORDER BY urgent DESC, id LIMIT ?2");
+        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE recipient " ++
+            "= ?1 AND read = 0 AND reply_to = 0 AND " ++ WAKE_SQL ++
+            " = 0 ORDER BY urgent DESC, id LIMIT ?2");
         defer statement.finalize();
         try statement.bind_text(1, recipient);
         try statement.bind_int(2, max);
@@ -341,7 +381,9 @@ pub const RequestRow = struct {
 
 /// Writes one `request` row; ring `requests.HOST` after this returns.
 pub fn request_row_post(db: Db, row: RequestRow, now_ms: i64) Error!void {
-    var statement = try db.prepare("INSERT INTO request (at, op, sender, run, body, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)");
+    var statement = try db.prepare(
+        "INSERT INTO request (at, op, sender, run, body, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    );
     defer statement.finalize();
     try statement.bind_int(1, now_ms);
     try statement.bind_text(2, row.op);
@@ -360,7 +402,9 @@ pub fn request_rows_take(db: Db, arena: std.mem.Allocator, limit: u32) Error![]R
     defer if (!committed) db.rollback();
     var rows: std.ArrayList(RequestRow) = .empty;
     {
-        var statement = try db.prepare("SELECT seq, op, sender, run, body, reply FROM request ORDER BY seq LIMIT ?1");
+        var statement = try db.prepare(
+            "SELECT seq, op, sender, run, body, reply FROM request ORDER BY seq LIMIT ?1",
+        );
         defer statement.finalize();
         try statement.bind_int(1, @min(limit, ROWS_MAX));
         while (try statement.step()) {
@@ -387,7 +431,9 @@ pub fn request_rows_take(db: Db, arena: std.mem.Allocator, limit: u32) Error![]R
 
 /// Writes the answer to a `request` row under its key: "ok", else why not.
 pub fn reply_row_put(db: Db, key: []const u8, body: []const u8, now_ms: i64) Error!void {
-    var statement = try db.prepare("INSERT OR REPLACE INTO reply (key, at, body) VALUES (?1, ?2, ?3)");
+    var statement = try db.prepare(
+        "INSERT OR REPLACE INTO reply (key, at, body) VALUES (?1, ?2, ?3)",
+    );
     defer statement.finalize();
     try statement.bind_text(1, key);
     try statement.bind_int(2, now_ms);
@@ -423,7 +469,13 @@ pub fn mail_unread(db: Db, recipient: []const u8) Error!u32 {
 
 /// Answers whether an unread row waits for `recipient`: from `sender` (empty: anyone),
 /// or the reply to call `reply_to` (0: not a reply wait). Returns the sender of the row.
-pub fn mail_pending(db: Db, buffer: []u8, recipient: []const u8, sender: []const u8, reply_to: i64) Error!?[]const u8 {
+pub fn mail_pending(
+    db: Db,
+    buffer: []u8,
+    recipient: []const u8,
+    sender: []const u8,
+    reply_to: i64,
+) Error!?[]const u8 {
     var statement = try db.prepare(
         \\SELECT sender FROM mail WHERE read = 0 AND recipient = ?1 AND
         \\ (CASE WHEN ?3 != 0 THEN reply_to = ?3 ELSE reply_to = 0 AND (?2 = '' OR sender = ?2) END)
@@ -446,7 +498,8 @@ pub fn reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
     // connection wrote since, its upgrade to a write fails at once with SQLITE_BUSY, with no
     // busy wait.
     var mail = found: {
-        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE reply_to = ?1 ORDER BY id LIMIT 1");
+        var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++
+            " FROM mail WHERE reply_to = ?1 ORDER BY id LIMIT 1");
         defer statement.finalize();
         try statement.bind_int(1, call_id);
         if (!try statement.step()) return null;
@@ -475,7 +528,9 @@ pub fn mail_fail(db: Db, id: i64, reason: []const u8) Error!void {
 
 /// Records that `who` listens on the bell at `port`.
 pub fn bell_put(db: Db, port: u16, who: []const u8, pid: i64) Error!void {
-    var statement = try db.prepare("INSERT OR REPLACE INTO bell (port, who, pid) VALUES (?1, ?2, ?3)");
+    var statement = try db.prepare(
+        "INSERT OR REPLACE INTO bell (port, who, pid) VALUES (?1, ?2, ?3)",
+    );
     defer statement.finalize();
     try statement.bind_int(1, port);
     try statement.bind_text(2, who);
@@ -573,16 +628,28 @@ fn kv_get(db: Db, buffer: []u8, key: []const u8) Error!?[]const u8 {
 pub fn forward_put(db: Db, id: i64, forward: Forward) Error!void {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
     var value: [512]u8 = undefined;
-    const text = std.mem.print(&value, "{d}\t{s}\t{s}", .{ forward.original, forward.by, forward.origin }) catch return error.Constraint;
+    const text = std.mem.print(
+        &value,
+        "{d}\t{s}\t{s}",
+        .{ forward.original, forward.by, forward.origin },
+    ) catch return error.Constraint;
     try kv_put(db, std.mem.print(&key, "fwd:{d}", .{id}) catch unreachable, text);
 }
 
 /// The forward of mail `id`; its strings live in `buffer`.
 pub fn forward_get(db: Db, buffer: []u8, id: i64) Error!?Forward {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
-    const value = (try kv_get(db, buffer, std.mem.print(&key, "fwd:{d}", .{id}) catch unreachable)) orelse return null;
+    const value = (try kv_get(
+        db,
+        buffer,
+        std.mem.print(&key, "fwd:{d}", .{id}) catch unreachable,
+    )) orelse return null;
     var fields = std.mem.splitScalar(u8, value, '\t');
-    const original = std.fmt.parseInt(i64, fields.next() orelse return error.BadRow, 10) catch return error.BadRow;
+    const original = std.fmt.parseInt(
+        i64,
+        fields.next() orelse return error.BadRow,
+        10,
+    ) catch return error.BadRow;
     const by = fields.next() orelse return error.BadRow;
     const origin = fields.next() orelse return error.BadRow;
     return .{ .original = original, .by = by, .origin = origin };
@@ -593,7 +660,11 @@ pub fn route_put(db: Db, id: i64, route: Route) Error!void {
     var value: [256]u8 = undefined;
     const text = switch (route) {
         .forward => |to| std.mem.print(&value, "forward:{d}", .{to}) catch unreachable,
-        .oracle => |name| std.mem.print(&value, "oracle:{s}", .{name}) catch return error.Constraint,
+        .oracle => |name| std.mem.print(
+            &value,
+            "oracle:{s}",
+            .{name},
+        ) catch return error.Constraint,
     };
     try kv_put(db, std.mem.print(&key, "route:{d}", .{id}) catch unreachable, text);
 }
@@ -601,12 +672,20 @@ pub fn route_put(db: Db, id: i64, route: Route) Error!void {
 /// Where call `id` went; an oracle name lives in `buffer`.
 pub fn route_get(db: Db, buffer: []u8, id: i64) Error!?Route {
     var key: [ROUTE_KEY_BYTES]u8 = undefined;
-    const value = (try kv_get(db, buffer, std.mem.print(&key, "route:{d}", .{id}) catch unreachable)) orelse return null;
+    const value = (try kv_get(
+        db,
+        buffer,
+        std.mem.print(&key, "route:{d}", .{id}) catch unreachable,
+    )) orelse return null;
     const colon = std.mem.findScalar(u8, value, ':') orelse return error.BadRow;
     const RouteKind = std.meta.Tag(Route);
     const kind = std.meta.stringToEnum(RouteKind, value[0..colon]) orelse return error.BadRow;
     return switch (kind) {
-        .forward => .{ .forward = std.fmt.parseInt(i64, value[colon + 1 ..], 10) catch return error.BadRow },
+        .forward => .{ .forward = std.fmt.parseInt(
+            i64,
+            value[colon + 1 ..],
+            10,
+        ) catch return error.BadRow },
         .oracle => .{ .oracle = value[colon + 1 ..] },
     };
 }
@@ -643,7 +722,8 @@ pub const Waiting = struct {
 
 /// The calls to `recipient` that wait for an answer and for a handler.
 pub fn calls_waiting(db: Db, recipient: []const u8, ids: []i64) Error!Waiting {
-    var statement = try db.prepare("SELECT id, at FROM mail WHERE " ++ CALL_WAITS ++ " ORDER BY id LIMIT ?2");
+    var statement = try db.prepare("SELECT id, at FROM mail WHERE " ++ CALL_WAITS ++
+        " ORDER BY id LIMIT ?2");
     defer statement.finalize();
     try statement.bind_text(1, recipient);
     try statement.bind_int(2, @intCast(@min(ids.len, ROWS_MAX)));
@@ -673,7 +753,10 @@ pub fn calls_open(db: Db, arena: std.mem.Allocator, recipient: []const u8) Error
     try statement.bind_int(2, ROWS_MAX);
     var out: std.ArrayList(OpenCall) = .empty;
     while (try statement.step()) {
-        try out.append(arena, .{ .sender = try arena.dupe(u8, statement.column_text(0)), .id = statement.column_int(1) });
+        try out.append(arena, .{
+            .sender = try arena.dupe(u8, statement.column_text(0)),
+            .id = statement.column_int(1),
+        });
     }
     return out.items;
 }
@@ -692,7 +775,12 @@ pub fn oracle_handler(db: Db, buffer: []u8, recipient: []const u8) Error!?[]cons
 /// again). The unanswered calls that an earlier oracle took go back to the recipient: no
 /// route, unread. With `previous` set, only that handler may be replaced: a retiring oracle
 /// cannot end its replacement. Returns the count of calls routed back; null: refused.
-pub fn oracle_set(db: Db, recipient: []const u8, oracle: []const u8, previous: []const u8) Error!?u32 {
+pub fn oracle_set(
+    db: Db,
+    recipient: []const u8,
+    oracle: []const u8,
+    previous: []const u8,
+) Error!?u32 {
     var key_buffer: [HANDLER_KEY_BYTES]u8 = undefined;
     const key = try handler_key(&key_buffer, recipient);
     try db.begin_immediate();
@@ -741,11 +829,21 @@ pub fn oracle_set(db: Db, recipient: []const u8, oracle: []const u8, previous: [
 /// The oracle's one mail read: only the waiting calls to `recipient`, and only while
 /// `oracle` is their handler. Each call taken gets its route row and is marked read in the
 /// same transaction; plain mail stays for the recipient.
-pub fn oracle_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, oracle: []const u8, limit: u32) Error![]Mail {
+pub fn oracle_take(
+    db: Db,
+    gpa: std.mem.Allocator,
+    recipient: []const u8,
+    oracle: []const u8,
+    limit: u32,
+) Error![]Mail {
     var key_buffer: [HANDLER_KEY_BYTES]u8 = undefined;
     const key = try handler_key(&key_buffer, recipient);
     var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
-    const route = std.mem.print(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
+    const route = std.mem.print(
+        &route_buffer,
+        "oracle:{s}",
+        .{oracle},
+    ) catch return error.Constraint;
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
@@ -758,7 +856,8 @@ pub fn oracle_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, oracle
     const active = (try kv_get(db, &active_buffer, key)) orelse "";
     if (oracle.len > 0 and std.mem.eql(u8, active, oracle)) {
         {
-            var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE " ++ CALL_WAITS ++ " ORDER BY urgent DESC, id LIMIT ?2");
+            var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE " ++
+                CALL_WAITS ++ " ORDER BY urgent DESC, id LIMIT ?2");
             defer statement.finalize();
             try statement.bind_text(1, recipient);
             try statement.bind_int(2, @min(limit, ROWS_MAX));
@@ -821,7 +920,11 @@ pub fn oracle_reply(db: Db, mail: Mail, oracle: []const u8, now_ms: i64) Error!?
 /// The count of the calls to `recipient` that `oracle` took and nobody answered yet.
 pub fn oracle_routed_open(db: Db, recipient: []const u8, oracle: []const u8) Error!u32 {
     var route_buffer: [ORACLE_ROUTE_BYTES]u8 = undefined;
-    const route = std.mem.print(&route_buffer, "oracle:{s}", .{oracle}) catch return error.Constraint;
+    const route = std.mem.print(
+        &route_buffer,
+        "oracle:{s}",
+        .{oracle},
+    ) catch return error.Constraint;
     var statement = try db.prepare("SELECT count(*) " ++ ROUTED_OPEN);
     defer statement.finalize();
     try statement.bind_text(1, recipient);
@@ -847,7 +950,9 @@ pub fn link_add(db: Db, a: []const u8, b: []const u8, kind: LinkKind) Error!void
 
 /// The runs that monitor `id`, at most `ROWS_MAX`. Owned by `gpa`.
 pub fn monitors_of(db: Db, gpa: std.mem.Allocator, id: []const u8) Error![][]u8 {
-    var statement = try db.prepare("SELECT a FROM link WHERE b = ?1 AND kind = 'monitor' ORDER BY a LIMIT ?2");
+    var statement = try db.prepare(
+        "SELECT a FROM link WHERE b = ?1 AND kind = 'monitor' ORDER BY a LIMIT ?2",
+    );
     defer statement.finalize();
     try statement.bind_text(1, id);
     try statement.bind_int(2, ROWS_MAX);
@@ -885,7 +990,12 @@ pub fn bus_load(db: Db, arena: std.mem.Allocator) Error!Bus {
 fn bus_save(db: Db, bus: *Bus, now_ms: i64) Error!void {
     try kv_put(db, KEY_BUS, try bus.encode());
     for (bus.notes.items) |note| {
-        _ = try mail_send(db, .{ .sender = SENDER_YMIR, .recipient = note.to, .text = note.text, .urgent = note.urgent }, now_ms);
+        _ = try mail_send(db, .{
+            .sender = SENDER_YMIR,
+            .recipient = note.to,
+            .text = note.text,
+            .urgent = note.urgent,
+        }, now_ms);
     }
 }
 
@@ -919,7 +1029,13 @@ pub const Released = struct {
 
 /// `who` lets `pattern` go ("": every claim of `who`, as when its run ended) in one
 /// transaction; the queue is granted again.
-pub fn claim_release(db: Db, arena: std.mem.Allocator, who: []const u8, pattern: []const u8, now_ms: i64) Error!Released {
+pub fn claim_release(
+    db: Db,
+    arena: std.mem.Allocator,
+    who: []const u8,
+    pattern: []const u8,
+    now_ms: i64,
+) Error!Released {
     try db.begin_immediate();
     var committed = false;
     defer if (!committed) db.rollback();
@@ -968,10 +1084,16 @@ pub const TestDb = struct {
 test "workers db: one function derives the mail kind; routing lives in kv behind a typed API" {
     try testing.expectEqual(MailKind.reply, mail_kind("yw_a", true, 7, "x"));
     try testing.expectEqual(MailKind.call, mail_kind("yw_a", true, 0, "[ymir finding] x"));
-    try testing.expectEqual(MailKind.notice, mail_kind("ymir", false, 0, "[ymir_worker completed] x"));
+    try testing.expectEqual(
+        MailKind.notice,
+        mail_kind("ymir", false, 0, "[ymir_worker completed] x"),
+    );
     try testing.expectEqual(MailKind.copy, mail_kind("ymir", false, 0, "[ymir copy] x"));
     try testing.expectEqual(MailKind.finding, mail_kind("yw_a", false, 0, "[ymir finding] a bug"));
-    try testing.expectEqual(MailKind.decision, mail_kind("sup:s1", false, 0, "[ymir decision] keep"));
+    try testing.expectEqual(
+        MailKind.decision,
+        mail_kind("sup:s1", false, 0, "[ymir decision] keep"),
+    );
     try testing.expectEqual(MailKind.message, mail_kind("yw_a", false, 0, "hello"));
 
     var t = try TestDb.init();
@@ -1065,8 +1187,16 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
     var t = try TestDb.init();
     defer t.deinit();
     _ = try mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "one" }, 10);
-    _ = try mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "two", .urgent = true }, 11);
-    const call = try mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "why?", .call = true }, 12);
+    _ = try mail_send(
+        t.db,
+        .{ .sender = "yw_a", .recipient = "yw_b", .text = "two", .urgent = true },
+        11,
+    );
+    const call = try mail_send(
+        t.db,
+        .{ .sender = "yw_a", .recipient = "yw_b", .text = "why?", .call = true },
+        12,
+    );
     const taken = try mail_take(t.db, gpa, "yw_b", 10);
     defer Mail.free_all(gpa, taken);
     try testing.expectEqual(@as(usize, 3), taken.len);
@@ -1077,7 +1207,11 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
     defer Mail.free_all(gpa, again);
     try testing.expectEqual(@as(usize, 0), again.len);
     try testing.expectEqual(@as(?Mail, null), try reply_take(t.db, gpa, call));
-    _ = try mail_send(t.db, .{ .sender = "yw_b", .recipient = "yw_a", .text = "because", .reply_to = call }, 13);
+    _ = try mail_send(
+        t.db,
+        .{ .sender = "yw_b", .recipient = "yw_a", .text = "because", .reply_to = call },
+        13,
+    );
     try testing.expectEqual(@as(u32, 1), try mail_unread(t.db, "yw_a"));
     const plain = try mail_take(t.db, gpa, "yw_a", 10);
     defer Mail.free_all(gpa, plain);
@@ -1086,7 +1220,11 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("because", reply.text);
     try testing.expectEqual(MailKind.reply, reply.kind());
-    try testing.expectError(error.Constraint, mail_send(t.db, .{ .sender = "a", .recipient = "b", .text = "x", .hops = HOPS_MAX + 1 }, 14));
+    try testing.expectError(error.Constraint, mail_send(
+        t.db,
+        .{ .sender = "a", .recipient = "b", .text = "x", .hops = HOPS_MAX + 1 },
+        14,
+    ));
 }
 
 fn alive_odd(_: *const anyopaque, pid: i64) bool {
@@ -1138,7 +1276,8 @@ test "workers db: claims live in kv bus; a busy claim waits and its holder gets 
     const mails_a = try mail_take(t.db, testing.allocator, "yw_a", 8);
     defer Mail.free_all(testing.allocator, mails_a);
     try testing.expectEqual(@as(usize, 1), mails_a.len);
-    try testing.expectEqualStrings("yw_b waits for src/a.zig, which you hold: release it (claim release) once you are done with it.", mails_a[0].text);
+    try testing.expectEqualStrings("yw_b waits for src/a.zig, which you hold: release it (claim " ++
+        "release) once you are done with it.", mails_a[0].text);
     const mails_b = try mail_take(t.db, testing.allocator, "yw_b", 8);
     defer Mail.free_all(testing.allocator, mails_b);
     try testing.expectEqual(@as(usize, 1), mails_b.len);
@@ -1152,8 +1291,16 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
     defer t.deinit();
     const main = "sup:s1";
     _ = try mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "a note" }, 5);
-    const a = try mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true }, 10);
-    const b = try mail_send(t.db, .{ .sender = "yw_b", .recipient = main, .text = "which port?", .call = true }, 20);
+    const a = try mail_send(
+        t.db,
+        .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true },
+        10,
+    );
+    const b = try mail_send(
+        t.db,
+        .{ .sender = "yw_b", .recipient = main, .text = "which port?", .call = true },
+        20,
+    );
     var ids: [8]i64 = undefined;
     const waiting = try calls_waiting(t.db, main, &ids);
     try testing.expectEqual(@as(usize, 2), waiting.ids.len);
@@ -1176,7 +1323,11 @@ test "workers db: an oracle takes only waiting calls; the end routes them back t
     defer Mail.free_all(gpa, plain);
     try testing.expectEqual(@as(usize, 1), plain.len);
     try testing.expectEqualStrings("a note", plain[0].text);
-    _ = try mail_send(t.db, .{ .sender = main, .recipient = "yw_a", .text = "project.db", .reply_to = a }, 30);
+    _ = try mail_send(
+        t.db,
+        .{ .sender = main, .recipient = "yw_a", .text = "project.db", .reply_to = a },
+        30,
+    );
     try testing.expectEqual(@as(u32, 1), try oracle_routed_open(t.db, main, "o_1"));
 
     try t.reopen();
@@ -1201,7 +1352,11 @@ test "workers db: the newest oracle owns main's calls; an older oracle's reply i
     var t = try TestDb.init();
     defer t.deinit();
     const main = "sup:s1";
-    const call = try mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true }, 10);
+    const call = try mail_send(
+        t.db,
+        .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true },
+        10,
+    );
     try testing.expectEqual(@as(?u32, 0), try oracle_set(t.db, main, "o_1", ""));
     const first = try oracle_take(t.db, gpa, main, "o_1", 8);
     defer Mail.free_all(gpa, first);
@@ -1211,7 +1366,12 @@ test "workers db: the newest oracle owns main's calls; an older oracle's reply i
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("o_2", (try oracle_handler(t.db, &buffer, main)).?);
     // The older oracle's reply is refused and writes no row.
-    const reply: Mail = .{ .sender = main, .recipient = "yw_a", .text = "project.db", .reply_to = call };
+    const reply: Mail = .{
+        .sender = main,
+        .recipient = "yw_a",
+        .text = "project.db",
+        .reply_to = call,
+    };
     try testing.expectEqual(@as(?i64, null), try oracle_reply(t.db, reply, "o_1", 20));
     try testing.expectEqual(@as(u32, 0), try mail_unread(t.db, "yw_a"));
     // The newest oracle takes the call and its reply goes out.

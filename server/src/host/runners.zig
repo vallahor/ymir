@@ -123,7 +123,13 @@ pub fn live_runner(h: *Host, ref: Ref) ?*Runner {
 
 /// The runner of `session` in project `index`: the live one, else a new one. Null: it did not
 /// start. `backend` and `cwd`: a new session's.
-pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: ?host.Backend, cwd: []const u8) ?u32 {
+pub fn runner_for(
+    h: *Host,
+    index: u32,
+    session: []const u8,
+    backend: ?host.Backend,
+    cwd: []const u8,
+) ?u32 {
     if (runner_of(h, session)) |slot| return slot;
     if (h.stopping) return null;
     const slot = for (h.runners, 0..) |*entry, position| {
@@ -174,7 +180,11 @@ pub fn runner_for(h: *Host, index: u32, session: []const u8, backend: ?host.Back
         gone(h, slot, "the session runner did not start", false);
         return null;
     };
-    entry.ready_timer = timer_or_null(h, h.config.ready_timeout_ns, host.token(.runner_timer, slot, gen, PART_READY));
+    entry.ready_timer = timer_or_null(
+        h,
+        h.config.ready_timeout_ns,
+        host.token(.runner_timer, slot, gen, PART_READY),
+    );
     work.snapshot_invalidate(h, session, null);
     return slot;
 }
@@ -253,7 +263,11 @@ pub fn flush(h: *Host, slot: u32) void {
     }
     const want_write = entry.outbox.pending_bytes() > 0;
     if (want_write != entry.write_watched) {
-        h.loop.watch_fd(entry.fd, .{ .read = true, .write = want_write }, host.token(.runner_fd, slot, entry.gen, 0)) catch return;
+        h.loop.watch_fd(
+            entry.fd,
+            .{ .read = true, .write = want_write },
+            host.token(.runner_fd, slot, entry.gen, 0),
+        ) catch return;
         entry.write_watched = want_write;
     }
 }
@@ -273,7 +287,11 @@ fn send(h: *Host, slot: u32, line: []const u8) bool {
 const RunnerNote = enum { @"runner/ready", @"runner/failed", @"runner/oracle", event };
 
 comptime {
-    std.debug.assert(std.mem.eql(u8, @tagName(RunnerNote.@"runner/oracle"), oracle_seed.NOTE_METHOD));
+    std.debug.assert(std.mem.eql(
+        u8,
+        @tagName(RunnerNote.@"runner/oracle"),
+        oracle_seed.NOTE_METHOD,
+    ));
 }
 
 /// One line of the runner: an event, runner/ready, runner/failed, a reply to a forwarded
@@ -323,7 +341,10 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     if (note == .event) {
         const params = host.object_members(list, "params", &params_buffer);
         // A negative seq is no seq: the event is not durable.
-        const seq: ?i64 = if (host.int_member(params, "seq")) |n| (if (n >= 0) n else null) else null;
+        const seq: ?i64 = if (host.int_member(params, "seq")) |n| (if (n >= 0)
+            n
+        else
+            null) else null;
         const kind = event_type(h, params);
         if (kind == .@"request.resolved") ask_resolved(h, entry.session, line);
         if (kind == .@"x-ymir/oracle") oracle_event(h, slot, line);
@@ -389,7 +410,8 @@ fn oracle_event(h: *Host, slot: u32, line: []const u8) void {
 pub fn oracle_capture(h: *Host, main: []const u8, seed: []const u8) ?oracle_seed.Capture {
     const slot = runner_of(h, main) orelse return null;
     const entry = &h.runners[slot];
-    if (entry.oracle_row == 0 or !std.mem.eql(u8, entry.oracle_seed[0..entry.oracle_seed_len], seed)) return null;
+    if (entry.oracle_row == 0 or
+        !std.mem.eql(u8, entry.oracle_seed[0..entry.oracle_seed_len], seed)) return null;
     if (!oracle_wanted(h, main, entry.oracle_asked)) return null;
     return .{ .generation = entry.oracle_asked, .row = entry.oracle_row };
 }
@@ -463,7 +485,9 @@ fn runner_ready(h: *Host, slot: u32) void {
 /// Keeps a client message until the runner is ready.
 pub fn backlog_add(h: *Host, slot: u32, ref: Ref, line: []const u8) void {
     const entry = &h.runners[slot];
-    if (entry.backlog.items.len >= BACKLOG_MAX or entry.backlog_bytes + line.len > BACKLOG_BYTES_MAX) {
+    if (entry.backlog.items.len >= BACKLOG_MAX or
+        entry.backlog_bytes + line.len > BACKLOG_BYTES_MAX)
+    {
         reply_overloaded_line(h, ref, line, "the session runner is starting; try again");
         return;
     }
@@ -493,7 +517,14 @@ fn write_tail(h: *Host, w: *std.Io.Writer, level: host.Level) std.Io.Writer.Erro
 /// Forwards a client request to the runner under a host id: its params as they came without a
 /// client's author and level, then the host's. A mutation with a client_request_id already
 /// answered gets that answer again.
-pub fn forward(h: *Host, ref: Ref, slot: u32, id: []const u8, method: []const u8, params: []const Member) void {
+pub fn forward(
+    h: *Host,
+    ref: Ref,
+    slot: u32,
+    id: []const u8,
+    method: []const u8,
+    params: []const Member,
+) void {
     const entry = &h.runners[slot];
     const client_entry = h.client(ref) orelse return;
     var retry: []u8 = &.{};
@@ -514,11 +545,19 @@ pub fn forward(h: *Host, ref: Ref, slot: u32, id: []const u8, method: []const u8
     const n = h.next_call;
     const w = h.begin();
     (struct {
-        fn build(host_ptr: *Host, out: *std.Io.Writer, number: u64, name: []const u8, list: []const Member, level: host.Level) std.Io.Writer.Error!void {
+        fn build(
+            host_ptr: *Host,
+            out: *std.Io.Writer,
+            number: u64,
+            name: []const u8,
+            list: []const Member,
+            level: host.Level,
+        ) std.Io.Writer.Error!void {
             try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":", .{number});
             try host.quote(out, name);
             try out.writeAll(",\"params\":{");
-            if (try members_module.write_members(out, list, &.{ "author", "level" })) try out.writeByte(',');
+            if (try members_module.write_members(out, list, &.{ "author", "level" }))
+                try out.writeByte(',');
             try write_tail(host_ptr, out, level);
         }
     }).build(h, w, n, method, params, client_entry.level) catch {
@@ -534,7 +573,11 @@ pub fn forward(h: *Host, ref: Ref, slot: u32, id: []const u8, method: []const u8
         h.gpa.free(retry);
         return;
     };
-    h.calls.put(h.gpa, n, .{ .client = ref, .runner = runner_ref(h, slot), .id = id_copy, .retry = retry }) catch {
+    h.calls.put(
+        h.gpa,
+        n,
+        .{ .client = ref, .runner = runner_ref(h, slot), .id = id_copy, .retry = retry },
+    ) catch {
         h.gpa.free(id_copy);
         h.gpa.free(retry);
         return;
@@ -556,8 +599,15 @@ pub fn send_title(h: *Host, slot: u32, title: []const u8) void {
     h.next_call += 1;
     const w = h.begin();
     (struct {
-        fn build(host_ptr: *Host, out: *std.Io.Writer, number: u64, session: []const u8, text: []const u8) std.Io.Writer.Error!void {
-            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/update\",\"params\":{{\"session\":", .{number});
+        fn build(
+            host_ptr: *Host,
+            out: *std.Io.Writer,
+            number: u64,
+            session: []const u8,
+            text: []const u8,
+        ) std.Io.Writer.Error!void {
+            try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/update\",\"para" ++
+                "ms\":{{\"session\":", .{number});
             try host.quote(out, session);
             try out.writeAll(",\"title\":");
             try host.quote(out, text);
@@ -589,7 +639,8 @@ pub fn send_worker_update(h: *Host, slot: u32, data: *const protocol.WorkerUpdat
             update: *const protocol.WorkerUpdatedData,
         ) codec.EncodeError!void {
             const method = @tagName(HostNote.@"host/worker.updated");
-            try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++ "\",\"params\":{\"data\":");
+            try out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++
+                "\",\"params\":{\"data\":");
             try codec.encode(out, update.*);
             try out.writeAll("}}");
         }
@@ -610,7 +661,9 @@ fn reply_call(h: *Host, n: u64, list: []const Member) void {
         value = failure.value;
     } else {
         if (members_module.find(list, "result")) |result| value = result.value;
-        if (call.retry.len > 0 and !h.retries.contains(call.retry) and h.retries.count() < host.RETRIES_MAX) {
+        if (call.retry.len > 0 and !h.retries.contains(call.retry) and
+            h.retries.count() < host.RETRIES_MAX)
+        {
             keep_retry(h, call.retry, value);
         }
     }
@@ -671,7 +724,12 @@ fn ask(h: *Host, slot: u32, id: []const u8, method: []const u8, params: []const 
     const key = h.next_ask;
     const w = h.begin();
     (struct {
-        fn build(out: *std.Io.Writer, number: u64, name: []const u8, value: []const u8) std.Io.Writer.Error!void {
+        fn build(
+            out: *std.Io.Writer,
+            number: u64,
+            name: []const u8,
+            value: []const u8,
+        ) std.Io.Writer.Error!void {
             try out.print("{{\"jsonrpc\":\"2.0\",\"id\":\"h{d}\",\"method\":", .{number});
             try host.quote(out, name);
             try out.print(",\"params\":{s}}}", .{value});
@@ -695,7 +753,8 @@ fn ask(h: *Host, slot: u32, id: []const u8, method: []const u8, params: []const 
     };
     const entry = h.asks.getPtr(key).?;
     for (h.clients, 0..) |*client_entry, client_slot| {
-        if (!client_entry.live or @backingInt(client_entry.level) < @backingInt(host.Level.drive)) continue;
+        if (!client_entry.live or
+            @backingInt(client_entry.level) < @backingInt(host.Level.drive)) continue;
         if (host.find_sub(h, @intCast(client_slot), session) == null) continue;
         ask_send(h, @intCast(client_slot), entry);
     }
@@ -709,7 +768,8 @@ pub fn open_asks(h: *Host, client_slot: u32, session: []const u8) void {
     if (host.find_sub(h, client_slot, session) == null) return;
     var iterator = h.asks.valueIterator();
     while (iterator.next()) |entry| {
-        if (!entry.resolved and std.mem.eql(u8, entry.session, session)) ask_send(h, client_slot, entry);
+        if (!entry.resolved and
+            std.mem.eql(u8, entry.session, session)) ask_send(h, client_slot, entry);
     }
 }
 
@@ -752,9 +812,17 @@ pub fn answer(h: *Host, ref: Ref, key: []const u8, list: []const Member) void {
     const slot = runner_of(h, entry.session) orelse return;
     const w = h.begin();
     (struct {
-        fn build(host_ptr: *Host, out: *std.Io.Writer, runner_id: []const u8, items: []const Member) std.Io.Writer.Error!void {
+        fn build(
+            host_ptr: *Host,
+            out: *std.Io.Writer,
+            runner_id: []const u8,
+            items: []const Member,
+        ) std.Io.Writer.Error!void {
             if (members_module.find(items, "error")) |failure| {
-                try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{s}}}", .{ runner_id, failure.value });
+                try out.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{s}}}",
+                    .{ runner_id, failure.value },
+                );
                 return;
             }
             try out.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{", .{runner_id});
@@ -812,7 +880,11 @@ pub fn busy(h: *Host, closer: ?Ref, slot: u32) ?Busy {
         }
         if (host.find_sub(h, @intCast(client_slot), entry.session) != null) return .open_elsewhere;
     }
-    const db_path = session_module.db_path(h.gpa, h.projects.items[entry.project].root, entry.session) catch return .store_unreadable;
+    const db_path = session_module.db_path(
+        h.gpa,
+        h.projects.items[entry.project].root,
+        entry.session,
+    ) catch return .store_unreadable;
     defer h.gpa.free(db_path);
     const running = session_module.last_turn_running(db_path) catch return .store_unreadable;
     if (running) return .turn_running;
@@ -843,7 +915,10 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         backlog.deinit(h.gpa);
     }
     // The socket goes first: the runner reads EOF and ends in order.
-    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn("host: a runner unwatch failed: {t}", .{err});
+    h.loop.unwatch_fd(entry.fd) catch |err| std.log.warn(
+        "host: a runner unwatch failed: {t}",
+        .{err},
+    );
     fd_module.close(entry.fd);
     entry.fd = -1;
     entry.reader.deinit(h.gpa);
@@ -884,7 +959,11 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         if (exited and entry.has_process and entry.child.end == null) {
             // The exit arrives on the loop: the status waits for it, at most EXIT_WAIT_NS.
             entry.pending_why = h.gpa.dupe(u8, why) catch &.{};
-            entry.exit_timer = timer_or_null(h, EXIT_WAIT_NS, host.token(.runner_timer, slot, entry.gen, PART_EXIT_WAIT));
+            entry.exit_timer = timer_or_null(
+                h,
+                EXIT_WAIT_NS,
+                host.token(.runner_timer, slot, entry.gen, PART_EXIT_WAIT),
+            );
             if (entry.pending_why.len == 0 or entry.exit_timer == null) {
                 send_status(h, slot, why, exit_of(h, slot, true));
                 h.gpa.free(entry.pending_why);
@@ -895,7 +974,11 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         }
     }
     if (entry.has_process and entry.child.end == null) {
-        entry.reap_timer = timer_or_null(h, h.config.reap_grace_ns, host.token(.runner_timer, slot, entry.gen, PART_REAP));
+        entry.reap_timer = timer_or_null(
+            h,
+            h.config.reap_grace_ns,
+            host.token(.runner_timer, slot, entry.gen, PART_REAP),
+        );
         if (entry.reap_timer == null) entry.child.kill();
     }
     maybe_free(h, slot);
@@ -940,7 +1023,11 @@ fn exit_of(h: *Host, slot: u32, known_wanted: bool) ExitText {
     }
     const text = if (known)
         // The buffer holds the longest text (EXIT_TEXT_BYTES).
-        std.mem.print(&out.buffer, ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}", .{ code, signal }) catch unreachable
+        std.mem.print(
+            &out.buffer,
+            ",\"x-ymir/exit\":{{\"code\":{d},\"signal\":{d}}}",
+            .{ code, signal },
+        ) catch unreachable
     else
         std.mem.print(&out.buffer, ",\"x-ymir/exit\":{{}}", .{}) catch unreachable;
     out.len = text.len;
@@ -952,7 +1039,13 @@ fn send_status(h: *Host, slot: u32, why: []const u8, exit: ?ExitText) void {
     const exit_text: []const u8 = if (exit) |*value| value.buffer[0..value.len] else "";
     const w = h.begin();
     (struct {
-        fn build(host_ptr: *Host, out: *std.Io.Writer, name: []const u8, text: []const u8, extra: []const u8) std.Io.Writer.Error!void {
+        fn build(
+            host_ptr: *Host,
+            out: *std.Io.Writer,
+            name: []const u8,
+            text: []const u8,
+            extra: []const u8,
+        ) std.Io.Writer.Error!void {
             try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
             try host.quote(out, name);
             try out.writeAll(",\"type\":\"status.updated\",\"at\":");
@@ -969,7 +1062,10 @@ fn send_status(h: *Host, slot: u32, why: []const u8, exit: ?ExitText) void {
 
 fn cancel_timer(h: *Host, timer: *?TimerId) void {
     if (timer.*) |id| {
-        if (h.loop.timer_cancel(id)) |_| {} else |err| std.log.warn("host: a timer cancel failed: {t}", .{err});
+        if (h.loop.timer_cancel(id)) |_| {} else |err| std.log.warn(
+            "host: a timer cancel failed: {t}",
+            .{err},
+        );
         timer.* = null;
     }
 }
@@ -1026,7 +1122,11 @@ pub fn on_timer(h: *Host, slot: u32, gen: u32, part: u4) void {
             if (entry.has_process) entry.child.kill();
             var text_buffer: [96]u8 = undefined;
             var duration_buffer: [DURATION_BYTES]u8 = undefined;
-            const text = std.mem.print(&text_buffer, "the session runner did not start in {s}", .{duration(&duration_buffer, h.config.ready_timeout_ns)}) catch "the session runner did not start";
+            const text = std.mem.print(
+                &text_buffer,
+                "the session runner did not start in {s}",
+                .{duration(&duration_buffer, h.config.ready_timeout_ns)},
+            ) catch "the session runner did not start";
             gone(h, slot, text, false);
         },
         PART_EXIT_WAIT => {
@@ -1056,12 +1156,21 @@ fn duration(buffer: *[DURATION_BYTES]u8, ns: u64) []const u8 {
     const seconds = ns / std.time.ns_per_s;
     if (seconds < 60) return std.mem.print(buffer, "{d}s", .{seconds}) catch unreachable;
     const minutes = seconds / 60;
-    if (minutes < 60) return std.mem.print(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch unreachable;
-    return std.mem.print(buffer, "{d}h{d}m{d}s", .{ minutes / 60, minutes % 60, seconds % 60 }) catch unreachable;
+    if (minutes < 60)
+        return std.mem.print(buffer, "{d}m{d}s", .{ minutes, seconds % 60 }) catch unreachable;
+    return std.mem.print(
+        buffer,
+        "{d}h{d}m{d}s",
+        .{ minutes / 60, minutes % 60, seconds % 60 },
+    ) catch unreachable;
 }
 
 pub fn arm_idle_check(h: *Host) void {
-    const period = std.math.clamp(h.config.idle_exit_ns / 4, host.IDLE_CHECK_MIN_NS, host.IDLE_CHECK_MAX_NS);
+    const period = std.math.clamp(
+        h.config.idle_exit_ns / 4,
+        host.IDLE_CHECK_MIN_NS,
+        host.IDLE_CHECK_MAX_NS,
+    );
     if (h.loop.timer_after(period, host.token(.idle_check, 0, 0, 0))) |_| {} else |err| {
         std.log.warn("host: the idle check was not armed: {t}", .{err});
     }
@@ -1128,7 +1237,14 @@ pub const ProcessStarter = struct {
         if (builtin.os.tag == .windows) return null;
         var argv_buffer: [16][]const u8 = undefined;
         var argc: usize = 0;
-        for ([_][]const u8{ self.exe, "--run", "--root", request.root, "--session", request.session }) |arg| {
+        for ([_][]const u8{
+            self.exe,
+            "--run",
+            "--root",
+            request.root,
+            "--session",
+            request.session,
+        }) |arg| {
             argv_buffer[argc] = arg;
             argc += 1;
         }
@@ -1185,7 +1301,10 @@ pub fn socket_pair() ?[2]Fd {
     };
     // The child's end goes to the child as its stdio; a failure only lets it leak into
     // other children started before this one closes it.
-    fd_module.set_cloexec(pair[1]) catch |err| std.log.warn("host: the child end of a socket pair is not close-on-exec: {t}", .{err});
+    fd_module.set_cloexec(pair[1]) catch |err| std.log.warn(
+        "host: the child end of a socket pair is not close-on-exec: {t}",
+        .{err},
+    );
     fd_module.set_nonblock(pair[0]) catch {
         fd_module.close(pair[0]);
         fd_module.close(pair[1]);
@@ -1205,10 +1324,19 @@ const OpenLogError = error{ NameTooLong, OpenFailed };
 fn open_log(dir: []const u8, session: []const u8) OpenLogError!?Fd {
     if (dir.len == 0) return null;
     var buffer: [std.fs.max_path_bytes:0]u8 = undefined;
-    const path = std.mem.printSentinel(&buffer, "{s}/runner-{s}.log", .{ dir, session }, 0) catch |err| switch (err) {
+    const path = std.mem.printSentinel(
+        &buffer,
+        "{s}/runner-{s}.log",
+        .{ dir, session },
+        0,
+    ) catch |err| switch (err) {
         error.NoSpaceLeft => return error.NameTooLong,
     };
-    const fd = c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    const fd = c.open(
+        path,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true },
+        @as(c.mode_t, 0o600),
+    );
     if (fd < 0) return error.OpenFailed;
     return fd;
 }

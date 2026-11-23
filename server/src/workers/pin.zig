@@ -29,24 +29,42 @@ pub const Error = error{ NameTooLong, PinFailed };
 pub fn build_id(buffer: []u8, configured: []const u8, stat: File.Stat) Error![]const u8 {
     if (configured.len != 0 and !std.mem.eql(u8, configured, DEV_ID)) return configured;
     const mtime: u128 = @intCast(@max(0, stat.mtime.nanoseconds));
-    return std.mem.print(buffer, "{s}-{x}-{x}", .{ DEV_ID, stat.size, mtime }) catch error.NameTooLong;
+    return std.mem.print(
+        buffer,
+        "{s}-{x}-{x}",
+        .{ DEV_ID, stat.size, mtime },
+    ) catch error.NameTooLong;
 }
 
 /// Pins `exe` into `workers_dir` under `id` and returns the pinned path (in `buffer`).
 /// `tag` makes the temporary folder name unique to this caller (a pid or a seed).
-pub fn pin(io: Io, buffer: []u8, workers_dir: []const u8, exe: []const u8, id: []const u8, tag: u64) Error![]const u8 {
+pub fn pin(
+    io: Io,
+    buffer: []u8,
+    workers_dir: []const u8,
+    exe: []const u8,
+    id: []const u8,
+    tag: u64,
+) Error![]const u8 {
     const cwd = Io.Dir.cwd();
     const sep = std.fs.path.sep_str;
     const base = std.fs.path.basename(exe);
-    const final = std.mem.print(buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}" ++ sep ++ "{s}", .{ workers_dir, id, base }) catch return error.NameTooLong;
+    const final = std.mem.print(buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}" ++ sep ++
+        "{s}", .{ workers_dir, id, base }) catch return error.NameTooLong;
     if (cwd.statFile(io, final, .{})) |_| return final else |_| {}
 
     var dir_buffer: [PATH_MAX]u8 = undefined;
-    const dir = std.mem.print(&dir_buffer, "{s}" ++ sep ++ "bin" ++ sep ++ "{s}", .{ workers_dir, id }) catch return error.NameTooLong;
+    const dir = std.mem.print(&dir_buffer, "{s}" ++ sep ++ "bin" ++ sep ++
+        "{s}", .{ workers_dir, id }) catch return error.NameTooLong;
     var tmp_buffer: [PATH_MAX]u8 = undefined;
-    const tmp = std.mem.print(&tmp_buffer, "{s}.tmp-{x}", .{ dir, tag }) catch return error.NameTooLong;
+    const tmp = std.mem.print(
+        &tmp_buffer,
+        "{s}.tmp-{x}",
+        .{ dir, tag },
+    ) catch return error.NameTooLong;
     var file_buffer: [PATH_MAX]u8 = undefined;
-    const tmp_file = std.mem.print(&file_buffer, "{s}" ++ sep ++ "{s}", .{ tmp, base }) catch return error.NameTooLong;
+    const tmp_file = std.mem.print(&file_buffer, "{s}" ++ sep ++
+        "{s}", .{ tmp, base }) catch return error.NameTooLong;
 
     drop_tmp(io, tmp);
     cwd.createDirPath(io, tmp) catch return error.PinFailed;
@@ -103,7 +121,8 @@ fn drop_tmp(io: Io, tmp: []const u8) void {
 /// Returns the count removed.
 pub fn prune(io: Io, workers_dir: []const u8, keep: []const u8) u32 {
     var path_buffer: [PATH_MAX]u8 = undefined;
-    const bin = std.mem.print(&path_buffer, "{s}" ++ std.fs.path.sep_str ++ "bin", .{workers_dir}) catch return 0;
+    const bin = std.mem.print(&path_buffer, "{s}" ++ std.fs.path.sep_str ++
+        "bin", .{workers_dir}) catch return 0;
     var folder = Io.Dir.cwd().openDir(io, bin, .{ .iterate = true }) catch return 0;
     defer folder.close(io);
     // Names first, then removal: a folder does not change under its own iterator.
@@ -130,7 +149,8 @@ pub fn prune(io: Io, workers_dir: []const u8, keep: []const u8) u32 {
 const testing = std.testing;
 
 fn tmp_path(buffer: []u8, tmp: *const testing.TmpDir) []const u8 {
-    return std.mem.print(buffer, ".zig-cache" ++ std.fs.path.sep_str ++ "tmp" ++ std.fs.path.sep_str ++ "{s}", .{&tmp.sub_path}) catch unreachable;
+    return std.mem.print(buffer, ".zig-cache" ++ std.fs.path.sep_str ++ "tmp" ++
+        std.fs.path.sep_str ++ "{s}", .{&tmp.sub_path}) catch unreachable;
 }
 
 test "workers pin: the pin is the host's own binary, made once and reused; prune keeps it" {
@@ -233,21 +253,37 @@ test "workers pin: on another volume the pin is a copy (RAM disk)" {
     // Room for the binary twice, in 512-byte sectors.
     var sectors_buffer: [64]u8 = undefined;
     const sectors = try std.mem.print(&sectors_buffer, "ram://{d}", .{source.size / 256 + 16384});
-    const attach = std.process.run(gpa, io, .{ .argv = &.{ "hdiutil", "attach", "-nomount", sectors } }) catch return error.SkipZigTest;
+    const attach = std.process.run(
+        gpa,
+        io,
+        .{ .argv = &.{ "hdiutil", "attach", "-nomount", sectors } },
+    ) catch return error.SkipZigTest;
     defer gpa.free(attach.stdout);
     defer gpa.free(attach.stderr);
     if (!attach.term.success()) return error.SkipZigTest;
     const device = std.mem.trim(u8, attach.stdout, " \t\r\n");
     defer {
-        const detach = std.process.run(gpa, io, .{ .argv = &.{ "hdiutil", "detach", device, "-force" } }) catch null;
+        const detach = std.process.run(
+            gpa,
+            io,
+            .{ .argv = &.{ "hdiutil", "detach", device, "-force" } },
+        ) catch null;
         if (detach) |d| {
             gpa.free(d.stdout);
             gpa.free(d.stderr);
         }
     }
     var name_buffer: [64]u8 = undefined;
-    const name = try std.mem.print(&name_buffer, "ymirpin{x}", .{source.mtime.nanoseconds & 0xffffff});
-    const erase = try std.process.run(gpa, io, .{ .argv = &.{ "diskutil", "erasevolume", "HFS+", name, device } });
+    const name = try std.mem.print(
+        &name_buffer,
+        "ymirpin{x}",
+        .{source.mtime.nanoseconds & 0xffffff},
+    );
+    const erase = try std.process.run(
+        gpa,
+        io,
+        .{ .argv = &.{ "diskutil", "erasevolume", "HFS+", name, device } },
+    );
     defer gpa.free(erase.stdout);
     defer gpa.free(erase.stderr);
     try testing.expect(erase.term.success());

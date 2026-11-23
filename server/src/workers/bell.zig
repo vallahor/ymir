@@ -77,7 +77,10 @@ pub fn await_row(
     var round: u64 = 0;
     while (round < rounds_max) : (round += 1) {
         if (try found(context)) |value| return value;
-        const spent: i64 = @intCast(@divFloor(start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms));
+        const spent: i64 = @intCast(@divFloor(
+            start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds,
+            std.time.ns_per_ms,
+        ));
         const left = timeout_ms - spent;
         if (left <= 0) return null;
         _ = bell.wait(io, @min(left, SLICE_MS));

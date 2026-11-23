@@ -144,7 +144,13 @@ test "oracle: one oracle at a time; it ends when main is idle or every routed ca
     const cycle = apply(.{}, .ask, clock.wall_ms());
     fake.advance_ns(10 * ORACLE_AGAIN_MS * std.time.ns_per_ms);
     // An open oracle: no second ask, however long new calls wait.
-    const open: Input = .{ .busy = true, .waiting = 3, .oldest_at_ms = T0, .oracle_open = true, .routed_open = 1 };
+    const open: Input = .{
+        .busy = true,
+        .waiting = 3,
+        .oldest_at_ms = T0,
+        .oracle_open = true,
+        .routed_open = 1,
+    };
     try testing.expectEqual(Decision.none, check(cycle, open, clock.wall_ms()));
     var answered = open;
     answered.waiting = 0;

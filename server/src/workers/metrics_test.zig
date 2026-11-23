@@ -28,7 +28,10 @@ const Samples = struct {
     fn p(samples: *Samples, percent: usize) f64 {
         const sorted = samples.values[0..samples.count];
         std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
-        return @as(f64, @floatFromInt(sorted[@min(sorted.len - 1, sorted.len * percent / 100)])) / 1000.0;
+        return @as(
+            f64,
+            @floatFromInt(sorted[@min(sorted.len - 1, sorted.len * percent / 100)]),
+        ) / 1000.0;
     }
 };
 
@@ -44,10 +47,17 @@ const NoRunners = struct {
 
 var context: u8 = 0;
 
-fn scheduler_of(db: db_module.Db, clock: clock_module.Clock, config: actor_module.Config) Scheduler {
+fn scheduler_of(
+    db: db_module.Db,
+    clock: clock_module.Clock,
+    config: actor_module.Config,
+) Scheduler {
     return .init(testing.allocator, db, clock, .{
         .config = config,
-        .runners = .{ .context = &context, .vtable = &.{ .spawn = NoRunners.spawn, .kill = NoRunners.kill } },
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
         .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
     });
 }
@@ -63,13 +73,20 @@ test "workers metrics: mail send and take round trip" {
     var samples: Samples = .{};
     for (0..Samples.ROUNDS) |_| {
         const start = now();
-        _ = try db_module.mail_send(t.db, .{ .sender = "yw_a", .recipient = "yw_b", .text = "a finding" }, 1);
+        _ = try db_module.mail_send(
+            t.db,
+            .{ .sender = "yw_a", .recipient = "yw_b", .text = "a finding" },
+            1,
+        );
         const mails = try db_module.mail_take(t.db, testing.allocator, "yw_b", 8);
         samples.add(start);
         try testing.expectEqual(@as(usize, 1), mails.len);
         db_module.Mail.free_all(testing.allocator, mails);
     }
-    try metric.line("[metric] mail round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{ samples.p(50), samples.p(99), samples.p(100) });
+    try metric.line(
+        "[metric] mail round trip p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us",
+        .{ samples.p(50), samples.p(99), samples.p(100) },
+    );
 }
 
 test "workers metrics: an oracle's take of calls only, with plain mail beside them" {
@@ -78,17 +95,28 @@ test "workers metrics: an oracle's take of calls only, with plain mail beside th
     const main = "sup:s1";
     try testing.expectEqual(@as(?u32, 0), try db_module.oracle_set(t.db, main, "o_1", ""));
     // Plain mail for main stays unread: the filter skips it on every take.
-    for (0..100) |_| _ = try db_module.mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "a note" }, 1);
+    for (0..100) |_| _ = try db_module.mail_send(
+        t.db,
+        .{ .sender = "yw_a", .recipient = main, .text = "a note" },
+        1,
+    );
     var samples: Samples = .{};
     for (0..Samples.ROUNDS) |_| {
-        _ = try db_module.mail_send(t.db, .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true }, 1);
+        _ = try db_module.mail_send(
+            t.db,
+            .{ .sender = "yw_a", .recipient = main, .text = "which db?", .call = true },
+            1,
+        );
         const start = now();
         const mails = try db_module.oracle_take(t.db, testing.allocator, main, "o_1", 8);
         samples.add(start);
         try testing.expectEqual(@as(usize, 1), mails.len);
         db_module.Mail.free_all(testing.allocator, mails);
     }
-    try metric.line("[metric] oracle mail take p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us", .{ samples.p(50), samples.p(99), samples.p(100) });
+    try metric.line(
+        "[metric] oracle mail take p50 {d:.3} us, p99 {d:.3} us, max {d:.3} us",
+        .{ samples.p(50), samples.p(99), samples.p(100) },
+    );
 }
 
 test "workers metrics: review pair at 100 slots, actor and store parts" {
@@ -133,14 +161,23 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
         try actor.receive(.{ .admit = try owned(reviewer, "sup:s1") }, 1, &effects);
         const ar: u32 = @intCast(actor.entries.items.len - 1);
         effects = .{};
-        try actor.receive(.{ .turn_ended = .{ .run = aw, .end = .{ .done = "built" } } }, 1, &effects);
+        try actor.receive(
+            .{ .turn_ended = .{ .run = aw, .end = .{ .done = "built" } } },
+            1,
+            &effects,
+        );
         effects = .{};
-        try actor.receive(.{ .turn_ended = .{ .run = ar, .end = .{ .done = "approve" } } }, 1, &effects);
+        try actor.receive(
+            .{ .turn_ended = .{ .run = ar, .end = .{ .done = "approve" } } },
+            1,
+            &effects,
+        );
         pure.add(start);
     }
     const total = whole.p(50);
     const in_actor = pure.p(50);
-    try metric.line("[metric] review pair at {d} slots p50 {d:.3} us: actor {d:.3} us, store and notices {d:.3} us", .{ SLOTS, total, in_actor, total - in_actor });
+    try metric.line("[metric] review pair at {d} slots p50 {d:.3} us: actor {d:.3} us, store " ++
+        "and notices {d:.3} us", .{ SLOTS, total, in_actor, total - in_actor });
 }
 
 test "workers metrics: terminal history does not slow a start" {
@@ -155,12 +192,21 @@ test "workers metrics: terminal history does not slow a start" {
             try t.db.begin_immediate();
             var id_buffer: [32]u8 = undefined;
             for (0..HISTORY) |i| {
-                var run: Run = .{ .id = try std.mem.print(&id_buffer, "yw_old{d}", .{i}), .parent = "sup:s0", .state = .done, .ended_ms = 5 };
+                var run: Run = .{
+                    .id = try std.mem.print(&id_buffer, "yw_old{d}", .{i}),
+                    .parent = "sup:s0",
+                    .state = .done,
+                    .ended_ms = 5,
+                };
                 try db_module.run_put(t.db, testing.allocator, &run, "s0", null);
             }
             try t.db.commit();
         }
-        var s = scheduler_of(t.db, fake_clock.clock(), .{ .slots_max = 1024, .session_slots_max = 1024 });
+        var s = scheduler_of(
+            t.db,
+            fake_clock.clock(),
+            .{ .slots_max = 1024, .session_slots_max = 1024 },
+        );
         defer s.deinit();
         // A restart loads live runs only.
         _ = try s.recover();
@@ -172,7 +218,10 @@ test "workers metrics: terminal history does not slow a start" {
             samples.add(start);
         }
     }
-    try metric.line("[metric] start p50 with no history {d:.3} us, with {d} terminal runs {d:.3} us", .{ empty.p(50), HISTORY, full.p(50) });
+    try metric.line(
+        "[metric] start p50 with no history {d:.3} us, with {d} terminal runs {d:.3} us",
+        .{ empty.p(50), HISTORY, full.p(50) },
+    );
     // Off the request path: the start does not grow with the history.
     try testing.expect(full.p(50) < empty.p(50) * 4 + 200);
 }

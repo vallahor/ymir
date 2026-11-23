@@ -93,7 +93,8 @@ const StubStarter = struct {
         if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
         host.fd_module.set_nonblock(pair[0]) catch return null;
         host.fd_module.set_cloexec(pair[0]) catch return null;
-        const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":\"s_1\",\"last_seq\":0}}\n";
+        const ready = "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":" ++
+            "{\"session\":\"s_1\",\"last_seq\":0}}\n";
         _ = c.write(pair[1], ready, ready.len);
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
@@ -137,7 +138,11 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yh_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yh_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -188,46 +193,71 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     defer host.fd_module.close(client.fd);
 
     // Before initialize: not_initialized.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32002,\"message\":\"send initialize and initialized first\",\"data\":{\"kind\":\"not_initialized\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32002,\"message\":\"send initialize " ++
+            "and initialized first\",\"data\":{\"kind\":\"not_initialized\"}}}",
         try client.next(),
     );
 
     // initialize: the wire id of the schema and the build id.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
     const init_reply = try client.next();
     const wire = host.wire_id();
     var wire_buffer: [32]u8 = undefined;
-    try testing.expect(std.mem.find(u8, init_reply, try std.mem.print(&wire_buffer, "\"wire\":\"{s}\"", .{&wire})) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        init_reply,
+        try std.mem.print(&wire_buffer, "\"wire\":\"{s}\"", .{&wire}),
+    ) != null);
     try testing.expect(std.mem.find(u8, init_reply, "\"build\":\"test\"") != null);
-    try testing.expect(std.mem.startsWith(u8, init_reply, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocol_version\":1,"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        init_reply,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocol_version\":1,",
+    ));
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
 
     // A method the API does not name.
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope/never\"}\n");
     try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"nope/never\",\"data\":{\"kind\":\"method_not_found\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"nope/never\",\"d" ++
+            "ata\":{\"kind\":\"method_not_found\"}}}",
         try client.next(),
     );
 
     // Subscribe reads session.db and starts no runner.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/subscribe\",\"params\":" ++
+        "{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
     const subscribed = try client.expect("\"id\":4,");
     try testing.expect(std.mem.find(u8, subscribed, "\"result\"") != null);
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 
     // Golden case: the snapshot's project id is the id in project.json.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"snapshot\":\"full\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"session/subscribe\",\"params\":" ++
+        "{\"session\":\"s_1\",\"snapshot\":\"full\"}}\n");
     const snapshot_line = try client.expect("\"id\":41,");
     {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const file_path = try paths.join(arena, .native, &.{ root, ".ymir", "local", project.FILE });
+        const file_path = try paths.join(
+            arena,
+            .native,
+            &.{ root, ".ymir", "local", project.FILE },
+        );
         const file_text = try std.Io.Dir.cwd().readFileAlloc(io, file_path, arena, .limited(4096));
-        const file = try codec.decode(struct { id: []const u8, version: i64 }, arena, file_text, null);
-        const Reply = struct { result: struct { snapshot: struct { session: struct { project: []const u8 } } } };
+        const file = try codec.decode(
+            struct { id: []const u8, version: i64 },
+            arena,
+            file_text,
+            null,
+        );
+        const Reply = struct { result: struct {
+            snapshot: struct { session: struct { project: []const u8 } },
+        } };
         const reply = try codec.decode(Reply, arena, snapshot_line, null);
         try testing.expect(file.id.len > 0);
         try testing.expectEqualStrings(file.id, reply.result.snapshot.session.project);
@@ -235,7 +265,8 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     try testing.expectEqual(@as(u32, 0), stub.starts.load(.acquire));
 
     // A runner method: the runner starts and gets the request under a host id.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     for (0..500) |_| {
         if (stub.runner_fd.load(.acquire) >= 0) break;
         sleep_ms(10);
@@ -246,9 +277,14 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
     const forwarded = try runner.expect("\"method\":\"session/read\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
-    while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and
+        forwarded[id_end] <= '9') id_end += 1;
     var reply_buffer: [128]u8 = undefined;
-    try runner.send(try std.mem.print(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":1}}}}\n", .{forwarded[id_start..id_end]}));
+    try runner.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":1}}}}\n",
+        .{forwarded[id_start..id_end]},
+    ));
     const answered = try client.expect("\"id\":5,");
     try testing.expect(std.mem.find(u8, answered, "\"result\":{\"ok\":1}") != null);
 
@@ -265,7 +301,10 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
         var db = try store.open(.project, db_path_z, .read_write, &refusal);
         defer db.close();
         var ports_buffer: [4]u16 = undefined;
-        try testing.expectEqual(@as(usize, 1), (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len);
+        try testing.expectEqual(
+            @as(usize, 1),
+            (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len,
+        );
         // The app takes a running scheduler from the bell row named "scheduler" with a live pid.
         var statement = try db.prepare("SELECT pid FROM bell WHERE who = 'scheduler'");
         defer statement.finalize();
@@ -275,37 +314,53 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
 
     // An ask: the subscriber gets it under "h1"; the first answer reaches the runner with the
     // host's author; a second answer gets conflict.
-    try runner.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/approval\",\"params\":{\"session\":\"s_1\",\"request\":\"rq\"}}\n");
+    try runner.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"request/approval\",\"params\":" ++
+        "{\"session\":\"s_1\",\"request\":\"rq\"}}\n");
     try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"method\":\"request/approval\",\"params\":{\"session\":\"s_1\",\"request\":\"rq\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"method\":\"request/approval\",\"params\":" ++
+            "{\"session\":\"s_1\",\"request\":\"rq\"}}",
         try client.expect("request/approval"),
     );
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"result\":{\"decision\":\"allow\"}}\n");
     const to_runner = try runner.expect("\"id\":7,");
-    try testing.expect(std.mem.startsWith(u8, to_runner, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"allow\",\"author\":"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        to_runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"decision\":\"allow\",\"author\":",
+    ));
     try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"h1\",\"result\":{\"decision\":\"deny\"}}\n");
     const late = try client.expect("\"id\":\"h1\"");
     try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
 
     // An event line reaches the subscriber byte for byte.
-    const event = host.EVENT_PREFIX ++ "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
+    const event = host.EVENT_PREFIX ++
+        "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
     try runner.send(event ++ "\n");
     try testing.expectEqualStrings(event, try client.expect("\"type\":\"note\""));
 
     // A view client: forbidden names the least level of the method in data.need.
     var viewer: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(viewer.fd);
-    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1,\"level\":\"view\"}}\n");
-    try testing.expect(std.mem.find(u8, try viewer.expect("\"id\":1,"), "\"level\":\"view\"") != null);
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1,\"level\":\"view\"}}\n");
+    try testing.expect(std.mem.find(
+        u8,
+        try viewer.expect("\"id\":1,"),
+        "\"level\":\"view\"",
+    ) != null);
     try viewer.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/close\",\"params\":{\"session\":\"s_1\"}}\n");
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/close\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32003,\"message\":\"this client may only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"drive\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32003,\"message\":\"this client may " ++
+            "only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"drive\"}}}",
         try viewer.expect("\"id\":2,"),
     );
-    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/write\",\"params\":{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"k\",\"value\":1}}\n");
+    try viewer.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"k\",\"value\":1}}\n");
     try testing.expectEqualStrings(
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32003,\"message\":\"this client may only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"admin\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32003,\"message\":\"this client may " ++
+            "only read the session\",\"data\":{\"kind\":\"forbidden\",\"need\":\"admin\"}}}",
         try viewer.expect("\"id\":3,"),
     );
 
@@ -316,8 +371,18 @@ test "host: handshake, forwarding, an ask and raw fan-out through the socket" {
 }
 
 /// Sends a request line and returns the reply with id `id`.
-fn send_request(client: *LineIn, buffer: []u8, id: u32, method: []const u8, params: []const u8) ![]const u8 {
-    try client.send(try std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ id, method, params }));
+fn send_request(
+    client: *LineIn,
+    buffer: []u8,
+    id: u32,
+    method: []const u8,
+    params: []const u8,
+) ![]const u8 {
+    try client.send(try std.mem.print(
+        buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n",
+        .{ id, method, params },
+    ));
     var needle: [32]u8 = undefined;
     return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
 }
@@ -337,7 +402,11 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yp_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yp_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -385,8 +454,17 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     defer gpa.free(all_params);
 
     // No project.db yet: an empty list. An unknown project: not_found.
-    try testing.expectEqualStrings("{}", try result_of(try send_request(&client, &line, 2, "project/sessions", all_params)));
-    const unknown = try send_request(&client, &line, 3, "project/sessions", "{\"project\":\"nope\"}");
+    try testing.expectEqualStrings(
+        "{}",
+        try result_of(try send_request(&client, &line, 2, "project/sessions", all_params)),
+    );
+    const unknown = try send_request(
+        &client,
+        &line,
+        3,
+        "project/sessions",
+        "{\"project\":\"nope\"}",
+    );
     try testing.expect(std.mem.find(u8, unknown, "\"kind\":\"not_found\"") != null);
 
     // session/create writes the row; the runner is live and no turn runs: idle.
@@ -404,25 +482,56 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     try testing.expect(runner.fd >= 0);
     defer host.fd_module.close(runner.fd);
     {
-        const listed = try result_of(try send_request(&client, &line, 5, "project/sessions", all_params));
-        const prefix = try std.mem.print(&params, "{{\"sessions\":[{{\"id\":\"{s}\",\"title\":\"\",\"last_active\":\"", .{session});
+        const listed = try result_of(try send_request(
+            &client,
+            &line,
+            5,
+            "project/sessions",
+            all_params,
+        ));
+        const prefix = try std.mem.print(
+            &params,
+            "{{\"sessions\":[{{\"id\":\"{s}\",\"title\":\"\",\"last_active\":\"",
+            .{session},
+        );
         try testing.expect(std.mem.startsWith(u8, listed, prefix));
         try testing.expect(std.mem.endsWith(u8, listed, "Z\",\"status\":\"idle\"}]}"));
     }
 
     // A turn starts: the list says running until it completes; a title event names it.
     var event: [512]u8 = undefined;
-    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":\"turn.started\",\"data\":{{}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try runner.send(try std.mem.print(
+        &event,
+        "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":\"turn.started\",\"data\":{{}}}}}}\n",
+        .{ host.EVENT_PREFIX, session },
+    ));
     try expect_listed(&client, &line, 10, all_params, "\"status\":\"running\"");
-    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":2,\"session\":\"{s}\",\"type\":\"session.updated\",\"data\":{{\"title\":\"hello\"}}}}}}\n", .{ host.EVENT_PREFIX, session }));
-    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":3,\"session\":\"{s}\",\"type\":\"turn.completed\",\"data\":{{}}}}}}\n", .{ host.EVENT_PREFIX, session }));
-    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":4,\"session\":\"{s}\",\"type\":\"item.completed\",\"data\":{{}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try runner.send(try std.mem.print(&event, "{s}{{\"seq\":2,\"session\":\"{s}\",\"type\":\"ses" ++
+        "sion.updated\",\"data\":{{\"title\":\"hello\"}}}}}}\n", .{ host.EVENT_PREFIX, session }));
+    try runner.send(try std.mem.print(
+        &event,
+        "{s}{{\"seq\":3,\"session\":\"{s}\",\"type\":\"turn.completed\",\"data\":{{}}}}}}\n",
+        .{ host.EVENT_PREFIX, session },
+    ));
+    try runner.send(try std.mem.print(
+        &event,
+        "{s}{{\"seq\":4,\"session\":\"{s}\",\"type\":\"item.completed\",\"data\":{{}}}}}}\n",
+        .{ host.EVENT_PREFIX, session },
+    ));
     try expect_listed(&client, &line, 100, all_params, "\"title\":\"hello\"");
     try expect_listed(&client, &line, 200, all_params, "\"status\":\"idle\"");
 
     // The runner's end writes its last seq; the end is no activity.
-    const closing = try std.mem.print(&params, "{{\"session\":\"{s}\",\"force\":true}}", .{session});
-    try testing.expect(std.mem.find(u8, try send_request(&client, &line, 300, "session/close", closing), "\"closed\":true") != null);
+    const closing = try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"force\":true}}",
+        .{session},
+    );
+    try testing.expect(std.mem.find(
+        u8,
+        try send_request(&client, &line, 300, "session/close", closing),
+        "\"closed\":true",
+    ) != null);
     const store = @import("../store/store.zig");
     const db_path = try paths.project_file(gpa, .native, root, .project_db);
     defer gpa.free(db_path);
@@ -432,7 +541,8 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     var db = try store.open(.project, db_path_z, .read_write, &refusal);
     defer db.close();
     {
-        var statement = try db.prepare("SELECT kind, title, parent, backend, created, last_seq, last_active FROM session WHERE id = ?1");
+        var statement = try db.prepare("SELECT kind, title, parent, backend, created, last_seq, " ++
+            "last_active FROM session WHERE id = ?1");
         defer statement.finalize();
         try statement.bind_text(1, session);
         try testing.expect(try statement.step());
@@ -451,25 +561,56 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         \\ ('s_x1', 'user', '', '', 1000, 1000), ('s_x2', 'user', 't2', 's_x1', 2000, 2000),
         \\ ('b_x3', 'user', '', 's_x1', 3000, 3000), ('r_x4', 'run', '', '', 4000, 4000)
     );
-    const first = try send_request(&client, &line, 400, "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",\"limit\":1}}", .{&resolved.id}));
+    const first = try send_request(&client, &line, 400, "project/sessions", try std.mem.print(
+        &params,
+        "{{\"project\":\"{s}\",\"limit\":1}}",
+        .{&resolved.id},
+    ));
     const next_key = "\"next\":\"";
-    const next_start = (std.mem.find(u8, first, next_key) orelse return error.NoNext) + next_key.len;
+    const next_start = (std.mem.find(
+        u8,
+        first,
+        next_key,
+    ) orelse return error.NoNext) + next_key.len;
     const next_end = std.mem.findScalarPos(u8, first, next_start, '"') orelse return error.NoNext;
     var next_buffer: [64]u8 = undefined;
     const next = try std.mem.print(&next_buffer, "{s}", .{first[next_start..next_end]});
     try testing.expect(std.mem.endsWith(u8, next, session));
     try testing.expectEqualStrings(
-        "{\"sessions\":[{\"id\":\"s_x2\",\"title\":\"t2\",\"parent\":{\"session\":\"s_x1\",\"item\":\"\"},\"last_active\":\"1970-01-01T00:00:02.000Z\",\"status\":\"idle\"}],\"next\":\"2000:s_x2\"}",
-        try result_of(try send_request(&client, &line, 401, "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",\"limit\":1,\"before\":\"{s}\"}}", .{ &resolved.id, next }))),
+        "{\"sessions\":[{\"id\":\"s_x2\",\"title\":\"t2\",\"parent\":" ++
+            "{\"session\":\"s_x1\",\"item\":\"\"},\"last_active\":\"1970-01-01T00:00:02.000Z\"," ++
+            "\"status\":\"idle\"}],\"next\":\"2000:s_x2\"}",
+        try result_of(try send_request(&client, &line, 401, "project/sessions", try std.mem.print(
+            &params,
+            "{{\"project\":\"{s}\",\"limit\":1,\"before\":\"{s}\"}}",
+            .{ &resolved.id, next },
+        ))),
     );
     try testing.expectEqualStrings(
-        "{\"sessions\":[{\"id\":\"s_x1\",\"title\":\"\",\"last_active\":\"1970-01-01T00:00:01.000Z\",\"status\":\"idle\"}]}",
-        try result_of(try send_request(&client, &line, 402, "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",\"before\":\"2000:s_x2\",\"limit\":500}}", .{&resolved.id}))),
+        "{\"sessions\":[" ++
+            "{\"id\":\"s_x1\",\"title\":\"\",\"last_active\":\"1970-01-01T00:00:01.000Z\",\"stat" ++
+            "us\":\"idle\"}]}",
+        try result_of(try send_request(&client, &line, 402, "project/sessions", try std.mem.print(
+            &params,
+            "{{\"project\":\"{s}\",\"before\":\"2000:s_x2\",\"limit\":500}}",
+            .{&resolved.id},
+        ))),
     );
 
     // A limit under 1 and a cursor that `next` never gives: invalid_params.
-    for ([_][]const u8{ "\"limit\":0", "\"limit\":\"2\"", "\"before\":\"s_x2\"", "\"before\":\"2000:s/x2\"" }, 0..) |bad, n| {
-        const reply = try send_request(&client, &line, @intCast(500 + n), "project/sessions", try std.mem.print(&params, "{{\"project\":\"{s}\",{s}}}", .{ &resolved.id, bad }));
+    for ([_][]const u8{
+        "\"limit\":0",
+        "\"limit\":\"2\"",
+        "\"before\":\"s_x2\"",
+        "\"before\":\"2000:s/x2\"",
+    }, 0..) |bad, n| {
+        const reply = try send_request(
+            &client,
+            &line,
+            @intCast(500 + n),
+            "project/sessions",
+            try std.mem.print(&params, "{{\"project\":\"{s}\",{s}}}", .{ &resolved.id, bad }),
+        );
         try testing.expect(std.mem.find(u8, reply, "\"kind\":\"invalid_params\"") != null);
     }
 
@@ -480,9 +621,21 @@ test "host: project/sessions lists the rows of session/create and the runner's a
 }
 
 /// Lists until the reply has `needle`: the runner's events reach the host on their own.
-fn expect_listed(client: *LineIn, line: []u8, first_id: u32, params: []const u8, needle: []const u8) !void {
+fn expect_listed(
+    client: *LineIn,
+    line: []u8,
+    first_id: u32,
+    params: []const u8,
+    needle: []const u8,
+) !void {
     for (0..100) |round| {
-        const reply = try send_request(client, line, first_id + @as(u32, @intCast(round)), "project/sessions", params);
+        const reply = try send_request(
+            client,
+            line,
+            first_id + @as(u32, @intCast(round)),
+            "project/sessions",
+            params,
+        );
         if (std.mem.find(u8, reply, needle) != null) return;
         sleep_ms(20);
     }
@@ -493,7 +646,11 @@ fn expect_listed(client: *LineIn, line: []u8, first_id: u32, params: []const u8,
 fn expect_title_update(runner: *LineIn, session: []const u8, title: []const u8) !void {
     const update = try runner.expect("\"method\":\"session/update\"");
     var buffer: [128]u8 = undefined;
-    try testing.expect(std.mem.find(u8, update, try std.mem.print(&buffer, "\"session\":\"{s}\",\"title\":\"{s}\",", .{ session, title })) != null);
+    try testing.expect(std.mem.find(u8, update, try std.mem.print(
+        &buffer,
+        "\"session\":\"{s}\",\"title\":\"{s}\",",
+        .{ session, title },
+    )) != null);
     try testing.expect(std.mem.find(u8, update, "\"level\":\"admin\"") != null);
 }
 
@@ -505,7 +662,11 @@ test "host: session/create and session/fork apply their title: the index row lis
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yt_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yt_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -548,23 +709,37 @@ test "host: session/create and session/fork apply their title: the index row lis
     var params: [512]u8 = undefined;
     _ = try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    const all_params = try gpa.dupe(u8, try std.mem.print(&params, "{{\"project\":\"{s}\"}}", .{&resolved.id}));
+    const all_params = try gpa.dupe(
+        u8,
+        try std.mem.print(&params, "{{\"project\":\"{s}\"}}", .{&resolved.id}),
+    );
     defer gpa.free(all_params);
     const id_key = "\"session\":\"";
 
     // Create with a title: the wire result is the id alone; the row has the title and the
     // runner gets it as a session/update, which writes session.db's meta.
-    const created = try send_request(&client, &line, 2, "session/create", try std.mem.print(&params, "{{\"project\":\"{s}\",\"title\":\"plan A\"}}", .{&resolved.id}));
+    const created = try send_request(&client, &line, 2, "session/create", try std.mem.print(
+        &params,
+        "{{\"project\":\"{s}\",\"title\":\"plan A\"}}",
+        .{&resolved.id},
+    ));
     const id_start = (std.mem.find(u8, created, id_key) orelse return error.NoSession) + id_key.len;
     var session_buffer: [18]u8 = undefined;
     @memcpy(&session_buffer, created[id_start..][0..18]);
     const session: []const u8 = &session_buffer;
-    try testing.expectEqualStrings(try std.mem.print(&params, "{{\"session\":\"{s}\"}}", .{session}), try result_of(created));
+    try testing.expectEqualStrings(
+        try std.mem.print(&params, "{{\"session\":\"{s}\"}}", .{session}),
+        try result_of(created),
+    );
     try testing.expect(starts_reach(&stub, 1));
     var runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     defer host.fd_module.close(runner.fd);
     try expect_title_update(&runner, session, "plan A");
-    try expect_listed(&client, &line, 10, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan A\",", .{session}));
+    try expect_listed(&client, &line, 10, all_params, try std.mem.print(
+        &params,
+        "{{\"id\":\"{s}\",\"title\":\"plan A\",",
+        .{session},
+    ));
 
     // Fork with a title: the fork's row and runner get it, not the parent's title. The
     // parent's session.db is the one its runner would make.
@@ -574,8 +749,16 @@ test "host: session/create and session/fork apply their title: the index row lis
         var writer = try session_module.Writer.open(gpa, io, path, session, 1);
         writer.close();
     }
-    const forked = try send_request(&client, &line, 200, "session/fork", try std.mem.print(&params, "{{\"session\":\"{s}\",\"title\":\"plan B\"}}", .{session}));
-    const fork_start = (std.mem.find(u8, forked, id_key) orelse return error.NoSession) + id_key.len;
+    const forked = try send_request(&client, &line, 200, "session/fork", try std.mem.print(
+        &params,
+        "{{\"session\":\"{s}\",\"title\":\"plan B\"}}",
+        .{session},
+    ));
+    const fork_start = (std.mem.find(
+        u8,
+        forked,
+        id_key,
+    ) orelse return error.NoSession) + id_key.len;
     var fork_buffer: [18]u8 = undefined;
     @memcpy(&fork_buffer, forked[fork_start..][0..18]);
     const fork: []const u8 = &fork_buffer;
@@ -584,36 +767,68 @@ test "host: session/create and session/fork apply their title: the index row lis
     var fork_open = true;
     defer if (fork_open) host.fd_module.close(fork_runner.fd);
     try expect_title_update(&fork_runner, fork, "plan B");
-    try expect_listed(&client, &line, 210, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan B\",", .{fork}));
+    try expect_listed(&client, &line, 210, all_params, try std.mem.print(
+        &params,
+        "{{\"id\":\"{s}\",\"title\":\"plan B\",",
+        .{fork},
+    ));
     // The runner applies the title and ends: the row keeps it.
     var event: [256]u8 = undefined;
-    try fork_runner.send(try std.mem.print(&event, "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":\"session.updated\",\"data\":{{\"title\":\"plan B\"}}}}}}\n", .{ host.EVENT_PREFIX, fork }));
+    try fork_runner.send(try std.mem.print(&event, "{s}{{\"seq\":1,\"session\":\"{s}\",\"type\":" ++
+        "\"session.updated\",\"data\":{{\"title\":\"plan B\"}}}}}}\n", .{
+        host.EVENT_PREFIX,
+        fork,
+    }));
     host.fd_module.close(fork_runner.fd);
     fork_open = false;
 
     // Create without a title: an empty title, as before.
     const plain = try send_request(&client, &line, 400, "session/create", all_params);
-    const plain_start = (std.mem.find(u8, plain, id_key) orelse return error.NoSession) + id_key.len;
+    const plain_start = (std.mem.find(
+        u8,
+        plain,
+        id_key,
+    ) orelse return error.NoSession) + id_key.len;
     var plain_buffer: [18]u8 = undefined;
     @memcpy(&plain_buffer, plain[plain_start..][0..18]);
     try testing.expect(starts_reach(&stub, 3));
     const plain_fd = stub.runner_fd.load(.acquire);
     defer host.fd_module.close(plain_fd);
-    try expect_listed(&client, &line, 410, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"\",", .{&plain_buffer}));
+    try expect_listed(&client, &line, 410, all_params, try std.mem.print(
+        &params,
+        "{{\"id\":\"{s}\",\"title\":\"\",",
+        .{&plain_buffer},
+    ));
 
     // A runner that ends before it applies the title: the row takes session.db's title again
     // (none: this runner made no session.db).
-    const lost = try send_request(&client, &line, 600, "session/create", try std.mem.print(&params, "{{\"project\":\"{s}\",\"title\":\"plan C\"}}", .{&resolved.id}));
+    const lost = try send_request(&client, &line, 600, "session/create", try std.mem.print(
+        &params,
+        "{{\"project\":\"{s}\",\"title\":\"plan C\"}}",
+        .{&resolved.id},
+    ));
     const lost_start = (std.mem.find(u8, lost, id_key) orelse return error.NoSession) + id_key.len;
     var lost_buffer: [18]u8 = undefined;
     @memcpy(&lost_buffer, lost[lost_start..][0..18]);
     try testing.expect(starts_reach(&stub, 4));
     var lost_runner: LineIn = .{ .fd = stub.runner_fd.load(.acquire) };
     try expect_title_update(&lost_runner, &lost_buffer, "plan C");
-    try expect_listed(&client, &line, 610, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan C\",", .{&lost_buffer}));
+    try expect_listed(&client, &line, 610, all_params, try std.mem.print(
+        &params,
+        "{{\"id\":\"{s}\",\"title\":\"plan C\",",
+        .{&lost_buffer},
+    ));
     host.fd_module.close(lost_runner.fd);
-    try expect_listed(&client, &line, 710, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"\",", .{&lost_buffer}));
-    try expect_listed(&client, &line, 810, all_params, try std.mem.print(&params, "{{\"id\":\"{s}\",\"title\":\"plan B\",", .{fork}));
+    try expect_listed(&client, &line, 710, all_params, try std.mem.print(
+        &params,
+        "{{\"id\":\"{s}\",\"title\":\"\",",
+        .{&lost_buffer},
+    ));
+    try expect_listed(&client, &line, 810, all_params, try std.mem.print(
+        &params,
+        "{{\"id\":\"{s}\",\"title\":\"plan B\",",
+        .{fork},
+    ));
 
     host.request_stop();
     thread.join();
@@ -629,16 +844,27 @@ test "host: a socket path over the limit fails before listen with the path and i
     io.random(&random);
     var dir_buffer: [256]u8 = undefined;
     const filler: [unix_socket.PATH_MAX]u8 = @splat('d');
-    const listen_dir = try std.mem.print(&dir_buffer, "/tmp/yl_{x:0>8}/{s}", .{ std.mem.readInt(u32, &random, .little), &filler });
+    const listen_dir = try std.mem.print(
+        &dir_buffer,
+        "/tmp/yl_{x:0>8}/{s}",
+        .{ std.mem.readInt(u32, &random, .little), &filler },
+    );
     const socket_path = try paths.join(gpa, .native, &.{ listen_dir, host.SOCKET_FILE });
     defer gpa.free(socket_path);
 
     var message_buffer: [std.fs.max_path_bytes + 128]u8 = undefined;
-    const path_error = if (unix_socket.check_path(socket_path)) |_| return error.NoMessage else |err| err;
+    const path_error = if (unix_socket.check_path(socket_path)) |_|
+        return error.NoMessage
+    else |err|
+        err;
     const message = host.socket_path_text(&message_buffer, socket_path, path_error);
     var length_buffer: [32]u8 = undefined;
     try testing.expect(std.mem.find(u8, message, socket_path) != null);
-    try testing.expect(std.mem.find(u8, message, try std.mem.print(&length_buffer, "{d} bytes", .{socket_path.len})) != null);
+    try testing.expect(std.mem.find(u8, message, try std.mem.print(
+        &length_buffer,
+        "{d} bytes",
+        .{socket_path.len},
+    )) != null);
     try unix_socket.check_path("/tmp/y/server.sock");
 
     // The host stops before it makes the socket folder: no other path is tried. The failure
@@ -657,7 +883,10 @@ test "host: a socket path over the limit fails before listen with the path and i
     });
     try testing.expectEqual(@as(u8, 1), code);
     var line_buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    try testing.expectEqualStrings(try std.mem.print(&line_buffer, "ymir-server: {s}\n", .{message}), errors.buffered());
+    try testing.expectEqualStrings(
+        try std.mem.print(&line_buffer, "ymir-server: {s}\n", .{message}),
+        errors.buffered(),
+    );
     const base = listen_dir[0 .. "/tmp/yl_".len + 8];
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, base, .{}));
 }
@@ -758,7 +987,11 @@ test "host workers: a start request row gets its reply row through the host's be
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yw_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yw_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -814,7 +1047,13 @@ test "host workers: a start request row gets its reply row through the host's be
     try run.set(gpa, "parent", "sup:s_1");
     try run.set(gpa, "name", "one");
     try run.set(gpa, "task", "do");
-    const call = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, system_clock.clock().wall_ms());
+    const call = try requests.send(
+        db,
+        gpa,
+        "sup:s_1",
+        .{ .kind = .start, .run = run },
+        system_clock.clock().wall_ms(),
+    );
     var bell = try Bell.open(io);
     defer bell.close(io);
     bell.ring(io, ports[0]);
@@ -834,13 +1073,28 @@ test "host workers: a start request row gets its reply row through the host's be
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
     // A stopped host takes its bell row away.
-    try testing.expectEqual(@as(usize, 0), (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len);
+    try testing.expectEqual(
+        @as(usize, 0),
+        (try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer)).len,
+    );
 }
 
 /// Sends a request and reads lines until both its reply and a `worker.updated` event with
 /// `state` came, in any order. Returns the reply, copied to `reply_buffer`.
-fn request_and_update(client: *LineIn, buffer: []u8, reply_buffer: []u8, id: u32, method: []const u8, params: []const u8, state: []const u8) ![]const u8 {
-    try client.send(try std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n", .{ id, method, params }));
+fn request_and_update(
+    client: *LineIn,
+    buffer: []u8,
+    reply_buffer: []u8,
+    id: u32,
+    method: []const u8,
+    params: []const u8,
+    state: []const u8,
+) ![]const u8 {
+    try client.send(try std.mem.print(
+        buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n",
+        .{ id, method, params },
+    ));
     var id_needle: [32]u8 = undefined;
     const id_text = try std.mem.print(&id_needle, "\"id\":{d},", .{id});
     var state_needle: [48]u8 = undefined;
@@ -852,7 +1106,9 @@ fn request_and_update(client: *LineIn, buffer: []u8, reply_buffer: []u8, id: u32
         if (std.mem.find(u8, line, id_text) != null) {
             @memcpy(reply_buffer[0..line.len], line);
             reply = reply_buffer[0..line.len];
-        } else if (std.mem.find(u8, line, "\"type\":\"worker.updated\"") != null and std.mem.find(u8, line, state_text) != null) {
+        } else if (std.mem.find(u8, line, "\"type\":\"worker.updated\"") != null and
+            std.mem.find(u8, line, state_text) != null)
+        {
             // The whole line is one JSON value: no closing brace is missing.
             const Event = struct {
                 params: struct { type: []const u8, data: struct { state: []const u8 } },
@@ -875,7 +1131,13 @@ fn list_until(client: *LineIn, buffer: []u8, id: *u32, state: []const u8) ![]con
     const needle = try std.mem.print(&needle_buffer, "\"state\":\"{s}\"", .{state});
     for (0..500) |_| {
         id.* += 1;
-        const reply = try send_request(client, buffer, id.*, "workers/list", "{\"session\":\"s_1\"}");
+        const reply = try send_request(
+            client,
+            buffer,
+            id.*,
+            "workers/list",
+            "{\"session\":\"s_1\"}",
+        );
         if (std.mem.find(u8, reply, needle) != null) return reply;
         sleep_ms(10);
     }
@@ -890,7 +1152,11 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yv_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yv_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -909,7 +1175,10 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     // The fake worker runner: it takes any arguments and runs until it is stopped.
     const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
     defer gpa.free(worker_exe);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" });
+    try std.Io.Dir.cwd().writeFile(
+        io,
+        .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
+    );
     const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
     defer gpa.free(worker_exe_z);
     try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
@@ -946,15 +1215,34 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     defer host.fd_module.close(client.fd);
     var buffer: [1024]u8 = undefined;
     var reply_buffer: [1 << 16]u8 = undefined;
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
     _ = try client.expect("\"id\":1,");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    _ = try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}");
+    _ = try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    );
 
     // No worker yet: an empty list, which leaves its member out.
-    try testing.expectEqualStrings("{}", try result_of(try send_request(&client, &buffer, 3, "workers/list", "{\"session\":\"s_1\"}")));
+    try testing.expectEqualStrings("{}", try result_of(try send_request(
+        &client,
+        &buffer,
+        3,
+        "workers/list",
+        "{\"session\":\"s_1\"}",
+    )));
 
-    const started = try send_request(&client, &buffer, 4, "workers/start", "{\"session\":\"s_1\",\"task\":\"do\",\"plan\":2,\"step\":3}");
+    const started = try send_request(
+        &client,
+        &buffer,
+        4,
+        "workers/start",
+        "{\"session\":\"s_1\",\"task\":\"do\",\"plan\":2,\"step\":3}",
+    );
     var run_buffer: [32]u8 = undefined;
     const run_id = blk: {
         const Reply = struct { result: struct { session: []const u8 } };
@@ -970,27 +1258,70 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
     var id: u32 = 10;
     const running = try list_until(&client, &buffer, &id, "running");
     var expected_buffer: [256]u8 = undefined;
-    const expected = try std.mem.print(&expected_buffer, "{{\"workers\":[{{\"session\":\"{s}\",\"state\":\"running\",\"plan\":2,\"step\":3,\"usage\":{{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0}}}}]}}", .{run_id});
+    const expected = try std.mem.print(&expected_buffer, "{{\"workers\":[{{\"session\":\"{s}\"," ++
+        "\"state\":\"running\",\"plan\":2,\"step\":3,\"usage\":{" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0}}}}]}" ++
+        "}", .{run_id});
     try testing.expectEqualStrings(expected, try result_of(running));
 
     // Pause: its process ends and it sleeps; resume: it runs again.
-    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 100, "workers/pause", params, "sleeping")));
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        100,
+        "workers/pause",
+        params,
+        "sleeping",
+    )));
     _ = try list_until(&client, &buffer, &id, "sleeping");
-    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 101, "workers/resume", params, "running")));
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        101,
+        "workers/resume",
+        params,
+        "running",
+    )));
     _ = try list_until(&client, &buffer, &id, "running");
 
     // Cancel: it ends, and the event says so.
-    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 102, "workers/cancel", params, "cancelled")));
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        102,
+        "workers/cancel",
+        params,
+        "cancelled",
+    )));
     _ = try list_until(&client, &buffer, &id, "cancelled");
-    // An ended worker does not resume; a second cancel changes nothing; an unknown one is not found.
+    // An ended worker does not resume; a second cancel changes nothing; an unknown one is not
+    // found.
     const refused = try send_request(&client, &buffer, 103, "workers/resume", params);
     try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
-    try testing.expectEqualStrings("{}", try result_of(try send_request(&client, &buffer, 104, "workers/cancel", params)));
-    const unknown = try send_request(&client, &buffer, 105, "workers/cancel", "{\"session\":\"yw_none\"}");
+    try testing.expectEqualStrings(
+        "{}",
+        try result_of(try send_request(&client, &buffer, 104, "workers/cancel", params)),
+    );
+    const unknown = try send_request(
+        &client,
+        &buffer,
+        105,
+        "workers/cancel",
+        "{\"session\":\"yw_none\"}",
+    );
     try testing.expect(std.mem.find(u8, unknown, "\"kind\":\"not_found\"") != null);
 
     // Discard of a live worker ends it too.
-    const second = try send_request(&client, &buffer, 106, "workers/start", "{\"session\":\"s_1\",\"task\":\"two\"}");
+    const second = try send_request(
+        &client,
+        &buffer,
+        106,
+        "workers/start",
+        "{\"session\":\"s_1\",\"task\":\"two\"}",
+    );
     const second_id = blk: {
         const key = "\"session\":\"";
         const start = (std.mem.find(u8, second, key) orelse return error.NoSession) + key.len;
@@ -998,8 +1329,20 @@ test "host workers: list shows a running worker; pause, resume, cancel and disca
         @memcpy(run_buffer[0 .. end - start], second[start..end]);
         break :blk run_buffer[0 .. end - start];
     };
-    const second_params = try std.mem.print(&params_buffer, "{{\"session\":\"{s}\"}}", .{second_id});
-    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 107, "workers/discard", second_params, "cancelled")));
+    const second_params = try std.mem.print(
+        &params_buffer,
+        "{{\"session\":\"{s}\"}}",
+        .{second_id},
+    );
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        107,
+        "workers/discard",
+        second_params,
+        "cancelled",
+    )));
 
     host.request_stop();
     thread.join();
@@ -1026,12 +1369,28 @@ fn git_ok(io: std.Io, root: []const u8, args: []const []const u8) !bool {
 }
 
 /// Asks workers/list until run `run` shows `state`.
-fn list_until_run(client: *LineIn, buffer: []u8, id: *u32, run: []const u8, state: []const u8) !void {
+fn list_until_run(
+    client: *LineIn,
+    buffer: []u8,
+    id: *u32,
+    run: []const u8,
+    state: []const u8,
+) !void {
     var needle_buffer: [96]u8 = undefined;
-    const needle = try std.mem.print(&needle_buffer, "\"session\":\"{s}\",\"state\":\"{s}\"", .{ run, state });
+    const needle = try std.mem.print(
+        &needle_buffer,
+        "\"session\":\"{s}\",\"state\":\"{s}\"",
+        .{ run, state },
+    );
     for (0..500) |_| {
         id.* += 1;
-        const reply = try send_request(client, buffer, id.*, "workers/list", "{\"session\":\"s_1\"}");
+        const reply = try send_request(
+            client,
+            buffer,
+            id.*,
+            "workers/list",
+            "{\"session\":\"s_1\"}",
+        );
         if (std.mem.find(u8, reply, needle) != null) return;
         sleep_ms(10);
     }
@@ -1052,7 +1411,11 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yg_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yg_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1069,11 +1432,15 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     defer resolved.deinit(gpa);
     const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
     try testing.expect(try git_ok(io, root, &.{ "init", "-q" }));
-    try testing.expect(try git_ok(io, root, &(who ++ [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" })));
+    try testing.expect(try git_ok(io, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" })));
 
     const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
     defer gpa.free(worker_exe);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" });
+    try std.Io.Dir.cwd().writeFile(
+        io,
+        .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
+    );
     const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
     defer gpa.free(worker_exe_z);
     try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
@@ -1091,7 +1458,8 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     // restart queues it, and it runs with its cleanup done.
     const kept_tree = try paths.join(gpa, .native, &.{ root, Prep.TREES_DIR, "yw_kept" });
     defer gpa.free(kept_tree);
-    try testing.expect(try git_ok(io, root, &.{ "worktree", "add", "-q", "-b", Prep.BRANCH_PREFIX ++ "yw_kept", kept_tree, "HEAD" }));
+    try testing.expect(try git_ok(io, root, &.{ "worktree", "add", "-q", "-b", Prep.BRANCH_PREFIX ++
+        "yw_kept", kept_tree, "HEAD" }));
     try db_module.run_put(db, gpa, &.{
         .id = "yw_kept",
         .parent = "sup:s_1",
@@ -1136,10 +1504,17 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     defer host.fd_module.close(client.fd);
     var buffer: [1024]u8 = undefined;
     var reply_buffer: [1 << 16]u8 = undefined;
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
     _ = try client.expect("\"id\":1,");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    _ = try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}");
+    _ = try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    );
 
     // A run with its own tree, as a worker's start tool asks for it.
     var run: Run = .{};
@@ -1148,7 +1523,13 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     try run.set(gpa, "parent", "sup:s_1");
     try run.set(gpa, "task", "do");
     run.worktree = true;
-    const call = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, system_clock.clock().wall_ms());
+    const call = try requests.send(
+        db,
+        gpa,
+        "sup:s_1",
+        .{ .kind = .start, .run = run },
+        system_clock.clock().wall_ms(),
+    );
     var ports_buffer: [4]u16 = undefined;
     const ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
     try testing.expectEqual(@as(usize, 1), ports.len);
@@ -1175,11 +1556,23 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "work" });
 
     // Discard: the run ends, then the cleanup removes the dirty tree and its branch with force.
-    try testing.expectEqualStrings("{}", try result_of(try request_and_update(&client, &buffer, &reply_buffer, 100, "workers/discard", "{\"session\":\"yw_gone\"}", "cancelled")));
+    try testing.expectEqualStrings("{}", try result_of(try request_and_update(
+        &client,
+        &buffer,
+        &reply_buffer,
+        100,
+        "workers/discard",
+        "{\"session\":\"yw_gone\"}",
+        "cancelled",
+    )));
     var removed = false;
     for (0..1000) |_| {
         const tree_gone = if (std.Io.Dir.cwd().statFile(io, tree, .{})) |_| false else |_| true;
-        if (tree_gone and !try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++ "yw_gone" })) {
+        if (tree_gone and !try git_ok(
+            io,
+            root,
+            &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++ "yw_gone" },
+        )) {
             removed = true;
             break;
         }
@@ -1189,12 +1582,19 @@ test "host workers: discard of a worker whose tree holds an uncommitted file rem
 
     // A discard whose cleanup is refused: the run is cancelled first, and the cancel stays;
     // the reply is conflict, and the kept tree and its branch stay.
-    const refused = try send_request(&client, &buffer, 101, "workers/discard", "{\"session\":\"yw_kept\"}");
+    const refused = try send_request(
+        &client,
+        &buffer,
+        101,
+        "workers/discard",
+        "{\"session\":\"yw_kept\"}",
+    );
     try testing.expect(std.mem.find(u8, refused, "\"kind\":\"conflict\"") != null);
     try testing.expect(std.mem.find(u8, refused, "the run does not wait for its cleanup") != null);
     try list_until_run(&client, &buffer, &id, "yw_kept", "cancelled");
     _ = try std.Io.Dir.cwd().statFile(io, kept_tree, .{});
-    try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++ "yw_kept" }));
+    try testing.expect(try git_ok(io, root, &.{ "rev-parse", "--verify", "-q", Prep.BRANCH_PREFIX ++
+        "yw_kept" }));
 
     host.request_stop();
     thread.join();
@@ -1210,7 +1610,11 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yd_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yd_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1227,7 +1631,10 @@ test "host workers: worker.updated is durable: the root session's runner stores 
 
     const worker_exe = try paths.join(gpa, .native, &.{ root, "fake_worker" });
     defer gpa.free(worker_exe);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" });
+    try std.Io.Dir.cwd().writeFile(
+        io,
+        .{ .sub_path = worker_exe, .data = "#!/bin/sh\nexec sleep 30\n" },
+    );
     const worker_exe_z = try gpa.dupeSentinel(u8, worker_exe, 0);
     defer gpa.free(worker_exe_z);
     try testing.expectEqual(@as(c_int, 0), c.chmod(worker_exe_z, 0o755));
@@ -1264,13 +1671,21 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     var client_open = true;
     defer if (client_open) host.fd_module.close(client.fd);
     var buffer: [1024]u8 = undefined;
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
     _ = try client.expect("\"id\":1,");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    _ = try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}");
+    _ = try send_request(
+        &client,
+        &buffer,
+        2,
+        "session/subscribe",
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}",
+    );
 
     // A runner method starts the root session's runner; its reply makes it live.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     for (0..500) |_| {
         if (stub.runner_fd.load(.acquire) >= 0) break;
         sleep_ms(10);
@@ -1281,13 +1696,24 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     const forwarded = try runner.expect("\"method\":\"session/read\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
-    while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and
+        forwarded[id_end] <= '9') id_end += 1;
     var line_buffer: [1 << 12]u8 = undefined;
-    try runner.send(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
+    try runner.send(try std.mem.print(
+        &line_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
+        .{forwarded[id_start..id_end]},
+    ));
     _ = try client.expect("\"id\":3,");
 
     // A worker starts and is cancelled: the runner gets each change as the host's note.
-    const started = try send_request(&client, &buffer, 4, "workers/start", "{\"session\":\"s_1\",\"task\":\"do\"}");
+    const started = try send_request(
+        &client,
+        &buffer,
+        4,
+        "workers/start",
+        "{\"session\":\"s_1\",\"task\":\"do\"}",
+    );
     var run_buffer: [32]u8 = undefined;
     const run_id = blk: {
         const key = "\"session\":\"";
@@ -1297,7 +1723,11 @@ test "host workers: worker.updated is durable: the root session's runner stores 
         break :blk run_buffer[0 .. end - start];
     };
     var params_buffer: [64]u8 = undefined;
-    _ = try send_request(&client, &buffer, 5, "workers/cancel", try std.mem.print(&params_buffer, "{{\"session\":\"{s}\"}}", .{run_id}));
+    _ = try send_request(&client, &buffer, 5, "workers/cancel", try std.mem.print(
+        &params_buffer,
+        "{{\"session\":\"{s}\"}}",
+        .{run_id},
+    ));
 
     // The runner stores each note's event, as a runner does, and sends it with its seq.
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -1316,7 +1746,11 @@ test "host workers: worker.updated is durable: the root session's runner stores 
             .at = "2026-01-02T03:05:00.000Z",
             .data = note.params.data,
         }, null);
-        try runner.send(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{s}}}\n", .{writer.params_json()}));
+        try runner.send(try std.mem.print(
+            &line_buffer,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{s}}}\n",
+            .{writer.params_json()},
+        ));
         if (std.mem.eql(u8, note.params.data.state, "cancelled")) {
             cancelled_seq = seq;
             break;
@@ -1324,7 +1758,11 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     }
     try testing.expect(cancelled_seq > 0);
     var needle_buffer: [64]u8 = undefined;
-    const seq_needle = try std.mem.print(&needle_buffer, "\"params\":{{\"seq\":{d},", .{cancelled_seq});
+    const seq_needle = try std.mem.print(
+        &needle_buffer,
+        "\"params\":{{\"seq\":{d},",
+        .{cancelled_seq},
+    );
     // The live client gets the runner's event, with its seq.
     const live = try client.expect("\"state\":\"cancelled\"");
     try testing.expect(std.mem.find(u8, live, "\"type\":\"worker.updated\"") != null);
@@ -1335,11 +1773,14 @@ test "host workers: worker.updated is durable: the root session's runner stores 
     client_open = false;
     var again: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(again.fd);
-    try again.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    try again.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
     _ = try again.expect("\"id\":1,");
     try again.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     var subscribe_buffer: [128]u8 = undefined;
-    try again.send(try std.mem.print(&subscribe_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":{{\"session\":\"s_1\",\"after_seq\":{d},\"snapshot\":\"none\"}}}}\n", .{cancelled_seq - 1}));
+    try again.send(try std.mem.print(&subscribe_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method" ++
+        "\":\"session/subscribe\",\"params\":{{\"session\":\"s_1\",\"after_seq\":{d},\"snapshot" ++
+        "\":\"none\"}}}}\n", .{cancelled_seq - 1}));
     const replayed = try again.expect("\"type\":\"worker.updated\"");
     try testing.expect(std.mem.find(u8, replayed, seq_needle) != null);
     try testing.expect(std.mem.find(u8, replayed, "\"state\":\"cancelled\"") != null);
@@ -1353,34 +1794,53 @@ test "host workers: worker.updated is durable: the root session's runner stores 
 /// A main runner's note of capture `seed` (row `row`) of `generation`, in `buffer`, with its
 /// newline.
 fn oracle_note(buffer: []u8, generation: u32, seed: []const u8, row: i64) ![]const u8 {
-    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":{{\"seed\":\"{s}\",\"generation\":{d},\"row\":{d}}}}}\n", .{ seed, generation, row });
+    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"runner/oracle\",\"params\":" ++
+        "{{\"seed\":\"{s}\",\"generation\":{d},\"row\":{d}}}}}\n", .{ seed, generation, row });
 }
 
 /// A main runner's `x-ymir/oracle` ask of `generation` with seed `seed`, in `buffer`, with its
 /// newline.
 fn oracle_ask(buffer: []u8, generation: u32, seed: []const u8) ![]const u8 {
-    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{{\"end\":false,\"session\":\"s_1\",\"seed\":\"{s}\",\"generation\":{d},\"asking\":false,\"calls\":[7]}}}}}}\n", .{ seed, generation });
+    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{{\"sess" ++
+        "ion\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:00.000Z\",\"data\":{" ++
+        "{\"end\":false,\"session\":\"s_1\",\"seed\":\"{s}\",\"generation\":{d},\"asking\":f" ++
+        "alse,\"calls\":[7]}}}}}}\n", .{ seed, generation });
 }
 
 /// Main's runner asks: the note of capture `seed` (row `row`), then the event; the client
 /// gets the event.
-fn oracle_ask_both(main: *LineIn, client: *LineIn, generation: u32, seed: []const u8, row: i64) !void {
+fn oracle_ask_both(
+    main: *LineIn,
+    client: *LineIn,
+    generation: u32,
+    seed: []const u8,
+    row: i64,
+) !void {
     var buffer: [512]u8 = undefined;
     try main.send(try oracle_note(&buffer, generation, seed, row));
     const ask = try oracle_ask(&buffer, generation, seed);
     try main.send(ask);
-    try testing.expectEqualStrings(std.mem.trimEnd(u8, ask, "\n"), try client.expect("x-ymir/oracle"));
+    try testing.expectEqualStrings(
+        std.mem.trimEnd(u8, ask, "\n"),
+        try client.expect("x-ymir/oracle"),
+    );
 }
 
 /// A main runner's `x-ymir/oracle` end of `generation` (one digit).
 fn oracle_end(comptime generation: []const u8) []const u8 {
-    return "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:01.000Z\",\"data\":{\"end\":true,\"session\":\"s_1\",\"seed\":\"\",\"generation\":" ++
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_1\",\"type\":" ++
+        "\"x-ymir/oracle\",\"at\":\"2026-01-02T03:05:01.000Z\",\"data\":{\"end\":true,\"session" ++
+        "\":\"s_1\",\"seed\":\"\",\"generation\":" ++
         generation ++ ",\"asking\":false,\"calls\":[]}}}";
 }
 
 /// The app's session/fork side oracle of main with `seed`, request `id`, in `buffer`.
 fn oracle_fork(buffer: []u8, id: u32, seed: []const u8) ![]const u8 {
-    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/fork\",\"params\":{{\"session\":\"s_1\",\"side\":\"oracle\",\"seed\":\"{s}\"}}}}\n", .{ id, seed });
+    return std.mem.print(buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"session/" ++
+        "fork\",\"params\":{{\"session\":\"s_1\",\"side\":\"oracle\",\"seed\":\"{s}\"}}}}\n", .{
+        id,
+        seed,
+    });
 }
 
 /// Waits until the stub started `count` runners; false after about 30 s.
@@ -1421,7 +1881,11 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     var random: [4]u8 = undefined;
     io.random(&random);
     var base_buffer: [64]u8 = undefined;
-    const base = try std.mem.print(&base_buffer, "/tmp/yo_{x:0>8}", .{std.mem.readInt(u32, &random, .little)});
+    const base = try std.mem.print(
+        &base_buffer,
+        "/tmp/yo_{x:0>8}",
+        .{std.mem.readInt(u32, &random, .little)},
+    );
     try std.Io.Dir.cwd().createDirPath(io, base);
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     const root = try paths.real_path(gpa, io, base);
@@ -1445,8 +1909,15 @@ test "host oracle: the app forks main's current capture by its seed file's path;
         try store.ensure(db, schema.in_place.agent_message, &refusal);
         var message_log: MessageLog = .{ .db = db };
         for ([_][]const u8{ "which db?", "after the request" }, 0..) |text, index| {
-            const rows = try transcript.rows_of(arena_state.allocator(), .{ .role = .user, .blocks = &.{.{ .text = text }} }, null, .{ .apart = index > 0 }, 1);
-            for (rows) |row| try testing.expect(message_log.log().append_fn.?(&message_log, 1, row, 0) != null);
+            const rows = try transcript.rows_of(
+                arena_state.allocator(),
+                .{ .role = .user, .blocks = &.{.{ .text = text }} },
+                null,
+                .{ .apart = index > 0 },
+                1,
+            );
+            for (rows) |row|
+                try testing.expect(message_log.log().append_fn.?(&message_log, 1, row, 0) != null);
         }
     }
     // The seed files main's runner writes: generation 1 of row 1 and of row 2, generation 2
@@ -1487,19 +1958,23 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     defer gpa.free(socket_path);
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(client.fd);
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocol_version\":1}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
     _ = try client.expect("\"id\":1,");
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":" ++
+        "{\"session\":\"s_1\",\"after_seq\":0,\"snapshot\":\"none\"}}\n");
     _ = try client.expect("\"id\":2,");
 
     // No server serves the method x-ymir/oracle.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/oracle\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x-ymir/oracle\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     const unsupported = try client.expect("\"id\":4,");
     try testing.expect(std.mem.find(u8, unsupported, "\"kind\":\"unsupported\"") != null);
 
     // Main's runner starts for a request.
-    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}\n");
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
     for (0..500) |_| {
         if (stub.runner_fd.load(.acquire) >= 0) break;
         sleep_ms(10);
@@ -1510,9 +1985,14 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     const forwarded = try main.expect("\"method\":\"session/read\"");
     const id_start = (std.mem.find(u8, forwarded, "\"id\":") orelse return error.NoId) + 5;
     var id_end = id_start;
-    while (id_end < forwarded.len and forwarded[id_end] >= '0' and forwarded[id_end] <= '9') id_end += 1;
+    while (id_end < forwarded.len and forwarded[id_end] >= '0' and
+        forwarded[id_end] <= '9') id_end += 1;
     var reply_buffer: [128]u8 = undefined;
-    try main.send(try std.mem.print(&reply_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{forwarded[id_start..id_end]}));
+    try main.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n",
+        .{forwarded[id_start..id_end]},
+    ));
     _ = try client.expect("\"id\":3,");
 
     // A fork with no ask: no current capture.
@@ -1543,7 +2023,8 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     try testing.expect(std.mem.find(u8, forked, "\"result\":{\"session\":\"o_") != null);
     try testing.expect(starts_reach(&stub, 2));
     const started_ns = sent.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
-    try metric.line("[metric] oracle fork: from session/fork side oracle to the oracle's runner start {d:.3} us", .{@as(f64, @floatFromInt(started_ns)) / 1000.0});
+    try metric.line("[metric] oracle fork: from session/fork side oracle to the oracle's runner " ++
+        "start {d:.3} us", .{@as(f64, @floatFromInt(started_ns)) / 1000.0});
     const oracle_fd = stub.runner_fd.load(.acquire);
     defer host.fd_module.close(oracle_fd);
     const oracle_session = stub.session[0..stub.session_len];
@@ -1562,7 +2043,10 @@ test "host oracle: the app forks main's current capture by its seed file's path;
         try statement.bind_text(1, "x-ymir/oracle");
         try testing.expect(try statement.step());
         // The setting row: the seed, the source and the generation.
-        const setting = try arena.print("{{\"seed\":\"{s}\",\"source\":\"s_1\",\"generation\":1}}", .{seed_1_1});
+        const setting = try arena.print(
+            "{{\"seed\":\"{s}\",\"source\":\"s_1\",\"generation\":1}}",
+            .{seed_1_1},
+        );
         try testing.expectEqualStrings(setting, statement.column_text(0));
         statement.reset();
         try statement.bind_text(1, "backend");

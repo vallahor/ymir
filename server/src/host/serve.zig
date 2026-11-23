@@ -15,7 +15,8 @@ const lifeline = @import("../platform/lifeline.zig");
 const spill = @import("../harness/spill.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
-pub const USAGE = "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
+pub const USAGE =
+    "usage: ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]\n";
 const IDLE_ENV = "YMIR_HOST_RUNNER_IDLE_S";
 const OUT_LIMIT_ENV = "YMIR_HOST_OUT_LIMIT";
 const ENV_MAX = 4096;
@@ -92,7 +93,12 @@ fn install_signals() void {
 const Flag = enum { @"--listen", @"--project", @"--state" };
 
 /// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
-pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
+pub fn run(
+    init: std.process.Init,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -140,12 +146,23 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         try err_out.writeAll("ymir-server --host: no home folder\n");
         return 1;
     };
-    var layout = paths.state_layout(gpa, os, folders, paths.state_override(state, init.environ_map), current) catch {
+    var layout = paths.state_layout(
+        gpa,
+        os,
+        folders,
+        paths.state_override(state, init.environ_map),
+        current,
+    ) catch {
         try err_out.writeAll("ymir-server --host: no state folder\n");
         return 1;
     };
     defer layout.deinit(gpa);
-    const listen_dir = if (listen) |dir| try paths.absolute(arena, os, current, dir) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
+    const listen_dir = if (listen) |dir| try paths.absolute(
+        arena,
+        os,
+        current,
+        dir,
+    ) else try paths.join(arena, os, &.{ layout.root, "run", "host" });
     const records_dir = try paths.join(arena, os, &.{ listen_dir, "procs" });
     // The spill folders of sessions not used for SPILL_DAYS go. No temp folder: nothing spills.
     if (paths.temp_folder(arena, os, init.environ_map, folders)) |temp| {
@@ -166,11 +183,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         };
         project.check_root(resolved.root, home_real, state_real) catch |refusal| switch (refusal) {
             error.HomeFolder, error.StateFolder => {
-                try err_out.print("ymir-server --host: {s}: a project may not be the home or state folder\n", .{root});
+                try err_out.print(
+                    "ymir-server --host: {s}: a project may not be the home or state folder\n",
+                    .{root},
+                );
                 return 1;
             },
         };
-        try projects.append(arena, .{ .id = try arena.dupe(u8, &resolved.id), .root = resolved.root });
+        try projects.append(
+            arena,
+            .{ .id = try arena.dupe(u8, &resolved.id), .root = resolved.root },
+        );
     }
 
     const exe = std.process.executablePathAlloc(io, arena) catch {
@@ -186,7 +209,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }
     if (lifeline.self(io)) |me| {
         var ident_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
-        try env.append(arena, try arena.print("{s}={s}", .{ lifeline.OWNER_ENV, me.write(&ident_buffer) }));
+        try env.append(arena, try arena.print(
+            "{s}={s}",
+            .{ lifeline.OWNER_ENV, me.write(&ident_buffer) },
+        ));
     }
     var starter: runners.ProcessStarter = .{
         .exe = exe,

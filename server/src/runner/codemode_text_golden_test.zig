@@ -62,10 +62,24 @@ const LATER = std.StaticStringMap(Gap).initComptime(.{});
 
 fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
     var argv: [16][]const u8 = undefined;
-    const head = [_][]const u8{ "git", "-C", cwd, "-c", "user.name=ymir", "-c", "user.email=ymir@example.com", "-c", "commit.gpgsign=false" };
+    const head = [_][]const u8{
+        "git",
+        "-C",
+        cwd,
+        "-c",
+        "user.name=ymir",
+        "-c",
+        "user.email=ymir@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    };
     @memcpy(argv[0..head.len], &head);
     @memcpy(argv[head.len..][0..args.len], args);
-    const result = try std.process.run(testing.allocator, io, .{ .argv = argv[0 .. head.len + args.len] });
+    const result = try std.process.run(
+        testing.allocator,
+        io,
+        .{ .argv = argv[0 .. head.len + args.len] },
+    );
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     if (!result.term.success()) return error.GitFailed;
@@ -95,7 +109,10 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
     try git(io, clean_root, &.{ "add", "-A" });
     try git(io, clean_root, &.{ "commit", "-q", "-m", "init" });
 
-    const env = try arena.dupe([]const u8, &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try arena.print("HOME={s}", .{home}) });
+    const env = try arena.dupe(
+        []const u8,
+        &.{ "PATH=/usr/bin:/bin:/usr/sbin:/sbin", try arena.print("HOME={s}", .{home}) },
+    );
     var harness: Harness = undefined;
     try harness.init(.{
         .gpa = gpa,
@@ -130,13 +147,22 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
 
     var args: std.Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(.{ .language = "lua", .code = code }, .{}, &args.writer);
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool_args = args.written(), .tool_name = "codemode" } }, .{ .script = .{ .text = "done" } } };
+    const replies = [_]fake.Reply{ .{ .script = .{
+        .tool_args = args.written(),
+        .tool_name = "codemode",
+    } }, .{ .script = .{ .text = "done" } } };
     var server = try fake.Server.init(io, 0, &replies);
     defer server.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
     defer serving.cancel(io) catch {};
     var url_buffer: [64]u8 = undefined;
-    const descriptor: Descriptor = .{ .id = "fake", .base_url = server.url(&url_buffer), .auth = .bearer, .wire = .chat, .flags = .{ .keepwarm = false } };
+    const descriptor: Descriptor = .{
+        .id = "fake",
+        .base_url = server.url(&url_buffer),
+        .auth = .bearer,
+        .wire = .chat,
+        .flags = .{ .keepwarm = false },
+    };
     var native: Native = .init(gpa, io, system_clock.clock(), .{
         .descriptor = &descriptor,
         .credential = .{ .secret = "test-key" },
@@ -164,7 +190,11 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8) !Got {
     const messages = native.history.items();
     if (messages.len < 3) return error.NoToolResult;
     const result = messages[2].blocks[0].tool_result;
-    return .{ .text = try normal(arena, result.parts[0].text, &.{ root, clean_root }), .is_error = result.is_error };
+    return .{ .text = try normal(
+        arena,
+        result.parts[0].text,
+        &.{ root, clean_root },
+    ), .is_error = result.is_error };
 }
 
 /// The run's own values out: each form of the repository folder becomes ROOT, a duration
@@ -219,7 +249,12 @@ test "codemode text golden: each case gives the recorded provider text and is_er
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
     var tree_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer tree_arena.deinit();
-    const head = try std.json.parseFromSliceLeaky(struct { tree: std.json.Value }, tree_arena.allocator(), lines.next().?, .{});
+    const head = try std.json.parseFromSliceLeaky(
+        struct { tree: std.json.Value },
+        tree_arena.allocator(),
+        lines.next().?,
+        .{},
+    );
     var count: u32 = 0;
     var failed: u32 = 0;
     var later: u32 = 0;
@@ -239,7 +274,10 @@ test "codemode text golden: each case gives the recorded provider text and is_er
         if (same_error and diff == null) {
             if (gap) |waits| {
                 failed += 1;
-                try metric.line("codemode_text {s}: passes now: remove it from LATER ({t})", .{ case.name, waits });
+                try metric.line(
+                    "codemode_text {s}: passes now: remove it from LATER ({t})",
+                    .{ case.name, waits },
+                );
             }
             continue;
         }
@@ -250,13 +288,24 @@ test "codemode text golden: each case gives the recorded provider text and is_er
             failed += 1;
         }
         if (!same_error) {
-            try metric.line("codemode_text {s}: is_error {} not {}", .{ case.name, got.is_error, case.is_error });
+            try metric.line(
+                "codemode_text {s}: is_error {} not {}",
+                .{ case.name, got.is_error, case.is_error },
+            );
             continue;
         }
         const at = diff.?;
-        try metric.line("codemode_text {s}: differs at byte {d}; want \"{s}\"; got \"{s}\"", .{ case.name, at, escaped(&want_buffer, window(case.text, at)), escaped(&got_buffer, window(got.text, at)) });
+        try metric.line("codemode_text {s}: differs at byte {d}; want \"{s}\"; got \"{s}\"", .{
+            case.name,
+            at,
+            escaped(&want_buffer, window(case.text, at)),
+            escaped(&got_buffer, window(got.text, at)),
+        });
     }
-    try metric.line("codemode_text: {d} passed, {d} failed, {d} later, of {d}", .{ count - failed - later, failed, later, count });
+    try metric.line(
+        "codemode_text: {d} passed, {d} failed, {d} later, of {d}",
+        .{ count - failed - later, failed, later, count },
+    );
     try testing.expectEqual(@as(u32, CASES), count);
     try testing.expectEqual(@as(u32, 0), failed);
 }

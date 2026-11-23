@@ -96,7 +96,10 @@ pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer
 pub const ForkOutcome = union(enum) { written, failed: ForkError };
 
 /// The `side` words of session/fork; no `side` is a fork.
-const SIDE_BY_WORD = std.StaticStringMap(Side).initComptime(.{ .{ "btw", .btw }, .{ "oracle", .oracle } });
+const SIDE_BY_WORD = std.StaticStringMap(Side).initComptime(.{
+    .{ "btw", .btw },
+    .{ "oracle", .oracle },
+});
 
 pub const ForkJob = struct {
     state: State = .free,
@@ -203,7 +206,14 @@ pub fn snapshot_invalidate(h: *Host, session: []const u8, failure: ?[]const u8) 
 }
 
 /// session/subscribe {session, after_seq?, snapshot?}: the reply comes from a pool read.
-pub fn subscribe(h: *Host, ref: Ref, session: []const u8, id: []const u8, params: []const Member, known: ?u32) void {
+pub fn subscribe(
+    h: *Host,
+    ref: Ref,
+    session: []const u8,
+    id: []const u8,
+    params: []const Member,
+    known: ?u32,
+) void {
     snapshot_cancel(h, ref, session, true);
     const job = for (&h.jobs) |*entry| {
         if (entry.state == .free) break entry;
@@ -212,10 +222,13 @@ pub fn subscribe(h: *Host, ref: Ref, session: []const u8, id: []const u8, params
         return;
     };
     const runner_slot = runners.runner_of(h, session);
-    const index = if (runner_slot) |slot| h.runners[slot].project else host.session_project(h, session, params, known) orelse {
-        host.reply_error(h, ref, id, .not_found, "no such session");
-        return;
-    };
+    const index = if (runner_slot) |slot|
+        h.runners[slot].project
+    else
+        host.session_project(h, session, params, known) orelse {
+            host.reply_error(h, ref, id, .not_found, "no such session");
+            return;
+        };
     const root = h.projects.items[index].root;
     if (root.len + session.len + id.len > frame.MESSAGE_BYTES_MAX) {
         overloaded(h, ref, id, "snapshot request is too large");
@@ -273,9 +286,14 @@ fn job_index(h: *Host, job: *SnapshotJob) u32 {
 
 fn submit(h: *Host, job: *SnapshotJob) void {
     job.state = .running;
-    h.pool.submit(.{ .run = snapshot_run, .context = job, .token = host.token(.snapshot_job, job_index(h, job), 0, 0) }) catch {
+    h.pool.submit(.{
+        .run = snapshot_run,
+        .context = job,
+        .token = host.token(.snapshot_job, job_index(h, job), 0, 0),
+    }) catch {
         job.state = .free;
-        if (h.client(job.client) != null) overloaded(h, job.client, job.id, "snapshot executor is full");
+        if (h.client(job.client) != null)
+            overloaded(h, job.client, job.id, "snapshot executor is full");
         job.pending = false;
         job_free(h, job);
     };
@@ -316,7 +334,8 @@ fn snapshot_run(context: *anyopaque) void {
 pub fn snapshot_buffer(h: *Host, slot: u32, session: []const u8, line: []const u8, seq: ?i64) bool {
     const ref = h.client_ref(slot);
     for (&h.jobs) |*job| {
-        if (!job.pending or !same_client(job.client, ref) or !std.mem.eql(u8, job.session, session)) continue;
+        if (!job.pending or !same_client(job.client, ref) or
+            !std.mem.eql(u8, job.session, session)) continue;
         if (line.len + 1 > LIVE_BYTES - h.live_bytes or h.live_lines >= LIVE_LINES) {
             overloaded(h, ref, job.id, "snapshot live bridge is full; subscribe again");
             job_cancel(h, job);
@@ -383,12 +402,19 @@ fn snapshot_done(h: *Host, job: *SnapshotJob) void {
     const identity = if (current) |slot| blk: {
         const runner = job.runner orelse break :blk false;
         const ref = runners.runner_ref(h, slot);
-        break :blk runner.slot == ref.slot and runner.gen == ref.gen and h.runners[slot].ready == job.ready;
+        break :blk runner.slot == ref.slot and runner.gen == ref.gen and
+            h.runners[slot].ready == job.ready;
     } else job.runner == null;
     if (!identity or (!job.result.more and !bridge_valid(job))) {
         overloaded(h, job.client, job.id, "snapshot changed; subscribe again");
     } else if (job.result.failure != .none) {
-        host.reply_error(h, job.client, job.id, .internal, "snapshot read failed or exceeds limits");
+        host.reply_error(
+            h,
+            job.client,
+            job.id,
+            .internal,
+            "snapshot read failed or exceeds limits",
+        );
     } else {
         publish(h, job);
     }
@@ -399,16 +425,26 @@ fn publish(h: *Host, job: *SnapshotJob) void {
     const slot = job.client.slot;
     const result = &job.result;
     const snapshot = result.snapshot.len > 0;
-    if (!host.set_sub(h, slot, job.session, if (snapshot) result.last_seq else job.after orelse 0)) {
+    if (!host.set_sub(h, slot, job.session, if (snapshot)
+        result.last_seq
+    else
+        job.after orelse 0))
+    {
         overloaded(h, job.client, job.id, "too many subscriptions");
         return;
     }
     const w = h.begin();
     if (snapshot) {
-        w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"last_seq\":{d},\"snapshot\":{s}}}}}", .{ job.id, result.last_seq, result.snapshot }) catch return;
+        w.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"last_seq\":{d},\"snapshot\":{s}}}}}",
+            .{ job.id, result.last_seq, result.snapshot },
+        ) catch return;
         host.push_line(h, job.client, h.written());
     } else {
-        w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"last_seq\":{d}}}}}", .{ job.id, result.last_seq }) catch return;
+        w.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"last_seq\":{d}}}}}",
+            .{ job.id, result.last_seq },
+        ) catch return;
         host.push_line(h, job.client, h.written());
         for (result.events) |event| {
             if (!host.queue_event(h, slot, job.session, event.line, event.seq)) return;
@@ -443,9 +479,17 @@ fn publish(h: *Host, job: *SnapshotJob) void {
 
 /// session/fork {session, root?, side?, seed?, cwd?, title?}: a new session from the history of
 /// `session` (fork, btw), or for side oracle one whose history is the capture with id `seed`
-/// (main's current one), written off the loop before its runner starts. `before_item` "" is the whole history, as no `before_item`; another
+/// (main's current one), written off the loop before its runner starts. `before_item` "" is the
+/// whole history, as no `before_item`; another
 /// value and `through_turn` are not served yet.
-pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []const Member, known: ?u32) void {
+pub fn fork(
+    h: *Host,
+    ref: Ref,
+    id: []const u8,
+    parent: []const u8,
+    params: []const Member,
+    known: ?u32,
+) void {
     const side_name = host.string_member(h, params, "side") orelse "";
     const seed = host.string_member(h, params, "seed") orelse "";
     const side: Side = if (side_name.len == 0) .fork else SIDE_BY_WORD.get(side_name) orelse {
@@ -469,15 +513,29 @@ pub fn fork(h: *Host, ref: Ref, id: []const u8, parent: []const u8, params: []co
     }
     // The parent in the named project, else in any the host knows; the fork goes to the
     // named one.
-    const from_index = host.session_project(h, parent, params, known) orelse host.session_project(h, parent, &.{}, null) orelse {
+    const from_index = host.session_project(
+        h,
+        parent,
+        params,
+        known,
+    ) orelse host.session_project(h, parent, &.{}, null) orelse {
         host.reply_error(h, ref, id, .not_found, "no such session");
         return;
     };
     const index = known orelse from_index;
-    const capture: oracle_seed.Capture = if (side == .oracle) runners.oracle_capture(h, parent, seed) orelse {
-        host.reply_error(h, ref, id, .invalid_params, "seed: not the current capture of the session");
-        return;
-    } else .{ .generation = 0, .row = 0 };
+    const capture: oracle_seed.Capture = if (side == .oracle)
+        runners.oracle_capture(h, parent, seed) orelse {
+            host.reply_error(
+                h,
+                ref,
+                id,
+                .invalid_params,
+                "seed: not the current capture of the session",
+            );
+            return;
+        }
+    else
+        .{ .generation = 0, .row = 0 };
     fork_submit(h, ref, id, .{
         .parent = parent,
         .side = side,
@@ -520,7 +578,11 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
     var session_buffer: [18]u8 = undefined;
     const session = host.new_session_id(h, &session_buffer, side.prefix());
     const root = h.projects.items[index].root;
-    const from = session_module.db_path(h.gpa, h.projects.items[order.from_index].root, parent) catch return;
+    const from = session_module.db_path(
+        h.gpa,
+        h.projects.items[order.from_index].root,
+        parent,
+    ) catch return;
     defer h.gpa.free(from);
     const to = session_module.db_path(h.gpa, root, session) catch return;
     defer h.gpa.free(to);
@@ -564,8 +626,13 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         .to = buffer[views[8].ptr - buffer.ptr ..][0..views[8].len :0],
         .now_ms = h.now_ms(),
     };
-    const job_slot: u32 = @intCast((@intFromPtr(job) - @intFromPtr(&h.forks[0])) / @sizeOf(ForkJob));
-    h.pool.submit(.{ .run = fork_run, .context = job, .token = host.token(.fork_job, job_slot, 0, 0) }) catch {
+    const job_slot: u32 = @intCast((@intFromPtr(job) - @intFromPtr(&h.forks[0])) /
+        @sizeOf(ForkJob));
+    h.pool.submit(.{
+        .run = fork_run,
+        .context = job,
+        .token = host.token(.fork_job, job_slot, 0, 0),
+    }) catch {
         h.gpa.free(job.buffer);
         job.* = .{};
         overloaded(h, ref, id, "fork executor is full");
@@ -585,24 +652,39 @@ fn fork_done(h: *Host, job: *ForkJob) void {
             // its cancelation armed, so its own delete fails.
             if (job.dir_made) drop_dir(h.io, job.dir);
             std.log.debug("host: the fork {s} was not written: {t}", .{ job.session, err });
-            if (live) host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
+            if (live)
+                host.reply_error(h, job.client, job.id, .internal, "the fork was not written");
             return;
         },
     }
     // An end or a newer ask while the oracle was written: its generation is stale.
     if (job.side == .oracle and !runners.oracle_wanted(h, job.parent, job.generation)) {
         drop_dir(h.io, job.dir);
-        if (live) host.reply_error(h, job.client, job.id, .invalid_params, "seed: not the current capture of the session");
+        if (live) host.reply_error(
+            h,
+            job.client,
+            job.id,
+            .invalid_params,
+            "seed: not the current capture of the session",
+        );
         return;
     }
-    const slot = (if (live) runners.runner_for(h, job.project, job.session, null, job.cwd) else null) orelse {
+    const slot = (if (live)
+        runners.runner_for(h, job.project, job.session, null, job.cwd)
+    else
+        null) orelse {
         // No id went out: nobody can open it.
         drop_dir(h.io, job.dir);
-        if (live) host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
+        if (live)
+            host.reply_error(h, job.client, job.id, .internal, "the session runner did not start");
         return;
     };
     const title: ?[]const u8 = if (job.title.len > 0) job.title else null;
-    host.session_index.created(h, job.project, .{ .id = job.session, .parent = job.parent, .title = title, .at_ms = h.now_ms() });
+    host.session_index.created(
+        h,
+        job.project,
+        .{ .id = job.session, .parent = job.parent, .title = title, .at_ms = h.now_ms() },
+    );
     if (title) |text| runners.send_title(h, slot, text);
     if (job.side == .oracle) runners.oracle_started(h, job.parent, job.session, job.generation);
     host.reply_session(h, job.client, job.id, job.session);
@@ -621,7 +703,10 @@ fn fork_run(context: *anyopaque) void {
 
 /// Removes a fork's folder; a failure leaves it and logs.
 fn drop_dir(io: std.Io, dir: []const u8) void {
-    std.Io.Dir.cwd().deleteTree(io, dir) catch |err| std.log.warn("host: the fork folder {s} was not removed: {t}", .{ dir, err });
+    std.Io.Dir.cwd().deleteTree(io, dir) catch |err| std.log.warn(
+        "host: the fork folder {s} was not removed: {t}",
+        .{ dir, err },
+    );
 }
 
 /// The new session.db: a consistent copy of the parent's (VACUUM INTO, safe while the parent's
@@ -668,7 +753,8 @@ fn fork_write(job: *ForkJob) ForkError!void {
         _ = try insert.step();
     }
     {
-        var update = try db.prepare("UPDATE meta SET id = ?, parent = ?, created = ?, fork_seq = (SELECT COALESCE(MAX(seq), 0) FROM event), fork_item = '' WHERE k = 0");
+        var update = try db.prepare("UPDATE meta SET id = ?, parent = ?, created = ?, fork_seq " ++
+            "= (SELECT COALESCE(MAX(seq), 0) FROM event), fork_item = '' WHERE k = 0");
         defer update.finalize();
         try update.bind_text(1, job.session);
         try update.bind_text(2, job.parent);
@@ -684,7 +770,9 @@ fn fork_write(job: *ForkJob) ForkError!void {
         var backend = try source.prepare("SELECT value, at FROM setting WHERE key = 'backend'");
         defer backend.finalize();
         if (try backend.step()) {
-            var insert = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES ('backend', ?, ?)");
+            var insert = try db.prepare(
+                "INSERT OR REPLACE INTO setting (key, value, at) VALUES ('backend', ?, ?)",
+            );
             defer insert.finalize();
             try insert.bind_text(1, backend.column_text(0));
             try insert.bind_int(2, backend.column_int(1));
@@ -698,7 +786,9 @@ fn fork_write(job: *ForkJob) ForkError!void {
         var value: std.Io.Writer.Allocating = .init(job.gpa);
         defer value.deinit();
         try oracle_seed.write_setting(&value.writer, job.seed, job.parent, job.generation);
-        var insert = try db.prepare("INSERT OR REPLACE INTO setting (key, value, at) VALUES (?, ?, ?)");
+        var insert = try db.prepare(
+            "INSERT OR REPLACE INTO setting (key, value, at) VALUES (?, ?, ?)",
+        );
         defer insert.finalize();
         try insert.bind_text(1, "x-ymir/oracle");
         try insert.bind_text(2, value.written());

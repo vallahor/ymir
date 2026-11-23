@@ -13,7 +13,11 @@ fn load(layers_json: []const ?[]const u8) !Policy {
     return Policy.load(testing.allocator, layers_json, roots);
 }
 
-fn decide(policy: *const Policy, kind: policy_module.Kind, target: []const u8) policy_module.Verdict {
+fn decide(
+    policy: *const Policy,
+    kind: policy_module.Kind,
+    target: []const u8,
+) policy_module.Verdict {
     return policy.decide(.{ .kind = kind, .target = target });
 }
 
@@ -53,15 +57,27 @@ test "policy_decide_layers: inside a layer deny beats ask beats allow, then the 
         ,
     });
     defer policy.deinit();
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .exec, "git status").decision);
-    try testing.expectEqual(policy_module.Decision.ask, decide(&policy, .exec, "git push origin").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .exec, "git push --force origin").decision);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .exec, "git status").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.ask,
+        decide(&policy, .exec, "git push origin").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .exec, "git push --force origin").decision,
+    );
     var longer = try load(&.{
         \\{"rules":[{"allow":"file.write @project"},{"allow":"file.write src/**"}]}
         ,
     });
     defer longer.deinit();
-    try testing.expectEqualStrings("allow file.write src/**", decide(&longer, .file_write, "/p/src/a.zig").rule);
+    try testing.expectEqualStrings(
+        "allow file.write src/**",
+        decide(&longer, .file_write, "/p/src/a.zig").rule,
+    );
 }
 
 test "policy_floor: nothing overrides the floor, full mode keeps it" {
@@ -76,18 +92,42 @@ test "policy_floor: nothing overrides the floor, full mode keeps it" {
     try testing.expectEqual(policy_module.Decision.deny, state.decision);
     try testing.expectEqual(policy_module.Layer.floor, state.layer);
     try testing.expectEqualStrings("deny file.write @ymir_state", state.rule);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/settings.json").decision);
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_write, "/p/.ymir/local/settings.json").decision,
+    );
     // A session's settings file holds its mode and its sandbox switch.
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/sessions/s_1/settings.json").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/runs/yw_1/settings.json").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .exec, "sudo rm -rf /").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_read, "/h/.ssh/id_ed25519").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_read, "/p/.env").decision);
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_read, "/p/.env.example").decision);
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_write, "/p/.ymir/local/sessions/s_1/settings.json").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_write, "/p/.ymir/local/runs/yw_1/settings.json").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .exec, "sudo rm -rf /").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_read, "/h/.ssh/id_ed25519").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_read, "/p/.env").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_read, "/p/.env.example").decision,
+    );
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .secret, "aws").decision);
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .signal, "ymir").decision);
     // A worktree under the project's state folder is not state.
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a.zig").decision);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a.zig").decision,
+    );
 }
 
 test "policy_shared_file: the shared file only narrows" {
@@ -124,11 +164,18 @@ test "policy_chain_refusal: the worker chain adds its deny and ask" {
     const published = decide(&policy, .exec, "npm publish");
     try testing.expectEqual(policy_module.Decision.ask, published.decision);
     try testing.expectEqual(policy_module.Layer.worker_chain, published.layer);
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .exec, "npm test").decision);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .exec, "npm test").decision,
+    );
 }
 
 test "policy that does not parse fails closed" {
-    var policy = try load(&.{ "{\"rules\":[{\"deny\":\"Bash(ls)\"}]}", null, "{\"rules\":[{\"allow\":\"exec *\"}]}" });
+    var policy = try load(&.{
+        "{\"rules\":[{\"deny\":\"Bash(ls)\"}]}",
+        null,
+        "{\"rules\":[{\"allow\":\"exec *\"}]}",
+    });
     defer policy.deinit();
     try testing.expectEqual(@as(usize, 1), policy.errors.len);
     const verdict = decide(&policy, .exec, "ls");
@@ -137,7 +184,10 @@ test "policy that does not parse fails closed" {
     try testing.expect(std.mem.find(u8, verdict.why, "does not parse") != null);
     var bad_json = try load(&.{ null, null, null, "{not json" });
     defer bad_json.deinit();
-    try testing.expectEqual(policy_module.Decision.deny, decide(&bad_json, .file_read, "/p/a").decision);
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&bad_json, .file_read, "/p/a").decision,
+    );
 }
 
 test "no rule: the mode decides and the verdict names the mode" {
@@ -147,34 +197,77 @@ test "no rule: the mode decides and the verdict names the mode" {
     try testing.expectEqual(policy_module.Decision.allow, auto.decision);
     try testing.expectEqual(policy_module.Layer.mode, auto.layer);
     policy.mode = .ask;
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_read, "/p/src/a.zig").decision);
-    try testing.expectEqual(policy_module.Decision.ask, decide(&policy, .file_read, "/etc/hosts").decision);
-    try testing.expectEqual(policy_module.Decision.ask, decide(&policy, .file_write, "/p/a").decision);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_read, "/p/src/a.zig").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.ask,
+        decide(&policy, .file_read, "/etc/hosts").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.ask,
+        decide(&policy, .file_write, "/p/a").decision,
+    );
     policy.mode = .read_only;
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/a").decision);
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .exec, "git status").decision);
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_write, "/p/a").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .exec, "git status").decision,
+    );
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .exec, "make").decision);
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .spawn, "consultant model=a").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .spawn, "worker model=a").decision);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .spawn, "consultant model=a").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .spawn, "worker model=a").decision,
+    );
 }
 
 test "roles: a worker writes in its worktree and asks before a push" {
-    var policy = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .project = "/p", .workspace = "/p/.ymir/local/worktrees/w", .tmp = "/t" });
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{},
+        .{ .home = "/h", .project = "/p", .workspace = "/p/.ymir/local/worktrees/w", .tmp = "/t" },
+    );
     defer policy.deinit();
     policy.role = .worker;
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a").decision);
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_write, "/t/x").decision);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_write, "/t/x").decision,
+    );
     const outside = decide(&policy, .file_write, "/p/a");
     try testing.expectEqual(policy_module.Decision.deny, outside.decision);
     try testing.expectEqual(policy_module.Layer.role, outside.layer);
-    try testing.expectEqual(policy_module.Decision.ask, decide(&policy, .git, "push.force").decision);
+    try testing.expectEqual(
+        policy_module.Decision.ask,
+        decide(&policy, .git, "push.force").decision,
+    );
     policy.role = .reviewer;
     try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .exec, "rm x").decision);
     // A consultant reads only and asks no other consultant.
     policy.role = .consultant;
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a").decision);
-    try testing.expectEqual(policy_module.Decision.deny, decide(&policy, .spawn, "consultant model=a").decision);
-    try testing.expectEqual(policy_module.Decision.allow, decide(&policy, .file_read, "/p/src/a.zig").decision);
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .file_write, "/p/.ymir/local/worktrees/w/a").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.deny,
+        decide(&policy, .spawn, "consultant model=a").decision,
+    );
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&policy, .file_read, "/p/src/a.zig").decision,
+    );
 }
 
 test "deny paths and floor paths" {
@@ -200,7 +293,10 @@ test "deny paths and floor paths" {
 test "policy load has no leak when memory runs out" {
     const run = struct {
         fn run(gpa: std.mem.Allocator) !void {
-            var policy = try Policy.load(gpa, &.{ "{\"rules\":[{\"deny\":\"exec git push *\"},{\"allow\":\"file.read src/**\"}]}", "{bad" }, roots);
+            var policy = try Policy.load(gpa, &.{
+                "{\"rules\":[{\"deny\":\"exec git push *\"},{\"allow\":\"file.read src/**\"}]}",
+                "{bad",
+            }, roots);
             policy.deinit();
         }
     }.run;

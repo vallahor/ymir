@@ -28,7 +28,13 @@ pub const Entry = struct {
     }
 
     pub fn view(entry: *const Entry) protocol.QueueEntry {
-        return .{ .id = entry.id, .author = entry.author, .text = entry.text, .mode = entry.mode, .at = entry.at };
+        return .{
+            .id = entry.id,
+            .author = entry.author,
+            .text = entry.text,
+            .mode = entry.mode,
+            .at = entry.at,
+        };
     }
 };
 
@@ -101,7 +107,10 @@ pub fn take(queue: *Queue, mode: ?protocol.TurnMode) ?Entry {
 }
 
 /// The queue as the API shows it; the strings are views of the entries.
-pub fn view(queue: *const Queue, arena: std.mem.Allocator) error{OutOfMemory}![]const protocol.QueueEntry {
+pub fn view(
+    queue: *const Queue,
+    arena: std.mem.Allocator,
+) error{OutOfMemory}![]const protocol.QueueEntry {
     const out = try arena.alloc(protocol.QueueEntry, queue.entries.items.len);
     for (queue.entries.items, out) |*entry, *item| item.* = entry.view();
     return out;

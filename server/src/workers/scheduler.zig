@@ -152,7 +152,13 @@ pub const LIMIT_PREFIX = "[ymir limit] ";
 /// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
 /// `subtree`: the totals of the run and every run under it; the token count and the
 /// subtree cost come from them, the own cost from the run.
-pub fn end_text(gpa: std.mem.Allocator, run: *const Run, subtree: run_module.Usage, answer: []const u8, config: actor_module.Config) error{OutOfMemory}![]u8 {
+pub fn end_text(
+    gpa: std.mem.Allocator,
+    run: *const Run,
+    subtree: run_module.Usage,
+    answer: []const u8,
+    config: actor_module.Config,
+) error{OutOfMemory}![]u8 {
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
     defer review_arena.deinit();
     const review = try risk_review.notice_of(review_arena.allocator(), run);
@@ -187,9 +193,13 @@ fn end_text_write(
         .queued, .running, .sleeping, .failed, .died => "FAILED",
     };
     const code: u8 = if (run.state == .done) 0 else 1;
-    try w.print("[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})", .{ head, run.agent, run.id, code });
+    try w.print(
+        "[ymir_worker {s}] **{t}** (runId `{s}`, exit {d})",
+        .{ head, run.agent, run.id, code },
+    );
     if (run.name.len != 0) try w.print(" {s}", .{run.name});
-    if (run.state != .done and run.@"error".len != 0) try w.print(" ({t}: {s})", .{ run.state, run.@"error" });
+    if (run.state != .done and
+        run.@"error".len != 0) try w.print(" ({t}: {s})", .{ run.state, run.@"error" });
     if (run.attempts > 1) try w.print(" · attempt {d}", .{run.attempts});
     if (run.state != .done and run.cause != .none and run.cause != .cancelled) {
         try w.print(" · cause {t}", .{run.cause});
@@ -198,11 +208,19 @@ fn end_text_write(
     }
     if (run.state == .died) switch (run.restart) {
         .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
-        .transient => try w.print("\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it stays down. Resume it (worker resume) once what kills it is fixed, or do its task another way.", .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) }),
+        .transient => try w.print(
+            "\n\nIt crashed again after {d} automatic restart(s) (at most {d} in {d} min): it " ++
+                "stays down. Resume it (worker resume) once what kills it is fixed, or do its " ++
+                "task another way.",
+            .{ run.restarts, config.restart_max, @divTrunc(config.restart_window_ms, 60_000) },
+        ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
     const active_s = @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
-    try w.print("\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ", .{ run.turns, subtree.input + subtree.output, active_s });
+    try w.print(
+        "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
+        .{ run.turns, subtree.input + subtree.output, active_s },
+    );
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
@@ -223,16 +241,34 @@ pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
 
 /// The parent's notice of a nudge (04 §2.4): the end notice's header form, the status, what
 /// the parent can do, and the run's last text.
-pub fn nudge_text(gpa: std.mem.Allocator, run: *const Run, last: []const u8) error{OutOfMemory}![]u8 {
+pub fn nudge_text(
+    gpa: std.mem.Allocator,
+    run: *const Run,
+    last: []const u8,
+) error{OutOfMemory}![]u8 {
     const name_space: []const u8 = if (run.name.len != 0) " " else "";
-    return gpa.print("[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: report_nudge\n" ++
-        "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{ run.agent, run.id, name_space, run.name, last });
+    return gpa.print("[ymir_worker no_report] **{t}** (runId `{s}`){s}{s}\n\nStatus: queued: " ++
+        "report_nudge\n" ++
+        "Its turn ended without report{{}}; the host asked it once to call report{{}}. Next: " ++
+        "wait for its end (it comes next), or steer or cancel it.\n\nLast text:\n{s}", .{
+        run.agent,
+        run.id,
+        name_space,
+        run.name,
+        last,
+    });
 }
 
 /// The mail a `monitor` link sends when the watched run ends.
 pub fn down_text(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}![]u8 {
-    if (run.@"error".len == 0) return gpa.print("[ymir down] {s} ({t}) ended: {t}", .{ run.id, run.agent, run.state });
-    return gpa.print("[ymir down] {s} ({t}) ended: {t} — {s}", .{ run.id, run.agent, run.state, run.@"error" });
+    if (run.@"error".len == 0) return gpa.print(
+        "[ymir down] {s} ({t}) ended: {t}",
+        .{ run.id, run.agent, run.state },
+    );
+    return gpa.print(
+        "[ymir down] {s} ({t}) ended: {t} — {s}",
+        .{ run.id, run.agent, run.state, run.@"error" },
+    );
 }
 
 /// The error of a running row that no entry held when the scheduler adopted it: no process
@@ -973,12 +1009,18 @@ const FakeRunners = struct {
 
     fn spawn(context: *anyopaque, run: *const Run) void {
         const fake: *FakeRunners = @ptrCast(@alignCast(context));
-        fake.spawned.append(testing.allocator, testing.allocator.dupe(u8, run.id) catch unreachable) catch unreachable;
+        fake.spawned.append(
+            testing.allocator,
+            testing.allocator.dupe(u8, run.id) catch unreachable,
+        ) catch unreachable;
     }
 
     fn kill(context: *anyopaque, run: *const Run) void {
         const fake: *FakeRunners = @ptrCast(@alignCast(context));
-        fake.killed.append(testing.allocator, testing.allocator.dupe(u8, run.id) catch unreachable) catch unreachable;
+        fake.killed.append(
+            testing.allocator,
+            testing.allocator.dupe(u8, run.id) catch unreachable,
+        ) catch unreachable;
     }
 
     fn deinit(fake: *FakeRunners) void {
@@ -1050,7 +1092,10 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     const p = try s.start(try new_run("yw_p", "sup:s1", false));
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     try testing.expectEqual(@as(usize, 2), rig.runners.spawned.items.len);
-    try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } } } });
+    try s.send(.{ .turn_ended = .{
+        .run = p,
+        .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
+    } });
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
     // The parent heard the end: its wait ended and a new runner started from its session.
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
@@ -1060,7 +1105,9 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqual(@as(usize, 1), mails.len);
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nUsage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
+        "Usage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
 }
 
 test "workers scheduler: the end notice's subtree cost and tokens add the child runs; own is the run's" {
@@ -1072,10 +1119,22 @@ test "workers scheduler: the end notice's subtree cost and tokens add the child 
     const c = try s.start(try new_run("yw_c", "yw_p", false));
     const g = try s.start(try new_run("yw_g", "yw_c", false));
     const other = try s.start(try new_run("yw_o", "sup:s1", false));
-    try s.send(.{ .usage = .{ .run = p, .call = .{ .input = 10, .output = 5, .cost = 0.25, .calls = 1 } } });
-    try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 100, .output = 20, .cost = 0.5, .calls = 1 } } });
-    try s.send(.{ .usage = .{ .run = g, .call = .{ .input = 1, .output = 1, .cost = 1.0, .calls = 1 } } });
-    try s.send(.{ .usage = .{ .run = other, .call = .{ .input = 1000, .output = 1000, .cost = 8.0, .calls = 1 } } });
+    try s.send(.{ .usage = .{
+        .run = p,
+        .call = .{ .input = 10, .output = 5, .cost = 0.25, .calls = 1 },
+    } });
+    try s.send(.{ .usage = .{
+        .run = c,
+        .call = .{ .input = 100, .output = 20, .cost = 0.5, .calls = 1 },
+    } });
+    try s.send(.{ .usage = .{
+        .run = g,
+        .call = .{ .input = 1, .output = 1, .cost = 1.0, .calls = 1 },
+    } });
+    try s.send(.{ .usage = .{
+        .run = other,
+        .call = .{ .input = 1000, .output = 1000, .cost = 8.0, .calls = 1 },
+    } });
     try s.send(.{ .turn_ended = .{ .run = g, .end = .{ .done = "g" } } });
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "c" } } });
     try s.send(.{ .turn_ended = .{ .run = p, .end = .{ .done = "p" } } });
@@ -1084,7 +1143,11 @@ test "workers scheduler: the end notice's subtree cost and tokens add the child 
     try testing.expectEqual(@as(usize, 1), mails.len);
     // Own: the run's cost. Subtree: the run and its child and grandchild, not the sibling.
     try testing.expect(std.mem.find(u8, mails[0].text, "answer cost own: reported $0.25;") != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, "subtree: reported $1.75 (excludes summaries and keepwarm)") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        mails[0].text,
+        "subtree: reported $1.75 (excludes summaries and keepwarm)",
+    ) != null);
     // The token count is the subtree's: 15 + 120 + 2.
     try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 1 turns, 137 tokens,") != null);
 }
@@ -1098,8 +1161,22 @@ test "workers scheduler: a run's end lets its claims go; the next in line gets t
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const a = try s.start(try new_run("yw_a", "sup:s1", false));
-    try testing.expect((try db_module.claim_take(rig.t.db, arena, "yw_a", "/p/src/", 0, 1)).granted);
-    try testing.expect(!(try db_module.claim_take(rig.t.db, arena, "yw_b", "/p/src/a.zig", 0, 2)).granted);
+    try testing.expect((try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_a",
+        "/p/src/",
+        0,
+        1,
+    )).granted);
+    try testing.expect(!(try db_module.claim_take(
+        rig.t.db,
+        arena,
+        "yw_b",
+        "/p/src/a.zig",
+        0,
+        2,
+    )).granted);
     try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .done = "done" } } });
     const bus = try db_module.bus_load(rig.t.db, arena);
     try testing.expectEqual(@as(usize, 1), bus.holds.items.len);
@@ -1124,14 +1201,21 @@ test "workers scheduler: a turn without report tells the parent its last text, t
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
         try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
-        try testing.expectEqualStrings("[ymir_worker no_report] **worker** (runId `yw_w`) wa\n\nStatus: queued: report_nudge\nIts turn ended without report{}; the host asked it once to call report{}. Next: wait for its end (it comes next), or steer or cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
+        try testing.expectEqualStrings("[ymir_worker no_report] **worker** (runId `yw_w`) wa\n\n" ++
+            "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it " ++
+            "once to call report{}. Next: wait for its end (it comes next), or steer or " ++
+            "cancel it.\n\nLast text:\nREPORT ALPHA", mails[0].text);
     }
     // The nudged turn ends: the end notice follows; no second nudge.
     try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa"));
+    try testing.expect(std.mem.startsWith(
+        u8,
+        mails[0].text,
+        "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
+    ));
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
@@ -1168,8 +1252,14 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     // A start needs no confirm at any quota percentage: quota is data only.
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
-    const failure: @import("../providers/types.zig").Failure = .{ .class = .retryable, .message = "HTTP 429: usage limit reached" };
-    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = run_module.cause_of_failure(failure), .@"error" = failure.message } } } });
+    const failure: @import("../providers/types.zig").Failure = .{
+        .class = .retryable,
+        .message = "HTTP 429: usage limit reached",
+    };
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = run_module.cause_of_failure(failure),
+        .@"error" = failure.message,
+    } } } });
     const run = s.actor.get(w);
     try testing.expectEqual(run_module.State.failed, run.state);
     try testing.expectEqual(run_module.EndCause.quota, run.cause);
@@ -1180,7 +1270,8 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** (runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** " ++
+        "(runId `yw_w`, exit 1) (failed: HTTP 429: usage limit reached) · cause quota\n"));
     // The run row keeps the error for every client that reads it.
     const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
     defer {
@@ -1210,7 +1301,10 @@ test "workers scheduler: a turn end whose row writes fail still ends the run and
     // The parent heard the end: its notice is mail, and a new runner started from its session.
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "yw_p"));
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
-    try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[rig.runners.spawned.items.len - 1]);
+    try testing.expectEqualStrings(
+        "yw_p",
+        rig.runners.spawned.items[rig.runners.spawned.items.len - 1],
+    );
 }
 
 /// The state of run `id` in its row.
@@ -1231,7 +1325,8 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     testing.log_level = .err;
     defer testing.log_level = .warn;
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
-    try rig.t.db.exec("CREATE TRIGGER no_end BEFORE UPDATE ON run WHEN NEW.state <> 'running' BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try rig.t.db.exec("CREATE TRIGGER no_end BEFORE UPDATE ON run WHEN NEW.state <> 'running' " ++
+        "BEGIN SELECT RAISE(ABORT, 'test'); END");
     // The cancel holds in memory and the parent hears it; the row still says running.
     try s.send(.{ .cancel = .{ .run = w } });
     try testing.expectEqual(run_module.State.cancelled, s.actor.get(w).state);
@@ -1260,14 +1355,16 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
     defer rig.deinit();
     var s = rig.scheduler(NoticeHook.none);
     defer s.deinit();
-    // The warnings of the unsaved answer and row are expected here: only errors go to the test output.
+    // The warnings of the unsaved answer and row are expected here: only errors go to the test
+    // output.
     testing.log_level = .err;
     defer testing.log_level = .warn;
     const search = @import("../search/search.zig");
     const index = try search.prepare(testing.allocator, rig.t.db);
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     const o = try s.start(try new_run("yw_o", "sup:s2", false));
-    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = " ++
+        "'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
     s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
     // The run ended in memory and keeps its answer; the row has none.
     try testing.expectEqual(run_module.State.done, s.actor.get(w).state);
@@ -1287,7 +1384,10 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
     // Another run ends later and the report scan marks its time.
     rig.fake_clock.set_wall_ms(2_000);
     try s.send(.{ .turn_ended = .{ .run = o, .end = .{ .done = "The emu report." } } });
-    try testing.expectEqual(sources.Synced{ .written = 1, .scanned = 1 }, try sources.sync_reports(testing.allocator, index));
+    try testing.expectEqual(
+        sources.Synced{ .written = 1, .scanned = 1 },
+        try sources.sync_reports(testing.allocator, index),
+    );
     // A tick while the store refuses keeps the answer.
     try s.send(.tick);
     try testing.expectEqualStrings("The wombat report.", s.actor.entries.items[w].answer_unsaved.?);
@@ -1308,10 +1408,16 @@ test "workers scheduler: an answer write that fails keeps the answer; a later ti
         try testing.expectEqualStrings("The wombat report.", answer);
     }
     // The row ended before the scan's mark: the scan reads the rows again and indexes it.
-    try testing.expectEqual(sources.Synced{ .written = 1, .scanned = 2 }, try sources.sync_reports(testing.allocator, index));
+    try testing.expectEqual(
+        sources.Synced{ .written = 1, .scanned = 2 },
+        try sources.sync_reports(testing.allocator, index),
+    );
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqual(1, (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len);
+    try testing.expectEqual(
+        1,
+        (try search.query(arena.allocator(), index, .{ .text = "wombat" })).len,
+    );
     // No second end notice.
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
@@ -1326,7 +1432,8 @@ test "workers scheduler: the close writes a waiting answer with its row once mor
     var closed = false;
     defer if (!closed) s.deinit();
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
-    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = 'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
+    try rig.t.db.exec("CREATE TRIGGER no_answer BEFORE UPDATE OF answer ON run WHEN NEW.id = " ++
+        "'yw_w' AND NEW.answer <> OLD.answer BEGIN SELECT RAISE(ABORT, 'test'); END");
     s.send_end(.{ .turn_ended = .{ .run = w, .end = .{ .done = "The wombat report." } } });
     try testing.expect(s.actor.entries.items[w].answer_unsaved != null);
     try rig.t.db.exec("DROP TRIGGER no_answer");
@@ -1343,7 +1450,10 @@ test "workers scheduler: a kept answer is cut at the limit, at the start of a UT
     defer testing.allocator.free(answer);
     @memset(answer, 'a');
     try testing.expectEqual(ANSWER_KEPT_BYTES_MAX, answer_kept_len(answer));
-    try testing.expectEqual(ANSWER_KEPT_BYTES_MAX, answer_kept_len(answer[0..ANSWER_KEPT_BYTES_MAX]));
+    try testing.expectEqual(
+        ANSWER_KEPT_BYTES_MAX,
+        answer_kept_len(answer[0..ANSWER_KEPT_BYTES_MAX]),
+    );
     // A 3-byte character across the limit is left out whole.
     @memcpy(answer[ANSWER_KEPT_BYTES_MAX - 1 ..][0..3], "\u{20ac}");
     try testing.expectEqual(ANSWER_KEPT_BYTES_MAX - 1, answer_kept_len(answer));
@@ -1388,7 +1498,9 @@ test "workers scheduler: a tick adopts the live rows that no entry holds; a runn
         const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
         defer db_module.Mail.free_all(testing.allocator, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
-        try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] **worker** (runId `yw_r`, exit 1) (died: no scheduler held it (its record was lost); its agent is gone) · cause crash"));
+        try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker FAILED] " ++
+            "**worker** (runId `yw_r`, exit 1) (died: no scheduler held it (its record was " ++
+            "lost); its agent is gone) · cause crash"));
     }
     // The queued one runs; the sleeping one sleeps on.
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_q").?).state);
@@ -1413,11 +1525,17 @@ test "workers scheduler: a monitor gets the down notice; there is no other end t
     const w = try s.start(try new_run("yw_w", "sup:s1", false));
     try db_module.link_add(rig.t.db, "yw_m", "yw_w", .monitor);
     try db_module.link_add(rig.t.db, "yw_x", "yw_w", .link);
-    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{ .cause = .tool, .@"error" = "bad tool" } } } });
+    try s.send(.{ .turn_ended = .{
+        .run = w,
+        .end = .{ .failed = .{ .cause = .tool, .@"error" = "bad tool" } },
+    } });
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "yw_m", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir down] yw_w (worker) ended: failed — bad tool", mails[0].text);
+    try testing.expectEqualStrings(
+        "[ymir down] yw_w (worker) ended: failed — bad tool",
+        mails[0].text,
+    );
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.t.db, "yw_x"));
     var old = try rig.t.db.prepare("SELECT count(*) FROM mail WHERE text LIKE '%[ymir end]%'");
     defer old.finalize();
@@ -1452,13 +1570,20 @@ test "workers scheduler: a mail row wakes a sleeping run; worktrees are prepared
     try s.send(.{ .turn_ended = .{ .run = a, .end = .{ .wait = .{ .kind = .message } } } });
     try s.check_mail();
     try testing.expectEqual(run_module.State.sleeping, s.actor.get(a).state);
-    _ = try db_module.mail_send(rig.t.db, .{ .sender = "main", .recipient = "yw_a", .text = "go" }, 5);
+    _ = try db_module.mail_send(
+        rig.t.db,
+        .{ .sender = "main", .recipient = "yw_a", .text = "go" },
+        5,
+    );
     try s.check_mail();
     try testing.expectEqual(run_module.State.running, s.actor.get(a).state);
     const w = try s.start(try new_run("yw_w", "sup:s1", true));
     try testing.expectEqualSlices(u32, &.{w}, rig.preparer.begun.items);
     try testing.expectEqual(run_module.State.queued, s.actor.get(w).state);
-    try s.send(.{ .prepared = .{ .run = w, .outcome = .{ .ready = .{ .path = "/wt", .branch = "ymir/yw_w" } } } });
+    try s.send(.{ .prepared = .{
+        .run = w,
+        .outcome = .{ .ready = .{ .path = "/wt", .branch = "ymir/yw_w" } },
+    } });
     try testing.expectEqual(run_module.State.running, s.actor.get(w).state);
 }
 
@@ -1494,7 +1619,10 @@ test "workers scheduler: cancel and reload after a restart" {
         const c = try s.start(try new_run("yw_c", "sup:s1", false));
         try s.send(.{ .cancel = .{ .run = a } });
         try testing.expectEqualStrings("yw_a", rig.runners.killed.items[0]);
-        try s.send(.{ .turn_ended = .{ .run = b, .end = .{ .wait = .{ .kind = .timer, .until_ms = 99_999 } } } });
+        try s.send(.{ .turn_ended = .{
+            .run = b,
+            .end = .{ .wait = .{ .kind = .timer, .until_ms = 99_999 } },
+        } });
         _ = c;
     }
     var s = rig.scheduler(NoticeHook.none);

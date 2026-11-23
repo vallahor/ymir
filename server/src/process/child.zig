@@ -327,7 +327,8 @@ pub fn run(
     defer child.deinit();
     var timed_out = false;
     if (timeout_ns) |ns| {
-        if (!child.done()) _ = loop.timer_after(ns, TOKEN_TIMEOUT) catch return error.SystemResources;
+        if (!child.done())
+            _ = loop.timer_after(ns, TOKEN_TIMEOUT) catch return error.SystemResources;
     }
     var events: [16]Event = undefined;
     while (!child.done()) {
@@ -386,7 +387,10 @@ fn first_line_pid(text: []const u8) !std.c.pid_t {
 
 test "process child: exit code, success and output" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{ "sh", "-c", "echo out; echo err >&2; exit 3" }, .env = &TEST_ENV }, null);
+    var output = try run_for_test(
+        .{ .argv = &.{ "sh", "-c", "echo out; echo err >&2; exit 3" }, .env = &TEST_ENV },
+        null,
+    );
     defer output.deinit(testing.allocator);
     try testing.expectEqual(End{ .exited = 3 }, output.end);
     try testing.expect(!output.end.success());
@@ -398,7 +402,8 @@ test "process child: exit code, success and output" {
 test "process child: the limits bind the child and what it starts" {
     if (IS_WINDOWS) return error.SkipZigTest;
     // A write past the file size bound fails (SIGXFSZ ends `head`); a smaller one passes.
-    const script = "cd \"$1\" && head -c 4096 /dev/zero > small && head -c 2000000 /dev/zero > big; echo $?";
+    const script =
+        "cd \"$1\" && head -c 4096 /dev/zero > small && head -c 2000000 /dev/zero > big; echo $?";
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -419,7 +424,10 @@ test "process child: the limits bind the child and what it starts" {
 
 test "process child: a signal is an end of its own, not an exit code" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{ "/bin/sh", "-c", "kill -9 $$" }, .env = &TEST_ENV }, null);
+    var output = try run_for_test(
+        .{ .argv = &.{ "/bin/sh", "-c", "kill -9 $$" }, .env = &TEST_ENV },
+        null,
+    );
     defer output.deinit(testing.allocator);
     try testing.expectEqual(End{ .signaled = 9 }, output.end);
     try testing.expect(!output.end.success());
@@ -432,19 +440,31 @@ test "process child: a failed start is never an exit code" {
     try testing.expectEqual(StartFailure.Reason.not_found, missing.end.failed_start.reason);
     try testing.expect(!missing.end.success());
 
-    var not_in_path = try run_for_test(.{ .argv = &.{"ymir-no-such-program"}, .env = &TEST_ENV }, null);
+    var not_in_path = try run_for_test(
+        .{ .argv = &.{"ymir-no-such-program"}, .env = &TEST_ENV },
+        null,
+    );
     defer not_in_path.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.not_found, not_in_path.end.failed_start.reason);
 
     var not_executable = try run_for_test(.{ .argv = &.{"/etc/hosts"}, .env = &TEST_ENV }, null);
     defer not_executable.deinit(testing.allocator);
-    try testing.expectEqual(StartFailure.Reason.access_denied, not_executable.end.failed_start.reason);
+    try testing.expectEqual(
+        StartFailure.Reason.access_denied,
+        not_executable.end.failed_start.reason,
+    );
 
-    var bad_cwd = try run_for_test(.{ .argv = &.{"/bin/pwd"}, .env = &TEST_ENV, .cwd = "/nonexistent" }, null);
+    var bad_cwd = try run_for_test(
+        .{ .argv = &.{"/bin/pwd"}, .env = &TEST_ENV, .cwd = "/nonexistent" },
+        null,
+    );
     defer bad_cwd.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.not_found, bad_cwd.end.failed_start.reason);
 
-    var zero_byte = try run_for_test(.{ .argv = &.{ "/bin/echo", "a\x00b" }, .env = &TEST_ENV }, null);
+    var zero_byte = try run_for_test(
+        .{ .argv = &.{ "/bin/echo", "a\x00b" }, .env = &TEST_ENV },
+        null,
+    );
     defer zero_byte.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.bad_argument, zero_byte.end.failed_start.reason);
 
@@ -455,7 +475,10 @@ test "process child: a failed start is never an exit code" {
 
 test "process child: the child gets exactly the given environment and folder" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var env = try run_for_test(.{ .argv = &.{"/usr/bin/env"}, .env = &.{ "A=1", "B=two words" } }, null);
+    var env = try run_for_test(
+        .{ .argv = &.{"/usr/bin/env"}, .env = &.{ "A=1", "B=two words" } },
+        null,
+    );
     defer env.deinit(testing.allocator);
     try testing.expectEqual(End{ .exited = 0 }, env.end);
     try testing.expectEqualStrings("A=1\nB=two words\n", env.stdout);
@@ -467,7 +490,10 @@ test "process child: the child gets exactly the given environment and folder" {
 
 test "process child: the child reads the given stdin bytes, then the end of the stream" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = "line 1\nline 2\n" }, null);
+    var output = try run_for_test(
+        .{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = "line 1\nline 2\n" },
+        null,
+    );
     defer output.deinit(testing.allocator);
     try testing.expectEqual(End{ .exited = 0 }, output.end);
     try testing.expectEqualStrings("line 1\nline 2\n", output.stdout);
@@ -475,7 +501,10 @@ test "process child: the child reads the given stdin bytes, then the end of the 
     const too_big = try testing.allocator.alloc(u8, STDIN_MAX + 1);
     defer testing.allocator.free(too_big);
     @memset(too_big, 'x');
-    var refused = try run_for_test(.{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = too_big }, null);
+    var refused = try run_for_test(
+        .{ .argv = &.{"/bin/cat"}, .env = &TEST_ENV, .stdin = too_big },
+        null,
+    );
     defer refused.deinit(testing.allocator);
     try testing.expectEqual(StartFailure.Reason.bad_argument, refused.end.failed_start.reason);
 }
@@ -495,7 +524,10 @@ test "process child: capture stops at its bound and counts the rest" {
 
 test "process child: the run timeout kills the group" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    var output = try run_for_test(.{ .argv = &.{ "/bin/sleep", "10" }, .env = &TEST_ENV }, 50 * std.time.ns_per_ms);
+    var output = try run_for_test(
+        .{ .argv = &.{ "/bin/sleep", "10" }, .env = &TEST_ENV },
+        50 * std.time.ns_per_ms,
+    );
     defer output.deinit(testing.allocator);
     try testing.expect(output.timed_out);
     try testing.expect(output.killed);
@@ -503,7 +535,10 @@ test "process child: the run timeout kills the group" {
 }
 
 /// Starts `argv` on a loop, waits for the first stdout line (a pid), then calls `stop`.
-fn run_and_stop(argv: []const []const u8, grace_ns: u64) !struct { end: End, killed: bool, grandchild: std.c.pid_t, pid: std.c.pid_t } {
+fn run_and_stop(
+    argv: []const []const u8,
+    grace_ns: u64,
+) !struct { end: End, killed: bool, grandchild: std.c.pid_t, pid: std.c.pid_t } {
     var system: SystemClock = .init(testing.io);
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
     defer loop.deinit();
@@ -531,7 +566,10 @@ fn run_and_stop(argv: []const []const u8, grace_ns: u64) !struct { end: End, kil
 
 test "process child: cancel ends the whole group" {
     if (IS_WINDOWS) return error.SkipZigTest;
-    const result = try run_and_stop(&.{ "/bin/sh", "-c", "sleep 100 & echo $!; wait" }, std.time.ns_per_s);
+    const result = try run_and_stop(
+        &.{ "/bin/sh", "-c", "sleep 100 & echo $!; wait" },
+        std.time.ns_per_s,
+    );
     try testing.expectEqual(End{ .signaled = 15 }, result.end);
     try testing.expect(result.killed);
     try expect_process_gone(result.grandchild);
@@ -554,7 +592,12 @@ test "process child: no zombie after reap, and nothing left in the group" {
     defer loop.deinit();
     var child: Child = undefined;
     // The program exits at once and leaves a background child in its group.
-    child.start(testing.allocator, &loop, .{ .argv = &.{ "/bin/sh", "-c", "sleep 100 & echo $!" }, .env = &TEST_ENV }, 0);
+    child.start(
+        testing.allocator,
+        &loop,
+        .{ .argv = &.{ "/bin/sh", "-c", "sleep 100 & echo $!" }, .env = &TEST_ENV },
+        0,
+    );
     defer child.deinit();
     var events: [8]Event = undefined;
     var rounds: u32 = 0;
@@ -563,7 +606,10 @@ test "process child: no zombie after reap, and nothing left in the group" {
     }
     try testing.expectEqual(End{ .exited = 0 }, child.end.?);
     var status: c_int = 0;
-    try testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(child.os.pid, &status, std.c.W.NOHANG));
+    try testing.expectEqual(
+        @as(std.c.pid_t, -1),
+        std.c.waitpid(child.os.pid, &status, std.c.W.NOHANG),
+    );
     try testing.expectEqual(std.c.E.CHILD, std.c.errno(@as(c_int, -1)));
     try expect_process_gone(child.os.pid);
     try expect_process_gone(try first_line_pid(child.stdout.data.items));
@@ -575,7 +621,12 @@ test "process child: deinit of a running child kills and reaps it" {
     var loop = try Loop.init(testing.allocator, testing.io, system.clock(), .{});
     defer loop.deinit();
     var child: Child = undefined;
-    child.start(testing.allocator, &loop, .{ .argv = &.{ "/bin/sleep", "100" }, .env = &TEST_ENV }, 0);
+    child.start(
+        testing.allocator,
+        &loop,
+        .{ .argv = &.{ "/bin/sleep", "100" }, .env = &TEST_ENV },
+        0,
+    );
     try testing.expect(child.end == null);
     const pid = child.os.pid;
     child.deinit();

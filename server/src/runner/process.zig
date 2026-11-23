@@ -84,8 +84,10 @@ const Focus = @import("../agent/focus.zig");
 const explore_module = @import("../harness/explore.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
-pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]\n";
-pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
+pub const USAGE = "usage: ymir-server --run --root DIR --session ID [--backend ymir|claude-code|" ++
+    "fake] [--cwd DIR] [--state DIR]\n";
+pub const WORKER_USAGE =
+    "usage: ymir-server --run --worker --session RUN --cwd DIR --session-db FILE [--model M]\n";
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -116,10 +118,16 @@ const FFF_FOLDER = "fff";
 /// The instruction files of the system tail, looked for in the launch folder.
 const INSTRUCTION_FILES = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
+const BackendArg = union(enum) {
+    unspecified,
+    invalid,
+    selected: Backend,
+};
+
 const Args = struct {
     root: ?[]const u8 = null,
     session: ?[]const u8 = null,
-    backend: ?[]const u8 = null,
+    backend: BackendArg = .unspecified,
     cwd: ?[]const u8 = null,
     state: ?[]const u8 = null,
     /// `--worker`: the runner of a worker run. It has no session wire: it runs the run's
@@ -130,7 +138,16 @@ const Args = struct {
 };
 
 /// The flags of the runner command line.
-const Flag = enum { @"--worker", @"--session-db", @"--model", @"--root", @"--session", @"--backend", @"--cwd", @"--state" };
+const Flag = enum {
+    @"--worker",
+    @"--session-db",
+    @"--model",
+    @"--root",
+    @"--session",
+    @"--backend",
+    @"--cwd",
+    @"--state",
+};
 
 fn parse_args(args: []const []const u8) ?Args {
     var parsed: Args = .{};
@@ -151,14 +168,18 @@ fn parse_args(args: []const []const u8) ?Args {
             .@"--model" => parsed.model = value,
             .@"--root" => parsed.root = value,
             .@"--session" => parsed.session = value,
-            .@"--backend" => parsed.backend = value,
+            .@"--backend" => parsed.backend = if (claude_module.backend_of(value)) |backend|
+                .{ .selected = backend }
+            else |_|
+                .invalid,
             .@"--cwd" => parsed.cwd = value,
             .@"--state" => parsed.state = value,
         }
     }
     if (parsed.worker) {
         // A worker's flags each need a value; the session runner's own flags are not its.
-        if (parsed.root != null or parsed.backend != null or parsed.state != null) return null;
+        if (parsed.root != null or parsed.backend != .unspecified or parsed.state != null)
+            return null;
         for ([_]?[]const u8{ parsed.session, parsed.cwd, parsed.session_db }) |value| {
             if (value == null or value.?.len == 0) return null;
         }
@@ -212,7 +233,8 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
 fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
     const first = run_row.resume_text.len == 0;
     const task = if (first and run_row.wt_notice.len > 0)
-        try arena.print("{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++ "{s}", .{ run_row.task, run_row.wt_notice })
+        try arena.print("{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++
+            "{s}", .{ run_row.task, run_row.wt_notice })
     else
         run_row.task;
     const head = if (first) task else run_row.resume_text;
@@ -297,7 +319,12 @@ fn step_anchor(
 
 /// A worker's prompt; its first one is its start notice, with the `<start_evidence>` of its
 /// brief (`AgentTool.start_notice`). A resumed or woken worker's prompt is a plain request.
-fn worker_start_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun, tool: *AgentTool) ![]const u8 {
+fn worker_start_prompt(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    run_row: WorkerRun,
+    tool: *AgentTool,
+) ![]const u8 {
     const text = try worker_prompt(arena, root, run_row);
     if (run_row.resume_text.len > 0) return text;
     // The evidence reads are bounded; nothing stops the start before the turn.
@@ -311,7 +338,19 @@ fn worker_start_prompt(arena: std.mem.Allocator, root: []const u8, run_row: Work
 /// its replies come from main and main hears them. False: a session's project has no
 /// project.db, so the runner has none. `own_db` is the runner's session.db: the caller's
 /// context of a consult with `context=full`.
-fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, layout: *const paths.StateLayout, root: []const u8, launch: []const u8, session_id: []const u8, own_db: []const u8, worker_run: ?WorkerRun) OpenCoordinationError!bool {
+fn open_coordination(
+    coordination: *Coordination,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    arena: std.mem.Allocator,
+    layout: *const paths.StateLayout,
+    root: []const u8,
+    launch: []const u8,
+    session_id: []const u8,
+    own_db: []const u8,
+    worker_run: ?WorkerRun,
+) OpenCoordinationError!bool {
     const os = paths.Os.native;
     const project_db = try paths.project_file(arena, os, root, .project_db);
     if (worker_run == null) std.Io.Dir.cwd().access(io, project_db, .{}) catch |err| switch (err) {
@@ -320,7 +359,10 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
     };
     const planner_db = try layout.file(arena, os, "planner.db");
     // The open of planner.db below reports a folder that is not there.
-    std.Io.Dir.cwd().createDirPath(io, layout.root) catch |err| std.log.warn("coordination: the state folder was not made: {t}", .{err});
+    std.Io.Dir.cwd().createDirPath(io, layout.root) catch |err| std.log.warn(
+        "coordination: the state folder was not made: {t}",
+        .{err},
+    );
     const caller: Coordinator.Caller = if (worker_run) |run_row| .{
         .id = run_row.id,
         .session = session_id,
@@ -349,7 +391,8 @@ fn open_coordination(coordination: *Coordination, gpa: std.mem.Allocator, io: st
     return true;
 }
 
-const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError || Coordination.OpenError;
+const OpenCoordinationError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError ||
+    Coordination.OpenError;
 
 /// The file undo's job check: a background job of the session's shells runs now.
 fn jobs_running(context: *anyopaque) bool {
@@ -359,7 +402,11 @@ fn jobs_running(context: *anyopaque) bool {
 
 /// Main's session id when session `session_id` is an oracle; null: it is not, or its
 /// session.db does not open yet.
-fn oracle_source_of(arena: std.mem.Allocator, root: []const u8, session_id: []const u8) ?[]const u8 {
+fn oracle_source_of(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    session_id: []const u8,
+) ?[]const u8 {
     // A path that does not form names no session.db: the session is no oracle yet.
     const db_path = session.db_path(arena, root, session_id) catch return null;
     const source = oracle_seed.source_of(arena, db_path) orelse return null;
@@ -368,7 +415,12 @@ fn oracle_source_of(arena: std.mem.Allocator, root: []const u8, session_id: []co
 }
 
 /// Runs the runner until stdin ends. `args` follow `--run`. Returns the exit code.
-pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer, err_out: *std.Io.Writer) !u8 {
+pub fn run(
+    init: std.process.Init,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+) !u8 {
     const parsed = parse_args(args) orelse {
         try err_out.writeAll(if (has_worker_flag(args)) WORKER_USAGE else USAGE);
         return 2;
@@ -396,48 +448,111 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         }
     };
 
-    const current = paths.real_path(arena, io, ".") catch return fail.send(out, session_id, "the session runner did not open: no working folder");
+    const current = paths.real_path(arena, io, ".") catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: no working folder",
+    );
     // A worker's project is the one of the host's workers folder (`<root>/.ymir/local`).
     const root_text = if (parsed.worker) worker_root: {
-        const dir = init.environ_map.get(WORKERS_DIR_ENV) orelse return fail.send(out, session_id, "the worker runner did not open: " ++ WORKERS_DIR_ENV ++ " is not set");
+        const dir = init.environ_map.get(WORKERS_DIR_ENV) orelse return fail.send(
+            out,
+            session_id,
+            "the worker runner did not open: " ++ WORKERS_DIR_ENV ++ " is not set",
+        );
         const state = std.fs.path.dirname(dir) orelse break :worker_root dir;
         break :worker_root std.fs.path.dirname(state) orelse state;
     } else parsed.root.?;
-    const root = paths.absolute(arena, os, current, root_text) catch return fail.send(out, session_id, "the session runner did not open: Project");
-    const launch = if (parsed.cwd) |cwd| paths.absolute(arena, os, current, cwd) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
+    const root = paths.absolute(arena, os, current, root_text) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: Project",
+    );
+    const launch = if (parsed.cwd) |cwd| paths.absolute(
+        arena,
+        os,
+        current,
+        cwd,
+    ) catch return fail.send(out, session_id, "the session runner did not open: Project") else root;
     // A worker's run row: its prompt, its policy chain, its security mode and its role.
     const worker_run: ?WorkerRun = if (parsed.worker)
         (worker_run_of(arena, root, session_id) catch |err| no_run: {
             std.log.warn("runner: the run row did not read: {t}", .{err});
             break :no_run null;
-        }) orelse return fail.send(out, session_id, "the worker runner did not open: the run is not in project.db")
-    else
-        null;
-    const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(arena, os, current, path) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
-    // "ymir" (the default), "claude-code", or "fake": the agent with no model. Another name
-    // ends the runner before session.db is made.
-    const backend: ?Backend = if (parsed.backend) |text| claude_module.backend_of(text) catch {
-        _ = try fail.send(
+        }) orelse return fail.send(
             out,
             session_id,
-            Runner.open_error_text(&message_buffer, session_id, error.Backend, 0),
-        );
-        return 2;
-    } else null;
+            "the worker runner did not open: the run is not in project.db",
+        )
+    else
+        null;
+    const session_db: ?[]const u8 = if (parsed.session_db) |path| paths.absolute(
+        arena,
+        os,
+        current,
+        path,
+    ) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
+    // "ymir" (the default), "claude-code", or "fake": the agent with no model. Another name
+    // ends the runner before session.db is made.
+    const backend: ?Backend = switch (parsed.backend) {
+        .unspecified => null,
+        .selected => |backend| backend,
+        .invalid => {
+            _ = try fail.send(
+                out,
+                session_id,
+                Runner.open_error_text(&message_buffer, session_id, error.Backend, 0),
+            );
+            return 2;
+        },
+    };
 
-    const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(out, session_id, "the session runner did not open: no home folder");
-    var layout = paths.state_layout(gpa, os, folders, paths.state_override(parsed.state, init.environ_map), current) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
+    const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: no home folder",
+    );
+    var layout = paths.state_layout(
+        gpa,
+        os,
+        folders,
+        paths.state_override(parsed.state, init.environ_map),
+        current,
+    ) catch return fail.send(out, session_id, "the session runner did not open: no state folder");
     defer layout.deinit(gpa);
-    const session_folder = if (session_db) |path| std.fs.path.dirname(path) orelse root else try paths.run_file(arena, os, root, .session, session_id);
+    const session_folder = if (session_db) |path|
+        std.fs.path.dirname(path) orelse root
+    else
+        try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
-    const workspace_trust = try workspace_trust_of(arena, io, &layout, init.environ_map, trust_folder(worker_run != null, root, launch));
+    const workspace_trust = try workspace_trust_of(
+        arena,
+        io,
+        &layout,
+        init.environ_map,
+        trust_folder(worker_run != null, root, launch),
+    );
     const user_checks = try layout.file(arena, os, "checks.json");
     const loads = try tree_loads(arena, io, user_checks, root, launch, workspace_trust);
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
-    const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, workspace_trust.tree()) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
-    const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
+    const loaded = files.load(
+        arena,
+        io,
+        std.Io.Dir.cwd(),
+        settings_files,
+        workspace_trust.tree(),
+    ) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: the settings did not load",
+    );
+    const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: no temporary folder",
+    );
     // A worker writes only in its own folder (its worktree): that is its workspace.
     const account_home = paths.account_home(arena) catch return fail.send(
         out,
@@ -455,7 +570,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var mode_override: ?policy_layers.Mode = null;
     if (security_word.len > 0) {
         mode_override = policy_layers.Mode.parse(security_word) orelse
-            return fail.send(out, session_id, try arena.print("the session runner did not open: YMIR_SECURITY has an unknown mode \"{s}\"", .{security_word}));
+            return fail.send(out, session_id, try arena.print(
+                "the session runner did not open: YMIR_SECURITY has an unknown mode \"{s}\"",
+                .{security_word},
+            ));
     }
     var role: policy_layers.Role = .main;
     var chain: ?[]const u8 = null;
@@ -490,7 +608,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     defer if (asker_db) |*db| db.close();
     if (asker_db) |db| gate.asker = .{ .db = db };
     // The grants of earlier session and project answers hold from the start.
-    for (try settings_layers.grants_of(arena, &loaded.stack, "policy_grants")) |entry| try gate.grant(entry);
+    for (try settings_layers.grants_of(
+        arena,
+        &loaded.stack,
+        "policy_grants",
+    )) |entry| try gate.grant(entry);
     // The session's tools: every shell in the OS sandbox, its network through the proxy. It
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
@@ -519,7 +641,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .env = shell_env,
         .policy = &gate.policy,
         .stack = &loaded.stack,
-        .spill_dir = try spill_module.session_folder(arena, try spill_module.root_of(arena, io, tmp), session_id),
+        .spill_dir = try spill_module.session_folder(
+            arena,
+            try spill_module.root_of(arena, io, tmp),
+            session_id,
+        ),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
         .secrets = &secrets.known,
         .guard = sandbox_guard,
@@ -527,7 +653,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .settings_files = settings_files,
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
-    }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
+    }) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: the tools did not start",
+    );
     defer session_tools.deinit(gpa, io);
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
     // their tools (the defer of `models` runs first).
@@ -546,7 +676,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         servers.deinit();
         gpa.destroy(servers);
     };
-    var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), if (mcp_servers) |servers| try servers.listed(arena) else &.{});
+    var mcp_set: mcp.tools.Set = try .build(
+        arena,
+        session_tools.tools(),
+        if (mcp_servers) |servers| try servers.listed(arena) else &.{},
+    );
     for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
     // The plugins the user trusted and enabled for this root. They outlive the catalog and
     // the runner, which call them.
@@ -559,7 +693,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .store_path = try layout.file(arena, os, plugin.consent.STORE_FILE),
         .root = root,
         .built_in_providers = built_in,
-        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(init.environ_map) },
+        .services = .{
+            .transport = service_http.transport(),
+            .credentials = .of_environ(init.environ_map),
+        },
     });
     defer plugins.deinit();
     // The user's question card of ask_user{}: before the coordination that points at it.
@@ -568,7 +705,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // The coordination tools; they outlive the session's catalog, which points at them.
     var coordination: Coordination = undefined;
     const own_db = session_db orelse try session.db_path(arena, root, session_id);
-    const coordinated = open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, launch, session_id, own_db, worker_run) catch |err| no_tools: {
+    const coordinated = open_coordination(
+        &coordination,
+        gpa,
+        io,
+        system_clock.clock(),
+        arena,
+        &layout,
+        root,
+        launch,
+        session_id,
+        own_db,
+        worker_run,
+    ) catch |err| no_tools: {
         std.log.warn("coordination: the tools did not open: {t}", .{err});
         break :no_tools false;
     };
@@ -577,7 +726,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     if (coordinated and worker_run != null) {
         const risk = try settings_layers.risk_review(arena, &loaded.stack);
-        coordination.risk = .{ .on = risk.on, .model = risk.model, .timeout_ms = @as(i64, risk.timeout_minutes) * 60_000 };
+        coordination.risk = .{
+            .on = risk.on,
+            .model = risk.model,
+            .timeout_ms = @as(i64, risk.timeout_minutes) * 60_000,
+        };
     }
     // The test runners and the gate: the user's checks.json, then the project's, key by key.
     const checks = try checks_config.load(arena, io, loads.checks_files);
@@ -587,11 +740,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     checks_with_parsers.io = io;
     checks_with_parsers.files = loads.checks_files;
     session_tools.harness.checks = checks_with_parsers;
-    session_tools.harness.context.grep_column = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_GREP_COL") orelse "") == .@"1";
+    session_tools.harness.context.grep_column = std.meta.stringToEnum(
+        EnvSwitch,
+        init.environ_map.get("YMIR_GREP_COL") orelse "",
+    ) == .@"1";
     // The backends of grep and find: fff from YMIR_FFF_LIB, the installed version or the one
     // beside the binary, then rg from PATH.
     var program_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const program_folder: ?[]const u8 = if (std.process.executableDirPath(io, &program_buffer)) |length| program_buffer[0..length] else |err| folder: {
+    const program_folder: ?[]const u8 = if (std.process.executableDirPath(
+        io,
+        &program_buffer,
+    )) |length| program_buffer[0..length] else |err| folder: {
         std.log.debug("search: no program folder: {t}", .{err});
         break :folder null;
     };
@@ -626,10 +785,18 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
         .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
-        .stream_mode = try settings_layers.codemode_stream(arena, &loaded.stack, init.environ_map.get("YMIR_CODEMODE_STREAM")),
+        .stream_mode = try settings_layers.codemode_stream(
+            arena,
+            &loaded.stack,
+            init.environ_map.get("YMIR_CODEMODE_STREAM"),
+        ),
         .policy = &gate,
         .checks = checks_with_parsers,
-    }) catch return fail.send(out, session_id, "the session runner did not open: the tools did not start");
+    }) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: the tools did not start",
+    );
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
     // The items' code takes its colours from the built-in grammars and the store's.
@@ -648,7 +815,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         var refused: plugin.Host.Diagnostics = .{};
         plugins.reload(scratch.allocator(), &refused) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => |refusal| std.log.warn("plugins: no plugin loads: {s}", .{try plugin.Host.describe(scratch.allocator(), refusal, refused)}),
+            else => |refusal| std.log.warn(
+                "plugins: no plugin loads: {s}",
+                .{try plugin.Host.describe(scratch.allocator(), refusal, refused)},
+            ),
         };
     }
     // Without global state, prices are unknown and prefix pins stay in memory.
@@ -682,7 +852,10 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     }, file_system.probe(), session_id, init.environ_map);
     defer undo.deinit();
     // A batch that runs with a background job makes its files uncertain.
-    if (session_tools.harness.shells()) |shells| undo.jobs = .{ .context = shells, .running_fn = jobs_running };
+    if (session_tools.harness.shells()) |shells| undo.jobs = .{
+        .context = shells,
+        .running_fn = jobs_running,
+    };
     const bench_files: telemetry.Files = .of_env(init.environ_map);
     var models: Models = .init(gpa, io, system_clock.clock(), init.environ_map, wants_fake, .{
         .descriptor = undefined,
@@ -690,12 +863,18 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         .session = session_id,
         .parts = .{
             .cwd = launch,
-            .date = (try arena.dupe(u8, session.rfc3339_ms(&date_buffer, system_clock.clock().wall_ms())))[0..10],
+            .date = (try arena.dupe(u8, session.rfc3339_ms(
+                &date_buffer,
+                system_clock.clock().wall_ms(),
+            )))[0..10],
             .instructions = loads.instructions,
             .untrusted_root = loads.untrusted_root,
         },
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
-        .keepwarm = std.meta.stringToEnum(EnvSwitch, init.environ_map.get("YMIR_KEEPWARM") orelse "1") != .@"0",
+        .keepwarm = std.meta.stringToEnum(
+            EnvSwitch,
+            init.environ_map.get("YMIR_KEEPWARM") orelse "1",
+        ) != .@"0",
         .pricer = if (global_db != null) db_pricer.pricer() else .none,
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
@@ -720,31 +899,62 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // coordination, the status changes of the agent's workers; a worker's focus note.
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = if (loads.notes) launch else "" },
-        .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated) coordination.db else null, root),
+        .lesson_hints = .init(gpa, io, system_clock.clock(), if (coordinated)
+            coordination.db
+        else
+            null, root),
     };
     defer note_sources.deinit();
-    if (coordinated) note_sources.workers = .init(gpa, system_clock.clock(), coordination.db, coordination.planner_db, coordination.coordinator.caller.id);
+    if (coordinated) note_sources.workers = .init(
+        gpa,
+        system_clock.clock(),
+        coordination.db,
+        coordination.planner_db,
+        coordination.coordinator.caller.id,
+    );
     if (worker_run) |run_row| if (focus_role_of(run_row.agent) != .off) {
-        const state = try worker_focus(gpa, arena, run_row, if (coordinated) coordination.planner_db else null, system_clock.clock().wall_ms());
-        note_sources.focus = .{ .state = state, .clock = system_clock.clock(), .io = io, .cwd = launch, .notes = loads.notes };
+        const state = try worker_focus(gpa, arena, run_row, if (coordinated)
+            coordination.planner_db
+        else
+            null, system_clock.clock().wall_ms());
+        note_sources.focus = .{
+            .state = state,
+            .clock = system_clock.clock(),
+            .io = io,
+            .cwd = launch,
+            .notes = loads.notes,
+        };
     };
     models.notes = note_sources.sources();
     if (coordinated) models.fold_block = coordination.fold_block();
     // The model at the start; the runner gives the model in force again before each turn.
     const start_model = parsed.model orelse start_model: {
         const value = try settings_layers.merge(arena, &loaded.stack, "model");
-        break :start_model if (value.value) |json| settings_layers.plain_string(json) orelse "" else "";
+        break :start_model if (value.value) |json|
+            settings_layers.plain_string(json) orelse ""
+        else
+            "";
     };
     try models.select(start_model);
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
-    const claude_own = try claude_settings.own_trees(arena, folders.home, init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "");
-    var claude_profile: ?Profile = if (session_tools.start_profile()) |profile| claude_settings.sandbox_profile(profile, claude_own) else null;
+    const claude_own = try claude_settings.own_trees(
+        arena,
+        folders.home,
+        init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "",
+    );
+    var claude_profile: ?Profile = if (session_tools.start_profile()) |profile|
+        claude_settings.sandbox_profile(profile, claude_own)
+    else
+        null;
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .cwd = launch,
-        .settings_path = try std.fs.path.join(arena, &.{ session_folder, claude_module.SETTINGS_FILE }),
+        .settings_path = try std.fs.path.join(
+            arena,
+            &.{ session_folder, claude_module.SETTINGS_FILE },
+        ),
         .sandbox = .{
             .guard = &session_tools.guard,
             .profile = if (claude_profile) |*profile| profile else null,
@@ -759,9 +969,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // A claude-code session runs on ymir's agent when an enabled provider plugin has the
     // claude-subscription strategy, else in the claude child. A plugin reload settles the
     // route again at the next turn.
-    var backend_agent: claude_module.BackendAgent = .{ .native = models.agent(), .claude = &claude_agent, .registry = &plugins.registry };
+    var backend_agent: claude_module.BackendAgent = .{
+        .native = models.agent(),
+        .claude = &claude_agent,
+        .registry = &plugins.registry,
+    };
     if (coordinated) coordination.agent = backend_agent.agent();
-    var policy_feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = section_on, .grammars = &session_catalog.store, .catalog = &session_catalog, .search = &session_tools.harness.search };
+    var policy_feed: PolicyFeed = .{
+        .gate = &gate,
+        .models = &models,
+        .section_on = section_on,
+        .grammars = &session_catalog.store,
+        .catalog = &session_catalog,
+        .search = &session_tools.harness.search,
+    };
     // A worker's session events go to its session.db only; its stdout has the end line.
     var discard_buffer: [256]u8 = undefined;
     var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
@@ -769,7 +990,20 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // A session asks its limit plugins after each model call; a worker run's usage goes to the
     // host, whose limit route decides on it.
     var limit_route: limit_module.PluginsRoute = .{ .plugins = &plugins };
-    var trust_feed: TrustFeed = .{ .arena = arena, .io = io, .user_checks = user_checks, .root = root, .launch = launch, .models = &models, .harness = &session_tools.harness, .codemode = &session_catalog.codemode, .note_sources = &note_sources, .secrets = &secrets, .sandbox = &session_tools.sandbox, .claude = &claude_agent };
+    var trust_feed: TrustFeed = .{
+        .arena = arena,
+        .io = io,
+        .user_checks = user_checks,
+        .root = root,
+        .launch = launch,
+        .models = &models,
+        .harness = &session_tools.harness,
+        .codemode = &session_catalog.codemode,
+        .note_sources = &note_sources,
+        .secrets = &secrets,
+        .sandbox = &session_tools.sandbox,
+        .claude = &claude_agent,
+    };
     var runner = Runner.open(gpa, io, runner_out, .{
         .root = root,
         .session = session_id,
@@ -840,10 +1074,17 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         models.set_tooling_source(session_catalog.tooling_source());
         // The codemode description of this agent's form (docs 03b section 1).
         try session_catalog.describe(.{
-            .form = if (worker_run != null) .worker else if (oracle_source_of(scratch.allocator(), root, session_id) != null) .oracle else .main,
+            .form = if (worker_run != null) .worker else if (oracle_source_of(
+                scratch.allocator(),
+                root,
+                session_id,
+            ) != null) .oracle else .main,
             .report = if (worker_run) |run_row| Status.report_expected(&run_row) else false,
             .preferred = try settings_layers.codemode_preferred(scratch.allocator(), &loaded.stack),
-            .project_lines = if (loads.notes) try description.project_lines(scratch.allocator(), io, launch) else &.{},
+            .project_lines = if (loads.notes)
+                try description.project_lines(scratch.allocator(), io, launch)
+            else
+                &.{},
             .outcome = outcome,
         });
     }
@@ -856,7 +1097,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // made here, on first use: without it no row is kept, and an oracle has no capture.
     {
         var log_refusal: store.Refusal = .{};
-        store.ensure(runner.writer.db, @import("../store/schema.zig").in_place.agent_message, &log_refusal) catch |err| {
+        store.ensure(
+            runner.writer.db,
+            @import("../store/schema.zig").in_place.agent_message,
+            &log_refusal,
+        ) catch |err| {
             std.log.warn("session: the history table did not open: {t}", .{err});
         };
     }
@@ -893,7 +1138,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var ended = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
-        var timeout: ?u64 = if (runner.wants_step()) 0 else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
+        var timeout: ?u64 = if (runner.wants_step())
+            0
+        else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
         if (timeout == null and !runner.busy()) {
             if (models.active()) |native| if (native.keepwarm_due_ms()) |due| {
                 const wait_ms = @max(due - system_clock.clock().wall_ms(), 0);
@@ -904,7 +1151,8 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         // An idle main watches its mail too: the same period.
         // A holder serves its workers' approvals while it works too.
-        if (runner.oracle_wants_check() or !runner.busy() or runner.approvals != null) timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
+        if (runner.oracle_wants_check() or !runner.busy() or runner.approvals != null)
+            timeout = @min(timeout orelse ORACLE_CHECK_NS, ORACLE_CHECK_NS);
         for (try loop.wait(&events, timeout)) |ready| {
             if (ready.token != STDIN_TOKEN) continue;
             ended = try input.read(&reader);
@@ -960,7 +1208,9 @@ fn worker_turn(
 ) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
-    try line.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":");
+    try line.writer.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":",
+    );
     try codec.write_string(&line.writer, session_id);
     try line.writer.writeAll(",\"input\":{\"text\":");
     try codec.write_string(&line.writer, prompt_text);
@@ -1061,7 +1311,12 @@ const OwnProvider = enum { fake };
 /// The model of `full` (`provider/model`) with the published plugin set `entries`. The
 /// provider `fake` is the fake provider at `YMIR_PROVIDER_FAKE_URL`. Null: no usable model (the
 /// fake agent answers). The model and the URL live in `arena`.
-fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.Registry.Entry) error{OutOfMemory}!?ModelConfig {
+fn model_of(
+    arena: std.mem.Allocator,
+    full: []const u8,
+    env: *const std.process.Environ.Map,
+    entries: []const plugin.Registry.Entry,
+) error{OutOfMemory}!?ModelConfig {
     const slash = std.mem.findScalar(u8, full, '/') orelse return null;
     const provider = full[0..slash];
     const model = try arena.dupe(u8, full[slash + 1 ..]);
@@ -1070,14 +1325,20 @@ fn model_of(arena: std.mem.Allocator, full: []const u8, env: *const std.process.
         .fake => {
             const url = env.get("YMIR_PROVIDER_FAKE_URL") orelse return null;
             return .{
-                .descriptor = .{ .id = "fake", .base_url = try arena.dupe(u8, url), .auth = .bearer, .wire = .chat },
+                .descriptor = .{
+                    .id = "fake",
+                    .base_url = try arena.dupe(u8, url),
+                    .auth = .bearer,
+                    .wire = .chat,
+                },
                 .model = model,
                 .secret = "fake",
             };
         },
     };
     // A provider plugin comes first: the registry let it win a built-in id only by override.
-    if (plugin_provider_of(entries, provider)) |found| return plugin_model_of(arena, found, model, env);
+    if (plugin_provider_of(entries, provider)) |found|
+        return plugin_model_of(arena, found, model, env);
     if (descriptor_module.find(provider)) |found| {
         const secret = if (found.key_env.len > 0) env.get(found.key_env) orelse "" else "";
         return .{ .descriptor = found.*, .model = model, .secret = secret };
@@ -1190,7 +1451,11 @@ fn no_model_text(
 /// is `_`.
 const CUSTOM_PREFIX = "YMIR_PROVIDER_";
 
-fn custom_var(arena: std.mem.Allocator, provider: []const u8, part: []const u8) error{OutOfMemory}![]const u8 {
+fn custom_var(
+    arena: std.mem.Allocator,
+    provider: []const u8,
+    part: []const u8,
+) error{OutOfMemory}![]const u8 {
     const name = try arena.alloc(u8, CUSTOM_PREFIX.len + provider.len + 1 + part.len);
     @memcpy(name[0..CUSTOM_PREFIX.len], CUSTOM_PREFIX);
     for (provider, name[CUSTOM_PREFIX.len..][0..provider.len]) |c, *out| out.* = switch (c) {
@@ -1204,14 +1469,21 @@ fn custom_var(arena: std.mem.Allocator, provider: []const u8, part: []const u8) 
 }
 
 /// The models that the custom providers of `env` list (`_MODELS`), sorted by provider and id.
-fn custom_models(arena: std.mem.Allocator, env: *const std.process.Environ.Map) error{OutOfMemory}![]const agent_module.Model {
+fn custom_models(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}![]const agent_module.Model {
     var list: std.ArrayList(agent_module.Model) = .empty;
     var iterator = env.iterator();
     while (iterator.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!std.mem.startsWith(u8, key, CUSTOM_PREFIX) or !std.mem.endsWith(u8, key, "_URL")) continue;
+        if (!std.mem.startsWith(u8, key, CUSTOM_PREFIX) or
+            !std.mem.endsWith(u8, key, "_URL")) continue;
         if (key.len <= CUSTOM_PREFIX.len + "_URL".len) continue;
-        const provider = try std.ascii.allocLowerString(arena, key[CUSTOM_PREFIX.len .. key.len - "_URL".len]);
+        const provider = try std.ascii.allocLowerString(
+            arena,
+            key[CUSTOM_PREFIX.len .. key.len - "_URL".len],
+        );
         const ids = env.get(try custom_var(arena, provider, "MODELS")) orelse continue;
         var parts = std.mem.splitScalar(u8, ids, ',');
         while (parts.next()) |part| {
@@ -1230,7 +1502,12 @@ fn custom_models(arena: std.mem.Allocator, env: *const std.process.Environ.Map) 
 
 /// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
 /// models; another provider runs any model when its endpoint and key are there.
-fn model_usable(arena: std.mem.Allocator, full: []const u8, env: *const std.process.Environ.Map, entries: []const plugin.Registry.Entry) error{OutOfMemory}!bool {
+fn model_usable(
+    arena: std.mem.Allocator,
+    full: []const u8,
+    env: *const std.process.Environ.Map,
+    entries: []const plugin.Registry.Entry,
+) error{OutOfMemory}!bool {
     const slash = std.mem.findScalar(u8, full, '/') orelse return false;
     if (env.get(try custom_var(arena, full[0..slash], "MODELS")) != null) {
         return agent_module.listed(try custom_models(arena, env), full);
@@ -1245,7 +1522,10 @@ const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The published provider plugin `id`. `claude-code` names the first claude-subscription
 /// provider: the native route of a claude-code session.
-fn plugin_provider_of(entries: []const plugin.Registry.Entry, id: []const u8) ?plugin.descriptor.Provider {
+fn plugin_provider_of(
+    entries: []const plugin.Registry.Entry,
+    id: []const u8,
+) ?plugin.descriptor.Provider {
     var subscription: ?plugin.descriptor.Provider = null;
     for (entries) |entry| {
         if (entry.descriptor != .provider) continue;
@@ -1264,7 +1544,12 @@ fn plugin_provider_of(entries: []const plugin.Registry.Entry, id: []const u8) ?p
 
 /// The native agent's model of provider plugin `provider`; null: a wire the native agent does
 /// not speak yet. The texts live in `arena`.
-fn plugin_model_of(arena: std.mem.Allocator, provider: plugin.descriptor.Provider, model: []const u8, env: *const std.process.Environ.Map) error{OutOfMemory}!?ModelConfig {
+fn plugin_model_of(
+    arena: std.mem.Allocator,
+    provider: plugin.descriptor.Provider,
+    model: []const u8,
+    env: *const std.process.Environ.Map,
+) error{OutOfMemory}!?ModelConfig {
     const wire: descriptor_module.Wire = switch (provider.wire) {
         .anthropic => .anthropic,
         .responses => .responses,
@@ -1312,7 +1597,11 @@ fn publish_grammar_notices(gpa: std.mem.Allocator, runner: *Runner, grammars: *S
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     for (try grammars.take_missing(scratch.allocator())) |missing| {
-        try runner.publish_grammar_notice(.{ .id = missing.id, .version = missing.version, .extensions = missing.extensions });
+        try runner.publish_grammar_notice(.{
+            .id = missing.id,
+            .version = missing.version,
+            .extensions = missing.extensions,
+        });
     }
 }
 
@@ -1342,7 +1631,14 @@ const TrustFeed = struct {
 
     fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
         const feed: *TrustFeed = @ptrCast(@alignCast(context.?));
-        const loads = try tree_loads(feed.arena, feed.io, feed.user_checks, feed.root, feed.launch, .{ .trusted = true, .root = "" });
+        const loads = try tree_loads(
+            feed.arena,
+            feed.io,
+            feed.user_checks,
+            feed.root,
+            feed.launch,
+            .{ .trusted = true, .root = "" },
+        );
         var checks = feed.harness.checks;
         checks.files = loads.checks_files;
         checks = try checks.reread(feed.arena);
@@ -1380,7 +1676,11 @@ const PolicyFeed = struct {
         return .{ .context = feed, .swap_fn = swap };
     }
 
-    fn swap(context: ?*anyopaque, stack: *const settings_layers.Stack, mode_written: bool) error{OutOfMemory}!void {
+    fn swap(
+        context: ?*anyopaque,
+        stack: *const settings_layers.Stack,
+        mode_written: bool,
+    ) error{OutOfMemory}!void {
         const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
         var scratch: std.heap.ArenaAllocator = .init(feed.models.gpa);
         defer scratch.deinit();
@@ -1498,11 +1798,25 @@ const Models = struct {
         fake_only: bool,
         base: Native.Config,
     ) Models {
-        return .{ .gpa = gpa, .io = io, .clock = clock, .env = env, .fake_only = fake_only, .base = base, .fake = .init(gpa), .model_arena = .init(gpa), .tools_stack = settings_layers.empty_stack(), .tools_arena = .init(gpa) };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .clock = clock,
+            .env = env,
+            .fake_only = fake_only,
+            .base = base,
+            .fake = .init(gpa),
+            .model_arena = .init(gpa),
+            .tools_stack = settings_layers.empty_stack(),
+            .tools_arena = .init(gpa),
+        };
     }
 
     /// The tools settings of `stack`, with the mode of the model in force.
-    fn tools_settings_of(models: *const Models, stack: *const settings_layers.Stack) error{OutOfMemory}!ToolsSettings {
+    fn tools_settings_of(
+        models: *const Models,
+        stack: *const settings_layers.Stack,
+    ) error{OutOfMemory}!ToolsSettings {
         var arena: std.heap.ArenaAllocator = .init(models.gpa);
         errdefer arena.deinit();
         const kept = try settings_layers.keep_keys(arena.allocator(), stack, &TOOLS_KEYS);
@@ -1524,7 +1838,11 @@ const Models = struct {
         if (models.catalog) |catalog| catalog.set_tools_only(mode == .codemode);
     }
 
-    fn tools_mode_for(models: *const Models, stack: *const settings_layers.Stack, model: []const u8) error{OutOfMemory}!tools_module.Mode {
+    fn tools_mode_for(
+        models: *const Models,
+        stack: *const settings_layers.Stack,
+        model: []const u8,
+    ) error{OutOfMemory}!tools_module.Mode {
         return settings_layers.tools_mode_of(models.gpa, stack, model, models.env.get(TOOLS_ENV));
     }
 
@@ -1639,7 +1957,10 @@ const Models = struct {
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
         var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
         errdefer next_arena.deinit();
-        const entries: []const plugin.Registry.Entry = if (models.registry) |registry| registry.entries else &.{};
+        const entries: []const plugin.Registry.Entry = if (models.registry) |registry|
+            registry.entries
+        else
+            &.{};
         const found = try model_of(next_arena.allocator(), full, models.env, entries);
         const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
         // A provider whose key is not set gets no request: the guide says which key to set. A
@@ -1683,7 +2004,10 @@ const Models = struct {
             models.native.hooks = models.hooks;
             models.native.fold_block = models.fold_block;
             // No memory for the block: the agent runs without it.
-            models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn("runner: the tooling block is left out: {t}", .{err});
+            models.native.set_tooling_block(models.tooling_text) catch |err| std.log.warn(
+                "runner: the tooling block is left out: {t}",
+                .{err},
+            );
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
@@ -1758,13 +2082,23 @@ const Models = struct {
         return from(context).select(model);
     }
 
-    fn vt_models(context: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const agent_module.Model {
+    fn vt_models(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const agent_module.Model {
         return custom_models(arena, from(context).env);
     }
 
-    fn vt_usable(context: *anyopaque, arena: std.mem.Allocator, model: []const u8) error{OutOfMemory}!bool {
+    fn vt_usable(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        model: []const u8,
+    ) error{OutOfMemory}!bool {
         const models = from(context);
-        const entries: []const plugin.Registry.Entry = if (models.registry) |registry| registry.entries else &.{};
+        const entries: []const plugin.Registry.Entry = if (models.registry) |registry|
+            registry.entries
+        else
+            &.{};
         return model_usable(arena, model, models.env, entries);
     }
 
@@ -1811,7 +2145,10 @@ fn start_mcp(
     var count: usize = 0;
     for (rows) |row| {
         configs[count] = mcp.config.parse(arena, row.id, row.config, inputs.environ) catch |err| {
-            std.log.warn("mcp: no MCP server starts: the server {s} has a bad config: {s}", .{ row.id, mcp.protocol.error_text(err) });
+            std.log.warn(
+                "mcp: no MCP server starts: the server {s} has a bad config: {s}",
+                .{ row.id, mcp.protocol.error_text(err) },
+            );
             return null;
         };
         count += 1;
@@ -1821,7 +2158,10 @@ fn start_mcp(
     const session_tools = inputs.session_tools;
     const sandbox: mcp.stdio.Sandbox = .{
         .guard = &session_tools.guard,
-        .profile = if (session_tools.start_profile() != null) &session_tools.profiles[0].? else null,
+        .profile = if (session_tools.start_profile() != null)
+            &session_tools.profiles[0].?
+        else
+            null,
     };
     try servers.start(
         gpa,
@@ -1834,7 +2174,10 @@ fn start_mcp(
         stop,
     );
     if (servers.failure()) |failed| {
-        std.log.warn("mcp: no MCP server starts: the server {s} did not start: {s}", .{ failed.id, failed.why });
+        std.log.warn(
+            "mcp: no MCP server starts: the server {s} did not start: {s}",
+            .{ failed.id, failed.why },
+        );
         servers.deinit();
         gpa.destroy(servers);
         return null;
@@ -1842,14 +2185,18 @@ fn start_mcp(
     return servers;
 }
 
-const StartMcpError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError || sqlite.Error;
+const StartMcpError = paths.Error || std.mem.Allocator.Error || std.Io.Dir.AccessError ||
+    sqlite.Error;
 
 /// The most environment entries a shell gets.
 const ENV_MAX = 4096;
 
 /// The runner's environment as `KEY=VALUE` texts for the shells (the sandbox keeps the keys
 /// its profile allows).
-fn env_of(arena: std.mem.Allocator, map: *const std.process.Environ.Map) error{OutOfMemory}![]const []const u8 {
+fn env_of(
+    arena: std.mem.Allocator,
+    map: *const std.process.Environ.Map,
+) error{OutOfMemory}![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     var entries = map.iterator();
     while (entries.next()) |entry| {
@@ -1900,13 +2247,25 @@ const SessionTools = struct {
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
-    fn start(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: Inputs) !void {
+    fn start(
+        session_tools: *SessionTools,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        clock: Clock,
+        arena: std.mem.Allocator,
+        inputs: Inputs,
+    ) !void {
         session_tools.allowlist = try .init_default(gpa);
         errdefer session_tools.allowlist.deinit(gpa);
         // The list only grows: each layer's `net_allow` adds to the defaults.
         for (inputs.stack.values) |values| {
             const json = values.get("net_allow") orelse continue;
-            const texts = std.json.parseFromSliceLeaky([]const []const u8, arena, json, .{}) catch continue;
+            const texts = std.json.parseFromSliceLeaky(
+                []const []const u8,
+                arena,
+                json,
+                .{},
+            ) catch continue;
             try session_tools.allowlist.add_texts(gpa, texts);
         }
         const mode = net_mode_of(try settings_layers.merge(arena, inputs.stack, "sandbox_net"));
@@ -1935,7 +2294,11 @@ const SessionTools = struct {
                 .socks_port = if (session_tools.proxy_on) session_tools.proxy.socks_port else 0,
             },
         });
-        const sandbox = (try settings_layers.merge(arena, inputs.stack, "sandbox")).value orelse "\"on\"";
+        const sandbox = (try settings_layers.merge(
+            arena,
+            inputs.stack,
+            "sandbox",
+        )).value orelse "\"on\"";
         session_tools.profiles = .{profile};
         session_tools.sandbox = .{
             .gpa = gpa,
@@ -1991,7 +2354,10 @@ const SessionTools = struct {
 
     /// The policy's `deny file.write` and `deny file.read` paths; the profile keeps the ones
     /// that name a tree, the code check keeps the rest.
-    fn deny_of(arena: std.mem.Allocator, policy: *const policy_layers.Policy) error{OutOfMemory}![]const Profile.DenyPattern {
+    fn deny_of(
+        arena: std.mem.Allocator,
+        policy: *const policy_layers.Policy,
+    ) error{OutOfMemory}![]const Profile.DenyPattern {
         var paths_denied: std.ArrayList(policy_layers.DenyPath) = .empty;
         var out: std.ArrayList(Profile.DenyPattern) = .empty;
         inline for (.{ policy_action.Kind.file_write, policy_action.Kind.file_read }) |kind| {
@@ -2001,7 +2367,10 @@ const SessionTools = struct {
                 try out.append(arena, .{
                     .pattern = denied.glob,
                     .read = kind == .file_read,
-                    .why = try arena.print("the {t} policy rule \"deny {s} {s}\"", .{ denied.layer, policy_action.KIND_WORDS.get(kind), denied.glob }),
+                    .why = try arena.print(
+                        "the {t} policy rule \"deny {s} {s}\"",
+                        .{ denied.layer, policy_action.KIND_WORDS.get(kind), denied.glob },
+                    ),
                 });
             }
         }
@@ -2040,16 +2409,31 @@ const SandboxSetting = struct {
         setting.mutex.lockUncancelable(setting.io);
         defer setting.mutex.unlock(setting.io);
         const trusted = setting.tree_trusted.load(.acquire);
-        const now = files.stamps_of(setting.io, std.Io.Dir.cwd(), setting.files) catch return setting.on_now;
-        if (trusted == setting.read_trusted and files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
+        const now = files.stamps_of(
+            setting.io,
+            std.Io.Dir.cwd(),
+            setting.files,
+        ) catch return setting.on_now;
+        if (trusted == setting.read_trusted and
+            files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
         var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
         defer scratch.deinit();
-        const loaded = files.load(scratch.allocator(), setting.io, std.Io.Dir.cwd(), setting.files, reader_tree(trusted)) catch return setting.on_now;
+        const loaded = files.load(
+            scratch.allocator(),
+            setting.io,
+            std.Io.Dir.cwd(),
+            setting.files,
+            reader_tree(trusted),
+        ) catch return setting.on_now;
         // The stamps of a bad file too: it is read again only after its next change.
         setting.stamps = loaded.stamps;
         setting.read_trusted = trusted;
         if (loaded.bad.len > 0) return setting.on_now;
-        const value = settings_layers.merge(scratch.allocator(), &loaded.stack, "sandbox") catch return setting.on_now;
+        const value = settings_layers.merge(
+            scratch.allocator(),
+            &loaded.stack,
+            "sandbox",
+        ) catch return setting.on_now;
         setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
         return setting.on_now;
     }
@@ -2108,18 +2492,32 @@ const SecretSources = struct {
     }
 
     /// The values of all sources, sorted. A source that does not read gives nothing.
-    fn build(sources: *const SecretSources, scratch: std.mem.Allocator) std.mem.Allocator.Error!secret_mask.Known {
+    fn build(
+        sources: *const SecretSources,
+        scratch: std.mem.Allocator,
+    ) std.mem.Allocator.Error!secret_mask.Known {
         const gpa = sources.gpa;
         const cwd = std.Io.Dir.cwd();
         var fresh: secret_mask.Known = .{};
         errdefer fresh.deinit(gpa);
         try fresh.add_environ(gpa, sources.names, sources.values);
-        if (cwd.readFileAlloc(sources.io, sources.env_file, scratch, .limited(ENV_FILE_BYTES_MAX))) |text| {
+        if (cwd.readFileAlloc(
+            sources.io,
+            sources.env_file,
+            scratch,
+            .limited(ENV_FILE_BYTES_MAX),
+        )) |text| {
             try fresh.add_env_text(gpa, text);
         } else |_| {}
         // The secret keys are the user's: the shared file never gives them, trusted or not, and
         // the local file only in a trusted tree.
-        const loaded = files.load(scratch, sources.io, cwd, sources.files, reader_tree(sources.tree_trusted.load(.acquire))) catch |err| switch (err) {
+        const loaded = files.load(
+            scratch,
+            sources.io,
+            cwd,
+            sources.files,
+            reader_tree(sources.tree_trusted.load(.acquire)),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => {
                 fresh.sort();
@@ -2130,7 +2528,12 @@ const SecretSources = struct {
         if (setting.value) |json| try fresh.add_setting(gpa, scratch, json);
         const grants = try settings_layers.secret_grants_of(scratch, &loaded.stack, sources.home);
         for (grants[0..@min(grants.len, GRANTED_FILES_MAX)]) |path| {
-            const bytes = cwd.readFileAlloc(sources.io, path, scratch, .limited(secret_mask.GRANTED_FILE_MAX)) catch continue;
+            const bytes = cwd.readFileAlloc(
+                sources.io,
+                path,
+                scratch,
+                .limited(secret_mask.GRANTED_FILE_MAX),
+            ) catch continue;
             try fresh.add_file_tokens(gpa, bytes);
         }
         fresh.sort();
@@ -2143,13 +2546,26 @@ const PARSER_FILE_BYTES_MAX: u32 = 1 << 20;
 
 /// The user's test-output parsers with their Lua source: a name whose value names a .lua file
 /// is that file's text (`~/` is the home folder); a file that does not read leaves the name out.
-fn test_parsers_of(arena: std.mem.Allocator, io: std.Io, stack: *const settings_layers.Stack, home: []const u8) ![]const checks_config.Parser {
+fn test_parsers_of(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    stack: *const settings_layers.Stack,
+    home: []const u8,
+) ![]const checks_config.Parser {
     var out: std.ArrayList(checks_config.Parser) = .empty;
     for (try settings_layers.test_parsers(arena, stack)) |entry| {
         var source = entry.text;
         if (entry.file) {
-            const path = if (std.mem.startsWith(u8, entry.text, "~/")) try std.fs.path.join(arena, &.{ home, entry.text[2..] }) else entry.text;
-            source = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(PARSER_FILE_BYTES_MAX)) catch continue;
+            const path = if (std.mem.startsWith(u8, entry.text, "~/"))
+                try std.fs.path.join(arena, &.{ home, entry.text[2..] })
+            else
+                entry.text;
+            source = std.Io.Dir.cwd().readFileAlloc(
+                io,
+                path,
+                arena,
+                .limited(PARSER_FILE_BYTES_MAX),
+            ) catch continue;
         }
         try out.append(arena, .{ .name = entry.name, .source = source });
     }
@@ -2158,10 +2574,25 @@ fn test_parsers_of(arena: std.mem.Allocator, io: std.Io, stack: *const settings_
 
 /// The workspace trust of the working tree of `folder` (settings/trust.zig). A store that
 /// gives no answer is logged; the tree is then untrusted.
-fn workspace_trust_of(arena: std.mem.Allocator, io: std.Io, layout: *const paths.StateLayout, environ_map: *const std.process.Environ.Map, folder: []const u8) !trust.Answer {
+fn workspace_trust_of(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    layout: *const paths.StateLayout,
+    environ_map: *const std.process.Environ.Map,
+    folder: []const u8,
+) !trust.Answer {
     const store_path = try layout.file(arena, paths.Os.native, trust.STORE_FILE);
-    const answer = try trust.check(arena, io, store_path, folder, environ_map.get(trust.ENV) orelse "");
-    if (answer.failure) |failure| std.log.warn("workspace trust: {s}: the working tree is not trusted", .{failure.text()});
+    const answer = try trust.check(
+        arena,
+        io,
+        store_path,
+        folder,
+        environ_map.get(trust.ENV) orelse "",
+    );
+    if (answer.failure) |failure| std.log.warn(
+        "workspace trust: {s}: the working tree is not trusted",
+        .{failure.text()},
+    );
     return answer;
 }
 
@@ -2184,22 +2615,51 @@ const TreeLoads = struct {
     untrusted_root: []const u8,
 };
 
-fn tree_loads(arena: std.mem.Allocator, io: std.Io, user_checks: []const u8, root: []const u8, launch: []const u8, answer: trust.Answer) !TreeLoads {
+fn tree_loads(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    user_checks: []const u8,
+    root: []const u8,
+    launch: []const u8,
+    answer: trust.Answer,
+) !TreeLoads {
     if (!answer.trusted) {
         const user_only = try arena.dupe([]const u8, &.{user_checks});
         const tree = if (answer.root.len > 0) answer.root else launch;
-        return .{ .instructions = &.{}, .checks_files = user_only, .notes = false, .untrusted_root = tree };
+        return .{
+            .instructions = &.{},
+            .checks_files = user_only,
+            .notes = false,
+            .untrusted_root = tree,
+        };
     }
-    const both = try arena.dupe([]const u8, &.{ user_checks, try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }) });
-    return .{ .instructions = try instructions_of(arena, io, launch), .checks_files = both, .notes = true, .untrusted_root = "" };
+    const both = try arena.dupe(
+        []const u8,
+        &.{ user_checks, try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }) },
+    );
+    return .{
+        .instructions = try instructions_of(arena, io, launch),
+        .checks_files = both,
+        .notes = true,
+        .untrusted_root = "",
+    };
 }
 
 /// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
-fn instructions_of(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const prompt.Instruction {
+fn instructions_of(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    folder: []const u8,
+) ![]const prompt.Instruction {
     var list: std.ArrayList(prompt.Instruction) = .empty;
     for (INSTRUCTION_FILES) |name| {
         const path = try std.fs.path.join(arena, &.{ folder, name });
-        const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(prompt.INSTRUCTION_BYTES_MAX)) catch continue;
+        const text = std.Io.Dir.cwd().readFileAlloc(
+            io,
+            path,
+            arena,
+            .limited(prompt.INSTRUCTION_BYTES_MAX),
+        ) catch continue;
         try list.append(arena, .{ .path = path, .text = text });
     }
     return list.items;
@@ -2215,7 +2675,10 @@ const ClaudeSession = struct {
     }
 
     /// The stored id; null: none.
-    fn load(claude_session: *ClaudeSession, arena: std.mem.Allocator) (sqlite.Error || std.mem.Allocator.Error)!?[]const u8 {
+    fn load(
+        claude_session: *ClaudeSession,
+        arena: std.mem.Allocator,
+    ) (sqlite.Error || std.mem.Allocator.Error)!?[]const u8 {
         var statement = try claude_session.db.prepare("SELECT value FROM setting WHERE key = ?");
         defer statement.finalize();
         try statement.bind_text(1, CLAUDE_SESSION_KEY);
@@ -2231,11 +2694,16 @@ const ClaudeSession = struct {
         var text: std.Io.Writer = .fixed(&buffer);
         // An id too long for the buffer is not a Claude id: nothing is kept.
         codec.write_string(&text, id) catch return;
-        claude_session.write_id(text.buffered()) catch |err| std.log.warn("claude: the session id was not stored: {t}", .{err});
+        claude_session.write_id(text.buffered()) catch |err| std.log.warn(
+            "claude: the session id was not stored: {t}",
+            .{err},
+        );
     }
 
     fn write_id(claude_session: *ClaudeSession, value: []const u8) sqlite.Error!void {
-        var statement = try claude_session.db.prepare("INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)");
+        var statement = try claude_session.db.prepare(
+            "INSERT OR REPLACE INTO setting (key, value, author, at) VALUES (?, ?, 'local', ?)",
+        );
         defer statement.finalize();
         try statement.bind_text(1, CLAUDE_SESSION_KEY);
         try statement.bind_text(2, value);
@@ -2280,7 +2748,10 @@ fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) !void 
                 else => {},
             },
             .too_long => {
-                try event.write_error(out, .{ .json = "null" }, errors.rpc_error(.invalid_request, "the message is longer than 4 MiB"));
+                try event.write_error(out, .{ .json = "null" }, errors.rpc_error(
+                    .invalid_request,
+                    "the message is longer than 4 MiB",
+                ));
                 try out.writeByte('\n');
             },
         }
@@ -2320,7 +2791,10 @@ const Input = struct {
     }
 
     fn deinit(input: *Input, gpa: std.mem.Allocator) void {
-        if (!IS_WINDOWS and !input.seekable) input.loop.unwatch_fd(0) catch |err| std.log.warn("runner: stdin was not unwatched: {t}", .{err});
+        if (!IS_WINDOWS and !input.seekable) input.loop.unwatch_fd(0) catch |err| std.log.warn(
+            "runner: stdin was not unwatched: {t}",
+            .{err},
+        );
         // On Windows the detached thread may still hold the buffer: the process ends next.
         if (!IS_WINDOWS) input.pending.deinit(gpa);
     }
@@ -2338,7 +2812,10 @@ const Input = struct {
         input.mutex.lockUncancelable(input.io);
         defer input.mutex.unlock(input.io);
         const taken = try reader.feed(input.gpa, input.pending.items);
-        @memmove(input.pending.items[0 .. input.pending.items.len - taken], input.pending.items[taken..]);
+        @memmove(
+            input.pending.items[0 .. input.pending.items.len - taken],
+            input.pending.items[taken..],
+        );
         input.pending.shrinkRetainingCapacity(input.pending.items.len - taken);
         if (taken > 0) input.room.signal(input.io);
         // Bytes left over wait for the next post; a full queue already wakes the loop.
@@ -2390,7 +2867,10 @@ test "runner process: the coordination caller has the role of the run's agent; a
     try tmp.dir.createDirPath(io, "state");
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const root = try std.fs.path.join(arena, &.{ base, "p" });
-    const layout: paths.StateLayout = .{ .root = try std.fs.path.join(arena, &.{ base, "state" }), .settings_file = "" };
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = "",
+    };
     var system_clock: SystemClock = .init(io);
     const Agent = @import("../workers/run.zig").Agent;
     const cases = [_]struct { agent: Agent, role: Coordinator.Role }{
@@ -2400,14 +2880,38 @@ test "runner process: the coordination caller has the role of the run's agent; a
     };
     for (cases) |case| {
         var coordination: Coordination = undefined;
-        try testing.expect(try open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "yw_1", "", .{ .id = "yw_1", .agent = case.agent }));
+        try testing.expect(try open_coordination(
+            &coordination,
+            gpa,
+            io,
+            system_clock.clock(),
+            arena,
+            &layout,
+            root,
+            root,
+            "yw_1",
+            "",
+            .{ .id = "yw_1", .agent = case.agent },
+        ));
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
     }
     // A session runner calls as `sup:<session>`, with the role of main.
     var coordination: Coordination = undefined;
-    try testing.expect(try open_coordination(&coordination, gpa, io, system_clock.clock(), arena, &layout, root, root, "s_1", "", null));
+    try testing.expect(try open_coordination(
+        &coordination,
+        gpa,
+        io,
+        system_clock.clock(),
+        arena,
+        &layout,
+        root,
+        root,
+        "s_1",
+        "",
+        null,
+    ));
     defer coordination.deinit();
     try testing.expectEqual(Coordinator.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
@@ -2440,9 +2944,16 @@ test "runner process: a worker turn writes one usage line per model call before 
     defer loop.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try std.testing.expectEqual(@as(u8, 0), try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", &out.writer));
-    const usage = "{\"type\":\"usage\",\"usage\":{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}}\n";
-    const end = "{\"type\":\"end\",\"status\":\"completed\",\"text\":\"fake tool ran: ls\",\"usage\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
+    try std.testing.expectEqual(
+        @as(u8, 0),
+        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", &out.writer),
+    );
+    const usage = "{\"type\":\"usage\",\"usage\":" ++
+        "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}" ++
+        "}\n";
+    const end = "{\"type\":\"end\",\"status\":\"completed\",\"text\":\"fake tool ran: " ++
+        "ls\",\"usage\":" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
@@ -2452,7 +2963,23 @@ test "runner process: arguments" {
     try testing.expectEqualStrings("/r", parsed.root.?);
     try testing.expectEqualStrings("s_1", parsed.session.?);
     try testing.expectEqualStrings("a", parsed.cwd.?);
-    try testing.expect(parsed.backend == null);
+    try testing.expect(parsed.backend == .unspecified);
+    const backend_flag = @tagName(Flag.@"--backend");
+    const common = [_][]const u8{
+        @tagName(Flag.@"--root"),
+        parsed.root.?,
+        @tagName(Flag.@"--session"),
+        parsed.session.?,
+    };
+    const invalid = parse_args(&(common ++ [_][]const u8{ backend_flag, backend_flag })).?;
+    try testing.expect(invalid.backend == .invalid);
+    const selected = parse_args(&(common ++ [_][]const u8{
+        backend_flag, backend_flag,
+        backend_flag, @tagName(Backend.fake),
+    })).?;
+    try testing.expectEqual(Backend.fake, selected.backend.selected);
+    const default = parse_args(&(common ++ [_][]const u8{ backend_flag, &.{} })).?;
+    try testing.expectEqual(Backend.ymir, default.backend.selected);
     try testing.expect(parse_args(&.{ "--root", "/r" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);
@@ -2486,7 +3013,10 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     var feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = true };
     const rules_before = gate.policy.rules.len;
     var stack = settings_layers.empty_stack();
-    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} });
+    stack.set(
+        .session,
+        .{ .members = &.{.{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"exec rm *\"}]}" }} },
+    );
     try feed.sink().swap(&stack, false);
     try testing.expect(std.mem.find(u8, models.native.policy_now, "exec rm *") != null);
     try testing.expectEqual(rules_before + 1, gate.policy.rules.len);
@@ -2515,7 +3045,10 @@ test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, th
     try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
     // The settings: a row for fake/m2 only.
     var stack = settings_layers.empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" }} });
+    stack.set(
+        .global,
+        .{ .members = &.{.{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" }} },
+    );
     models.put_tools_settings(try models.tools_settings_of(&stack));
     try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
     try agent.select_model("fake/m2");
@@ -2741,7 +3274,11 @@ test "runner process: a custom provider of the environment: its models, the usab
 }
 
 /// Models with no model in force over the published plugin set `registry`.
-fn plugin_models(env: *const std.process.Environ.Map, clock: *@import("../clock.zig").FakeClock, registry: *const plugin.Registry) Models {
+fn plugin_models(
+    env: *const std.process.Environ.Map,
+    clock: *@import("../clock.zig").FakeClock,
+    registry: *const plugin.Registry,
+) Models {
     var models: Models = .init(std.testing.allocator, std.testing.io, clock.clock(), env, false, .{
         .descriptor = undefined,
         .model = "",
@@ -2758,7 +3295,11 @@ fn publish_provider(registry: *plugin.Registry, provider: plugin.descriptor.Prov
     var scratch: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer scratch.deinit();
     const descriptors = [_]plugin.descriptor.Descriptor{.{ .provider = provider }};
-    try registry.publish(scratch.allocator(), &.{.{ .plugin = "demo", .descriptors = &descriptors }}, null);
+    try registry.publish(
+        scratch.allocator(),
+        &.{.{ .plugin = "demo", .descriptors = &descriptors }},
+        null,
+    );
 }
 
 test "runner process: a provider plugin's model runs on the native agent from the reload that publishes it" {
@@ -2775,7 +3316,10 @@ test "runner process: a provider plugin's model runs on the native agent from th
     try agent.select_model("local/m1");
     try testing.expectEqualStrings("", agent.stats().provider);
     // The same setting after the publish: the native agent runs the plugin's provider.
-    try publish_provider(&registry, .{ .id = "local", .wire = .openai, .base = "http://127.0.0.1:9/v1" });
+    try publish_provider(
+        &registry,
+        .{ .id = "local", .wire = .openai, .base = "http://127.0.0.1:9/v1" },
+    );
     try agent.select_model("local/m1");
     try testing.expectEqualStrings("local", agent.stats().provider);
     try testing.expectEqual(descriptor_module.Wire.chat, models.descriptors[models.slot].wire);
@@ -2789,7 +3333,14 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
     var registry: plugin.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .key_env = "OTHER_KEY", .credential_strategy = .@"claude-subscription", .override = true });
+    try publish_provider(&registry, .{
+        .id = "claude-subscription",
+        .wire = .anthropic,
+        .base = "https://api.anthropic.com/v1",
+        .key_env = "OTHER_KEY",
+        .credential_strategy = .@"claude-subscription",
+        .override = true,
+    });
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
     try models.agent().select_model("claude-code/opus");
@@ -2808,7 +3359,13 @@ test "runner process: claude-code native route: the session's provider is claude
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
     var registry: plugin.Registry = .init(testing.allocator, &.{});
     defer registry.deinit();
-    try publish_provider(&registry, .{ .id = "claude-subscription", .wire = .anthropic, .base = "https://api.anthropic.com/v1", .credential_strategy = .@"claude-subscription", .override = true });
+    try publish_provider(&registry, .{
+        .id = "claude-subscription",
+        .wire = .anthropic,
+        .base = "https://api.anthropic.com/v1",
+        .credential_strategy = .@"claude-subscription",
+        .override = true,
+    });
     var models = plugin_models(&env, &clock, &registry);
     defer models.deinit();
     try models.agent().select_model("claude-code/opus");
@@ -2828,7 +3385,9 @@ fn http_serve(server: *std.Io.net.Server, io: std.Io, count: u32) void {
             const line = reader.interface.takeDelimiterInclusive('\n') catch return;
             if (std.mem.trimEnd(u8, line, "\r\n").len == 0) break;
         }
-        writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+        writer.interface.writeAll(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ) catch return;
         writer.interface.flush() catch return;
     }
 }
@@ -2898,7 +3457,10 @@ test "runner process: the secret sources read the env file, the secrets setting 
     const arena = arena_state.allocator();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const granted = try std.fs.path.join(arena, &.{ base, "granted.txt" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "granted.txt", .data = "token = abcdEFGH1234ijklMNOP\n" });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "granted.txt", .data = "token = abcdEFGH1234ijklMNOP\n" },
+    );
     const names = [_][]const u8{ "GH_TOKEN", "PATH" };
     const values = [_][]const u8{ "envvalue1x", "/usr/bin:/bin" };
     var sources: SecretSources = .{
@@ -2907,7 +3469,10 @@ test "runner process: the secret sources read the env file, the secrets setting 
         .names = &names,
         .values = &values,
         .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
-        .files = .{ .local = try std.fs.path.join(arena, &.{ base, "local.json" }), .session = try std.fs.path.join(arena, &.{ base, "session.json" }) },
+        .files = .{
+            .local = try std.fs.path.join(arena, &.{ base, "local.json" }),
+            .session = try std.fs.path.join(arena, &.{ base, "session.json" }),
+        },
         .home = base,
         .tree_trusted = .init(true),
         .known = .{ .io = io },
@@ -2916,13 +3481,29 @@ test "runner process: the secret sources read the env file, the secrets setting 
     const text = "envvalue1x filevalue2x settingvalue3x abcdEFGH1234ijklMNOP";
     // No env file and no settings: the process environment only.
     sources.refresh();
-    try testing.expectEqualStrings("[secret: gh_token] filevalue2x settingvalue3x abcdEFGH1234ijklMNOP", (try secret_mask.replace(arena, text, &sources.known)).text);
-    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "# ymir's keys\nexport API_KEY=\"filevalue2x\"\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "local.json", .data = "{\"secrets\":{\"Deploy\":\"settingvalue3x\"}}" });
-    const grants = try std.json.Stringify.valueAlloc(arena, .{ .secret_grants = &[_][]const u8{granted} }, .{});
+    try testing.expectEqualStrings(
+        "[secret: gh_token] filevalue2x settingvalue3x abcdEFGH1234ijklMNOP",
+        (try secret_mask.replace(arena, text, &sources.known)).text,
+    );
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "env", .data = "# ymir's keys\nexport API_KEY=\"filevalue2x\"\n" },
+    );
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "local.json", .data = "{\"secrets\":{\"Deploy\":\"settingvalue3x\"}}" },
+    );
+    const grants = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .secret_grants = &[_][]const u8{granted} },
+        .{},
+    );
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = grants });
     sources.refresh();
-    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]", (try secret_mask.replace(arena, text, &sources.known)).text);
+    try testing.expectEqualStrings(
+        "[secret: gh_token] [secret: api_key] [secret: deploy] [secret: granted_secret]",
+        (try secret_mask.replace(arena, text, &sources.known)).text,
+    );
     // A grant written under the home folder as ~/ reads the same file.
     const home_grant = "{\"secret_grants\":[\"~/granted.txt\"]}";
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = home_grant });
@@ -2933,7 +3514,10 @@ test "runner process: the secret sources read the env file, the secrets setting 
     // A removed grant stops counting at the next refresh.
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"secret_grants\":[]}" });
     sources.refresh();
-    try testing.expectEqualStrings("[secret: gh_token] [secret: api_key] [secret: deploy] abcdEFGH1234ijklMNOP", (try secret_mask.replace(arena, text, &sources.known)).text);
+    try testing.expectEqualStrings(
+        "[secret: gh_token] [secret: api_key] [secret: deploy] abcdEFGH1234ijklMNOP",
+        (try secret_mask.replace(arena, text, &sources.known)).text,
+    );
 }
 
 test "runner process: a session's bash call runs in the sandbox and its network goes through the proxy" {
@@ -2965,8 +3549,14 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     defer serving_http.cancel(io);
 
     var stack = settings_layers.empty_stack();
-    stack.set(.global, .{ .members = &.{.{ .key = "net_allow", .value = try arena.print("[\"127.0.0.1:{d}\"]", .{port}) }} });
-    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try arena.print("{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
+    stack.set(.global, .{ .members = &.{.{
+        .key = "net_allow",
+        .value = try arena.print("[\"127.0.0.1:{d}\"]", .{port}),
+    }} });
+    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try arena.print(
+        "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}",
+        .{root},
+    ) }} });
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
@@ -2994,9 +3584,17 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     try testing.expect(session_tools.proxy_on);
 
     // One bash call: a curl off the list, a curl to the listed host, then a denied write.
-    const command = try arena.print("curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{d}/; echo; " ++
-        "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/; echo; touch locked/x", .{ port +% 1, port });
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = command, .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    const command = try arena
+        .print("curl -s --max-time 15 --noproxy '' -o /dev/null -w '%{{http_code}}' " ++
+        "http://127.0.0.1:{d}/; echo; " ++
+        "curl -sS --max-time 15 --noproxy '' http://127.0.0.1:{d}/; echo; touch locked/x", .{
+        port +% 1,
+        port,
+    });
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = command, .text = "done" } },
+        .{ .script = .{ .text = "done" } },
+    };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -3058,8 +3656,15 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "root");
     try tmp.dir.createDirPath(io, "home");
-    try tmp.dir.writeFile(io, .{ .sub_path = "root/a.zig", .data = "const S = struct {\n    fn go() void {}\n};\n\nfn alpha() void {\n    S.go();\n}\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "root/a.fk", .data = "fn alpha() {\n  beta(alpha)\n}\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root/a.zig",
+        .data = "const S = struct {\n    fn go() void {}\n};\n\n" ++
+            "fn alpha() void {\n    S.go();\n}\n",
+    });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "root/a.fk", .data = "fn alpha() {\n  beta(alpha)\n}\n" },
+    );
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try std.fs.path.join(arena, &.{ base, "root" });
     const home = try std.fs.path.join(arena, &.{ base, "home" });
@@ -3107,7 +3712,10 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     });
     defer session_catalog.deinit();
     // The fake language server reads .fk files.
-    const fake_lsp = std.json.fmt(try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").fake_lsp, arena), .{});
+    const fake_lsp = std.json.fmt(
+        try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").fake_lsp, arena),
+        .{},
+    );
     const table = try languages.merge(arena, &.{try arena.print(
         \\[{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"fake-lsp","command":[{f},"serve"]}}}}]
     , .{fake_lsp})});
@@ -3118,7 +3726,12 @@ test "runner process: one codemode call runs scout, read outline and lsp through
         \\text(tools.read{path="a.zig",outline=true})
         \\text(tools.lsp{action="hover",path="a.fk",symbol="alpha"})
     ;
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    const replies = [_]fake.Reply{ .{ .script = .{
+        .tool = code,
+        .tool_name = "codemode",
+        .tool_arg = "code",
+        .text = "done",
+    } }, .{ .script = .{ .text = "done" } } };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -3164,7 +3777,11 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     // scout: the definition of alpha from the tree-sitter finder.
     try testing.expect(std.mem.find(u8, output, "5-7,function,alpha") != null);
     // read outline=true: the file's definitions, the method nested in its struct.
-    try testing.expect(std.mem.find(u8, output, "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        output,
+        "summary: 3 definitions in a.zig (7 lines, zig)\nshown: all\n",
+    ) != null);
     // lsp: the fake language server answers the hover.
     try testing.expect(std.mem.find(u8, output, "fake hover at 0:3") != null);
 }
@@ -3174,11 +3791,22 @@ test "runner process: a worker's focus anchor is its task's first line, after a 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var first = try worker_focus(testing.allocator, arena, .{ .id = "yw_1", .task = "Fix src/a.zig.\nDetails." }, null, 0);
+    var first = try worker_focus(
+        testing.allocator,
+        arena,
+        .{ .id = "yw_1", .task = "Fix src/a.zig.\nDetails." },
+        null,
+        0,
+    );
     defer first.deinit();
     try testing.expectEqual(Focus.Role.worker, first.role);
     try testing.expectEqualStrings("Fix src/a.zig.", first.anchor);
-    var resumed = try worker_focus(testing.allocator, arena, .{ .id = "yw_1", .agent = .reviewer, .task = "Fix src/a.zig.", .resume_text = "Now also lib/b.zig." }, null, 0);
+    var resumed = try worker_focus(testing.allocator, arena, .{
+        .id = "yw_1",
+        .agent = .reviewer,
+        .task = "Fix src/a.zig.",
+        .resume_text = "Now also lib/b.zig.",
+    }, null, 0);
     defer resumed.deinit();
     try testing.expectEqual(Focus.Role.reviewer, resumed.role);
     try testing.expectEqualStrings("Now also lib/b.zig.", resumed.anchor);
@@ -3252,16 +3880,37 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     defer session_catalog.deinit();
 
     const task = "Change alpha_two.";
-    const notice = try worker_start_prompt(arena, root, .{ .id = "yw_1", .task = task }, &session_catalog.codemode);
+    const notice = try worker_start_prompt(
+        arena,
+        root,
+        .{ .id = "yw_1", .task = task },
+        &session_catalog.codemode,
+    );
     errdefer std.debug.print("notice:\n{s}\n", .{notice});
-    try testing.expect(std.mem.startsWith(u8, notice, task ++ "\n\n" ++ explore.HANDOFF_HEAD ++ explore.HEAD ++ "a.zig:1-1 function alpha_two\n"));
+    try testing.expect(std.mem.startsWith(u8, notice, task ++ "\n\n" ++ explore.HANDOFF_HEAD ++
+        explore.HEAD ++ "a.zig:1-1 function alpha_two\n"));
     try testing.expect(std.mem.endsWith(u8, notice, explore.HANDOFF_END));
     // A resumed worker's prompt is a plain request.
-    try testing.expectEqualStrings("go on", try worker_start_prompt(arena, root, .{ .id = "yw_1", .task = task, .resume_text = "go on" }, &session_catalog.codemode));
-    _ = try worker_start_prompt(arena, root, .{ .id = "yw_1", .task = task }, &session_catalog.codemode);
+    try testing.expectEqualStrings("go on", try worker_start_prompt(
+        arena,
+        root,
+        .{ .id = "yw_1", .task = task, .resume_text = "go on" },
+        &session_catalog.codemode,
+    ));
+    _ = try worker_start_prompt(
+        arena,
+        root,
+        .{ .id = "yw_1", .task = task },
+        &session_catalog.codemode,
+    );
 
     const code = "text(tools.grep{pattern=\"alpha_two\",path=\".\"})";
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    const replies = [_]fake.Reply{ .{ .script = .{
+        .tool = code,
+        .tool_name = "codemode",
+        .tool_arg = "code",
+        .text = "done",
+    } }, .{ .script = .{ .text = "done" } } };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -3329,12 +3978,31 @@ const CoordinationRig = struct {
         try rig.tmp.dir.createDirPath(io, "root/.ymir/local");
         try rig.tmp.dir.createDirPath(io, "home");
         try rig.tmp.dir.createDirPath(io, "state");
-        rig.base = try paths.real_path(arena, io, try rig.tmp.dir.realPathFileAlloc(io, ".", arena));
+        rig.base = try paths.real_path(
+            arena,
+            io,
+            try rig.tmp.dir.realPathFileAlloc(io, ".", arena),
+        );
         rig.root = try std.fs.path.join(arena, &.{ rig.base, "root" });
         rig.home = try std.fs.path.join(arena, &.{ rig.base, "home" });
-        rig.layout = .{ .root = try std.fs.path.join(arena, &.{ rig.base, "state" }), .settings_file = "" };
+        rig.layout = .{
+            .root = try std.fs.path.join(arena, &.{ rig.base, "state" }),
+            .settings_file = "",
+        };
         rig.session_id = run_row.id;
-        if (!try open_coordination(&rig.coordination, testing.allocator, io, rig.system_clock.clock(), arena, &rig.layout, rig.root, rig.root, rig.session_id, "", run_row)) return error.NoCoordination;
+        if (!try open_coordination(
+            &rig.coordination,
+            testing.allocator,
+            io,
+            rig.system_clock.clock(),
+            arena,
+            &rig.layout,
+            rig.root,
+            rig.root,
+            rig.session_id,
+            "",
+            run_row,
+        )) return error.NoCoordination;
     }
 
     fn deinit(rig: *CoordinationRig) void {
@@ -3396,7 +4064,12 @@ const CoordinationRig = struct {
         });
         defer session_catalog.deinit();
 
-        const replies = [_]fake.Reply{ .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+        const replies = [_]fake.Reply{ .{ .script = .{
+            .tool = script,
+            .tool_name = "codemode",
+            .tool_arg = "code",
+            .text = "done",
+        } }, .{ .script = .{ .text = "done" } } };
         var provider = try fake.Server.init(io, 0, &replies);
         defer provider.deinit(io, gpa);
         var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -3426,7 +4099,10 @@ const CoordinationRig = struct {
                     waited += 1;
                     try io.sleep(.fromMilliseconds(1), .awake);
                 },
-                .tool_end => |end| output = .{ .text = try arena.dupe(u8, end.output), .failed = end.is_error },
+                .tool_end => |end| output = .{
+                    .text = try arena.dupe(u8, end.output),
+                    .failed = end.is_error,
+                },
                 .done, .failure => break,
                 else => {},
             }
@@ -3437,7 +4113,8 @@ const CoordinationRig = struct {
 
 /// The trace a coordination script's result ends with: `count` rows, `rows` one per line.
 fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
-    return std.fmt.comptimePrint("\n\ntrace[{d}]{{line,call,outcome,effect:raw}}:\n{s}\nnet: no file changed\nverified: none in this run", .{ count, rows });
+    return std.fmt.comptimePrint("\n\ntrace[{d}]{{line,call,outcome,effect:raw}}:\n{s}\nnet: no " ++
+        "file changed\nverified: none in this run", .{ count, rows });
 }
 
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
@@ -3460,7 +4137,14 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     ;
     // Another run holds d.
     const d_pattern = try arena.print("{s}/d", .{root});
-    try testing.expect((try worker_db.claim_take(coordination.db, arena, "yw_2", d_pattern, 0, 1)).granted);
+    try testing.expect((try worker_db.claim_take(
+        coordination.db,
+        arena,
+        "yw_2",
+        d_pattern,
+        0,
+        1,
+    )).granted);
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
@@ -3495,8 +4179,18 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     defer rig.deinit();
     const db = rig.coordination.db;
     // The worker's row names its parent; yw_2 asked the worker call 1.
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
-    const asked = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true }, 1);
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
+    const asked = try worker_db.mail_send(
+        db,
+        .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true },
+        1,
+    );
 
     const SCRIPT =
         \\local a = msg{text='hello'}
@@ -3505,13 +4199,27 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         \\local _, e = pcall(msg, {to='yw_9'})
         \\return a.text .. '|' .. b.text .. '|' .. c.state .. ' ' .. c.text .. '|' .. tostring(e)
     ;
-    const script = try std.mem.replaceOwned(u8, rig.arena_state.allocator(), SCRIPT, "ASKED", try rig.arena_state.allocator().print("{d}", .{asked}));
+    const script = try std.mem.replaceOwned(
+        u8,
+        rig.arena_state.allocator(),
+        SCRIPT,
+        "ASKED",
+        try rig.arena_state.allocator().print("{d}", .{asked}),
+    );
     const output = try rig.run(script);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued reply 4 queued to yw_2|msg: text is required: msg{to=\"yw_...\", text=\"...\"}" ++ comptime trace_tail(4, "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-"), output.text);
+    try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued " ++
+        "reply 4 queued to yw_2|msg: text is required: msg{to=\"yw_...\", text=\"...\"}" ++
+        comptime trace_tail(
+            4,
+            "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-",
+        ), output.text);
     const Expected = struct { to: []const u8, text: []const u8 };
-    for ([_]Expected{ .{ .to = "sup:s_1", .text = "hello" }, .{ .to = "yw_9", .text = "why?" } }) |expected| {
+    for ([_]Expected{
+        .{ .to = "sup:s_1", .text = "hello" },
+        .{ .to = "yw_9", .text = "why?" },
+    }) |expected| {
         const mails = try worker_db.mail_take(db, gpa, expected.to, 4);
         defer worker_db.Mail.free_all(gpa, mails);
         try testing.expectEqual(@as(usize, 1), mails.len);
@@ -3532,7 +4240,13 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
     // The worker's own work is step 2 of the plan it creates (P1).
-    try worker_db.run_put(rig.coordination.db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running, .plan = 1, .step = 2 }, "s_1", null);
+    try worker_db.run_put(
+        rig.coordination.db,
+        gpa,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running, .plan = 1, .step = 2 },
+        "s_1",
+        null,
+    );
 
     const SCRIPT =
         \\local p = plan{title='ship', steps={{title='build', accept='it builds'}, {title='test', accept={'unit', 'e2e'}}}}
@@ -3557,13 +4271,16 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
         \\  2 test [todo]  0/2 criteria passed
         \\|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
         \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false P1 step 1 closed
-    ++ comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4,plan,failed,-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n  8,close,ok,-"), output.text);
+    ++ comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4,plan,failed" ++
+        ",-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n  8,close,ok,-"), output
+        .text);
 
     var reviewer: CoordinationRig = undefined;
     try reviewer.init(.{ .id = "yw_r", .agent = .reviewer });
     defer reviewer.deinit();
     const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
-    try testing.expectEqualStrings("start refused: a reviewer starts no workers; it reviews and reports" ++ comptime trace_tail(1, "  1,start,failed,-"), refused.text);
+    try testing.expectEqualStrings("start refused: a reviewer starts no workers; it reviews and " ++
+        "reports" ++ comptime trace_tail(1, "  1,start,failed,-"), refused.text);
 }
 
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
@@ -3574,10 +4291,32 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_c1", .parent = "yw_1", .state = .done }, "s_1", "all good\nmore");
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_c2", .parent = "yw_1", .name = "fixer", .state = .running }, "s_1", null);
-    _ = try worker_db.mail_send(db, .{ .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" }, 1);
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_c1", .parent = "yw_1", .state = .done },
+        "s_1",
+        "all good\nmore",
+    );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_c2", .parent = "yw_1", .name = "fixer", .state = .running },
+        "s_1",
+        null,
+    );
+    _ = try worker_db.mail_send(
+        db,
+        .{ .sender = "sup:s_1", .recipient = "yw_1", .text = "stop" },
+        1,
+    );
 
     const SCRIPT =
         \\local a = wait{ids={'yw_c1'}}
@@ -3592,7 +4331,12 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     // An ended child answers at once with the first line of its answer. A live child, named:
     // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
     // comes: nil and the text.
-    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++ comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-"), output.text);
+    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: " ++
+        "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
+        comptime trace_tail(
+            4,
+            "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-",
+        ), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
@@ -3603,10 +4347,35 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
     const db = rig.coordination.db;
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_p", .parent = "sup:s_1", .state = .running }, "s_1", null);
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "yw_p", .state = .running }, "s_1", null);
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_s", .parent = "yw_p", .state = .done }, "s_1", null);
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_c1", .parent = "yw_1", .name = "fixer", .state = .running, .plan = 1, .step = 2 }, "s_1", null);
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_p", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_1", .parent = "yw_p", .state = .running },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_s", .parent = "yw_p", .state = .done },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(db, gpa, &.{
+        .id = "yw_c1",
+        .parent = "yw_1",
+        .name = "fixer",
+        .state = .running,
+        .plan = 1,
+        .step = 2,
+    }, "s_1", null);
 
     const SCRIPT =
         \\local m, p, c, s = me(), parent(), children(), siblings()
@@ -3621,7 +4390,9 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     try testing.expect(!output.failed);
     // query reads the worker's run and its child; the limit sets more. A query-map field that
     // is not built is refused by name, and so is an unknown from.
-    try testing.expectEqualStrings("yw_1 running|yw_p|1 fixer 1 2|1 yw_s|1 true 1|2 false|query: where is not built in this server yet; fields: from, limit|from is runs, mail or plans", output.text);
+    try testing.expectEqualStrings("yw_1 running|yw_p|1 fixer 1 2|1 yw_s|1 true 1|2 false|query:" ++
+        " where is not built in this server yet; fields: from, limit|from is runs, mail or " ++
+        "plans", output.text);
 }
 
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
@@ -3634,9 +4405,27 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     // No host serves the requests here: the cancel request row is written, then the wait ends.
     rig.coordination.reply_timeout_ms = 100;
     const db = rig.coordination.db;
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_c1", .parent = "yw_1", .name = "fixer", .task = "fix the login", .state = .done }, "s_1", "fixed\nmore");
-    try worker_db.run_put(db, gpa, &.{ .id = "yw_o", .parent = "sup:s_1", .state = .running }, "s_1", null);
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(db, gpa, &.{
+        .id = "yw_c1",
+        .parent = "yw_1",
+        .name = "fixer",
+        .task = "fix the login",
+        .state = .done,
+    }, "s_1", "fixed\nmore");
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_o", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
 
     const SCRIPT =
         \\local s = worker{id='fixer'}
@@ -3652,8 +4441,16 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
     // to the host as a request row.
-    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: yw_o is not a run you started|worker: the session host's worker scheduler did not answer|worker: no worker yw_zz|worker: id is required: worker{id=\"yw_...\", cancel=true}" ++ comptime trace_tail(6, "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-\n  5,worker,failed,-\n  6,worker,failed,-"), output.text);
-    var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND recipient = ?1 AND text LIKE '%\"cancel\"%yw_c1%'");
+    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: " ++
+        "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
+        "answer|worker: no worker yw_zz|worker: id is required: " ++
+        "worker{id=\"yw_...\", cancel=true}" ++ comptime trace_tail(
+        6,
+        "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
+            "\n  5,worker,failed,-\n  6,worker,failed,-",
+    ), output.text);
+    var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND " ++
+        "recipient = ?1 AND text LIKE '%\"cancel\"%yw_c1%'");
     defer statement.finalize();
     try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     _ = try statement.step();
@@ -3682,16 +4479,29 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    const FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
+    const FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+        "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
+        "issues={\"...\"}, not_checked={\"...\"}}";
     // A status word agents write (OK) is a pass; a text check with an exit is a check, one that
     // did not run is a note. The pass goes to the host as a report request.
-    try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
-        "|report{}: this run changed files, so a pass needs its checks: checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issues\" and list what you did not check in not_checked." ++
-        "|report{}: check \"make test\" exited 2, so this is not a pass: fix it and run it again, or report status=\"issues\" with the failure in issues." ++
-        "|report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and what you need." ++
-        "|[string \"codemode\"]:5: report{}: check \"make\" has no exit: give the exit status you read, as {cmd=\"make\", exit=0}. Form: " ++ FORM ++
-        "|report{}: the host did not take the result (NoReply); call done{} again." ++ comptime trace_tail(6, "  1,done,failed,-\n  2,done,failed,-\n  3,done,failed,-\n  4,done,failed,-\n  5,done,failed,-\n  6,done,failed,-"), output.text);
-    var statement = try db.prepare("SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1");
+    try testing.expectEqualStrings("[string \"codemode\"]:1: report{}: status \"finished\" is " ++
+        "not one of \"pass\", \"issues\" or \"blocked\". Form: " ++ FORM ++
+        "|report{}: this run changed files, so a pass needs its checks: " ++
+        "checks={{cmd=\"./test.sh\", exit=0}, ...}, one per command you ran, with the exit " ++
+        "you read (\"./test.sh exit 0\" works too). Without checks, report status=\"issu" ++
+        "es\" and list what you did not check in not_checked." ++
+        "|report{}: check \"make test\" exited 2, so this is not a pass: fix it and run it " ++
+        "again, or report status=\"issues\" with the failure in issues." ++
+        "|report{}: status \"blocked\" needs the reason in summary=\"...\": what stops you and " ++
+        "what you need." ++
+        "|[string \"codemode\"]:5: report{}: check \"make\" has no exit: give the exit status " ++
+        "you read, as {cmd=\"make\", exit=0}. Form: " ++ FORM ++
+        "|report{}: the host did not take the result (NoReply); call done{} again." ++
+        comptime trace_tail(6, "  1,done,failed,-\n  2,done,failed,-\n  3,done,failed,-\n  " ++
+            "4,done,failed,-\n  5,done,failed,-\n  6,done,failed,-"), output.text);
+    var statement = try db.prepare(
+        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+    );
     defer statement.finalize();
     try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     try testing.expect(try statement.step());
@@ -3703,8 +4513,11 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     try main.init(.{ .id = "yw_m", .agent = .worker });
     defer main.deinit();
     main.coordination.coordinator.caller.role = .main;
-    const main_output = try main.run("return select(2, pcall(done, {status='pass', checks={'make exit 0'}}))");
-    try testing.expectEqualStrings("report{}: only a worker run reports a result; this session is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
+    const main_output = try main.run(
+        "return select(2, pcall(done, {status='pass', checks={'make exit 0'}}))",
+    );
+    try testing.expectEqualStrings("report{}: only a worker run reports a result; this session " ++
+        "is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
 }
 
 test "runner process: the runner reads and writes the client ymir.db at version 4" {
@@ -3988,13 +4801,28 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
         \\A: "Postgres"
         \\|decisions: id is not built in this server yet; fields: query, limit|ask_user: no questions|ask_user: the questions could not be read (each needs question and options or a kind)|ask_user: this run has no user card; a worker asks its parent: msg{{call=true, text=...}}
     , .{ today, two_days });
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }), output.text);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }),
+        output.text,
+    );
 
-    var statement = try rig.coordination.planner_db.prepare("SELECT n, what, why, evidence, result, author FROM decision");
+    var statement = try rig.coordination.planner_db.prepare(
+        "SELECT n, what, why, evidence, result, author FROM decision",
+    );
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
-    try testing.expectEqualStrings("use sqlite|one file|docs/a.md:3|kept|yw_1", try std.mem.join(arena, "|", &.{ statement.column_text(1), statement.column_text(2), statement.column_text(3), statement.column_text(4), statement.column_text(5) }));
+    try testing.expectEqualStrings("use sqlite|one file|docs/a.md:3|kept|yw_1", try std.mem.join(
+        arena,
+        "|",
+        &.{
+            statement.column_text(1),
+            statement.column_text(2),
+            statement.column_text(3),
+            statement.column_text(4),
+            statement.column_text(5),
+        },
+    ));
     try testing.expect(!try statement.step());
 }
 
@@ -4587,18 +5415,38 @@ test "runner process: an untrusted tree loads no instructions, project checks or
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "repo/.git", "repo/sub", "state" }) |folder| try tmp.dir.createDirPath(testing.io, folder);
+    for ([_][]const u8{ "repo/.git", "repo/sub", "state" }) |folder|
+        try tmp.dir.createDirPath(testing.io, folder);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/AGENTS.md", .data = "REPO-RULES-926" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "NESTED-RULES-926" });
-    const base = try paths.real_path(arena, testing.io, try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "repo/sub/AGENTS.md", .data = "NESTED-RULES-926" },
+    );
+    const base = try paths.real_path(
+        arena,
+        testing.io,
+        try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    );
     const root = try std.fs.path.join(arena, &.{ base, "repo" });
     const launch = try std.fs.path.join(arena, &.{ root, "sub" });
     const store_path = try std.fs.path.join(arena, &.{ base, "state", trust.STORE_FILE });
     const user_checks = try std.fs.path.join(arena, &.{ base, "state", "checks.json" });
 
-    const untrusted = try tree_loads(arena, testing.io, user_checks, root, launch, try trust.check(arena, testing.io, store_path, launch, ""));
+    const untrusted = try tree_loads(
+        arena,
+        testing.io,
+        user_checks,
+        root,
+        launch,
+        try trust.check(arena, testing.io, store_path, launch, ""),
+    );
     var tail: std.Io.Writer.Allocating = .init(arena);
-    try prompt.write_tail(&tail.writer, .{ .cwd = launch, .date = "2026-11-22", .instructions = untrusted.instructions, .untrusted_root = untrusted.untrusted_root });
+    try prompt.write_tail(&tail.writer, .{
+        .cwd = launch,
+        .date = "2026-11-22",
+        .instructions = untrusted.instructions,
+        .untrusted_root = untrusted.untrusted_root,
+    });
     try testing.expect(std.mem.find(u8, tail.written(), "REPO-RULES-926") == null);
     try testing.expect(std.mem.find(u8, tail.written(), "NESTED-RULES-926") == null);
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, tail.written(), "<workspace_trust>"));
@@ -4609,23 +5457,53 @@ test "runner process: an untrusted tree loads no instructions, project checks or
     try testing.expect(!untrusted.notes);
 
     _ = try trust.trust(arena, testing.io, store_path, launch, 1);
-    const trusted = try tree_loads(arena, testing.io, user_checks, root, launch, try trust.check(arena, testing.io, store_path, launch, ""));
+    const trusted = try tree_loads(
+        arena,
+        testing.io,
+        user_checks,
+        root,
+        launch,
+        try trust.check(arena, testing.io, store_path, launch, ""),
+    );
     tail.clearRetainingCapacity();
-    try prompt.write_tail(&tail.writer, .{ .cwd = launch, .date = "2026-11-22", .instructions = trusted.instructions, .untrusted_root = trusted.untrusted_root });
+    try prompt.write_tail(&tail.writer, .{
+        .cwd = launch,
+        .date = "2026-11-22",
+        .instructions = trusted.instructions,
+        .untrusted_root = trusted.untrusted_root,
+    });
     // The launch folder's own file: the instructions of today.
     try testing.expect(std.mem.find(u8, tail.written(), "NESTED-RULES-926") != null);
     try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
     try testing.expectEqual(@as(usize, 2), trusted.checks_files.len);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }), trusted.checks_files[1]);
+    try testing.expectEqualStrings(
+        try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }),
+        trusted.checks_files[1],
+    );
     try testing.expect(trusted.notes);
 
     // A worker's linked worktree is its own root, which the store never saw: the worker takes
     // its project's trust; another session in that worktree does not.
     try tmp.dir.createDirPath(testing.io, "repo/.ymir/local/worktrees/w1");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "repo/.ymir/local/worktrees/w1/.git", .data = "gitdir: x\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "repo/.ymir/local/worktrees/w1/.git", .data = "gitdir: x\n" },
+    );
     const worktree = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "w1" });
-    try testing.expect((try trust.check(arena, testing.io, store_path, trust_folder(true, root, worktree), "")).trusted);
-    try testing.expect(!(try trust.check(arena, testing.io, store_path, trust_folder(false, root, worktree), "")).trusted);
+    try testing.expect((try trust.check(
+        arena,
+        testing.io,
+        store_path,
+        trust_folder(true, root, worktree),
+        "",
+    )).trusted);
+    try testing.expect(!(try trust.check(
+        arena,
+        testing.io,
+        store_path,
+        trust_folder(false, root, worktree),
+        "",
+    )).trusted);
 }
 
 test "runner process: the trust feed loads the tree's instructions, project checks and notes and trusts the secrets, the sandbox switch and the Claude child" {

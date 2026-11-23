@@ -41,7 +41,8 @@ const WIN_LOCAL_SYSTEM_SID: c_int = 22;
 const WIN_BUILTIN_ADMINISTRATORS_SID: c_int = 26;
 /// Write data, append, write extended attributes and attributes, delete, change the DACL or
 /// the owner, generic write and generic all.
-const WRITE_RIGHTS: DWORD = 0x2 | 0x4 | 0x10 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+const WRITE_RIGHTS: DWORD = 0x2 | 0x4 | 0x10 | 0x100 |
+    0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
 
 const FileStandardInfo = extern struct {
     AllocationSize: i64,
@@ -94,19 +95,37 @@ pub fn check_or_create(folder: []const u8, path: []const u8) Error!void {
     sddl[prefix.len + sid.len] = ')';
     sddl[prefix.len + sid.len + 1] = 0;
     var descriptor: ?*anyopaque = null;
-    if (win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl[0 .. prefix.len + sid.len + 1 :0], win32.SDDL_REVISION_1, &descriptor, null) == 0) {
+    if (win32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl[0 .. prefix.len + sid.len + 1 :0],
+        win32.SDDL_REVISION_1,
+        &descriptor,
+        null,
+    ) == 0) {
         return error.SystemResources;
     }
     defer _ = win32.LocalFree(descriptor);
-    var attributes: win32.SECURITY_ATTRIBUTES = .{ .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES), .lpSecurityDescriptor = descriptor, .bInheritHandle = 0 };
+    var attributes: win32.SECURITY_ATTRIBUTES = .{
+        .nLength = @sizeOf(win32.SECURITY_ATTRIBUTES),
+        .lpSecurityDescriptor = descriptor,
+        .bInheritHandle = 0,
+    };
     const handle = try open(&wide, path, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, &attributes);
     defer _ = win32.CloseHandle(handle);
     try check(handle, &user, false);
 }
 
-fn open(wide: *[PATH_UNITS_MAX + 1]u16, path: []const u8, disposition: DWORD, flags: DWORD, attributes: ?*win32.SECURITY_ATTRIBUTES) Error!HANDLE {
+fn open(
+    wide: *[PATH_UNITS_MAX + 1]u16,
+    path: []const u8,
+    disposition: DWORD,
+    flags: DWORD,
+    attributes: ?*win32.SECURITY_ATTRIBUTES,
+) Error!HANDLE {
     if (path.len > PATH_UNITS_MAX) return error.NameTooLong;
-    const units = std.unicode.wtf8ToWtf16Le(wide[0..PATH_UNITS_MAX], path) catch return error.Unsafe;
+    const units = std.unicode.wtf8ToWtf16Le(
+        wide[0..PATH_UNITS_MAX],
+        path,
+    ) catch return error.Unsafe;
     wide[units] = 0;
     const handle = win32.CreateFileW(
         wide[0..units :0],
@@ -123,18 +142,37 @@ fn open(wide: *[PATH_UNITS_MAX + 1]u16, path: []const u8, disposition: DWORD, fl
 
 fn check(handle: HANDLE, user: *named_pipe.TokenUser, folder: bool) Error!void {
     var tag: FileAttributeTagInfo = undefined;
-    if (win32.GetFileInformationByHandleEx(handle, FILE_ATTRIBUTE_TAG_INFO_CLASS, &tag, @sizeOf(FileAttributeTagInfo)) == 0) return error.Unsafe;
+    if (win32.GetFileInformationByHandleEx(
+        handle,
+        FILE_ATTRIBUTE_TAG_INFO_CLASS,
+        &tag,
+        @sizeOf(FileAttributeTagInfo),
+    ) == 0) return error.Unsafe;
     if (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0) return error.Unsafe;
     if ((tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != folder) return error.Unsafe;
     if (!folder) {
         var standard: FileStandardInfo = undefined;
-        if (win32.GetFileInformationByHandleEx(handle, FILE_STANDARD_INFO_CLASS, &standard, @sizeOf(FileStandardInfo)) == 0) return error.Unsafe;
+        if (win32.GetFileInformationByHandleEx(
+            handle,
+            FILE_STANDARD_INFO_CLASS,
+            &standard,
+            @sizeOf(FileStandardInfo),
+        ) == 0) return error.Unsafe;
         if (standard.NumberOfLinks > 1) return error.Unsafe;
     }
     var owner: ?*anyopaque = null;
     var dacl: ?*anyopaque = null;
     var descriptor: ?*anyopaque = null;
-    if (win32.GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, null, &dacl, null, &descriptor) != 0) {
+    if (win32.GetSecurityInfo(
+        handle,
+        SE_FILE_OBJECT,
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        &owner,
+        null,
+        &dacl,
+        null,
+        &descriptor,
+    ) != 0) {
         return error.Unsafe;
     }
     defer _ = win32.LocalFree(descriptor);
