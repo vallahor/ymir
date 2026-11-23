@@ -379,6 +379,44 @@ test "ymui gallery structure: split pane titles have the card inset" {
     }
 }
 
+test "ymui gallery structure: rich tab content gaps match" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var structure: ChatGallery = .{ .page = .structure };
+        _ = try setup.settle(ctx, &structure);
+        const gap = ctx.metrics.gap(.sm);
+        const overview = try tagged_box(ctx, "structure_tabs.0");
+        const activity = try tagged_box(ctx, "structure_tabs.2");
+        const draft = try tagged_box(ctx, "structure_tabs.3");
+        const overview_icon = try icon_box(ctx, overview, .folder);
+        const draft_icon = try icon_box(ctx, draft, .folder);
+        const close = try icon_box(ctx, draft, .close);
+        const activity_badge = try rectangle(ctx, activity, 18, .selection);
+        const draft_badge = try rectangle(ctx, draft, 18, .selection);
+        const overview_text = try label_box(ctx, "Overview");
+        const activity_text = try label_box(ctx, "Activity");
+        const draft_text = try label_box(ctx, "Draft");
+        try std.testing.expectEqual(gap, overview_text.x - (overview_icon.x + overview_icon.width));
+        try std.testing.expectEqual(gap, draft_text.x - (draft_icon.x + draft_icon.width));
+        try std.testing.expectEqual(gap, activity_badge.x - (activity_text.x + activity_text.width));
+        try std.testing.expectEqual(gap, draft_badge.x - (draft_text.x + draft_text.width));
+        try std.testing.expectEqual(gap, close.x - (draft_badge.x + draft_badge.width));
+    }
+}
+
+fn icon_box(ctx: *Context, area: metrics.Rect, icon: @import("command.zig").Icon) !metrics.Rect {
+    for (ctx.commands.items) |item| {
+        if (item.kind != .text or item.data == .none) continue;
+        if (!area.contains(item.box.center())) continue;
+        if (ctx.data.items[@backingInt(item.data)].icon == icon) return item.box;
+    }
+    return error.IconNotFound;
+}
+
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {
     const id = ctx.find_tag(tag) orelse return error.TagNotFound;
     return ctx.box_of(id) orelse error.BoxNotFound;
