@@ -21,6 +21,7 @@ const markdown = @import("markdown.zig");
 const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
+const SettingsWindow = @import("settings_window.zig").Window;
 const mention_file = @import("mention.zig");
 const slash_menu_file = @import("slash_menu.zig");
 const skills_menu_file = @import("skills_menu.zig");
@@ -173,7 +174,7 @@ pub const App = struct {
     popup_style: PopupStyle = .modal,
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
-    settings_window: @import("settings_window.zig").Window = .{},
+    settings_window: SettingsWindow = .{},
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -1451,6 +1452,11 @@ pub const App = struct {
                 .key => |key| key,
                 else => continue,
             };
+            if (SettingsWindow.shortcut(key)) {
+                ctx.handle(event, @src());
+                app.open_settings_window(ctx);
+                return;
+            }
             const pane = app.focus;
             // A keyboard-focused breadcrumb takes Enter before the sidebar or timeline.
             if (key.code == .enter and ctx.tabs.visible and ctx.focus != .none) {

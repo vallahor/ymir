@@ -48,6 +48,15 @@ pub const Window = struct {
     len: u32 = 0,
     cursor: u32 = 0,
 
+    pub fn shortcut(key: ymui.event.Key) bool {
+        const command: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+            .{ .super = true }
+        else
+            .{ .ctrl = true };
+        return key.action == .press and key.code == .codepoint and
+            key.codepoint == ',' and key.mods.eql(command);
+    }
+
     pub fn open(window: *Window) void {
         window.* = .{ .shown = true };
     }
@@ -176,6 +185,11 @@ pub const Window = struct {
             if (event.handled or !window.shown) continue;
             switch (event.data) {
                 .key => |key| {
+                    if (shortcut(key)) {
+                        window.close(ctx, palette);
+                        ctx.handle(event, @src());
+                        continue;
+                    }
                     if (key.mods.ctrl or key.mods.super or key.mods.alt) continue;
                     const focused = ctx.focus == id;
                     switch (key.code) {
