@@ -152,6 +152,7 @@ pub const Window = struct {
         palette: *Palette,
         status: *const Status,
         chat_rich_blocks: *bool,
+        shadows: *bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
         if (window.revision != palette.schema_revision) {
@@ -175,9 +176,14 @@ pub const Window = struct {
         defer ctx.tab_group_end();
         // The menu takes its presses and keys before the rows under it.
         _ = window.field_menu.take_input(ctx, !palette.shown);
-        const restore = try window.title_bar(ctx, palette, sizes, editing);
+        const restore = try window.title_bar(ctx, palette, sizes, editing, !shadows.*);
         if (!window.shown) return null;
-        if (restore) window.restoring = 0;
+        if (restore) {
+            window.restoring = 0;
+            if (window.schema_page == .appearance and ctx.metrics.unit == .pixel) {
+                shadows.* = true;
+            }
+        }
         if (editing) {
             const keyed = palette.take_keys(ctx, status);
             if (palette.shown) {
@@ -255,6 +261,7 @@ pub const Window = struct {
             sizes,
             clipped != null,
             chat_rich_blocks,
+            shadows,
         );
         return restored orelse chosen;
     }
@@ -266,6 +273,7 @@ pub const Window = struct {
         palette: *Palette,
         sizes: Sizes,
         editing: bool,
+        shadows_off: bool,
     ) Error!bool {
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "settings_header",
@@ -293,7 +301,10 @@ pub const Window = struct {
         try ymui.spacer(ctx, @src(), .none);
         var restore = false;
         if (window.schema_page) |page| if (!editing) {
-            const disabled = !page_dirty(palette, page) or window.restoring != null;
+            const display_dirty = page == .appearance and ctx.metrics.unit == .pixel and
+                shadows_off;
+            const disabled = window.restoring != null or
+                (!display_dirty and !page_dirty(palette, page));
             restore = if (sizes.narrow) try ymui.icon_button(ctx, @src(), controls.RESET_ICON, .{
                 .tip = "Restore defaults",
                 .tag = "settings_restore",
@@ -563,6 +574,7 @@ pub const Window = struct {
         sizes: Sizes,
         tip: bool,
         chat_rich_blocks: *bool,
+        shadows: *bool,
     ) Error!?Action {
         const page = window.schema_page orelse {
             const reserve = sizes.row + (if (tip) sizes.row * 2 else 0);
@@ -588,7 +600,9 @@ pub const Window = struct {
         ctx.tab_group_begin(2, false);
         defer ctx.tab_group_end();
         if (page == .appearance and ctx.metrics.unit == .pixel) {
+            try controls.section_header(ctx, @src(), "Display", .{});
             try rich_blocks_row(ctx, chat_rich_blocks);
+            try shadows_row(ctx, shadows);
         }
         return switch (page) {
             .providers => try @import("settings_providers.zig").draw(ctx, palette, status),
@@ -597,7 +611,6 @@ pub const Window = struct {
     }
 
     fn rich_blocks_row(ctx: *Context, enabled: *bool) Error!void {
-        try controls.section_header(ctx, @src(), "Display", .{});
         const row = try controls.settings_row_begin(ctx, @src(), .{
             .title = "Rich blocks in chat",
             .description = "Show charts, plots and tables instead of their source text.",
@@ -606,6 +619,17 @@ pub const Window = struct {
         defer controls.settings_row_end(ctx);
         if (row.reset) enabled.* = true;
         _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "chat_rich_blocks" });
+    }
+
+    fn shadows_row(ctx: *Context, enabled: *bool) Error!void {
+        const row = try controls.settings_row_begin(ctx, @src(), .{
+            .title = "Shadows",
+            .description = "Show drop shadows under menus, popups, tab bars and cards.",
+            .dirty = !enabled.*,
+        });
+        defer controls.settings_row_end(ctx);
+        if (row.reset) enabled.* = true;
+        _ = try ymui.toggle(ctx, @src(), "", enabled, .{ .tag = "shadows" });
     }
 
     /// The sections and rows of the schema on `page`, or a line that says there are none.

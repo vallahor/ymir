@@ -296,6 +296,7 @@ pub const InputOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
+    type_style: metrics.TypeStyle = .normal,
     /// Many lines: Enter types a new line. One line: Enter submits, and a paste puts spaces for
     /// its new lines.
     multiline: bool = false,
@@ -450,7 +451,8 @@ pub fn text_input(
     edit.caret = @min(edit.caret, buffer.len);
     edit.anchor = @min(edit.anchor, buffer.len);
     var result: InputResult = .{};
-    const line_height = ctx.text_size(options.role, " ").height;
+    const label_type: metrics.LabelType = .{ .role = options.role, .style = options.type_style };
+    const line_height = ctx.label_size(label_type, " ").height;
     const padding: f32 = if (options.embedded)
         @floatFromInt(ctx.metrics.space(options.embedded_padding))
     else
@@ -541,6 +543,7 @@ pub fn text_input(
     if (buffer.len == 0 and !hit.focused and options.placeholder.len > 0) {
         _ = try element.label(ctx, src, options.placeholder, .{
             .role = options.role,
+            .type_style = options.type_style,
             .color = .faint_text,
             .wrap = .none,
         });
@@ -551,7 +554,7 @@ pub fn text_input(
             .color = resolved.text(),
             .composition = composition,
             .caret_line = caret_line,
-        }, options);
+        }, options, line_height);
     }
     ctx.close();
 
@@ -628,6 +631,7 @@ fn draw_lines(
     edit: Edit,
     look: LinesLook,
     options: InputOptions,
+    line_height: f32,
 ) Error!void {
     const selection_start, const selection_end = edit.selection();
     const composing = look.focused and look.composition.len > 0;
@@ -643,7 +647,7 @@ fn draw_lines(
             _ = try element.box_begin(ctx, src, .{
                 .key = .{ .number = line },
                 .height = if (options.wrap_width != null) .{
-                    .fixed = ctx.text_size(options.role, " ").height,
+                    .fixed = line_height,
                 } else .fit,
             });
             // One line moved sideways starts at its first byte in view.
@@ -663,6 +667,7 @@ fn draw_lines(
                     _ = try element.label(ctx, src, part, .{
                         .key = .{ .number = index },
                         .role = options.role,
+                        .type_style = options.type_style,
                         .color = color,
                         .mods = .{ .underline = true },
                         .wrap = .none,
@@ -685,7 +690,7 @@ fn draw_lines(
                     part,
                     index,
                     color,
-                    options.role,
+                    .{ .role = options.role, .style = options.type_style },
                     chips,
                     options.chip_hook,
                 );
@@ -706,14 +711,14 @@ fn draw_part(
     part: []const u8,
     index: usize,
     color: command.ColorToken,
-    role: metrics.TextRole,
+    kind: metrics.LabelType,
     chips_or_null: ?text_edit.Chips,
     hook: ?ChipHook,
 ) Error!void {
     const end: u32 = start + @as(u32, @intCast(part.len));
-    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, role);
-    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, color, role);
-    if (chip.start >= end) return plain_part(ctx, src, part, index, color, role);
+    const chips = chips_or_null orelse return plain_part(ctx, src, part, index, color, kind);
+    var chip = chips(text, start) orelse return plain_part(ctx, src, part, index, color, kind);
+    if (chip.start >= end) return plain_part(ctx, src, part, index, color, kind);
     var at = start;
     // Each pass draws one chip or the rest: at most a chip per byte, and the rest.
     for (0..part.len + 1) |_| {
@@ -722,7 +727,8 @@ fn draw_part(
         if (chip_start > at) {
             _ = try element.label(ctx, src, text[at..chip_start], .{
                 .key = .{ .number = at },
-                .role = role,
+                .role = kind.role,
+                .type_style = kind.style,
                 .color = color,
                 .wrap = .none,
             });
@@ -738,7 +744,8 @@ fn draw_part(
             }
         }
         _ = try element.label(ctx, src, text[chip_start..chip_end], .{
-            .role = role,
+            .role = kind.role,
+            .type_style = kind.style,
             .color = .accent,
             .wrap = .none,
         });
@@ -750,7 +757,8 @@ fn draw_part(
     if (at < end) {
         _ = try element.label(ctx, src, text[at..end], .{
             .key = .{ .number = at },
-            .role = role,
+            .role = kind.role,
+            .type_style = kind.style,
             .color = color,
             .wrap = .none,
         });
@@ -763,11 +771,12 @@ fn plain_part(
     part: []const u8,
     index: usize,
     color: command.ColorToken,
-    role: metrics.TextRole,
+    kind: metrics.LabelType,
 ) Error!void {
     _ = try element.label(ctx, src, part, .{
         .key = .{ .number = index },
-        .role = role,
+        .role = kind.role,
+        .type_style = kind.style,
         .color = color,
         .wrap = .none,
     });

@@ -310,6 +310,7 @@ pub const Context = struct {
     /// From the last layout.
     occluders: std.ArrayList(Occluder),
     reduce_motion: bool,
+    shadows: bool = true,
     extras: command.Extras = .{},
     scroll_viewport: ?struct { id: Id, offset_y: f32 } = null,
     /// The element whose box the caret's box is relative to, until `end` places it in this
@@ -1140,7 +1141,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
         if (try view.draw_marker(ctx, source)) continue;
         if (try Canvas.draw_marker(ctx, source)) continue;
         const item = convert(ctx, source) orelse continue;
-        if (item.kind == .rectangle and item.data != .none and
+        if (ctx.shadows and item.kind == .rectangle and item.data != .none and
             ctx.data.items[@backingInt(item.data)].popup_shadow)
         {
             const scale = ctx.metrics.line / 20;

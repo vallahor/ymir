@@ -339,8 +339,8 @@ test "composer record: the focused line anchors the caret at both densities" {
         try screen.settle();
         const ctx = screen.ctx;
         const card = try bounds(ctx, .prompt_card);
-        const left = card.x + 6 + 6 / density;
-        const top = card.y + 4 + 6 / density;
+        const left = card.x + 12;
+        const top = card.y + 10;
         const caret = ctx.extras.caret orelse return error.MissingCaret;
         try testing.expectEqual(ctx.find_tag("prompt").?, ctx.caret_owner);
         try testing.expectEqual(.bar, caret.shape);
@@ -371,6 +371,58 @@ test "composer record: the focused line anchors the caret at both densities" {
         try testing.expectEqual(card, try bounds(ctx, .prompt_card));
         try expect_card_border(ctx, FIELD_EDGE, 1);
     }
+}
+
+// Record relative rectangles so a change outside the composer cannot change this golden.
+fn record_caret(screen: *Screen, writer: *std.Io.Writer) !void {
+    const ctx = screen.ctx;
+    const card = try bounds(ctx, .prompt_card);
+    const caret = ctx.extras.caret orelse return error.MissingCaret;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.kind != .text or cmd.data == .none) continue;
+        if (ctx.data.items[@backingInt(cmd.data)].icon != .paperclip) continue;
+        const labels = [_][]const u8{ "caret", "paperclip" };
+        const rectangles = [_]ymui.metrics.Rect{ caret.box, cmd.box };
+        for (labels, rectangles) |label, rect| {
+            try writer.print("{s} {d},{d} {d}x{d}\n", .{
+                label, rect.x - card.x, rect.y - card.y, rect.width, rect.height,
+            });
+        }
+        return;
+    }
+    return error.MissingFooterInk;
+}
+
+test "composer pixels: an image keeps the paperclip in place and the caret in its column" {
+    var record: std.Io.Writer.Allocating = .init(gpa);
+    defer record.deinit();
+    for ([_]f32{ 1, 2 }) |density| {
+        var screen: Screen = .{};
+        try screen.init(pixels.with_density(density));
+        defer screen.deinit();
+        screen.app.composer.image_io = testing.io;
+        try screen.settle();
+        try record.writer.print("scale {d} empty\n", .{density});
+        try record_caret(&screen, &record.writer);
+        const attach = try bounds(screen.ctx, .attach);
+        const empty = screen.ctx.extras.caret.?.box;
+        const path = try screen.t.script.events.append_text(gpa, "\x89PNG\r\n\x1a\n");
+        try screen.t.push(.{ .drop = .{
+            .path = path,
+            .position = .{ .x = 0, .y = 0 },
+            .source = .clipboard_image,
+        } });
+        try screen.settle();
+        const text = screen.app.composer.text();
+        try testing.expectEqual(text.len - 1, std.mem.findScalar(u8, text, '\n').?);
+        try testing.expectEqual(attach, try bounds(screen.ctx, .attach));
+        const caret = screen.ctx.extras.caret.?.box;
+        try testing.expectEqual(empty.x, caret.x);
+        try testing.expectEqual(empty.y + empty.height, caret.y);
+        try record.writer.print("scale {d} image\n", .{density});
+        try record_caret(&screen, &record.writer);
+    }
+    try expect_golden("composer_caret_pixels.txt", record.written());
 }
 
 test "composer record: wrap after the last glyph that fits the editor" {
@@ -410,7 +462,8 @@ fn expect_footer_ink(
             try testing.expectEqual(control.x + 8, cmd.box.x);
             try testing.expectEqualStrings(label, ctx.event_text(cmd.kind.text.text));
         } else {
-            try testing.expectEqual(control.center().x, cmd.box.center().x);
+            const shift: f32 = if (icon == .paperclip) 4 else 0;
+            try testing.expectEqual(control.center().x - shift, cmd.box.center().x);
             try testing.expectEqual(16, cmd.box.width);
         }
         return;

@@ -185,6 +185,7 @@ pub const App = struct {
     settings_window: SettingsWindow = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
+    shadows: bool = true,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
@@ -735,6 +736,7 @@ pub const App = struct {
     /// `/` menu and the `@` list take theirs before the composer.
     pub fn run(app: *App, ctx: *Context) Error!void {
         const frame_metrics = &ctx.metrics;
+        if (frame_metrics.unit == .pixel) ctx.shadows = app.shadows;
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
         try ctx.set_title(app.window_title());
@@ -775,6 +777,7 @@ pub const App = struct {
                     &app.palette,
                     &app.status,
                     &app.view.chat_rich_blocks,
+                    &app.shadows,
                 );
                 if (side > 0) ymui.row_end(ctx);
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;

@@ -720,6 +720,21 @@ test "settings window: the rich block toggle changes only the client preference"
     try testing.expect(screen.app.view.chat_rich_blocks);
 }
 
+test "app settings window: Shadows is on by default and does not send a host write" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    screen.app.settings_window.open_page(.appearance);
+    try screen.settle();
+    try testing.expect(screen.shows("Shadows"));
+    try testing.expect(screen.app.shadows);
+    try screen.click("shadows");
+    try testing.expect(!screen.app.shadows);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    try screen.click("settings_restore");
+    try testing.expect(screen.app.shadows);
+}
+
 test "settings window: a click on a segment writes the setting" {
     // Narrow: the jump scrolls the page to the row.
     for ([_]ymui.Metrics{ WIDE, NARROW }) |metrics| {
