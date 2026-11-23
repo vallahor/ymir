@@ -144,6 +144,7 @@ image_size: ?@import("metrics.zig").Size = null,
 // data: list and navigation examples.
 data_list_selection: @import("list.zig").Selection = .{},
 data_tree_state: @import("tree.zig").State = .{},
+data_tree_loaded: bool = false,
 data_table_state: @import("data_table.zig").State = .{},
 data_sort: ?@import("data_table.zig").Sort = null,
 data_columns_reversed: bool = false,
@@ -1519,19 +1520,32 @@ fn data_list(kit: *GalleryKit, ctx: *Context) Error!void {
 }
 fn data_tree(kit: *GalleryKit, ctx: *Context) Error!void {
     const trees = @import("tree.zig");
-    const nodes: []const trees.Node = &.{
+    const nodes = [_]trees.Node{
         .{ .label = "Sources" },
         .{ .label = "Interface", .parent = 0, .depth = 1 },
         .{ .label = "Tests", .parent = 0, .depth = 1 },
-        .{ .label = "Assets", .lazy_children = 3 },
+        .{ .label = "Assets", .lazy_children = if (kit.data_tree_loaded) 0 else 3 },
+        .{ .label = "Icons", .parent = 3, .depth = 1 },
+        .{ .label = "Fonts", .parent = 3, .depth = 1 },
+        .{ .label = "Photos", .parent = 3, .depth = 1 },
     };
-    _ = trees.tree(ctx, @src(), nodes, &kit.data_tree_state, .{
+    const count: usize = if (kit.data_tree_loaded) nodes.len else 4;
+    _ = try element.label(ctx, @src(), "Select a range with Shift", .{
+        .role = .small,
+        .color = .muted,
+    });
+    const result = trees.tree(ctx, @src(), nodes[0..count], &kit.data_tree_state, .{
         .tag = "data_tree",
         .rows = 5,
+        .mode = .multiple,
     }) catch |err| switch (err) {
         error.InvalidTree, error.TooManyNodes => unreachable,
         else => |context_error| return context_error,
     };
+    if (result.load != null) {
+        kit.data_tree_loaded = true;
+        ctx.refresh(@src());
+    }
 }
 
 fn data_grid(kit: *GalleryKit, ctx: *Context) Error!void {
