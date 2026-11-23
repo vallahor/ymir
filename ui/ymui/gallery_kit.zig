@@ -1251,7 +1251,6 @@ fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
     const bubble_frame = try bubble.bubble_begin(ctx, @src(), .{
         .side = side,
         .variant = if (user) .filled else .ghost,
-        .tail = user and ctx.metrics.unit == .pixel,
     });
     const view_width = @max(1, @min(width * 0.7, 18 * ctx.metrics.line));
     _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{ .text = body } }}, .{
