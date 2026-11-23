@@ -6,7 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const notes = @import("../agent/notes.zig");
 const project_notes = @import("../harness/project_notes.zig");
-const lesson_hints = @import("../lessons/hints.zig");
+const Hints = @import("../lessons/hints.zig");
 const status_push = @import("../workers/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
@@ -39,7 +39,7 @@ pub const Workers = struct {
 /// Must not move after `sources`: the agent points at it.
 pub const NoteSources = struct {
     project_hints: project_notes.Source,
-    lesson_hints: lesson_hints.Hints,
+    lesson_hints: Hints,
     /// Null: no coordination, so no workers.
     workers: ?Workers = null,
     /// Null: a session or a consultant, which gets no focus note.
