@@ -37,7 +37,60 @@ const snapshot_json =
 ;
 const Scene = enum { narrow, window_warm };
 
-fn pass(scene: Scene, mode: Mode, reference: *Captures) !void {
+const Effects = enum { plain, mixed };
+
+/// Keep the app's geometry, input, and hint. Only add paint commands to the captured frames.
+fn add_effects(frame: *ymui.Frame, arena: std.mem.Allocator) !void {
+    const view = (frame.scroll_hint orelse return error.MissingTimelineHint).box;
+    const push = for (frame.commands, 0..) |cmd, i| {
+        if (cmd.kind == .scissor_start and std.meta.eql(view, cmd.box)) break i;
+    } else return error.MissingTimelineScissor;
+
+    // Draw a second, highlighted pass of a visible app label before the viewport opens.
+    // Its slices issue clip callbacks without adding scissor commands to the frame.
+    const screen: ymui.metrics.Rect = .{
+        .width = frame.metrics.size.width,
+        .height = frame.metrics.size.height,
+    };
+    const label = for (frame.commands[0..push], 0..) |cmd, i| {
+        if (cmd.kind != .text or !screen.contains(cmd.box.center())) continue;
+        if (frame.user_data(&cmd)) |data| if (data.icon != .none) continue;
+        const text = cmd.kind.text;
+        if (text.color.a != 0 and std.mem.trim(u8, frame.bytes(text.text), " \n\t").len != 0)
+            break i;
+    } else return error.MissingShimmerLabel;
+    var shine = frame.commands[label];
+    const ink = shine.kind.text;
+    shine.kind = .{ .custom = .{ .shimmer = .{
+        .sweep = .{ .width = shine.box.width, .phase = 0.5 },
+        .text = ink.text,
+        .base = ink.color,
+        .peak = .{ .r = 255, .g = 220, .b = 80, .a = 255 },
+    } } };
+
+    const commands = try arena.alloc(ymui.Command, frame.commands.len + 2);
+    @memcpy(commands[0 .. label + 1], frame.commands[0 .. label + 1]);
+    commands[label + 1] = shine;
+    @memcpy(commands[label + 2 .. commands.len - 1], frame.commands[label + 1 ..]);
+    // Composite the stationary shadow last, over only part of the moving content.
+    commands[commands.len - 1] = .{
+        .box = .{
+            .x = view.x + 16,
+            .y = view.y + view.height / 3,
+            .width = view.width / 5,
+            .height = view.height / 5,
+        },
+        .kind = .{ .custom = .{ .popup_shadow = .{
+            .color = .{ .a = 110 },
+            .offset_y = 6,
+            .blur = 12,
+            .radius = 4,
+        } } },
+    };
+    frame.commands = commands;
+}
+
+fn pass(scene: Scene, effects: Effects, mode: Mode, reference: *Captures) !void {
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{
         .target = .offscreen,
@@ -105,12 +158,14 @@ fn pass(scene: Scene, mode: Mode, reference: *Captures) !void {
         }
         try renderer.begin_frame();
         renderer.sample = .{};
-        const frame = try ymir_app.frame(&app, ctx, .{
+        var frame = try ymir_app.frame(&app, ctx, .{
             .metrics = renderer.metrics(),
             .measure = .of(&renderer),
             .events = renderer.events(),
             .now_ms = 1000,
         });
+        if (effects == .mixed and (stage == .ready or stage == .wheel))
+            try add_effects(&frame, alloc);
         try renderer.end_frame(&frame);
         const slot = switch (stage) {
             .ready => &reference[0],
@@ -194,24 +249,30 @@ fn check_reuse(renderer: *const Renderer) !void {
         overlap_area, overlap_area - dirty_overlap, dirty_overlap, work.scroll_pixels,
     });
     try testing.expect(work.scroll_pixels <= dirty_overlap);
+    try testing.expect(work.scroll_copies > 0);
     try testing.expect(work.scroll_pixels > 0);
     try testing.expect(work.repaint_pixels < dirty_pixels);
 }
 
-fn compare(scene: Scene) !void {
+fn compare(scene: Scene, effects: Effects) !void {
     var reference: Captures = @splat(null);
     defer for (&reference) |*slot| {
         if (slot.*) |*image| image.deinit(gpa);
     };
-    try pass(scene, .full, &reference);
+    try pass(scene, effects, .full, &reference);
     try testing.expect(!std.mem.eql(u8, reference[0].?.pixels, reference[1].?.pixels));
-    try pass(scene, .cached, &reference);
+    try pass(scene, effects, .cached, &reference);
 }
 
 test "cached SDL timeline wheel matches full paint and reuses dirty pixels" {
-    try compare(.narrow);
+    try compare(.narrow, .plain);
 }
 
 test "cached SDL timeline wheel matches full paint at the warm window probe positions" {
-    try compare(.window_warm);
+    try compare(.window_warm, .plain);
+}
+
+test "cached SDL timeline wheel with a preceding shimmer and stationary popup shadow" {
+    try compare(.window_warm, .mixed); // Density 1.
+    try compare(.narrow, .mixed); // Density 2.
 }
