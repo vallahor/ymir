@@ -3,6 +3,7 @@ const context = @import("context.zig");
 const metrics = @import("metrics.zig");
 const text = @import("text_view.zig");
 const buttons = @import("buttons.zig");
+const element = @import("element.zig");
 const Testing = @import("testing.zig").Testing;
 const gpa = std.testing.allocator;
 
@@ -147,6 +148,98 @@ test "ymui text_view: custom code actions activate only their own block" {
     try setup.click_tag(ctx, "inspect_second");
     _ = try setup.settle(ctx, screen);
     try std.testing.expectEqual(null, result.code_action);
+}
+
+const CustomBlock = struct {
+    const model: text.CustomRenderer = .{ .draw = draw };
+    const block_id: text.CustomId = @fromBackingInt(42);
+    result: *text.Result,
+    clamp: u16 = 3,
+    lines: u16 = 2,
+    render: bool = true,
+
+    pub fn run(screen: CustomBlock, ctx: *context.Context) text.Error!void {
+        screen.result.* = try text.text_view(ctx, @src(), &.{
+            .{ .custom = .{ .id = block_id, .lines = screen.lines, .fallback = "Fallback" } },
+            .{ .paragraph = .{ .text = "After" } },
+        }, .{
+            .width = ctx.metrics.line * 10,
+            .clamp_lines = screen.clamp,
+            .custom_renderer = if (screen.render) &model else null,
+        });
+    }
+
+    fn draw(
+        _: *const text.CustomRenderer,
+        ctx: *context.Context,
+        block: text.CustomBlock,
+        slot: text.CustomSlot,
+    ) context.Error!void {
+        std.debug.assert(block.id == block_id);
+        std.debug.assert(@backingInt(slot.index) == 0);
+        _ = try element.box_begin(ctx, @src(), .{
+            .tag = "large_custom_child",
+            .width = .{ .fixed = slot.width + ctx.metrics.line },
+            .height = .{ .fixed = slot.height + ctx.metrics.line },
+            .fill = .raised,
+        });
+        defer element.box_end(ctx);
+        _ = try element.label(ctx, @src(), "Widget", .{ .wrap = .none });
+    }
+};
+
+test "ymui text_view: custom blocks clip their children and use a fixed line budget" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .pixels(.{ .width = 480, .height = 300 }, 1));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    var screen: CustomBlock = .{ .result = &result };
+    _ = try setup.settle(ctx, screen);
+    const frame = try @import("renderer.zig").run_frame(ctx, &setup, screen);
+    var clip: ?metrics.Rect = null;
+    var after: ?metrics.Rect = null;
+    for (frame.commands) |command| {
+        switch (command.kind) {
+            .scissor_start => |axes| if (axes.vertical and axes.horizontal) {
+                clip = command.box;
+            },
+            .text => |label| if (std.mem.eql(u8, frame.bytes(label.text), "After")) {
+                after = command.box;
+            },
+            else => {},
+        }
+    }
+    const slot = clip orelse return error.BoxNotFound;
+    const child = ctx.box_of(ctx.find_tag("large_custom_child").?).?;
+    try std.testing.expectEqual(ctx.metrics.line * 2, slot.height);
+    try std.testing.expectEqual(ctx.metrics.line * 10, slot.width);
+    try std.testing.expect(slot.height < child.height);
+    try std.testing.expect(slot.width < child.width);
+    const outside = after orelse return error.LabelNotFound;
+    try std.testing.expect(outside.y >= slot.y + slot.height);
+    try std.testing.expect(!result.clamped);
+
+    screen.clamp = 1;
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expect(result.clamped);
+    try std.testing.expect(ctx.find_tag("large_custom_child") == null);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "After") == null);
+}
+
+test "ymui text_view: custom blocks have plain fallback text and reject zero height" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(40, 18));
+    defer setup.deinit();
+    var result: text.Result = .{};
+    var screen: CustomBlock = .{ .result = &result, .render = false };
+    _ = try setup.settle(ctx, screen);
+    try std.testing.expect(!result.clamped);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "Fallback") != null);
+    try std.testing.expect(std.mem.find(u8, setup.recorded(), "Widget") == null);
+    screen.lines = 0;
+    try std.testing.expectError(error.InvalidTextView, setup.settle(ctx, screen));
 }
 
 const SearchMarks = struct {
