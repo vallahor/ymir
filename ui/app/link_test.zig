@@ -283,8 +283,10 @@ test "worker objective: session/read display title wins over the session name an
     defer peer.close(testing.io);
     var writer = peer.writer(testing.io, &.{});
     try writer.interface.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{" ++
-        "\"session\":{\"id\":\"w\",\"title\":\"Run name\",\"status\":\"running\",\"last_seq\":0}," ++
-        "\"settings\":[{\"key\":\"x-ymir/state\",\"value\":{\"display_title\":\"Check the parser\"}}]}}\n");
+        "\"session\":{\"id\":\"w\",\"title\":\"Run name\"," ++
+        "\"status\":\"running\",\"last_seq\":0}," ++
+        "\"settings\":[{\"key\":\"x-ymir/state\"," ++
+        "\"value\":{\"display_title\":\"Check the parser\"}}]}}\n");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var app: App = .init(gpa);
@@ -326,13 +328,23 @@ test "worker objective: invalid display titles leave the updated session name be
     try testing.expectEqual(.applied, try link.apply(&app, scratch, .{ .event = event }));
     event.type = .@"settings.updated";
     const prefix = "{\"scope\":\"session\",\"key\":\"x-ymir/state\",\"value\":{\"display_title\":";
-    for ([_][]const u8{ "42", "\"bad\\u202eorder\"", "\"bad\\u2028line\"", "\"bad\\nline\"" }) |field| {
+    for ([_][]const u8{
+        "42",
+        "\"bad\\u202eorder\"",
+        "\"bad\\u2028line\"",
+        "\"bad\\nline\"",
+    }) |field| {
         const valid = prefix ++ "\"Display\"}}";
         event.data = try std.json.parseFromSliceLeaky(ymir_client.wire.Value, scratch, valid, .{});
         _ = try link.apply(&app, scratch, .{ .event = event });
         try testing.expectEqualStrings("Display", app.worker_label(0));
         const invalid = try std.mem.concat(scratch, u8, &.{ prefix, field, "}}" });
-        event.data = try std.json.parseFromSliceLeaky(ymir_client.wire.Value, scratch, invalid, .{});
+        event.data = try std.json.parseFromSliceLeaky(
+            ymir_client.wire.Value,
+            scratch,
+            invalid,
+            .{},
+        );
         _ = try link.apply(&app, scratch, .{ .event = event });
         try testing.expectEqualStrings("Review", app.worker_label(0));
     }
@@ -346,7 +358,8 @@ test "worker objective: positive plan and step supply the label on the wire even
     try app.set_current("root");
     const msg = (try ymir_client.client.decode_message(
         arena.allocator(),
-        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"root\",\"type\":\"worker.updated\"," ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{" ++
+            "\"session\":\"root\",\"type\":\"worker.updated\"," ++
             "\"data\":{\"session\":\"w\",\"state\":\"running\",\"plan\":7,\"step\":2}}}",
     )).?;
     try testing.expectEqual(.applied, try link.apply(&app, arena.allocator(), msg));
@@ -361,7 +374,8 @@ test "worker objective: a missing name and incomplete plan never show the task o
     const worker = try std.json.parseFromSliceLeaky(
         ymir_client.wire.WorkerInfo,
         arena.allocator(),
-        "{\"session\":\"yw_one\",\"state\":\"queued\",\"plan\":1,\"task\":\"Do not display this brief\"}",
+        "{\"session\":\"yw_one\",\"state\":\"queued\",\"plan\":1," ++
+            "\"task\":\"Do not display this brief\"}",
         .{ .ignore_unknown_fields = true },
     );
     try app.workers.update(worker);

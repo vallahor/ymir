@@ -42,7 +42,9 @@ pub fn files(arena: std.mem.Allocator, patch: []const u8, limit: usize) Error![]
         const prefix = "diff --git ";
         if (std.mem.startsWith(u8, line, prefix)) {
             if (result.items.len == limit) return error.TooManyFiles;
-            if (result.items.len != 0) result.items[result.items.len - 1].patch = patch[start..offset];
+            if (result.items.len != 0) {
+                result.items[result.items.len - 1].patch = patch[start..offset];
+            }
             start = offset;
             hunk = false;
             try result.append(arena, .{ .path = try path_of(line[prefix.len..]) });
@@ -67,7 +69,8 @@ pub fn files(arena: std.mem.Allocator, patch: []const u8, limit: usize) Error![]
 test "vcs/diff: split file sections including metadata and count only hunk lines" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
-    const one = "diff --git a/one b/two b/one b/two\n--- a/one b/two\n+++ b/one b/two\n@@ -1 +1 @@\n---old\n+++new\n";
+    const one = "diff --git a/one b/two b/one b/two\n" ++
+        "--- a/one b/two\n+++ b/one b/two\n@@ -1 +1 @@\n---old\n+++new\n";
     const two = "diff --git a/x b/x\ndeleted file mode 100644\n";
     const found = try files(state.allocator(), one ++ two, 2);
     try std.testing.expectEqual(2, found.len);

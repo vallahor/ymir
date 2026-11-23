@@ -2935,36 +2935,71 @@ pub const Runner = struct {
     fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
         const params = try runner.params_of(protocol.VcsDiffParams, arena, message) orelse return;
         // A repository's local config can name filters. Never run Git in an untrusted tree.
-        if (runner.untrusted_root != null) return runner.reply_kind(message.id, .forbidden, "Trust the working tree before reading its Git diff.");
+        if (runner.untrusted_root != null) return runner.reply_kind(
+            message.id,
+            .forbidden,
+            "Trust the working tree before reading its Git diff.",
+        );
         if (params.path) |path| {
             if (path.len == 0 or path.len > std.fs.max_path_bytes or std.fs.path.isAbsolute(path) or
-                std.mem.findAny(u8, path, "\\:\x00") != null) return runner.reply_path(message.id, "path", "expected a relative Git path");
+                std.mem.findAny(u8, path, "\\:\x00") != null)
+            {
+                return runner.reply_path(message.id, "path", "expected a relative Git path");
+            }
             var parts = std.mem.splitScalar(u8, path, '/');
             while (parts.next()) |part| if (std.mem.eql(u8, part, ".."))
                 return runner.reply_path(message.id, "path", "path leaves the working folder");
         }
         const fixed = [_][]const u8{
-            "git",                      "--no-optional-locks",          "--literal-pathspecs", "-C",                   runner.work,
-            "-c",                       "core.fsmonitor=false",         "-c",                  "core.quotePath=false", if (params.against == null) "diff-files" else "diff-index",
-            "--patch",                  "--relative",                   "--no-color",          "--no-ext-diff",        "--no-textconv",
-            "--no-renames",             "--ignore-submodules=all",      "--src-prefix=a/",     "--dst-prefix=b/",      "--output-indicator-new=+",
-            "--output-indicator-old=-", "--output-indicator-context= ",
+            "git",
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "-C",
+            runner.work,
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=false",
+            if (params.against == null) "diff-files" else "diff-index",
+            "--patch",
+            "--relative",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--output-indicator-new=+",
+            "--output-indicator-old=-",
+            "--output-indicator-context= ",
         };
         var args: [fixed.len + 3][]const u8 = undefined;
         @memcpy(args[0..fixed.len], &fixed);
         var len: usize = fixed.len;
         if (params.against) |base| {
-            if (base.len == 0 or base.len > 255 or base[0] == '-' or std.mem.find(u8, base, "..") != null)
+            if (base.len == 0 or base.len > 255 or base[0] == '-' or
+                std.mem.find(u8, base, "..") != null)
                 return runner.reply_path(message.id, "against", "expected a commit or ref name");
-            for (base) |c| if (!(std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "_./-", c) != null))
-                return runner.reply_path(message.id, "against", "expected a commit or ref name");
+            for (base) |c| {
+                const allowed = std.ascii.isAlphanumeric(c) or
+                    std.mem.findScalar(u8, "_./-", c) != null;
+                if (!allowed) return runner.reply_path(
+                    message.id,
+                    "against",
+                    "expected a commit or ref name",
+                );
+            }
             args[len] = base;
             len += 1;
         }
         args[len..][0..2].* = .{ "--", params.path orelse "." };
         len += 2;
         // Leave room for the JSON envelope even if each byte needs a six-byte escape.
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(2000), .clock = .awake } };
+        const timeout: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromMilliseconds(2000),
+            .clock = .awake,
+        } };
         const out = std.process.run(arena, runner.io, .{
             .argv = args[0..len],
             .stdout_limit = .limited(512 * 1024),
@@ -2972,10 +3007,22 @@ pub const Runner = struct {
             .timeout = timeout.toDeadline(runner.io),
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return runner.reply_kind(message.id, .internal, "Git diff failed, timed out, or exceeded its output limit."),
+            else => return runner.reply_kind(
+                message.id,
+                .internal,
+                "Git diff failed, timed out, or exceeded its output limit.",
+            ),
         };
-        if (!out.term.success()) return runner.reply_kind(message.id, .not_found, "The working tree or comparison revision is unavailable.");
-        if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(message.id, message.method, "diff is not UTF-8");
+        if (!out.term.success()) return runner.reply_kind(
+            message.id,
+            .not_found,
+            "The working tree or comparison revision is unavailable.",
+        );
+        if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(
+            message.id,
+            message.method,
+            "diff is not UTF-8",
+        );
         try runner.reply(message.id, protocol.VcsDiffResult{ .diff = out.stdout });
     }
 

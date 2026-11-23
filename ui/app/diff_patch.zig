@@ -1,11 +1,7 @@
 //! Owned rows for a stacked diff. Load once; drawing needs only indexed slices.
 const std = @import("std");
 pub const Span = @import("ymir_client").timeline.CodeSpan;
-pub const FileInput = struct {
-    path: []const u8,
-    patch: []const u8 = "",
-    spans: []const Span = &.{},
-};
+pub const FileInput = @import("ymir_client").diff.FileInput;
 pub const RowKind = enum(u8) { context, added, removed, gap, note };
 pub const Row = struct { number: u32, kind: RowKind };
 pub const Section = struct {
@@ -26,7 +22,10 @@ pub const LoadError = error{
 const Range = struct {
     start: u32,
     len: u32,
-    fn slice(r: Range, data: anytype) []const @TypeOf(data[0]) {
+    fn bytes(r: Range, data: []const u8) []const u8 {
+        return data[r.start..][0..r.len];
+    }
+    fn spans(r: Range, data: []const Span) []const Span {
         return data[r.start..][0..r.len];
     }
 };
@@ -66,7 +65,7 @@ pub const Store = struct {
     }
     /// Each input has one file's patch. Span offsets count bytes in that patch,
     /// including its metadata, marks and line endings. Errors retain the old snapshot.
-    pub fn load(s: *Store, gpa: std.mem.Allocator, files: anytype) LoadError!void {
+    pub fn load(s: *Store, gpa: std.mem.Allocator, files: []const FileInput) LoadError!void {
         if (files.len > 256) return error.TooManyFiles;
         const backing = try gpa.alloc(Data, 1);
         errdefer gpa.free(backing);
@@ -96,15 +95,15 @@ pub const Store = struct {
     }
     pub fn text(s: *const Store, i: u32) []const u8 {
         std.debug.assert(i < s.row_count);
-        return s.data[0].display[i].slice(s.data[0].bytes[0..]);
+        return s.data[0].display[i].bytes(s.data[0].bytes[0..]);
     }
     pub fn original(s: *const Store, i: u32) []const u8 {
         std.debug.assert(i < s.row_count);
-        return s.data[0].raw[i].slice(s.data[0].bytes[0..]);
+        return s.data[0].raw[i].bytes(s.data[0].bytes[0..]);
     }
     pub fn spans(s: *const Store, i: u32) []const Span {
         std.debug.assert(i < s.row_count);
-        return s.data[0].colors[i].slice(s.data[0].highlights[0..]);
+        return s.data[0].colors[i].spans(s.data[0].highlights[0..]);
     }
 };
 
