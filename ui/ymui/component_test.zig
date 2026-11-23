@@ -114,6 +114,98 @@ const Probe = struct {
     }
 };
 
+const TipControls = struct {
+    inner: bool = true,
+
+    pub fn run(screen: TipControls, ctx: *Context) Error!void {
+        const tips = @import("tooltip.zig");
+        const outer = try element.box_begin(ctx, @src(), .{ .padding = .md });
+        try tips.request(ctx, outer, "outer hint", .below);
+        const inner = try element.box_begin(ctx, @src(), .{ .tag = "owner" });
+        _ = try element.label(ctx, @src(), "Title", .{});
+        if (screen.inner) try tips.request(ctx, inner, "inner hint", .below);
+        element.box_end(ctx);
+        element.box_end(ctx);
+    }
+};
+
+fn hover_tips(probe: *Probe) !void {
+    probe.t.frame_ms = 0;
+    try probe.frame(TipControls{});
+    try probe.t.move_to(probe.ctx, "owner");
+    try probe.frame(TipControls{});
+}
+
+fn shown(probe: *const Probe, label: []const u8) ?metrics.Rect {
+    for (probe.ctx.commands.items) |cmd| {
+        if (cmd.kind != .text) continue;
+        if (std.mem.eql(u8, probe.ctx.event_text(cmd.kind.text.text), label)) return cmd.box;
+    }
+    return null;
+}
+
+test "ymui tooltip: a cold hover stays hidden before 500 ms" {
+    var probe: Probe = try .init(pixels, .{});
+    defer probe.deinit();
+    try hover_tips(&probe);
+    try std.testing.expect(shown(&probe, "inner hint") == null);
+    probe.t.clock_ms = 499;
+    try probe.frame(TipControls{});
+    try std.testing.expect(shown(&probe, "inner hint") == null);
+}
+
+test "ymui tooltip: the deadline shows the hint next to its owner" {
+    var probe: Probe = try .init(pixels, .{});
+    defer probe.deinit();
+    try hover_tips(&probe);
+    probe.t.clock_ms = 500;
+    try probe.frame(TipControls{});
+    const owner = probe.ctx.box_of(try probe.id_of("owner")).?;
+    const hint = shown(&probe, "inner hint") orelse return error.MissingTooltip;
+    try std.testing.expect(hint.y >= owner.y + owner.height);
+}
+
+test "ymui tooltip: moving off the control hides the hint" {
+    var probe: Probe = try .init(pixels, .{});
+    defer probe.deinit();
+    try hover_tips(&probe);
+    probe.t.clock_ms = 500;
+    try probe.frame(TipControls{});
+    try std.testing.expect(shown(&probe, "inner hint") != null);
+    try probe.t.push(.{ .motion = .{ .position = .{ .x = 180, .y = 150 } } });
+    try probe.frame(TipControls{});
+    try std.testing.expect(shown(&probe, "inner hint") == null);
+    try std.testing.expectEqual(null, probe.ctx.wake_at_ms);
+}
+
+test "ymui tooltip: only the last hovered control shows and a warm handoff is immediate" {
+    var probe: Probe = try .init(pixels, .{});
+    defer probe.deinit();
+    try hover_tips(&probe);
+    probe.t.clock_ms = 500;
+    try probe.frame(TipControls{});
+    try std.testing.expect(shown(&probe, "inner hint") != null);
+    try std.testing.expect(shown(&probe, "outer hint") == null);
+    try probe.frame(TipControls{ .inner = false });
+    try std.testing.expect(shown(&probe, "outer hint") != null);
+    try std.testing.expect(shown(&probe, "inner hint") == null);
+}
+
+test "ymui tooltip: an idle hover wakes once without a frame loop" {
+    var probe: Probe = try .init(pixels, .{});
+    defer probe.deinit();
+    try hover_tips(&probe);
+    try std.testing.expectEqual(null, probe.ctx.refresh_source);
+    try std.testing.expectEqual(500, probe.ctx.wake_at_ms.?);
+    probe.t.clock_ms = 230;
+    try probe.frame(TipControls{});
+    try std.testing.expectEqual(500, probe.ctx.wake_at_ms.?);
+    probe.t.clock_ms = 500;
+    try probe.frame(TipControls{});
+    try std.testing.expectEqual(null, probe.ctx.wake_at_ms);
+    try std.testing.expectEqual(null, probe.ctx.refresh_source);
+}
+
 const Semantics = struct {
     on: *bool,
     selected: *u32,

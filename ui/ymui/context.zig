@@ -16,6 +16,7 @@ const id_file = @import("id.zig");
 const state_file = @import("state.zig");
 const focus_file = @import("focus.zig");
 const zones_file = @import("zones.zig");
+const tips = @import("tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
 
@@ -111,6 +112,7 @@ pub const Input = struct {
     metrics: Metrics,
     events: *const EventList,
     measure: MeasureText,
+    support_hover: bool = false,
     /// The renderer's clock, for `wake_at`.
     now_ms: u64 = 0,
 };
@@ -240,6 +242,8 @@ pub const Context = struct {
     pointer: Point = .{ .x = -1, .y = -1 },
     pointer_down: bool = false,
     window_focused: bool = true,
+    support_hover: bool = false,
+    tooltip_request: ?tips.Request = null,
     store: state_file.Store,
     tabs: focus_file.Tabs,
     pointer_focus: std.ArrayList(PointerFocus),
@@ -936,6 +940,8 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
 
     ctx.views.begin_frame(ctx, &input);
     ctx.metrics = input.metrics;
+    ctx.support_hover = input.support_hover;
+    ctx.tooltip_request = null;
     ctx.measure = input.measure;
     ctx.now_ms = input.now_ms;
     ctx.in_frame = true;
@@ -962,6 +968,10 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     assert(ctx.in_frame);
     assert(ctx.scope.items.len == 0);
     assert(ctx.layer_stack.items.len == 0);
+    tips.finish(ctx) catch |err| {
+        cancel(ctx);
+        return err;
+    };
     end_focus(ctx);
     const start = if (@TypeOf(observer) != void) observer.zone_start() else {};
     const clay_commands = clay.Clay_EndLayout(0);
