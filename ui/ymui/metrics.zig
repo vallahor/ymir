@@ -34,7 +34,7 @@ pub const Space = enum(u8) {
 pub const BorderKind = enum(u8) { none, thin, focus, hairline };
 
 /// Corners: square, or round (╭ ╮ ╰ ╯ in cells).
-pub const Radius = enum(u8) { none, round, card, group, inner, pill, bubble, chip, checkbox };
+pub const Radius = enum(u8) { none, round, card, group, inner, pill, bubble, chip, checkbox, field };
 
 /// The text role picks a font in pixels and SGR attributes in cells.
 pub const TextRole = enum(u8) { ui, mono, small, bold, h1, h2, h3, medium };
@@ -220,6 +220,7 @@ pub const Metrics = struct {
                 .bubble = 1,
                 .chip = 1,
                 .checkbox = 1,
+                .field = 1,
             }),
             .line = 1,
             .side_panel_width = 28,
@@ -240,7 +241,12 @@ pub const Metrics = struct {
             .chat = .pixels(scale),
             .size = size,
             .spacing = spacing,
-            .borders = .init(.{ .none = 0, .thin = 1, .focus = 2, .hairline = 1 }),
+            .borders = .init(.{
+                .none = 0,
+                .thin = @intFromFloat(@max(1, @round(scale))),
+                .focus = @intFromFloat(@max(2, @round(2 * scale))),
+                .hairline = 1,
+            }),
             .radii = .init(.{
                 .none = 0,
                 .round = 6 * scale,
@@ -251,6 +257,7 @@ pub const Metrics = struct {
                 .bubble = 10 * scale,
                 .chip = 4 * scale,
                 .checkbox = 3 * scale,
+                .field = 4,
             }),
             .line = 20 * scale,
             .side_panel_width = 224 * scale,
@@ -280,6 +287,7 @@ pub const Metrics = struct {
     }
 
     pub fn radius(metrics: *const Metrics, token: Radius) f32 {
+        if (token == .field and metrics.unit == .pixel) return metrics.pixel_padding(4);
         return metrics.radii.get(token);
     }
 
