@@ -31,7 +31,7 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 const scout_tool = @import("../scout/tool.zig");
 const RecallStore = @import("../scout/store.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
-const lsp_servers = @import("../lsp/servers.zig");
+const LspServers = @import("../lsp/servers.zig");
 const lsp_client = @import("../lsp/client.zig");
 const lsp_tool = @import("../lsp/tool.zig");
 const languages = @import("../settings/languages.zig");
@@ -44,7 +44,7 @@ const Coordination = @import("coordination.zig");
 const stream_module = @import("../codemode/stream.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const prerun_module = @import("../policy/prerun.zig");
-const PolicyGate = @import("../policy/gate.zig").PolicyGate;
+const PolicyGate = @import("../policy/gate.zig");
 const prompt = @import("../agent/prompt.zig");
 
 const Tools = tools_module.Tools;
@@ -108,7 +108,7 @@ pub const SessionCatalog = struct {
     harness_view: HarnessView,
     scout: scout_tool.Scout,
     scout_catalog: scout_tool.ScoutCatalog,
-    servers: lsp_servers.Servers,
+    servers: LspServers,
     client: lsp_client.Client,
     lsp: lsp_tool.LspTool,
     lsp_catalog: lsp_tool.LspCatalog,
@@ -840,7 +840,6 @@ test "session catalog: each catalog layer marks its call ids with its own bit" {
         seen |= bit;
     }
 }
-const policy_gate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const FakeClock = @import("../clock.zig").FakeClock;
 
@@ -882,7 +881,7 @@ const EchoCatalog = struct {
 test "session catalog: a grammar download host meets the session's net policy rules" {
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"net raw.githubusercontent.com:*\"},{\"allow\":\"net mirror.example:443\"}]}"}, .{ .workspace = "/p", .project = "/p" });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     // A deny rule refuses the default download host, though the default list allows it.
     try testing.expectEqual(@as(net.RuleDecision, .deny), gate_net_rule(&gate, "raw.githubusercontent.com", 443));
@@ -900,7 +899,7 @@ test "session catalog: a grammar download host meets the session's net policy ru
 test "session catalog: MCP calls in a codemode script pass the policy gate on their final arguments" {
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp notes/*\"},{\"ask\":\"mcp files/write\"},{\"deny\":\"mcp web/*\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
@@ -976,7 +975,7 @@ test "session catalog: plugin calls in a codemode script pass the policy gate on
 
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();
@@ -1151,7 +1150,7 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
 
     var clock: FakeClock = .{ .wall = 5 };
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"allow\":\"mcp demo/greet\"},{\"ask\":\"mcp demo/write\"},{\"deny\":\"mcp demo/fetch\",\"why\":\"no web tools\"}]}"}, .{ .workspace = "/p", .project = "/p" });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
     defer gate.deinit();
     var echo: EchoCatalog = .{ .arena = .init(testing.allocator) };
     defer echo.arena.deinit();

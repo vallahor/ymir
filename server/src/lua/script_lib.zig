@@ -32,10 +32,9 @@ const sqlite = @import("../store/sqlite.zig");
 const line_socket = @import("../loop/line_socket.zig");
 const script_pty = @import("script_pty.zig");
 const zip_pack = @import("../zip_pack.zig");
-const loop_module = @import("../loop/loop.zig");
-const Loop = loop_module.Loop;
-const Event = loop_module.Event;
-const Token = loop_module.Token;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
+const Token = Loop.Token;
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -520,7 +519,7 @@ fn loop_of(ev: *Eval, name: []const u8) Error!*Loop {
 
 /// A new token base for one child (or one timer).
 fn take_tokens(c: *Context) Token {
-    if (c.next_token > loop_module.TOKEN_MAX - Child.TOKEN_SPAN) c.next_token = 0;
+    if (c.next_token > Loop.TOKEN_MAX - Child.TOKEN_SPAN) c.next_token = 0;
     const base = c.next_token;
     c.next_token += Child.TOKEN_SPAN;
     return base;
@@ -583,7 +582,7 @@ fn proc_run(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
         c.run_live = false;
     }
     c.run_timeout_fired = false;
-    var timer: ?loop_module.TimerId = null;
+    var timer: ?Loop.TimerId = null;
     if (timeout_ns) |ns| {
         if (!c.run.done()) {
             c.run_timeout_token = take_tokens(c);

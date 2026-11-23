@@ -10,8 +10,8 @@ const Child = child_module;
 const Capture = child_module.Capture;
 const Options = child_module.Options;
 const StartFailure = child_module.StartFailure;
-const loop_module = @import("../loop/loop.zig");
-const Event = loop_module.Event;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
 const fd_module = @import("../loop/fd.zig");
 
 const PATH_DEFAULT = "/usr/bin:/bin";
@@ -26,7 +26,7 @@ pub const State = struct {
     pid: c.pid_t = 0,
     stdout_fd: c.fd_t = -1,
     stderr_fd: c.fd_t = -1,
-    watch: ?loop_module.ProcessWatch = null,
+    watch: ?Loop.ProcessWatch = null,
     reaped: bool = true,
 };
 

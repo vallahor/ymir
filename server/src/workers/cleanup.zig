@@ -416,7 +416,7 @@ const testing = std.testing;
 const db_module = @import("db.zig");
 const clock_module = @import("../clock.zig");
 const requests = @import("requests.zig");
-const pool_module = @import("../loop/pool.zig");
+const Pool = @import("../loop/pool.zig");
 
 /// The refusal text of a decision; empty: it may decide.
 fn refused_text(run: *const Run, sender: []const u8, how: How) []const u8 {
@@ -450,7 +450,7 @@ const InlineExecutor = struct {
         return .{ .context = inline_executor, .submit_fn = submit };
     }
 
-    fn submit(context: *anyopaque, job: pool_module.Job) error{ QueueFull, Stopping }!void {
+    fn submit(context: *anyopaque, job: Pool.Job) error{ QueueFull, Stopping }!void {
         const self: *InlineExecutor = @ptrCast(@alignCast(context));
         job.run(job.context);
         self.tokens[self.count] = job.token;

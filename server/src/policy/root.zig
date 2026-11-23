@@ -10,7 +10,7 @@ pub const inline_code = @import("inline_code.zig");
 pub const check = @import("check.zig");
 pub const prerun = @import("prerun.zig");
 pub const section = @import("section.zig");
-pub const gate = @import("gate.zig");
+pub const PolicyGate = @import("gate.zig");
 pub const approval = @import("approval.zig");
 
 pub const Kind = action.Kind;
@@ -36,7 +36,7 @@ test {
     _ = check;
     _ = prerun;
     _ = section;
-    _ = gate;
+    _ = PolicyGate;
     _ = approval;
     _ = @import("policy_test.zig");
 }

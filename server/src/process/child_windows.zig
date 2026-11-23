@@ -12,8 +12,8 @@ const Capture = child_module.Capture;
 const Options = child_module.Options;
 const StartFailure = child_module.StartFailure;
 const command_line = @import("command_line.zig");
-const loop_module = @import("../loop/loop.zig");
-const Event = loop_module.Event;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
 
 const READ_CHUNK = 16 * 1024;
 /// A pause comes after the next read was issued, so one more chunk can land after it.
@@ -35,7 +35,7 @@ pub const State = struct {
     overlapped: [2]win32.OVERLAPPED = .{ .{}, .{} },
     pending: [2]bool = .{ false, false },
     buffers: ?*[2][READ_CHUNK]u8 = null,
-    watch: ?loop_module.ProcessWatch = null,
+    watch: ?Loop.ProcessWatch = null,
     reaped: bool = true,
 };
 

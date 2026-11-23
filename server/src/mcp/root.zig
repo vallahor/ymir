@@ -7,7 +7,7 @@ pub const stdio = @import("stdio.zig");
 pub const config = @import("config.zig");
 pub const tools = @import("tools.zig");
 pub const http = @import("http.zig");
-pub const servers = @import("servers.zig");
+pub const Servers = @import("servers.zig");
 
 test {
     _ = names;
@@ -17,5 +17,5 @@ test {
     _ = config;
     _ = tools;
     _ = http;
-    _ = servers;
+    _ = Servers;
 }

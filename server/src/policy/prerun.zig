@@ -271,7 +271,7 @@ pub fn write_audit(db: @import("../store/sqlite.zig").Db, arena: std.mem.Allocat
 }
 
 const testing = std.testing;
-const Parser = @import("../lua/parser.zig").Parser;
+const Parser = @import("../lua/parser.zig");
 
 test "policy_prerun: every refused literal call, named at once, rules once" {
     var parser: Parser = undefined;

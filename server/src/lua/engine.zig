@@ -11,8 +11,8 @@ const eval_ast = @import("eval_ast.zig");
 const ir = @import("ir.zig");
 const host = @import("host.zig");
 const lib = @import("lib.zig");
-const Parser = @import("parser.zig").Parser;
-const lexer = @import("lexer.zig");
+const Parser = @import("parser.zig");
+const Lexer = @import("lexer.zig");
 const origin = @import("origin.zig");
 
 const Eval = eval.Eval;
@@ -314,13 +314,19 @@ pub const StreamGate = struct {
     };
 };
 
-/// Runs a source that grows while it runs (`lexer.Source`). Each complete top-level statement
+/// Runs a source that grows while it runs (`Lexer.Source`). Each complete top-level statement
 /// runs as soon as the parser has it and `gate` lets it, in one Eval: the main chunk's locals
 /// and the globals stay from one statement to the next. A statement is complete when the token
 /// after it is read. A main-block goto without its label holds its statement and the next ones;
 /// a `return` waits for the end of the source. A syntax error ends the run; the statements that
 /// ran keep their effects. Statements after a `return` that ran are parsed, not run.
-pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options: Options, gate: ?StreamGate) Error!StreamEnd {
+pub fn run_streamed(
+    gpa: Allocator,
+    h: host.Host,
+    source: Lexer.Source,
+    options: Options,
+    gate: ?StreamGate,
+) Error!StreamEnd {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var guard: MemGuard = .{ .inner = arena_state.allocator(), .limit = MEM_BOUND_FACTOR * options.mem_limit };
@@ -354,7 +360,14 @@ pub fn run_streamed(gpa: Allocator, h: host.Host, source: lexer.Source, options:
 }
 
 /// The parse and the run of the statements, batch by batch.
-fn stream_main(ev: *Eval, p: *Parser, source: lexer.Source, options: Options, gate: ?StreamGate, s: *StreamEnd) Error!void {
+fn stream_main(
+    ev: *Eval,
+    p: *Parser,
+    source: Lexer.Source,
+    options: Options,
+    gate: ?StreamGate,
+    s: *StreamEnd,
+) Error!void {
     const chunk = options.chunk;
     if (!try p.stream_begin(source, .{ .chunk = chunk })) return stream_syntax(ev, p, s, false);
     if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(ev, "source exceeds 1 MiB", false);

@@ -28,10 +28,9 @@ const Finder = finder_module;
 const line_finder = @import("../scout/line_finder.zig");
 const rpc = @import("rpc.zig");
 const config_module = @import("config.zig");
-const servers_module = @import("servers.zig");
-const Servers = servers_module.Servers;
-const ServerId = servers_module.ServerId;
-const Fd = servers_module.Fd;
+const Servers = @import("servers.zig");
+const ServerId = Servers.ServerId;
+const Fd = Servers.Fd;
 const End = @import("../process/root.zig").child.End;
 
 const IS_WINDOWS = builtin.os.tag == .windows;
@@ -699,7 +698,7 @@ const EndText = struct {
 };
 
 const FailureText = struct {
-    failure: servers_module.Failure,
+    failure: Servers.Failure,
 
     pub fn format(f: FailureText, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (f.failure) {

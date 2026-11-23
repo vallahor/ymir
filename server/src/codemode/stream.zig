@@ -23,8 +23,8 @@ const Stream = @This();
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Parser = @import("../lua/parser.zig").Parser;
-const lexer = @import("../lua/lexer.zig");
+const Parser = @import("../lua/parser.zig");
+const Lexer = @import("../lua/lexer.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
 const codemode = @import("codemode.zig");
@@ -418,7 +418,7 @@ fn end_run(stream: *Stream, stop_run: bool) void {
 }
 
 fn run_main(stream: *Stream) void {
-    const source: lexer.Source = .{ .context = stream, .more = more };
+    const source: Lexer.Source = .{ .context = stream, .more = more };
     const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
     const observer: catalog_module.Observer = .{
         .context = stream,

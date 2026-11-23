@@ -997,9 +997,9 @@ fn op_tag(op: ast.Op) Tag {
 }
 
 test "lua ir: every function of a chunk is lowered" {
-    const parser = @import("parser.zig");
+    const Parser = @import("parser.zig");
     const gpa = std.testing.allocator;
-    var p: parser.Parser = undefined;
+    var p: Parser = undefined;
     p.init(gpa);
     defer p.deinit();
     const source =
@@ -1049,9 +1049,9 @@ test "lua ir: every function of a chunk is lowered" {
 }
 
 test "lua ir: a break or a goto out of nested close blocks emits one close" {
-    const parser = @import("parser.zig");
+    const Parser = @import("parser.zig");
     const gpa = std.testing.allocator;
-    var p: parser.Parser = undefined;
+    var p: Parser = undefined;
     p.init(gpa);
     defer p.deinit();
     const source =

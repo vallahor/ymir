@@ -32,10 +32,10 @@ const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
 const event = @import("../wire/event.zig");
 const errors = @import("../wire/errors.zig");
-const loop_module = @import("../loop/loop.zig");
+const Loop = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const telemetry = @import("../telemetry.zig");
-const policy_gate = @import("../policy/gate.zig");
+const PolicyGate = @import("../policy/gate.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
@@ -87,8 +87,8 @@ pub const WORKER_USAGE = "usage: ymir-server --run --worker --session RUN --cwd 
 /// The worker runner's project state folder (`<root>/.ymir/local`), set by the host.
 pub const WORKERS_DIR_ENV = "YMIR_WORKERS_DIR";
 const IS_WINDOWS = builtin.os.tag == .windows;
-const STDIN_TOKEN: loop_module.Token = 1;
-const AGENT_TOKEN: loop_module.Token = 2;
+const STDIN_TOKEN: Loop.Token = 1;
+const AGENT_TOKEN: Loop.Token = 2;
 /// While the turn waits for the agent's thread, the loop also looks again after this long, so
 /// a lost wake costs at most this delay.
 const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
@@ -442,7 +442,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         session_id,
         "the session runner did not open: no account home for hard locks",
     );
-    const roots: policy_gate.Roots = .{
+    const roots: PolicyGate.Roots = .{
         .home = folders.home,
         .account_home = account_home,
         .project = root,
@@ -462,9 +462,22 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         role = role_of(run_row.agent);
         if (run_row.policy.len > 0) chain = run_row.policy;
     }
-    const policy = try policy_gate.load_settings(gpa, &loaded.stack, roots, mode_override, role, chain);
+    const policy = try PolicyGate.load_settings(
+        gpa,
+        &loaded.stack,
+        roots,
+        mode_override,
+        role,
+        chain,
+    );
     // A worker has nobody to ask: its asks are refusals.
-    var gate: policy_gate.PolicyGate = .init(gpa, io, policy, if (worker_run != null) .worker else .main, system_clock.clock());
+    var gate: PolicyGate = .init(
+        gpa,
+        io,
+        policy,
+        if (worker_run != null) .worker else .main,
+        system_clock.clock(),
+    );
     defer gate.deinit();
     gate.roots = roots;
     gate.mode_override = mode_override;
@@ -850,7 +863,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     try runner.write_ready();
     try out.flush();
 
-    var loop = try loop_module.Loop.init(gpa, io, system_clock.clock(), .{});
+    var loop = try Loop.init(gpa, io, system_clock.clock(), .{});
     defer loop.deinit();
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
@@ -874,7 +887,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // Before the loop goes: the agent's thread may still post to it.
     defer models.halt();
 
-    var events: [EVENTS_MAX]loop_module.Event = undefined;
+    var events: [EVENTS_MAX]Loop.Event = undefined;
     var ended = false;
     // Runs until the host closes stdin; each pass waits on the loop or moves the turn one step.
     while (!ended) {
@@ -935,7 +948,14 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
 
 /// A worker's one turn: `prompt` goes in as a turn of the session, the turn runs to its end,
 /// then the end line goes to `out`. Returns the exit code.
-fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop, session_id: []const u8, prompt_text: []const u8, out: *std.Io.Writer) !u8 {
+fn worker_turn(
+    gpa: std.mem.Allocator,
+    runner: *Runner,
+    loop: *Loop,
+    session_id: []const u8,
+    prompt_text: []const u8,
+    out: *std.Io.Writer,
+) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     try line.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"session\":");
@@ -946,7 +966,7 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
     try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
         "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
     try runner.handle_line(line.written());
-    var events: [EVENTS_MAX]loop_module.Event = undefined;
+    var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
     // Each pass waits on the agent or moves the turn one step; the turn bounds the passes.
     while (runner.busy()) {
@@ -1007,7 +1027,7 @@ fn owner_gone() void {
 }
 
 fn wake_loop(context: ?*anyopaque) void {
-    const loop: *loop_module.Loop = @ptrCast(@alignCast(context.?));
+    const loop: *Loop = @ptrCast(@alignCast(context.?));
     // A full queue already wakes the loop; the poll timeout covers the lost token.
     loop.post(AGENT_TOKEN) catch |err| switch (err) {
         error.QueueFull => {},
@@ -1342,7 +1362,7 @@ const TrustFeed = struct {
 };
 
 const PolicyFeed = struct {
-    gate: *policy_gate.PolicyGate,
+    gate: *PolicyGate,
     models: *Models,
     section_on: bool,
     /// The Claude Code agent of a claude-code session: it gets the new settings and mode too.
@@ -1763,7 +1783,14 @@ const McpInputs = struct {
 /// Starts the trusted and enabled MCP servers of `root` from `<state>/mcp.db`, under the
 /// session's sandbox. Null: no store, no server, the store is not safe to use, or one server
 /// did not start (logged; then no server runs and the session goes on without MCP tools).
-fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Allocator, inputs: McpInputs, stop: *const std.atomic.Value(bool)) StartMcpError!?*mcp.servers.Servers {
+fn start_mcp(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    arena: std.mem.Allocator,
+    inputs: McpInputs,
+    stop: *const std.atomic.Value(bool),
+) StartMcpError!?*mcp.Servers {
     const path = try inputs.layout.file(arena, inputs.os, mcp.config.STORE_FILE);
     std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -1787,14 +1814,23 @@ fn start_mcp(gpa: std.mem.Allocator, io: std.Io, clock: Clock, arena: std.mem.Al
         };
         count += 1;
     }
-    const servers = try gpa.create(mcp.servers.Servers);
+    const servers = try gpa.create(mcp.Servers);
     errdefer gpa.destroy(servers);
     const session_tools = inputs.session_tools;
     const sandbox: mcp.stdio.Sandbox = .{
         .guard = &session_tools.guard,
         .profile = if (session_tools.start_profile() != null) &session_tools.profiles[0].? else null,
     };
-    try servers.start(gpa, io, clock, configs[0..count], sandbox, .{}, mcp.servers.STARTUP_TIMEOUT_MS, stop);
+    try servers.start(
+        gpa,
+        io,
+        clock,
+        configs[0..count],
+        sandbox,
+        .{},
+        mcp.Servers.STARTUP_TIMEOUT_MS,
+        stop,
+    );
     if (servers.failure()) |failed| {
         std.log.warn("mcp: no MCP server starts: the server {s} did not start: {s}", .{ failed.id, failed.why });
         servers.deinit();
@@ -2253,7 +2289,7 @@ fn drain(runner: *Runner, reader: *frame.LineReader, out: *std.Io.Writer) !void 
 /// Windows: a reader thread blocks on the handle and hands chunks over under a mutex.
 const Input = struct {
     io: std.Io,
-    loop: *loop_module.Loop,
+    loop: *Loop,
     mutex: std.Io.Mutex = .init,
     pending: std.ArrayList(u8) = .empty,
     /// Windows: signaled under the mutex when the loop takes bytes from `pending`.
@@ -2398,7 +2434,7 @@ test "runner process: a worker turn writes one usage line per model call before 
         .lock_wait_ms = 0,
     });
     defer runner.close();
-    var loop = try loop_module.Loop.init(std.testing.allocator, std.testing.io, clock.clock(), .{});
+    var loop = try Loop.init(std.testing.allocator, std.testing.io, clock.clock(), .{});
     defer loop.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -2437,7 +2473,13 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     try models.agent().select_model("fake/m1");
     try testing.expect(models.native_ready);
     const Policy = @import("../policy/layers.zig").Policy;
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, clock.clock());
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{}, .{}),
+        .main,
+        clock.clock(),
+    );
     defer gate.deinit();
     var feed: PolicyFeed = .{ .gate = &gate, .models = &models, .section_on = true };
     const rules_before = gate.policy.rules.len;
@@ -2923,8 +2965,13 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     var stack = settings_layers.empty_stack();
     stack.set(.global, .{ .members = &.{.{ .key = "net_allow", .value = try std.fmt.allocPrint(arena, "[\"127.0.0.1:{d}\"]", .{port}) }} });
     stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try std.fmt.allocPrint(arena, "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
 
     var session_tools: SessionTools = undefined;
@@ -3016,8 +3063,13 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
@@ -3155,8 +3207,13 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .main, null);
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
     defer policy.deinit();
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
@@ -3294,8 +3351,13 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
-        const roots: policy_gate.Roots = .{ .home = rig.home, .project = rig.root, .workspace = rig.root, .tmp = rig.base };
-        var policy = try policy_gate.load_settings(gpa, &stack, roots, null, .worker, null);
+        const roots: PolicyGate.Roots = .{
+            .home = rig.home,
+            .project = rig.root,
+            .workspace = rig.root,
+            .tmp = rig.base,
+        };
+        var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .worker, null);
         defer policy.deinit();
         var session_tools: SessionTools = undefined;
         try session_tools.start(gpa, io, rig.system_clock.clock(), arena, .{
@@ -3987,9 +4049,14 @@ fn run_policy_call(
         .{ .key = "policy", .value = policy },
         .{ .key = "sandbox", .value = "\"off\"" },
     } });
-    const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    const loaded = try policy_gate.load_settings(gpa, &stack, roots, call.mode, .main, null);
-    var gate: policy_gate.PolicyGate = .init(gpa, io, loaded, .main, system_clock.clock());
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = base,
+    };
+    const loaded = try PolicyGate.load_settings(gpa, &stack, roots, call.mode, .main, null);
+    var gate: PolicyGate = .init(gpa, io, loaded, .main, system_clock.clock());
     defer gate.deinit();
     gate.roots = roots;
     // The audit rows go to the session database, as in a session runner.

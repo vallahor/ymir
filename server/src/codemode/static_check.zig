@@ -241,7 +241,7 @@ fn text_less(_: void, a: []const u8, b: []const u8) bool {
 }
 
 const testing = std.testing;
-const Parser = @import("../lua/parser.zig").Parser;
+const Parser = @import("../lua/parser.zig");
 
 /// A strict tool: mode is required and has choices; limit is an integer and paths an array.
 const TOOLS = [_]Tool{

@@ -13,7 +13,7 @@ const session = @import("../session/session.zig");
 const protocol = @import("../wire/protocol.zig");
 const FakeClock = @import("../clock.zig").FakeClock;
 const highlight = @import("../syntax/highlight.zig");
-const policy_gate = @import("../policy/gate.zig");
+const PolicyGate = @import("../policy/gate.zig");
 const Policy = @import("../policy/layers.zig").Policy;
 const limit_module = @import("../workers/limit.zig");
 const Procs = @import("../harness/procs.zig");
@@ -427,7 +427,7 @@ test "runner: a method that the runner does not serve answers unsupported" {
 }
 
 /// A runner whose fake agent writes `out.txt` through the policy in ask mode.
-fn approval_runner(fixture: *Fixture, gate: *policy_gate.PolicyGate) !Runner {
+fn approval_runner(fixture: *Fixture, gate: *PolicyGate) !Runner {
     fixture.fake.tool = .{ .id = "c1", .name = "write", .args = "{\"path\":\"out.txt\",\"content\":\"APPROVED\"}" };
     fixture.fake.gate = gate.agent_gate();
     const runner = try fixture.open();
@@ -435,7 +435,7 @@ fn approval_runner(fixture: *Fixture, gate: *policy_gate.PolicyGate) !Runner {
     return runner;
 }
 
-fn ask_gate(fixture: *Fixture) !policy_gate.PolicyGate {
+fn ask_gate(fixture: *Fixture) !PolicyGate {
     var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
     policy.mode = .ask;
     return .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
@@ -592,7 +592,7 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"ask\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"},{\"deny\":\"exec rm *\"}]}"}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
     defer gate.deinit();
     fixture.fake.gate = gate.agent_gate();
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"git push\"}" };
@@ -662,7 +662,7 @@ test "runner: /ymir-mode writes the session mode, starts no turn and makes the n
     const fixture = try Fixture.init();
     defer fixture.deinit();
     const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "session.json" });
@@ -1171,7 +1171,7 @@ test "runner: a bad hand edit keeps the old set and names the file and the error
     try testing.expect(count(fixed, "\"value\":\"full\"") >= 1);
 }
 
-fn write_tool(gate: *policy_gate.PolicyGate, path: []const u8) !bool {
+fn write_tool(gate: *PolicyGate, path: []const u8) !bool {
     var buffer: [512]u8 = undefined;
     const args = try std.fmt.bufPrint(&buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
     return gate.agent_gate().check(.{ .id = "c1", .name = "write", .args = args }) == .deny;
@@ -1193,7 +1193,7 @@ test "runner: a reload that changes a policy rule changes the next decision; a b
         }
     };
     try put(fixture, "local.json", try deny_of.file(arena, fixture.root, "docs"));
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     var options = fixture.options(fixture.root, null);
@@ -1285,7 +1285,7 @@ test "runner: the agent's notice is stored once as a session item; the fake agen
     defer fixture.deinit();
     const names = try settings_paths(fixture);
     defer for (names) |name| testing.allocator.free(name);
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, try Policy.load(testing.allocator, &.{}, .{}), .main, fixture.clock.clock());
     defer gate.deinit();
     var notice_agent: NoticeAgent = .{ .fake = &fixture.fake };
     var options = fixture.options(fixture.root, null);
@@ -1600,7 +1600,7 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     const docs = try std.fmt.allocPrint(arena, "{s}/docs/a.md", .{fixture.root});
     const src = try std.fmt.allocPrint(arena, "{s}/src/a.zig", .{fixture.root});
     const policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
     defer gate.deinit();
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     // The start took the mode from the environment (YMIR_SECURITY).
@@ -1612,7 +1612,7 @@ test "runner: a settings/write of mode and a policy rule applies both to the nex
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
     const check = struct {
-        fn of(g: *policy_gate.PolicyGate, buffer: []u8, path: []const u8) !std.meta.Tag(@import("agent.zig").GateResult) {
+        fn of(g: *PolicyGate, buffer: []u8, path: []const u8) !std.meta.Tag(@import("agent.zig").GateResult) {
             const args = try std.fmt.bufPrint(buffer, "{{\"path\":\"{s}\",\"content\":\"\"}}", .{path});
             return std.meta.activeTag(g.agent_gate().check(.{ .id = "c1", .name = "write", .args = args }));
         }
@@ -2067,7 +2067,7 @@ fn start_shells(
 }
 
 /// A runner with shells and `gate` as its policy check.
-fn shell_runner(fixture: *Fixture, procs: *Procs, gate: *policy_gate.PolicyGate) !Runner {
+fn shell_runner(fixture: *Fixture, procs: *Procs, gate: *PolicyGate) !Runner {
     var options = fixture.options(fixture.root, null);
     options.shells = procs;
     options.gate = gate.user_gate();
@@ -2093,10 +2093,10 @@ fn exec(fixture: *Fixture, runner: *Runner, id: u32, command: []const u8) ![]u8 
     return fixture.take();
 }
 
-fn mode_gate(fixture: *Fixture, mode: @import("../policy/layers.zig").Mode) !policy_gate.PolicyGate {
+fn mode_gate(fixture: *Fixture, mode: @import("../policy/layers.zig").Mode) !PolicyGate {
     var policy = try Policy.load(testing.allocator, &.{}, .{ .project = fixture.root, .workspace = fixture.root });
     policy.mode = mode;
-    var gate: policy_gate.PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock());
     gate.roots = .{ .project = fixture.root, .workspace = fixture.root };
     return gate;
 }

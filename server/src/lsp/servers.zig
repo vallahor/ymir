@@ -6,15 +6,17 @@
 //!
 //! POSIX only: the child wrapper gives a socket pair as stdio on POSIX systems only, so on
 //! Windows every start is refused as unsupported.
+
+const Servers = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Io = std.Io;
-const loop_module = @import("../loop/loop.zig");
-const Loop = loop_module.Loop;
-const Event = loop_module.Event;
-const Token = loop_module.Token;
-const TimerId = loop_module.TimerId;
+const Loop = @import("../loop/loop.zig");
+const Event = Loop.Event;
+const Token = Loop.Token;
+const TimerId = Loop.TimerId;
 const Clock = @import("../clock.zig").Clock;
 const process = @import("../process/root.zig");
 const Child = process.Child;
@@ -25,6 +27,25 @@ const Capabilities = guard_module.Capabilities;
 const Profile = @import("../sandbox/profile.zig");
 const fd_module = @import("../loop/fd.zig");
 const procs = @import("../harness/procs.zig");
+
+gpa: std.mem.Allocator,
+io: Io,
+clock: Clock,
+guard: Guard,
+profile: ?*const Profile,
+env: []const []const u8,
+accepted: Capabilities,
+self_exe: []const u8,
+
+loop: Loop = undefined,
+thread: ?std.Thread = null,
+ready: Io.Event = .unset,
+start_failed: bool = false,
+quit: std.atomic.Value(bool) = .init(false),
+mutex: Io.Mutex = .init,
+/// Broadcast under the mutex when a server ends (`Slot.end` is set).
+ended: Io.Condition = .init,
+slots: [SLOTS_MAX]Slot = @splat(.{}),
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 pub const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
@@ -91,288 +112,268 @@ const Slot = struct {
     socket: Fd = -1,
 };
 
-pub const Servers = struct {
-    gpa: std.mem.Allocator,
-    io: Io,
-    clock: Clock,
-    guard: Guard,
-    profile: ?*const Profile,
-    env: []const []const u8,
-    accepted: Capabilities,
-    self_exe: []const u8,
-
-    loop: Loop = undefined,
-    thread: ?std.Thread = null,
-    ready: Io.Event = .unset,
-    start_failed: bool = false,
-    quit: std.atomic.Value(bool) = .init(false),
-    mutex: Io.Mutex = .init,
-    /// Broadcast under the mutex when a server ends (`Slot.end` is set).
-    ended: Io.Condition = .init,
-    slots: [SLOTS_MAX]Slot = @splat(.{}),
-
-    /// Starts the thread. `servers` must not move until `deinit`.
-    pub fn start(servers: *Servers, options: Options) error{ SystemResources, OutOfMemory }!void {
-        servers.* = .{
-            .gpa = options.gpa,
-            .io = options.io,
-            .clock = options.clock,
-            .guard = options.guard,
-            .profile = options.profile,
-            .env = options.env,
-            .accepted = options.accepted,
-            .self_exe = options.self_exe,
-        };
-        servers.thread = std.Thread.spawn(.{}, thread_main, .{servers}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.SystemResources,
-        };
-        servers.ready.waitUncancelable(servers.io);
-        if (servers.start_failed) {
-            servers.thread.?.join();
-            servers.thread = null;
-            return error.SystemResources;
-        }
+/// Starts the thread. `servers` must not move until `deinit`.
+pub fn start(servers: *Servers, options: Options) error{ SystemResources, OutOfMemory }!void {
+    servers.* = .{
+        .gpa = options.gpa,
+        .io = options.io,
+        .clock = options.clock,
+        .guard = options.guard,
+        .profile = options.profile,
+        .env = options.env,
+        .accepted = options.accepted,
+        .self_exe = options.self_exe,
+    };
+    servers.thread = std.Thread.spawn(.{}, thread_main, .{servers}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.SystemResources,
+    };
+    servers.ready.waitUncancelable(servers.io);
+    if (servers.start_failed) {
+        servers.thread.?.join();
+        servers.thread = null;
+        return error.SystemResources;
     }
+}
 
-    /// Ends every server and stops the thread. No caller may still talk to a server.
-    pub fn deinit(servers: *Servers) void {
-        if (servers.thread) |thread| {
-            servers.quit.store(true, .release);
-            servers.wake();
-            thread.join();
-        }
-        servers.* = undefined;
-    }
-
-    fn wake(servers: *Servers) void {
-        // A full queue already holds a wake: the thread scans every slot on each wake.
-        servers.loop.post(TOKEN_WAKE) catch |err| switch (err) {
-            error.QueueFull => {},
-        };
-    }
-
-    fn lock(servers: *Servers) void {
-        servers.mutex.lockUncancelable(servers.io);
-    }
-
-    fn unlock(servers: *Servers) void {
-        servers.mutex.unlock(servers.io);
-    }
-
-    // Callers ---------------------------------------------------------------------------------
-
-    /// Starts a server and waits for the start. `argv` and `cwd` need to live only during the
-    /// call.
-    pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Launched {
-        if (IS_WINDOWS) return .{ .failure = .unsupported };
-        assert(argv.len > 0);
-        const index = blk: {
-            servers.lock();
-            defer servers.unlock();
-            for (&servers.slots, 0..) |*slot, index| {
-                if (slot.phase != .free) continue;
-                slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd };
-                break :blk index;
-            }
-            return .{ .failure = .busy };
-        };
+/// Ends every server and stops the thread. No caller may still talk to a server.
+pub fn deinit(servers: *Servers) void {
+    if (servers.thread) |thread| {
+        servers.quit.store(true, .release);
         servers.wake();
-        const slot = &servers.slots[index];
-        slot.started.waitUncancelable(servers.io);
+        thread.join();
+    }
+    servers.* = undefined;
+}
+
+fn wake(servers: *Servers) void {
+    // A full queue already holds a wake: the thread scans every slot on each wake.
+    servers.loop.post(TOKEN_WAKE) catch |err| switch (err) {
+        error.QueueFull => {},
+    };
+}
+
+fn lock(servers: *Servers) void {
+    servers.mutex.lockUncancelable(servers.io);
+}
+
+fn unlock(servers: *Servers) void {
+    servers.mutex.unlock(servers.io);
+}
+
+// Callers ---------------------------------------------------------------------------------
+
+/// Starts a server and waits for the start. `argv` and `cwd` need to live only during the
+/// call.
+pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Launched {
+    if (IS_WINDOWS) return .{ .failure = .unsupported };
+    assert(argv.len > 0);
+    const index = blk: {
         servers.lock();
         defer servers.unlock();
-        slot.argv = &.{};
-        slot.cwd = "";
-        if (slot.failure) |failure| {
-            slot.phase = .releasing;
-            servers.wake();
-            return .{ .failure = failure };
-        }
-        return .{ .server = .{ .id = @fromBackingInt(@intCast(index)), .socket = slot.socket } };
-    }
-
-    /// True while the server runs; false: it ended, and the caller frees it.
-    pub fn use(servers: *Servers, id: ServerId) bool {
-        servers.lock();
-        defer servers.unlock();
-        return servers.slots[@backingInt(id)].phase == .running;
-    }
-
-    pub fn state(servers: *Servers, id: ServerId) State {
-        servers.lock();
-        defer servers.unlock();
-        const slot = &servers.slots[@backingInt(id)];
-        return .{ .ended = slot.phase == .ended, .end = slot.end };
-    }
-
-    /// How the server ended, after a wait of at most `timeout` for its end; null: it has not
-    /// ended by then.
-    pub fn wait_end(servers: *Servers, id: ServerId, timeout: Io.Timeout) ?End {
-        const deadline = timeout.toDeadline(servers.io);
-        servers.lock();
-        defer servers.unlock();
-        const slot = &servers.slots[@backingInt(id)];
-        // Each pass is a wake-up from an end; the deadline bounds the loop.
-        while (slot.end == null) {
-            servers.ended.waitTimeout(servers.io, &servers.mutex, deadline) catch |err| switch (err) {
-                error.Timeout, error.Canceled => return null,
-            };
-        }
-        return slot.end;
-    }
-
-    /// Stops the server and frees its slot; its socket closes. The caller must not use the
-    /// id or the socket again.
-    pub fn free(servers: *Servers, id: ServerId) void {
-        servers.lock();
-        const slot = &servers.slots[@backingInt(id)];
-        assert(slot.phase == .running or slot.phase == .ended);
-        slot.phase = .releasing;
-        servers.unlock();
-        servers.wake();
-    }
-
-    /// The servers that hold a slot, for tests and the status.
-    pub fn count(servers: *Servers) u32 {
-        servers.lock();
-        defer servers.unlock();
-        var n: u32 = 0;
-        for (servers.slots) |slot| {
-            if (slot.phase != .free) n += 1;
-        }
-        return n;
-    }
-
-    // The thread -----------------------------------------------------------------------------
-
-    fn thread_main(servers: *Servers) void {
-        servers.loop = Loop.init(servers.gpa, servers.io, servers.clock, .{ .post_max = 64 }) catch {
-            servers.start_failed = true;
-            servers.ready.set(servers.io);
-            return;
-        };
-        servers.ready.set(servers.io);
-        var events: [32]Event = undefined;
-        while (!servers.quit.load(.acquire)) {
-            const ready = servers.loop.wait(&events, null) catch |err| switch (err) {
-                error.WrongThread => unreachable,
-                error.SystemResources => break,
-            };
-            for (ready) |ev| servers.dispatch(ev);
-            servers.service();
-        }
-        for (0..SLOTS_MAX) |index| servers.release(index);
-        // A caller still waiting on a start would never wake: release it (the contract says
-        // none waits).
-        for (&servers.slots) |*slot| slot.started.set(servers.io);
-        servers.loop.deinit();
-    }
-
-    fn token(index: usize, part: Token) Token {
-        return @as(Token, @intCast(index)) * PARTS + part;
-    }
-
-    fn dispatch(servers: *Servers, ev: Event) void {
-        if (ev.token == TOKEN_WAKE) return;
-        const index: usize = @intCast(ev.token / PARTS);
-        if (index >= SLOTS_MAX) return;
-        const slot = &servers.slots[index];
-        if (!slot.child_live or !slot.child.owns(ev.token)) return;
-        slot.child.handle(ev);
-        const end = slot.child.end orelse return;
-        servers.lock();
-        defer servers.unlock();
-        slot.end = end;
-        if (slot.phase == .running) slot.phase = .ended;
-        servers.ended.broadcast(servers.io);
-    }
-
-    /// Acts on what callers asked: starts and releases.
-    fn service(servers: *Servers) void {
-        var starts: [SLOTS_MAX]bool = @splat(false);
-        var releases: [SLOTS_MAX]bool = @splat(false);
-        servers.lock();
         for (&servers.slots, 0..) |*slot, index| {
-            switch (slot.phase) {
-                .start_pending => starts[index] = true,
-                .releasing => releases[index] = true,
-                .free, .running, .ended => {},
-            }
+            if (slot.phase != .free) continue;
+            slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd };
+            break :blk index;
         }
-        servers.unlock();
-        for (0..SLOTS_MAX) |index| {
-            if (releases[index]) {
-                servers.release(index);
-                servers.lock();
-                servers.slots[index] = .{};
-                servers.unlock();
-            }
-            if (starts[index]) servers.start_server(index);
-        }
+        return .{ .failure = .busy };
+    };
+    servers.wake();
+    const slot = &servers.slots[index];
+    slot.started.waitUncancelable(servers.io);
+    servers.lock();
+    defer servers.unlock();
+    slot.argv = &.{};
+    slot.cwd = "";
+    if (slot.failure) |failure| {
+        slot.phase = .releasing;
+        servers.wake();
+        return .{ .failure = failure };
     }
+    return .{ .server = .{ .id = @fromBackingInt(@intCast(index)), .socket = slot.socket } };
+}
 
-    fn start_server(servers: *Servers, index: usize) void {
-        const slot = &servers.slots[index];
-        assert(!slot.child_live);
-        var arena_state: std.heap.ArenaAllocator = .init(servers.gpa);
-        defer arena_state.deinit();
-        const failure = servers.spawn(arena_state.allocator(), index);
-        servers.lock();
-        slot.failure = failure;
-        if (failure == null) slot.phase = .running;
-        servers.unlock();
-        slot.started.set(servers.io);
-    }
+/// True while the server runs; false: it ended, and the caller frees it.
+pub fn use(servers: *Servers, id: ServerId) bool {
+    servers.lock();
+    defer servers.unlock();
+    return servers.slots[@backingInt(id)].phase == .running;
+}
 
-    fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
-        if (IS_WINDOWS) return .unsupported;
-        const slot = &servers.slots[index];
-        const pair = procs.socket_pair() orelse return .{ .start = .{ .reason = .system_resources, .code = 0 } };
-        defer fd_module.close(pair[1]);
-        var missing: Capabilities = .empty;
-        const prepared = guard_module.prepare(arena, &servers.guard, .{
-            .profile = servers.profile,
-            .options = .{
-                .argv = slot.argv,
-                .env = servers.env,
-                .cwd = slot.cwd,
-                .stdio = .{ .in_out = pair[1] },
-            },
-            .accepted = servers.accepted,
-            .self_exe = servers.self_exe,
-        }, &missing) catch |err| {
-            fd_module.close(pair[0]);
-            return switch (err) {
-                error.CapabilityMissing => .{ .sandbox = missing },
-                error.OutOfMemory => .{ .start = .{ .reason = .system_resources, .code = 0 } },
-            };
+pub fn state(servers: *Servers, id: ServerId) State {
+    servers.lock();
+    defer servers.unlock();
+    const slot = &servers.slots[@backingInt(id)];
+    return .{ .ended = slot.phase == .ended, .end = slot.end };
+}
+
+/// How the server ended, after a wait of at most `timeout` for its end; null: it has not
+/// ended by then.
+pub fn wait_end(servers: *Servers, id: ServerId, timeout: Io.Timeout) ?End {
+    const deadline = timeout.toDeadline(servers.io);
+    servers.lock();
+    defer servers.unlock();
+    const slot = &servers.slots[@backingInt(id)];
+    // Each pass is a wake-up from an end; the deadline bounds the loop.
+    while (slot.end == null) {
+        servers.ended.waitTimeout(servers.io, &servers.mutex, deadline) catch |err| switch (err) {
+            error.Timeout, error.Canceled => return null,
         };
-        slot.child.start(servers.gpa, &servers.loop, prepared, token(index, 0));
-        slot.child_live = true;
-        if (slot.child.end) |end| {
-            fd_module.close(pair[0]);
-            return switch (end) {
-                .failed_start => |start_failure| .{ .start = start_failure },
-                // A start that did not fail has not ended yet: the exit comes as an event.
-                .exited, .signaled, .crashed => unreachable,
-            };
-        }
-        slot.socket = pair[0];
-        return null;
     }
+    return slot.end;
+}
 
-    /// Frees what the slot holds: a running server is killed and reaped.
-    fn release(servers: *Servers, index: usize) void {
-        const slot = &servers.slots[index];
-        if (slot.child_live) {
-            slot.child.deinit();
-            slot.child_live = false;
-        }
-        if (!IS_WINDOWS and slot.socket >= 0) fd_module.close(slot.socket);
-        slot.socket = -1;
+/// Stops the server and frees its slot; its socket closes. The caller must not use the
+/// id or the socket again.
+pub fn free(servers: *Servers, id: ServerId) void {
+    servers.lock();
+    const slot = &servers.slots[@backingInt(id)];
+    assert(slot.phase == .running or slot.phase == .ended);
+    slot.phase = .releasing;
+    servers.unlock();
+    servers.wake();
+}
+
+/// The servers that hold a slot, for tests and the status.
+pub fn count(servers: *Servers) u32 {
+    servers.lock();
+    defer servers.unlock();
+    var n: u32 = 0;
+    for (servers.slots) |slot| {
+        if (slot.phase != .free) n += 1;
     }
-};
+    return n;
+}
+
+// The thread -----------------------------------------------------------------------------
+
+fn thread_main(servers: *Servers) void {
+    servers.loop = Loop.init(servers.gpa, servers.io, servers.clock, .{ .post_max = 64 }) catch {
+        servers.start_failed = true;
+        servers.ready.set(servers.io);
+        return;
+    };
+    servers.ready.set(servers.io);
+    var events: [32]Event = undefined;
+    while (!servers.quit.load(.acquire)) {
+        const ready = servers.loop.wait(&events, null) catch |err| switch (err) {
+            error.WrongThread => unreachable,
+            error.SystemResources => break,
+        };
+        for (ready) |ev| servers.dispatch(ev);
+        servers.service();
+    }
+    for (0..SLOTS_MAX) |index| servers.release(index);
+    // A caller still waiting on a start would never wake: release it (the contract says
+    // none waits).
+    for (&servers.slots) |*slot| slot.started.set(servers.io);
+    servers.loop.deinit();
+}
+
+fn token(index: usize, part: Token) Token {
+    return @as(Token, @intCast(index)) * PARTS + part;
+}
+
+fn dispatch(servers: *Servers, ev: Event) void {
+    if (ev.token == TOKEN_WAKE) return;
+    const index: usize = @intCast(ev.token / PARTS);
+    if (index >= SLOTS_MAX) return;
+    const slot = &servers.slots[index];
+    if (!slot.child_live or !slot.child.owns(ev.token)) return;
+    slot.child.handle(ev);
+    const end = slot.child.end orelse return;
+    servers.lock();
+    defer servers.unlock();
+    slot.end = end;
+    if (slot.phase == .running) slot.phase = .ended;
+    servers.ended.broadcast(servers.io);
+}
+
+/// Acts on what callers asked: starts and releases.
+fn service(servers: *Servers) void {
+    var starts: [SLOTS_MAX]bool = @splat(false);
+    var releases: [SLOTS_MAX]bool = @splat(false);
+    servers.lock();
+    for (&servers.slots, 0..) |*slot, index| {
+        switch (slot.phase) {
+            .start_pending => starts[index] = true,
+            .releasing => releases[index] = true,
+            .free, .running, .ended => {},
+        }
+    }
+    servers.unlock();
+    for (0..SLOTS_MAX) |index| {
+        if (releases[index]) {
+            servers.release(index);
+            servers.lock();
+            servers.slots[index] = .{};
+            servers.unlock();
+        }
+        if (starts[index]) servers.start_server(index);
+    }
+}
+
+fn start_server(servers: *Servers, index: usize) void {
+    const slot = &servers.slots[index];
+    assert(!slot.child_live);
+    var arena_state: std.heap.ArenaAllocator = .init(servers.gpa);
+    defer arena_state.deinit();
+    const failure = servers.spawn(arena_state.allocator(), index);
+    servers.lock();
+    slot.failure = failure;
+    if (failure == null) slot.phase = .running;
+    servers.unlock();
+    slot.started.set(servers.io);
+}
+
+fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
+    if (IS_WINDOWS) return .unsupported;
+    const slot = &servers.slots[index];
+    const pair = procs.socket_pair() orelse
+        return .{ .start = .{ .reason = .system_resources, .code = 0 } };
+    defer fd_module.close(pair[1]);
+    var missing: Capabilities = .empty;
+    const prepared = guard_module.prepare(arena, &servers.guard, .{
+        .profile = servers.profile,
+        .options = .{
+            .argv = slot.argv,
+            .env = servers.env,
+            .cwd = slot.cwd,
+            .stdio = .{ .in_out = pair[1] },
+        },
+        .accepted = servers.accepted,
+        .self_exe = servers.self_exe,
+    }, &missing) catch |err| {
+        fd_module.close(pair[0]);
+        return switch (err) {
+            error.CapabilityMissing => .{ .sandbox = missing },
+            error.OutOfMemory => .{ .start = .{ .reason = .system_resources, .code = 0 } },
+        };
+    };
+    slot.child.start(servers.gpa, &servers.loop, prepared, token(index, 0));
+    slot.child_live = true;
+    if (slot.child.end) |end| {
+        fd_module.close(pair[0]);
+        return switch (end) {
+            .failed_start => |start_failure| .{ .start = start_failure },
+            // A start that did not fail has not ended yet: the exit comes as an event.
+            .exited, .signaled, .crashed => unreachable,
+        };
+    }
+    slot.socket = pair[0];
+    return null;
+}
+
+/// Frees what the slot holds: a running server is killed and reaped.
+fn release(servers: *Servers, index: usize) void {
+    const slot = &servers.slots[index];
+    if (slot.child_live) {
+        slot.child.deinit();
+        slot.child_live = false;
+    }
+    if (!IS_WINDOWS and slot.socket >= 0) fd_module.close(slot.socket);
+    slot.socket = -1;
+}
 
 test {
     // The live tests skip on Windows; these references keep the code analyzed there.
