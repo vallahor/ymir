@@ -191,7 +191,7 @@ pub const App = struct {
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
     reduce_motion: ?bool = null,
-    system_reduce_motion: bool = false,
+    system_reduce_motion: ?bool = null,
     reduce_motion_changed: bool = false,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
@@ -878,10 +878,11 @@ pub const App = struct {
         if (frame_metrics.unit == .pixel) {
             ctx.shadows = app.shadows;
             // A startup flag applies until the user makes a choice in Settings.
-            ctx.reduce_motion = if (ctx.options.reduce_motion and !app.reduce_motion_changed)
-                true
-            else
-                app.reduce_motion orelse app.system_reduce_motion;
+            if (ctx.options.reduce_motion and !app.reduce_motion_changed) {
+                ctx.reduce_motion = true;
+            } else if (app.reduce_motion orelse app.system_reduce_motion) |enabled| {
+                ctx.reduce_motion = enabled;
+            }
         }
         var sizes = app.panels.sizes_for(frame_metrics);
         app.panels.fit(sizes, frame_metrics.size.width);
@@ -921,7 +922,7 @@ pub const App = struct {
                 const rich_before = app.view.chat_rich_blocks;
                 var motion: settings_file.Motion = .{
                     .enabled = ctx.reduce_motion,
-                    .system_default = app.system_reduce_motion,
+                    .system_default = app.system_reduce_motion orelse false,
                 };
                 const action = try app.settings_window.draw(
                     app.gpa,
