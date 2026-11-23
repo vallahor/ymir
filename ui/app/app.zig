@@ -929,6 +929,7 @@ pub const App = struct {
             .width = cards.center,
             .cell_tab = cell_tab,
             .timeline_lines = frame_metrics.lines_in(available - prompt_height - status_height),
+            .timeline_height = available - prompt_height - status_height,
             .prompt_height = prompt_height,
             .visible_lines = prompt.visible_lines,
             .status_lines = status_lines,
@@ -1070,6 +1071,7 @@ pub const App = struct {
         width: f32,
         cell_tab: bool,
         timeline_lines: u16,
+        timeline_height: f32,
         prompt_height: f32,
         visible_lines: u16,
         status_lines: u16,
@@ -1178,6 +1180,9 @@ pub const App = struct {
         if (timeline_lines > 0) {
             try timeline_view.draw(&app.view, app.gpa, &app.timeline, ctx, .{
                 .lines = timeline_lines,
+                .height = if (pixels) center.timeline_height -
+                    @as(f32, @floatFromInt(center.timeline_lines - timeline_lines)) *
+                        ctx.metrics.line else null,
                 .diff = &app.diff,
                 .focused = app.focus == .timeline,
                 .open = app.current() != null,
