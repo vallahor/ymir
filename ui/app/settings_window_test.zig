@@ -444,6 +444,8 @@ test "settings window: gear writes at project scope and reopen reads the host va
     defer s.deinit();
     try link.load_sessions(&s.app, &client, arena, project);
     try link.open(&s.app, &client, arena, session);
+    // This case checks the settings intents alone: skip the Diff load that the open asks for.
+    s.app.diff_pending = false;
     try s.settle();
     try s.click("side_settings");
     try testing.expectEqual(.palette_load, s.app.intent);

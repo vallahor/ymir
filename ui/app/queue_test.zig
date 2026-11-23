@@ -129,6 +129,8 @@ const Screen = struct {
         try s.reply(1, "\"result\":{\"session\":" ++ session ++ "}");
         try s.reply(2, "\"result\":{}");
         try link.open(&s.app, &s.client, s.arena.allocator(), "s_1");
+        // This peer has no Diff service: skip the vcs/diff load that an open asks for.
+        s.app.diff_pending = false;
     }
 
     fn visible(s: *Screen, body: []const u8) bool {

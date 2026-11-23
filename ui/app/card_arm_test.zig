@@ -160,7 +160,8 @@ test "app card: a request replacing a popup rejects its pending Tab and Enter" {
     var s: Screen = undefined;
     try s.init();
     defer s.deinit();
-    try s.renderer.click_tag(s.ctx, "side_settings");
+    // The gear opens the settings window, so open the settings popup directly.
+    s.app.palette.open_settings();
     try s.frame();
     try testing.expect(s.app.palette.shown);
     _ = s.app.take_intent(); // Opening the popup can request its lists.
