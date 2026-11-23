@@ -1,16 +1,26 @@
 //! The note sources of a runner's agent: the project hints of the launch folder, the lesson
 //! hint of the project's lessons, the status of its workers (with coordination) and the focus
 //! note of a worker or a reviewer. The navigation slot gives none.
+//! Must not move after `sources`: the agent points at it.
+
+const NoteSources = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const notes = @import("../agent/notes.zig");
 const project_notes = @import("../harness/project_notes.zig");
-const lesson_hints = @import("../lessons/hints.zig");
+const lesson_hints_module = @import("../lessons/hints.zig");
 const status_push = @import("../workers/status_push.zig");
 const sqlite = @import("../store/sqlite.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
+
+project_hints: project_notes.Source,
+lesson_hints: lesson_hints_module.Hints,
+/// Null: no coordination, so no workers.
+workers: ?Workers = null,
+/// Null: a session or a consultant, which gets no focus note.
+focus: ?Focus = null,
 
 /// The focus state of a worker or a reviewer, and the run's folder its paths are relative to.
 pub const Focus = struct {
@@ -36,76 +46,66 @@ pub const Workers = struct {
     }
 };
 
-/// Must not move after `sources`: the agent points at it.
-pub const NoteSources = struct {
-    project_hints: project_notes.Source,
-    lesson_hints: lesson_hints.Hints,
-    /// Null: no coordination, so no workers.
-    workers: ?Workers = null,
-    /// Null: a session or a consultant, which gets no focus note.
-    focus: ?Focus = null,
-
-    const VTABLE: notes.Sources.VTable = .{
-        .nav = notes.Sources.none.vtable.nav,
-        .lesson = lesson,
-        .project = project,
-        .live_children = live_children,
-        .status = status,
-        .focus = focus_note,
-    };
-
-    pub fn deinit(note_sources: *NoteSources) void {
-        note_sources.lesson_hints.deinit();
-        if (note_sources.workers) |*workers| workers.push.deinit();
-        if (note_sources.focus) |*focus| focus.state.deinit();
-    }
-
-    pub fn sources(note_sources: *NoteSources) notes.Sources {
-        return .{ .context = note_sources, .vtable = &VTABLE };
-    }
-
-    fn from(context: *anyopaque) *NoteSources {
-        return @ptrCast(@alignCast(context));
-    }
-
-    fn lesson(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
-        return from(context).lesson_hints.hint(arena, call.name, call.args_json, call.text, call.is_error);
-    }
-
-    fn project(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
-        const source = from(context).project_hints.sources();
-        return source.vtable.project(source.context, arena, call);
-    }
-
-    /// A failed read counts no workers: the sleep hint is advice, not a fact the turn needs.
-    fn live_children(context: *anyopaque) u32 {
-        const workers = if (from(context).workers) |*workers| workers else return 0;
-        var arena: std.heap.ArenaAllocator = .init(workers.gpa);
-        defer arena.deinit();
-        return status_push.live_children(arena.allocator(), workers.db, workers.push.me) catch |err| {
-            std.log.warn("notes: the workers were not counted: {t}", .{err});
-            return 0;
-        };
-    }
-
-    fn focus_note(context: *anyopaque, arena: Allocator, calls: []const notes.Call) Allocator.Error![]const u8 {
-        const focus = if (from(context).focus) |*focus| focus else return "";
-        const always = if (focus.notes) try project_notes.load_focus(arena, focus.io, focus.cwd) else &.{};
-        return focus.state.note(arena, focus.cwd, calls, always, focus.clock.wall_ms());
-    }
-
-    /// A failed read pushes no line; the next push compares with the last one that worked.
-    fn status(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
-        const workers = if (from(context).workers) |*workers| workers else return "";
-        return workers.push.lines(arena, workers.db, workers.planner_db, workers.clock.wall_ms()) catch |err| switch (err) {
-            error.OutOfMemory => |oom| return oom,
-            else => |other| {
-                std.log.warn("notes: the worker status was not read: {t}", .{other});
-                return "";
-            },
-        };
-    }
+const VTABLE: notes.Sources.VTable = .{
+    .nav = notes.Sources.none.vtable.nav,
+    .lesson = lesson,
+    .project = project,
+    .live_children = live_children,
+    .status = status,
+    .focus = focus_note,
 };
+
+pub fn deinit(note_sources: *NoteSources) void {
+    note_sources.lesson_hints.deinit();
+    if (note_sources.workers) |*workers| workers.push.deinit();
+    if (note_sources.focus) |*focus| focus.state.deinit();
+}
+
+pub fn sources(note_sources: *NoteSources) notes.Sources {
+    return .{ .context = note_sources, .vtable = &VTABLE };
+}
+
+fn from(context: *anyopaque) *NoteSources {
+    return @ptrCast(@alignCast(context));
+}
+
+fn lesson(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
+    return from(context).lesson_hints.hint(arena, call.name, call.args_json, call.text, call.is_error);
+}
+
+fn project(context: *anyopaque, arena: Allocator, call: notes.Call) Allocator.Error![]const u8 {
+    const source = from(context).project_hints.sources();
+    return source.vtable.project(source.context, arena, call);
+}
+
+/// A failed read counts no workers: the sleep hint is advice, not a fact the turn needs.
+fn live_children(context: *anyopaque) u32 {
+    const workers = if (from(context).workers) |*workers| workers else return 0;
+    var arena: std.heap.ArenaAllocator = .init(workers.gpa);
+    defer arena.deinit();
+    return status_push.live_children(arena.allocator(), workers.db, workers.push.me) catch |err| {
+        std.log.warn("notes: the workers were not counted: {t}", .{err});
+        return 0;
+    };
+}
+
+fn focus_note(context: *anyopaque, arena: Allocator, calls: []const notes.Call) Allocator.Error![]const u8 {
+    const focus = if (from(context).focus) |*focus| focus else return "";
+    const always = if (focus.notes) try project_notes.load_focus(arena, focus.io, focus.cwd) else &.{};
+    return focus.state.note(arena, focus.cwd, calls, always, focus.clock.wall_ms());
+}
+
+/// A failed read pushes no line; the next push compares with the last one that worked.
+fn status(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const workers = if (from(context).workers) |*workers| workers else return "";
+    return workers.push.lines(arena, workers.db, workers.planner_db, workers.clock.wall_ms()) catch |err| switch (err) {
+        error.OutOfMemory => |oom| return oom,
+        else => |other| {
+            std.log.warn("notes: the worker status was not read: {t}", .{other});
+            return "";
+        },
+    };
+}
 
 const testing = std.testing;
 const store = @import("../store/store.zig");
@@ -125,16 +125,22 @@ test "note sources: with workers the sleep hint counts the live children and the
         .workers = .init(testing.allocator, clock.clock(), db, planner_db, "sup:s_1"),
     };
     defer note_sources.deinit();
-    const sources = note_sources.sources();
+    const agent_sources = note_sources.sources();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try workers_db.run_put(db, testing.allocator, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .running }, "s_1", null);
-    try testing.expectEqual(1, sources.vtable.live_children(sources.context));
-    try testing.expectEqualStrings("", try sources.vtable.status(sources.context, arena));
+    try testing.expectEqual(1, agent_sources.vtable.live_children(agent_sources.context));
+    try testing.expectEqualStrings(
+        "",
+        try agent_sources.vtable.status(agent_sources.context, arena),
+    );
     try workers_db.run_put(db, testing.allocator, &.{ .id = "yw_1", .parent = "sup:s_1", .state = .sleeping }, "s_1", null);
     clock.wall += status_push.PUSH_MS;
-    try testing.expectEqualStrings("[ymir status] yw_1: sleeping", try sources.vtable.status(sources.context, arena));
+    try testing.expectEqualStrings(
+        "[ymir status] yw_1: sleeping",
+        try agent_sources.vtable.status(agent_sources.context, arena),
+    );
 }
 
 test "note sources: a worker's focus state gives the focus note of a batch; without one none" {
@@ -155,15 +161,15 @@ test "note sources: a worker's focus state gives the focus note of a batch; with
     };
     defer note_sources.deinit();
     try note_sources.focus.?.state.set_anchor("Fix a.zig.");
-    const sources = note_sources.sources();
+    const agent_sources = note_sources.sources();
     const docs: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"docs/x.md\"}", .text = "", .is_error = false };
     const other: notes.Call = .{ .name = "grep", .args_json = "{\"path\":\"src/b.zig\"}", .text = "", .is_error = false };
     for (0..FocusState.NOTE_GAP) |_| try testing.expectEqualStrings(
         "",
-        try sources.vtable.focus(sources.context, arena, &.{docs}),
+        try agent_sources.vtable.focus(agent_sources.context, arena, &.{docs}),
     );
     var line: []const u8 = "";
-    for (0..24) |_| line = try sources.vtable.focus(sources.context, arena, &.{other});
+    for (0..24) |_| line = try agent_sources.vtable.focus(agent_sources.context, arena, &.{other});
     try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names since your last edit, test or commit; task: Fix a.zig.", line);
 }
 
@@ -174,8 +180,14 @@ test "note sources: without coordination no worker counts and no status line" {
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
     };
     defer note_sources.deinit();
-    const sources = note_sources.sources();
-    try testing.expectEqual(0, sources.vtable.live_children(sources.context));
-    try testing.expectEqualStrings("", try sources.vtable.status(sources.context, testing.allocator));
-    try testing.expectEqualStrings("", try sources.vtable.focus(sources.context, testing.allocator, &.{}));
+    const agent_sources = note_sources.sources();
+    try testing.expectEqual(0, agent_sources.vtable.live_children(agent_sources.context));
+    try testing.expectEqualStrings(
+        "",
+        try agent_sources.vtable.status(agent_sources.context, testing.allocator),
+    );
+    try testing.expectEqualStrings(
+        "",
+        try agent_sources.vtable.focus(agent_sources.context, testing.allocator, &.{}),
+    );
 }

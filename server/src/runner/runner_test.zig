@@ -4,8 +4,7 @@
 
 const std = @import("std");
 const testing = std.testing;
-const runner_module = @import("runner.zig");
-const Runner = runner_module.Runner;
+const Runner = @import("runner.zig");
 const agent_seam = @import("agent.zig");
 const trust_module = @import("../settings/trust.zig");
 const FakeAgent = agent_seam.FakeAgent;
@@ -54,7 +53,7 @@ const Fixture = struct {
     }
 
     /// `settings`: the project's local settings file.
-    fn options(fixture: *Fixture, launch: []const u8, settings: ?[]const u8) runner_module.Options {
+    fn options(fixture: *Fixture, launch: []const u8, settings: ?[]const u8) Runner.Options {
         return .{
             .root = fixture.root,
             .session = "s_1",
@@ -302,15 +301,15 @@ test "runner: a second runner is busy while the first holds the writer lock" {
     var buffer: [256]u8 = undefined;
     try testing.expectEqualStrings(
         "session s_1 is busy: another ymir process (pid 42) writes its session.db",
-        runner_module.open_error_text(&buffer, "s_1", error.Busy, 42),
+        Runner.open_error_text(&buffer, "s_1", error.Busy, 42),
     );
     try testing.expectEqualStrings(
         "the session runner did not open: Session",
-        runner_module.open_error_text(&buffer, "s_1", error.Session, 0),
+        Runner.open_error_text(&buffer, "s_1", error.Session, 0),
     );
     var failed: std.Io.Writer.Allocating = .init(testing.allocator);
     defer failed.deinit();
-    try runner_module.write_failed(&failed.writer, "s_1", "no");
+    try Runner.write_failed(&failed.writer, "s_1", "no");
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/failed\",\"params\":{\"session\":\"s_1\",\"message\":\"no\"}}\n", failed.written());
 }
 
@@ -345,19 +344,19 @@ test "runner: the queue holds QUEUE_MAX prompts, then turn/start is overloaded" 
     defer runner.close();
     var buffer: [256]u8 = undefined;
     var id: u32 = 1;
-    while (id <= runner_module.QUEUE_MAX + 1) : (id += 1) {
+    while (id <= Runner.QUEUE_MAX + 1) : (id += 1) {
         const line = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"p{d}\"}},\"mode\":\"queue\"}}}}", .{ id, id });
         try runner.handle_line(line);
     }
-    try testing.expectEqual(@as(usize, runner_module.QUEUE_MAX), runner.queue.len());
+    try testing.expectEqual(@as(usize, Runner.QUEUE_MAX), runner.queue.len());
     const line = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"turn/start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"over\"}}}}}}", .{});
     try runner.handle_line(line);
     const lines = try fixture.take();
     defer testing.allocator.free(lines);
-    try testing.expectEqual(@as(usize, runner_module.QUEUE_MAX), count(lines, "\"queued\":true"));
+    try testing.expectEqual(@as(usize, Runner.QUEUE_MAX), count(lines, "\"queued\":true"));
     try testing.expectEqual(@as(usize, 1), count(lines, "\"id\":99,\"error\":"));
     try testing.expectEqual(@as(usize, 1), count(lines, "overloaded"));
-    try testing.expectEqual(@as(usize, runner_module.QUEUE_MAX), runner.queue.len());
+    try testing.expectEqual(@as(usize, Runner.QUEUE_MAX), runner.queue.len());
 
     // queue/clear withdraws them all; the turn then ends without a next one.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"queue/clear\",\"params\":{\"session\":\"s_1\"}}");
@@ -819,8 +818,8 @@ test "runner: session_start picks the working folder; session/read reports it an
         try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/read\",\"params\":{\"session\":\"s_1\"}}");
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expect(std.mem.indexOf(u8, lines, runner_module.WORK_DIR_KEY) != null);
-        try testing.expect(std.mem.indexOf(u8, lines, runner_module.PROJECT_ROOT_KEY) != null);
+        try testing.expect(std.mem.indexOf(u8, lines, Runner.WORK_DIR_KEY) != null);
+        try testing.expect(std.mem.indexOf(u8, lines, Runner.PROJECT_ROOT_KEY) != null);
         try testing.expect(std.mem.indexOf(u8, lines, "/a/b\"") != null);
     }
     {
@@ -884,7 +883,7 @@ test "runner: opening a session with events and no backend row writes no setting
     }
     fixture.out.clearRetainingCapacity();
     try testing.expectEqualStrings(before, try setting_rows(arena, path));
-    try testing.expectEqual(@as(usize, 0), count(before, runner_module.BACKEND_KEY ++ "="));
+    try testing.expectEqual(@as(usize, 0), count(before, Runner.BACKEND_KEY ++ "="));
 }
 
 /// Opens the runner with a project local and a session settings file in the fixture's root.
@@ -2281,7 +2280,10 @@ test "runner: a shell line that the policy asks about opens a card; once runs it
     try respond(&runner, 4, "deny");
     const refused = try fixture.take();
     defer testing.allocator.free(refused);
-    try testing.expectEqual(@as(usize, 1), count(refused, "\"output\":\"" ++ runner_module.Runner.COMMAND_DENIED ++ "\""));
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(refused, "\"output\":\"" ++ Runner.COMMAND_DENIED ++ "\""),
+    );
     try testing.expectEqual(@as(usize, 1), count(refused, "\"status\":\"failed\""));
     try testing.expect(!runner.command_runs());
     try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "other.txt", .{}));
@@ -2740,7 +2742,7 @@ test "runner: excluded shell commands stay in history but not in the provider re
     try testing.expect(count(body, "ordinary_question") > 0);
     try testing.expect(count(body, "ordinary_line") > 0);
     try testing.expect(count(body, "denied_marker") == 0);
-    try testing.expect(count(body, runner_module.Runner.COMMAND_DENIED) == 0);
+    try testing.expect(count(body, Runner.COMMAND_DENIED) == 0);
     for (cases) |case| {
         try testing.expectEqual(!case.exclude, count(body, case.file) != 0);
         try testing.expectEqual(!case.exclude, count(body, case.output) != 0);
@@ -3043,7 +3045,7 @@ test "runner oracle: a call waits 30 s on a busy main; the oracle answers it; ma
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");
     const transcript = @import("../agent/transcript.zig");
-    const MessageLog = @import("message_log.zig").MessageLog;
+    const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
     const metric = @import("../metric.zig");
     const fixture = try Fixture.init();
@@ -3232,7 +3234,7 @@ test "runner oracle: a new ask removes the seed of the ask before it; the close 
     const gpa = testing.allocator;
     const worker_db = @import("../workers/db.zig");
     const transcript = @import("../agent/transcript.zig");
-    const MessageLog = @import("message_log.zig").MessageLog;
+    const MessageLog = @import("message_log.zig");
     const store = @import("../store/store.zig");
     const schema = @import("../store/schema.zig");
     const fixture = try Fixture.init();

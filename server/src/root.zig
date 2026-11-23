@@ -284,7 +284,7 @@ test {
     _ = @import("session/session_test.zig");
     _ = @import("session/export.zig");
     _ = workers;
-    @import("std").testing.refAllDecls(runner.runner.Runner);
+    @import("std").testing.refAllDecls(runner.runner);
     _ = runner.runner;
     _ = runner.queue;
     _ = runner.agent;

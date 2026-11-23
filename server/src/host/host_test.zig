@@ -1415,7 +1415,7 @@ test "host oracle: the app forks main's current capture by its seed file's path;
     const store = @import("../store/store.zig");
     const schema = @import("../store/schema.zig");
     const transcript = @import("../agent/transcript.zig");
-    const MessageLog = @import("../runner/message_log.zig").MessageLog;
+    const MessageLog = @import("../runner/message_log.zig");
     const metric = @import("../metric.zig");
 
     var random: [4]u8 = undefined;
