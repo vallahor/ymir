@@ -4,7 +4,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
-// Containers: unmanaged, allocator per call, .empty decl literal.
+// Containers: unmanaged, allocator per call, .empty decl literal. The managed hash map is
+// supported and is not deprecated; new code uses the unmanaged form.
 test "array list and hash map" {
     const gpa = std.testing.allocator;
     var list: std.ArrayList(u32) = .empty;
@@ -23,6 +24,11 @@ test "array list and hash map" {
     var names: std.StringHashMapUnmanaged(u32) = .empty;
     defer names.deinit(gpa);
     try names.put(gpa, "a", 1);
+
+    var managed = std.AutoHashMap(u32, u32).init(gpa); // it stores the allocator
+    defer managed.deinit();
+    try managed.put(7, 70);
+    try std.testing.expectEqual(70, managed.get(7));
 
     var buffer: [4]u8 = undefined;
     var fixed: std.ArrayList(u8) = .initBuffer(&buffer);
