@@ -366,7 +366,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try testing.expect(std.mem.find(
         u8,
         consultant_start.text,
-        "a consultant starts no workers",
+        "worker start: a consultant starts and commands no workers",
     ) != null);
     rig.coordinator.caller.role = .oracle;
     const oracle_start = try rig.go(
