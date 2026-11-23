@@ -12,6 +12,8 @@ const SourceLocation = std.lang.SourceLocation;
 pub const Error = context.Error || error{ EditorLimit, InvalidCodeSpan };
 pub const CodeSpan = text_input.CodeLook.Span;
 pub const Match = text_input.CodeLook.Range;
+pub const Fold = text_input.CodeLook.Range;
+pub const Decoration = text_input.CodeLook.Decoration;
 pub const BYTES_MAX = 64 * 1024;
 pub const LINES_MAX = 64;
 pub const QUERY_BYTES_MAX = 128;
@@ -30,6 +32,13 @@ pub const Options = struct {
     line_numbers: bool = true,
     current_line: bool = true,
     spans: []const CodeSpan = &.{},
+    /// Collapsed source byte ranges. Each starts at a line start after a visible header
+    /// and ends at a line start or EOF. Leave at least one visible line between ranges.
+    /// A caret or Find match inside a range reveals it without changing this list.
+    folds: []const Fold = &.{},
+    /// Non-overlapping UTF-8 byte ranges in source order, independent of syntax spans.
+    /// Recompute folds, spans, and decorations after an edit.
+    decorations: []const Decoration = &.{},
     undo: ?*text_input.Undo = null,
 };
 
@@ -55,6 +64,8 @@ pub fn editor(
         if (field.bytes.len > QUERY_BYTES_MAX) return error.EditorLimit;
     }
     try validate_spans(buffer.text(), options.spans);
+    try validate_folds(buffer.text(), options.folds);
+    try validate_decorations(buffer.text(), options.decorations);
     const id = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,
@@ -83,6 +94,8 @@ pub fn editor(
             .line_numbers = options.line_numbers,
             .current_line = options.current_line,
             .spans = options.spans,
+            .folds = options.folds,
+            .decorations = options.decorations,
             .match = if (search) |state| state.match else null,
         },
     });
@@ -156,6 +169,34 @@ fn validate_spans(text: []const u8, spans: []const CodeSpan) Error!void {
             return error.InvalidCodeSpan;
         }
         past = span.end;
+    }
+}
+
+fn validate_folds(text: []const u8, folds: []const Fold) Error!void {
+    if (folds.len > text_input.CodeLook.FOLDS_MAX) return error.EditorLimit;
+    var past: u32 = 0;
+    for (folds) |fold| {
+        if (fold.start <= past or fold.start >= fold.end or fold.end > text.len) {
+            return error.InvalidCodeSpan;
+        }
+        if (text[fold.start - 1] != '\n') return error.InvalidCodeSpan;
+        if (fold.end < text.len and text[fold.end - 1] != '\n') return error.InvalidCodeSpan;
+        past = fold.end;
+    }
+}
+
+fn validate_decorations(text: []const u8, decorations: []const Decoration) Error!void {
+    if (decorations.len > text_input.CodeLook.DECORATIONS_MAX) return error.EditorLimit;
+    var past: u32 = 0;
+    for (decorations) |decoration| {
+        const range = decoration.range;
+        if (range.start < past or range.start >= range.end or range.end > text.len) {
+            return error.InvalidCodeSpan;
+        }
+        if (!byte_boundary(text, range.start) or !byte_boundary(text, range.end)) {
+            return error.InvalidCodeSpan;
+        }
+        past = range.end;
     }
 }
 
