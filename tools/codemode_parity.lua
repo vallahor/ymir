@@ -25,16 +25,8 @@
 -- 1 when one differs or did not run, 2 on a usage error.
 
 -- The recorded text of each golden case, by name.
-local golden_texts = {}
-
 -- B5 removes parallel. No other result on this script has that exemption.
 local function expected_difference(id, ref, zig, vm_text, guide)
-  if id == "golden/find_limit" and not ref.is_error and not zig.is_error and zig.text == golden_texts.find_limit and
-    ref.text:find('\n".ymir/local/', 1, true) then
-    -- The harness, not the server: the reference host keeps its state and a copy of its library in
-    -- ROOT/.ymir/local, so its find lists that folder; the Zig text is the reference's recorded golden.
-    return "the reference host writes ROOT/.ymir/local; the Zig text is the recorded golden"
-  end
   if id == "vm/57" and ref.is_error and zig.is_error then
     -- B4 deletes the internal runner lookup, not the failed step or its later statements.
     local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
@@ -127,7 +119,7 @@ local function add(set, name, code, opts)
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     opts = opts or {}
     cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
-      wire = opts.wire, rules = opts.rules, restart = opts.restart }
+      wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks }
   end
 end
 local function lines_of(file)
@@ -140,8 +132,16 @@ local vm_text, guide
 for i, line in ipairs(lines_of(GOLDEN)) do
   local v = json.decode(line)
   if v.name == "empty" then guide = v.text:match("^%(no output%)(\n.*)$") end
-  if i == 1 then tree = v.tree else add("golden", v.name, v.code) end
-  if v.name then golden_texts[v.name] = v.text end
+  if i == 1 then
+    tree = v.tree
+  elseif v.name == "find_limit" then
+    -- In the live comparison the host makes private files at the repo root.
+    -- Use the two files in src to test truncation without those files.
+    add("golden", v.name, 'text(tools.find{pattern="*", path="src", limit=1})',
+      { want = { "shown: 1 of 2 files" } })
+  else
+    add("golden", v.name, v.code)
+  end
 end
 for i, line in ipairs(lines_of(VM_GOLDEN)) do
   local row = json.decode(line)
@@ -185,7 +185,12 @@ add("harness", "outcome_barrier", {
   'text(tools.bash{command = "ls after.txt cleanup.txt 2>&1; wc -l < cleanup.txt"})' },
   { want = { "No such file", "cleanup.txt" } })
 add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text(tools.bash{command = "test -f \'" ..\n' ..
-  '  r.log .. "\' && echo log-exists"}) end', { want = { "log-exists" } })
+  '  r.log .. "\' && echo log-exists"}) end', {
+  want = { "ok 0 tests", "log-exists" },
+  checks = { runners = {
+    { id = "tests", run = { "/usr/bin/printf", "parity test passed\n" }, format = "lines" },
+  } },
+})
 -- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
 -- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
 -- the effect: tool_effects 1 and parent_notices 1 on each binary.
@@ -509,6 +514,13 @@ local function run_arm(bin, case, dir)
   end
   for _, line in ipairs(case.rules or {}) do rule_lines[#rule_lines + 1] = line .. "\n" end
   assert(fs.write(rules, table.concat(rule_lines)))
+  local checks_file
+  if case.checks then
+    -- Supply user configuration without changing the project's trust.
+    checks_file = path.join(state, "checks.json")
+    guard(repo, checks_file)
+    assert(fs.write(checks_file, json.encode(case.checks)))
+  end
   local handles = {}
   local conn
   local function stop()
@@ -520,6 +532,7 @@ local function run_arm(bin, case, dir)
     local clean = { "/usr/bin/env", "-i", ENV_PATH, "GIT_CONFIG_NOSYSTEM=1",
       "YMIR_PROC_HARNESS=" .. assert(safe_root.harness()),
       "HOME=" .. home, "TMPDIR=" .. tmp, "YMIR_STATE_DIR=" .. state }
+    if checks_file then clean[#clean + 1] = "YMIR_CHECKS_FILE=" .. checks_file end
     local function cmd(...)
       local argv = { table.unpack(clean) }
       for _, word in ipairs({ ... }) do argv[#argv + 1] = word end
