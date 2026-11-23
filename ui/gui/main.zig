@@ -766,7 +766,12 @@ fn app_loop(
                 app.composer.pick_files = false;
                 renderer.pick_files();
             }
-            if (app.view.take_web_url()) |url| {
+            const web_urls = [_]?[:0]const u8{
+                app.view.take_web_url(),
+                app.status.usage.take_web_url(),
+            };
+            for (web_urls) |maybe_url| {
+                const url = maybe_url orelse continue;
                 const sdl = @import("sdl");
                 if (!sdl.SDL_OpenURL(url.ptr)) {
                     const sdl_error = std.mem.span(sdl.SDL_GetError());

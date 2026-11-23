@@ -269,6 +269,18 @@ local function tail_of(lines, stderr)
 end
 
 local function finish(job, exit, why)
+  if exit == 0 and job.name == "usage_gpt_direct" then
+    local expected = "https://chatgpt.com/settings/usage"
+    local count = 0
+    for _, line in ipairs(job.lines) do
+      if line:match("^https?://") then
+        count = count + 1
+        if line ~= expected then exit, why = 1, "wrong usage website: " .. line end
+      end
+    end
+    if count ~= 1 then exit, why = 1, "expected one usage website, got " .. count end
+    if exit == 0 then print(expected) end
+  end
   if VIEW_COMPARE then
     local counts = {}
     for _, line in ipairs(job.lines) do

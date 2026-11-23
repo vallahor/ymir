@@ -10,7 +10,11 @@ const RETRY_MS_MIN = 1_000;
 const RETRY_MS_MAX = 300_000;
 const TICK_MS = 1_000;
 pub const TEXT_BYTES_MAX = 96;
+pub const WEBSITE_LABEL = "View usage in ChatGPT";
+const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
 
+source: Source = .quota,
+open_website: bool = false,
 snapshot: ?wire.Snapshot = null,
 enabled: bool = false,
 shown: bool = false,
@@ -23,6 +27,48 @@ open_ms: i64 = 0,
 fresh_until_ms: i64 = 0,
 retry_ms: u32 = RETRY_MS_MIN,
 now_ms: i64 = 0,
+
+pub const Source = enum {
+    quota,
+    chatgpt_website,
+    chatgpt_unusable,
+
+    pub fn from_model(model: []const u8, usable: bool) Source {
+        const provider, const name = std.mem.cutScalar(u8, model, '/') orelse return .quota;
+        if (name.len == 0) return .quota;
+        const Provider = enum { @"openai-chatgpt" };
+        return switch (std.meta.stringToEnum(Provider, provider) orelse return .quota) {
+            .@"openai-chatgpt" => if (usable) .chatgpt_website else .chatgpt_unusable,
+        };
+    }
+};
+
+pub fn select(usage: *ProviderUsage, source: Source) void {
+    if (usage.source != source) usage.shown = false;
+    usage.source = source;
+    usage.source_changed();
+}
+
+pub fn available(usage: *const ProviderUsage) bool {
+    return switch (usage.source) {
+        .quota => usage.enabled,
+        .chatgpt_website => true,
+        .chatgpt_unusable => false,
+    };
+}
+
+pub fn website(usage: *const ProviderUsage) ?[:0]const u8 {
+    return switch (usage.source) {
+        .quota, .chatgpt_unusable => null,
+        .chatgpt_website => CHATGPT_USAGE_URL,
+    };
+}
+
+pub fn take_web_url(usage: *ProviderUsage) ?[:0]const u8 {
+    if (!usage.open_website) return null;
+    usage.open_website = false;
+    return usage.website();
+}
 
 pub const Clock = struct {
     elapsed_ms: i64,
@@ -39,6 +85,7 @@ pub const Clock = struct {
 /// Do not cancel the slot here: an old source can still have a request on the link.
 pub fn source_changed(usage: *ProviderUsage) void {
     usage.snapshot = null;
+    usage.open_website = false;
     usage.accept_reply = false;
     usage.due = true;
     usage.retry_ms = RETRY_MS_MIN;
@@ -87,6 +134,9 @@ pub fn advance(
             }
         }
     }
+    // Direct ChatGPT grants are not compatible with the quota endpoint. Drain an old slot,
+    // but do not start a new read for this selection, even when the website card is open.
+    if (usage.source != .quota) return .{};
     if (usage.snapshot) |*snapshot| {
         if (snapshot.state == .fresh and now >= usage.fresh_until_ms) {
             snapshot.state = .stale;
@@ -170,9 +220,10 @@ pub fn update(
 pub fn wait_ms(usage: *const ProviderUsage, clock: Clock) ?u32 {
     if (!usage.enabled) return null;
     const no_deadline = std.math.maxInt(i64);
-    const pull_at = if (usage.due or usage.shown) usage.next_ms else no_deadline;
+    const quota = usage.source == .quota;
+    const pull_at = if (quota and (usage.due or usage.shown)) usage.next_ms else no_deadline;
     var next = usage.deadline_ms orelse pull_at;
-    if (usage.shown) next = @min(next, clock.elapsed_ms + TICK_MS);
+    if (quota and usage.shown) next = @min(next, clock.elapsed_ms + TICK_MS);
     if (usage.snapshot) |snapshot| {
         if (snapshot.state == .fresh) next = @min(next, usage.fresh_until_ms);
     }
@@ -242,6 +293,7 @@ pub fn compact(usage: *const ProviderUsage, row: *const wire.Row, buf: *[TEXT_BY
 }
 
 pub fn title(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
+    if (usage.source == .chatgpt_website) return "ChatGPT usage";
     const snapshot = &(usage.snapshot orelse return "Provider usage");
     const provider = snapshot.provider.slice();
     const names = std.StaticStringMap([]const u8).initComptime(.{
@@ -256,6 +308,7 @@ pub fn title(usage: *const ProviderUsage, buf: *[TEXT_BYTES_MAX]u8) []const u8 {
 }
 
 pub fn notice(usage: *const ProviderUsage) ?[]const u8 {
+    if (usage.source == .chatgpt_website) return "This sign-in shows plan usage in your browser.";
     const snapshot = usage.snapshot orelse return "Usage unavailable";
     return switch (snapshot.state) {
         .unavailable => "Usage unavailable",

@@ -4,6 +4,7 @@ const ymui = @import("ymui");
 const ProviderUsage = @import("ProviderUsage.zig");
 const Context = ymui.Context;
 pub const Error = ymui.Canvas.Error;
+const CARD_LAYER = .menu;
 const SMALL: ymui.element.LabelOptions = .{ .role = .small, .color = .muted, .wrap = .none };
 
 pub const Popover = struct {
@@ -31,8 +32,11 @@ pub const Popover = struct {
 };
 
 pub fn width_of(usage: *const ProviderUsage, ctx: *Context) f32 {
-    if (!usage.enabled) return 0;
+    if (!usage.available()) return 0;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
+    if (usage.website() != null) {
+        return ctx.text_size(.small, ProviderUsage.WEBSITE_LABEL).width + gap;
+    }
     var width: f32 = 0;
     if (usage.snapshot) |*snapshot| {
         for (snapshot.rows()) |*row| {
@@ -54,7 +58,8 @@ pub fn draw(
     interactive: bool,
     width_max: f32,
 ) Error!void {
-    if (!usage.enabled) return;
+    if (!usage.shown and view.card != .none) view.dismiss(usage);
+    if (!usage.available()) return;
     const pixels = ctx.metrics.unit == .pixel;
     if (!pixels) {
         try compact_rows(usage, ctx, false);
@@ -62,7 +67,14 @@ pub fn draw(
     }
     const id = try ctx.make_id(@src(), .none);
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .disabled = !interactive });
-    const hovering_card = if (ctx.target_of(view.card)) |card| ctx.hovered(card) else false;
+    const hovering_card = hovering: {
+        var card = ctx.target_of(view.card) orelse break :hovering false;
+        if (usage.website() == null) break :hovering ctx.hovered(card);
+        // Keep the card under the pointer while its link captures a press. Route in
+        // the card's layer so its own occluder does not close the card before the click.
+        card.layer = CARD_LAYER;
+        break :hovering ctx.match_point(ctx.pointer, card) == .yes;
+    };
     const hovering = ctx.support_hover and (hit.hovered or hovering_card);
     if (!hovering) view.suppress_hover = false;
     if (hit.fired()) {
@@ -94,6 +106,10 @@ pub fn draw(
 }
 
 fn compact_rows(usage: *const ProviderUsage, ctx: *Context, pixels: bool) Error!void {
+    if (usage.website() != null) {
+        _ = try ymui.label(ctx, @src(), ProviderUsage.WEBSITE_LABEL, SMALL);
+        return;
+    }
     if (usage.snapshot) |*snapshot| {
         if (snapshot.count > 0) {
             for (snapshot.rows(), 0..) |*row, index| {
@@ -168,13 +184,21 @@ fn draw_meter(ctx: *Context, index: usize, meter: ProviderUsage.Meter, stale: bo
     }
 }
 
-fn draw_card(usage: *const ProviderUsage, ctx: *Context) Error!ymui.Id {
+fn draw_card(usage: *ProviderUsage, ctx: *Context) Error!ymui.Id {
+    const website = usage.website() != null;
+    const notice = usage.notice();
+    var width = 275 * ctx.metrics.line / 20;
+    if (website) {
+        const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
+        width = @max(width, ctx.text_size(.small, notice.?).width + 2 * padding);
+    }
     const id = try ymui.layer_begin(ctx, @src(), .{
+        .layer = CARD_LAYER,
         .placement = .above,
         .card = .{
             .tag = "provider_usage_popover",
             .direction = .column,
-            .width = .{ .fixed = 275 * ctx.metrics.line / 20 },
+            .width = .{ .fixed = width },
             .gap = .xs,
             .padding = .md,
             .clip_x = true,
@@ -187,9 +211,15 @@ fn draw_card(usage: *const ProviderUsage, ctx: *Context) Error!ymui.Id {
     });
     defer ymui.layer_end(ctx);
     var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
-    _ = try ymui.label(ctx, @src(), usage.title(&buffer), .{ .role = .bold });
+    const title = usage.title(&buffer);
+    if (website) {
+        const clicked = try draw_website_link(ctx, title);
+        if (clicked) usage.open_website = true;
+    } else {
+        _ = try ymui.label(ctx, @src(), title, .{ .role = .bold });
+    }
     if (usage.age(&buffer)) |text| _ = try ymui.label(ctx, @src(), text, SMALL);
-    if (usage.notice()) |text| _ = try ymui.label(ctx, @src(), text, SMALL);
+    if (notice) |text| _ = try ymui.label(ctx, @src(), text, SMALL);
     if (usage.snapshot) |*snapshot| {
         for (snapshot.rows(), 0..) |*row, index| {
             const key: ymui.id.Key = .{ .number = index };
@@ -202,6 +232,20 @@ fn draw_card(usage: *const ProviderUsage, ctx: *Context) Error!ymui.Id {
         }
     }
     return id;
+}
+
+fn draw_website_link(ctx: *Context, title: []const u8) Error!bool {
+    const id = try ctx.make_id(@src(), .none);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{});
+    try ymui.element.box_open(ctx, id, .{
+        .semantic = .link,
+        .accessible_label = title,
+        .states = hit.states(false, false),
+        .fill = if (hit.ring or hit.hovered) .hover else .none,
+    });
+    defer ymui.box_end(ctx);
+    _ = try ymui.label(ctx, @src(), title, .{ .role = .bold, .color = .accent });
+    return hit.fired();
 }
 
 fn draw_timing(
