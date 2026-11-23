@@ -42,6 +42,7 @@ pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
 const plans = @import("plans.zig");
 const project_settings = @import("project_settings.zig");
+pub const model_catalog = @import("model_catalog.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -110,6 +111,7 @@ pub const Kind = enum(u5) {
     worker_clean,
     /// A git head read of a held risk review; the slot is the project, the part the read.
     worker_head,
+    model_catalog,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -301,6 +303,7 @@ pub const Host = struct {
     retries: std.StringHashMapUnmanaged([]u8) = .empty,
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
+    catalog_job: ?model_catalog.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
     worker_procs: []workers.Proc = &.{},
@@ -1008,6 +1011,11 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     };
     if (index) |known_index| switch (known_index) {
+        .@"model/list" => if (session.len == 0) {
+            const project_index = project_settings.project_index(h, params, known) orelse
+                return reply_error(h, ref, id, .not_found, "no such project");
+            return model_catalog.submit(h, ref, id, project_index);
+        },
         .@"settings/read", .@"settings/write" => if (session.len == 0) {
             const raw = members_module.find(list, "params").?.value;
             return project_settings.serve(h, ref, id, known_index, params, raw, known);

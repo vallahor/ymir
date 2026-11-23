@@ -30,7 +30,7 @@ pub fn serve(
     result catch host.reply_error(h, ref, id, .internal, "project settings failed");
 }
 
-fn project_index(h: *host.Host, members: []const host.Member, known: ?u32) ?u32 {
+pub fn project_index(h: *host.Host, members: []const host.Member, known: ?u32) ?u32 {
     if (member_of(members, "root") != null and known == null) return null;
     if (member_of(members, "project") == null) return known;
     const project = host.string_member(h, members, "project") orelse return null;
@@ -64,8 +64,9 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
     }
     var keys: std.EnumSet(ProjectKey) = if (params.keys.len == 0) .full else .empty;
     for (params.keys) |key| {
-        keys.insert(std.meta.stringToEnum(ProjectKey, key) orelse
-            return host.reply_error(h, ref, id, .invalid_params, "keys: mode or sandbox"));
+        const known = std.meta.stringToEnum(ProjectKey, key) orelse
+            return host.reply_error(h, ref, id, .invalid_params, "unknown project setting");
+        keys.insert(known);
     }
     const loaded = try files.load(
         arena,
@@ -79,7 +80,9 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
     var selected = keys.iterator();
     while (selected.next()) |key| {
         const merged = try layers.merge(arena, &loaded.stack, @tagName(key));
-        settings[count] = try setting_value(arena, &merged);
+        const value = try setting_value(arena, &merged);
+        if (merged.value == null and value.chain.len == 0) continue;
+        settings[count] = value;
         count += 1;
     }
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -87,7 +90,8 @@ fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []c
     host.reply_raw(h, ref, id, .result, out.written());
 }
 
-const ProjectKey = enum { mode, sandbox };
+const ProjectKey = enum { mode, sandbox, model, thinking };
+const WriteKey = enum { mode, model, thinking };
 
 fn setting_value(arena: std.mem.Allocator, merged: *const layers.Value) !protocol.SettingValue {
     var chain: std.ArrayList(protocol.SettingLayerValue) = .empty;
@@ -124,39 +128,47 @@ fn write(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []
     if (params.session.len != 0 or params.scope != .project) {
         return host.reply_error(h, ref, id, .setting_scope, "only project scope without a session");
     }
-    const key, const text = if (params.values.json.len > 0) blk: {
+    if (params.values.json.len == 0 and params.key.len == 0) {
+        return host.reply_error(h, ref, id, .invalid_params, "values or key is required");
+    }
+    const single = [1]layers.Member{.{ .key = params.key, .value = params.value.json }};
+    const members = if (params.values.json.len > 0) blk: {
         switch (try files.parse_members(arena, params.values.json)) {
-            .members => |members| if (members.len == 1)
-                break :blk .{ members[0].key, members[0].value },
+            .members => |members| if (members.len > 0) break :blk members,
             .failed => {},
         }
-        return host.reply_error(h, ref, id, .invalid_params, "values: only mode");
-    } else .{ params.key, params.value.json };
-    if (std.meta.stringToEnum(ProjectKey, key) != .mode) {
-        return host.reply_error(h, ref, id, .setting_scope, "only mode without a session");
-    }
-    const value = mode_value(arena, text) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadMode => return host.reply_error(h, ref, id, .invalid_params, "invalid mode"),
-    };
-    if (value) |mode| {
-        var paths = try settings_files(h, root);
-        paths.local = null;
-        const tree = try project_tree(h, root);
-        const loaded = try files.load(arena, h.io, .cwd(), paths, tree);
-        if (loaded.broken.contains(.project_shared)) {
-            return host.reply_error(h, ref, id, .conflict, "fix shared settings first");
+        return host.reply_error(h, ref, id, .invalid_params, "values: a nonempty object");
+    } else &single;
+    var pairs: [std.enums.values(WriteKey).len]files.Pair = undefined;
+    var count: u32 = 0;
+    const tree = try project_tree(h, root);
+    var mode: ?[]const u8 = null;
+    for (members) |member| {
+        const key = std.meta.stringToEnum(WriteKey, member.key) orelse
+            return host.reply_error(h, ref, id, .setting_scope, "write mode, model, or thinking");
+        const value = setting_text(arena, key, member.value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadValue => return host.reply_error(h, ref, id, .invalid_params, "bad value"),
+        };
+        switch (key) {
+            .mode => mode = value,
+            .model, .thinking => if (value != null and tree == .untrusted) {
+                return host.reply_error(h, ref, id, .conflict, "trust the project first");
+            },
         }
-        if (!try layers.project_mode_allowed(arena, &loaded.stack, tree, mode)) {
-            return host.reply_error(h, ref, id, .conflict, "mode would widen project policy");
-        }
+        // The settings parser keeps one entry per key.
+        pairs[count] = .{ .key = @tagName(key), .value = value };
+        count += 1;
     }
-    const pairs = [_]files.Pair{.{ .key = "mode", .value = value }};
+    if (mode) |value| {
+        if (try mode_refusal(h, root, tree, value)) |why|
+            return host.reply_error(h, ref, id, .conflict, why);
+    }
     const local = local_settings_dir(h.io, root) catch
         return host.reply_error(h, ref, id, .internal, "cannot open project local folder");
     defer local.close(h.io);
     const name = host.paths.SETTINGS_FILE;
-    switch (try files.write_checked(arena, h.io, local, name, &pairs, null)) {
+    switch (try files.write_checked(arena, h.io, local, name, pairs[0..count], null)) {
         .refused => |why| return host.reply_error(h, ref, id, .internal, why),
         .unchanged, .written => {},
     }
@@ -173,13 +185,30 @@ fn local_settings_dir(io: std.Io, root: []const u8) !std.Io.Dir {
     return config.openDir(io, "local", .{ .follow_symlinks = false });
 }
 
-fn mode_value(arena: std.mem.Allocator, text: []const u8) !?[]const u8 {
+fn mode_refusal(
+    h: *host.Host,
+    root: []const u8,
+    tree: layers.Tree,
+    value: []const u8,
+) !?[]const u8 {
+    var paths = try settings_files(h, root);
+    paths.local = null;
+    const arena = h.arena.allocator();
+    const loaded = try files.load(arena, h.io, .cwd(), paths, tree);
+    if (loaded.broken.contains(.project_shared)) return "fix shared settings first";
+    if (!try layers.project_mode_allowed(arena, &loaded.stack, tree, value))
+        return "mode would widen project policy";
+    return null;
+}
+
+fn setting_text(arena: std.mem.Allocator, key: WriteKey, text: []const u8) !?[]const u8 {
     if (text.len == 0) return null;
     const compact = files.compact(arena, text) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.BadMode,
+        else => return error.BadValue,
     };
     if (std.mem.eql(u8, compact, "null")) return null;
-    if (try layers.write_check(arena, .project, "mode", compact) != .ok) return error.BadMode;
+    if (try layers.write_check(arena, .project, @tagName(key), compact) != .ok)
+        return error.BadValue;
     return compact;
 }

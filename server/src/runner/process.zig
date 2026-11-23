@@ -1839,6 +1839,70 @@ fn custom_models(
     return list.items;
 }
 
+pub const ProjectModels = struct {
+    root: []const u8,
+    state: []const u8,
+    clock: Clock,
+    env: []const []const u8,
+};
+
+/// Reads the configured catalog without opening a session, agent, or tool harness.
+pub fn project_models(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    options: ProjectModels,
+) error{OutOfMemory}![]const protocol.ModelInfo {
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    for (options.env) |entry| {
+        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+        if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
+    }
+    if (options.state.len == 0) return model_info(arena, try listed_models(arena, &env));
+    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
+    var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
+    defer keys.deinit();
+    var claude_login: ClaudeLogin = .init(arena, io, &env);
+    var chatgpt: ChatgptLogin = .init(arena, io, env_file);
+    var service_http: plugin.service.HttpTransport = .init(arena, io);
+    defer service_http.deinit();
+    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
+    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
+    var plugins: plugin.Host = try .init(arena, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ options.state, plugin.Host.PLUGINS_FOLDER }),
+        .store_path = try std.fs.path.join(arena, &.{ options.state, plugin.consent.STORE_FILE }),
+        .root = options.root,
+        .built_in_providers = built_in,
+        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(&env) },
+    });
+    defer plugins.deinit();
+    plugins.reload(arena, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return model_info(arena, try listed_models(arena, &keys.env)),
+    };
+    var models: Models = .init(arena, io, options.clock, &keys.env, false, undefined);
+    defer models.deinit();
+    models.fold_plugins = &plugins;
+    models.keys = &keys;
+    models.chatgpt = &chatgpt;
+    models.claude_login = &claude_login;
+    return model_info(arena, try models.model_rows(arena, .project));
+}
+
+fn model_info(
+    arena: std.mem.Allocator,
+    rows: []const agent_module.Model,
+) error{OutOfMemory}![]const protocol.ModelInfo {
+    const result = try arena.alloc(protocol.ModelInfo, rows.len);
+    for (rows, result) |row, *item| item.* = .{
+        .provider = try arena.dupe(u8, row.provider),
+        .id = try arena.dupe(u8, row.id),
+        .name = try arena.dupe(u8, row.name),
+        .context_window = row.context_window,
+    };
+    return result;
+}
+
 /// The models that `model/list` shows: the custom providers' models, then the published
 /// models of the built-in providers. A built-in model shows also when its key is not set: a
 /// client offers it and leads to the key; a turn on it gets the guide that names the key.
@@ -2637,7 +2701,16 @@ const Models = struct {
         context: *anyopaque,
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Model {
-        const models = from(context);
+        return from(context).model_rows(arena, .session);
+    }
+
+    const CatalogScope = enum { session, project };
+
+    fn model_rows(
+        models: *Models,
+        arena: std.mem.Allocator,
+        scope: CatalogScope,
+    ) error{OutOfMemory}![]const agent_module.Model {
         const builtins = try listed_models(arena, models.env);
         const host = models.fold_plugins orelse return builtins;
         var list: std.ArrayList(agent_module.Model) = .empty;
@@ -2653,8 +2726,10 @@ const Models = struct {
             if (provider.wire == .custom) continue;
             const link = host.provider_link(index);
             if (!host.provider_available(link.owner)) continue;
-            const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse
-                provider.models;
+            const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse blk: {
+                if (scope == .project and is_subscription(provider.id)) continue;
+                break :blk provider.models;
+            };
             for (rows, 0..) |row, row_index| {
                 for (rows[0..row_index]) |prior| {
                     if (std.mem.eql(u8, prior.id, row.id)) break;
