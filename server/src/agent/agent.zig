@@ -621,7 +621,7 @@ fn vt_notice(context: *anyopaque, value: seam.Notice) error{OutOfMemory}!void {
     native.lock();
     defer native.unlock();
     if (native.steers.items.len >= STEERS_MAX) return;
-    try native.add_steer(.{ .text = value.text }, value.skill, null);
+    try native.add_steer(.{ .text = value.text }, value.skill, null, value.literal);
 }
 
 fn vt_payload(context: *anyopaque, arena: Allocator) error{OutOfMemory}![]const u8 {
@@ -771,7 +771,7 @@ fn queue_steer(native: *Native, input: protocol.Input, user: ?seam.UserItem) All
     if (!native.accepting_steers) return false;
     if (input.images.len > 0 and !native.takes_images()) return false;
     if (native.steers.items.len >= STEERS_MAX) return false;
-    try native.add_steer(input, null, user);
+    try native.add_steer(input, null, user, false);
     native.steered.store(true, .release);
     return true;
 }
@@ -1217,6 +1217,7 @@ const Steer = struct {
     owned: OwnedInput,
     skill: ?types.SkillProvenance,
     user: ?Item,
+    literal: bool,
 
     fn deinit(steer: *Steer, gpa: Allocator) void {
         steer.owned.deinit(gpa);
@@ -1231,6 +1232,7 @@ fn add_steer(
     input: protocol.Input,
     provenance: ?types.SkillProvenance,
     user: ?seam.UserItem,
+    literal: bool,
 ) error{OutOfMemory}!void {
     assert(native.steers.items.len < STEERS_MAX);
     assert(provenance == null or input.images.len == 0);
@@ -1241,7 +1243,12 @@ fn add_steer(
     errdefer if (skill) |origin| native.gpa.free(origin.name);
     var item: ?Item = if (user) |value| try Item.user_header(native.gpa, value) else null;
     errdefer if (item) |*value| value.free(native.gpa);
-    try native.steers.append(native.gpa, .{ .owned = owned, .skill = skill, .user = item });
+    try native.steers.append(native.gpa, .{
+        .owned = owned,
+        .skill = skill,
+        .user = item,
+        .literal = literal,
+    });
 }
 
 fn clear_steers(native: *Native) void {
@@ -1462,6 +1469,10 @@ fn take_steers(native: *Native) TurnError!void {
                 .text = input.text,
                 .provenance = origin,
             } });
+        } else if (steer.literal) {
+            try native.save(false);
+            try native.append_user_input(input);
+            try native.save(true);
         } else {
             var mention_arena: std.heap.ArenaAllocator = .init(native.gpa);
             defer mention_arena.deinit();
@@ -2570,7 +2581,7 @@ fn rewind_after(native: *Native) TurnError!void {
             native.tools.folded();
             native.rewritten = true;
             native.context_tokens = 0;
-            try native.append_user_text(
+            try native.append_rewind_reminder(
                 try rewind_module.note(arena, dropped_count, report, files),
             );
             try native.push_text(.notice, said);
@@ -2578,12 +2589,28 @@ fn rewind_after(native: *Native) TurnError!void {
             native.run_stats.rewound_messages += @intCast(dropped_count);
         } else {
             // No mark, or a fold after the checkpoint: the messages stay, the report too.
-            try native.append_user_text(try rewind_module.note(arena, null, report, files));
+            try native.append_rewind_reminder(try rewind_module.note(arena, null, report, files));
         }
     }
     if (state.pending) {
         state.pending = false;
         state.mark = .{ .at = @intCast(native.history.items().len) };
+    }
+}
+
+/// A rewind reminder goes to the provider, not to the session log.
+fn append_rewind_reminder(native: *Native, text: []const u8) TurnError!void {
+    const logged = native.log.append_fn != null;
+    if (logged) {
+        try native.save(false);
+        try native.message_rows.ensureUnusedCapacity(native.gpa, 1);
+    }
+    try native.history.append_text(.user, text);
+    if (logged) {
+        native.message_rows.appendAssumeCapacity(transcript.KEEP_NONE);
+        native.saved_messages += 1;
+        native.saved_blocks = 1;
+        assert(native.saved_messages == native.history.items().len);
     }
 }
 

@@ -191,6 +191,41 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(run_module.State.running, run.state);
 }
 
+test "workers tools: start refuses invalid scout recipes before admission" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const cases = [_]struct { expression: []const u8, why: []const u8 }{
+        .{ .expression = "{}", .why = "scout must contain 1..4 scoped objects" },
+        .{ .expression = "{1}", .why = "each scout object needs a scoped path" },
+        .{ .expression = "{{paths={}}}", .why = "paths must contain 1..4 relative scopes" },
+        .{ .expression = "{{paths={'src','../other'}}}", .why = "scout paths must be receiver-local relative scopes" },
+        .{ .expression = "{{path='.'}}", .why = "scout path must name a relative file or folder scope, not the root" },
+        .{ .expression = "{{path='src',run={}}}", .why = "scout run must name 1..8 queries" },
+        .{ .expression = "{{path='src',run={''}}}", .why = "scout run entries must be query names" },
+        .{ .expression = "{{path='src',view='summary'}}", .why = "scout view must be compact or full" },
+        .{ .expression = "{{path='src',pattern=3}}", .why = "scout selectors must be strings" },
+        .{ .expression = "{{path='src',mode='other'}}", .why = "scout mode must be definitions or tree" },
+        .{ .expression = "{{path='src',depth=2.5}}", .why = "scout depth, offset and limit must be integers" },
+        .{ .expression = "{{path='src',offset=-1}}", .why = "scout offset must be nonnegative" },
+        .{ .expression = "{{path='src',limit=20001}}", .why = "scout limit must be 1..20000" },
+        .{ .expression = "{{path='src',depth=9}}", .why = "scout depth must be 1..8" },
+        .{ .expression = "{{path='src',json='yes'}}", .why = "scout watch and json must be booleans" },
+        .{ .expression = "{{path='src',selection=0}}", .why = "unknown worker scout query field" },
+    };
+    for (cases) |case| {
+        const script = try rig.arena.allocator().print(
+            "local ok, why = pcall(tools.start, {{task='x', name='builder', scout={s}}}); " ++
+                "assert(not ok); return why",
+            .{case.expression},
+        );
+        const actual = try rig.go(script);
+        const expected = try rig.arena.allocator().print("worker: {s}", .{case.why});
+        try testing.expectEqualStrings(expected, actual.text);
+        try testing.expectEqual(0, rig.scheduler.actor.entries.items.len);
+    }
+}
+
 test "workers tools: start refuses unknown fields without starting a child" {
     var rig: Rig = undefined;
     try rig.init();

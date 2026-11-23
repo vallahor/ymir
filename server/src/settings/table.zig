@@ -211,6 +211,7 @@ pub const Key = enum(u8) {
     codemode_preferred,
     effort_escalate,
     session_start,
+    worker_start_context,
     claim_policy,
     checks,
     gate,
@@ -372,6 +373,11 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .effect = "Where a new session starts: the folder where ymir was started (or the " ++
                 "path given), or the project root (the first folder at or above it with a " ++
                 ".git entry).",
+        },
+        .worker_start_context = .{
+            .kind = .any,
+            .layers = .initOne(.project),
+            .effect = "Receiver-local files and role-specific signatures in a worker's first notice.",
         },
         .claim_policy = .{
             .kind = .any,

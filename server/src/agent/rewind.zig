@@ -159,14 +159,12 @@ pub fn note(
     files: []const u8,
 ) error{OutOfMemory}![]const u8 {
     const separator: []const u8 = if (files.len > 0) "\n" else "";
-    const tail = "\n(Rewind done: do not call rewind again.)";
-    if (dropped) |count| return arena.print("[ymir rewind] Exploration report (the {d} messages " ++
+    const head = "<system-reminder>Exploration report ";
+    const tail = "\n(Rewind done: do not call rewind again.)</system-reminder>";
+    if (dropped) |count| return arena.print(head ++ "(the {d} messages " ++
         "since the checkpoint left the context):\n{s}{s}{s}" ++
         tail, .{ count, report, separator, files });
-    return arena.print(
-        "[ymir rewind] Exploration report (kept):\n{s}{s}{s}" ++ tail,
-        .{ report, separator, files },
-    );
+    return arena.print(head ++ "(kept):\n{s}{s}{s}" ++ tail, .{ report, separator, files });
 }
 
 /// The notice for the client after a rewind dropped `messages`: their count and size.
@@ -333,13 +331,14 @@ test "rewind: the note says how many messages left, or that they stay; the notic
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "[ymir rewind] Exploration report (the 6 messages since the checkpoint left the " ++
-            "context):\nr\nFiles: nothing to restore.\n(Rewind done: do not call rewind " ++
-            "again.)",
+        "<system-reminder>Exploration report (the 6 messages since the checkpoint left " ++
+            "the context):\nr\nFiles: nothing to restore.\n(Rewind done: do not call rewind " ++
+            "again.)</system-reminder>",
         try note(arena, 6, "r", "Files: nothing to restore."),
     );
     try testing.expectEqualStrings(
-        "[ymir rewind] Exploration report (kept):\nr\n(Rewind done: do not call rewind again.)",
+        "<system-reminder>Exploration report (kept):\nr\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
         try note(arena, null, "r", ""),
     );
     const big = try arena.alloc(u8, 8000);
