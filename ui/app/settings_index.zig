@@ -20,60 +20,108 @@ pub const Group = enum {
     }
 };
 
+/// The pages of Settings, in the order of the navigation. About has no page here: it reads
+/// local credits, not the schema.
 pub const Page = enum(u8) {
     general,
     appearance,
+    chat,
+    keyboard,
+    providers,
     models,
     security,
     workers,
+    code_checks,
+    skills,
+    plugins,
+    voice,
+    context,
     projects,
+    status_bar,
+    github,
+    storage,
     advanced,
 
     pub fn title(page: Page) []const u8 {
         return switch (page) {
-            .models => "Models",
             .general => "General",
+            .appearance => "Appearance",
+            .chat => "Chat",
+            .keyboard => "Keyboard",
+            .providers => "Providers",
+            .models => "Models",
             .security => "Security",
             .workers => "Workers",
+            .code_checks => "Code checks",
+            .skills => "Skills",
+            .plugins => "Plugins",
+            .voice => "Voice",
+            .context => "Context",
             .projects => "Projects",
-            .appearance => "Appearance",
+            .status_bar => "Status bar",
+            .github => "GitHub",
+            .storage => "Storage",
             .advanced => "Advanced",
         };
     }
 
     pub fn icon(page: Page) ymui.command.Icon {
         return switch (page) {
-            .models => .message_square,
-            .general => .oct_gear,
-            .security => .check,
-            .workers => .pyramid,
-            .projects => .folder,
-            .appearance => .eye,
-            .advanced => .oct_gear,
+            .general => .settings,
+            .appearance => .layout_grid,
+            .chat => .message_square,
+            .keyboard => .keyboard,
+            .providers => .zap,
+            .models => .cpu,
+            .security => .shield,
+            .workers => .box,
+            .code_checks => .circle_check,
+            .skills => .sparkles,
+            .plugins => .package,
+            .voice => .mic,
+            .context => .layers,
+            .projects => .folders,
+            .status_bar => .stacked, // rows_3
+            .github => .git_pull_request,
+            .storage => .archive,
+            .advanced => .wrench,
         };
     }
 
     pub fn group(page: Page) Group {
         return switch (page) {
-            .general, .appearance => .preferences,
-            .models, .security, .workers => .agent,
-            .projects => .workspace,
+            .general, .appearance, .chat, .keyboard => .preferences,
+            .providers,
+            .models,
+            .security,
+            .workers,
+            .code_checks,
+            .skills,
+            .plugins,
+            .voice,
+            .context,
+            => .agent,
+            .projects, .status_bar, .github, .storage => .workspace,
             .advanced => .system,
         };
     }
 };
 
+/// The icon of About in the navigation.
+pub const ABOUT_ICON: ymui.command.Icon = .info;
+
+/// The sections in page order: a page shows its sections in this order.
 const Section = enum(u8) {
     defaults,
-    inference,
+    invocation,
     reasoning,
+    files,
+    colors,
+    inference,
     model_tools,
     permissions,
     isolation,
-    invocation,
-    files,
     reviews,
-    colors,
     libraries,
     grammars,
     host,
@@ -109,7 +157,9 @@ const Section = enum(u8) {
     }
 };
 
-const Field = enum {
+/// A key of the schema that Settings knows by name; the order is the order of the rows in a
+/// section. `other` is a key the server added later: it shows under Host settings.
+pub const Field = enum {
     model,
     fallback,
     thinking,
@@ -152,7 +202,7 @@ const Field = enum {
 
     fn title(field: Field, key: []const u8) []const u8 {
         return switch (field) {
-            .model => "Session model",
+            .model => "Default model",
             .fallback => "Fallback model",
             .thinking => "Thinking level",
             .effort_escalate => "Increase effort after a failure",
@@ -173,6 +223,47 @@ const Field = enum {
             .review_timeout => "Review timeout",
             .theme => "Color theme",
             .other => key,
+        };
+    }
+
+    pub fn description(field: Field) []const u8 {
+        return switch (field) {
+            .model => "What a new session starts on. Last used: the model you picked last, " ++
+                "in any session.",
+            .fallback => "What a session runs when its model is not available here (its " ++
+                "provider is not signed in, or the model is gone).",
+            .thinking => "The thinking level of requests.",
+            .effort_escalate => "After a structured failure, send the next request one " ++
+                "effort level up: on where the prompt cache keeps, force always, off never.",
+            .mode => "What asks: read-only denies writes, ask asks for every action that is " ++
+                "not a read inside the workspace, auto and full allow all.",
+            .sandbox => "The OS sandbox around the agent's shells, in every mode.",
+            .sandbox_net => "The network of sandboxed shells: off, localhost only, the hosts " ++
+                "of the allowlist, or open.",
+            .sandbox_bash => "In ask mode, which sandboxed bash calls run without a card: " ++
+                "none, read-only commands, or all.",
+            .tools_mode => "The tools the provider gets: all sends every tool and codemode, " ++
+                "codemode sends codemode alone.",
+            .codemode_preferred => "Prefer safe multi-step tool flows in codemode. Direct " ++
+                "tools remain available. It is prompt text only: it allows or refuses no tool.",
+            .codemode_stream => "What a codemode call runs while the model still writes it: " ++
+                "on runs each complete statement at once, reads starts its reads early, off " ++
+                "runs it all at the end.",
+            .search => "Where grep and find look for files first: fff, then rg, then the " ++
+                "server's own walk.",
+            .session_start => "Where a new session starts: the folder where ymir was started, " ++
+                "or the project root (the first folder at or above it with a .git entry).",
+            .roots_file => "The user's library roots file, in place of ~/.ymir/roots.json.",
+            .auto_download => "Install a pinned tree-sitter grammar the first time a file " ++
+                "needs it. Off, nothing downloads or compiles by itself.",
+            .grammar_offer => "Whether the client offers the missing tree-sitter grammars of " ++
+                "the project's languages when it opens the project.",
+            .review_risky => "A risky diff in a worker's report gets an independent review.",
+            .review_model => "The model of that review; unset: the next model of the worker's " ++
+                "provider, else the worker's own model.",
+            .review_timeout => "Minutes before a review counts as failed.",
+            .theme => "The color theme of the clients.",
+            .other => "",
         };
     }
 };
@@ -201,12 +292,31 @@ pub const Catalog = struct {
                 if (first) catalog.append(.{ .page = page });
                 first = false;
                 catalog.append(.{ .section = section });
-                for (catalog.fields[0..schema.len], 0..) |field, index| {
-                    if (field.section() == section) catalog.append(.{ .row = @intCast(index) });
-                }
+                catalog.append_rows(schema.len, section);
             }
         }
         return catalog;
+    }
+
+    /// The rows of `section`: the known keys in the order of Field, then the others in the
+    /// order of the schema.
+    fn append_rows(catalog: *Catalog, count: u8, section: Section) void {
+        for (std.enums.values(Field)) |wanted| {
+            if (wanted.section() != section) continue;
+            for (catalog.fields[0..count], 0..) |field, index| {
+                if (field == wanted) catalog.append(.{ .row = @intCast(index) });
+            }
+        }
+    }
+
+    /// The Field of the row at `row` of the schema.
+    pub fn field_of(catalog: *const Catalog, row: u8) Field {
+        return catalog.fields[row];
+    }
+
+    /// The description of the row at `row` of the schema; empty: none.
+    pub fn description(catalog: *const Catalog, row: u8) []const u8 {
+        return catalog.fields[row].description();
     }
 
     fn append(catalog: *Catalog, item: Location) void {
