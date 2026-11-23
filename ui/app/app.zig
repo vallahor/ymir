@@ -152,6 +152,9 @@ pub const App = struct {
     new_draft_key: []const u8 = "",
     current_bytes: [SESSION_ID_BYTES_MAX]u8 = undefined,
     current_len: u32 = 0,
+    /// Owned prefix from the current subscription; the session list's title takes priority.
+    crumb_title_bytes: [TITLE_BYTES_MAX]u8 = undefined,
+    crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
     workers: @import("worker_tabs.zig").Tabs = .{},
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
@@ -312,6 +315,7 @@ pub const App = struct {
         const new_session = "New session";
         var session: []const u8 = new_session;
         if (app.current()) |id| {
+            if (app.crumb_title_len > 0) session = app.crumb_title_bytes[0..app.crumb_title_len];
             if (app.find_session(id)) |index| {
                 const title = app.session_title(index);
                 if (title.len > 0) session = title;
@@ -464,6 +468,7 @@ pub const App = struct {
             app.composer.arrive(id);
             app.diff.clear();
             app.diff_pending = false;
+            app.crumb_title_len = 0;
             app.workers = .{};
             app.crumb_menu = .{};
         }
@@ -475,6 +480,47 @@ pub const App = struct {
         app.palette.forget();
         app.skills.close();
         app.shell_item_len = 0;
+    }
+
+    /// Read the title from the same full snapshot as the timeline. A resync replaces both.
+    pub fn load_current(
+        app: *App,
+        scratch: Allocator,
+        id: []const u8,
+        snapshot: *const wire.Snapshot,
+        session_kind: SessionKind,
+    ) (ymir_client.timeline.Error || error{ SessionIdTooLong, WrongSession })!void {
+        if (!std.mem.eql(u8, id, snapshot.session.id)) return error.WrongSession;
+        try app.timeline.load(scratch, snapshot.*);
+        try app.switch_session(id, session_kind);
+        app.crumb_title_len = 0;
+        app.keep_crumb_title(snapshot.session.title);
+        for (app.timeline.rows.items(.kind), 0..) |kind, index| {
+            if (app.crumb_title_len != 0) break;
+            if (kind == .user_message) app.keep_crumb_title(app.timeline.row(@intCast(index)).body);
+        }
+    }
+
+    /// The first prompt can arrive after an empty snapshot. Use the changed rows, not the
+    /// frame loop, to find it. One item event changes at most one user message.
+    pub fn take_crumb_prompt(app: *App, since: u32) void {
+        if (app.crumb_title_len != 0) return;
+        var changes = app.timeline.changes_since(since) orelse return;
+        while (changes.next()) |index| {
+            const row = app.timeline.row(index);
+            if (row.kind != .user_message) continue;
+            app.keep_crumb_title(row.body);
+            if (app.crumb_title_len > 0) return;
+        }
+    }
+
+    fn keep_crumb_title(app: *App, value: []const u8) void {
+        const prefix = markdown.clip_utf8(value, TITLE_BYTES_MAX);
+        const trimmed = std.mem.trim(u8, prefix, " \t\r\n");
+        const end = std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len;
+        const line = std.mem.trimEnd(u8, trimmed[0..end], " \t");
+        @memcpy(app.crumb_title_bytes[0..line.len], line);
+        app.crumb_title_len = @intCast(line.len);
     }
 
     /// Keeps the item of a sent shell line; a longer id is not kept.

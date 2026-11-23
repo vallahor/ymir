@@ -34,7 +34,7 @@ const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = ymir_client.client.Error || ymir_client.timeline.Error ||
-    app_file.SessionsError || ymir_client.diff.Error || error{NoSnapshot};
+    app_file.SessionsError || ymir_client.diff.Error || error{ NoSnapshot, WrongSession };
 /// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
@@ -136,8 +136,7 @@ fn open_session(
     }
     const subscribed = try client.subscribe(arena, .{ .session = id, .snapshot = .full });
     const snapshot = subscribed.snapshot orelse return error.NoSnapshot;
-    try app.timeline.load(arena, snapshot);
-    try app.switch_session(id, kind);
+    try app.load_current(arena, id, &snapshot, kind);
     app.set_status(id, snapshot.session.status);
     try read_session(app, client, arena, id);
     app.diff_pending = true;
@@ -579,8 +578,12 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         _ = try app.timeline.apply(scratch, event);
         return .applied;
     }
+    const before = app.timeline.revision;
     const change = try app.timeline.apply(scratch, event);
-    if (change == .applied) app.set_status(id, app.timeline.session_status);
+    if (change == .applied) {
+        app.set_status(id, app.timeline.session_status);
+        if (app.timeline.revision != before) app.take_crumb_prompt(before);
+    }
     if (change == .applied and event.type == .@"item.completed") {
         if (app.toasts.live_ms) |now| {
             if (event.item) |item| {
