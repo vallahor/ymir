@@ -93,6 +93,7 @@ pub const Find = struct {
     saved_list: ymui.Id = .none,
     saved_shift: u32 = 0,
     saved_fraction: f32 = 0,
+    target_row: timeline.RowIndex = .none,
     opened_row: timeline.RowIndex = .none,
     opened_group: timeline.RowIndex = .none,
 
@@ -104,6 +105,7 @@ pub const Find = struct {
             if (key.code == .codepoint and key.codepoint == 'f' and key.mods.is_command()) {
                 ctx.handle(event, @src());
                 if (!find.shown and key.action == .press) {
+                    const bookmark = if (view.last_list == .none) null else try ymui.scroll.ScrollBookmark.save(ctx, view.last_list);
                     find.* = .{
                         .shown = true,
                         .saved_focus = ctx.focus,
@@ -111,10 +113,7 @@ pub const Find = struct {
                         .saved_list = view.last_list,
                         .saved_shift = view.shift,
                         .saved_fraction = view.shift_remainder,
-                        .saved_scroll = if (view.last_list == .none) null else try ymui.scroll.ScrollBookmark.save(
-                            ctx,
-                            view.last_list,
-                        ),
+                        .saved_scroll = bookmark,
                     };
                     pane.* = .timeline;
                 }
@@ -207,8 +206,13 @@ pub const Find = struct {
     pub fn unfold(find: *Find, view: *View, model: *const timeline.Timeline) void {
         if (!find.go) return;
         const hit = find.index.selected();
-        if (hit == null or find.opened_row != hit.?.row) find.refold(view);
-        const row = (hit orelse return).row.get().?;
+        const target = if (hit) |h| h.row else timeline.RowIndex.none;
+        if (find.target_row != target) find.refold(view);
+        find.target_row = target;
+        const row = target.get() orelse {
+            find.go = false;
+            return;
+        };
         switch (model.row(row).kind) {
             .command, .tool_call => if (!view.open.isSet(row)) {
                 view.set_open(row, true);
@@ -237,7 +241,16 @@ pub const Find = struct {
         const header: u32 = @intFromBool(view.rows.items[row].group.get() == row);
         for (view.row_lines(row), 0..) |line, i| {
             const bytes = switch (line.kind) {
-                .user, .text, .quote, .code, .list, .heading, .output, .table_head, .table_body => item.body[line.start..][0..line.len],
+                .user,
+                .text,
+                .quote,
+                .code,
+                .list,
+                .heading,
+                .output,
+                .table_head,
+                .table_body,
+                => item.body[line.start..][0..line.len],
                 else => continue,
             };
             const part = switch (line.kind) {
