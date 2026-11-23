@@ -52,7 +52,7 @@ const USAGE =
     \\       ymir (--gallery | --fixture FILE) --capture FILE [--size WxH] [--scale N] [--frames N]
     \\            [DISPLAY]
     \\       --gallery takes [--page NAME]: one kit page (forms, values, choices, actions, canvas,
-    \\       tables, charts, plots, themes, overlays, chat, content, structure)
+    \\       tables, charts, plots, themes, overlays, chat, content, structure, images)
     \\       ymir --conformance [--size WxH] [--scale N]
     \\       ymir --diff A B [--out FILE] [--tolerance N] [--changed-max N]
     \\       ymir --headless SCRIPT [-c | --new | --session ID] [--fixture FILE] [DISPLAY] [FOLDER]
@@ -350,6 +350,9 @@ fn show(
         var renderer: Renderer = undefined;
         try renderer.init(gpa, io, window_options(title, options));
         defer renderer.deinit();
+        if (@TypeOf(screen) == *ymui.gallery.Gallery) {
+            try prepare_gallery_image(&renderer, &screen.kit);
+        }
         const ctx = try ymui.Context.create(gpa, options.display.context_options());
         defer ctx.destroy(gpa);
         var report: gui.frame_stats.Report = .{ .out = err_out, .memory = memory };
@@ -360,6 +363,9 @@ fn show(
     };
     var driver: Driver = try offscreen(gpa, io, title, options);
     defer close_offscreen(&driver);
+    if (@TypeOf(screen) == *ymui.gallery.Gallery) {
+        try prepare_gallery_image(&driver.inner, &screen.kit);
+    }
     const ctx = try ymui.Context.create(gpa, options.display.context_options());
     defer ctx.destroy(gpa);
     var frames: u32 = 0;
@@ -383,6 +389,29 @@ fn show(
     const size = .{ image.width, image.height };
     try out.print("{s}: {d}x{d} pixels after {d} frames\n", .{path} ++ size ++ .{frames});
     return 0;
+}
+
+fn prepare_gallery_image(renderer: *Renderer, kit: *ymui.GalleryKit) !void {
+    if (kit.page != .images) return;
+    const gpa = renderer.gpa;
+    const colors = [3][4]u8{
+        .{ 36, 114, 174, 255 }, .{ 255, 177, 78, 255 }, .{ 67, 178, 143, 255 },
+    };
+    var sample: Image = try .init(gpa, 120, 60);
+    defer sample.deinit(gpa);
+    for (0..60) |y| {
+        for (0..120) |x| {
+            const band = @mod(@divFloor(x + 2 * y, 40), colors.len);
+            sample.pixel(@intCast(x), @intCast(y)).* = colors[band];
+        }
+    }
+    var encoded: std.Io.Writer.Allocating = .init(gpa);
+    defer encoded.deinit();
+    try gui.png.encode(gpa, sample, &encoded.writer);
+    const id = try renderer.register_image(encoded.written());
+    kit.image_source = id;
+    const info = renderer.images.info(id).?;
+    if (info == .ready) kit.image_size = info.ready.size();
 }
 
 /// The real renderer offscreen, with scripted events and the frame clock.

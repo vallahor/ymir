@@ -37,6 +37,7 @@ pub const Page = enum(u8) {
     chat,
     content,
     structure,
+    images,
 };
 
 page: Page = .none,
@@ -127,6 +128,10 @@ structure_alert_open: bool = true,
 structure_alert_saved: bool = false,
 structure_ratio: f32 = 0.5,
 
+// images: the host registers one sample; cell renderers can leave it absent.
+image_source: ?@import("image.zig").ImageId = null,
+image_size: ?@import("metrics.zig").Size = null,
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -171,6 +176,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         },
         .content => try kit.content_page(ctx),
         .structure => try kit.structure(ctx),
+        .images => try kit.images_page(ctx),
     }
     component.column_end(ctx);
 }
@@ -1316,4 +1322,28 @@ fn structure_panes(kit: *GalleryKit, ctx: *Context) Error!void {
     try structure_split.split_next(ctx, panes);
     _ = try element.label(ctx, @src(), "Second pane", .{});
     structure_split.split_end(ctx);
+}
+
+fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    const images = @import("image.zig");
+    const rows = [2][2]images.Fit{ .{ .contain, .cover }, .{ .fill, .none } };
+    for (rows, 0..) |fits, row| {
+        _ = try component.row_begin(ctx, @src(), .{ .key = .{ .number = row }, .gap = .md });
+        defer component.row_end(ctx);
+        for (fits, 0..) |fit, column| {
+            _ = try component.column_begin(ctx, @src(), .{ .key = .{ .number = column } });
+            defer component.column_end(ctx);
+            _ = try element.label(ctx, @src(), @tagName(fit), .{});
+            _ = try images.image(ctx, @src(), .{
+                .source = kit.image_source,
+                .source_size = kit.image_size,
+                .fit = fit,
+                .alt = "Color bands",
+                .width = ctx.metrics.line * 7,
+                .height = ctx.metrics.line * 4,
+            });
+        }
+    }
+    _ = try images.image(ctx, @src(), .{ .loading = true });
+    _ = try images.image(ctx, @src(), .{ .alt = "No preview" });
 }
