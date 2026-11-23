@@ -110,6 +110,21 @@ pub fn main(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, method, "textDocument/definition") and std.mem.endsWith(u8, uri, "/blank_markup.fk")) return 4;
         if (outline_broken and std.mem.eql(u8, method, "textDocument/documentSymbol") and
             std.mem.endsWith(u8, uri, "/broken_outline.zig")) return 5;
+        if (std.mem.eql(u8, method, "textDocument/definition")) {
+            const reply_body: ?[]const u8 = if (std.mem.endsWith(u8, uri, "/bad_json.fk"))
+                "{"
+            else if (std.mem.endsWith(u8, uri, "/missing_result.fk"))
+                try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{f}}}", .{std.json.fmt(request_id, .{})})
+            else if (std.mem.endsWith(u8, uri, "/rpc_error.fk"))
+                try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{f},\"error\":{{\"code\":-32603," ++
+                    "\"message\":\"server rejected the request\"}}}}", .{std.json.fmt(request_id, .{})})
+            else
+                null;
+            if (reply_body) |reply_bytes| {
+                try send(arena, out, reply_bytes);
+                continue;
+            }
+        }
         const result: []const u8 = if (std.mem.eql(u8, method, "textDocument/definition"))
             try definition(arena, uri)
         else if (std.mem.eql(u8, method, "textDocument/references"))

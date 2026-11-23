@@ -714,6 +714,39 @@ test "lsp client: the timeouts and diagnostics waits of the doc, and no idle tim
     try testing.expect(!@hasField(Servers.Options, "idle_ns"));
 }
 
+test "lsp tool E05: malformed JSON is not an empty answer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/bad_json.fk", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"bad_json.fk","symbol":"alpha"}
+    , "lsp: a reply that is not JSON");
+}
+
+test "lsp tool E06: a matching reply without result or error is rejected" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/missing_result.fk", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"missing_result.fk","symbol":"alpha"}
+    , "lsp: a reply without a result or error");
+}
+
+test "lsp tool E35: a server error names the method and its message" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/rpc_error.fk", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"rpc_error.fk","symbol":"alpha"}
+    , "lsp: textDocument/definition: server rejected the request");
+}
+
 test "lsp tool E10: diagnostics without a path ask for a file" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
