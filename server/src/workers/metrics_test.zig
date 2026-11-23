@@ -99,7 +99,7 @@ test "workers metrics: review pair at 100 slots, actor and store parts" {
     var fake_clock: clock_module.FakeClock = .{ .wall = 1_000 };
     var s = scheduler_of(t.db, fake_clock.clock(), config);
     defer s.deinit();
-    var actor: actor_module.Actor = .init(testing.allocator, config);
+    var actor: actor_module = .init(testing.allocator, config);
     defer actor.deinit();
     var effects: actor_module.Effects = .{};
     var id_buffer: [32]u8 = undefined;

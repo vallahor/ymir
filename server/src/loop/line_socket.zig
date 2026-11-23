@@ -3,6 +3,8 @@
 //! (`named_pipe.zig`). The script library's `sock` uses it. Calls block the calling thread with
 //! a timeout; there is no loop. A line is at most `line_max` bytes without its newline.
 
+const LineSocket = @This();
+
 const std = @import("std");
 const builtin = @import("builtin");
 const c = std.c;
@@ -11,6 +13,15 @@ const fd_module = @import("fd.zig");
 const unix_socket = @import("unix_socket.zig");
 const named_pipe = @import("named_pipe.zig");
 const win32 = @import("win32.zig");
+
+handle: Handle,
+/// Bytes read and not yet returned; the line `recv` returned last is at its start.
+buffer: std.ArrayList(u8) = .empty,
+/// The length of the line `recv` returned last, with its newline: dropped by the next call.
+consumed: usize = 0,
+/// The peer closed its end.
+ended: bool = false,
+line_max: u32 = LINE_BYTES_MAX,
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -28,107 +39,96 @@ pub const Handle = if (is_windows) win32.HANDLE else fd_module.Fd;
 pub const ConnectError = error{ NameTooLong, NotFound, Refused, AccessDenied, Busy, OtherUser, SystemResources };
 pub const Error = error{ LineTooLong, Timeout, Closed, IoFailed, OutOfMemory };
 
-pub const LineSocket = struct {
-    handle: Handle,
-    /// Bytes read and not yet returned; the line `recv` returned last is at its start.
-    buffer: std.ArrayList(u8) = .empty,
-    /// The length of the line `recv` returned last, with its newline: dropped by the next call.
-    consumed: usize = 0,
-    /// The peer closed its end.
-    ended: bool = false,
-    line_max: u32 = LINE_BYTES_MAX,
-
-    /// `path` is the socket file on POSIX and the pipe name (`\\.\pipe\...`) on Windows.
-    pub fn connect(path: []const u8) ConnectError!LineSocket {
-        if (is_windows) {
-            var name: named_pipe.Name = .{};
-            if (path.len > named_pipe.NAME_MAX) return error.NameTooLong;
-            const length = std.unicode.utf8ToUtf16Le(name.buffer[0..named_pipe.NAME_MAX], path) catch return error.NotFound;
-            name.buffer[length] = 0;
-            name.len = @intCast(length);
-            const handle = named_pipe.connect(name.slice()) catch |err| return switch (err) {
-                error.NotFound => error.NotFound,
-                error.Busy => error.Busy,
-                error.OtherUser => error.OtherUser,
-                error.NameTooLong => error.NameTooLong,
-                error.SystemResources, error.PipeNameTaken => error.SystemResources,
-            };
-            return .{ .handle = handle };
-        }
-        const fd = unix_socket.connect(path) catch |err| return switch (err) {
-            error.SocketPathTooLong => error.NameTooLong,
-            error.SocketPathEmpty, error.SocketPathHasZero, error.NotFound => error.NotFound,
-            error.Refused => error.Refused,
-            error.AccessDenied => error.AccessDenied,
-            error.SystemResources => error.SystemResources,
+/// `path` is the socket file on POSIX and the pipe name (`\\.\pipe\...`) on Windows.
+pub fn connect(path: []const u8) ConnectError!LineSocket {
+    if (is_windows) {
+        var name: named_pipe.Name = .{};
+        if (path.len > named_pipe.NAME_MAX) return error.NameTooLong;
+        const length = std.unicode.utf8ToUtf16Le(name.buffer[0..named_pipe.NAME_MAX], path) catch return error.NotFound;
+        name.buffer[length] = 0;
+        name.len = @intCast(length);
+        const handle = named_pipe.connect(name.slice()) catch |err| return switch (err) {
+            error.NotFound => error.NotFound,
+            error.Busy => error.Busy,
+            error.OtherUser => error.OtherUser,
+            error.NameTooLong => error.NameTooLong,
+            error.SystemResources, error.PipeNameTaken => error.SystemResources,
         };
-        return .{ .handle = fd };
+        return .{ .handle = handle };
     }
+    const fd = unix_socket.connect(path) catch |err| return switch (err) {
+        error.SocketPathTooLong => error.NameTooLong,
+        error.SocketPathEmpty, error.SocketPathHasZero, error.NotFound => error.NotFound,
+        error.Refused => error.Refused,
+        error.AccessDenied => error.AccessDenied,
+        error.SystemResources => error.SystemResources,
+    };
+    return .{ .handle = fd };
+}
 
-    pub fn close(socket: *LineSocket, gpa: std.mem.Allocator) void {
-        if (is_windows) named_pipe.close(socket.handle) else fd_module.close(socket.handle);
-        socket.buffer.deinit(gpa);
-        socket.* = undefined;
-    }
+pub fn close(socket: *LineSocket, gpa: std.mem.Allocator) void {
+    if (is_windows) named_pipe.close(socket.handle) else fd_module.close(socket.handle);
+    socket.buffer.deinit(gpa);
+    socket.* = undefined;
+}
 
-    /// Sends `line` and a newline. Fails after SEND_TIMEOUT_MS when the peer takes nothing.
-    pub fn send(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, line: []const u8) Error!void {
-        if (line.len > socket.line_max) return error.LineTooLong;
-        const bytes = try gpa.alloc(u8, line.len + 1);
-        defer gpa.free(bytes);
-        @memcpy(bytes[0..line.len], line);
-        bytes[line.len] = '\n';
-        const deadline = deadline_of(io, SEND_TIMEOUT_MS);
-        var done: usize = 0;
-        // Each pass writes at least one byte or waits; the deadline ends the waits.
-        var rounds: usize = 0;
-        while (done < bytes.len and rounds <= bytes.len + SEND_TIMEOUT_MS) : (rounds += 1) {
-            const left = remaining_ms(io, deadline) orelse return error.Timeout;
-            done += try write_some(socket.handle, bytes[done..], left);
-        }
-        if (done < bytes.len) return error.Timeout;
+/// Sends `line` and a newline. Fails after SEND_TIMEOUT_MS when the peer takes nothing.
+pub fn send(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, line: []const u8) Error!void {
+    if (line.len > socket.line_max) return error.LineTooLong;
+    const bytes = try gpa.alloc(u8, line.len + 1);
+    defer gpa.free(bytes);
+    @memcpy(bytes[0..line.len], line);
+    bytes[line.len] = '\n';
+    const deadline = deadline_of(io, SEND_TIMEOUT_MS);
+    var done: usize = 0;
+    // Each pass writes at least one byte or waits; the deadline ends the waits.
+    var rounds: usize = 0;
+    while (done < bytes.len and rounds <= bytes.len + SEND_TIMEOUT_MS) : (rounds += 1) {
+        const left = remaining_ms(io, deadline) orelse return error.Timeout;
+        done += try write_some(socket.handle, bytes[done..], left);
     }
+    if (done < bytes.len) return error.Timeout;
+}
 
-    /// The next line without its newline, valid until the next call; null when no whole line
-    /// came within `timeout_ms` or the peer closed its end. A partial line stays for the next call.
-    pub fn recv(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, timeout_ms: u32) Error!?[]const u8 {
-        std.debug.assert(timeout_ms <= TIMEOUT_MS_MAX);
-        if (socket.consumed > 0) {
-            const rest = socket.buffer.items.len - socket.consumed;
-            std.mem.copyForwards(u8, socket.buffer.items[0..rest], socket.buffer.items[socket.consumed..]);
-            socket.buffer.shrinkRetainingCapacity(rest);
-            socket.consumed = 0;
-        }
-        const deadline = deadline_of(io, timeout_ms);
-        var scanned: usize = 0;
-        // Each pass reads at least one byte, or waits and ends at the deadline or the end.
-        var rounds: u64 = 0;
-        while (rounds <= @as(u64, socket.line_max) + TIMEOUT_MS_MAX) : (rounds += 1) {
-            const items = socket.buffer.items;
-            if (std.mem.findScalar(u8, items[scanned..], '\n')) |offset| {
-                const end = scanned + offset;
-                if (end > socket.line_max) return error.LineTooLong;
-                socket.consumed = end + 1;
-                return items[0..end];
-            }
-            scanned = items.len;
-            if (items.len > socket.line_max) return error.LineTooLong;
-            if (socket.ended) return null;
-            const left = remaining_ms(io, deadline) orelse return null;
-            try socket.buffer.ensureUnusedCapacity(gpa, CHUNK_BYTES);
-            const room = socket.buffer.unusedCapacitySlice();
-            const got = read_some(socket.handle, room[0..@min(room.len, CHUNK_BYTES)], left) catch |err| switch (err) {
-                error.Closed => {
-                    socket.ended = true;
-                    continue;
-                },
-                else => return err,
-            };
-            socket.buffer.items.len += got;
-        }
-        return null;
+/// The next line without its newline, valid until the next call; null when no whole line
+/// came within `timeout_ms` or the peer closed its end. A partial line stays for the next call.
+pub fn recv(socket: *LineSocket, gpa: std.mem.Allocator, io: std.Io, timeout_ms: u32) Error!?[]const u8 {
+    std.debug.assert(timeout_ms <= TIMEOUT_MS_MAX);
+    if (socket.consumed > 0) {
+        const rest = socket.buffer.items.len - socket.consumed;
+        std.mem.copyForwards(u8, socket.buffer.items[0..rest], socket.buffer.items[socket.consumed..]);
+        socket.buffer.shrinkRetainingCapacity(rest);
+        socket.consumed = 0;
     }
-};
+    const deadline = deadline_of(io, timeout_ms);
+    var scanned: usize = 0;
+    // Each pass reads at least one byte, or waits and ends at the deadline or the end.
+    var rounds: u64 = 0;
+    while (rounds <= @as(u64, socket.line_max) + TIMEOUT_MS_MAX) : (rounds += 1) {
+        const items = socket.buffer.items;
+        if (std.mem.findScalar(u8, items[scanned..], '\n')) |offset| {
+            const end = scanned + offset;
+            if (end > socket.line_max) return error.LineTooLong;
+            socket.consumed = end + 1;
+            return items[0..end];
+        }
+        scanned = items.len;
+        if (items.len > socket.line_max) return error.LineTooLong;
+        if (socket.ended) return null;
+        const left = remaining_ms(io, deadline) orelse return null;
+        try socket.buffer.ensureUnusedCapacity(gpa, CHUNK_BYTES);
+        const room = socket.buffer.unusedCapacitySlice();
+        const got = read_some(socket.handle, room[0..@min(room.len, CHUNK_BYTES)], left) catch |err| switch (err) {
+            error.Closed => {
+                socket.ended = true;
+                continue;
+            },
+            else => return err,
+        };
+        socket.buffer.items.len += got;
+    }
+    return null;
+}
 
 fn deadline_of(io: std.Io, timeout_ms: u32) std.Io.Timestamp {
     return std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(timeout_ms));

@@ -6,6 +6,8 @@
 //! Runs are kept by index in `Actor.entries` and never move while the actor lives, so
 //! messages and effects carry an index, not an id or a pointer.
 
+const Actor = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
 const run_module = @import("run.zig");
@@ -16,6 +18,10 @@ const WaitKind = run_module.WaitKind;
 const Cleanup = run_module.Cleanup;
 const CleanupWhy = run_module.CleanupWhy;
 const report_expected = @import("status.zig").report_expected;
+
+gpa: std.mem.Allocator,
+config: Config,
+entries: std.ArrayList(Entry) = .empty,
 
 /// The most runs one actor keeps: every loop over the table stops here.
 pub const RUNS_MAX: u32 = 4096;
@@ -47,8 +53,8 @@ pub const Wake = union(enum) {
     /// A limit plugin answered `continue` on a run it held.
     limit_released,
 
-    fn text(wake: Wake, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        return switch (wake) {
+    fn text(reason: Wake, gpa: std.mem.Allocator) error{OutOfMemory}![]u8 {
+        return switch (reason) {
             .message => gpa.dupe(u8, WAKE_PREFIX ++ "a message came"),
             .answer => |call| std.fmt.allocPrint(gpa, WAKE_PREFIX ++ "the answer to your call #{s} came", .{call}),
             .time => gpa.dupe(u8, WAKE_PREFIX ++ "the time came"),
@@ -214,554 +220,548 @@ pub const Effects = struct {
 
 pub const Error = error{ OutOfMemory, EffectsFull, RunsFull };
 
-pub const Actor = struct {
-    gpa: std.mem.Allocator,
-    config: Config,
-    entries: std.ArrayList(Entry) = .empty,
+pub fn init(gpa: std.mem.Allocator, config: Config) Actor {
+    return .{ .gpa = gpa, .config = config };
+}
 
-    pub fn init(gpa: std.mem.Allocator, config: Config) Actor {
-        return .{ .gpa = gpa, .config = config };
+pub fn deinit(actor: *Actor) void {
+    for (actor.entries.items) |*entry| {
+        entry.run.deinit(actor.gpa);
+        if (entry.answer_unsaved) |answer| actor.gpa.free(answer);
     }
+    actor.entries.deinit(actor.gpa);
+    actor.* = undefined;
+}
 
-    pub fn deinit(actor: *Actor) void {
-        for (actor.entries.items) |*entry| {
-            entry.run.deinit(actor.gpa);
-            if (entry.answer_unsaved) |answer| actor.gpa.free(answer);
-        }
-        actor.entries.deinit(actor.gpa);
-        actor.* = undefined;
+pub fn find(actor: *const Actor, id: []const u8) ?u32 {
+    for (actor.entries.items, 0..) |entry, index| {
+        if (std.mem.eql(u8, entry.run.id, id)) return @intCast(index);
     }
+    return null;
+}
 
-    pub fn find(actor: *const Actor, id: []const u8) ?u32 {
-        for (actor.entries.items, 0..) |entry, index| {
-            if (std.mem.eql(u8, entry.run.id, id)) return @intCast(index);
-        }
-        return null;
-    }
+pub fn get(actor: *Actor, index: u32) *Run {
+    return &actor.entries.items[index].run;
+}
 
-    pub fn get(actor: *Actor, index: u32) *Run {
-        return &actor.entries.items[index].run;
-    }
-
-    /// Takes one message at wall time `now_ms` and appends its effects to `out`.
-    pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
-        switch (msg) {
-            .admit => |run| {
-                if (actor.entries.items.len >= RUNS_MAX) {
-                    var dropped = run;
-                    dropped.deinit(actor.gpa);
-                    return error.RunsFull;
-                }
-                var owned = run;
-                // A start that a limit plugin holds stays queued, with no process, until a
-                // re-check answers `continue` or the user resumes it.
-                owned.state = .queued;
-                if (owned.wait_kind == .limit) owned.wait_until = now_ms + actor.config.limit_recheck_ms;
-                if (owned.created_ms == 0) owned.created_ms = now_ms;
-                actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
-                    owned.deinit(actor.gpa);
-                    return err;
-                };
-                try out.add(.{ .persist = @intCast(actor.entries.items.len - 1) });
-            },
-            .prepared => |p| {
-                const entry = &actor.entries.items[p.run];
-                entry.preparing = false;
-                // A run paused while its tree was made keeps the tree for its resume.
-                const paused = entry.run.state == .sleeping and entry.run.wait_kind == .paused;
-                if (entry.run.state != .queued and !paused) return;
-                switch (p.outcome) {
-                    .ready => |tree| {
-                        try entry.run.set(actor.gpa, "wt_path", tree.path);
-                        try entry.run.set(actor.gpa, "wt_branch", tree.branch);
-                        try entry.run.set(actor.gpa, "wt_notice", tree.notice);
-                        try out.add(.{ .persist = p.run });
-                    },
-                    .failed => |text| try actor.end(p.run, .failed, .start, text, now_ms, out),
-                }
-            },
-            .start_failed => |f| {
-                const run = actor.get(f.run);
-                if (run.state.terminal()) return;
-                if (run.state == .running) try out.add(.{ .kill = f.run });
-                try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
-            },
-            .turn_ended => |t| {
-                if (t.usage.calls > 0) try actor.add_call(t.run, t.usage, out);
-                try actor.turn_ended(t.run, t.end, now_ms, out);
-            },
-            .exited => |e| {
-                const run = actor.get(e.run);
-                if (run.state != .running) return;
-                try actor.died(e.run, run_module.cause_of_death(e.why), e.why, now_ms, out);
-            },
-            .cancel => |c| {
-                const run = actor.get(c.run);
-                if (run.state.terminal()) return;
-                if (run.state == .running) try out.add(.{ .kill = c.run });
-                try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
-            },
-            .pause => |p| {
-                const run = actor.get(p.run);
-                if (run.state.terminal()) return;
-                if (run.state == .sleeping and run.wait_kind == .paused) return;
-                if (run.state == .running) try out.add(.{ .kill = p.run });
-                run.state = .sleeping;
-                run.wait_kind = .paused;
-                run.wait_until = 0;
-                try run.set(actor.gpa, "wait_arg", "");
-                try out.add(.{ .persist = p.run });
-            },
-            .report => |r| {
-                const run = actor.get(r.run);
-                if (run.state.terminal()) return;
-                run.report = r.status;
-                try run.set(actor.gpa, "risk_review", r.review);
-                try run.set(actor.gpa, "report_git", r.git);
-                run.risk_review_state = if (r.review.len != 0) .pending else .none;
-                try out.add(.{ .persist = r.run });
-            },
-            .@"resume" => |r| {
-                const run = actor.get(r.run);
-                switch (run.state) {
-                    .done, .sleeping => {
-                        try run.set(actor.gpa, "resume_text", r.text);
-                        run.resume_task = true;
-                        run.wait_kind = .none;
-                        run.told = false;
-                        run.cleanup_asks = 0;
-                        // A review covers one report: the next done{} classifies again.
-                        try run.set(actor.gpa, "risk_review", "");
-                        run.risk_review_state = .none;
-                        try run.set(actor.gpa, "report_git", "");
-                        actor.requeue(r.run);
-                        try out.add(.{ .persist = r.run });
-                    },
-                    .queued => if (run.wait_kind == .limit) {
-                        try actor.limit_clear(r.run);
-                        try out.add(.{ .persist = r.run });
-                    },
-                    .running, .failed, .cancelled, .died => {},
-                }
-            },
-            .mail => |m| {
-                const run = actor.get(m.run);
-                if (run.state != .sleeping) return;
-                const wakes = switch (run.wait_kind) {
-                    .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
-                    // A wait argument that is not a call id matches no reply.
-                    .reply => m.reply_to != 0 and if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call| m.reply_to == call else |_| false,
-                    .none, .worker, .children, .timer, .paused, .limit => false,
-                };
-                if (wakes) try actor.wake(m.run, if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message, out);
-            },
-            .told => |t| {
-                const run = actor.get(t.run);
-                run.told = true;
-                try out.add(.{ .persist = t.run });
-                try actor.wake_parent(t.run, out);
-            },
-            .tick => {
-                for (actor.entries.items, 0..) |*entry, index| {
-                    const run = &entry.run;
-                    if (run.wait_until == 0 or run.wait_until > now_ms) continue;
-                    const held_start = run.state == .queued and run.wait_kind == .limit;
-                    if (run.state != .sleeping and !held_start) continue;
-                    if (run.wait_kind == .paused) continue;
-                    if (run.wait_kind == .limit) {
-                        run.wait_until = now_ms + actor.config.limit_recheck_ms;
-                        try out.add(.{ .usage = .{ .run = @intCast(index), .point = .hold } });
-                        continue;
-                    }
-                    if (run.wait_kind == .timer) {
-                        try actor.wake(@intCast(index), .time, out);
-                        continue;
-                    }
-                    // What it waited on, so a time-limit wake needs no status call.
-                    const named = if (run.wait_kind == .reply) null else actor.find(run.wait_arg);
-                    const state: ?State = if (named) |other| actor.get(other).state else null;
-                    try actor.wake(@intCast(index), .{ .time_limit = .{ .kind = run.wait_kind, .arg = run.wait_arg, .state = state } }, out);
-                }
-            },
-            .cleaned => |c| {
-                const run = actor.get(c.run);
-                if (!run.state.terminal() or run.cleanup != c.from) return;
-                run.cleanup = c.cleanup;
-                try run.set(actor.gpa, "cleanup_why", c.why);
-                if (c.ask_parent) {
-                    run.cleanup_asks += 1;
-                    try out.add(.{ .cleanup_ask = c.run });
-                }
-                try out.add(.{ .persist = c.run });
-            },
-            .cleanup_decide => |d| {
-                const run = actor.get(d.run);
-                switch (d.how) {
-                    .approve => run.cleanup = .approved,
-                    .keep => run.cleanup = .done,
-                    // The person fixed what blocks: no more asks to the parent.
-                    .retry, .discard => {
-                        run.cleanup = .approved;
-                        run.cleanup_asks = @max(run.cleanup_asks, run_module.CLEANUP_ASKS);
-                    },
-                }
-                const why = switch (d.how) {
-                    .keep => CleanupWhy.KEPT ++ ": its worktrees and branches stay",
-                    .discard => CleanupWhy.DISCARDING,
-                    .approve, .retry => CleanupWhy.APPROVED,
-                };
-                try run.set(actor.gpa, "cleanup_why", why);
-                try out.add(.{ .persist = d.run });
-            },
-            .usage => |u| try actor.add_call(u.run, u.call, out),
-            .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
-        }
-        try actor.fill_slots(now_ms, out);
-    }
-
-    /// A call that arrives after the end still counts: spend is never dropped.
-    fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Error!void {
-        const entry = &actor.entries.items[index];
-        entry.run.add_usage(call);
-        entry.last_call = call;
-        try out.add(.{ .persist = index });
-        try out.add(.{ .usage = .{ .run = index, .point = .call } });
-    }
-
-    fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effects) Error!void {
-        const run = actor.get(index);
-        if (run.state != .running) return;
-        run.turns += 1;
-        switch (turn) {
-            .done => |text| {
-                try run.set(actor.gpa, "result", Run.first_line(text));
-                // Only a run that should end with report{} gets the nudge (04 §2.4).
-                if (actor.config.nudge_report and run.report == .none and !run.nudged and run.cleanup == .none and report_expected(run)) {
-                    run.nudged = true;
-                    try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
-                    run.resume_task = false;
-                    actor.requeue(index);
-                    try out.add(.{ .persist = index });
-                    try out.add(.{ .nudge_notice = index });
-                    return;
-                }
-                try actor.end(index, .done, .done, "", now_ms, out);
-            },
-            .failed => |f| {
-                const slot = &run.retries.counts[@backingInt(f.cause)];
-                if (transient(f.cause) and slot.* < actor.config.retry_max) {
-                    slot.* += 1;
-                    run.cause = f.cause;
-                    try run.set(actor.gpa, "error", f.@"error");
-                    actor.requeue(index);
-                    try out.add(.{ .persist = index });
-                    return;
-                }
-                try actor.end(index, .failed, f.cause, f.@"error", now_ms, out);
-            },
-            .wait => |w| {
-                run.state = .sleeping;
-                run.wait_kind = w.kind;
-                try run.set(actor.gpa, "wait_arg", w.arg);
-                run.wait_until = w.until_ms;
-                try out.add(.{ .persist = index });
-                // A wait for something that already happened ends at once.
-                if (w.kind == .children and actor.live_children(index) == 0) try actor.wake(index, .children_ended, out);
-                if (w.kind == .worker) {
-                    if (actor.find(w.arg)) |other| {
-                        const target = actor.get(other);
-                        if (target.state.terminal() and target.told) try actor.wake(index, .{ .worker_ended = w.arg }, out);
-                    }
-                }
-            },
-        }
-    }
-
-    fn limit(actor: *Actor, index: u32, act: LimitAct, reason: []const u8, now_ms: i64, out: *Effects) Error!void {
-        const run = actor.get(index);
-        if (run.state.terminal()) return;
-        switch (act) {
-            .stop => {
-                if (run.state == .running) try out.add(.{ .kill = index });
-                try actor.end(index, .cancelled, .limit, reason, now_ms, out);
-            },
-            .hold => {
-                if (run.wait_kind == .limit and (run.state == .sleeping or run.state == .queued)) return;
-                if (run.state == .running) try out.add(.{ .kill = index });
-                run.state = .sleeping;
-                run.wait_kind = .limit;
-                run.wait_until = now_ms + actor.config.limit_recheck_ms;
-                try run.set(actor.gpa, "wait_arg", "");
-                try run.set(actor.gpa, "error", reason);
-                try out.add(.{ .persist = index });
-            },
-            .release => {
-                if (run.wait_kind != .limit) return;
-                switch (run.state) {
-                    // A held start has not run yet: it takes a slot with its own task.
-                    .queued => {
-                        try actor.limit_clear(index);
-                        try out.add(.{ .persist = index });
-                    },
-                    .sleeping => {
-                        try run.set(actor.gpa, "error", "");
-                        try actor.wake(index, .limit_released, out);
-                    },
-                    .running, .done, .failed, .cancelled, .died => {},
-                }
-            },
-        }
-    }
-
-    /// Ends the limit hold of a queued start: its reason goes, and it may take a slot.
-    fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
-        const run = actor.get(index);
-        assert(run.state == .queued);
-        assert(run.wait_kind == .limit);
-        run.wait_kind = .none;
-        run.wait_until = 0;
-        try run.set(actor.gpa, "error", "");
-    }
-
-    fn died(actor: *Actor, index: u32, cause: EndCause, why: []const u8, now_ms: i64, out: *Effects) Error!void {
-        const run = actor.get(index);
-        if (run.restart == .transient) {
-            if (now_ms - run.window_at > actor.config.restart_window_ms) {
-                run.window_at = now_ms;
-                run.window_n = 0;
+/// Takes one message at wall time `now_ms` and appends its effects to `out`.
+pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
+    switch (msg) {
+        .admit => |run| {
+            if (actor.entries.items.len >= RUNS_MAX) {
+                var dropped = run;
+                dropped.deinit(actor.gpa);
+                return error.RunsFull;
             }
-            if (run.window_n < actor.config.restart_max) {
-                run.window_n += 1;
-                run.restarts += 1;
-                run.cause = cause;
+            var owned = run;
+            // A start that a limit plugin holds stays queued, with no process, until a
+            // re-check answers `continue` or the user resumes it.
+            owned.state = .queued;
+            if (owned.wait_kind == .limit) owned.wait_until = now_ms + actor.config.limit_recheck_ms;
+            if (owned.created_ms == 0) owned.created_ms = now_ms;
+            actor.entries.append(actor.gpa, .{ .run = owned }) catch |err| {
+                owned.deinit(actor.gpa);
+                return err;
+            };
+            try out.add(.{ .persist = @intCast(actor.entries.items.len - 1) });
+        },
+        .prepared => |p| {
+            const entry = &actor.entries.items[p.run];
+            entry.preparing = false;
+            // A run paused while its tree was made keeps the tree for its resume.
+            const paused = entry.run.state == .sleeping and entry.run.wait_kind == .paused;
+            if (entry.run.state != .queued and !paused) return;
+            switch (p.outcome) {
+                .ready => |tree| {
+                    try entry.run.set(actor.gpa, "wt_path", tree.path);
+                    try entry.run.set(actor.gpa, "wt_branch", tree.branch);
+                    try entry.run.set(actor.gpa, "wt_notice", tree.notice);
+                    try out.add(.{ .persist = p.run });
+                },
+                .failed => |text| try actor.end(p.run, .failed, .start, text, now_ms, out),
+            }
+        },
+        .start_failed => |f| {
+            const run = actor.get(f.run);
+            if (run.state.terminal()) return;
+            if (run.state == .running) try out.add(.{ .kill = f.run });
+            try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
+        },
+        .turn_ended => |t| {
+            if (t.usage.calls > 0) try actor.add_call(t.run, t.usage, out);
+            try actor.turn_ended(t.run, t.end, now_ms, out);
+        },
+        .exited => |e| {
+            const run = actor.get(e.run);
+            if (run.state != .running) return;
+            try actor.died(e.run, run_module.cause_of_death(e.why), e.why, now_ms, out);
+        },
+        .cancel => |c| {
+            const run = actor.get(c.run);
+            if (run.state.terminal()) return;
+            if (run.state == .running) try out.add(.{ .kill = c.run });
+            try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
+        },
+        .pause => |p| {
+            const run = actor.get(p.run);
+            if (run.state.terminal()) return;
+            if (run.state == .sleeping and run.wait_kind == .paused) return;
+            if (run.state == .running) try out.add(.{ .kill = p.run });
+            run.state = .sleeping;
+            run.wait_kind = .paused;
+            run.wait_until = 0;
+            try run.set(actor.gpa, "wait_arg", "");
+            try out.add(.{ .persist = p.run });
+        },
+        .report => |r| {
+            const run = actor.get(r.run);
+            if (run.state.terminal()) return;
+            run.report = r.status;
+            try run.set(actor.gpa, "risk_review", r.review);
+            try run.set(actor.gpa, "report_git", r.git);
+            run.risk_review_state = if (r.review.len != 0) .pending else .none;
+            try out.add(.{ .persist = r.run });
+        },
+        .@"resume" => |r| {
+            const run = actor.get(r.run);
+            switch (run.state) {
+                .done, .sleeping => {
+                    try run.set(actor.gpa, "resume_text", r.text);
+                    run.resume_task = true;
+                    run.wait_kind = .none;
+                    run.told = false;
+                    run.cleanup_asks = 0;
+                    // A review covers one report: the next done{} classifies again.
+                    try run.set(actor.gpa, "risk_review", "");
+                    run.risk_review_state = .none;
+                    try run.set(actor.gpa, "report_git", "");
+                    actor.requeue(r.run);
+                    try out.add(.{ .persist = r.run });
+                },
+                .queued => if (run.wait_kind == .limit) {
+                    try actor.limit_clear(r.run);
+                    try out.add(.{ .persist = r.run });
+                },
+                .running, .failed, .cancelled, .died => {},
+            }
+        },
+        .mail => |m| {
+            const run = actor.get(m.run);
+            if (run.state != .sleeping) return;
+            const wakes = switch (run.wait_kind) {
+                .message => run.wait_arg.len == 0 or std.mem.eql(u8, run.wait_arg, m.sender),
+                // A wait argument that is not a call id matches no reply.
+                .reply => m.reply_to != 0 and if (std.fmt.parseInt(i64, run.wait_arg, 10)) |call| m.reply_to == call else |_| false,
+                .none, .worker, .children, .timer, .paused, .limit => false,
+            };
+            if (wakes) try actor.wake(m.run, if (run.wait_kind == .reply) .{ .answer = run.wait_arg } else .message, out);
+        },
+        .told => |t| {
+            const run = actor.get(t.run);
+            run.told = true;
+            try out.add(.{ .persist = t.run });
+            try actor.wake_parent(t.run, out);
+        },
+        .tick => {
+            for (actor.entries.items, 0..) |*entry, index| {
+                const run = &entry.run;
+                if (run.wait_until == 0 or run.wait_until > now_ms) continue;
+                const held_start = run.state == .queued and run.wait_kind == .limit;
+                if (run.state != .sleeping and !held_start) continue;
+                if (run.wait_kind == .paused) continue;
+                if (run.wait_kind == .limit) {
+                    run.wait_until = now_ms + actor.config.limit_recheck_ms;
+                    try out.add(.{ .usage = .{ .run = @intCast(index), .point = .hold } });
+                    continue;
+                }
+                if (run.wait_kind == .timer) {
+                    try actor.wake(@intCast(index), .time, out);
+                    continue;
+                }
+                // What it waited on, so a time-limit wake needs no status call.
+                const named = if (run.wait_kind == .reply) null else actor.find(run.wait_arg);
+                const state: ?State = if (named) |other| actor.get(other).state else null;
+                try actor.wake(@intCast(index), .{ .time_limit = .{ .kind = run.wait_kind, .arg = run.wait_arg, .state = state } }, out);
+            }
+        },
+        .cleaned => |c| {
+            const run = actor.get(c.run);
+            if (!run.state.terminal() or run.cleanup != c.from) return;
+            run.cleanup = c.cleanup;
+            try run.set(actor.gpa, "cleanup_why", c.why);
+            if (c.ask_parent) {
+                run.cleanup_asks += 1;
+                try out.add(.{ .cleanup_ask = c.run });
+            }
+            try out.add(.{ .persist = c.run });
+        },
+        .cleanup_decide => |d| {
+            const run = actor.get(d.run);
+            switch (d.how) {
+                .approve => run.cleanup = .approved,
+                .keep => run.cleanup = .done,
+                // The person fixed what blocks: no more asks to the parent.
+                .retry, .discard => {
+                    run.cleanup = .approved;
+                    run.cleanup_asks = @max(run.cleanup_asks, run_module.CLEANUP_ASKS);
+                },
+            }
+            const why = switch (d.how) {
+                .keep => CleanupWhy.KEPT ++ ": its worktrees and branches stay",
+                .discard => CleanupWhy.DISCARDING,
+                .approve, .retry => CleanupWhy.APPROVED,
+            };
+            try run.set(actor.gpa, "cleanup_why", why);
+            try out.add(.{ .persist = d.run });
+        },
+        .usage => |u| try actor.add_call(u.run, u.call, out),
+        .limit => |l| try actor.limit(l.run, l.act, l.reason, now_ms, out),
+    }
+    try actor.fill_slots(now_ms, out);
+}
+
+/// A call that arrives after the end still counts: spend is never dropped.
+fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Error!void {
+    const entry = &actor.entries.items[index];
+    entry.run.add_usage(call);
+    entry.last_call = call;
+    try out.add(.{ .persist = index });
+    try out.add(.{ .usage = .{ .run = index, .point = .call } });
+}
+
+fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effects) Error!void {
+    const run = actor.get(index);
+    if (run.state != .running) return;
+    run.turns += 1;
+    switch (turn) {
+        .done => |text| {
+            try run.set(actor.gpa, "result", Run.first_line(text));
+            // Only a run that should end with report{} gets the nudge (04 §2.4).
+            if (actor.config.nudge_report and run.report == .none and !run.nudged and run.cleanup == .none and report_expected(run)) {
+                run.nudged = true;
+                try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
+                run.resume_task = false;
+                actor.requeue(index);
+                try out.add(.{ .persist = index });
+                try out.add(.{ .nudge_notice = index });
+                return;
+            }
+            try actor.end(index, .done, .done, "", now_ms, out);
+        },
+        .failed => |f| {
+            const slot = &run.retries.counts[@backingInt(f.cause)];
+            if (transient(f.cause) and slot.* < actor.config.retry_max) {
+                slot.* += 1;
+                run.cause = f.cause;
+                try run.set(actor.gpa, "error", f.@"error");
                 actor.requeue(index);
                 try out.add(.{ .persist = index });
                 return;
             }
-        }
-        try actor.end(index, .died, cause, why, now_ms, out);
+            try actor.end(index, .failed, f.cause, f.@"error", now_ms, out);
+        },
+        .wait => |w| {
+            run.state = .sleeping;
+            run.wait_kind = w.kind;
+            try run.set(actor.gpa, "wait_arg", w.arg);
+            run.wait_until = w.until_ms;
+            try out.add(.{ .persist = index });
+            // A wait for something that already happened ends at once.
+            if (w.kind == .children and actor.live_children(index) == 0) try actor.wake(index, .children_ended, out);
+            if (w.kind == .worker) {
+                if (actor.find(w.arg)) |other| {
+                    const target = actor.get(other);
+                    if (target.state.terminal() and target.told) try actor.wake(index, .{ .worker_ended = w.arg }, out);
+                }
+            }
+        },
     }
+}
 
-    /// A transient cause is retried by the host; the others end the run.
-    pub fn transient(cause: EndCause) bool {
-        return switch (cause) {
-            .connection, .overload, .host_restart => true,
-            .none, .done, .login, .context_limit, .start, .tool, .crash, .cancelled, .provider, .quota, .other, .limit => false,
+fn limit(actor: *Actor, index: u32, act: LimitAct, reason: []const u8, now_ms: i64, out: *Effects) Error!void {
+    const run = actor.get(index);
+    if (run.state.terminal()) return;
+    switch (act) {
+        .stop => {
+            if (run.state == .running) try out.add(.{ .kill = index });
+            try actor.end(index, .cancelled, .limit, reason, now_ms, out);
+        },
+        .hold => {
+            if (run.wait_kind == .limit and (run.state == .sleeping or run.state == .queued)) return;
+            if (run.state == .running) try out.add(.{ .kill = index });
+            run.state = .sleeping;
+            run.wait_kind = .limit;
+            run.wait_until = now_ms + actor.config.limit_recheck_ms;
+            try run.set(actor.gpa, "wait_arg", "");
+            try run.set(actor.gpa, "error", reason);
+            try out.add(.{ .persist = index });
+        },
+        .release => {
+            if (run.wait_kind != .limit) return;
+            switch (run.state) {
+                // A held start has not run yet: it takes a slot with its own task.
+                .queued => {
+                    try actor.limit_clear(index);
+                    try out.add(.{ .persist = index });
+                },
+                .sleeping => {
+                    try run.set(actor.gpa, "error", "");
+                    try actor.wake(index, .limit_released, out);
+                },
+                .running, .done, .failed, .cancelled, .died => {},
+            }
+        },
+    }
+}
+
+/// Ends the limit hold of a queued start: its reason goes, and it may take a slot.
+fn limit_clear(actor: *Actor, index: u32) error{OutOfMemory}!void {
+    const run = actor.get(index);
+    assert(run.state == .queued);
+    assert(run.wait_kind == .limit);
+    run.wait_kind = .none;
+    run.wait_until = 0;
+    try run.set(actor.gpa, "error", "");
+}
+
+fn died(actor: *Actor, index: u32, cause: EndCause, why: []const u8, now_ms: i64, out: *Effects) Error!void {
+    const run = actor.get(index);
+    if (run.restart == .transient) {
+        if (now_ms - run.window_at > actor.config.restart_window_ms) {
+            run.window_at = now_ms;
+            run.window_n = 0;
+        }
+        if (run.window_n < actor.config.restart_max) {
+            run.window_n += 1;
+            run.restarts += 1;
+            run.cause = cause;
+            actor.requeue(index);
+            try out.add(.{ .persist = index });
+            return;
+        }
+    }
+    try actor.end(index, .died, cause, why, now_ms, out);
+}
+
+/// A transient cause is retried by the host; the others end the run.
+pub fn transient(cause: EndCause) bool {
+    return switch (cause) {
+        .connection, .overload, .host_restart => true,
+        .none, .done, .login, .context_limit, .start, .tool, .crash, .cancelled, .provider, .quota, .other, .limit => false,
+    };
+}
+
+fn requeue(actor: *Actor, index: u32) void {
+    const run = actor.get(index);
+    run.state = .queued;
+    run.wait_kind = .none;
+    run.wait_until = 0;
+}
+
+/// The run goes on in a new runner; its prompt says what woke it.
+fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
+    const run = actor.get(index);
+    const text = try why.text(actor.gpa);
+    defer actor.gpa.free(text);
+    try run.set(actor.gpa, "resume_text", text);
+    run.resume_task = false;
+    actor.requeue(index);
+    try out.add(.{ .persist = index });
+}
+
+/// Ends a run: its state, cause, end time, the end notice, and what the end does to
+/// its group and its children.
+fn end(actor: *Actor, index: u32, state: State, cause: EndCause, message: []const u8, now_ms: i64, out: *Effects) Error!void {
+    assert(state.terminal());
+    const run = actor.get(index);
+    run.previous_ended_ms = run.ended_ms;
+    run.state = state;
+    run.cause = cause;
+    run.ended_ms = now_ms;
+    run.wait_kind = .none;
+    run.told = false;
+    if (message.len != 0) try run.set(actor.gpa, "error", message);
+    // What it made waits for its cleanup; the execution state stays terminal apart from it.
+    if (run.wt_path.len != 0 and run.cleanup == .none) {
+        run.cleanup = .waiting;
+        try run.set(actor.gpa, "cleanup_why", CleanupWhy.PENDING ++ "the run ended");
+    }
+    try out.add(.{ .persist = index });
+    try out.add(.{ .end_notice = index });
+    try out.add(.{ .usage = .{ .run = index, .point = .end } });
+    if (state == .done) return;
+    try actor.group_fallout(index, now_ms, out);
+    // A child of an ended run has nobody to report to.
+    var cancelled: u32 = 0;
+    while (cancelled < RUNS_MAX) : (cancelled += 1) {
+        const child = actor.first_live_child(index) orelse break;
+        if (actor.get(child).state == .running) try out.add(.{ .kill = child });
+        try actor.end(child, .cancelled, .cancelled, "parent ended", now_ms, out);
+    }
+}
+
+/// The members of the ended run's group that its strategy cancels: all live ones
+/// (one_for_all) or those started after it (rest_for_one, by created_ms, then id).
+fn group_fallout(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
+    const ended = actor.get(index).*;
+    if (ended.group.len == 0) return;
+    for (0..actor.entries.items.len) |i| {
+        if (i == index) continue;
+        const member = actor.get(@intCast(i));
+        if (!member.state.live()) continue;
+        if (!std.mem.eql(u8, member.group, ended.group) or !std.mem.eql(u8, member.parent, ended.parent)) continue;
+        const hit = switch (ended.strategy) {
+            .one_for_all => true,
+            .rest_for_one => member.created_ms > ended.created_ms or
+                (member.created_ms == ended.created_ms and std.mem.order(u8, member.id, ended.id) == .gt),
         };
+        if (!hit) continue;
+        if (member.state == .running) try out.add(.{ .kill = @intCast(i) });
+        try actor.end(@intCast(i), .cancelled, .cancelled, "group member ended", now_ms, out);
     }
+}
 
-    fn requeue(actor: *Actor, index: u32) void {
-        const run = actor.get(index);
-        run.state = .queued;
-        run.wait_kind = .none;
-        run.wait_until = 0;
+fn first_live_child(actor: *Actor, index: u32) ?u32 {
+    const id = actor.get(index).id;
+    for (actor.entries.items, 0..) |entry, i| {
+        if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) return @intCast(i);
     }
+    return null;
+}
 
-    /// The run goes on in a new runner; its prompt says what woke it.
-    fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
-        const run = actor.get(index);
-        const text = try why.text(actor.gpa);
-        defer actor.gpa.free(text);
-        try run.set(actor.gpa, "resume_text", text);
-        run.resume_task = false;
-        actor.requeue(index);
-        try out.add(.{ .persist = index });
+pub fn live_children(actor: *Actor, index: u32) u32 {
+    const id = actor.get(index).id;
+    var count: u32 = 0;
+    for (actor.entries.items) |entry| {
+        if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) count += 1;
     }
+    return count;
+}
 
-    /// Ends a run: its state, cause, end time, the end notice, and what the end does to
-    /// its group and its children.
-    fn end(actor: *Actor, index: u32, state: State, cause: EndCause, message: []const u8, now_ms: i64, out: *Effects) Error!void {
-        assert(state.terminal());
-        const run = actor.get(index);
-        run.previous_ended_ms = run.ended_ms;
-        run.state = state;
-        run.cause = cause;
-        run.ended_ms = now_ms;
-        run.wait_kind = .none;
-        run.told = false;
-        if (message.len != 0) try run.set(actor.gpa, "error", message);
-        // What it made waits for its cleanup; the execution state stays terminal apart from it.
-        if (run.wt_path.len != 0 and run.cleanup == .none) {
-            run.cleanup = .waiting;
-            try run.set(actor.gpa, "cleanup_why", CleanupWhy.PENDING ++ "the run ended");
+/// The parent hears the end: a parent that waits for this worker, or for its children
+/// when none is live, wakes.
+fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
+    const run = actor.get(index);
+    const parent = actor.find(run.parent) orelse return;
+    const waiting = actor.get(parent);
+    if (waiting.state != .sleeping) return;
+    const wakes = switch (waiting.wait_kind) {
+        .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
+        .children => actor.live_children(parent) == 0,
+        .none, .message, .reply, .timer, .paused, .limit => false,
+    };
+    if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = waiting.wait_arg } else .children_ended, out);
+}
+
+/// The session at the root of a run's tree: the text after `sup:`, or "" when unknown.
+pub fn session_of(actor: *Actor, index: u32) []const u8 {
+    var current = index;
+    var depth: u32 = 0;
+    while (depth < DEPTH_MAX) : (depth += 1) {
+        const parent = actor.get(current).parent;
+        if (std.mem.startsWith(u8, parent, SESSION_PREFIX)) return parent[SESSION_PREFIX.len..];
+        current = actor.find(parent) orelse return "";
+    }
+    return "";
+}
+
+/// The totals of every run in the tree of the session at the root of `index`; a run
+/// whose root is unknown is its own tree.
+pub fn tree_usage(actor: *Actor, index: u32) run_module.Usage {
+    const session = actor.session_of(index);
+    var total: run_module.Usage = .{};
+    for (0..actor.entries.items.len) |i| {
+        const other: u32 = @intCast(i);
+        if (other != index) {
+            if (session.len == 0 or !std.mem.eql(u8, actor.session_of(other), session)) continue;
         }
-        try out.add(.{ .persist = index });
-        try out.add(.{ .end_notice = index });
-        try out.add(.{ .usage = .{ .run = index, .point = .end } });
-        if (state == .done) return;
-        try actor.group_fallout(index, now_ms, out);
-        // A child of an ended run has nobody to report to.
-        var cancelled: u32 = 0;
-        while (cancelled < RUNS_MAX) : (cancelled += 1) {
-            const child = actor.first_live_child(index) orelse break;
-            if (actor.get(child).state == .running) try out.add(.{ .kill = child });
-            try actor.end(child, .cancelled, .cancelled, "parent ended", now_ms, out);
-        }
+        total.add(actor.get(other).usage());
     }
+    return total;
+}
 
-    /// The members of the ended run's group that its strategy cancels: all live ones
-    /// (one_for_all) or those started after it (rest_for_one, by created_ms, then id).
-    fn group_fallout(actor: *Actor, index: u32, now_ms: i64, out: *Effects) Error!void {
-        const ended = actor.get(index).*;
-        if (ended.group.len == 0) return;
-        for (0..actor.entries.items.len) |i| {
-            if (i == index) continue;
-            const member = actor.get(@intCast(i));
-            if (!member.state.live()) continue;
-            if (!std.mem.eql(u8, member.group, ended.group) or !std.mem.eql(u8, member.parent, ended.parent)) continue;
-            const hit = switch (ended.strategy) {
-                .one_for_all => true,
-                .rest_for_one => member.created_ms > ended.created_ms or
-                    (member.created_ms == ended.created_ms and std.mem.order(u8, member.id, ended.id) == .gt),
-            };
-            if (!hit) continue;
-            if (member.state == .running) try out.add(.{ .kill = @intCast(i) });
-            try actor.end(@intCast(i), .cancelled, .cancelled, "group member ended", now_ms, out);
-        }
-    }
-
-    fn first_live_child(actor: *Actor, index: u32) ?u32 {
-        const id = actor.get(index).id;
-        for (actor.entries.items, 0..) |entry, i| {
-            if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) return @intCast(i);
-        }
-        return null;
-    }
-
-    pub fn live_children(actor: *Actor, index: u32) u32 {
-        const id = actor.get(index).id;
-        var count: u32 = 0;
-        for (actor.entries.items) |entry| {
-            if (entry.run.state.live() and std.mem.eql(u8, entry.run.parent, id)) count += 1;
-        }
-        return count;
-    }
-
-    /// The parent hears the end: a parent that waits for this worker, or for its children
-    /// when none is live, wakes.
-    fn wake_parent(actor: *Actor, index: u32, out: *Effects) Error!void {
-        const run = actor.get(index);
-        const parent = actor.find(run.parent) orelse return;
-        const waiting = actor.get(parent);
-        if (waiting.state != .sleeping) return;
-        const wakes = switch (waiting.wait_kind) {
-            .worker => std.mem.eql(u8, waiting.wait_arg, run.id),
-            .children => actor.live_children(parent) == 0,
-            .none, .message, .reply, .timer, .paused, .limit => false,
-        };
-        if (wakes) try actor.wake(parent, if (waiting.wait_kind == .worker) .{ .worker_ended = waiting.wait_arg } else .children_ended, out);
-    }
-
-    /// The session at the root of a run's tree: the text after `sup:`, or "" when unknown.
-    pub fn session_of(actor: *Actor, index: u32) []const u8 {
-        var current = index;
+/// The totals of `index` and of every run under it (its children, their children, ...):
+/// the subtree of the end notice.
+pub fn subtree_usage(actor: *Actor, index: u32) run_module.Usage {
+    const id = actor.get(index).id;
+    var total: run_module.Usage = .{};
+    for (0..actor.entries.items.len) |i| {
+        var current: u32 = @intCast(i);
         var depth: u32 = 0;
         while (depth < DEPTH_MAX) : (depth += 1) {
+            if (current == index) {
+                total.add(actor.get(@intCast(i)).usage());
+                break;
+            }
             const parent = actor.get(current).parent;
-            if (std.mem.startsWith(u8, parent, SESSION_PREFIX)) return parent[SESSION_PREFIX.len..];
-            current = actor.find(parent) orelse return "";
+            if (std.mem.eql(u8, parent, id)) {
+                total.add(actor.get(@intCast(i)).usage());
+                break;
+            }
+            current = actor.find(parent) orelse break;
         }
-        return "";
     }
+    return total;
+}
 
-    /// The totals of every run in the tree of the session at the root of `index`; a run
-    /// whose root is unknown is its own tree.
-    pub fn tree_usage(actor: *Actor, index: u32) run_module.Usage {
+fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
+    for (actor.config.trees) |tree| {
+        if (std.mem.eql(u8, tree.root, session)) return tree.max;
+    }
+    return null;
+}
+
+fn running_in(actor: *Actor, session: []const u8) u32 {
+    var count: u32 = 0;
+    for (0..actor.entries.items.len) |i| {
+        if (actor.get(@intCast(i)).state != .running) continue;
+        if (std.mem.eql(u8, actor.session_of(@intCast(i)), session)) count += 1;
+    }
+    return count;
+}
+
+/// Queued runs take free slots in creation order. A run that needs a worktree is
+/// prepared first, off the request path; it holds no slot while git works.
+fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
+    var running: u32 = 0;
+    for (actor.entries.items) |entry| {
+        if (entry.run.state == .running) running += 1;
+    }
+    for (actor.entries.items, 0..) |*entry, i| {
+        const index: u32 = @intCast(i);
+        const run = &entry.run;
+        if (run.state != .queued or entry.preparing) continue;
+        if (run.wait_kind == .limit) continue;
+        if (run.worktree and run.wt_path.len == 0) {
+            entry.preparing = true;
+            try out.add(.{ .prepare = index });
+            continue;
+        }
         const session = actor.session_of(index);
-        var total: run_module.Usage = .{};
-        for (0..actor.entries.items.len) |i| {
-            const other: u32 = @intCast(i);
-            if (other != index) {
-                if (session.len == 0 or !std.mem.eql(u8, actor.session_of(other), session)) continue;
+        const held: run_module.Held = if (actor.tree_max(session)) |max|
+            (if (actor.running_in(session) >= max) .tree else .none)
+        else if (running >= actor.config.slots_max)
+            .global
+        else if (actor.running_in(session) >= actor.config.session_slots_max)
+            .session
+        else
+            .none;
+        if (held != .none) {
+            if (run.held != held) {
+                run.held = held;
+                try out.add(.{ .persist = index });
             }
-            total.add(actor.get(other).usage());
+            continue;
         }
-        return total;
+        run.held = .none;
+        run.state = .running;
+        run.started_ms = now_ms;
+        run.attempts += 1;
+        running += 1;
+        try out.add(.{ .persist = index });
+        try out.add(.{ .spawn = index });
     }
-
-    /// The totals of `index` and of every run under it (its children, their children, ...):
-    /// the subtree of the end notice.
-    pub fn subtree_usage(actor: *Actor, index: u32) run_module.Usage {
-        const id = actor.get(index).id;
-        var total: run_module.Usage = .{};
-        for (0..actor.entries.items.len) |i| {
-            var current: u32 = @intCast(i);
-            var depth: u32 = 0;
-            while (depth < DEPTH_MAX) : (depth += 1) {
-                if (current == index) {
-                    total.add(actor.get(@intCast(i)).usage());
-                    break;
-                }
-                const parent = actor.get(current).parent;
-                if (std.mem.eql(u8, parent, id)) {
-                    total.add(actor.get(@intCast(i)).usage());
-                    break;
-                }
-                current = actor.find(parent) orelse break;
-            }
-        }
-        return total;
-    }
-
-    fn tree_max(actor: *const Actor, session: []const u8) ?u32 {
-        for (actor.config.trees) |tree| {
-            if (std.mem.eql(u8, tree.root, session)) return tree.max;
-        }
-        return null;
-    }
-
-    fn running_in(actor: *Actor, session: []const u8) u32 {
-        var count: u32 = 0;
-        for (0..actor.entries.items.len) |i| {
-            if (actor.get(@intCast(i)).state != .running) continue;
-            if (std.mem.eql(u8, actor.session_of(@intCast(i)), session)) count += 1;
-        }
-        return count;
-    }
-
-    /// Queued runs take free slots in creation order. A run that needs a worktree is
-    /// prepared first, off the request path; it holds no slot while git works.
-    fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
-        var running: u32 = 0;
-        for (actor.entries.items) |entry| {
-            if (entry.run.state == .running) running += 1;
-        }
-        for (actor.entries.items, 0..) |*entry, i| {
-            const index: u32 = @intCast(i);
-            const run = &entry.run;
-            if (run.state != .queued or entry.preparing) continue;
-            if (run.wait_kind == .limit) continue;
-            if (run.worktree and run.wt_path.len == 0) {
-                entry.preparing = true;
-                try out.add(.{ .prepare = index });
-                continue;
-            }
-            const session = actor.session_of(index);
-            const held: run_module.Held = if (actor.tree_max(session)) |max|
-                (if (actor.running_in(session) >= max) .tree else .none)
-            else if (running >= actor.config.slots_max)
-                .global
-            else if (actor.running_in(session) >= actor.config.session_slots_max)
-                .session
-            else
-                .none;
-            if (held != .none) {
-                if (run.held != held) {
-                    run.held = held;
-                    try out.add(.{ .persist = index });
-                }
-                continue;
-            }
-            run.held = .none;
-            run.state = .running;
-            run.started_ms = now_ms;
-            run.attempts += 1;
-            running += 1;
-            try out.add(.{ .persist = index });
-            try out.add(.{ .spawn = index });
-        }
-    }
-};
+}
 
 const testing = std.testing;
 

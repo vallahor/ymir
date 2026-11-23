@@ -2,8 +2,20 @@
 //! fields joined with a line feed, a blank line ends a frame) and NDJSON (one frame per
 //! non-empty line). Every buffer has a limit.
 
+const Framer = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
+
+framing: Framing,
+/// Bytes not yet split into lines; `position` is the first unread byte.
+input: std.ArrayList(u8) = .empty,
+position: u32 = 0,
+/// The data of the frame being assembled (SSE) or the last frame given out.
+data: std.ArrayList(u8) = .empty,
+has_data: bool = false,
+total: u64 = 0,
+ended: bool = false,
 
 pub const Framing = enum { sse, ndjson };
 
@@ -14,104 +26,92 @@ pub const STREAM_BYTES_MAX: u64 = 256 * 1024 * 1024;
 
 pub const Error = error{ FrameTooLarge, StreamTooLarge } || std.mem.Allocator.Error;
 
-pub const Framer = struct {
-    framing: Framing,
-    /// Bytes not yet split into lines; `position` is the first unread byte.
-    input: std.ArrayList(u8) = .empty,
-    position: u32 = 0,
-    /// The data of the frame being assembled (SSE) or the last frame given out.
-    data: std.ArrayList(u8) = .empty,
-    has_data: bool = false,
-    total: u64 = 0,
-    ended: bool = false,
+pub fn init(framing: Framing) Framer {
+    return .{ .framing = framing };
+}
 
-    pub fn init(framing: Framing) Framer {
-        return .{ .framing = framing };
+pub fn deinit(framer: *Framer, gpa: std.mem.Allocator) void {
+    framer.input.deinit(gpa);
+    framer.data.deinit(gpa);
+    framer.* = undefined;
+}
+
+/// Adds bytes from the transport. Frames come out of `next`.
+pub fn push(framer: *Framer, gpa: std.mem.Allocator, bytes: []const u8) Error!void {
+    assert(!framer.ended);
+    if (bytes.len > STREAM_BYTES_MAX - framer.total) return error.StreamTooLarge;
+    framer.total += bytes.len;
+    // Drop the bytes already read before the buffer grows.
+    if (framer.position > 0) {
+        const rest = framer.input.items[framer.position..];
+        std.mem.copyForwards(u8, framer.input.items[0..rest.len], rest);
+        framer.input.shrinkRetainingCapacity(rest.len);
+        framer.position = 0;
     }
-
-    pub fn deinit(framer: *Framer, gpa: std.mem.Allocator) void {
-        framer.input.deinit(gpa);
-        framer.data.deinit(gpa);
-        framer.* = undefined;
+    if (framer.input.items.len + bytes.len > FRAME_BYTES_MAX + 2) {
+        // A line longer than a frame can never complete.
+        if (std.mem.findScalar(u8, framer.input.items, '\n') == null and
+            std.mem.findScalar(u8, bytes, '\n') == null) return error.FrameTooLarge;
     }
+    try framer.input.appendSlice(gpa, bytes);
+}
 
-    /// Adds bytes from the transport. Frames come out of `next`.
-    pub fn push(framer: *Framer, gpa: std.mem.Allocator, bytes: []const u8) Error!void {
-        assert(!framer.ended);
-        if (bytes.len > STREAM_BYTES_MAX - framer.total) return error.StreamTooLarge;
-        framer.total += bytes.len;
-        // Drop the bytes already read before the buffer grows.
-        if (framer.position > 0) {
-            const rest = framer.input.items[framer.position..];
-            std.mem.copyForwards(u8, framer.input.items[0..rest.len], rest);
-            framer.input.shrinkRetainingCapacity(rest.len);
-            framer.position = 0;
+/// Marks the end of the stream: a last line without a line feed counts, and the data of
+/// an unfinished SSE frame comes out as a frame.
+pub fn end(framer: *Framer) void {
+    framer.ended = true;
+}
+
+/// The next complete frame, valid until the next call of `next`, `push` or `deinit`.
+pub fn next(framer: *Framer, gpa: std.mem.Allocator) Error!?[]const u8 {
+    // Each pass consumes one line; the input length bounds the loop.
+    var pass: usize = 0;
+    while (pass <= framer.input.items.len + 1) : (pass += 1) {
+        const rest = framer.input.items[framer.position..];
+        const newline = std.mem.findScalar(u8, rest, '\n');
+        var line: []const u8 = undefined;
+        if (newline) |at| {
+            line = rest[0..at];
+            framer.position += @intCast(at + 1);
+        } else if (framer.ended and rest.len > 0) {
+            line = rest;
+            framer.position += @intCast(rest.len);
+        } else {
+            if (framer.ended and framer.framing == .sse and framer.has_data) {
+                framer.has_data = false;
+                return framer.data.items;
+            }
+            return null;
         }
-        if (framer.input.items.len + bytes.len > FRAME_BYTES_MAX + 2) {
-            // A line longer than a frame can never complete.
-            if (std.mem.findScalar(u8, framer.input.items, '\n') == null and
-                std.mem.findScalar(u8, bytes, '\n') == null) return error.FrameTooLarge;
-        }
-        try framer.input.appendSlice(gpa, bytes);
-    }
-
-    /// Marks the end of the stream: a last line without a line feed counts, and the data of
-    /// an unfinished SSE frame comes out as a frame.
-    pub fn end(framer: *Framer) void {
-        framer.ended = true;
-    }
-
-    /// The next complete frame, valid until the next call of `next`, `push` or `deinit`.
-    pub fn next(framer: *Framer, gpa: std.mem.Allocator) Error!?[]const u8 {
-        // Each pass consumes one line; the input length bounds the loop.
-        var pass: usize = 0;
-        while (pass <= framer.input.items.len + 1) : (pass += 1) {
-            const rest = framer.input.items[framer.position..];
-            const newline = std.mem.findScalar(u8, rest, '\n');
-            var line: []const u8 = undefined;
-            if (newline) |at| {
-                line = rest[0..at];
-                framer.position += @intCast(at + 1);
-            } else if (framer.ended and rest.len > 0) {
-                line = rest;
-                framer.position += @intCast(rest.len);
-            } else {
-                if (framer.ended and framer.framing == .sse and framer.has_data) {
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        if (line.len > FRAME_BYTES_MAX) return error.FrameTooLarge;
+        switch (framer.framing) {
+            .ndjson => {
+                if (std.mem.trim(u8, line, " \t").len == 0) continue;
+                framer.data.clearRetainingCapacity();
+                try framer.data.appendSlice(gpa, line);
+                return framer.data.items;
+            },
+            .sse => {
+                if (line.len == 0) {
+                    if (!framer.has_data) continue;
                     framer.has_data = false;
                     return framer.data.items;
                 }
-                return null;
-            }
-            if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-            if (line.len > FRAME_BYTES_MAX) return error.FrameTooLarge;
-            switch (framer.framing) {
-                .ndjson => {
-                    if (std.mem.trim(u8, line, " \t").len == 0) continue;
+                if (!std.mem.startsWith(u8, line, "data:")) continue;
+                var value = line[5..];
+                if (value.len > 0 and value[0] == ' ') value = value[1..];
+                if (!framer.has_data) {
                     framer.data.clearRetainingCapacity();
-                    try framer.data.appendSlice(gpa, line);
-                    return framer.data.items;
-                },
-                .sse => {
-                    if (line.len == 0) {
-                        if (!framer.has_data) continue;
-                        framer.has_data = false;
-                        return framer.data.items;
-                    }
-                    if (!std.mem.startsWith(u8, line, "data:")) continue;
-                    var value = line[5..];
-                    if (value.len > 0 and value[0] == ' ') value = value[1..];
-                    if (!framer.has_data) {
-                        framer.data.clearRetainingCapacity();
-                        framer.has_data = true;
-                    } else try framer.data.append(gpa, '\n');
-                    if (framer.data.items.len + value.len > FRAME_BYTES_MAX) return error.FrameTooLarge;
-                    try framer.data.appendSlice(gpa, value);
-                },
-            }
+                    framer.has_data = true;
+                } else try framer.data.append(gpa, '\n');
+                if (framer.data.items.len + value.len > FRAME_BYTES_MAX) return error.FrameTooLarge;
+                try framer.data.appendSlice(gpa, value);
+            },
         }
-        unreachable;
     }
-};
+    unreachable;
+}
 
 const testing = std.testing;
 

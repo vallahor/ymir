@@ -4,8 +4,14 @@
 //! worktree); with none up to the volume root, the launch folder itself. The `session_start`
 //! setting chooses where a new session works: `launch_folder` (the default) or `git_root`.
 
+const Folders = @This();
+
 const std = @import("std");
 const paths = @import("../platform/paths.zig");
+
+launch: []u8,
+root: []u8,
+work: []u8,
 
 pub const SessionStart = enum {
     launch_folder,
@@ -19,18 +25,12 @@ pub const SessionStart = enum {
     }
 };
 
-pub const Folders = struct {
-    launch: []u8,
-    root: []u8,
-    work: []u8,
-
-    pub fn deinit(folders: *Folders, gpa: std.mem.Allocator) void {
-        gpa.free(folders.launch);
-        gpa.free(folders.root);
-        gpa.free(folders.work);
-        folders.* = undefined;
-    }
-};
+pub fn deinit(folders: *Folders, gpa: std.mem.Allocator) void {
+    gpa.free(folders.launch);
+    gpa.free(folders.root);
+    gpa.free(folders.work);
+    folders.* = undefined;
+}
 
 /// The folders of a new session. `given` is the path from the command line (relative to
 /// `current`) or null; `current` is the process's absolute working folder.

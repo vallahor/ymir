@@ -15,7 +15,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ast_module = @import("../lua/ast.zig");
 const Parser = @import("../lua/parser.zig").Parser;
-const Kept = @import("../lua/kept.zig").Kept;
+const Kept = @import("../lua/kept.zig");
 const lua_host = @import("../lua/host.zig");
 const value = @import("../lua/value.zig");
 const eval = @import("../lua/eval.zig");
@@ -122,7 +122,7 @@ pub const LuaPlugin = struct {
         plugin.* = undefined;
     }
 
-    pub fn as_plugin(lua: *LuaPlugin) invoke_module.Plugin {
+    pub fn as_plugin(lua: *LuaPlugin) invoke_module {
         return .{ .context = lua, .invoke_fn = invoke_erased };
     }
 

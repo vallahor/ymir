@@ -46,11 +46,11 @@ pub const Answer = struct {
 pub const Target = struct {
     plugin_id: []const u8,
     limit_id: []const u8,
-    plugin: invoke.Plugin,
+    plugin: invoke,
 };
 
 /// A loaded plugin by its id.
-pub const Named = struct { id: []const u8, plugin: invoke.Plugin };
+pub const Named = struct { id: []const u8, plugin: invoke };
 
 /// The scheduler's seam: it asks the hook and acts on the answers.
 pub const Hook = struct {
@@ -129,7 +129,7 @@ pub const PluginsRoute = struct {
         return answers.items;
     }
 
-    fn active_of(plugins: *plugin_host.Host, id: []const u8) ?invoke.Plugin {
+    fn active_of(plugins: *plugin_host.Host, id: []const u8) ?invoke {
         for (plugins.active, 0..) |*package, index| {
             if (!std.mem.eql(u8, package.manifest.id, id)) continue;
             if (plugins.revoked.isSet(index)) return null;

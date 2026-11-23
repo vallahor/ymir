@@ -30,9 +30,9 @@ pub const TimerId = timers_module.TimerId;
 pub const IS_WINDOWS = builtin.os.tag == .windows;
 
 const Backend = switch (builtin.os.tag) {
-    .linux => @import("epoll.zig").Backend,
-    .windows => @import("iocp.zig").Backend,
-    else => @import("kqueue.zig").Backend,
+    .linux => @import("epoll.zig"),
+    .windows => @import("iocp.zig"),
+    else => @import("kqueue.zig"),
 };
 pub const ProcessWatch = switch (builtin.os.tag) {
     .linux => @import("epoll.zig").ProcessWatch,
@@ -75,7 +75,7 @@ pub const Loop = struct {
     io: std.Io,
     clock: Clock,
     backend: Backend,
-    timers: timers_module.Timers,
+    timers: timers_module,
     owner: std.Thread.Id,
     coalesce_ns: u64,
     stats: Stats = .{},

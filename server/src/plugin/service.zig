@@ -335,7 +335,7 @@ pub fn check_credential(value: []const u8) CredentialError!void {
 /// the operation; requests sent before it are not undone and are never sent again.
 pub fn call(
     arena: Allocator,
-    plugin: invoke.Plugin,
+    plugin: invoke,
     tool_id: []const u8,
     service: Service,
     args_json: []const u8,
@@ -566,7 +566,7 @@ const FakeService = struct {
     result: []const u8 = "{\"ok\":true}",
     response_input: []const u8 = "",
 
-    fn plugin(fake: *FakeService) invoke.Plugin {
+    fn plugin(fake: *FakeService) invoke {
         return .{ .context = fake, .invoke_fn = run };
     }
 

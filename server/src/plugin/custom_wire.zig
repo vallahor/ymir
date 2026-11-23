@@ -13,7 +13,7 @@ const codec = @import("../wire/codec.zig");
 const invoke_module = @import("invoke.zig");
 const descriptor_module = @import("descriptor.zig");
 
-const Plugin = invoke_module.Plugin;
+const Plugin = invoke_module;
 const Event = types.Event;
 
 /// The most bytes of the state a stream call returns.
@@ -195,7 +195,7 @@ pub const Stream = struct {
     operation: []u8,
     /// The names of the offered tools: a started tool must be one of them.
     offered: []const []const u8,
-    framer: sse.Framer,
+    framer: sse,
     /// The state the last call returned, as JSON text.
     state: std.ArrayList(u8) = .empty,
     stopped: bool = false,
