@@ -320,10 +320,16 @@ pub fn read(arena: Allocator, context: *const files.Context, args: Args, structu
 // outline -------------------------------------------------------------------------------------
 
 const KindSet = std.EnumSet(DefKind);
+const OUTLINE_KINDS = kinds: {
+    const tags = std.enums.values(DefKind);
+    var pairs: [tags.len + 1]struct { []const u8, DefKind } = undefined;
+    for (tags, pairs[0..tags.len]) |tag, *pair| pair.* = .{ @tagName(tag), tag };
+    pairs[tags.len] = .{ "proc", .procedure };
+    break :kinds std.StaticStringMap(DefKind).initComptime(pairs);
+};
 
 fn outline_kind(s: []const u8) ?DefKind {
-    if (std.mem.eql(u8, s, "proc")) return .procedure;
-    return std.meta.stringToEnum(DefKind, s);
+    return OUTLINE_KINDS.get(s);
 }
 
 fn outline_kinds(args: Args) ?KindSet {

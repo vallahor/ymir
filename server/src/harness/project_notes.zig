@@ -5,6 +5,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const notes = @import("../agent/notes.zig");
+const catalog = @import("catalog.zig");
 
 pub const FILE = ".ymir/notes.json";
 const BYTES_MAX = 1024 * 1024;
@@ -77,12 +78,33 @@ fn field(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 /// command. One "hint: " line each, "\n"-joined; "" for none. A match hint needs a failed call;
 /// a command hint a bash command that holds it. A hint the text holds already (a nested call's
 /// hint in a script's output) is not repeated.
-pub fn hints_for(arena: Allocator, hints: []const Hint, tool: []const u8, text: []const u8, failed: bool, command: []const u8) Allocator.Error![]const u8 {
+pub fn hints_for(
+    arena: Allocator,
+    hints: []const Hint,
+    tool: []const u8,
+    text: []const u8,
+    failed: bool,
+    command: []const u8,
+) Allocator.Error![]const u8 {
+    const bash_command = if (catalog.kind_of(tool) == .bash) command else null;
+    return match_hints(arena, hints, tool, text, failed, bash_command);
+}
+
+fn match_hints(
+    arena: Allocator,
+    hints: []const Hint,
+    tool: []const u8,
+    text: []const u8,
+    failed: bool,
+    bash_command: ?[]const u8,
+) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (hints) |h| {
         if (h.tool.len > 0 and !std.mem.eql(u8, h.tool, tool)) continue;
-        if (h.command.len > 0 and (!std.mem.eql(u8, tool, "bash") or std.mem.find(u8, command, h.command) == null)) continue;
-        if (h.command.len == 0 and !failed) continue;
+        if (h.command.len > 0) {
+            const command = bash_command orelse continue;
+            if (std.mem.find(u8, command, h.command) == null) continue;
+        } else if (!failed) continue;
         if (std.mem.find(u8, text, h.match) == null or std.mem.find(u8, text, h.hint) != null) continue;
         if (out.items.len > 0) try out.append(arena, '\n');
         try out.print(arena, "hint: {s}", .{h.hint});
@@ -93,9 +115,13 @@ pub fn hints_for(arena: Allocator, hints: []const Hint, tool: []const u8, text: 
 /// The project's hint lines for call `name` (`args_json`) and its result: none for a call that
 /// worked, unless it is a bash call (its command may match).
 pub fn hint(arena: Allocator, io: std.Io, root: []const u8, name: []const u8, args_json: []const u8, text: []const u8, failed: bool) Allocator.Error![]const u8 {
-    const command = if (std.mem.eql(u8, name, "bash")) try command_of(arena, args_json) else "";
+    const bash_command: ?[]const u8 = if (catalog.kind_of(name) == .bash)
+        try command_of(arena, args_json)
+    else
+        null;
+    const command: []const u8 = bash_command orelse "";
     if (!failed and command.len == 0) return "";
-    return hints_for(arena, try load(arena, io, root), name, text, failed, command);
+    return match_hints(arena, try load(arena, io, root), name, text, failed, bash_command);
 }
 
 /// The project slot of the agent's notes after a batch: the hint lines of `<root>/.ymir/notes.json`
