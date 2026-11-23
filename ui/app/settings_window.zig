@@ -40,7 +40,7 @@ const Sizes = struct {
 
 pub const Window = struct {
     shown: bool = false,
-    page: Page = .models,
+    page: Page = .general,
     anchor: ?u32 = null,
     reveal: bool = false,
     revision: ?u32 = null,
@@ -282,7 +282,7 @@ pub const Window = struct {
         for (catalog.items[0..catalog.count], 0..) |item, at| {
             if (item != .page) continue;
             const page = item.page;
-            if (!sizes.narrow and previous != page.group()) {
+            if (!sizes.narrow and previous != page.group() and page.group() != .preferences) {
                 lines.appendAssumeCapacity(.{ .group = page.group() });
             }
             previous = page.group();
@@ -304,7 +304,7 @@ pub const Window = struct {
                     .align_y = .center,
                     .padding_x = .sm,
                 });
-                _ = try ymui.label(ctx, @src(), @tagName(line.group), .{
+                if (line.group.heading()) |heading| _ = try ymui.label(ctx, @src(), heading, .{
                     .role = .small,
                     .color = .muted,
                 });
