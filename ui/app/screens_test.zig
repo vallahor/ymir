@@ -1510,7 +1510,7 @@ fn expect_diff_ink(
     return error.MissingDiffInk;
 }
 
-test "app Diff pixels: open rows use the panel, line fills, gutters and ink" {
+test "app Diff pixels: each change has one tint across its gutter and code" {
     var app: App = undefined;
     try frame_app(&app);
     defer app.deinit();
@@ -2024,10 +2024,10 @@ test "app toasts: each card casts one shadow and only failures use a danger outl
             try testing.expectEqual(36, next.box.height);
             const shadow = item.kind.custom.popup_shadow;
             try testing.expectEqual(ymui.layer.Layer.toast.z(), item.z);
-            try testing.expectEqual(ymui.command.Rgba{ .a = 110 }, shadow.color);
+            try testing.expectEqual(ymui.command.Rgba{ .a = 64 }, shadow.color);
             try testing.expectEqual(8, shadow.radius);
-            try testing.expectEqual(12, shadow.blur);
-            try testing.expectEqual(6, shadow.offset_y);
+            try testing.expectEqual(4, shadow.blur);
+            try testing.expectEqual(2, shadow.offset_y);
             shadows += 1;
         }
         if (item.kind != .border) continue;
