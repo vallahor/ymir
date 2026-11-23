@@ -133,6 +133,32 @@ test "ymui wave7 calendar: seven columns and six weeks in cells and pixels" {
     }
 }
 
+test "ymui wave8 calendar: the chosen week start moves cells and keyboard boundaries" {
+    for ([_]Metrics{ .cells(40, 16), .pixels(.{ .width = 300, .height = 320 }, 1) }) |frame| {
+        var probe: Probe = try .init(frame);
+        defer probe.deinit();
+        probe.date = .{ .year = 2024, .month = 2, .day = 29 };
+        probe.options.first_weekday = .sunday;
+        try probe.settle();
+        const grid = try probe.box("cal");
+        const sunday = try probe.box("cal.4");
+        const saturday = try probe.box("cal.3");
+        try expect_equal(grid.x, sunday.x);
+        try expect_equal(grid.x + grid.width, saturday.x + saturday.width);
+        const record = probe.testing.recorded();
+        try expect(std.mem.find(u8, record, "\"Su\"").? < std.mem.find(u8, record, "\"Mo\"").?);
+        try probe.key(.tab);
+        try probe.key(.home);
+        try probe.key(.enter);
+        try expect_equal(Date{ .year = 2024, .month = 2, .day = 25 }, probe.date.?);
+        try probe.key(.end);
+        try probe.key(.enter);
+        try expect_equal(Date{ .year = 2024, .month = 3, .day = 2 }, probe.date.?);
+        try probe.click("cal.3");
+        try expect_equal(Date{ .year = 2024, .month = 3, .day = 3 }, probe.date.?);
+    }
+}
+
 test "ymui wave8 calendar: a bounded multi-month viewport follows keyboard and pointer" {
     const frames = [_]Metrics{ .cells(60, 20), .pixels(.{ .width = 460, .height = 350 }, 1) };
     for (frames) |frame| {
