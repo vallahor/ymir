@@ -14,6 +14,7 @@ fn valid_id(bytes: []const u8) bool {
 pub fn restore(app: *App, state: *const State, project_root: []const u8) Allocator.Error!void {
     std.debug.assert(app.current() == null and app.views.items.len == 0);
     app.contrast = state.settings.contrast;
+    app.shadows = state.settings.shadows;
     app.panels.sidebar_w = state.layout.sidebar_w;
     app.panels.right_w = state.layout.right_w;
     app.panels.hidden.set(.left, state.layout.sidebar_hidden);
@@ -65,6 +66,7 @@ pub fn capture(
 ) Allocator.Error!void {
     var next = state.*;
     if (app.chat_rich_blocks_changed) next.settings.chat_rich_blocks = app.view.chat_rich_blocks;
+    next.settings.shadows = app.shadows;
     next.layout.sidebar_w = app.panels.sidebar_w;
     next.layout.right_w = app.panels.right_w;
     next.layout.sidebar_hidden = app.panels.hidden.get(.left);
@@ -193,6 +195,24 @@ test "GUI state: save a rich block choice but not a startup override" {
     try capture(arena, &state, &app, "/project", 0);
     const reopened = try saved.decode(arena, try saved.encode(arena, &state));
     try std.testing.expect(!reopened.settings.chat_rich_blocks);
+}
+
+test "app GUI state: restore a saved Shadows choice" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var state: State = .{};
+    try std.testing.expect(state.settings.shadows);
+    app.shadows = false;
+    try capture(arena, &state, &app, "/project", 0);
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    var next: App = .init(gpa);
+    defer next.deinit();
+    try restore(&next, &reopened, "/project");
+    try std.testing.expect(!next.shadows);
 }
 
 test "GUI state: MRU, pinned worker order and drafts survive switches and reopen" {

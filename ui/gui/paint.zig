@@ -167,10 +167,11 @@ pub fn measure_label(
     return .{
         .width = run.pen / scale.density,
         // Reserve the complete font box: rounding down can cut its last device row.
-        .height = if (kind.style == .stat)
-            ymui.metrics.TypeStyle.stat.points().?.line * scale.ui
-        else
-            @ceil(sized.line) / scale.density + leading * scale.ui,
+        .height = switch (kind.style) {
+            .stat => ymui.metrics.TypeStyle.stat.points().?.line * scale.ui,
+            .editor => @ceil(sized.line) / scale.density,
+            else => @ceil(sized.line) / scale.density + leading * scale.ui,
+        },
     };
 }
 

@@ -98,6 +98,11 @@ pub const Preset = struct {
     tone: Tone,
     reach: Reach = .all,
     source: command.ColorSource = .rgb,
+    panel_fill: ColorToken = .surface,
+    title_fill: ColorToken = .code,
+    diff_add_gutter: ?Rgba = null,
+    diff_remove_gutter: ?Rgba = null,
+    diff_selection_gutter: ?Rgba = null,
     colors: Colors,
     code: Code,
 };
@@ -174,7 +179,16 @@ pub fn preset(id: ThemeId) *const Preset {
 /// The theme of a preset, with the default styles.
 pub fn theme(id: ThemeId) Theme {
     const chosen = preset(id);
-    return .{ .colors = chosen.colors, .code = chosen.code, .source = chosen.source };
+    return .{
+        .colors = chosen.colors,
+        .code = chosen.code,
+        .source = chosen.source,
+        .panel_fill = chosen.panel_fill,
+        .title_fill = chosen.title_fill,
+        .diff_add_gutter = chosen.diff_add_gutter,
+        .diff_remove_gutter = chosen.diff_remove_gutter,
+        .diff_selection_gutter = chosen.diff_selection_gutter,
+    };
 }
 
 /// Derive each adjustment from the chosen palette. Terminal colors are SGR indices, not RGB.
@@ -264,6 +278,8 @@ const BaseColors = struct {
     faint: Rgba,
     scrim: Rgba,
     input: ?Rgba = null,
+    bubble: ?Rgba = null,
+    code: ?Rgba = null,
     border_focus: ?Rgba = null,
     faint_text: ?Rgba = null,
 };
@@ -282,8 +298,8 @@ fn semantic_colors(base: BaseColors) Colors {
                 ANSI_16[7]
             else
                 mix(base.border, base.text, 15),
-            .bubble => if (terminal) base.surface else mix(base.surface, base.text, 6),
-            .code => if (terminal) base.surface else mix(base.surface, base.text, 4),
+            .bubble => base.bubble orelse if (terminal) base.surface else mix(base.surface, base.text, 6),
+            .code => base.code orelse if (terminal) base.surface else mix(base.surface, base.text, 4),
             .tab_hover => if (terminal) base.hover else mix(base.surface, base.text, 3),
             .off => if (terminal) base.faint else mix(base.surface, base.text, 56),
             .splitter => if (terminal) base.border else mix(base.surface, base.text, 28),
@@ -358,12 +374,19 @@ const TERMINAL: Preset = .{
 const TARGINO: Preset = .{
     .name = "Targino",
     .tone = .dark,
+    .diff_add_gutter = hex("#213f1c"),
+    .diff_remove_gutter = hex("#502533"),
+    .diff_selection_gutter = hex("#3c2e3c"),
     .colors = semantic_colors(.{
         .none = Rgba{},
-        .background = hex("#121112"), // zed background, panel.background, editor.background
+        .background = hex("#121112"), // zed background and panel.background
+        .input = hex("#121112"), // zed editor.background
+        .code = hex("#121112"),
+        .bubble = hex("#121112"),
         .surface = hex("#191319"), // zed elevated_surface.background
         .raised = hex("#3f303f"), // zed tab.active_background
         .border = hex("#382536"), // zed border
+        .border_focus = hex("#715569"), // zed panel.focused_border
         .text = hex("#a98d92"), // zed text
         .muted = hex("#7e706c"), // zed text.muted
         .accent = hex("#995464"), // zed text.accent

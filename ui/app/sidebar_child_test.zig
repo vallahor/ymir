@@ -136,14 +136,11 @@ test "sidebar children: switch owners by run id and show resumed state from the 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const base = T.environ.getPosix("YMIR_SCRATCH") orelse ".";
-    var random: [4]u8 = undefined;
-    io.random(&random);
-    const nonce = std.mem.readInt(u32, &random, .little);
-    const path = try arena.print("{s}/sidebar-{x}", .{ base, nonce });
+    const root = try client.fixture.safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("socket root: {t}", .{err});
+    const path = try arena.print("{s}/sidebar", .{root});
     const addr: std.Io.net.UnixAddress = try .init(path);
     var server = try addr.listen(io, .{});
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch |err| std.log.warn("socket: {t}", .{err});
     defer server.deinit(io);
     var c: client.Client = try .init(gpa, io, .{ .name = "sidebar", .timeout_ms = 1000 });
     defer c.deinit();
