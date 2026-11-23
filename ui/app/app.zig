@@ -1258,10 +1258,15 @@ pub const App = struct {
             });
         }
         const session = app.current() orelse "";
-        if (try app.pending.draw(ctx, @src(), session, .remote, steers, steer_lines)) |action|
-            app.ask(.{ .queue_action = action });
+        const pending = &app.pending;
+        const steer = try pending.draw(ctx, @src(), session, .remote, steers, steer_lines, .none);
+        if (steer) |action| app.ask(.{ .queue_action = action });
         if (local) |q| {
-            if (try q.draw(ctx, @src(), session, .local, rows, queue_lines)) |action|
+            const editing: queue_file.Key = switch (app.composer.editing) {
+                .none => .none,
+                .queue, .steer => |key| key,
+            };
+            if (try q.draw(ctx, @src(), session, .local, rows, queue_lines, editing)) |action|
                 app.ask(.{ .queue_action = action });
             if (recover_lines != 0) {
                 if (q.hold.kind != .none) {

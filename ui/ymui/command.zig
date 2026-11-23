@@ -209,6 +209,8 @@ pub const Icon = enum(u8) {
     info,
     rotate_ccw,
     triangle_alert,
+    pencil,
+    corner_down_right,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -278,6 +280,8 @@ pub const Icon = enum(u8) {
             .info => "ℹ",
             .rotate_ccw => "↺",
             .triangle_alert => "▲",
+            .pencil => "✏",
+            .corner_down_right => "↳",
             .none => "",
             .close => "×",
             .menu => "≡",

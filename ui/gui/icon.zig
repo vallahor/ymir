@@ -70,5 +70,7 @@ pub fn codepoint(icon: Icon) u21 {
         .info => 0xe0f9,
         .rotate_ccw => 0xe148,
         .triangle_alert => 0xe193,
+        .pencil => 0xe1f9,
+        .corner_down_right => 0xe0a2,
     };
 }

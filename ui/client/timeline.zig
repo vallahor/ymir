@@ -189,6 +189,8 @@ pub const Row = struct {
     /// A tool's arguments as JSON, an agent's error, or a request's options one per line.
     extra: Span = .{},
     detail: Detail = .text,
+    /// A user message that came into its running turn, after another row of the turn.
+    steer: bool = false,
     /// The code spans of the body, the block and the patch.
     code: Code = .initFill(.{}),
     /// The timeline's revision at the last change of the row: a view keys its cache by it.
@@ -243,6 +245,7 @@ pub const RowView = struct {
     /// A tool row's patch (`Tool.patch`); empty for other rows.
     patch: []const u8,
     detail: Detail,
+    steer: bool = false,
     /// The code spans of `body`, `block` and `patch`.
     body_code: []const CodeSpan,
     block_code: []const CodeSpan,
@@ -388,10 +391,18 @@ pub const Timeline = struct {
             .block = if (data.detail == .tool) timeline.text(data.detail.tool.block) else "",
             .patch = if (data.detail == .tool) timeline.text(data.detail.tool.patch) else "",
             .detail = data.detail,
+            .steer = data.steer,
             .body_code = timeline.code_of(data.code.get(.body)),
             .block_code = timeline.code_of(data.code.get(.block)),
             .patch_code = timeline.code_of(data.code.get(.patch)),
         };
+    }
+
+    /// Whether the row before `index` is of turn `turn`: the turn ran before the row came.
+    fn in_turn(timeline: *const Timeline, index: u32, turn: Span) bool {
+        if (index == 0 or turn.len == 0) return false;
+        const before = timeline.rows.items(.turn)[index - 1];
+        return std.mem.eql(u8, timeline.text(before), timeline.text(turn));
     }
 
     /// The row of an item id or a request id. The search runs from the newest row: events
@@ -499,7 +510,13 @@ pub const Timeline = struct {
         // The code spans of each text; null: none.
         var found: Found = .initFill(null);
         switch (item.kind) {
-            .user_message, .reasoning => {
+            .user_message => {
+                const fields = try decode(wire.UserMessageData, scratch, item.data);
+                try timeline.set(&data.body, fields.text);
+                data.detail = .text;
+                data.steer = !fields.@"x-ymir/notice" and timeline.in_turn(index, data.turn);
+            },
+            .reasoning => {
                 const fields = try decode(wire.TextData, scratch, item.data);
                 try timeline.set(&data.body, fields.text);
                 data.detail = .text;
