@@ -27,8 +27,9 @@ pub const Kind = enum {
     trust,
     mcp,
     plugins,
-    /// `<state>/server.db`: the server's own global data (kv, ask_log, model_price).
-    server,
+    /// `<state>/ymir.db`: global values by key, the sessions' prompt queues, the answer log and
+    /// the model prices.
+    ymir,
 };
 
 pub const Schema = struct {
@@ -50,7 +51,7 @@ pub fn of(kind: Kind) Schema {
         .trust => .{ .objects = &trust, .version = 0, .versioned = false },
         .mcp => .{ .objects = &mcp, .version = 0, .versioned = false },
         .plugins => .{ .objects = &plugins, .version = 0, .versioned = false },
-        .server => .{ .objects = &server, .version = 1, .versioned = true },
+        .ymir => .{ .objects = &ymir, .version = 4, .versioned = true },
     };
 }
 
@@ -142,6 +143,13 @@ const project = [_]Object{
     \\CREATE TRIGGER plan_delete AFTER DELETE ON plan BEGIN
     \\ DELETE FROM step WHERE plan=OLD.id; DELETE FROM plan_link WHERE plan=OLD.id;
     \\ DELETE FROM criterion WHERE plan=OLD.id; DELETE FROM entry WHERE plan=OLD.id; END
+    },
+    .{ .name = "decision", .sql =
+    \\CREATE TABLE decision (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,
+    \\ question TEXT NOT NULL, answer TEXT NOT NULL)
+    },
+    .{ .name = "decision_key", .sql =
+    \\CREATE INDEX decision_key ON decision (key)
     },
     .{ .name = "summary", .sql =
     \\CREATE TABLE summary (session TEXT PRIMARY KEY, at INTEGER NOT NULL, through_seq INTEGER NOT NULL, text TEXT NOT NULL)
@@ -278,9 +286,21 @@ const session = [_]Object{
 
 const run_session = [_]Object{ in_place.agent_message, setting_table, policy_event_table };
 
-// The text of these tables keeps the tab indent of the same tables in the client's ymir.db.
-const server = [_]Object{
+// The statements keep their tab indents: the text is what SQLite keeps for them.
+const ymir = [_]Object{
     .{ .name = "kv", .sql = "CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB NOT NULL, at INTEGER NOT NULL)" },
+    .{
+        .name = "queue",
+        .sql = "CREATE TABLE queue (session TEXT NOT NULL, " ++
+            "pos INTEGER NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL,\n" ++
+            "\tPRIMARY KEY (session, pos))",
+    },
+    .{
+        .name = "queue_image",
+        .sql = "CREATE TABLE queue_image (session TEXT NOT NULL, " ++
+            "pos INTEGER NOT NULL, k INTEGER NOT NULL, name TEXT NOT NULL,\n" ++
+            "\tdata BLOB NOT NULL, PRIMARY KEY (session, pos, k))",
+    },
     .{ .name = "ask_log", .sql = "CREATE TABLE ask_log (at INTEGER NOT NULL, cwd TEXT NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,\n" ++
         "\tquestion TEXT NOT NULL, answer TEXT NOT NULL)" },
     .{ .name = "ask_log_key", .sql = "CREATE INDEX ask_log_key ON ask_log (cwd, key)" },

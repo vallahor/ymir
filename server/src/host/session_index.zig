@@ -23,6 +23,7 @@ const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
 const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
+const ids = @import("../wire/ids.zig");
 const Backend = @import("../runner/claude.zig").Backend;
 const Executor = @import("../workers/prep.zig").Executor;
 
@@ -39,7 +40,7 @@ pub const LIMIT_MAX: u32 = 200;
 /// The longest cursor: 20 digits, the colon and an id.
 pub const CURSOR_BYTES_MAX: u32 = 20 + 1 + ID_BYTES_MAX;
 /// The longest session id a cursor holds and a list returns: the host's longest id.
-pub const ID_BYTES_MAX: u32 = 128;
+pub const ID_BYTES_MAX = ids.SESSION_ID_BYTES_MAX;
 
 /// A new row. `parent` empty: no parent. `backend` null: the parent's, else `ymir`. `title`
 /// null: the parent's, else empty.
@@ -68,6 +69,66 @@ pub fn add(db: Db, row: New) Error!void {
     try statement.bind_int(5, row.at_ms);
     if (row.title) |title| try statement.bind_text(6, title) else try statement.bind_null(6);
     _ = try statement.step();
+}
+
+const SideLastError = paths.Error || std.Io.Dir.OpenError ||
+    std.Io.Dir.Iterator.Error || error{TooManySessions};
+
+/// Read the session files, not the list index: a fork can exist without an index row.
+pub fn side_last(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    buffer: *[ID_BYTES_MAX]u8,
+    parent: []const u8,
+    side: Side,
+) SideLastError!?[]const u8 {
+    assert(parent.len > 0);
+    const state = try paths.project_file(gpa, .native, root, .state);
+    defer gpa.free(state);
+    const folder_path = try paths.join(gpa, .native, &.{ state, "sessions" });
+    defer gpa.free(folder_path);
+    var folder = std.Io.Dir.cwd().openDir(
+        io,
+        folder_path,
+        .{ .iterate = true },
+    ) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => |other| return other,
+    };
+    defer folder.close(io);
+    var iterator = folder.iterate();
+    var best: ?[]const u8 = null;
+    var newest: i64 = 0;
+    for (0..BACKFILL_MAX + 1) |i| {
+        const entry = try iterator.next(io) orelse return best;
+        if (i == BACKFILL_MAX) return error.TooManySessions;
+        if (entry.kind != .directory or !ids.valid_session_id(entry.name)) continue;
+        if (!std.mem.startsWith(u8, entry.name, side.prefix())) continue;
+        const path = try session_module.db_path(gpa, root, entry.name);
+        defer gpa.free(path);
+        const at = (side_created(path, entry.name, parent) catch continue) orelse continue;
+        if (best) |id| {
+            if (at < newest) continue;
+            // Equal timestamps: the greater id wins regardless of directory order.
+            if (at == newest and !std.mem.lessThan(u8, id, entry.name)) continue;
+        }
+        newest = at;
+        @memcpy(buffer[0..entry.name.len], entry.name);
+        best = buffer[0..entry.name.len];
+    }
+    unreachable;
+}
+
+fn side_created(path: [:0]const u8, id: []const u8, parent: []const u8) store.OpenError!?i64 {
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, path, .read_only, &refusal);
+    defer db.close();
+    var meta = try db.prepare("SELECT created FROM meta WHERE k = 0 AND id = ?1 AND parent = ?2");
+    defer meta.finalize();
+    try meta.bind_text(1, id);
+    try meta.bind_text(2, parent);
+    return if (try meta.step()) meta.column_int(0) else null;
 }
 
 /// Moves `last_seq` and, with `at_ms`, `last_active` forward; an older value changes nothing.
@@ -346,6 +407,7 @@ const runners = @import("runners.zig");
 const protocol = @import("../wire/protocol.zig");
 const codec = @import("../wire/codec.zig");
 const session_module = @import("../session/session.zig");
+const Side = @import("work.zig").Side;
 
 comptime {
     assert(ID_BYTES_MAX == host.SESSION_ID_MAX);
@@ -533,6 +595,12 @@ fn open_test_db(tmp: *testing.TmpDir, buffer: *[std.fs.max_path_bytes]u8) !Db {
     const path = try std.mem.printSentinel(buffer[length..], "{s}/project.db", .{buffer[0..length]}, 0);
     var refusal: store.Refusal = undefined;
     return store.open(.project, path, .read_write, &refusal);
+}
+
+test "session index: the side of an id" {
+    try testing.expectEqual(Side.btw, Side.of_id("b_side"));
+    try testing.expectEqual(Side.oracle, Side.of_id("o_or"));
+    try testing.expectEqual(Side.fork, Side.of_id("s_parent"));
 }
 
 test "session index: rows newest first in pages; side and run rows are not listed" {

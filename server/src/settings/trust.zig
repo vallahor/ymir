@@ -300,6 +300,33 @@ test "workspace trust: a new tree is untrusted until trust; trust is per working
     try testing.expectEqualStrings("user", statement.column_text(2));
 }
 
+test "workspace trust: a saved host grants no trust for another root" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture = try Fixture.init(arena);
+    defer fixture.tmp.cleanup();
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const repo = try fixture.path(arena, "repo");
+    const other = try fixture.path(arena, "other");
+    // Both roots are trusted. Only repo had the host in its settings at consent time.
+    _ = try trust(arena, testing.io, store_path, other, 1);
+    try fixture.tmp.dir.createDirPath(testing.io, "repo/.ymir");
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"a.example\"]}",
+    });
+    _ = try trust(arena, testing.io, store_path, repo, 2);
+    const accepted = try check(arena, testing.io, store_path, repo, "");
+    try testing.expect(accepted.trusted);
+    try testing.expectEqual(1, accepted.hosts.?.len);
+    try testing.expectEqualStrings("a.example", accepted.hosts.?[0]);
+    const separate = try check(arena, testing.io, store_path, other, "");
+    try testing.expect(separate.trusted);
+    try testing.expectEqual(0, separate.hosts.?.len);
+}
+
 test "workspace trust: a linked worktree is its own root" {
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -258,6 +258,7 @@ fn secret_head(text: []const u8, at: usize) usize {
 
 const testing = std.testing;
 const schema = @import("../store/schema.zig");
+const store = @import("../store/store.zig");
 
 fn open_memory() !sqlite.Db {
     var db = try sqlite.Db.open(":memory:", .read_write_create);
@@ -305,6 +306,49 @@ test "policy_audit_chain_action: sandbox rows and key prefixes" {
     try testing.expect(try statement.step());
     try testing.expectEqualStrings("exec env OPENAI=sk-*** make", statement.column_text(0));
     try testing.expectEqualStrings("sandbox_deny", statement.column_text(1));
+}
+
+test "policy log: a new session file has the table; reads are newest first with a limit; allow rows are refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(
+        &buffer,
+        ".zig-cache/tmp/{s}/session.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.session, path, .read_write, &refusal);
+    defer db.close();
+    try testing.expectEqual(schema.of(.session).version, try db.user_version());
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(0, (try read_log(arena, db, READ_LIMIT_DEFAULT)).len);
+
+    for ([_][]const u8{ "c1", "c2", "c3" }) |id| {
+        _ = try write(db, .{
+            .at_ms = 1,
+            .call_id = id,
+            .tool = "bash",
+            .action = "exec x",
+            .decision = .deny,
+        });
+    }
+    // `Decision` has no allow; the table refuses one written by hand too.
+    try testing.expectError(error.Constraint, db.exec("INSERT INTO policy_event " ++
+        "(at, call_id, tool, action, decision) " ++
+        "VALUES (1, 'c4', 'bash', 'exec x', 'allow')"));
+    const newest = try read_log(arena, db, 2);
+    try testing.expectEqual(2, newest.len);
+    try testing.expectEqualStrings("c3", newest[0].call_id);
+    try testing.expectEqualStrings("c2", newest[1].call_id);
+    try testing.expectEqual(0, (try read_log(arena, db, 0)).len);
+    try db.exec("UPDATE policy_event SET at=2 WHERE call_id='c1'");
+    try testing.expectEqualStrings("c1", (try read_log(arena, db, 1))[0].call_id);
+    // A read that names no limit gets the default.
+    try testing.expectEqual(3, (try read_log(arena, db, READ_LIMIT_DEFAULT)).len);
 }
 
 test "redact keeps plain text" {

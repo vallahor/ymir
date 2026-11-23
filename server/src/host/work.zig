@@ -63,11 +63,36 @@ pub const SnapshotJob = struct {
     live_bytes: usize = 0,
 };
 
-pub const Side = enum { fork, btw, oracle };
+/// The kind of session a fork makes. The id's prefix says it, so a session list hides /btw and
+/// oracle sessions without opening them.
+pub const Side = enum {
+    /// A fork the user sees in the session list.
+    fork,
+    /// A /btw side chat beside its parent.
+    btw,
+    /// An oracle that answers its parent's workers.
+    oracle,
+
+    pub fn prefix(side: Side) []const u8 {
+        return switch (side) {
+            .fork => "s_",
+            .btw => "b_",
+            .oracle => "o_",
+        };
+    }
+
+    /// The side of a session id: a fork for an id with no side prefix.
+    pub fn of_id(id: []const u8) Side {
+        if (std.mem.startsWith(u8, id, Side.btw.prefix())) return .btw;
+        if (std.mem.startsWith(u8, id, Side.oracle.prefix())) return .oracle;
+        return .fork;
+    }
+};
 
 /// Why a fork was not written: a refusal before any file, or a failed step.
 pub const ForkError = store.OpenError || oracle_seed.WriteError || std.Io.Writer.Error ||
-    std.Io.Dir.CreateDirPathError || error{ NoSource, TargetExists, FolderExists };
+    std.Io.Dir.CreateDirPathError || std.Io.Dir.CreateDirError ||
+    error{ NoSource, TargetExists, FolderExists, BadPathName };
 
 /// The end of a fork job on the pool.
 pub const ForkOutcome = union(enum) { written, failed: ForkError };
@@ -489,12 +514,7 @@ fn fork_submit(h: *Host, ref: Ref, id: []const u8, order: ForkOrder) void {
         return;
     };
     var session_buffer: [18]u8 = undefined;
-    const prefix: []const u8 = switch (side) {
-        .fork => "s_",
-        .btw => "b_",
-        .oracle => "o_",
-    };
-    const session = host.new_session_id(h, &session_buffer, prefix);
+    const session = host.new_session_id(h, &session_buffer, side.prefix());
     const root = h.projects.items[index].root;
     const from = session_module.db_path(h.gpa, h.projects.items[order.from_index].root, parent) catch return;
     defer h.gpa.free(from);
@@ -586,7 +606,6 @@ fn fork_run(context: *anyopaque) void {
     const job: *ForkJob = @ptrCast(@alignCast(context));
     fork_write(job) catch |err| {
         job.outcome = .{ .failed = err };
-        drop_dir(job.io, job.dir);
         return;
     };
     job.outcome = .written;
@@ -607,9 +626,13 @@ fn fork_write(job: *ForkJob) ForkError!void {
     // Any access failure means no readable parent: the fork is refused.
     cwd.access(job.io, job.from, .{}) catch return error.NoSource;
     if (cwd.access(job.io, job.to, .{})) |_| return error.TargetExists else |_| {}
-    // Made here, so a failure may remove it whole.
-    if (cwd.access(job.io, job.dir, .{})) |_| return error.FolderExists else |_| {}
-    try cwd.createDirPath(job.io, job.dir);
+    // The projects may differ. Create their shared ancestors, but claim the leaf exclusively.
+    try cwd.createDirPath(job.io, std.fs.path.dirname(job.dir) orelse return error.BadPathName);
+    cwd.createDir(job.io, job.dir, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.FolderExists,
+        else => |other| return other,
+    };
+    errdefer drop_dir(job.io, job.dir);
     if (job.side != .oracle) {
         var source = try sqlite.Db.open(job.from, .read_only);
         defer source.close();
@@ -700,4 +723,145 @@ fn any_running(h: *Host) bool {
     for (&h.jobs) |*job| if (job.state == .running) return true;
     for (&h.forks) |*job| if (job.state == .running) return true;
     return host.workers.any_preparing(h);
+}
+
+const testing = std.testing;
+
+/// The count of the first column of `sql`'s first row.
+fn test_count(db: store.Db, sql: []const u8) !i64 {
+    var statement = try db.prepare(sql);
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    return statement.column_int(0);
+}
+
+test "fork worker: a fork copies the parent's history under its own meta without its queue or inbox; it never writes over a session; a missing parent makes nothing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const parent_path = try session_module.db_path(gpa, root, "s_parent");
+    defer gpa.free(parent_path);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(parent_path).?);
+    var refusal: store.Refusal = .{};
+    {
+        var db = try store.open(.session, parent_path, .read_write, &refusal);
+        defer db.close();
+        try db.exec("INSERT INTO meta (k, id, created, title) " ++
+            "VALUES (0, 's_parent', 1, 'the title');" ++
+            "INSERT INTO event (type, at, data) VALUES ('turn.started', 1, '{}'), " ++
+            "('turn.completed', 2, '{}');" ++
+            "INSERT INTO item (id, seq, kind, data) VALUES ('i1', 1, 'user_message', '{}');" ++
+            "INSERT INTO queue (pos, text, at) VALUES (0, 'queued', 1);" ++
+            "INSERT INTO inbox (at, sender, text) VALUES (1, 'x', 'mail');");
+    }
+
+    const side_path = try session_module.db_path(gpa, root, "b_side");
+    defer gpa.free(side_path);
+    var job: ForkJob = .{
+        .io = io,
+        .side = .btw,
+        .parent = "s_parent",
+        .session = "b_side",
+        .dir = std.fs.path.dirname(side_path).?,
+        .from = parent_path,
+        .to = side_path,
+        .now_ms = 5,
+    };
+    fork_run(&job);
+    try testing.expect(job.outcome.? == .written);
+    const cwd = std.Io.Dir.cwd();
+    const before = try cwd.readFileAlloc(io, side_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(before);
+    fork_run(&job);
+    try testing.expectEqual(error.TargetExists, job.outcome.?.failed);
+    const after = try cwd.readFileAlloc(io, side_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    {
+        var db = try store.open(.session, side_path, .read_only, &refusal);
+        defer db.close();
+        try testing.expectEqual(@as(i64, 2), try test_count(db, "SELECT count(*) FROM event"));
+        try testing.expectEqual(@as(i64, 1), try test_count(db, "SELECT count(*) FROM item"));
+        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM queue"));
+        try testing.expectEqual(@as(i64, 0), try test_count(db, "SELECT count(*) FROM inbox"));
+        try testing.expectEqual(@as(
+            i64,
+            2,
+        ), try test_count(db, "SELECT fork_seq FROM meta WHERE id = 'b_side' " ++
+            "AND parent = 's_parent' AND title = 'the title' AND created = 5"));
+    }
+
+    // No project index exists. Read each fork's metadata from its own file.
+    const index = host.session_index;
+    var id_buffer: [index.ID_BYTES_MAX]u8 = undefined;
+    const sessions = std.fs.path.dirname(job.dir).?;
+    const longest = "b_" ++ @as([index.ID_BYTES_MAX - 2]u8, @splat('x'));
+    const multibyte = "b_" ++ std.mem.asBytes(&@as([64][2]u8, @splat("é".*))).*;
+    const candidates = [_][]const u8{
+        longest,
+        "b_equal",
+        "b_old",
+        multibyte,
+        "b_bad.id",
+        "b_wrong",
+    };
+    for (candidates, [_]i64{ 10, 10, 3, 20, 21, 22 }) |id, at| {
+        const to = try gpa.printSentinel("{s}/{s}/session.db", .{ sessions, id }, 0);
+        defer gpa.free(to);
+        var other = job;
+        other.dir = std.fs.path.dirname(to).?;
+        other.to = to;
+        other.session = if (at == 22) "b_mismatch" else id;
+        other.now_ms = at;
+        fork_run(&other);
+        try testing.expect(other.outcome.? == .written);
+    }
+    try testing.expectEqualStrings(
+        longest,
+        (try index.side_last(gpa, io, root, &id_buffer, "s_parent", .btw)).?,
+    );
+    try testing.expectEqual(null, try index.side_last(gpa, io, root, &id_buffer, "s_other", .btw));
+    try testing.expectEqual(
+        null,
+        try index.side_last(gpa, io, root, &id_buffer, "s_parent", .oracle),
+    );
+    try testing.expectEqual(
+        null,
+        try index.side_last(gpa, io, root, &id_buffer, "s_parent", .fork),
+    );
+
+    // A missing parent: refused, and no folder for the new session.
+    const none_path = try session_module.db_path(gpa, root, "s_none");
+    defer gpa.free(none_path);
+    const lost_path = try session_module.db_path(gpa, root, "s_x");
+    defer gpa.free(lost_path);
+    var lost: ForkJob = .{
+        .io = io,
+        .parent = "s_none",
+        .session = "s_x",
+        .dir = std.fs.path.dirname(lost_path).?,
+        .from = none_path,
+        .to = lost_path,
+    };
+    try testing.expectError(error.NoSource, fork_write(&lost));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, ".ymir/local/sessions/s_x", .{}),
+    );
+
+    // The parent stays as it was.
+    var parent = try store.open(.session, parent_path, .read_only, &refusal);
+    defer parent.close();
+    try testing.expectEqual(@as(i64, 1), try test_count(parent, "SELECT count(*) FROM queue"));
+    try testing.expectEqual(@as(i64, 1), try test_count(parent, "SELECT count(*) FROM inbox"));
+    try testing.expectEqual(
+        @as(i64, 1),
+        try test_count(
+            parent,
+            "SELECT count(*) FROM meta WHERE id = 's_parent' AND parent = '' AND fork_seq = 0",
+        ),
+    );
 }

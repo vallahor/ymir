@@ -14,6 +14,13 @@ pub const grammar_card = @import("grammar_card.zig");
 pub const diff_view = @import("diff_view.zig");
 pub const toasts = @import("toasts.zig");
 pub const card = @import("card.zig");
+pub const state = @import("state.zig");
+pub const drafts = @import("drafts.zig");
+pub const recall = @import("recall.zig");
+pub const tabs = @import("tabs.zig");
+pub const binding = @import("binding.zig");
+pub const sidebar_plan = @import("sidebar_plan.zig");
+pub const workers = @import("workers.zig");
 
 pub const App = app.App;
 pub const frame = app.frame;
@@ -40,4 +47,11 @@ test {
     _ = @import("title_strip.zig");
     _ = @import("diff_view.zig");
     _ = @import("toasts.zig");
+    _ = @import("state_test.zig");
+    _ = @import("drafts_test.zig");
+    _ = @import("recall_test.zig");
+    _ = @import("tabs_test.zig");
+    _ = @import("binding_test.zig");
+    _ = @import("sidebar_plan_test.zig");
+    _ = @import("workers_test.zig");
 }

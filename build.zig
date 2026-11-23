@@ -153,6 +153,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    fixture_options.addOptionPath("runner_exe", exe.getEmittedBin());
+    no_fixture_options.addOption([]const u8, "runner_exe", "");
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
