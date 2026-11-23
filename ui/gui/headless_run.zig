@@ -8,7 +8,9 @@
 //! (`agent-expect` reads the log), and turns each `agent {...}` line into the wire lines a host
 //! would send (`headless_agent.Translator`), which the app reads with the client's decoder and
 //! `link.apply`, as it reads a host's. `--fixture FILE` gives it the host's sessions to start
-//! with (`gui.headless_fixture`); `--backends FILE` the agent backends of the launch session
+//! with (`gui.headless_fixture`). Sibling files `state.json` and `changes.patch` can set the
+//! initial GUI state and the scripted host's answer to `vcs/diff`.
+//! `--backends FILE` gives the agent backends of the launch session
 //! (`Backends`).
 
 const std = @import("std");
@@ -97,13 +99,15 @@ const SCRIPTED_HOST: wire.ServerInfo = .{
 };
 /// Settings served by the scripted link. The setting choices stay in the app.
 const SCRIPTED_SETTINGS = settings: {
+    @setEvalBranchQuota(2000);
     const settings = ymir_app.status.SETTINGS;
-    var entries: [settings.len + 3]wire.SettingSchema = undefined;
+    var entries: [settings.len + 4]wire.SettingSchema = undefined;
     entries[0] = .{ .key = "model", .type = .string, .scopes = &.{.session} };
     entries[1] = .{ .key = "fallback", .type = .string, .scopes = &.{.session} };
     entries[2] = .{ .key = "context", .type = .object, .scopes = &.{.global} };
-    const Key = enum { codemode_preferred, driver, search };
-    for (settings, entries[3..]) |setting, *entry| {
+    entries[3] = .{ .key = "tools_mode_models", .type = .object, .scopes = &.{.global} };
+    const Key = enum { codemode_preferred, driver, search, tools_mode };
+    for (settings, entries[4..]) |setting, *entry| {
         const key = std.meta.stringToEnum(Key, setting.key);
         entry.* = .{
             .key = setting.key,
@@ -111,11 +115,16 @@ const SCRIPTED_SETTINGS = settings: {
                 .string => .string,
                 .boolean => .boolean,
             },
-            .scopes = if (key == .driver) &.{.global} else &.{.session},
+            .scopes = switch (key orelse .search) {
+                .driver => &.{.global},
+                .tools_mode => &.{ .global, .session },
+                else => &.{.session},
+            },
             .default = if (key) |known| switch (known) {
                 .codemode_preferred => .{ .bool = true },
                 .driver => .{ .string = "ymir" },
                 .search => .{ .string = "fff" },
+                .tools_mode => .{ .string = "all" },
             } else .null,
         };
     }
@@ -500,6 +509,8 @@ const Runner = struct {
     launch: ?u32 = null,
     /// `--backends`: the launch session's agent backends; null: none.
     backends: ?std.json.Parsed(Backends) = null,
+    project_patch: ?[]const u8 = null,
+    files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
     usage_host: ?UsageHost = null,
 
@@ -517,6 +528,7 @@ const Runner = struct {
     fn deinit(runner: *Runner) void {
         if (runner.backends) |*parsed| parsed.deinit();
         if (runner.usage_host) |*host| host.deinit(runner.io);
+        if (runner.project_patch) |bytes| runner.gpa.free(bytes);
         const slice = runner.scripted.slice();
         for (slice.items(.translator), slice.items(.lines)) |*translator, *lines| {
             translator.deinit(runner.gpa);
@@ -668,6 +680,7 @@ const Runner = struct {
         };
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
+        runner.app.diff_pending = runner.project_patch != null;
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
         runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
         // Restore the draft after the retained prompts, as a full host snapshot does.
@@ -784,7 +797,36 @@ const Runner = struct {
     /// The host's state: the sessions of `--fixture` and the backends of `--backends`.
     fn load_host(runner: *Runner, fixture: []const u8, backends: ?[]const u8) !void {
         try runner.load_fixture(fixture);
+        runner.project_patch = try runner.load_project_patch(fixture);
         if (backends) |path| try runner.load_backends(path);
+    }
+
+    const ProjectPatchError = std.Io.Dir.OpenError || std.Io.Dir.StatFileError ||
+        std.Io.File.ReadPositionalError || Allocator.Error || error{BadPatch};
+
+    fn load_project_patch(
+        runner: *Runner,
+        fixture_path: []const u8,
+    ) ProjectPatchError!?[]const u8 {
+        const io = runner.io;
+        const parent = std.fs.path.dirname(fixture_path) orelse ".";
+        const dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+        defer dir.close(io);
+        const name = "changes.patch";
+        const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err|
+            switch (err) {
+                error.FileNotFound => return null,
+                else => |rest| return rest,
+            };
+        if (stat.kind != .file) return error.BadPatch;
+        const file = try dir.openFile(io, name, .{ .follow_symlinks = false });
+        defer file.close(io);
+        const opened = try file.stat(io);
+        if (opened.kind != .file or opened.size > wire.MESSAGE_BYTES_MAX) return error.BadPatch;
+        const bytes = try runner.gpa.alloc(u8, @intCast(opened.size));
+        errdefer runner.gpa.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.BadPatch;
+        return bytes;
     }
 
     /// `--backends FILE`: the launch session's agent backends (`Backends`).
@@ -964,6 +1006,7 @@ const Runner = struct {
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
+        runner.screen.inner.fonts.set_code_size(runner.app.code_font);
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
         if (runner.app.status.usage.take_web_url()) |url| {
             try runner.out.print("{s}\n", .{url});
@@ -988,6 +1031,18 @@ const Runner = struct {
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
         const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        if (runner.app.files.take_reveal()) |relative| {
+            const path = @import("file_reveal.zig").reveal_path(
+                runner.io,
+                runner.arena_state.allocator(),
+                runner.project_root,
+                relative,
+            ) catch |err| blocked: {
+                log.warn("Cannot reveal project file: {t}", .{err});
+                break :blocked null;
+            };
+            if (path) |file| try runner.out.print("reveal {s}\n", .{file});
+        }
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
             export_request != null or image_opened;
         try runner.perform();
@@ -1271,7 +1326,12 @@ const Runner = struct {
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt, .load_diff, .trust, .remove_skill => {},
+            .interrupt, .trust, .remove_skill => {},
+            .load_diff => if (runner.project_patch) |bytes| {
+                const limit = ymir_app.diff_view.FILES_MAX;
+                const files = try ymir_client.diff.files(arena, bytes, limit);
+                app.take_diff(files);
+            },
             .queue_action => |action| try runner.take_back(action),
             // The scripted host takes the write, as the real one takes a valid one.
             .write_setting => |chosen| {
@@ -1288,6 +1348,20 @@ const Runner = struct {
                     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
                     return;
                 }
+                if (chosen == .model_tools) {
+                    const edit = chosen.model_tools;
+                    const tools = &app.palette.model_tools;
+                    const current: wire.Value = if (edit == .model)
+                        try tools.object(arena)
+                    else
+                        .null;
+                    const value = try link.edit_model_tools(arena, current, edit);
+                    switch (edit) {
+                        .default => tools.take_default(value),
+                        .model => tools.take_models(value),
+                    }
+                    return;
+                }
                 const write = app.palette.write_of(chosen) orelse return;
                 const key = try arena.dupe(u8, write.key);
                 const value: wire.Value = switch (write.value) {
@@ -1298,8 +1372,14 @@ const Runner = struct {
                 if (asked.move) try runner.move_native();
             },
             .palette_load => try runner.fill_palette(),
-            .list_paths => app.files.result = .{ .failed = .unavailable },
-            .read_path => app.files.preview = .{ .failed = .unavailable },
+            .list_paths => if (runner.files_host) |host| {
+                try link.list_paths(app, host.client, arena, host.session);
+            } else {
+                app.files.result = .{ .failed = .unavailable };
+            },
+            .read_path => if (runner.files_host) |host| {
+                try link.read_path(app, host.client, arena, host.session);
+            } else app.files.missing(),
             .find_files => {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
@@ -1566,6 +1646,7 @@ const Runner = struct {
         runner.app.status.set_model_catalog(models.models);
         try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
         if (context) |settings| runner.app.palette.schema.context = settings;
+        runner.app.palette.model_tools.ready = true;
     }
 
     // Targets.
@@ -2311,6 +2392,33 @@ fn key_code(key: headless.Key) ymui.event.KeyCode {
     };
 }
 
+/// Read a snapshot into this run only; the window never opens the source database.
+fn load_gui_state(
+    io: std.Io,
+    persistence: *@import("state_store").Persistence,
+    fixture_path: []const u8,
+) !void {
+    const store = @import("state_store");
+    const parent = std.fs.path.dirname(fixture_path) orelse ".";
+    const dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+    defer dir.close(io);
+    const found = dir.statFile(io, "state.json", .{ .follow_symlinks = false }) catch |err|
+        switch (err) {
+            error.FileNotFound => return,
+            else => |rest| return rest,
+        };
+    if (found.kind != .file) return error.InvalidState;
+    const seed = try dir.openFile(io, "state.json", .{ .follow_symlinks = false });
+    defer seed.close(io);
+    const stat = try seed.stat(io);
+    if (stat.kind != .file or stat.size > store.schema.MAX_BYTES) return error.InvalidState;
+    const arena = persistence.arena.allocator();
+    const bytes = try arena.alloc(u8, @intCast(stat.size + 1));
+    const len = try seed.readPositionalAll(io, bytes, 0);
+    if (len != stat.size) return error.InvalidState;
+    persistence.state = try store.schema.decode(arena, bytes[0..len]);
+}
+
 /// Runs the script; the exit code: 0 passed, 1 a command failed (or the script does not parse).
 pub fn run(
     gpa: Allocator,
@@ -2364,6 +2472,10 @@ pub fn run(
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
+    if (!options.real) {
+        if (options.fixture) |path| try load_gui_state(io, &persistence, path);
+    }
+    try app.window_themes.start(gpa, io, options.environ_map.get("HOME"));
     try persistence.restore(&app, project_root);
     // The window starts with the keys in the prompt.
     app.focus = .composer;
@@ -2385,6 +2497,7 @@ pub fn run(
     var client_live = false;
     defer if (client_live) client.deinit();
     var project_buffer: [PROJECT_ID_BYTES_MAX]u8 = undefined;
+    var files_session: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined;
     if (options.fixture) |path| {
         if (options.real) {
             try err_out.print("FAIL {s}: a fixture is for the scripted link\n", .{options.script});
@@ -2401,7 +2514,9 @@ pub fn run(
             else => |other| return other,
         };
     }
-    if (options.real) {
+    const fixture_files = options.fixture != null and
+        options.environ_map.get("YMIR_HEADLESS_FILES") != null;
+    if (options.real or fixture_files) {
         const environ_map = options.environ_map;
         client = try .init(gpa, io, .{ .name = "ymir" });
         client_live = true;
@@ -2422,8 +2537,17 @@ pub fn run(
             try err_out.flush();
             return 1;
         };
-        runner.real = .{ .client = &client, .project = project };
-        try link.load_sessions(&app, &client, arena, project);
+        if (options.real) {
+            runner.real = .{ .client = &client, .project = project };
+            try link.load_sessions(&app, &client, arena, project);
+        } else {
+            // The fixture's chat is scripted, but its project files use a private host.
+            const created = try client.call(arena, .@"session/create", .{ .project = project.id });
+            const id = created.session.id;
+            if (id.len > files_session.len) return error.NoSpaceLeft;
+            @memcpy(files_session[0..id.len], id);
+            runner.files_host = .{ .client = &client, .session = files_session[0..id.len] };
+        }
     }
     if (options.startup.requested(&app)) |id| {
         if (runner.real) |real| {

@@ -21,6 +21,7 @@ const settings_index = @import("settings_index.zig");
 const Catalog = settings_index.Catalog;
 const Page = settings_index.Page;
 const schema_file = @import("schema.zig");
+const model_tools = @import("model_tools.zig");
 const markdown = @import("markdown.zig");
 const providers_file = @import("settings_providers.zig");
 
@@ -129,6 +130,7 @@ pub const Chosen = union(enum) {
     model_of: struct { entry: u8, model: u32, scope: wire.WriteScope },
     /// Change one member of the global context object.
     context: schema_file.ContextEdit,
+    model_tools: model_tools.Edit,
 };
 
 /// What a row does on Enter.
@@ -218,6 +220,7 @@ pub const Palette = struct {
     note_len: u8 = 0,
     /// The Providers page of Settings.
     providers: providers_file.Providers = .{},
+    model_tools: model_tools.Settings = .{},
 
     pub fn deinit(palette: *Palette, gpa: Allocator) void {
         palette.entries.deinit(gpa);
@@ -467,7 +470,7 @@ pub const Palette = struct {
         return switch (listed[@min(palette.cursor, listed.len - 1)].action) {
             .chosen => |chosen| switch (chosen) {
                 .setting => |setting| @fromBackingInt(setting.value),
-                .context => null,
+                .context, .model_tools => null,
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
@@ -481,6 +484,7 @@ pub const Palette = struct {
         palette.entries.clearRetainingCapacity();
         palette.store.clearRetainingCapacity();
         palette.schema = schema_file.KNOWN;
+        palette.model_tools = .{};
         palette.catalog = known_catalog;
         palette.schema_revision +%= 1;
     }
@@ -525,6 +529,17 @@ pub const Palette = struct {
             "";
         @memcpy(key_buffer[0..key.len], key);
         palette.schema.fill(settings);
+        var default_supported = false;
+        var models_supported = false;
+        for (settings) |setting| {
+            if (std.mem.findScalar(wire.SettingLayer, setting.scopes, .global) == null) continue;
+            if (std.mem.eql(u8, setting.key, model_tools.DEFAULT_KEY)) {
+                default_supported = setting.type == .string;
+            } else if (std.mem.eql(u8, setting.key, model_tools.KEY)) {
+                models_supported = setting.type == .object;
+            }
+        }
+        palette.model_tools.supported = default_supported and models_supported;
         palette.catalog = Catalog.init(&palette.schema);
         palette.schema_revision +%= 1;
         switch (palette.level) {
@@ -972,7 +987,7 @@ pub const Palette = struct {
                 const entry = &schema.entries[reset.entry];
                 return .{ .key = entry.key(), .value = .null, .scope = reset.scope };
             },
-            .context => return null,
+            .context, .model_tools => return null,
             .model_of => |pick| {
                 if (pick.entry >= schema.len) return null;
                 if (pick.model >= palette.entries.items.len) return null;

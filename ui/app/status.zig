@@ -8,6 +8,8 @@ test {
 }
 
 const std = @import("std");
+const state_file = @import("state.zig");
+const status_format = @import("status_format.zig");
 const ymui = @import("ymui");
 const ymir_client = @import("ymir_client");
 const markdown = @import("markdown.zig");
@@ -616,7 +618,167 @@ pub const Status = struct {
         ymui.row_end(ctx);
         return action;
     }
+
+    /// Use an edited format in the GUI. Empty or built-in text takes the existing fixed path.
+    pub fn draw_format(
+        status: *Status,
+        ctx: *Context,
+        running: bool,
+        skills: ?SkillsButton,
+        width: f32,
+        more_skills: ?StatusMore.Skills,
+        format: []const u8,
+    ) Error!StatusMore.Action {
+        if (ctx.metrics.unit != .pixel or format.len == 0 or
+            std.mem.eql(u8, format, status_format.DEFAULT) or !state_file.status_format_ok(format))
+        {
+            return status.draw(ctx, running, skills, width, more_skills);
+        }
+        var line: status_format.Line = undefined;
+        line.parse(format);
+        var measurements: [status_format.BYTES_MAX]f32 = undefined;
+        const widths = measurements[0..line.count];
+        status.measure_format(ctx, &line, widths, more_skills != null);
+        line.collapse(widths);
+        line.fit(widths, width);
+        status.row_id = try ymui.row_begin(ctx, @src(), .{
+            .tag = "status",
+            .width = .{ .fixed = width },
+            .height = .{ .fixed = ctx.metrics.line },
+            .align_y = .center,
+            .clip_x = true,
+        });
+        defer ymui.row_end(ctx);
+        return status.draw_format_parts(ctx, &line, widths, width);
+    }
+
+    fn measure_format(
+        status: *const Status,
+        ctx: *Context,
+        line: *const status_format.Line,
+        widths: []f32,
+        more_available: bool,
+    ) void {
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        const scale = ctx.metrics.line / 20;
+        var has_more = false;
+        for (line.kinds[0..line.count], widths, 0..) |kind, *width, index| {
+            const text = line.text(index);
+            width.* = switch (kind) {
+                .more => more: {
+                    // The row owns one opener and one popup.
+                    if (!more_available or has_more) break :more -1;
+                    has_more = true;
+                    break :more StatusMore.slot_width(scale);
+                },
+                .usage => if (text.len == 0 or std.mem.eql(u8, text, "wk")) usage: {
+                    const span = usage_view.width_of(&status.usage, ctx);
+                    break :usage if (span > 0) span else -1;
+                } else -1,
+                .fill => 0,
+                else => if (status.format_text(&buffer, kind, text)) |label|
+                    ctx.text_size(.small, label).width
+                else
+                    -1,
+            };
+        }
+    }
+
+    fn draw_format_parts(
+        status: *Status,
+        ctx: *Context,
+        line: *const status_format.Line,
+        widths: []const f32,
+        row_width: f32,
+    ) Error!StatusMore.Action {
+        const small: ymui.element.LabelOptions = .{
+            .role = .small,
+            .color = .faint_text,
+            .wrap = .none,
+        };
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        var action: StatusMore.Action = .none;
+        var more_drawn = false;
+        var gap: f32 = 0;
+        var x: f32 = 0;
+        for (line.kinds[0..line.count], widths, 0..) |kind, width, index| {
+            if (width < 0) continue;
+            if (x >= row_width) break;
+            const left = x;
+            x += width;
+            switch (kind) {
+                .space, .fill => {
+                    gap += width;
+                    continue;
+                },
+                .more => {
+                    action = try status.more.draw_at(ctx, row_width, left - gap, .{
+                        .free = gap,
+                        .trust = if (status.untrusted) status.trust_root() else null,
+                    });
+                    more_drawn = true;
+                    gap = 0;
+                    continue;
+                },
+                else => {},
+            }
+            if (gap > 0) {
+                _ = try ymui.box_begin(ctx, @src(), .{
+                    .key = .{ .number = index },
+                    .width = .{ .fixed = gap },
+                });
+                ymui.box_end(ctx);
+                gap = 0;
+            }
+            if (kind == .usage) {
+                try usage_view.draw(&status.usage_popover, &status.usage, ctx, true, width);
+            } else {
+                var label = small;
+                label.key = .{ .number = index };
+                const text = status.format_text(&buffer, kind, line.text(index)).?;
+                _ = try ymui.label(ctx, @src(), text, label);
+            }
+        }
+        if (!more_drawn) status.more = .{};
+        return action;
+    }
+
+    fn format_text(
+        status: *const Status,
+        buffer: *[PART_BYTES_MAX]u8,
+        kind: status_format.Kind,
+        text: []const u8,
+    ) ?[]const u8 {
+        return switch (kind) {
+            .text, .space, .separator => text,
+            .ctx => if (status.context_window > 0)
+                format_tokens(buffer, status.context_tokens, status.context_window)
+            else
+                null,
+            .tokens => format_totals(buffer, status.input, status.output),
+            .cost => if (status.cost) |amount|
+                std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?"
+            else
+                null,
+            .more, .usage, .fill => unreachable,
+        };
+    }
 };
+
+fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    if (input > 0) {
+        w.writeAll("↑") catch unreachable;
+        write_count(&w, input) catch unreachable;
+    }
+    if (output > 0) {
+        if (input > 0) w.writeByte(' ') catch unreachable;
+        w.writeAll("↓") catch unreachable;
+        write_count(&w, output) catch unreachable;
+    }
+    const text = w.buffered();
+    return if (text.len > 0) text else null;
+}
 
 /// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.
 fn model_usable(state: wire.Value) bool {

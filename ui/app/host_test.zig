@@ -630,11 +630,10 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
     try testing.expect(!files_label(ctx, "No project files found"));
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
-    try testing.expect(files_label(ctx, "Up to 12 paths"));
     try testing.expect(files_label(ctx, "plain-file.txt"));
     try testing.expect(!files_label(ctx, "later.txt"));
     try files_click(&t, &app, ctx, "files_path");
-    try testing.expect(files_label(ctx, "Reading file…"));
+    try testing.expect(files_label(ctx, "Loading file…"));
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
     try testing.expect(files_label(ctx, "plain text marker"));

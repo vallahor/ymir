@@ -11,6 +11,8 @@ const Status = @import("status.zig").Status;
 const wire = ymir_client.wire;
 const TextBuffer = ymui.text_input.TextBuffer;
 
+pub const native_subscription = @import("native_subscription").NATIVE_SUBSCRIPTION;
+
 pub const Error = ymui.context.Error || std.mem.Allocator.Error;
 
 /// The providers the page keeps; more do not show.
@@ -63,6 +65,8 @@ pub const Call = union(enum) {
     sign_out: u8,
 };
 
+const View = union(enum) { list, provider: u8, native_subscription };
+
 const Outcome = enum(u8) { none, saved, removed, signed_in, failed };
 
 const Provider = struct {
@@ -101,8 +105,9 @@ pub const Providers = struct {
     count: u8 = 0,
     env_file_bytes: [PATH_BYTES_MAX]u8 = undefined,
     env_file_len: u16 = 0,
-    /// The provider whose form shows, plus one; 0: the list.
-    open: u8 = 0,
+    view: View = .list,
+    /// Index in the last host reply. The setup view does not require a row.
+    native_index: ?u8 = null,
     key_bytes: [KEY_BYTES_MAX]u8 = undefined,
     key_len: u32 = 0,
     outcome: Outcome = .none,
@@ -115,6 +120,24 @@ pub const Providers = struct {
     /// The sign-in page to open after the frame (`take_web_url`); empty: none.
     web_url_bytes: [URL_BYTES_MAX:0]u8 = undefined,
     web_url_len: u16 = 0,
+
+    /// Opens the setup view even before the host has sent its list.
+    pub fn open_native_subscription(providers: *Providers) void {
+        providers.view = .native_subscription;
+        providers.clear_editor();
+        if (providers.native_index == null and !providers.asked) providers.loaded = false;
+    }
+
+    fn clear_key(providers: *Providers) void {
+        @memset(&providers.key_bytes, 0);
+        providers.key_len = 0;
+    }
+
+    fn clear_editor(providers: *Providers) void {
+        providers.clear_key();
+        providers.outcome = .none;
+        providers.message_len = 0;
+    }
 
     /// The call the page asked for, once.
     pub fn take_wanted(providers: *Providers) ?Call {
@@ -135,6 +158,14 @@ pub const Providers = struct {
             if (std.mem.eql(u8, provider.id(), provider_id)) return provider;
         }
         return null;
+    }
+
+    fn native_key_index(providers: *const Providers) ?u8 {
+        const index = providers.native_index orelse return null;
+        const provider = &providers.providers[index];
+        if (provider.sign_in) return null;
+        if (!std.mem.eql(u8, provider.env(), native_subscription.key_env)) return null;
+        return index;
     }
 
     /// The name the server gave the provider `provider_id`; null: not listed.
@@ -188,6 +219,7 @@ pub const Providers = struct {
         providers.loaded = true;
         providers.asked = false;
         providers.count = 0;
+        providers.native_index = null;
         for (result.providers) |listed| {
             if (providers.count == PROVIDERS_MAX) break;
             if (listed.id.len > ID_BYTES_MAX or listed.key_env.len > ENV_BYTES_MAX) continue;
@@ -197,17 +229,29 @@ pub const Providers = struct {
             provider.id_len = copy(&provider.id_bytes, listed.id);
             provider.name_len = copy(&provider.name_bytes, shown);
             provider.env_len = copy(&provider.env_bytes, listed.key_env);
+            if (std.mem.eql(u8, listed.id, native_subscription.id)) {
+                providers.native_index = providers.count;
+            }
             providers.count += 1;
         }
         const path = result.env_file[0..@min(result.env_file.len, PATH_BYTES_MAX)];
         @memcpy(providers.env_file_bytes[0..path.len], path);
         providers.env_file_len = @intCast(path.len);
-        if (providers.open > providers.count) providers.open = 0;
+        if (providers.view == .provider) {
+            const index = providers.view.provider;
+            if (index >= providers.count or providers.native_index == index) {
+                providers.view = .list;
+                providers.clear_editor();
+            }
+        }
+        if (providers.view == .native_subscription and providers.native_key_index() == null) {
+            providers.clear_key();
+        }
         switch (call) {
             .list => {},
             .set => {
                 providers.outcome = .saved;
-                providers.key_len = 0;
+                providers.clear_key();
             },
             .remove, .sign_out => providers.outcome = .removed,
             .sign_in, .cancel => {},
@@ -252,11 +296,7 @@ pub fn draw(
 ) Error!?palette_file.Action {
     _ = status;
     const providers = &palette.providers;
-    if (!providers.loaded) {
-        if (!providers.asked) providers.ask(.list);
-        _ = try ymui.label(ctx, @src(), "Loading…", .{ .color = .muted, .wrap = .none });
-        return null;
-    }
+    if (!providers.loaded and !providers.asked) providers.ask(.list);
     if (providers.signin == .waiting and !providers.asked) {
         // The server's sign-in ends on its own: the page asks how it is going.
         if (ctx.now_ms >= providers.poll_at_ms) {
@@ -264,9 +304,15 @@ pub fn draw(
             providers.ask(.list);
         } else ctx.wake_at(providers.poll_at_ms, @src());
     }
-    if (providers.open > 0) {
-        try form(ctx, providers, providers.open - 1);
-    } else try list(ctx, providers);
+    switch (providers.view) {
+        .native_subscription => try native_form(ctx, providers),
+        .provider => |index| try form(ctx, providers, index),
+        .list => if (providers.loaded) {
+            try list(ctx, providers);
+        } else {
+            _ = try ymui.label(ctx, @src(), "Loading…", .{ .color = .muted, .wrap = .none });
+        },
+    }
     return null;
 }
 
@@ -294,10 +340,15 @@ fn list(ctx: *ymui.Context, providers: *Providers) Error!void {
         for (providers.providers[0..providers.count], 0..) |*provider, index| {
             if ((provider.key != .none) != connected) continue;
             shown += 1;
-            if (try tile(ctx, provider, @intCast(index), connected)) {
-                providers.open = @intCast(index + 1);
-                providers.key_len = 0;
-                providers.outcome = .none;
+            const provider_index: u8 = @intCast(index);
+            const native = providers.native_index == provider_index;
+            if (try tile(ctx, provider, provider_index, connected, native)) {
+                if (native) {
+                    providers.open_native_subscription();
+                } else {
+                    providers.view = .{ .provider = provider_index };
+                    providers.clear_editor();
+                }
                 ctx.focus = .none;
                 ctx.refresh(@src());
             }
@@ -316,10 +367,16 @@ fn list(ctx: *ymui.Context, providers: *Providers) Error!void {
 
 /// A provider's row: its name, where its key comes from, and "Manage" or "Connect". True on
 /// the button.
-fn tile(ctx: *ymui.Context, provider: *const Provider, index: u8, connected: bool) Error!bool {
+fn tile(
+    ctx: *ymui.Context,
+    provider: *const Provider,
+    index: u8,
+    connected: bool,
+    native: bool,
+) Error!bool {
     var how_buffer: [ENV_BYTES_MAX + 32]u8 = undefined;
     const how = switch (provider.key) {
-        .none => if (provider.sign_in)
+        .none => if (native) "Setup token" else if (provider.sign_in)
             CHATGPT_KIND
         else if (provider.env().len == 0) "Sign in with your account" else "API key",
         .shell => std.mem.print(&how_buffer, "API key from {s}", .{provider.env()}) catch
@@ -344,17 +401,38 @@ fn tile(ctx: *ymui.Context, provider: *const Provider, index: u8, connected: boo
     return opened;
 }
 
-/// The form of the provider at `index`: its key field, "Save" and, for a key of the env
-/// file, "Remove key".
-fn form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
-    const provider = &providers.providers[index];
-    if (try ymui.button(ctx, @src(), "← Providers", .{ .tag = "providers_back" })) {
-        providers.open = 0;
-        providers.outcome = .none;
-        ctx.focus = .none;
-        ctx.refresh(@src());
-        return;
+/// True when the user goes back to the list.
+fn back_button(ctx: *ymui.Context, providers: *Providers) Error!bool {
+    if (!try ymui.button(ctx, @src(), "← Providers", .{ .tag = "providers_back" })) return false;
+    providers.view = .list;
+    providers.clear_editor();
+    ctx.focus = .none;
+    ctx.refresh(@src());
+    return true;
+}
+
+fn native_form(ctx: *ymui.Context, providers: *Providers) Error!void {
+    if (try back_button(ctx, providers)) return;
+    _ = try ymui.label(ctx, @src(), native_subscription.name, .{ .role = .bold, .wrap = .none });
+    const manual = "Run this command yourself in a terminal with Claude Code:";
+    _ = try ymui.label(ctx, @src(), manual, .{ .color = .muted });
+    _ = try ymui.label(ctx, @src(), "claude setup-token", .{ .role = .mono, .wrap = .none });
+    const help = "Set " ++ native_subscription.key_env ++ " in the environment that starts " ++
+        "your ymir host.";
+    _ = try ymui.label(ctx, @src(), help, .{ .color = .muted });
+    if (providers.native_key_index()) |index| {
+        const save_help = "Or paste the token here to save it in ymir's env file.";
+        _ = try ymui.label(ctx, @src(), save_help, .{ .color = .muted });
+        return key_form(ctx, providers, index, true);
     }
+    const no_row = "Token editing needs a provider entry from your ymir host.";
+    _ = try ymui.label(ctx, @src(), no_row, .{ .color = .muted });
+    try outcome_line(ctx, providers);
+}
+
+fn form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
+    if (try back_button(ctx, providers)) return;
+    const provider = &providers.providers[index];
     _ = try ymui.label(ctx, @src(), provider.name(), .{ .role = .bold, .wrap = .none });
     if (provider.sign_in) return signin_form(ctx, providers, index);
     const env = provider.env();
@@ -363,21 +441,31 @@ fn form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
         _ = try ymui.label(ctx, @src(), "Sign in with your account", options);
         return;
     }
+    try key_form(ctx, providers, index, false);
+}
+
+/// Both credentials use the same save and remove calls. Only the setup token is paste-only.
+fn key_form(ctx: *ymui.Context, providers: *Providers, index: u8, native: bool) Error!void {
+    const provider = &providers.providers[index];
+    const env = provider.env();
     var note_buffer: [NOTE_BYTES_MAX]u8 = undefined;
     if (provider.key == .shell) {
         const shell = std.mem.print(&note_buffer, SHELL_KEY, .{env}) catch unreachable;
         _ = try ymui.label(ctx, @src(), shell, .{ .color = .success });
     }
-    _ = try ymui.label(ctx, @src(), "API key", .{ .wrap = .none });
-    const note = std.mem.print(&note_buffer, KEY_NOTE, .{env}) catch unreachable;
-    _ = try ymui.label(ctx, @src(), note, .{ .color = .muted });
-    var buffer: TextBuffer = .{ .bytes = &providers.key_bytes, .len = providers.key_len };
-    const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
-        .tag = "provider_key",
-        .placeholder = "sk-…",
-        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
-    });
-    providers.key_len = buffer.len;
+    const submitted = if (native) try token_input(ctx, providers) else typed: {
+        _ = try ymui.label(ctx, @src(), "API key", .{ .wrap = .none });
+        const note = std.mem.print(&note_buffer, KEY_NOTE, .{env}) catch unreachable;
+        _ = try ymui.label(ctx, @src(), note, .{ .color = .muted });
+        var buffer: TextBuffer = .{ .bytes = &providers.key_bytes, .len = providers.key_len };
+        const typed = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+            .tag = "provider_key",
+            .placeholder = "sk-…",
+            .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
+        });
+        providers.key_len = buffer.len;
+        break :typed typed.submitted;
+    };
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .md, .align_y = .center });
     try ymui.spacer(ctx, @src(), .none);
     const empty = providers.key().len == 0;
@@ -393,10 +481,47 @@ fn form(ctx: *ymui.Context, providers: *Providers, index: u8) Error!void {
     try outcome_line(ctx, providers);
     if (providers.asked) return;
     var call: ?Call = null;
-    if ((save or typed.submitted) and !empty) call = .{ .set = index };
+    if ((save or submitted) and !empty) call = .{ .set = index };
     if (remove) call = .{ .remove = index };
     providers.ask(call orelse return);
     ctx.refresh(@src());
+}
+
+/// The edit control never gets the token bytes. A new paste replaces the whole token.
+fn token_input(ctx: *ymui.Context, providers: *Providers) Error!bool {
+    var empty: [0]u8 = .{};
+    var buffer: TextBuffer = .init(&empty);
+    const input = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+        .tag = "provider_key",
+        .placeholder = "Paste setup token",
+        .placeholder_focused = true,
+        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
+        .disabled = providers.asked,
+        .paste_hook = .{ .context = providers, .function = token_paste },
+    });
+    if (input.changed) ctx.refresh(@src());
+    if (providers.key_len > 0) {
+        _ = try ymui.label(ctx, @src(), "Token ready to save (hidden)", .{
+            .color = .muted,
+            .wrap = .none,
+        });
+    }
+    return input.submitted;
+}
+
+fn token_paste(context: *anyopaque, pasted: []const u8) ?[]const u8 {
+    const providers: *Providers = @ptrCast(@alignCast(context));
+    if (providers.asked) return "";
+    providers.clear_editor();
+    const token = std.mem.trim(u8, pasted, " \t\r\n");
+    if (token.len > KEY_BYTES_MAX) {
+        providers.outcome = .failed;
+        providers.message_len = copy(&providers.message_bytes, "The setup token is too long");
+    } else {
+        @memcpy(providers.key_bytes[0..token.len], token);
+        providers.key_len = @intCast(token.len);
+    }
+    return "";
 }
 
 /// The form of a provider that signs in in the browser: "Sign in with ChatGPT" (or "Cancel"
@@ -481,7 +606,7 @@ test "settings providers: the page asks for the list, then sets and removes a ke
     @memcpy(providers.key_bytes[0..typed.len], typed);
     providers.key_len = typed.len;
     try testing.expectEqualStrings("zk-123", providers.key());
-    providers.open = 1;
+    providers.view = .{ .provider = 0 };
     providers.ask(.{ .set = 0 });
     try testing.expectEqual(Call{ .set = 0 }, providers.take_wanted().?);
     try testing.expectEqual(null, providers.take_wanted());
@@ -489,7 +614,7 @@ test "settings providers: the page asks for the list, then sets and removes a ke
     try testing.expectEqual(Outcome.saved, providers.outcome);
     try testing.expectEqual(0, providers.key_len);
     try testing.expect(!providers.asked);
-    try testing.expectEqual(1, providers.open);
+    try testing.expectEqual(View{ .provider = 0 }, providers.view);
     providers.fill(.{ .providers = &listed }, .{ .remove = 0 });
     try testing.expectEqual(Outcome.removed, providers.outcome);
     // A refusal keeps its reason.
@@ -500,9 +625,9 @@ test "settings providers: the page asks for the list, then sets and removes a ke
         providers.message(),
     );
     // A shorter list closes a form past its end.
-    providers.open = 3;
+    providers.view = .{ .provider = 2 };
     providers.fill(.{ .providers = listed[0..1] }, .list);
-    try testing.expectEqual(0, providers.open);
+    try testing.expect(providers.view == .list);
 }
 
 test "settings providers: a sign-in opens its page once and shows how it ended" {
@@ -556,6 +681,131 @@ test "settings providers: a sign-in opens its page once and shows how it ended" 
     providers.fill(.{ .providers = &listed }, .{ .sign_out = 1 });
     try testing.expectEqual(Outcome.removed, providers.outcome);
     try testing.expectEqual(wire.SigninPhase.none, providers.signin);
+}
+
+const PageProbe = struct {
+    palette: *palette_file.Palette,
+
+    pub fn run(probe: PageProbe, ctx: *ymui.Context) Error!void {
+        const controls = @import("settings_controls.zig");
+        _ = try controls.page_column_begin(ctx, @src(), .{ .max_width = controls.PAGE_WIDTH_MAX });
+        defer controls.page_column_end(ctx);
+        _ = try draw(ctx, probe.palette, &.{});
+    }
+};
+
+test "settings providers: native setup works without a host row" {
+    var palette: palette_file.Palette = .{};
+    const providers = &palette.providers;
+    const ctx = try ymui.Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    var screen: ymui.testing.Testing = .init(testing.allocator, .cells(100, 32));
+    defer screen.deinit();
+    const probe: PageProbe = .{ .palette = &palette };
+
+    providers.open_native_subscription();
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(Call{ .list = {} }, providers.take_wanted().?);
+    try testing.expect(!providers.loaded);
+    try testing.expectEqual(0, providers.count);
+    try testing.expect(std.mem.find(u8, screen.recorded(), native_subscription.name) != null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "claude setup-token") != null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), native_subscription.key_env) != null);
+    try testing.expect(ctx.find_tag("provider_key") == null);
+    try testing.expect(ctx.find_tag("provider_save") == null);
+    try testing.expect(ctx.find_tag("provider_remove") == null);
+
+    providers.refused("No open session");
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "claude setup-token") != null);
+    try testing.expect(ctx.find_tag("provider_save") == null);
+    try testing.expectEqual(null, providers.take_wanted());
+    try screen.click_tag(ctx, "providers_back");
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(ctx.find_tag("providers_note") != null);
+    try testing.expect(ctx.find_tag("provider_open") == null);
+}
+
+test "settings providers: native setup saves a hidden token and removes it by host index" {
+    var palette: palette_file.Palette = .{};
+    const providers = &palette.providers;
+    const ctx = try ymui.Context.create(testing.allocator, .{});
+    defer ctx.destroy(testing.allocator);
+    const metrics: ymui.Metrics = .pixels(.{ .width = 1000, .height = 600 }, 1);
+    var screen: ymui.testing.Testing = .init(testing.allocator, metrics);
+    defer screen.deinit();
+    const probe: PageProbe = .{ .palette = &palette };
+    const other: wire.ProviderInfo = .{ .id = "other", .key_env = "OTHER_KEY" };
+    var native: wire.ProviderInfo = .{
+        .id = native_subscription.id,
+        .name = native_subscription.name,
+        .key_env = native_subscription.key_env,
+    };
+
+    providers.open_native_subscription();
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(Call{ .list = {} }, providers.take_wanted().?);
+    providers.fill(.{ .providers = &.{other} }, .list);
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(ctx.find_tag("provider_key") == null);
+    try testing.expectEqual(null, providers.take_wanted());
+    var incompatible = native;
+    incompatible.key_env = other.key_env;
+    providers.fill(.{ .providers = &.{incompatible} }, .list);
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(ctx.find_tag("provider_key") == null);
+    try testing.expectEqual(null, providers.take_wanted());
+
+    providers.fill(.{ .providers = &.{ other, native } }, .list);
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(ctx.find_tag("provider_remove") == null);
+    try screen.click_tag(ctx, "provider_key");
+    _ = try screen.settle(ctx, probe);
+    const token = "fixture-token-not-a-credential";
+    try screen.paste(token ++ "\n");
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqualStrings(token, providers.key());
+    try testing.expect(std.mem.find(u8, screen.recorded(), token) == null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Token ready to save") != null);
+    try testing.expectEqual(null, providers.take_wanted());
+
+    try screen.click_tag(ctx, "provider_save");
+    _ = try screen.settle(ctx, probe);
+    const save = providers.take_wanted().?;
+    try testing.expectEqual(Call{ .set = 1 }, save);
+    try testing.expectEqualStrings(native_subscription.id, providers.id(save.set));
+    try testing.expectEqualStrings(token, providers.key());
+    native.key = .file;
+    // A reply can move the row; removal still targets the native provider.
+    providers.fill(.{ .providers = &.{ native, other } }, save);
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqualStrings("", providers.key());
+    try screen.click_tag(ctx, "provider_remove");
+    _ = try screen.settle(ctx, probe);
+    const remove = providers.take_wanted().?;
+    try testing.expectEqual(Call{ .remove = 0 }, remove);
+    native.key = .none;
+    providers.fill(.{ .providers = &.{ native, other } }, remove);
+    _ = try screen.settle(ctx, probe);
+    try testing.expect(ctx.find_tag("provider_remove") == null);
+
+    try screen.click_tag(ctx, "provider_key");
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(ctx.find_tag("provider_key").?, ctx.focus);
+    try screen.paste(token);
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqualStrings(token, providers.key());
+    try screen.click_tag(ctx, "provider_save");
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqual(Call{ .set = 0 }, providers.take_wanted().?);
+    providers.refused("Fixture refusal");
+    providers.open_native_subscription();
+    _ = try screen.settle(ctx, probe);
+    try testing.expectEqualStrings("", providers.key());
+    try testing.expect(providers.outcome == .none);
+    try testing.expect(ctx.find_tag("providers_outcome") == null);
+    try testing.expect(std.mem.find(u8, screen.recorded(), "Token ready to save") == null);
+    try testing.expectEqual(null, providers.take_wanted());
 }
 
 test "settings providers: a copy cuts at a codepoint boundary" {
