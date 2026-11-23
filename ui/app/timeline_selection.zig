@@ -89,28 +89,45 @@ fn clear(s: *Selection, ctx: *Context) void {
     s.end = null;
 }
 
-fn copy(s: *const Selection, ctx: *Context, timeline: *const model.Timeline) Error!void {
-    const a = s.anchor.?;
-    const b = s.end orelse return;
-    if (!a.valid(timeline) or !b.valid(timeline)) return;
+/// Borrow the text only while validating or copying this range.
+const Parts = struct {
+    head: []const u8,
+    tail: []const u8 = "",
+
+    fn copy(parts: Parts, ctx: *Context) Error!bool {
+        const both = parts.head.len != 0 and parts.tail.len != 0;
+        const separator = "\n\n";
+        const size = parts.head.len + parts.tail.len + (if (both) separator.len else @as(usize, 0));
+        if (size > view_file.COPY_BYTES_MAX or size > ctx.text.capacity - ctx.text.items.len) {
+            return false;
+        }
+        if (both) {
+            const span = try ctx.add_text(parts.head);
+            _ = try ctx.add_text(separator);
+            _ = try ctx.add_text(parts.tail);
+            ctx.extras.clipboard = .{ .start = span.start, .len = @intCast(size) };
+        } else {
+            try ctx.copy(if (parts.head.len > 0) parts.head else parts.tail);
+        }
+        return true;
+    }
+};
+
+fn selected_parts(s: *const Selection, timeline: *const model.Timeline) ?Parts {
+    const a = s.anchor orelse return null;
+    const b = s.end orelse return null;
+    if (!a.valid(timeline) or !b.valid(timeline)) return null;
     const first, const last = if (a.before(b)) .{ a, b } else .{ b, a };
     const head = timeline.row(@backingInt(first.row)).body;
     if (first.row == last.row) {
-        const bytes = head[first.byte..last.byte];
-        if (bytes.len > view_file.COPY_BYTES_MAX) return error.TextFull;
-        return ctx.copy(bytes);
+        if (first.byte == last.byte) return null;
+        return .{ .head = head[first.byte..last.byte] };
     }
-    // This slice joins adjacent user messages only. Never bridge a tool or a hidden row.
-    if (@backingInt(last.row) != @backingInt(first.row) + 1) return;
-    const tail = timeline.row(@backingInt(last.row)).body[0..last.byte];
-    const prefix = head[first.byte..];
-    if (prefix.len + tail.len + 2 > view_file.COPY_BYTES_MAX) return error.TextFull;
-    if (prefix.len == 0) return ctx.copy(tail);
-    if (tail.len == 0) return ctx.copy(prefix);
-    const span = try ctx.add_text(prefix);
-    _ = try ctx.add_text("\n\n");
-    const suffix = try ctx.add_text(tail);
-    ctx.extras.clipboard = .{ .start = span.start, .len = suffix.start + suffix.len - span.start };
+    // Never bridge a tool or a hidden row.
+    if (@backingInt(last.row) != @backingInt(first.row) + 1) return null;
+    if (first.byte == head.len and last.byte == 0) return null;
+    const tail = timeline.row(@backingInt(last.row)).body;
+    return .{ .head = head[first.byte..], .tail = tail[0..last.byte] };
 }
 
 /// Find and the active pane get first refusal. Pointer and key events then run in input order.
@@ -127,7 +144,19 @@ pub fn input(
         s.clear(ctx);
         return;
     }
-    const lane = ctx.target_of(list) orelse return;
+    if (s.anchor) |anchor| {
+        if (!anchor.valid(timeline)) {
+            // The pressed row no longer occupies this index. Do not copy its replacement.
+            if (cursor.* == @backingInt(anchor.row)) cursor.* = null;
+            s.clear(ctx);
+        } else if (s.end) |end| {
+            if (!end.valid(timeline)) s.clear(ctx);
+        }
+    }
+    const lane = ctx.target_of(list) orelse {
+        s.clear(ctx);
+        return;
+    };
     if (s.capture != .none and ctx.capture != s.capture) s.clear(ctx);
     for (ctx.frame_events()) |*event| {
         if (event.handled) continue;
@@ -147,9 +176,7 @@ pub fn input(
                     s.extend(ctx, timeline, lane, mouse.position);
                     ctx.capture_release(s.capture);
                     s.capture = .none;
-                    if (s.end) |end| {
-                        if (std.meta.eql(s.anchor.?, end)) s.clear(ctx);
-                    }
+                    if (s.selected_parts(timeline) == null) s.clear(ctx);
                 }
             },
             .motion => |motion| {
@@ -162,7 +189,12 @@ pub fn input(
                 if (key.code == .escape and key.mods.is_none()) {
                     s.clear(ctx);
                 } else if (letter_c and key.mods.is_command()) {
-                    try s.copy(ctx, timeline);
+                    const range = s.selected_parts(timeline) orelse {
+                        s.clear(ctx);
+                        continue;
+                    };
+                    // Reject an oversized range once, without falling back to a whole-row copy.
+                    if (!try range.copy(ctx)) s.clear(ctx);
                 } else continue;
             },
             .focus_lost => {
@@ -187,4 +219,25 @@ fn extend(
     if (ctx.match_point(p, lane) != .yes) return;
     const at = s.hit(ctx, timeline, p) orelse return;
     s.end = at.position;
+}
+
+test "timeline selection: refuse a copy over the byte cap without a partial write" {
+    const t = std.testing;
+    const ctx = try Context.create(t.allocator, .{});
+    defer ctx.destroy(t.allocator);
+    const bytes = try t.allocator.alloc(u8, view_file.COPY_BYTES_MAX + 1);
+    defer t.allocator.free(bytes);
+    @memset(bytes, 'a');
+    // At the cap, include a separator only when both rows contribute bytes.
+    const fits: Parts = .{ .head = bytes[0..0], .tail = bytes[1..] };
+    try t.expect(try fits.copy(ctx));
+    const before = ctx.extras.clipboard.?;
+    try t.expectEqual(view_file.COPY_BYTES_MAX, before.len);
+    const used = ctx.text.items.len;
+    const one: Parts = .{ .head = bytes };
+    try t.expect(!try one.copy(ctx));
+    const two: Parts = .{ .head = bytes[3..], .tail = "x" };
+    try t.expect(!try two.copy(ctx));
+    try t.expectEqual(before, ctx.extras.clipboard.?);
+    try t.expectEqual(used, ctx.text.items.len);
 }

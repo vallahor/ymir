@@ -129,6 +129,83 @@ test "timeline selection: drag across two pixel messages and copy the Unicode ra
     try t.expectEqualStrings("", s.app.composer.text());
 }
 
+test "timeline selection: a release outside text leaves the next Copy to the pane" {
+    var s: Screen = undefined;
+    const rows =
+        \\{"id":"a","kind":"user_message","status":"completed","data":{"text":"whole row"}}
+    ;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    const from = try text_point(&s, "whole row", s.renderer.measure_text(.ui, "whole").width);
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try s.frame();
+    try t.expect(s.ctx.capture != .none);
+    const outside = try Testing.center_of(s.ctx, "prompt");
+    try s.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = outside,
+    } });
+    try s.frame();
+    try t.expectEqual(.none, s.ctx.capture);
+    try t.expect(s.app.view.selection.anchor == null);
+    try t.expect(s.app.view.selection.end == null);
+    try t.expectEqualStrings("", s.renderer.clipboard_text());
+    try s.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    try s.frame();
+    try t.expectEqualStrings("whole row", s.renderer.clipboard_text());
+}
+
+test "timeline selection: nonadjacent messages and a replaced anchor leave no range" {
+    var s: Screen = undefined;
+    const rows =
+        \\{"id":"a","kind":"user_message","status":"completed","data":{"text":"first"}},
+        \\{"id":"b","kind":"user_message","status":"completed","data":{"text":"second"}},
+        \\{"id":"c","kind":"user_message","status":"completed","data":{"text":"third"}}
+    ;
+    try s.init(pixels, prefix ++ rows ++ "]}");
+    defer s.deinit();
+    const from = try text_point(&s, "first", 8);
+    const distant = try text_point(&s, "third", 8);
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try s.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = distant,
+    } });
+    try s.frame();
+    try t.expectEqual(.none, s.ctx.capture);
+    try t.expect(s.app.view.selection.anchor == null);
+    try t.expect(s.app.view.selection.end == null);
+
+    const adjacent = try text_point(&s, "second", 16);
+    try s.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = from } });
+    try s.renderer.push(.{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = adjacent,
+    } });
+    try s.frame();
+    try t.expect(s.app.view.selection.end != null);
+    const replaced =
+        \\{"id":"r","kind":"user_message","status":"completed","data":{"text":"replacement"}}
+    ;
+    try s.load(prefix ++ replaced ++ "]}");
+    try s.renderer.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .super = true },
+    } });
+    try s.frame();
+    try t.expect(s.app.view.selection.anchor == null);
+    try t.expect(s.app.view.selection.end == null);
+    try t.expectEqualStrings("", s.renderer.clipboard_text());
+}
+
 test "timeline find: Cmd F directs typed text to the query and leaves the shell regions" {
     for ([_]ymui.Metrics{ cells, pixels }) |metrics| {
         var s: Screen = undefined;
