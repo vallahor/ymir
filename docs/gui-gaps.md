@@ -25,10 +25,10 @@ navigation.
 | Window, sidebar and sessions | 22 | 27 | 113 | 162 |
 | Composer, menus and dialogs | 43 | 33 | 130 | 206 |
 | Timeline, workers and split views | 23 | 36 | 228 | 287 |
-| Status, notifications and diagnostics | 9 | 7 | 66 | 82 |
+| Status, notifications and diagnostics | 12 | 6 | 64 | 82 |
 | Settings | 0 | 30 | 189 | 219 |
 | Shared UI and renderer | 29 | 14 | 18 | 61 |
-| **Total** | **126** | **147** | **744** | **1017** |
+| **Total** | **129** | **146** | **742** | **1017** |
 
 These are counts of individual behaviors, not a percentage of engineering effort. A missing screen can account for
 many missing actions.
@@ -1021,11 +1021,11 @@ many missing actions.
 |---|---|---|---|---|---|
 | Stack notices; evict oldest at capacity | `src/gui/app_toasts.odin:75` | done | `ui/app/toasts.zig:79` removes the oldest before appending the fifth. | S | none |
 | Expire error toast | `src/gui/app_toasts.odin:89` | done | `ui/app/toasts.zig:90` sets an eight-second deadline. | S | Frame clock |
-| Repeat same error | `src/gui/app_toasts.odin:90` | missing | `ui/app/toasts.zig:90` pushes another failure instead of extending the last matching toast. | S | Toast queue |
+| Repeat same error | `src/gui/app_toasts.odin:90` | done | `b2f8973` The last matching failure keeps its place and extends its deadline. `ui/app/screens_test.zig:1425–1451`. | S | Toast queue |
 | Hold stack while hovered | `src/gui/app_toasts.odin:167` | done | `ui/app/toasts.zig:160` extends expiry before removing expired items. | S | Pointer hit testing |
 | Copy error and acknowledge copy | `src/gui/app_toasts.odin:206` | done | `ui/app/toasts.zig:211` copies the text and sets Copied. | S | Clipboard |
 | Dismiss an individual toast | `src/gui/app_toasts.odin:199` | done | `ui/app/toasts.zig:219` routes the close button to removal by index. | S | none |
-| Informational toast without an action | `src/gui/app_toasts.odin:103` | missing | `ui/app/toasts.zig:38` accepts only failure and disk kinds. | S | Info kind |
+| Informational toast without an action | `src/gui/app_toasts.odin:103` | done | `b2f8973` A fresh information or warning notice gets a close button and no action. `ui/app/screens_test.zig:1453–1504`. | S | Info kind |
 | Notify at launch about unseen crashes | `src/gui/app_toasts.odin:108` | missing | `ui/app/toasts.zig:38` has no crash notice with count and newest log path. | M | Crash-log discovery |
 | Open Storage from disk warning | `src/gui/app_toasts.odin:139` | partial | `ui/app/app.zig:645` discards the toast action; See what takes it has no destination. | M | Storage screen |
 | Undo hiding a session | `src/gui/app_toasts.odin:123` | missing | `ui/app/toasts.zig:38` has no undo kind carrying a session reference. | M | Sidebar session visibility |
@@ -1034,7 +1034,7 @@ many missing actions.
 | Reopen closed session from toast | `src/gui/app_toasts.odin:132` | missing | `ui/app/toasts.zig:38` has no undo action retaining the closed session. | M | Session reopen |
 | Cmd+Z invokes latest eligible undo | `src/gui/app_toasts.odin:146` | missing | `ui/app/toasts.zig:38` has no undoable toast or focus-aware keyboard dispatch. | S | Undo actions |
 | Produce low-space toast from live disk observations | `src/gui/app_disk.odin:23` | partial | `ui/app/toasts.zig:102` Thresholds and rearming work for supplied values; the only GUI call found is fixture input at ui/gui/main.zig:429, not a live disk poll. | M | Host free-space sampler |
-| Route live errors to the toast stack | `src/gui/app_toasts.odin:81` | partial | `ui/app/toasts.zig:89` Renderer accepts a failure; GUI population at ui/gui/main.zig:428 consumes fixture errors, not live session failures. | S | Error event routing |
+| Route live errors to the toast stack | `src/gui/app_toasts.odin:81` | done | `b2f8973` A fresh failed message or error notice in the open session reaches the copyable toast. Snapshot, stale and other-session events do not. `ui/app/screens_test.zig:1506–1552`. | S | Error event routing |
 | Warn when a run loses its prompt cache | `src/gui/app_spend_watch.odin:47` | missing | `ui/app/toasts.zig:38` No informational toast triggered by repeated rewrites. | M | cache history |
 | Warn about a worker cost outlier | `src/gui/app_spend_watch.odin:69` | missing | `ui/app/toasts.zig:38` Live stats do not compare worker cost to its peers and warn. | M | worker costs |
 | Warn when weekly quota will run out before reset | `src/gui/app_spend_watch.odin:83` | missing | `ui/app/status.zig:349` The weekly bar has no burn-rate warning. | S | quota windows |
