@@ -38,7 +38,10 @@ const wire = ymir_client.wire;
 const headless_run = @import("headless_run.zig");
 
 /// The debug log of a Debug build (ymui logs each handled key) is noise for a window.
-pub const std_options: std.Options = .{ .log_level = .warn };
+pub const std_options: std.Options = .{
+    .log_level = .warn,
+    .log_scope_levels = &.{.{ .scope = .ymui_drag, .level = .info }},
+};
 
 const USAGE =
     \\usage: ymir [--frames N] [--metrics] [--size WxH] [DISPLAY] [FOLDER]
@@ -69,7 +72,8 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buffer);
     const out = &stdout.interface;
     defer out.flush() catch {};
-    const options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
+    var options = options_of(args[1..]) catch return fail(err_out, USAGE, .{});
+    options.display.log_drag = init.environ_map.get("YMIR_LOG_DRAG") != null;
     var memory = gui.frame_stats.CountingAllocator.init(init.io, init.gpa);
     const gpa = if (options.metrics) memory.allocator() else init.gpa;
     switch (options.mode) {
@@ -518,7 +522,11 @@ fn fail(
 }
 
 fn window_options(title: [:0]const u8, options: Arguments) gui.window.Options {
-    var window: gui.window.Options = .{ .title = title, .display = options.display, .paint_mode = options.paint_mode };
+    var window: gui.window.Options = .{
+        .title = title,
+        .display = options.display,
+        .paint_mode = options.paint_mode,
+    };
     if (options.size_given) {
         window.width = options.width;
         window.height = options.height;
@@ -635,7 +643,9 @@ fn app_loop(
                 if (schedule.input) .input else .deadline;
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             schedule = .after_frame(&frame, renderer.now_ms());
-            pending = if (app.intent != .none) .intent else if (frames_max != null) .forced else null;
+            pending = if (app.intent != .none)
+                .intent
+            else if (frames_max != null) .forced else null;
             frames += 1;
             link.perform(app, client, arena, project) catch |err| switch (err) {
                 error.Closed, error.NotConnected => try link.relink(app, client, arena, project),

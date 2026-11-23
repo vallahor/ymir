@@ -97,8 +97,16 @@ test "recreate a lost target and paint its contents again" {
 }
 
 fn event_window(renderer: *Renderer) !void {
-    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
-    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_RENDER_DRIVER, "software", sdl.SDL_HINT_OVERRIDE));
+    try testing.expect(sdl.SDL_SetHintWithPriority(
+        sdl.SDL_HINT_VIDEO_DRIVER,
+        "dummy",
+        sdl.SDL_HINT_OVERRIDE,
+    ));
+    try testing.expect(sdl.SDL_SetHintWithPriority(
+        sdl.SDL_HINT_RENDER_DRIVER,
+        "software",
+        sdl.SDL_HINT_OVERRIDE,
+    ));
     try renderer.init(gpa, testing.io, .{ .width = 160, .height = 100 });
 }
 
@@ -155,8 +163,16 @@ test "resize the software window and paint the new target including its exposed 
     var expected = try reference(218, 133);
     defer expected.deinit(gpa);
     // The dummy video driver supplies real resize events without opening a desktop window.
-    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
-    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_RENDER_DRIVER, "software", sdl.SDL_HINT_OVERRIDE));
+    try testing.expect(sdl.SDL_SetHintWithPriority(
+        sdl.SDL_HINT_VIDEO_DRIVER,
+        "dummy",
+        sdl.SDL_HINT_OVERRIDE,
+    ));
+    try testing.expect(sdl.SDL_SetHintWithPriority(
+        sdl.SDL_HINT_RENDER_DRIVER,
+        "software",
+        sdl.SDL_HINT_OVERRIDE,
+    ));
     var renderer: Renderer = undefined;
     try renderer.init(gpa, testing.io, .{ .width = 160, .height = 100 });
     defer renderer.deinit();
@@ -172,10 +188,14 @@ test "resize the software window and paint the new target including its exposed 
     try testing.expectEqual(1, renderer.last_paint.composites);
     // Read the persistent texture itself, not the unspecified post-present backbuffer.
     try testing.expect(sdl.SDL_SetRenderTarget(renderer.sdl_renderer, renderer.target_texture));
-    const snapshot = sdl.SDL_RenderReadPixels(renderer.sdl_renderer, null) orelse return error.ReadPixels;
+    const snapshot = sdl.SDL_RenderReadPixels(renderer.sdl_renderer, null) orelse
+        return error.ReadPixels;
     defer sdl.SDL_DestroySurface(snapshot);
     try testing.expect(sdl.SDL_SetRenderTarget(renderer.sdl_renderer, null));
-    const rgba: *sdl.SDL_Surface = sdl.SDL_ConvertSurface(snapshot, sdl.SDL_PIXELFORMAT_RGBA32) orelse return error.ConvertPixels;
+    const rgba: *sdl.SDL_Surface = sdl.SDL_ConvertSurface(
+        snapshot,
+        sdl.SDL_PIXELFORMAT_RGBA32,
+    ) orelse return error.ConvertPixels;
     defer sdl.SDL_DestroySurface(rgba);
     try testing.expectEqual(@as(i32, @intCast(expected.width)), rgba.w);
     try testing.expectEqual(@as(i32, @intCast(expected.height)), rgba.h);
@@ -185,6 +205,10 @@ test "resize the software window and paint the new target including its exposed 
     const stride: usize = @intCast(rgba.pitch);
     const bytes = expected.width * 4;
     for (0..expected.height) |row| {
-        try testing.expectEqualSlices(u8, expected.pixels[row * bytes ..][0..bytes], pixels[row * stride ..][0..bytes]);
+        try testing.expectEqualSlices(
+            u8,
+            expected.pixels[row * bytes ..][0..bytes],
+            pixels[row * stride ..][0..bytes],
+        );
     }
 }

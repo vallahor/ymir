@@ -346,7 +346,7 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.
 
 const TabAction = enum { none, select, close, pin };
 const CenterTab = struct {
-    key: Key = .none,
+    id: ymui.Id,
     tag: []const u8,
     label: []const u8,
     worker: bool = false,
@@ -357,7 +357,7 @@ const CenterTab = struct {
 
 /// The hit box stays the full height, even when its background is the shorter hover pill.
 fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Error!TabAction {
-    const id = try ctx.make_id(@src(), tab.key);
+    const id = tab.id;
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .click = false });
     try ymui.element.box_open(ctx, id, .{
         .tag = tab.tag,
@@ -408,7 +408,10 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     if (pin) return .pin;
     // Dispatch the close first so its events do not also select the tab.
     if (closed) return .close;
-    if (hit.target) |target| if (ymui.element.clicked(ctx, @src(), target)) return .select;
+    if (hit.target) |target| {
+        const selected = if (tab.worker) ymui.drag.source(ctx, @src(), target, .tab, .horizontal) else ymui.element.clicked(ctx, @src(), target);
+        if (selected) return .select;
+    }
     return .none;
 }
 
@@ -452,6 +455,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
     const main = try center_tab(view, ctx, sizes, .{
+        .id = try ctx.make_id(@src(), .none),
         .tag = "main_tab",
         .label = "Main",
         .active = active == null,
@@ -463,11 +467,14 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
     const picked = try view_launcher(view, ctx, sizes, .center, app);
     var act: TabAction = .none;
     var index: u32 = 0;
+    var ids: [@import("worker_tabs.zig").WORKERS_MAX]ymui.Id = undefined;
     for (0..app.worker_tab_count()) |i| {
         const worker: u32 = @intCast(i);
         var buf: [TAG_BYTES_MAX]u8 = undefined;
+        // Use the session identity: a fresh roster may assign the worker another index.
+        ids[i] = try ctx.make_id(@src(), .{ .number = std.hash.Wyhash.hash(0, app.worker_tab_id(worker)) });
         const result = try center_tab(view, ctx, sizes, .{
-            .key = .{ .text = app.worker_tab_id(worker) },
+            .id = ids[i],
             .tag = std.mem.print(&buf, "worker_tab_{d}", .{worker}) catch unreachable,
             .label = app.worker_tab_label(worker),
             .active = active == worker,
@@ -480,6 +487,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
             index = worker;
         }
     }
+    try drop_worker(ctx, app, ids[0..app.worker_tab_count()]);
     strip_end(ctx);
     // The tab list must stay valid until all its elements close.
     switch (act) {
@@ -490,6 +498,33 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
     }
     ctx.refresh(@src());
     return picked;
+}
+
+/// Resolve both directions after all sources have seen the release. The insertion
+/// marker uses the same group-clamped slot that will receive the drop.
+fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
+    if (ctx.drag.name != .tab or ctx.drag.phase == .idle or ctx.drag.phase == .armed) return;
+    const from: u32 = @intCast(std.mem.findScalar(ymui.Id, ids, ctx.drag.owner) orelse return);
+    const strip_id = ctx.scope.items[ctx.scope.items.len - 1];
+    const strip = ctx.target_of(strip_id) orelse return;
+    if (!ymui.drag.over(ctx, @src(), strip, .tab)) return;
+    var slot: u32 = 0;
+    for (ids) |id| {
+        const box = ctx.box_of(id) orelse return;
+        if (ctx.drag.position.x < box.center().x) break;
+        slot += 1;
+    }
+    const dest = app.workers.destination(from, slot);
+    if (ymui.drag.take(ctx, @src(), strip, .tab) != null) {
+        app.workers.move(from, dest);
+        ctx.refresh(@src());
+        return;
+    }
+    if (dest == from) return;
+    const edge = ctx.box_of(ids[dest]) orelse return;
+    const line: f32 = @floatFromInt(ctx.metrics.border(.thin));
+    const x = if (from < dest) edge.x + edge.width else edge.x;
+    try ymui.drag.preview(ctx, @src(), .{ .x = x - line, .y = edge.y, .width = line * 2, .height = edge.height }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
 fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {

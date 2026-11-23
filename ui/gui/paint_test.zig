@@ -188,6 +188,61 @@ test "gui paint: each command kind at density 2, in the frame's order" {
     try std.testing.expectEqual(bold.y, bold_again.y);
 }
 
+fn draw_custom(recorder: *Recorder, effect: @FieldType(Command.Kind, "custom")) !void {
+    const command: Command = .{
+        .box = .{ .x = 10, .y = 10, .width = 72, .height = 20 },
+        .kind = .{ .custom = effect },
+    };
+    const frame: Frame = .{
+        .metrics = .pixels(.{ .width = 100, .height = 100 }, 1),
+        .commands = &.{command},
+        .data = &.{},
+        .text = "A",
+    };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    try paint.paint(&frame, recorder, fixture.resources(), scale_of(1), CLEAR);
+}
+
+test "gui custom dispatch: a plain custom color emits no paint" {
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try draw_custom(&recorder, .{ .color = RED });
+    try std.testing.expectEqualStrings("", recorder.written());
+}
+
+test "gui custom dispatch: the shimmer paints its glyph through nine clips" {
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try draw_custom(&recorder, .{ .shimmer = .{
+        .sweep = .{ .width = 72, .phase = 0.5 },
+        .text = .{ .start = 0, .len = 1 },
+        .base = WHITE,
+        .peak = RED,
+    } });
+    try std.testing.expectEqual(9, recorder.image_count);
+    try std.testing.expectEqual(9, std.mem.count(u8, recorder.written(), "clip none\n"));
+    try std.testing.expect(std.mem.startsWith(u8, recorder.written(), "clip 10,10 8x20\n"));
+}
+
+test "popup drag: the GUI shadow paints outside the card before the fill" {
+    const box: ymui.metrics.Rect = .{ .x = 30, .y = 30, .width = 30, .height = 20 };
+    const commands = [_]Command{
+        .{ .box = box, .kind = .{ .custom = .{ .popup_shadow = .{ .color = .{ .a = 110 }, .offset_y = 6, .blur = 12, .radius = 4 } } } },
+        .{ .box = box, .kind = .{ .rectangle = .{ .color = RED } } },
+    };
+    const frame: Frame = .{ .metrics = .pixels(.{ .width = 100, .height = 100 }, 1), .commands = &commands, .data = &.{}, .text = "" };
+    var fixture: Fixture = try .init();
+    defer fixture.deinit();
+    var recorder: Recorder = .init();
+    defer recorder.deinit();
+    try paint.paint(&frame, &recorder, fixture.resources(), scale_of(1), CLEAR);
+    const ink = recorder.written();
+    const shadow = std.mem.find(u8, ink, "#0000000d") orelse return error.MissingShadow;
+    const card = std.mem.find(u8, ink, "fill 30,30 30x20") orelse return error.MissingCard;
+    try std.testing.expect(shadow < card);
+}
+
 test "gui paint: a scissor end with no start and a clip past the depth limit are errors" {
     var fixture: Fixture = try .init();
     defer fixture.deinit();
