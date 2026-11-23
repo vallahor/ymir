@@ -38,14 +38,12 @@ text 270,41.5 28x14 role=small color=text "Main"
 text 316,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x234 color=surface radius=card
 text 272,66 176x16 role=ui color=muted "Send a prompt to start"
-composer_hill 563,148 32x18
-text 572,152 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
-scissor_start 268,166 622x20
-scissor_start 268,168 596x16
-text 268,168 192x16 role=ui color=danger "conflict: a command runs" tag=notice
+scissor_start 280,148 572x16
+text 280,148 192x16 role=ui color=danger "conflict: a command runs" tag=notice
 scissor_end 0,0 0x0
-text 873,169 14x14 role=ui color=faint "×" icon=close
-scissor_end 0,0 0x0
+text 861,149 14x14 role=ui color=faint "×" icon=close
+composer_hill 563,168 32x18
+text 572,172 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,186 622x100
 rectangle 268,186 622x100 color=input radius=pill tag=prompt_card
 scissor_start 274,190 610x60

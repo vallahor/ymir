@@ -96,6 +96,8 @@ pub const Intent = union(enum) {
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
+    /// `/ymir-trust` as a `turn/start` text: the agent trusts the session's working tree.
+    trust,
     list_paths: @import("session_views.zig").Id,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
@@ -182,6 +184,9 @@ pub const App = struct {
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
     skills: skills_menu_file.SkillsMenu = .{},
+    /// The card of the skills popup that the status row's "Skills (N)" opens; none before it
+    /// was drawn.
+    skills_card: ymui.Id = .none,
     grammars: grammar_card_file.GrammarCard = .{},
     status: status_file.Status = .{},
     /// The item of the last shell line this app sent, for Escape.
@@ -680,7 +685,10 @@ pub const App = struct {
     pub fn take_intent(app: *App) Intent {
         const intent = app.intent;
         app.intent = .none;
-        if (intent == .none and app.diff_pending and app.panels.shown(.right)) {
+        // The server reads no Git diff of an untrusted tree: the diff waits for the trust.
+        if (intent == .none and app.diff_pending and app.panels.shown(.right) and
+            !app.status.untrusted)
+        {
             app.diff_pending = false;
             return .load_diff;
         }
@@ -780,16 +788,9 @@ pub const App = struct {
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         } else if (app.status.more.card != .none) {
-            const has_skills = app.skills_button() != null;
-            switch (app.status.more.take_input(ctx, has_skills, app.skills.shown)) {
-                .skills => {
-                    ctx.focus = .none;
-                    app.toggle_skills(ctx);
-                },
-                .closed => app.skills.close(),
-                .none => {},
-                .opened => unreachable,
-            }
+            app.more_input(ctx);
+        } else if (app.skills.shown) {
+            app.skills_dismiss(ctx, false);
         }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
@@ -817,6 +818,11 @@ pub const App = struct {
                     &app.palette,
                 )) |choice| try app.skills_choice(ctx, choice);
                 if (!app.skills.shown) app.status.more.card = .none;
+                // A press that waited for the list's keys: the More bar or the popup takes it now.
+                if (app.status.more.card != .none and !app.palette.shown) app.more_input(ctx);
+                if (app.skills.shown and app.status.more.card == .none) {
+                    app.skills_dismiss(ctx, true);
+                }
             } else if (!finding and app.focus == .composer) {
                 if (app.composer.editing == .none) {
                     try app.menu_keys(ctx);
@@ -887,7 +893,10 @@ pub const App = struct {
         const available = @max(0, pane_height - bottom);
         const lines_total = frame_metrics.lines_in(available);
         const status_lines: u16 = @min(1, lines_total);
-        const status_height = @as(f32, @floatFromInt(status_lines)) * frame_metrics.line;
+        // In the window the notice is one line above the status row.
+        const notice_row = pixels and status_lines > 0 and app.composer.notice_len > 0;
+        const status_height = @as(f32, @floatFromInt(status_lines + @intFromBool(notice_row))) *
+            frame_metrics.line;
         const width = composer_file.Composer.card_width(frame_metrics, cards.center);
         const prompt = app.composer.extent(ctx, pane_height, width);
         const prompt_height = @min(prompt.height, available - status_height);
@@ -933,16 +942,17 @@ pub const App = struct {
         var ink_adjust: f32 = 0;
         if (pixels and status_lines > 0 and cards.center > 0) {
             const flow_height = @as(f32, @floatFromInt(flow_lines)) * frame_metrics.line;
+            const row_height = frame_metrics.line;
             const row_y = frame_metrics.size.height - sizes.gap - bottom - prompt_height -
-                status_height - flow_height;
+                row_height - flow_height;
             // The row stays against the prompt (or the card below it). Only its upper gap
             // changes. Without fonts use the entire slot: the adjustment is zero.
             if (ctx.cap_ink(.small, .{
                 .x = 0,
                 .y = row_y,
                 .width = width,
-                .height = status_height,
-            })) |ink| ink_adjust = ink.top - (status_height - ink.bottom);
+                .height = row_height,
+            })) |ink| ink_adjust = ink.top - (row_height - ink.bottom);
         }
         if (cards.center > 0) try app.draw_center(ctx, .{
             .width = cards.center,
@@ -952,6 +962,7 @@ pub const App = struct {
             .prompt_height = prompt_height,
             .visible_lines = prompt.visible_lines,
             .status_lines = status_lines,
+            .notice = notice_row,
             .flow_lines = flow_lines,
             .popup = popup,
             .above = above,
@@ -1047,6 +1058,41 @@ pub const App = struct {
         return .{ .loaded = loaded, .open = app.skills.shown };
     }
 
+    /// The open More bar takes its keys and the presses outside it.
+    fn more_input(app: *App, ctx: *Context) void {
+        const has_skills = app.skills_button() != null;
+        switch (app.status.more.take_input(ctx, has_skills, app.skills.shown)) {
+            .skills => {
+                ctx.focus = .none;
+                app.toggle_skills(ctx);
+            },
+            .closed => app.skills.close(),
+            .none => {},
+            .opened, .trust => unreachable,
+        }
+    }
+
+    /// A press outside the skills popup closes it, and nothing under it takes the press. A
+    /// press on "Skills (N)" also closes it, so the button does not open it again. A press
+    /// after a key waits until the list took its keys (`keys_taken`): a key can open a modal
+    /// that takes the press.
+    fn skills_dismiss(app: *App, ctx: *Context, keys_taken: bool) void {
+        const card = ctx.box_of(app.skills_card) orelse return;
+        for (ctx.frame_events()) |event| {
+            if (event.handled) continue;
+            const mouse = switch (event.data) {
+                .mouse => |mouse| mouse,
+                .key => if (keys_taken) continue else return,
+                else => continue,
+            };
+            if (mouse.action != .press or card.contains(mouse.position)) continue;
+            ctx.drop_presses(@src());
+            app.skills.close();
+            ctx.refresh(@src());
+            return;
+        }
+    }
+
     /// A click on the "Skills (N)" button opens or closes its menu.
     fn toggle_skills(app: *App, ctx: *Context) void {
         ctx.refresh(@src());
@@ -1095,6 +1141,8 @@ pub const App = struct {
         prompt_height: f32,
         visible_lines: u16,
         status_lines: u16,
+        /// The window draws the composer's notice line above the status row.
+        notice: bool,
         flow_lines: u16,
         popup: Popup,
         above: bool,
@@ -1258,6 +1306,7 @@ pub const App = struct {
         if (finding and !app.view.find.shown) app.focus = app.view.find.saved_pane;
         if (pixels) {
             ymui.column_end(ctx);
+            if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
         if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
@@ -1313,6 +1362,25 @@ pub const App = struct {
         frame_layout.card_end(ctx);
     }
 
+    /// The status row's width in the window: the composer card's, inset 12 px on each side.
+    fn status_width(ctx: *const Context, center_width: f32) f32 {
+        const card = composer_file.Composer.card_width(&ctx.metrics, center_width);
+        return @max(0, card - 24 * ctx.metrics.line / 20);
+    }
+
+    /// The notice line above the status row: aligned with the row, its close at the right.
+    fn draw_notice(app: *App, ctx: *Context, center: Center) Error!void {
+        const width = status_width(ctx, center.width);
+        _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+        defer ymui.row_end(ctx);
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "notice_row",
+            .width = .{ .fixed = width },
+        });
+        defer ymui.column_end(ctx);
+        try app.composer.draw_notice(ctx, width);
+    }
+
     fn draw_status(app: *App, ctx: *Context, center: Center) Error!void {
         const button = app.skills_button();
         const eligible = ctx.metrics.unit == .pixel and
@@ -1330,8 +1398,7 @@ pub const App = struct {
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
         if (pixels) {
-            const card = composer_file.Composer.card_width(&ctx.metrics, width);
-            width = @max(0, card - 24 * ctx.metrics.line / 20);
+            width = status_width(ctx, width);
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
         }
         defer if (pixels) ymui.row_end(ctx);
@@ -1344,6 +1411,12 @@ pub const App = struct {
             },
             .closed => app.skills.close(),
             .skills => app.toggle_skills(ctx),
+            .trust => {
+                // Hidden until the agent reports the trust again: one click, one command.
+                app.status.untrusted = false;
+                app.ask(.trust);
+                ctx.refresh(@src());
+            },
         }
         if (action == .opened or app.status.more.card != .none) {
             if (try app.status.more.draw_bar(
@@ -1478,14 +1551,15 @@ pub const App = struct {
             app.menu.place(ctx, &app.palette, &app.status, &options);
         }
         options.card.tag = @tagName(popup);
-        switch (app.popup_style) {
-            .modal => _ = try ymui.layer_begin(ctx, @src(), options),
-            .flow => {
+        const card_id = switch (app.popup_style) {
+            .modal => try ymui.layer_begin(ctx, @src(), options),
+            .flow => flow: {
                 var card = options.card;
                 card.width = .grow;
-                _ = try ymui.box_begin(ctx, @src(), card);
+                break :flow try ymui.box_begin(ctx, @src(), card);
             },
-        }
+        };
+        if (popup == .skills) app.skills_card = card_id;
         switch (popup) {
             .none => unreachable,
             .card => {
