@@ -20,7 +20,7 @@ const Context = context.Context;
 const Error = context.Error;
 
 /// The pages; `none` shows the main gallery screen.
-pub const Page = enum(u8) { none, forms, values, choices, actions, canvas };
+pub const Page = enum(u8) { none, forms, values, choices, actions, canvas, tables };
 
 page: Page = .none,
 
@@ -64,6 +64,8 @@ locked: u32 = 1,
 actions_fired: u32 = 0,
 
 // canvas: no interactive state.
+// tables: the selected body row of the virtual table.
+tables_selected: ?u32 = null,
 
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
@@ -88,6 +90,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
             error.InvalidGeometry => unreachable,
             else => |context_error| return context_error,
         },
+        .tables => try kit.tables(ctx),
     }
     component.column_end(ctx);
 }
@@ -427,5 +430,75 @@ fn canvas_page(ctx: *Context) @import("canvas.zig").Error!void {
             .color = ink,
             .width = 0.55,
         });
+    }
+}
+
+/// A table with each alignment, a virtual table, and a borderless summary.
+fn tables(kit: *GalleryKit, ctx: *Context) Error!void {
+    const Table = @import("table.zig");
+    const name_width: f32 = if (ctx.metrics.unit == .cell)
+        14
+    else
+        ctx.metrics.control_height(.large) * 4;
+    {
+        const columns: []const Table.Column = &.{
+            .{ .heading = "Name", .width = .{ .fixed = name_width } },
+            .{ .heading = "State", .alignment = .center },
+            .{ .heading = "Count", .width = .{ .percent = 0.25 }, .alignment = .right },
+        };
+        var table = try Table.table_begin(ctx, @src(), columns, 2, .{ .tag = "tables_small" });
+        for ([_][3][]const u8{ .{ "Science and design team", "Ready", "17" }, .{
+            "Support", "Waiting", "5",
+        } }, 0..) |data, index| {
+            _ = try table.row(ctx, .{ .body = @intCast(index) }, .{});
+            for (data) |value| try table.cell(ctx, value, .{});
+            table.row_end(ctx);
+        }
+        _ = try table.row(ctx, .footer, .{});
+        try table.cell(ctx, "Total", .{});
+        try table.cell(ctx, "", .{});
+        try table.cell(ctx, "22", .{});
+        table.row_end(ctx);
+        try table.table_end(ctx);
+    }
+    {
+        const columns: []const Table.Column = &.{
+            .{ .heading = "Record" },
+            .{ .heading = "Queue", .width = .fit },
+        };
+        var table = try Table.table_begin(ctx, @src(), columns, 1000, .{
+            .tag = "tables_virtual",
+            .visible_rows = 5,
+            .selectable = true,
+            .selected = kit.tables_selected,
+        });
+        for (table.first..table.end) |index| {
+            var name: [32]u8 = undefined;
+            const label = std.mem.print(&name, "Record {d}", .{index + 1}) catch unreachable;
+            if (try table.row(ctx, .{ .body = @intCast(index) }, .{})) {
+                kit.tables_selected = @intCast(index);
+                ctx.refresh(@src());
+            }
+            try table.cell(ctx, label, .{});
+            try table.cell(ctx, if (index % 2 == 0) "Main" else "Secondary", .{});
+            table.row_end(ctx);
+        }
+        try table.table_end(ctx);
+    }
+    {
+        const columns: []const Table.Column = &.{
+            .{ .heading = "Measure", .width = .fit },
+            .{ .heading = "Value" },
+        };
+        var table = try Table.table_begin(ctx, @src(), columns, 1, .{
+            .tag = "tables_borderless",
+            .variant = .borderless,
+            .caption = "Traffic in the last hour",
+        });
+        _ = try table.row(ctx, .{ .body = 0 }, .{});
+        try table.cell(ctx, "Requests", .{});
+        try table.cell(ctx, "1200", .{});
+        table.row_end(ctx);
+        try table.table_end(ctx);
     }
 }
