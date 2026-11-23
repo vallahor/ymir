@@ -526,6 +526,8 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
 
 /// The theme setting opens the picker with the cursor on the theme in force.
 fn open_themes(screen: *Screen) !void {
+    // The skills button waits for the session's lists and needs one skill.
+    try screen.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "pdf" }} }, .{}, &.{});
     try open_settings(screen);
     try screen.t.write_text("theme");
     try screen.t.press_key(.enter, .{});
@@ -626,11 +628,7 @@ test "app themes: the settings open the picker; Escape goes back to the theme se
     try screen.init(cells);
     defer screen.deinit();
     const app = &screen.app;
-    try open_settings(&screen);
-    try screen.t.write_text("theme");
-    try screen.t.press_key(.enter, .{});
-    try screen.settle();
-    try testing.expectEqual(.themes, app.palette.level);
+    try open_themes(&screen);
     try testing.expect(screen.ctx.find_tag("theme_chip") != null);
     try screen.t.press_key(.escape, .{});
     try screen.settle();

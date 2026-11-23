@@ -109,7 +109,7 @@ fn expect_record(screen: *Screen, fragment: []const u8) !void {
 }
 
 const FIELD_FOCUS = ymui.themes.hex("#5c76a5");
-const FIELD_EDGE = ymui.themes.hex("#2e2f3e");
+const FIELD_EDGE = ymui.themes.hex("#282938");
 
 fn expect_card_border(ctx: *const Context, color: ymui.command.Rgba, width: u16) !void {
     const id = ctx.find_tag("prompt_card") orelse return error.MissingCard;
