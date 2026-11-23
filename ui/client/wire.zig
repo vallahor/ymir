@@ -117,6 +117,7 @@ pub const Method = enum {
     @"command/interrupt",
     @"request/respond",
     @"commands/list",
+    @"skills/set",
     @"model/list",
     @"settings/read",
     @"settings/write",
@@ -470,6 +471,13 @@ pub const RespondParams = struct {
     decision: Value,
 };
 
+/// A skill in (`on`) or out of the session's context.
+pub const SkillsSetParams = struct {
+    session: []const u8,
+    name: []const u8,
+    on: bool,
+};
+
 pub const CommandInfo = struct {
     name: []const u8,
     description: []const u8 = "",
@@ -723,6 +731,7 @@ pub fn Params(comptime method: Method) type {
         .@"command/exec" => CommandExecParams,
         .@"command/interrupt" => CommandInterruptParams,
         .@"request/respond" => RespondParams,
+        .@"skills/set" => SkillsSetParams,
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
         .@"vcs/diff" => VcsDiffParams,
@@ -749,6 +758,7 @@ pub fn Result(comptime method: Method) type {
         .@"session/read" => SessionReadResult,
         .@"turn/start" => TurnStartResult,
         .@"turn/interrupt", .@"command/interrupt", .@"request/respond" => SeqResult,
+        .@"skills/set" => SeqResult,
         .@"queue/list" => QueueResult,
         .@"queue/cancel" => SeqResult,
         .@"queue/clear" => QueueClearResult,
