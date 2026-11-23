@@ -236,6 +236,11 @@ test "ymui style: the looks stack from normal to disabled" {
         Look{ .fill = .selection, .text = .faint },
         list.resolve(.{ .on = true, .hover = true, .active = true, .disabled = true }),
     );
+    var restyled = list;
+    restyled.looks.set(.focus, .{ .border = .focus, .fill = .input });
+    const combined = restyled.resolve(.{ .focus = true, .on = true });
+    try testing.expectEqual(ColorToken.selection, combined.fill);
+    try testing.expectEqual(ColorToken.focus, combined.border);
     const filled = defaults.get(.filled);
     try testing.expectEqual(ColorToken.border_focus, filled.resolve(.{ .hover = true }).border);
 }

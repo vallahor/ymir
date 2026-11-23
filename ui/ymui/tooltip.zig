@@ -202,6 +202,7 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         x: element.Align = .center,
         y: element.Align = .center,
         hint: []const u8 = "Tip\nTwo",
+        height: f32 = 120,
 
         pub fn run(screen: @This(), ctx: *Context) Error!void {
             _ = try element.box_begin(ctx, @src(), .{
@@ -221,6 +222,7 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         }
     };
     const long_hint: [800]u8 = @splat('w');
+    const many_lines = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21";
     const cases = [_]Screen{
         .{ .side = .below },
         .{ .side = .above },
@@ -228,11 +230,12 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         .{ .side = .beside, .x = .end },
         .{ .side = .above, .x = .start, .y = .start },
         .{ .side = .below, .hint = &long_hint },
+        .{ .side = .above, .hint = many_lines, .height = 700 },
     };
     for (cases) |screen| {
         const ctx = try Context.create(testing.allocator, .{});
         defer ctx.destroy(testing.allocator);
-        const size: @import("metrics.zig").Size = .{ .width = 800, .height = 120 };
+        const size: @import("metrics.zig").Size = .{ .width = 800, .height = screen.height };
         var t: @import("testing.zig").Testing = .init(testing.allocator, .pixels(size, 1));
         defer t.deinit();
         t.frame_ms = 0;
@@ -278,7 +281,7 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         try testing.expectEqual(1, fills);
         try testing.expectEqual(1, edges);
         try testing.expect(box.x >= 4 and box.x + box.width <= 796);
-        try testing.expect(box.y >= 4 and box.y + box.height <= 116);
+        try testing.expect(box.y >= 4 and box.y + box.height <= size.height - 4);
         if (screen.hint.len <= 7) {
             try testing.expectEqual(2, labels);
             try testing.expectEqual(34, box.height);
@@ -297,9 +300,28 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
                     } else try testing.expectEqual(owner.x + owner.width + 12, box.x);
                 },
             }
+        } else if (screen.height == 700) {
+            try testing.expectEqual(20, labels);
+            try testing.expectEqual(286, box.height);
         } else {
             try testing.expect(labels > 2);
             try testing.expect(box.width <= 560);
+        }
+        if (screen.side == .below and screen.hint.len <= 7) {
+            for ([_]u64{ 299, 300 }) |elapsed| {
+                try t.push(.{ .motion = .{ .position = .{ .x = 0, .y = 0 } } });
+                _ = try frame_run(ctx, &t, screen);
+                t.clock_ms += elapsed;
+                try t.move_to(ctx, "owner");
+                const resumed = try frame_run(ctx, &t, screen);
+                if (elapsed == 299) {
+                    try testing.expectEqual(null, resumed.wake_at_ms);
+                    try testing.expect(resumed.commands.len != 0);
+                } else {
+                    try testing.expectEqual(t.clock_ms + COLD_MS, resumed.wake_at_ms.?);
+                    try testing.expectEqual(0, resumed.commands.len);
+                }
+            }
         }
         try t.click(owner.center());
         const muted = try frame_run(ctx, &t, screen);
