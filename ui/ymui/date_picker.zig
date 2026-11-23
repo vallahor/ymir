@@ -5,6 +5,7 @@ const calendar_file = @import("calendar.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const buttons = @import("buttons.zig");
+const time_field = @import("time_field.zig");
 const popover = @import("popover.zig");
 const metrics = @import("metrics.zig");
 const id_file = @import("id.zig");
@@ -20,7 +21,7 @@ pub const PRESETS_MAX = 6;
 pub const Preset = struct {
     label: []const u8,
     tag: []const u8 = "",
-    value: union(enum) { date: Date, range: DateRange },
+    value: union(enum) { date: Date, range: DateRange, date_time: DateTime },
 };
 
 pub const DatePickerOptions = struct {
@@ -40,6 +41,35 @@ pub const DatePickerOptions = struct {
     presets: []const Preset = &.{},
 };
 
+pub const DateTime = struct {
+    date: Date,
+    time: time_field.Time,
+
+    pub fn valid(value: DateTime) bool {
+        return value.date.valid() and value.time.valid();
+    }
+};
+
+pub const TimeOptions = struct {
+    tag: []const u8 = "",
+    format: time_field.Format = .hour_24,
+    seconds: bool = false,
+    default_time: time_field.Time = .{},
+
+    fn truncate(options: TimeOptions, value: time_field.Time) time_field.Time {
+        return .{
+            .hour = value.hour,
+            .minute = value.minute,
+            .second = if (options.seconds) value.second else 0,
+        };
+    }
+};
+
+pub const DateTimePickerOptions = struct {
+    date: DatePickerOptions = .{},
+    time: TimeOptions = .{},
+};
+
 pub const Result = struct {
     changed: bool = false,
     opened: bool = false,
@@ -54,7 +84,7 @@ pub fn date_picker(
     value: *?Date,
     options: DatePickerOptions,
 ) Error!Result {
-    return picker(Date, ctx, src, value, options);
+    return picker(Date, ctx, src, value, options, .{});
 }
 
 /// Commit the range and close the popup after the second pick.
@@ -64,7 +94,19 @@ pub fn date_picker_range(
     value: *?DateRange,
     options: DatePickerOptions,
 ) Error!Result {
-    return picker(DateRange, ctx, src, value, options);
+    return picker(DateRange, ctx, src, value, options, .{});
+}
+
+/// Picking a day keeps the popup open for time edits. Picking the selected day closes it.
+/// Date and time changes go to the caller as they happen; closing does not undo them.
+pub fn date_time_picker(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    value: *?DateTime,
+    options: DateTimePickerOptions,
+) Error!Result {
+    std.debug.assert(options.time.default_time.valid());
+    return picker(DateTime, ctx, src, value, options.date, options.time);
 }
 
 fn picker(
@@ -73,6 +115,7 @@ fn picker(
     src: std.lang.SourceLocation,
     value: *?Value,
     options: DatePickerOptions,
+    time: TimeOptions,
 ) Error!Result {
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
@@ -92,12 +135,15 @@ fn picker(
     }
     var bytes: [RANGE_BYTES]u8 = undefined;
     const text = if (value.*) |selected|
-        display(Value, selected, options.format, &bytes)
+        display(Value, selected, options.format, time, &bytes)
     else
         null;
     try draw_trigger(ctx, hit, state.open, text, &options);
 
-    const grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
+    var grid = calendar_file.grid_size(&ctx.metrics, &options.calendar);
+    if (Value == DateTime) {
+        grid.height += ctx.metrics.gap(.sm) + ctx.metrics.control_height(options.size);
+    }
     const padding = element.box_padding(&ctx.metrics, .sm, .thin);
     const edges: f32 = @floatFromInt(2 * padding);
     const layout = preset_layout(Value, ctx, grid, edges, options.presets);
@@ -120,32 +166,84 @@ fn picker(
         const preset = try draw_presets(Value, ctx, &options);
         var settings = options.calendar;
         settings.focus_on_open = popup.opened;
-        const picked = if (Value == DateRange)
-            try calendar_file.calendar_range(ctx, @src(), value, settings)
-        else
-            try calendar_file.calendar(ctx, @src(), value, settings);
+        const picked = try draw_calendar(Value, ctx, value, settings, time, options.size);
         result.changed = result.changed or picked.changed;
-        if (preset) |chosen| {
+        if (preset) |selection| {
+            var chosen = selection;
+            if (Value == DateTime) chosen.time = time.truncate(chosen.time);
             result.changed = result.changed or !std.meta.eql(value.*, @as(?Value, chosen));
             value.* = chosen;
         }
-        if (picked.picked != null or preset != null) {
+        if (picked.close or preset != null) {
             state.open = false;
             ctx.focus = id;
-            ctx.refresh(src);
         }
+        // The trigger was drawn before the calendar and time field handled input.
+        if (result.changed or picked.close or preset != null) ctx.refresh(src);
     }
     return result;
 }
 
+const CalendarPick = struct { changed: bool, close: bool };
+
+fn draw_calendar(
+    comptime Value: type,
+    ctx: *Context,
+    value: *?Value,
+    settings: calendar_file.CalendarOptions,
+    time: TimeOptions,
+    size: metrics.ControlSize,
+) Error!CalendarPick {
+    if (Value == DateTime) return draw_date_time(ctx, value, settings, time, size);
+    const picked = if (Value == DateRange)
+        try calendar_file.calendar_range(ctx, @src(), value, settings)
+    else
+        try calendar_file.calendar(ctx, @src(), value, settings);
+    return .{ .changed = picked.changed, .close = picked.picked != null };
+}
+
+fn draw_date_time(
+    ctx: *Context,
+    value: *?DateTime,
+    settings: calendar_file.CalendarOptions,
+    options: TimeOptions,
+    size: metrics.ControlSize,
+) Error!CalendarPick {
+    _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .sm });
+    defer ctx.close();
+    var date: ?Date = if (value.*) |selected| selected.date else null;
+    const picked = try calendar_file.calendar(ctx, @src(), &date, settings);
+    var time = if (value.*) |selected| selected.time else options.default_time;
+    if (!time.valid()) time = options.default_time;
+    if (value.* == null or picked.changed) time = options.truncate(time);
+    const edited = try time_field.time_field(ctx, @src(), &time, .{
+        .tag = options.tag,
+        .size = size,
+        .format = options.format,
+        .seconds = options.seconds,
+        .disabled = settings.disabled or date == null,
+    });
+    if (date) |day| {
+        if (picked.changed or edited) value.* = .{ .date = day, .time = options.truncate(time) };
+    }
+    return .{
+        .changed = picked.changed or edited,
+        .close = picked.picked != null and !picked.changed,
+    };
+}
+
 fn preset_value(comptime Value: type, preset: Preset) ?Value {
     if (Value == DateRange) return switch (preset.value) {
-        .date => null,
+        .date, .date_time => null,
         .range => |range| range,
+    };
+    if (Value == DateTime) return switch (preset.value) {
+        .date, .range => null,
+        .date_time => |date_time| date_time,
     };
     return switch (preset.value) {
         .date => |date| date,
-        .range => null,
+        .range, .date_time => null,
     };
 }
 
@@ -200,6 +298,8 @@ fn draw_presets(
         }
         const allowed = if (Value == DateRange)
             options.calendar.allows_range(value)
+        else if (Value == DateTime)
+            value.valid() and options.calendar.allows(value.date)
         else
             options.calendar.allows(value);
         if (try buttons.button(ctx, @src(), preset.label, .{
@@ -241,6 +341,7 @@ fn display(
     comptime Value: type,
     value: Value,
     format: DateFormat,
+    time: TimeOptions,
     bytes: *[RANGE_BYTES]u8,
 ) ?[]const u8 {
     if (!value.valid()) return null;
@@ -248,10 +349,37 @@ fn display(
         bytes[0..10].* = date_text(value, format);
         return bytes[0..10];
     }
+    if (Value == DateTime) {
+        bytes[0..10].* = date_text(value.date, format);
+        return display_time(value.time, time, bytes);
+    }
     bytes[0..10].* = date_text(value.start, format);
     bytes[10..13].* = " - ".*;
     bytes[13..23].* = date_text(value.end, format);
     return bytes;
+}
+
+fn display_time(
+    value: time_field.Time,
+    options: TimeOptions,
+    bytes: *[RANGE_BYTES]u8,
+) []const u8 {
+    const twelve = options.format == .hour_12;
+    const hour = if (twelve) (value.hour + 11) % 12 + 1 else value.hour;
+    bytes[10] = ' ';
+    _ = std.mem.print(bytes[11..16], "{d:0>2}:{d:0>2}", .{
+        hour, value.minute,
+    }) catch unreachable; // The display fields are two digits each.
+    var length: u8 = 16;
+    if (options.seconds) {
+        _ = std.mem.print(bytes[16..19], ":{d:0>2}", .{value.second}) catch unreachable;
+        length = 19;
+    }
+    if (twelve) {
+        bytes[length..][0..3].* = if (value.hour < 12) " AM".* else " PM".*;
+        length += 3;
+    }
+    return bytes[0..length];
 }
 
 fn date_text(date: Date, format: DateFormat) [10]u8 {

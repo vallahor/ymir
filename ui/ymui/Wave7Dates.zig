@@ -30,6 +30,7 @@ calendar_range: ?calendar.DateRange = .{
 trip: ?calendar.DateRange = null,
 appointment: ?calendar.Date = NOVEMBER,
 start: time_field.Time = .{ .hour = 14, .minute = 30 },
+meeting: ?picker.DateTime = null,
 
 pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .md });
@@ -45,6 +46,15 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
         .presets = APPOINTMENT_PRESETS,
         .cleanable = true,
         .calendar = .{ .initial_date = NOVEMBER },
+    });
+    _ = try picker.date_time_picker(ctx, @src(), &page.meeting, .{
+        .date = .{
+            .tag = "wave8_meeting",
+            .placeholder = "Meeting date and time",
+            .cleanable = true,
+            .calendar = .{ .initial_date = NOVEMBER },
+        },
+        .time = .{ .format = .hour_12, .default_time = .{ .hour = 14, .minute = 30 } },
     });
     _ = try picker.date_picker_range(ctx, @src(), &page.trip, .{
         .tag = "wave8_trip_picker",
