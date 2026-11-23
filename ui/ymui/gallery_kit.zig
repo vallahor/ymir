@@ -27,6 +27,12 @@ page: Page = .none,
 // Each page keeps its fields in its own block below, so the pages change apart.
 
 // forms: fields, settings rows, sections.
+forms_wrap: bool = true,
+forms_density: u32 = 1,
+forms_name: [64]u8 = undefined,
+forms_name_len: u32 = 0,
+forms_email: [64]u8 = undefined,
+forms_email_len: u32 = 0,
 
 // values: sliders and number inputs.
 values_level: f32 = 0.4,
@@ -81,8 +87,94 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
 
 /// Fields, settings rows and section headers.
 fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
-    _ = kit;
-    _ = try element.label(ctx, @src(), "Fields and settings rows", .{ .color = .muted });
+    const settings = @import("settings_row.zig");
+    const field = @import("field.zig");
+    const input = @import("text_input.zig");
+    const pixel = ctx.metrics.unit == .pixel;
+    const scale = ctx.metrics.line / 20;
+    const line = ctx.metrics.control_height(.medium);
+    _ = try settings.page_column_begin(ctx, @src(), .{ .tag = "forms_column" });
+    defer settings.page_column_end(ctx);
+
+    try settings.section_header(ctx, @src(), "Preferences", .{});
+    {
+        const row = try settings.settings_row_begin(ctx, @src(), .{
+            .tag = "forms_wrap_row",
+            .title = "Wrap text",
+            .description = "Wrap long lines so the whole message stays visible. " ++
+                "This applies to messages and previews, but not to terminal output.",
+            .dirty = kit.forms_wrap,
+        });
+        defer settings.settings_row_end(ctx);
+        if (row.reset) {
+            kit.forms_wrap = false;
+            ctx.refresh(@src());
+        }
+        if (try component.toggle(ctx, @src(), "Wrap", &kit.forms_wrap, .{
+            .tag = "forms_wrap",
+        })) ctx.refresh(@src());
+    }
+    {
+        const width: f32 = if (pixel) 240 * scale else 24;
+        _ = try settings.settings_row_begin(ctx, @src(), .{
+            .tag = "forms_name_row",
+            .title = "Display name",
+            .description = "Use this name in shared workspaces.",
+            .control_width = width,
+        });
+        defer settings.settings_row_end(ctx);
+        std.debug.assert(kit.forms_name_len <= kit.forms_name.len);
+        var buffer: input.TextBuffer = .{ .bytes = &kit.forms_name, .len = kit.forms_name_len };
+        _ = try input.text_input(ctx, @src(), &buffer, .{
+            .tag = "forms_name",
+            .accessible_label = "Display name",
+            .placeholder = "Your name",
+            .width = .{ .fixed = width },
+            .height = if (pixel) .{ .fixed = line } else null,
+        });
+        kit.forms_name_len = buffer.len;
+    }
+    {
+        _ = try settings.settings_row_begin(ctx, @src(), .{
+            .tag = "forms_density_row",
+            .title = "Density",
+            .description = "Choose how much space each list item uses.",
+        });
+        defer settings.settings_row_end(ctx);
+        const densities: []const []const u8 = &.{ "Compact", "Default", "Spacious" };
+        _ = try component.segmented(ctx, @src(), densities, &kit.forms_density, .{
+            .tag = "forms_density",
+            .accessible_label = "Density",
+        });
+    }
+
+    try settings.section_header(ctx, @src(), "Validation", .{});
+    const form_field = try field.field_begin(ctx, @src(), .{
+        .tag = "forms_email_field",
+        .label = "Email",
+        .description = "Use your work address for notifications.",
+        .error_text = if (kit.forms_email_len == 0) "Enter a work email address." else "",
+        .required = true,
+    });
+    defer field.field_end(ctx);
+    std.debug.assert(kit.forms_email_len <= kit.forms_email.len);
+    var buffer: input.TextBuffer = .{ .bytes = &kit.forms_email, .len = kit.forms_email_len };
+    {
+        // The embedded input uses this frame until it accepts an invalid state itself.
+        const frame = try ctx.make_id(@src(), .none);
+        const look = element.resolve(ctx, .input, .xs, .{ .invalid = form_field.invalid });
+        try element.styled_open(ctx, frame, look, .{ .width = .grow, .overlay_border = true });
+        defer ctx.close();
+        const result = try input.text_input(ctx, @src(), &buffer, .{
+            .tag = "forms_email",
+            .placeholder = "name@example.com",
+            .height = if (pixel) .{ .fixed = line } else null,
+            .embedded = true,
+            .embedded_padding = .text_pad,
+        });
+        if (result.changed) ctx.refresh(@src());
+    }
+    kit.forms_email_len = buffer.len;
 }
 
 /// Sliders, range sliders and number inputs.
