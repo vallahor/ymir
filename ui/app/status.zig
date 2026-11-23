@@ -477,7 +477,8 @@ pub const Status = struct {
             _ = try ymui.box_begin(ctx, @src(), .{
                 .width = if (pixels) .{ .fixed = if (percent > 0)
                     @min(meter_width, @max(height, meter_width * @as(f32, @floatFromInt(percent)) / 100))
-                else 0 } else .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
+                else
+                    0 } else .{ .percent = @as(f32, @floatFromInt(percent)) / 100 },
                 .height = .grow,
                 .fill = if (!pixels) .accent else if (percent < 70) .muted else if (percent < 90) .warning else .danger,
                 .radius = .round,
