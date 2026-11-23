@@ -45,7 +45,7 @@ rectangle 164,34 48x30 color=surface radius=round tag=main_tab
 text 174,41.5 28x14 role=small color=text "Main"
 text 220,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x734 color=surface radius=card
-scissor_start 188,80 586x580
+scissor_start 188,80 586x590
 rectangle 660,80 114x37.5 color=raised radius=bubble tag=user_bubble
 text 672,88 88x16 role=ui color=strong "Rename them"
 border 660,80 114x37.5 color=border kind=thin radius=bubble width=1,1,1,1 tag=user_bubble

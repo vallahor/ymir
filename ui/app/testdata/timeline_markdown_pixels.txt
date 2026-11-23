@@ -45,7 +45,7 @@ rectangle 164,34 48x30 color=surface radius=round tag=main_tab
 text 174,41.5 28x14 role=small color=text "Main"
 text 220,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 164,64 634x654 color=surface radius=card
-scissor_start 188,80 586x500
+scissor_start 188,80 586x510
 text 188,80 48x24 role=h1 color=strong "Plan"
 text 188,127 50x20 role=h2 color=strong "Steps"
 text 188,170.5 45x18 role=h3 color=strong "Notes"

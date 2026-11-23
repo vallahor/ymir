@@ -43,7 +43,7 @@ rectangle 124,34 48x30 color=surface radius=round tag=main_tab
 text 134,41.5 28x14 role=small color=text "Main"
 text 180,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 124,64 634x734 color=surface radius=card
-scissor_start 148,80 586x580
+scissor_start 148,80 586x590
 rectangle 276,80 458x59 color=raised radius=bubble tag=user_bubble
 text 288,88 432x16 role=ui color=strong "Please explain why the timeline cuts long lines at the"
 text 288,109.5 128x16 role=ui color=strong "edge of the pane"
