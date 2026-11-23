@@ -118,7 +118,7 @@ local function add(set, name, code, opts)
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     opts = opts or {}
     cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
-      wire = opts.wire, rules = opts.rules }
+      wire = opts.wire, rules = opts.rules, restart = opts.restart }
   end
 end
 local function lines_of(file)
@@ -176,6 +176,15 @@ add("harness", "outcome_barrier", {
   { want = { "No such file", "cleanup.txt" } })
 add("harness", "tests_log", 'local r = tests{}\ntext(r.text)\nif r.log then text(tools.bash{command = "test -f \'" ..\n' ..
   '  r.log .. "\' && echo log-exists"}) end', { want = { "log-exists" } })
+-- The restart scenario: the host dies after the worker's tool result and before main takes the completion notice,
+-- then starts again on the same state. Recovery keeps the run and its result, gives one notice and does not repeat
+-- the effect: tool_effects 1 and parent_notices 1 on each binary.
+add("cost", "supervisor_restart", {
+  'local r = start{task = "RESTART-WORKER: one effect", name = "restart worker", scout_skip = "parity"}\n' ..
+    'store("w", r.run)\ntext(r.text)',
+  'pcall(wait, {ids = {load("w")}, seconds = 30})\ntext(query{from = "runs", select = {"id", "state"}}.text)' },
+  { kind = "cost", restart = true, wire = { [1] = "restart" }, rules = { "user\tRESTART-WORKER\tcodemode\t" ..
+    json.encode({ language = "lua", code = 'text(tools.bash{command = "echo x >> \\"$HOME/effect.txt\\""})' }) } })
 -- The cost scenario: main discovers once, starts a worker with the scout evidence, the worker runs a focused test and
 -- keeps its log, main queries in one call, the context folds, main resumes. It records cost proxies, not equality.
 add("cost", "worker_flow", {
@@ -219,6 +228,11 @@ local temp = proc.run({ "/usr/bin/mktemp", "-d", "/tmp/yh.XXXXXXXX" }, { timeout
 assert(temp.ok, "cannot create a private parity root: " .. tostring(temp.stderr))
 local base = assert(temp.stdout:match("^(/tmp/yh%.%w+)%s*$"))
 local real_base = proc.run({ "/bin/pwd", "-P" }, { cwd = base }).stdout:gsub("%s+$", "")
+-- No host starts outside a fresh private /tmp root: the user's state and checkouts stay out of reach.
+if not (real_base:match("^/tmp/yh%.%w+$") or real_base:match("^/private/tmp/yh%.%w+$")) then
+  io.stderr:write("codemode_parity: refused: the run root " .. real_base .. " is not a private /tmp root\n")
+  os.exit(2)
+end
 
 local function replace_plain(text, from, to)
   if from == "" then return text end
@@ -321,17 +335,35 @@ end
 -- message once); repeated reads (read calls of a path read before, in the code of the codemode calls); prefix changes
 -- (a request of a conversation whose messages do not start with the messages of the conversation's last request).
 -- A conversation is the requests with the same first user message.
-local function cost_of(log)
+-- With home (the restart scenario) it also counts model switches (a request whose model is not the one before), the
+-- tool effects (lines of home/effect.txt) and the parent notices (distinct user messages of main's conversation that
+-- name the worker). The fake provider logs requests, not answers: usage and cost are unknown, not zero.
+local function cost_of(log, home)
   local m = { requests = 0, tool_result_bytes = 0, repeated_reads = 0, prefix_changes = 0, conversations = 0 }
+  local model, notices = nil, {}
+  if home then
+    m.model_switches, m.usage, m.parent_notices = 0, "unknown", 0
+    local effects = fs.read(path.join(home, "effect.txt")) or ""
+    m.tool_effects = select(2, effects:gsub("\n", ""))
+  end
   local seen_tool, seen_call, read_paths, last = {}, {}, {}, {}
   for line in (fs.read(log) or ""):gmatch("[^\n]+") do
     local ok, body = pcall(json.decode, line)
     if ok and type(body) == "table" and type(body.messages) == "table" then
       m.requests = m.requests + 1
+      if home then
+        if model ~= nil and body.model ~= model then m.model_switches = m.model_switches + 1 end
+        model = body.model
+      end
       local encoded, key = {}, nil
       for _, msg in ipairs(body.messages) do
         encoded[#encoded + 1] = json.encode(msg)
         if not key and msg.role == "user" then key = content_text(msg.content) or "" end
+        local said = msg.role == "user" and content_text(msg.content) or ""
+        if home and key and key:find(PROMPT, 1, true) and said:find("restart worker", 1, true) and not notices[said] then
+          notices[said] = true
+          m.parent_notices = m.parent_notices + 1
+        end
         if msg.role == "tool" then
           local t = content_text(msg.content) or ""
           local id = tostring(msg.tool_call_id) .. "\0" .. t
@@ -427,23 +459,31 @@ local function run_arm(bin, case, dir)
     handles[#handles + 1] = fake
     if not fake:wait_for("/v1", READY_MS) then return nil, "the fake provider did not start: " .. fake:screen() end
     local url = fake:screen():match("http://127%.0%.0%.1:%d+/v1")
-    local host = assert(proc.spawn({ "env", "-i", ENV_PATH, "HOME=" .. home, "TMPDIR=" .. tmp .. "/",
-      "YMIR_STATE_DIR=" .. state,
-      "YMIR_PROVIDER_FAKE_URL=" .. url, "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
-      bin, "--host", "--listen", "unix:" .. path.join(dir, "l"), "--state", state }, { cwd = home }))
-    handles[#handles + 1] = host
-    local ready = host:read_line(READY_MS)
-    local socket = ready and ready:match("^ready unix:(%S+)$")
-    if not socket then return nil, "the host did not start: " .. tostring(ready) .. " " .. host:stderr() end
-    conn = assert(sock.connect(socket))
+    local host
+    -- Starts the host on the state folder and connects; a second start is a restart on the same state.
+    local function start_host()
+      host = assert(proc.spawn({ "env", "-i", ENV_PATH, "HOME=" .. home, "TMPDIR=" .. tmp .. "/",
+        "YMIR_STATE_DIR=" .. state,
+        "YMIR_PROVIDER_FAKE_URL=" .. url, "YMIR_PROVIDER_FAKE_MODELS=m", "YMIR_MODEL=fake/m", "YMIR_TOOLS=all",
+        bin, "--host", "--listen", "unix:" .. path.join(dir, "l"), "--state", state }, { cwd = home }))
+      handles[#handles + 1] = host
+      local ready = host:read_line(READY_MS)
+      local socket = ready and ready:match("^ready unix:(%S+)$")
+      if not socket then return nil, "the host did not start: " .. tostring(ready) .. " " .. host:stderr() end
+      conn = assert(sock.connect(socket))
+      return true
+    end
+    local started, start_error = start_host()
+    if not started then return nil, start_error end
     local id = 0
     local events = {}
     local asked
-    local turns, done = 0, nil
+    local turns, done, seq = 0, nil, 0
     local function take(line)
       local m = json.decode(line)
       if m.method == "event" then
         events[#events + 1] = m.params
+        if type(m.params.seq) == "number" and m.params.seq > seq then seq = m.params.seq end
         if m.params.type == "turn.completed" then
           turns = turns + 1
           done = m.params
@@ -467,26 +507,47 @@ local function run_arm(bin, case, dir)
       end
       error(method .. ": no reply")
     end
-    call("initialize", { protocol_version = 1, client_info = { name = "codemode_parity", version = "0" } })
-    assert(conn:send(json.encode({ jsonrpc = "2.0", method = "initialized", params = {} })))
+    local function hello()
+      call("initialize", { protocol_version = 1, client_info = { name = "codemode_parity", version = "0" } })
+      assert(conn:send(json.encode({ jsonrpc = "2.0", method = "initialized", params = {} })))
+    end
+    hello()
     local created = call("session/create", { root = repo })
     local session = type(created.session) == "table" and created.session.id or created.session
     call("session/subscribe", { session = session, after_seq = 0 })
     for n = 1, #codes do
+      local before = turns
       call("turn/start", { session = session, input = { text = mark(n) } })
       local deadline = time.now() + TURN_MS / 1000
       for _ = 1, LINES_MAX do
-        if turns >= n then break end
+        if turns > before then break end
         local left = math.floor((deadline - time.now()) * 1000)
         if left <= 0 then break end
         local line = conn:recv(math.min(left, RECV_MS))
         if line then take(line) end
       end
-      if turns < n then
+      if turns <= before then
         return nil, ("no turn.completed for call %d in %d s%s"):format(n, TURN_MS // 1000,
           asked and (" (the server asked " .. asked .. ")") or "")
       end
-      if case.wire and case.wire[n] then call(case.wire[n], { session = session }) end
+      local wire = case.wire and case.wire[n]
+      if wire == "restart" then
+        -- The interrupt: the host dies once the worker's effect file exists (its tool result is in), before the
+        -- parent can take the completion notice; then it starts again on the same state.
+        local effect = path.join(home, "effect.txt")
+        local wait_end = time.now() + TURN_MS / 1000
+        while not fs.exists(effect) and time.now() < wait_end do time.sleep(0.05) end
+        if not fs.exists(effect) then return nil, "the worker made no effect before the restart" end
+        host:kill()
+        conn:close()
+        conn = nil
+        local again, again_error = start_host()
+        if not again then return nil, "restart: " .. tostring(again_error) end
+        hello()
+        call("session/subscribe", { session = session, after_seq = seq })
+      elseif wire then
+        call(wire, { session = session })
+      end
     end
     -- The codemode items in order; an item that completes again replaces its earlier state.
     local items, slot = {}, {}
@@ -503,7 +564,8 @@ local function run_arm(bin, case, dir)
     end
     if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
     if case.kind == "cost" then
-      local m = cost_of(log)
+      local m = cost_of(log, case.restart and home or nil)
+      m.logical_turns = turns
       return { text = json.encode(m), cost = m, is_error = false, failed = {} }
     end
     if case.kind == "description" then
