@@ -118,10 +118,16 @@ const FFF_FOLDER = "fff";
 /// The instruction files of the system tail, looked for in the launch folder.
 const INSTRUCTION_FILES = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 
+const BackendArg = union(enum) {
+    unspecified,
+    invalid,
+    selected: Backend,
+};
+
 const Args = struct {
     root: ?[]const u8 = null,
     session: ?[]const u8 = null,
-    backend: ?[]const u8 = null,
+    backend: BackendArg = .unspecified,
     cwd: ?[]const u8 = null,
     state: ?[]const u8 = null,
     /// `--worker`: the runner of a worker run. It has no session wire: it runs the run's
@@ -162,14 +168,18 @@ fn parse_args(args: []const []const u8) ?Args {
             .@"--model" => parsed.model = value,
             .@"--root" => parsed.root = value,
             .@"--session" => parsed.session = value,
-            .@"--backend" => parsed.backend = value,
+            .@"--backend" => parsed.backend = if (claude_module.backend_of(value)) |backend|
+                .{ .selected = backend }
+            else |_|
+                .invalid,
             .@"--cwd" => parsed.cwd = value,
             .@"--state" => parsed.state = value,
         }
     }
     if (parsed.worker) {
         // A worker's flags each need a value; the session runner's own flags are not its.
-        if (parsed.root != null or parsed.backend != null or parsed.state != null) return null;
+        if (parsed.root != null or parsed.backend != .unspecified or parsed.state != null)
+            return null;
         for ([_]?[]const u8{ parsed.session, parsed.cwd, parsed.session_db }) |value| {
             if (value == null or value.?.len == 0) return null;
         }
@@ -484,14 +494,18 @@ pub fn run(
     ) catch return fail.send(out, session_id, "the worker runner did not open: Session") else null;
     // "ymir" (the default), "claude-code", or "fake": the agent with no model. Another name
     // ends the runner before session.db is made.
-    const backend: ?Backend = if (parsed.backend) |text| claude_module.backend_of(text) catch {
-        _ = try fail.send(
-            out,
-            session_id,
-            Runner.open_error_text(&message_buffer, session_id, error.Backend, 0),
-        );
-        return 2;
-    } else null;
+    const backend: ?Backend = switch (parsed.backend) {
+        .unspecified => null,
+        .selected => |backend| backend,
+        .invalid => {
+            _ = try fail.send(
+                out,
+                session_id,
+                Runner.open_error_text(&message_buffer, session_id, error.Backend, 0),
+            );
+            return 2;
+        },
+    };
 
     const folders = paths.native_folders(arena, init.environ_map) catch return fail.send(
         out,
@@ -2949,7 +2963,23 @@ test "runner process: arguments" {
     try testing.expectEqualStrings("/r", parsed.root.?);
     try testing.expectEqualStrings("s_1", parsed.session.?);
     try testing.expectEqualStrings("a", parsed.cwd.?);
-    try testing.expect(parsed.backend == null);
+    try testing.expect(parsed.backend == .unspecified);
+    const backend_flag = @tagName(Flag.@"--backend");
+    const common = [_][]const u8{
+        @tagName(Flag.@"--root"),
+        parsed.root.?,
+        @tagName(Flag.@"--session"),
+        parsed.session.?,
+    };
+    const invalid = parse_args(&(common ++ [_][]const u8{ backend_flag, backend_flag })).?;
+    try testing.expect(invalid.backend == .invalid);
+    const selected = parse_args(&(common ++ [_][]const u8{
+        backend_flag, backend_flag,
+        backend_flag, @tagName(Backend.fake),
+    })).?;
+    try testing.expectEqual(Backend.fake, selected.backend.selected);
+    const default = parse_args(&(common ++ [_][]const u8{ backend_flag, &.{} })).?;
+    try testing.expectEqual(Backend.ymir, default.backend.selected);
     try testing.expect(parse_args(&.{ "--root", "/r" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session" }) == null);
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);
