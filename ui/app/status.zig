@@ -154,7 +154,7 @@ pub const SETTING_KEYS: [SETTINGS.len][]const u8 = keys: {
     break :keys keys;
 };
 
-const THINKING_SETTING = setting_index("thinking").?;
+pub const THINKING_SETTING = setting_index("thinking").?;
 const THINKING_SOURCES: std.EnumArray(wire.SettingLayer, []const u8) = .init(.{
     .default = "",
     .session = "",
@@ -176,12 +176,37 @@ pub const MODE_SETTING: u8 = 0;
 pub const SANDBOX_SETTING: u8 = 3;
 pub const Mode = enum(u8) { read_only, ask, auto, full };
 pub const MODE_NAMES = [_][]const u8{ "Read-only", "Ask", "Auto", "Full access" };
+pub const MODE_DETAILS = [_][]const u8{
+    "No edits. Only read-only commands run.",
+    "Confirm edits and commands that are not read-only.",
+    "Edit the project. Ask for risky commands and paths outside the project.",
+    "No questions. Hard locks still apply.",
+};
+
+pub const Thinking = enum(u8) { adaptive, off, low, medium, high, xhigh };
+pub const ThinkingSet = std.EnumSet(Thinking);
+const ThinkingProvider = enum { anthropic, responses, chat, glm, child };
+const THINKING_PROVIDERS = std.StaticStringMap(ThinkingProvider).initComptime(.{
+    .{ "anthropic", .anthropic },
+    .{ "claude-subscription", .anthropic },
+    .{ "openai-chatgpt", .responses },
+    .{ "openai-codex", .responses },
+    .{ "openai-responses", .responses },
+    .{ "openai", .chat },
+    .{ "openrouter", .chat },
+    .{ "zai", .glm },
+    .{ "zai-api", .glm },
+    .{ "claude-code", .child },
+});
 
 comptime {
     assert(std.mem.eql(u8, SETTINGS[MODE_SETTING].key, "mode"));
     assert(std.mem.eql(u8, SETTINGS[SANDBOX_SETTING].key, "sandbox"));
     assert(std.mem.eql(u8, SETTINGS[THEME_SETTING].key, "theme"));
     assert(SETTINGS.len < std.math.maxInt(u8));
+    for (std.enums.values(Thinking), SETTINGS[THINKING_SETTING].values) |level, name| {
+        assert(std.mem.eql(u8, @tagName(level), name));
+    }
     for (SETTINGS) |setting| assert(setting.values.len < std.math.maxInt(u8));
 }
 
@@ -265,14 +290,46 @@ pub const Status = struct {
         const index = status.current[MODE_SETTING] orelse return "Access";
         const mode: Mode = @fromBackingInt(index);
         return switch (mode) {
-            inline else => |each| if (status.current[SANDBOX_SETTING] == 0)
-                MODE_NAMES[@backingInt(each)] ++ " · sandbox"
-            else
-                MODE_NAMES[@backingInt(each)],
+            inline else => |each| switch (status.current[SANDBOX_SETTING] orelse 2) {
+                0 => MODE_NAMES[@backingInt(each)] ++ " · sandbox",
+                1 => MODE_NAMES[@backingInt(each)] ++ " · no sandbox",
+                else => MODE_NAMES[@backingInt(each)],
+            },
         };
     }
 
+    pub fn thinking_source(status: *const Status) []const u8 {
+        return THINKING_SOURCES.get(status.thinking_scope orelse .default);
+    }
+
+    pub fn thinking_level(status: *const Status) Thinking {
+        return @fromBackingInt(status.current[THINKING_SETTING] orelse 0);
+    }
+
+    /// The model's choices, without any stored value that this model cannot send.
+    pub fn thinking_options(status: *const Status) ThinkingSet {
+        const provider, const model_id = std.mem.cutScalar(u8, status.model(), '/') orelse
+            return .empty;
+        return switch (THINKING_PROVIDERS.get(provider) orelse return .initOne(.adaptive)) {
+            .anthropic => if (std.mem.startsWith(u8, model_id, "claude-opus-4-6") or
+                std.mem.startsWith(u8, model_id, "claude-sonnet-4-6"))
+                .initMany(&.{ .adaptive, .off, .low, .medium, .high })
+            else
+                .full,
+            .responses => .initMany(&.{ .adaptive, .low, .medium, .high, .xhigh }),
+            .chat => .initMany(&.{ .adaptive, .low, .medium, .high }),
+            .glm => .initMany(&.{ .adaptive, .off }),
+            .child => .initOne(.adaptive),
+        };
+    }
+
+    pub fn thinking_read_only(status: *const Status) bool {
+        const provider, _ = std.mem.cutScalar(u8, status.model(), '/') orelse return false;
+        return THINKING_PROVIDERS.get(provider) == .child;
+    }
+
     pub fn thinking_label(status: *const Status, buf: *[THINKING_LABEL_BYTES_MAX]u8) ?[]const u8 {
+        if (status.thinking_read_only()) return null;
         const level = status.value_name(THINKING_SETTING) orelse return null;
         const scope = status.thinking_scope orelse .default;
         const adaptive = comptime value_index(
@@ -287,6 +344,13 @@ pub const Status = struct {
 
     pub fn model(status: *const Status) []const u8 {
         return status.model_bytes[0..status.model_len];
+    }
+
+    /// The chip shows the model ID; writes and effort lookup use the qualified name.
+    pub fn model_chip_name(status: *const Status) []const u8 {
+        _, const id = std.mem.cutScalar(u8, status.model(), '/') orelse
+            return status.model();
+        return id;
     }
 
     /// The root of the untrusted working tree; empty when the agent did not name it.
