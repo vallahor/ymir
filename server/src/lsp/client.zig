@@ -429,7 +429,10 @@ pub const Client = struct {
     ) (Allocator.Error || Broken)!Answer {
         if (data) |source| {
             const uri = try uri_of(arena, absolute);
-            _ = try client.sync(arena, index, config.language, uri, source, navigation_deadline);
+            _ = client.sync(arena, index, config.language, uri, source, navigation_deadline) catch |err| switch (err) {
+                error.Closed => return client.sync_failed(arena, index, config.server, request.path),
+                else => |other| return other,
+            };
         }
         const name = last_part(request.symbol);
         const params = try arena.print("{{\"query\":{f}}}", .{json_string(name)});
@@ -1115,7 +1118,10 @@ pub const Client = struct {
         }
         if (client.sessions.items[index].repair_definitions and request.kind == .definition)
             try client.refresh_definitions(index, config.language, uri, navigation_deadline);
-        _ = try client.sync(arena, index, config.language, uri, data, navigation_deadline);
+        _ = client.sync(arena, index, config.language, uri, data, navigation_deadline) catch |err| switch (err) {
+            error.Closed => return client.sync_failed(arena, index, config.server, request.path),
+            else => |other| return other,
+        };
         const shown = client.shown_path(absolute);
         var rows: Rows = .{ .client = client, .arena = arena };
         try rows.files.append(
@@ -1179,6 +1185,25 @@ pub const Client = struct {
                 return rows.navigation(result, request, config.server, position.line, index, navigation_deadline);
             },
         }
+    }
+
+    fn sync_failed(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        server: []const u8,
+        path: []const u8,
+    ) Allocator.Error!Answer {
+        client.drop(index);
+        return .{
+            .text = try arena.print(
+                "lsp: {s} did not take {s} (the server stopped or is busy; it restarts on the next call). " ++
+                    "read path={s} works meanwhile.",
+                .{ server, path, path },
+            ),
+            .failed = true,
+            .outcome = .failed,
+        };
     }
 
     fn diagnostic_answer(

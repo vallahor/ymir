@@ -1097,6 +1097,28 @@ test "lsp tool E10: diagnostics without a path ask for a file" {
     , "lsp: diagnostics takes path (a file)");
 }
 
+test "lsp tool E12: navigation reports failed document sync" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // A full socket cannot accept this document after the server stops reading.
+    const source = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(source, ' ');
+    try fixture.write("ws/open.fkd", source);
+    const expected = "lsp: fake-drop-open did not take open.fkd " ++
+        "(the server stopped or is busy; it restarts on the next call). read path=open.fkd works meanwhile.";
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"open.fkd"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    try fixture.expect_tool_failure(
+        \\{"action":"references","path":"open.fkd","symbol":"missing"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
 test "lsp tool E18: diagnostics report failed document sync" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
