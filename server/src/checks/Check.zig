@@ -28,6 +28,7 @@ pub const TOOL: catalog.Tool = .{
 const TIMEOUT_NS = 300 * std.time.ns_per_s;
 const OUTPUT_BYTES_MAX = 1024 * 1024;
 const PATHS_MAX = 2048;
+const UNITS_AT_ONCE = 8;
 const DIR_ENTRIES_MAX = 8192;
 const LSP_FILES_MAX = 8;
 const SKIP_DIRS = std.StaticStringMap(void).initComptime(.{
@@ -197,68 +198,123 @@ fn run_units(
     var writer = prefix;
     var state: report.State = .{};
     var outcome: Outcome = .unknown;
-    var stop_launching = false;
-    for (units) |unit| {
-        const checker = checkers[unit.checker];
-        const argv = try config.fill(arena, checker.run, unit.files.items, unit.dir, unit.root);
-        if (argv.len == 0) continue;
-        const label = try arena.print("{s} {s}", .{ checker.id, report.rel(unit.dir, cwd) });
-        const left = remaining(check.io, began);
-        if (stop.load(.acquire)) outcome = .cancelled else if (left == 0) outcome = .timeout;
-        if (outcome == .cancelled or outcome == .timeout) stop_launching = true;
-        if (stop_launching) {
-            const why = switch (outcome) {
-                .cancelled => "was interrupted",
-                .timeout => "timed out",
-                else => "failed",
-            };
-            try report.not_ran(arena, &writer, label, argv, try arena.print(
-                "not started: an earlier check {s}",
-                .{why},
-            ), "");
-            state.bad = true;
-            continue;
-        }
-        if (try check.refusal(arena, argv, unit.root)) |why| {
-            try report.not_ran(arena, &writer, label, argv, why, "");
-            state.bad = true;
-            outcome = .failed;
-            stop_launching = true;
-            continue;
-        }
-        const start = Io.Timestamp.now(check.io, .awake);
-        const output = try check.exec(arena, argv, unit.root, left, stop);
-        const secs = @as(f64, @floatFromInt(start.untilNow(check.io, .awake).nanoseconds)) /
-            std.time.ns_per_s;
-        if (output.failure) |why| {
-            try report.not_ran(arena, &writer, label, argv, why, output.text);
-            state.bad = true;
-            outcome = output.outcome;
-            stop_launching = true;
-            continue;
-        }
-        try report.unit(arena, &writer, &state, .{
-            .label = label,
-            .id = checker.id,
+    var launched: usize = 0;
+    while (launched < units.len) {
+        const end = @min(launched + UNITS_AT_ONCE, units.len);
+        try check.run_batch(arena, .{
             .cwd = cwd,
-            .root = unit.root,
-            .argv = argv,
-            .text = output.text,
-            .code = output.code,
-            .seconds = secs,
+            .checkers = checkers,
+            .units = units[launched..end],
+            .began = began,
+            .stop = stop,
             .single = units.len == 1,
-            .io = check.io,
-            .finder = check.lsp_tool.client.options.fallback,
-        });
+        }, &writer, &state, &outcome);
+        launched = end;
     }
     try state.finish(arena, &writer);
-    if (outcome == .unknown) {
+    const completed = outcome == .unknown;
+    if (completed) {
         outcome = if (state.diagnostics > 0) .diagnostics else if (state.bad) .failed else if (units.len > 0) .clean else .unknown;
     }
     const user_file = if (check.checks.files.len > 0) check.checks.files[0] else "~/.ymir/checks.json";
     try report.skipped_files(arena, &writer, skipped, cwd, user_file);
-    if (!stop_launching) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
+    if (completed) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
     return result(arena, std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace), outcome, state.bad, structured);
+}
+
+const Batch = struct {
+    cwd: []const u8,
+    checkers: []const config.Checker,
+    units: []const Unit,
+    began: Io.Timestamp,
+    stop: Stop,
+    single: bool,
+};
+
+const Job = struct {
+    argv: []const []const u8 = &.{},
+    label: []const u8 = "",
+    memory: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    future: ?Io.Future(Failure!TimedExecution) = null,
+    refusal: ?[]const u8 = null,
+};
+
+fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.ArrayList(u8), state: *report.State, outcome: *Outcome) Failure!void {
+    var storage: [UNITS_AT_ONCE]Job = @splat(.{});
+    const jobs = storage[0..batch.units.len];
+    defer for (jobs) |*job| {
+        if (job.future) |*future| if (future.any_future != null) {
+            // A started process must settle before its arena goes away, even on an error.
+            _ = future.await(check.io) catch |err| switch (err) {
+                error.OutOfMemory => {},
+            };
+        };
+        job.memory.deinit();
+    };
+    for (batch.units, jobs) |unit, *job| {
+        const checker = &batch.checkers[unit.checker];
+        job.argv = try config.fill(arena, checker.run, unit.files.items, unit.dir, unit.root);
+        if (job.argv.len == 0) continue;
+        job.label = try arena.print("{s} {s}", .{ checker.id, report.rel(unit.dir, batch.cwd) });
+        if (batch.stop.load(.acquire)) outcome.* = .cancelled else if (remaining(check.io, batch.began) == 0) outcome.* = .timeout;
+        if (outcome.* != .unknown) {
+            job.refusal = switch (outcome.*) {
+                .cancelled => "not started: an earlier check was interrupted",
+                .timeout => "not started: an earlier check timed out",
+                else => "not started: an earlier check failed",
+            };
+            continue;
+        }
+        // The policy gate belongs to the caller. Workers only start approved commands.
+        if (try check.refusal(arena, job.argv, unit.root)) |why| {
+            job.refusal = why;
+            outcome.* = .failed;
+            continue;
+        }
+        const args = .{ check, job.memory.allocator(), job.argv, unit.root, batch.began, batch.stop };
+        job.future = check.io.concurrent(timed_exec, args) catch check.io.async(timed_exec, args);
+    }
+    for (batch.units, jobs) |unit, *job| {
+        if (job.refusal) |why| {
+            try report.not_ran(arena, writer, job.label, job.argv, why, "");
+            state.bad = true;
+            continue;
+        }
+        const future = if (job.future) |*item| item else continue;
+        const completed = try future.await(check.io);
+        const execution = completed.execution;
+        if (execution.failure) |why| {
+            try report.not_ran(arena, writer, job.label, job.argv, why, execution.text);
+            state.bad = true;
+            if (outcome.* == .unknown or execution.outcome == .cancelled or execution.outcome == .timeout and outcome.* != .cancelled) {
+                outcome.* = execution.outcome;
+            }
+            continue;
+        }
+        try report.unit(arena, writer, state, .{
+            .label = job.label,
+            .id = batch.checkers[unit.checker].id,
+            .cwd = batch.cwd,
+            .root = unit.root,
+            .argv = job.argv,
+            .text = execution.text,
+            .code = execution.code,
+            .seconds = completed.seconds,
+            .single = batch.single,
+            .io = check.io,
+            .finder = check.lsp_tool.client.options.fallback,
+        });
+    }
+}
+
+const TimedExecution = struct { execution: Execution, seconds: f64 };
+
+fn timed_exec(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, began: Io.Timestamp, stop: Stop) Failure!TimedExecution {
+    const start = Io.Timestamp.now(check.io, .awake);
+    const execution = try check.exec(arena, argv, dir, remaining(check.io, began), stop);
+    const seconds = @as(f64, @floatFromInt(start.untilNow(check.io, .awake).nanoseconds)) /
+        std.time.ns_per_s;
+    return .{ .execution = execution, .seconds = seconds };
 }
 
 fn result(arena: Allocator, message: []const u8, outcome: Outcome, bad: bool, structured: bool) Failure!catalog.Result {

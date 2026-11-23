@@ -335,6 +335,52 @@ test "codemode check: format on check keeps the lines from the last commit" {
     );
 }
 
+test "codemode check: eight units overlap and the report follows input order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const command =
+        \\set -eu
+        \\set -- "${1##*/}" "$2"
+        \\if [ "$1" = 9 ]; then
+        \\  set -- "$@" done.*; test "$#" = 10
+        \\else
+        \\  touch "ready.$1"
+        \\  for i in $(seq 200); do
+        \\    set -- "$1" "$2" ready.*
+        \\    if [ "$#" = 10 ]; then break; fi
+        \\    sleep 0.02
+        \\  done
+        \\  test "$#" = 10
+        \\  if [ "$1" = 1 ]; then sleep 0.1; fi
+        \\  touch "done.$1"
+        \\fi
+        \\printf '%s:1:1: error: unit %s\n' "$2" "$1"
+    ;
+    // The first eight jobs must all start before any can finish. The ninth must wait.
+    const checks = try std.json.Stringify.valueAlloc(arena, .{ .checks = .{.{
+        .id = "fixture",
+        .include = .{"*.fixture"},
+        .run = .{ "sh", "-c", command, "job", "{dir}", "{file}" },
+        .per = "file",
+    }} }, .{});
+    var tree: std.json.ObjectMap = .{};
+    try tree.put(arena, ".ymir/checks.json", .{ .string = checks });
+    var code: std.ArrayList(u8) = .empty;
+    try code.appendSlice(arena, "local ok, report, items = check{paths={");
+    for (1..10) |n| {
+        const file = try arena.print("{d}/a.fixture", .{n});
+        try tree.put(arena, file, .{ .string = "" });
+        try code.print(arena, "\"{s}\",", .{file});
+    }
+    try code.appendSlice(arena, "}}; text(tostring(ok)); for _, item in ipairs(items) do text(item.message) end");
+    const got = try run_case(arena, tree, code.items, "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    const answer = got.text[0..(std.mem.find(u8, got.text, "\n\n") orelse got.text.len)];
+    try testing.expectEqualStrings("false\nunit 1\nunit 2\nunit 3\nunit 4\nunit 5\nunit 6\nunit 7\nunit 8\nunit 9", answer);
+}
+
 test "codemode check: the fake provider gets a TypeScript error and a clean report" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

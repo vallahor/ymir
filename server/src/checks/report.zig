@@ -116,7 +116,10 @@ fn write_line(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: 
                 try writer.print(arena, " [in {t} {s}]", .{ definition.kind, definition.name });
             }
         }
-        if (state.missing.len == 0) state.missing = undeclared_name(diagnostic.message);
+        if (state.missing.len == 0) {
+            const missing = undeclared_name(diagnostic.message);
+            if (missing.len > 0) state.missing = try arena.dupe(u8, missing);
+        }
     }
     try writer.print(arena, " {t}: {s}\n", .{ diagnostic.severity, diagnostic.message });
 }
