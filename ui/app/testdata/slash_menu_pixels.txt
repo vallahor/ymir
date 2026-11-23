@@ -41,7 +41,7 @@ text 272,66 176x16 role=ui color=muted "Send a prompt to start"
 scissor_start 280,370 598x20
 scissor_end 0,0 0x0
 scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 text 280,400 8x16 role=ui color=text "/"
 scissor_end 0,0 0x0

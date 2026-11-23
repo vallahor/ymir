@@ -11,6 +11,25 @@ const MODEL_LABEL_BYTES_MAX = status_file.MODEL_BYTES_MAX + " ·  ▾".len +
     status_file.THINKING_LABEL_BYTES_MAX;
 
 pub const Action = enum { none, model, access, send, steer, stop };
+pub const Submission = enum(u8) {
+    empty,
+    missing_command,
+    send,
+    queue,
+    command,
+    stop,
+
+    fn tip(state: Submission) []const u8 {
+        return switch (state) {
+            .empty => "Type a prompt to send it",
+            .missing_command => "Type a command after the prefix",
+            .send => "Send prompt",
+            .queue => "Queue prompt for the running turn",
+            .command => "Run shell command",
+            .stop => "Interrupt the running turn",
+        };
+    }
+};
 const Control = enum { attach, model, access, mic, send, stop };
 
 pub fn diameter(metrics: *const ymui.Metrics) f32 {
@@ -70,8 +89,8 @@ pub fn draw(
     ctx: *Context,
     status: *const status_file.Status,
     width: f32,
-    running: bool,
-    has_text: bool,
+    submission: Submission,
+    recalled: bool,
 ) Error!Action {
     const d = diameter(&ctx.metrics);
     const pixels = ctx.metrics.unit == .pixel;
@@ -95,12 +114,13 @@ pub fn draw(
         .mode = status.current[status_file.MODE_SETTING],
         .sandbox = status.current[status_file.SANDBOX_SETTING],
         .thinking = @as([]const u8, level orelse ""),
-        .running = running,
-        .has_text = has_text,
+        .running = submission == .queue or submission == .stop,
+        .has_text = submission != .empty and submission != .stop,
     } });
-    if (try ymui.view.begin(ctx, @src(), key)) {
+    const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
+    if (try ymui.view.begin(ctx, @src(), key ^ state_key)) {
         defer ymui.view.end(ctx);
-        _ = try control(ctx, .attach, .paperclip, "", d, false);
+        _ = try control(ctx, .attach, .paperclip, "", d, false, "Attachments are unavailable");
         const mode = status.access_label();
         var access_buffer: [64]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
@@ -118,18 +138,35 @@ pub fn draw(
         });
         if (model.len > 0) {
             if (pixels) try gap(ctx, .attach_model, scale);
-            if (try control(ctx, .model, .none, model, widths.model, true) != null) action = .model;
+            const chosen = try control(ctx, .model, .none, model, widths.model, true, "");
+            if (chosen != null) action = .model;
         }
-        try ymui.spacer(ctx, @src(), .none);
+        if (pixels and (recalled or submission == .queue)) {
+            // The hint can shrink to nothing. It must not push either chip or the send target.
+            _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+            const hint = if (recalled) "Esc restores draft" else "Send to queue";
+            _ = try ymui.label(ctx, @src(), hint, .{
+                .tag = "prompt_hint",
+                .role = .small,
+                .color = .faint_text,
+                .wrap = .none,
+            });
+            ymui.row_end(ctx);
+        } else try ymui.spacer(ctx, @src(), .none);
         if (pixels) try gap(ctx, .hint_access, scale);
-        if (try control(ctx, .access, .none, access, widths.access, true) != null) action = .access;
+        const chosen = try control(ctx, .access, .none, access, widths.access, true, "");
+        if (chosen != null) action = .access;
         if (pixels) try gap(ctx, .access_mic, scale);
-        _ = try control(ctx, .mic, .mic, "", d, false);
+        _ = try control(ctx, .mic, .mic, "", d, false, "Voice input is unavailable");
         if (pixels) try gap(ctx, .mic_send, scale);
-        if (running and !has_text) {
-            if (try control(ctx, .stop, .square, "", d, true) != null) action = .stop;
-        } else if (try control(ctx, .send, .arrow_up, "", d, has_text)) |mods| {
-            action = if (running and mods.is_command()) .steer else .send;
+        if (submission == .stop) {
+            const tip = submission.tip();
+            if (try control(ctx, .stop, .square, "", d, true, tip) != null) action = .stop;
+        } else {
+            const enabled = submission != .empty and submission != .missing_command;
+            if (try control(ctx, .send, .arrow_up, "", d, enabled, submission.tip())) |mods| {
+                action = if (submission == .queue and mods.is_command()) .steer else .send;
+            }
         }
     }
     ymui.row_end(ctx);
@@ -143,6 +180,7 @@ fn control(
     label: []const u8,
     width: f32,
     enabled: bool,
+    tip: []const u8,
 ) Error!?ymui.event.Modifiers {
     const id = try ctx.make_id(@src(), .{ .number = @backingInt(which) });
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null, .disabled = !enabled });
@@ -164,12 +202,16 @@ fn control(
         .align_y = .center,
         .clip_x = true,
         .fill = if (round)
-            (if (enabled) .text else .border)
+            (if (enabled) .text else if (ctx.metrics.unit == .pixel) .off else .border)
         else if (hovered) .hover else .none,
     });
     var fitted: [menu.DETAIL_BYTES_MAX]u8 = undefined;
     const padding: f32 = @floatFromInt(ctx.metrics.space(.md));
     const visible = if (chip) menu.fit_text(ctx, label, width - 2 * padding, &fitted) else label;
+    // fit_text returns the original slice when it fits. Byte length alone is ambiguous
+    // when a three-byte ellipsis replaces the last one or two characters.
+    const clipped = chip and visible.ptr != label.ptr;
+    try ymui.tooltip(ctx, id, if (clipped) label else tip, .above);
     _ = try ymui.label(ctx, @src(), if (icon == .none) visible else icon.glyph(), .{
         .icon = icon,
         .role = if (icon == .none) .small else .ui,

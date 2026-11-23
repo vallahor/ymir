@@ -47,7 +47,7 @@ text 426,373 35x14 role=small color=faint_text "$0.50"
 composer_hill 563,372 32x18
 text 572,376 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,390 622x96
-rectangle 268,390 622x96 color=background radius=pill tag=prompt_card
+rectangle 268,390 622x96 color=input radius=pill tag=prompt_card
 scissor_start 274,394 610x56
 scissor_end 0,0 0x0
 scissor_start 268,450 622x36
