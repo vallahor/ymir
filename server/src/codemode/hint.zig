@@ -1119,7 +1119,6 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
             "wait_workers",
             "step_done",
             "decision",
-            "workers",
             "worker_activity",
             "brief_of",
         },
@@ -1127,7 +1126,7 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
         try testing.expect(!contains(&HELPERS, name));
     }
     for (
-        [_][]const u8{ "text", "print", "store", "load", "fmt", "outcome" },
+        [_][]const u8{ "text", "print", "store", "load", "fmt", "outcome", "workers" },
     ) |name| try testing.expect(contains(&HELPERS, name));
 }
 
