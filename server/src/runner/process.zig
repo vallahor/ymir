@@ -1127,8 +1127,8 @@ fn no_model_text(
                 w.print("{s} {s} ({s}/MODEL)", key) catch return error.OutOfMemory;
                 found += 1;
             }
-            const no_key = "No provider key is set. Set one, such as ANTHROPIC_API_KEY,\n" ++
-                "then stop the host and start again (docs/quickstart.md).";
+            const no_key = "No provider key is set. Set one in Settings → Providers,\n" ++
+                "or export one, such as ANTHROPIC_API_KEY, and start the host again.";
             const end = if (found == 0) no_key else ".";
             w.writeAll(end) catch return error.OutOfMemory;
         },
@@ -1146,7 +1146,7 @@ fn no_model_text(
         },
         .no_key => {
             const needs = "The model {s} needs {s}.\n" ++
-                "The host has no value for it. Set it, then stop the host and start again.\n" ++
+                "The host has no value for it. Set it in Settings → Providers.\n" ++
                 "Or choose another model: {s}";
             w.print(needs, .{ full, key_env, palette }) catch return error.OutOfMemory;
         },
@@ -2611,8 +2611,8 @@ test "runner process: a turn with no usable model fails with the next step, and 
     const no_model = "No model is set.\nTo choose one: " ++ palette ++ "\n";
     try testing.expect(std.mem.startsWith(u8, unset, no_model));
     try testing.expect(std.mem.find(u8, unset, "the model setting or YMIR_MODEL") != null);
-    const no_key_set = "No provider key is set. Set one, such as ANTHROPIC_API_KEY,\n" ++
-        "then stop the host";
+    const no_key_set = "No provider key is set. Set one in Settings → Providers,\n" ++
+        "or export one, such as ANTHROPIC_API_KEY";
     try testing.expect(std.mem.find(u8, unset, no_key_set) != null);
 
     // A model with no key: no native agent (no request), and the guide names the key.
