@@ -104,7 +104,7 @@ native_executed: the tool-group row (N tools): does not draw "1 tools" (line 12)
 nested_diff_patch: the Changes view (git): does not draw "=Changes" (line 12)
 notice_batch: does not draw "yw_one · Message → me" (line 5)
 offline_baseline: needs host state: grammars
-openai_zai_providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
+openai_zai_providers: out of scope: this build has no openai-codex provider (user decision)
 oracle: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 6)
 oracle_ends: composer: the mode picker: does not draw "=Auto · sandbox ▾" (line 3)
 out_links: timeline: the tool row of a command: does not draw "=make" (line 19)
