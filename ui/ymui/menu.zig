@@ -44,6 +44,8 @@ pub const MenuOptions = struct {
     side: popover.Side = .below,
     /// Null sizes the menu to its widest row, within the frame.
     width: ?f32 = null,
+    /// For an anchored menu opened by a pointer, use this point instead of the anchor box.
+    origin: ?metrics.Point = null,
 };
 
 pub const CloseCause = enum { escape, outside_press, picked, programmatic, focus_lost, tab };
@@ -118,6 +120,7 @@ pub fn menu(
 ) Error!Result {
     const id = try ctx.make_id(src, options.key);
     const state = try ctx.state(State, id, 0, .{});
+    if (open.* and state.count == 0) state.origin = options.origin;
     const opener = if (ctx.focus == .none) anchor else ctx.focus;
     const owner: Owner = .{ .id = id, .anchor = anchor, .opener = opener };
     return draw(ctx, src, owner, open, items, options, state);
