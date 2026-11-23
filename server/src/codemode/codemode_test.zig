@@ -549,7 +549,7 @@ test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
-test "codemode: await is an unknown name" {
+test "codemode: await is not callable but discovery explains its removal" {
     var r: Run = .init();
     defer r.deinit();
     // A call of await fails as the call of any unknown global: the hint names the near names.
@@ -562,17 +562,12 @@ test "codemode: await is an unknown name" {
         \\hint: there is no await; the closest: wait, claim, git. signature(name) shows a call's fields.
         \\>    1 | await(1)
     , r.result.text);
-    // signature gives the text of any unknown name, with this name in it.
-    const arena = r.arena.allocator();
-    try r.go("return select(2, pcall(signature, 'zzzzz'))", r.opts());
-    const unknown = try std.mem.replaceOwned(u8, arena, r.result.text, "zzzzz", "await");
-    try r.go("return select(2, pcall(signature, 'await'))", r.opts());
+    try r.go("return signature('await')", r.opts());
+    try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
-        "unknown tool: await; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
-            "schemas. This is a runtime discovery miss; do not replay earlier effects.",
+        "await is gone: call tools directly; independent calls already run in parallel.",
         r.result.text,
     );
-    try testing.expectEqualStrings(unknown, r.result.text);
 }
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
