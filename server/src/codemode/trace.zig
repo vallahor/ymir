@@ -14,9 +14,11 @@ const model_text = @import("../harness/model_text.zig");
 const Helper = @import("helpers.zig").Helper;
 const CallName = @import("catalog.zig").CallName;
 const harness_files = @import("../harness/files.zig");
+const tree_print = @import("../agent/tree_print.zig");
 
 files_io: Files,
 ops: std.ArrayList(Op) = .empty,
+prints: std.ArrayList(tree_print.Print) = .empty,
 files: std.ArrayList(File) = .empty,
 seq: u32 = 0,
 /// Helper calls in progress: the calls they make are not named in the rows.
@@ -93,6 +95,12 @@ pub const Files = struct {
         arena: Allocator,
         path: []const u8,
     ) Allocator.Error!?Listing = null,
+    tree: ?Tree = null,
+
+    pub const Tree = struct {
+        take: *const fn (*anyopaque, Allocator) Allocator.Error!tree_print.Print,
+        changed: *const fn (*anyopaque, Allocator, tree_print.Print) Allocator.Error!bool,
+    };
 };
 
 /// The files under a folder.
@@ -108,7 +116,23 @@ pub const Workspace = struct {
     root: []const u8,
 
     pub fn files(workspace: *Workspace) Files {
-        return .{ .context = workspace, .read = read, .display = display, .list = list };
+        return .{
+            .context = workspace,
+            .read = read,
+            .display = display,
+            .list = list,
+            .tree = .{ .take = take, .changed = changed },
+        };
+    }
+
+    fn take(context: *anyopaque, gpa: Allocator) Allocator.Error!tree_print.Print {
+        const workspace: *Workspace = @ptrCast(@alignCast(context));
+        return tree_print.of(gpa, workspace.io, workspace.root, .{});
+    }
+
+    fn changed(context: *anyopaque, gpa: Allocator, before: tree_print.Print) Allocator.Error!bool {
+        const workspace: *Workspace = @ptrCast(@alignCast(context));
+        return tree_print.changed(gpa, workspace.io, workspace.root, before);
     }
 
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing {
@@ -161,6 +185,8 @@ pub const Workspace = struct {
 /// The running top-level statement: its index in the main chunk and its line.
 pub const At = struct { stmt: u32, line: u32 };
 
+const PrintId = enum(u32) { _ };
+
 /// A traced call or helper call.
 const Op = struct {
     at: At,
@@ -185,6 +211,8 @@ const Op = struct {
     created: bool = false,
     deleted: bool = false,
     changed: bool = false,
+    print: ?PrintId = null,
+    tree_changed: bool = false,
 };
 
 /// A file the run changed: its content before the first change.
@@ -241,8 +269,8 @@ pub const Ending = struct {
     not_run: []const NotRun = &.{},
 };
 
-/// A catalog call starts: an edit or write reads its file first. A read, or a call without
-/// effects a helper makes, is not traced (null).
+/// Take a file snapshot for edits and a tree print for bash and MCP. A read or a helper's
+/// call without effects is not traced (null).
 pub fn call_start(
     t: *Trace,
     arena: Allocator,
@@ -285,6 +313,12 @@ pub fn call_start(
         }
         if (op.snap) try t.keep_file(arena, op);
     }
+    if (process) {
+        if (t.files_io.tree) |tree| {
+            op.print = @fromBackingInt(@as(u32, @intCast(t.prints.items.len)));
+            try t.prints.append(arena, try tree.take(t.files_io.context, arena));
+        }
+    }
     try t.ops.append(arena, op);
     return @intCast(t.ops.items.len - 1);
 }
@@ -299,11 +333,15 @@ fn keep_file(t: *Trace, arena: Allocator, op: Op) Allocator.Error!void {
     );
 }
 
-/// Call `index` ended: an edit or write reads its file again.
+/// Call `index` ended: compare its file or tree with the snapshot before the call.
 pub fn call_end(t: *Trace, arena: Allocator, index: u32, failed: bool) Allocator.Error!void {
     const op = &t.ops.items[index];
     assert(!op.done);
     t.end(op, failed);
+    if (op.print) |id| {
+        const tree = t.files_io.tree.?;
+        op.tree_changed = try tree.changed(t.files_io.context, arena, t.prints.items[@backingInt(id)]);
+    }
     if (!op.snap) return;
     const after: Snapshot = try t.files_io.read(t.files_io.context, arena, op.path);
     const there, const content = switch (after) {
@@ -407,7 +445,7 @@ pub fn text(t: *Trace, arena: Allocator, ending: Ending) Allocator.Error![]const
         );
         var first: u32 = 0;
         for (t.ops.items) |op| {
-            if (!op.done or op.seq <= v.seq or !op.changed) continue;
+            if (!op.done or op.seq <= v.seq or !(op.changed or op.tree_changed)) continue;
             if (first == 0 or op.seq < first) {
                 first = op.seq;
                 shown.stale = op.at.line;
@@ -432,6 +470,7 @@ fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
     };
     var accs: std.ArrayList(Acc) = .empty;
     var of_stmt: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var tree_lines: std.array_hash_map.Auto(u32, void) = .empty;
     for (t.ops.items) |op| {
         const slot = try of_stmt.getOrPut(arena, op.at.stmt);
         if (!slot.found_existing) {
@@ -447,18 +486,10 @@ fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
         if (!op.done) acc.open = true;
         if (op.failed and op.expected) acc.expected = true else if (op.failed) acc.failed = true;
         if (op.verify) acc.verify = true;
-        const before = acc.effect.items.len;
-        if (before > 0 and op.snap and (op.created or op.deleted or op.changed))
-            try acc.effect.appendSlice(arena, "; ");
-        if (!op.snap) continue;
-        if (op.created) {
-            try acc.effect.print(arena, "{s} created +{d}", .{ op.shown, op.add });
-        } else if (op.deleted) {
-            try acc.effect.print(arena, "{s} deleted -{d}", .{ op.shown, op.del });
-        } else if (op.changed) {
-            try acc.effect.print(arena, "{s} +{d} -{d}", .{ op.shown, op.add, op.del });
-        }
+        try append_effect(&acc.effect, arena, &op);
+        if (op.tree_changed) try tree_lines.put(arena, op.at.line, {});
     }
+    shown.tree = tree_lines.keys();
     var rows: std.ArrayList(Row) = .empty;
     for (accs.items) |acc| {
         if (shown.summary and acc.effect.items.len == 0 and !acc.verify) {
@@ -486,6 +517,23 @@ fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
         });
     }
     shown.rows = rows.items;
+}
+
+fn append_effect(out: *std.ArrayList(u8), arena: Allocator, op: *const Op) Allocator.Error!void {
+    if (op.snap and op.changed) {
+        if (out.items.len > 0) try out.appendSlice(arena, "; ");
+        if (op.created) {
+            try out.print(arena, "{s} created +{d}", .{ op.shown, op.add });
+        } else if (op.deleted) {
+            try out.print(arena, "{s} deleted -{d}", .{ op.shown, op.del });
+        } else {
+            try out.print(arena, "{s} +{d} -{d}", .{ op.shown, op.add, op.del });
+        }
+    }
+    if (op.tree_changed) {
+        if (out.items.len > 0) try out.appendSlice(arena, "; ");
+        try out.appendSlice(arena, "tree changed");
+    }
 }
 
 /// The lines `b` added to `a` and removed from it: the common head and tail are skipped, the

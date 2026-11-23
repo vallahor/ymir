@@ -5017,6 +5017,7 @@ const CoordinationRig = struct {
     home: []const u8,
     layout: paths.StateLayout,
     session_id: []const u8,
+    bash: []const u8,
     coordination: Coordination,
 
     /// The coordination of worker run `run_row`.
@@ -5044,6 +5045,7 @@ const CoordinationRig = struct {
             .settings_file = "",
         };
         rig.session_id = run_row.id;
+        rig.bash = "";
         if (!try open_coordination(
             &rig.coordination,
             testing.allocator,
@@ -5082,6 +5084,10 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
+        // The shell test uses a private tree and needs no host sandbox capabilities.
+        if (rig.bash.len > 0) stack.set(.session, .{ .members = &.{
+            .{ .key = "sandbox", .value = "\"off\"" },
+        } });
         const roots: PolicyGate.Roots = .{
             .home = rig.home,
             .project = rig.root,
@@ -5102,7 +5108,7 @@ const CoordinationRig = struct {
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
             .guard = .{ .kind = .passthrough, .available = false },
-            .bash = "",
+            .bash = rig.bash,
         });
         defer session_tools.deinit(gpa, io);
         var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
@@ -5266,6 +5272,42 @@ test "runner process: streamed cleanup after an uncaught error runs once" {
         .limited(16),
     );
     try testing.expectEqualStrings("1", restored);
+}
+
+test "runner process: streamed cleanup bash reports its tree change" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    rig.bash = "/bin/bash";
+    // The test temp dir is inside the build tree, which git ignores. Give the fixture
+    // its own repo so the print sees its files.
+    const script =
+        \\tools.bash({command='exit 3'}, {structured=true})
+        \\tools.bash{command='echo skipped > skipped.txt'}
+        \\tools.bash{command='echo c >> cleanup.txt', always=true}
+    ;
+    var output: [2]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&.{ "tools.bash{command='git init -q'}", script }, &output);
+    if (output[0].failed) return error.SkipZigTest;
+    const stopped = output[1];
+    errdefer std.debug.print("codemode output:\n{s}\n", .{stopped.text});
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.find(u8, stopped.text, "\n  3,bash,ok,tree changed\n") != null);
+    try testing.expect(std.mem.find(u8, stopped.text, "\ntree: changed by the bash or MCP calls at line 3\n") != null);
+    try testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        testing.io,
+        "root/skipped.txt",
+        .{},
+    ));
+    const cleanup = try rig.tmp.dir.readFileAlloc(
+        testing.io,
+        "root/cleanup.txt",
+        rig.arena_state.allocator(),
+        .limited(16),
+    );
+    try testing.expectEqualStrings("c\n", cleanup);
 }
 
 test "runner process: streamed outcome stop skips the next write and runs cleanup" {
