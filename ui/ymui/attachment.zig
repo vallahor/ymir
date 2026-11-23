@@ -74,6 +74,7 @@ pub fn attachment(
     defer element.box_end(ctx);
     var result = try header(ctx, name, options, id);
     if (options.state == .uploading) {
+        if (upload_rows(options)) try upload_metadata(ctx, options);
         try progress.progress_bar(ctx, @src(), options.state.uploading, .{
             .tag = "attachment_progress",
             .width = .grow,
@@ -90,13 +91,21 @@ pub fn attachment(
     return result;
 }
 
+fn upload_rows(options: AttachmentOptions) bool {
+    return options.axis == .row and options.state == .uploading;
+}
+
 fn header(
     ctx: *context.Context,
     name: []const u8,
     options: AttachmentOptions,
     id: @import("id.zig").Id,
 ) context.Error!Result {
-    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .sm,
+        .align_y = if (upload_rows(options)) .center else .start,
+    });
     defer element.box_end(ctx);
     try media_and_details(ctx, name, options, id);
     var result: Result = .{};
@@ -139,7 +148,45 @@ fn media_and_details(
         .color = color,
         .wrap = .none,
     });
-    try details(ctx, name, options, color, id);
+    if (upload_rows(options)) {
+        try file_name(ctx, name, options, id);
+    } else {
+        try details(ctx, name, options, color, id);
+    }
+}
+
+fn upload_metadata(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
+    if (options.size == null and options.description.len == 0) return;
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .xs,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    defer element.box_end(ctx);
+    const color: command.ColorToken = if (options.disabled) .faint else .muted;
+    const label: element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
+    if (options.size) |size| {
+        var buffer: [32]u8 = undefined;
+        const bytes = std.mem.print(&buffer, "{d}", .{size}) catch unreachable;
+        _ = try element.label(ctx, @src(), bytes, label);
+        _ = try element.label(ctx, @src(), "B", label);
+    }
+    if (options.description.len > 0) _ = try element.label(ctx, @src(), options.description, label);
+}
+
+fn file_name(
+    ctx: *context.Context,
+    name: []const u8,
+    options: AttachmentOptions,
+    id: @import("id.zig").Id,
+) context.Error!void {
+    _ = try element.label(ctx, @src(), name, .{
+        .color = if (options.disabled) .faint else .strong,
+        .mods = .{ .underline = options.openable and !options.disabled and
+            ctx.focus == id and ctx.tabs.visible },
+        .wrap = .none,
+    });
 }
 
 fn details(
@@ -151,12 +198,7 @@ fn details(
 ) context.Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .xs });
     defer element.box_end(ctx);
-    _ = try element.label(ctx, @src(), name, .{
-        .color = if (options.disabled) .faint else .strong,
-        .mods = .{ .underline = options.openable and !options.disabled and
-            ctx.focus == id and ctx.tabs.visible },
-        .wrap = .none,
-    });
+    try file_name(ctx, name, options, id);
     if (options.size) |size| {
         var buffer: [32]u8 = undefined;
         const size_text = std.mem.print(&buffer, "{d} B", .{size}) catch unreachable;
