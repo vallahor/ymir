@@ -23,6 +23,7 @@ const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
 const git_facts = @import("git_facts.zig");
+const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
 
 const Actor = actor_module;
@@ -166,7 +167,11 @@ pub fn end_text(
     const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    end_text_write(&out.writer, run, subtree, answer, review, git, config) catch
+    const evidence = if (run.report_red_green.len > 0)
+        std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
+    else
+        null;
+    end_text_write(&out.writer, run, subtree, answer, review, git, evidence, config) catch
         return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -186,6 +191,7 @@ fn end_text_write(
     answer: []const u8,
     review: []const u8,
     git: ?git_facts.GitFacts,
+    evidence: ?red_green.Report,
     config: actor_module.Config,
 ) std.Io.Writer.Error!void {
     const head = switch (run.state) {
@@ -230,6 +236,7 @@ fn end_text_write(
         try w.writeByte('\n');
         try git_facts.write_line(w, &facts);
     }
+    if (evidence) |report| try red_green.write_notice(w, report);
     if (review.len != 0) try w.print("\n\n{s}", .{review});
     if (run.state == .died) {
         try write_exit_status(w, run);

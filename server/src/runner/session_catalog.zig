@@ -238,8 +238,10 @@ pub const SessionCatalog = struct {
             .workspace = .{ .io = io, .root = inputs.root },
         };
         session.codemode.explore.finder = session.trees.finder();
-        if (inputs.coordination) |coordination|
+        if (inputs.coordination) |coordination| {
+            coordination.red_green_runtime = .{ .harness = inputs.harness, .gate = inputs.gate };
             session.codemode.coordination = coordination.helpers();
+        }
         if (inputs.policy) |policy| {
             session.policy_hooks = .{ .gate = policy };
             session.codemode.prerun = session.policy_hooks.prerun();

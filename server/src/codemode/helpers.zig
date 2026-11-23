@@ -457,7 +457,7 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, state, text}",
     },
     .done = .{
-        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked" },
+        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, git, line, text}",
@@ -510,6 +510,12 @@ pub const Coordination = struct {
         args_json: []const u8,
         stop: *const std.atomic.Value(bool),
     ) Allocator.Error!catalog_module.Result,
+    /// Record completed runner calls for a worker report.
+    test_record: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        record: @import("../workers/red_green.zig").Record,
+    ) Allocator.Error!void = null,
 };
 
 // ---- the native helpers
@@ -3020,6 +3026,31 @@ fn run_runner(
     );
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
     const ran = try runner_report(c, kind, r, command, b);
+    if (c.context.coordination) |coordination| {
+        if (coordination.test_record) |record| {
+            const exit = try get_field(ev, b, "exit");
+            if (exit.kind == .int) {
+                const red_green = @import("../workers/red_green.zig");
+                const failed = try arena.alloc([]const u8, ran.failures.len);
+                for (ran.failures, failed) |item, *id| {
+                    id.* = try red_green.failure_id(arena, item.pkg, item.name);
+                }
+                const passed = get(ev, ran.table, "passed").u.i;
+                try record(coordination.context, arena, .{
+                    .kind = switch (kind) {
+                        .tests => .tests,
+                        .headless => .headless,
+                    },
+                    .items = items_given,
+                    .names = names,
+                    .ok = ran.ok,
+                    .exit = exit.u.i,
+                    .passed = @intCast(passed),
+                    .failed = failed,
+                });
+            }
+        }
+    }
     if (c.context.amend) |amend| {
         const list: ?[]const []const u8 = if (items_given.len > 0) items_given else null;
         const call: RunnerCall = .{
