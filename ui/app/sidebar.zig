@@ -458,7 +458,10 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         .gap = .xs,
         .align_y = .center,
     });
-    const key = view_key.hash(.{ .width = width, .active_only = app.side.active_only });
+    const key = view_key.hash(.{ .search = .{
+        .width = width,
+        .active_only = app.side.active_only,
+    } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
         const id = try ctx.make_id(@src(), .none);

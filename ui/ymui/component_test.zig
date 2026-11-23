@@ -122,12 +122,21 @@ const Semantics = struct {
     pub fn run(screen: Semantics, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{ .tag = "column" });
         _ = try element.button(ctx, @src(), "go", .{ .tag = "go" });
-        _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "close", .accessible_label = "Dismiss" });
+        _ = try component.icon_button(ctx, @src(), .close, .{
+            .tag = "close",
+            .accessible_label = "Dismiss",
+        });
         _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox" });
         _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
         const choices: []const []const u8 = &.{ "a", "b" };
-        _ = try component.segmented(ctx, @src(), choices, screen.selected, .{ .tag = "choice", .accessible_label = "Mode" });
-        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field", .placeholder = "Name" });
+        _ = try component.segmented(ctx, @src(), choices, screen.selected, .{
+            .tag = "choice",
+            .accessible_label = "Mode",
+        });
+        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{
+            .tag = "field",
+            .placeholder = "Name",
+        });
         _ = try element.label(ctx, @src(), "note", .{ .tag = "note" });
         component.column_end(ctx);
     }

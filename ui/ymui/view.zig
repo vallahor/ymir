@@ -26,7 +26,11 @@ const Indexes = struct {
     stops: u32,
     text: u32,
     fn at(ctx: *const Context) Indexes {
-        return .{ .data = @intCast(ctx.data.items.len), .stops = @intCast(ctx.tabs.stops.items.len), .text = @intCast(ctx.text.items.len) };
+        return .{
+            .data = @intCast(ctx.data.items.len),
+            .stops = @intCast(ctx.tabs.stops.items.len),
+            .text = @intCast(ctx.text.items.len),
+        };
     }
 };
 const Hit = struct { id: Id, box: Rect };
@@ -60,7 +64,12 @@ const Row = struct {
     reduce_motion: bool = false,
     snapshot: Snapshot = .{},
 };
-pub const Counts = struct { builds: u64 = 0, replays: u64 = 0, compares: u64 = 0, mismatches: u64 = 0 };
+pub const Counts = struct {
+    builds: u64 = 0,
+    replays: u64 = 0,
+    compares: u64 = 0,
+    mismatches: u64 = 0,
+};
 pub const Store = struct {
     rows: []Row,
     boxes: std.AutoHashMapUnmanaged(Id, Rect) = .empty,
@@ -82,7 +91,8 @@ pub const Store = struct {
     }
     pub fn begin_frame(store: *Store, ctx: *const Context, input: *const context.Input) void {
         const changed = ctx.measure_generation != input.measure.generation or
-            !std.meta.eql(input.metrics, ctx.metrics) or !std.meta.eql(store.last_theme, ctx.options.theme);
+            !std.meta.eql(input.metrics, ctx.metrics) or
+            !std.meta.eql(store.last_theme, ctx.options.theme);
         if (changed) store.last_theme = ctx.options.theme;
         for (store.rows) |*row| {
             if (row.mode == .absent) row.id = .none;
@@ -124,10 +134,13 @@ pub fn begin(ctx: *Context, src: std.lang.SourceLocation, input_hash: u64) conte
     const slot: Slot = @fromBackingInt(@as(u8, @intCast(index)));
     const interactive = row.box.contains(ctx.pointer) or ctx.events.items.len != 0 or
         owns_input(row, ctx.focus, ctx.capture);
-    const clean = row.valid and row.id == id and row.key == input_hash and !row.live and !interactive and
+    const clean = row.valid and row.id == id and row.key == input_hash and !row.live and
+        !interactive and
         (row.wake == null or ctx.now_ms < row.wake.?.time) and
-        row.layer == ctx.layer and row.depth == ctx.tabs.depth and row.reduce_motion == ctx.reduce_motion and
-        std.mem.eql(u16, &row.path, &ctx.tabs.path) and std.mem.eql(u16, &row.traps, &ctx.tabs.traps);
+        row.layer == ctx.layer and row.depth == ctx.tabs.depth and
+        row.reduce_motion == ctx.reduce_motion and
+        std.mem.eql(u16, &row.path, &ctx.tabs.path) and
+        std.mem.eql(u16, &row.traps, &ctx.tabs.traps);
     row.source = src;
     row.key = input_hash;
     row.id = id;
@@ -174,7 +187,8 @@ pub fn closed(ctx: *Context, id: Id) void {
     const row = &ctx.views.rows[@backingInt(slot)];
     if (row.id != id) return;
     assert(ctx.views.active == null);
-    if (ctx.clay_error == null) ymui_clay_intrinsic(id.clay_id().id, &row.intrinsic, row.mode == .replay);
+    if (ctx.clay_error == null)
+        ymui_clay_intrinsic(id.clay_id().id, &row.intrinsic, row.mode == .replay);
     ctx.views.closing = null;
 }
 
@@ -194,8 +208,10 @@ fn moved(box: Rect, x: f32, y: f32) Rect {
 }
 fn shift_command(item: cmd.Command, from: Indexes, to: Indexes, x: f32, y: f32) cmd.Command {
     var out = item;
-    if (item.data != .none) out.data = @fromBackingInt(@backingInt(item.data) - from.data + to.data);
-    if (item.kind == .text) out.kind.text.text = shift_span(item.kind.text.text, from.text, to.text);
+    if (item.data != .none)
+        out.data = @fromBackingInt(@backingInt(item.data) - from.data + to.data);
+    if (item.kind == .text)
+        out.kind.text.text = shift_span(item.kind.text.text, from.text, to.text);
     switch (item.kind) {
         .scissor_end, .overlay_end => {},
         else => out.box = moved(item.box, x, y),
@@ -222,7 +238,8 @@ fn replay_declarations(ctx: *Context, row: *const Row, slot: Slot) context.Error
     ctx.tabs.stops.appendSliceAssumeCapacity(s.stops[0..s.count.stops]);
     const marker = @import("id.zig").make(row.id, @src(), .none);
     clay.Clay__OpenElementWithId(marker.clay_id());
-    clay.Clay__ConfigureOpenElementPtr(&.{ .custom = .{ .custom_data = @ptrFromInt(@as(usize, @backingInt(slot)) + 1) } });
+    const token = @as(usize, @backingInt(slot)) + 1;
+    clay.Clay__ConfigureOpenElementPtr(&.{ .custom = .{ .custom_data = @ptrFromInt(token) } });
     clay.Clay__CloseElement();
 }
 
@@ -235,7 +252,8 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
     assert(row.mode == .replay);
     const box = ctx.clay_box(row.id) orelse return true;
     const s = &row.snapshot;
-    if (ctx.commands.items.len + s.commands_len > ctx.options.commands_max) return error.CommandsFull;
+    if (ctx.commands.items.len + s.commands_len > ctx.options.commands_max)
+        return error.CommandsFull;
     for (s.commands[0..s.commands_len]) |item| {
         ctx.commands.appendAssumeCapacity(shift_command(item, ZERO, row.first, box.x, box.y));
     }
@@ -254,15 +272,21 @@ pub fn draw_marker(ctx: *Context, source: *const clay.RenderCommand) context.Err
 fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool {
     const first = row.first;
     const n = row.limit;
-    out.count = .{ .data = n.data - first.data, .stops = n.stops - first.stops, .text = n.text - first.text };
-    if (out.count.data > ELEMENTS_MAX or out.count.stops > ELEMENTS_MAX or out.count.text > TEXT_BYTES_MAX) return false;
+    out.count = .{
+        .data = n.data - first.data,
+        .stops = n.stops - first.stops,
+        .text = n.text - first.text,
+    };
+    if (out.count.data > ELEMENTS_MAX or out.count.stops > ELEMENTS_MAX or
+        out.count.text > TEXT_BYTES_MAX) return false;
     @memcpy(out.stops[0..out.count.stops], ctx.tabs.stops.items[first.stops..n.stops]);
     @memcpy(out.text[0..out.count.text], ctx.text.items[first.text..n.text]);
     out.hits_len = 0;
     for (ctx.data.items[first.data..n.data], 0..) |data, i| {
         // A supplied span into another part of the frame is not replayable.
         for ([_]Span{ data.contents, data.label, data.link, data.tag }) |span| {
-            if (span.len > 0 and (span.start < first.text or span.start + span.len > n.text)) return false;
+            if (span.len > 0 and (span.start < first.text or span.start + span.len > n.text))
+                return false;
         }
         out.data[i] = shift_data(data, first.text, 0);
         out.declarations[i] = ctx.ids.get(data.id) orelse return false;
@@ -275,7 +299,8 @@ fn capture(out: *Snapshot, ctx: *const Context, row: *const Row, box: Rect) bool
     // Closing commands have no user data. Include each close paired with an owned open.
     var open: u32 = 0;
     for (ctx.commands.items) |item| {
-        const local = item.data != .none and @backingInt(item.data) >= first.data and @backingInt(item.data) < n.data;
+        const local = item.data != .none and @backingInt(item.data) >= first.data and
+            @backingInt(item.data) < n.data;
         const close = item.kind == .scissor_end or item.kind == .overlay_end;
         if (!local and !(close and open > 0)) continue;
         if (out.commands_len == COMMANDS_MAX) return false;
@@ -305,19 +330,26 @@ fn difference(a: *const Snapshot, b: *const Snapshot) ?Difference {
         const x = commands[i];
         const y = actual[i];
         if (!std.meta.eql(x, y)) return .{ .part = .command, .index = i };
-        if (x.data != .none and !std.meta.eql(a.data[@backingInt(x.data)], b.data[@backingInt(y.data)]))
+        if (x.data != .none and
+            !std.meta.eql(a.data[@backingInt(x.data)], b.data[@backingInt(y.data)]))
             return .{ .part = .command, .index = i };
         if (x.kind == .text) {
             const span = x.kind.text.text;
-            if (!std.mem.eql(u8, a.text[span.start..][0..span.len], b.text[span.start..][0..span.len]))
+            const start = span.start;
+            if (!std.mem.eql(u8, a.text[start..][0..span.len], b.text[start..][0..span.len]))
                 return .{ .part = .command, .index = i };
         }
     }
-    if (commands.len != actual.len) return .{ .part = .command, .index = @min(commands.len, actual.len) };
-    if (first_diff(cmd.UserData, a.data[0..a.count.data], b.data[0..b.count.data])) |i| return .{ .part = .data, .index = i };
-    if (first_diff(u8, a.text[0..a.count.text], b.text[0..b.count.text])) |i| return .{ .part = .text, .index = i };
-    if (first_diff(Hit, a.hits[0..a.hits_len], b.hits[0..b.hits_len])) |i| return .{ .part = .hitbox, .index = i };
-    if (first_diff(focus.TabStop, a.stops[0..a.count.stops], b.stops[0..b.count.stops])) |i| return .{ .part = .tab_stop, .index = i };
+    if (commands.len != actual.len)
+        return .{ .part = .command, .index = @min(commands.len, actual.len) };
+    if (first_diff(cmd.UserData, a.data[0..a.count.data], b.data[0..b.count.data])) |i|
+        return .{ .part = .data, .index = i };
+    if (first_diff(u8, a.text[0..a.count.text], b.text[0..b.count.text])) |i|
+        return .{ .part = .text, .index = i };
+    if (first_diff(Hit, a.hits[0..a.hits_len], b.hits[0..b.hits_len])) |i|
+        return .{ .part = .hitbox, .index = i };
+    if (first_diff(focus.TabStop, a.stops[0..a.count.stops], b.stops[0..b.count.stops])) |i|
+        return .{ .part = .tab_stop, .index = i };
     return null;
 }
 
@@ -332,11 +364,21 @@ pub fn finish_frame(ctx: *Context) context.Error!void {
         if (row.mode == .compare) {
             var actual: Snapshot = undefined;
             const recorded = capture(&actual, ctx, row, box);
-            const mismatch = if (recorded) difference(&row.snapshot, &actual) else Difference{ .part = .limit, .index = 0 };
+            const mismatch = if (recorded)
+                difference(&row.snapshot, &actual)
+            else
+                Difference{ .part = .limit, .index = 0 };
             ctx.views.total.compares += 1;
             if (mismatch) |diff| {
                 ctx.views.total.mismatches += 1;
-                std.log.warn("{s}:{d}:{d}: view {x} differs at {t} {d}", .{ row.source.file, row.source.line, row.source.column, @backingInt(row.id), diff.part, diff.index });
+                std.log.warn("{s}:{d}:{d}: view {x} differs at {t} {d}", .{
+                    row.source.file,
+                    row.source.line,
+                    row.source.column,
+                    @backingInt(row.id),
+                    diff.part,
+                    diff.index,
+                });
             }
             if (!recorded) continue;
             row.snapshot = actual;

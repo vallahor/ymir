@@ -62,7 +62,9 @@ pub const Script = struct {
 
     /// Keys that type `text`, one per codepoint.
     pub fn write_text(s: *Script, text: []const u8) (event.Error || error{InvalidUtf8})!void {
-        if (text.len > event.EventList.bytes_max - s.events.bytes.items.len) return error.EventTextFull;
+        if (text.len > event.EventList.bytes_max - s.events.bytes.items.len) {
+            return error.EventTextFull;
+        }
         const event_start = s.events.events.items.len;
         const byte_start = s.events.bytes.items.len;
         errdefer s.events.events.shrinkRetainingCapacity(event_start);
@@ -86,12 +88,20 @@ pub const Script = struct {
     }
 
     /// A click on the center of the element with `tag` in the last frame (G9).
-    pub fn click_tag(s: *Script, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
+    pub fn click_tag(
+        s: *Script,
+        ctx: *const context.Context,
+        tag: []const u8,
+    ) (event.Error || error{TagNotFound})!void {
         try s.click(try center_of(ctx, tag));
     }
 
     /// The pointer moves to the center of the element with `tag` (G9).
-    pub fn move_to(s: *Script, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
+    pub fn move_to(
+        s: *Script,
+        ctx: *const context.Context,
+        tag: []const u8,
+    ) (event.Error || error{TagNotFound})!void {
         try s.push(.{ .motion = .{ .position = try center_of(ctx, tag) } });
     }
 };
@@ -323,12 +333,20 @@ pub const Testing = struct {
     pub const center_of = Script.center_of;
 
     /// A click on the center of the element with `tag` in the last frame (G9).
-    pub fn click_tag(t: *Testing, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
+    pub fn click_tag(
+        t: *Testing,
+        ctx: *const context.Context,
+        tag: []const u8,
+    ) (event.Error || error{TagNotFound})!void {
         try t.script.click_tag(ctx, tag);
     }
 
     /// The pointer moves to the center of the element with `tag` (G9).
-    pub fn move_to(t: *Testing, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
+    pub fn move_to(
+        t: *Testing,
+        ctx: *const context.Context,
+        tag: []const u8,
+    ) (event.Error || error{TagNotFound})!void {
         try t.script.move_to(ctx, tag);
     }
 

@@ -52,8 +52,10 @@ const Probe = struct {
         p.ctx.destroy(gpa);
     }
 
-    fn frame(p: *Probe, scene: anytype) !void {
-        _ = try renderer.run_frame(p.ctx, &p.screen, scene);
+    const FrameError = context.Error || error{LayoutFailed} || std.Io.Writer.Error;
+
+    fn frame(p: *Probe, row: *Row) FrameError!void {
+        _ = try renderer.run_frame(p.ctx, &p.screen, row);
     }
 };
 
@@ -151,11 +153,11 @@ test "ymui view: replay keeps the wake deadline until a build is due" {
     };
     var p = try Probe.init(.{});
     defer p.deinit();
-    try p.frame(Scene{});
-    try p.frame(Scene{});
+    _ = try renderer.run_frame(p.ctx, &p.screen, Scene{});
+    _ = try renderer.run_frame(p.ctx, &p.screen, Scene{});
     try std.testing.expectEqual(1, p.ctx.views.total.replays);
     try std.testing.expectEqual(32, p.ctx.wake_at_ms.?);
-    try p.frame(Scene{});
+    _ = try renderer.run_frame(p.ctx, &p.screen, Scene{});
     try std.testing.expectEqual(2, p.ctx.views.total.builds);
     try std.testing.expectEqual(null, p.ctx.wake_at_ms);
 }
@@ -182,8 +184,9 @@ const ManyRows = struct {
 test "ymui view: simultaneous rows fit through VIEWS_MAX only" {
     var p = try Probe.init(.{});
     defer p.deinit();
-    try p.frame(ManyRows{ .count = view.VIEWS_MAX });
-    try std.testing.expectError(error.ViewsFull, p.frame(ManyRows{ .count = view.VIEWS_MAX + 1 }));
+    _ = try renderer.run_frame(p.ctx, &p.screen, ManyRows{ .count = view.VIEWS_MAX });
+    const overflow: ManyRows = .{ .count = view.VIEWS_MAX + 1 };
+    try std.testing.expectError(error.ViewsFull, renderer.run_frame(p.ctx, &p.screen, overflow));
 }
 
 const Budget = struct {
@@ -217,13 +220,13 @@ fn expect_budget(options: context.Options, expected: context.Error) !void {
     var p = try Probe.init(options);
     defer p.deinit();
     var scene: Budget = .{};
-    try p.frame(&scene);
-    try p.frame(&scene);
+    _ = try renderer.run_frame(p.ctx, &p.screen, &scene);
+    _ = try renderer.run_frame(p.ctx, &p.screen, &scene);
     try std.testing.expect(p.ctx.views.total.replays > 0);
     const builds = scene.builds;
     // Each group fits alone, but all 17 labels cannot fit a budget of 16.
     scene.suffix = true;
-    try std.testing.expectError(expected, p.frame(&scene));
+    try std.testing.expectError(expected, renderer.run_frame(p.ctx, &p.screen, &scene));
     try std.testing.expectEqual(builds, scene.builds);
 }
 
