@@ -191,9 +191,9 @@ fn renew(
     _ = link;
     _ = rejected;
     const claude: *ClaudeLogin = @ptrCast(@alignCast(context));
-    note.send(REFUSED_NOTE);
+    note.send(.info, REFUSED_NOTE);
     if (!claude.renew_login(true)) {
-        note.send(RENEW_FAILED);
+        note.send(.@"error", RENEW_FAILED);
         return null;
     }
     var arena: std.heap.ArenaAllocator = .init(claude.gpa);
@@ -204,7 +204,7 @@ fn renew(
     switch (found) {
         .token => |token| return copy(buffer, token),
         .failure => |failure| {
-            note.send(failure.text());
+            note.send(.@"error", failure.text());
             return null;
         },
     }
@@ -221,7 +221,7 @@ pub fn credential(
         .token => return first,
         .failure => |failure| if (failure != .expired) return first,
     }
-    note.send(EXPIRED_NOTE);
+    note.send(.info, EXPIRED_NOTE);
     if (!claude.renew_login(false)) return first;
     return claude.read(scratch);
 }

@@ -331,6 +331,7 @@ const Kind = enum {
     done,
     notice,
     warning,
+    note,
     compaction,
     retry_start,
     retry_end,
@@ -352,6 +353,8 @@ const Item = struct {
     user_mode: protocol.TurnMode = .steer,
     mention_original_bytes: i64 = 0,
     provider_end: ?transport.Ended = null,
+    /// The level of a `.note`.
+    note_level: Login.Level = .info,
 
     fn free(item: *Item, gpa: Allocator) void {
         if (item.user_input) |*input| input.deinit(gpa);
@@ -421,6 +424,7 @@ const Item = struct {
             .retry_end => .{ .retry_end = item.retry.end },
             .notice => .{ .notice = item.a },
             .warning => .{ .warning = item.a },
+            .note => .{ .note = .{ .level = item.note_level, .text = item.a } },
             .compaction => .{ .compaction = .{
                 .summary = item.a,
                 .tokens_before = item.audit,
@@ -1812,8 +1816,8 @@ fn login_now(native: *const Native) ?Login {
     return native.config.login;
 }
 
-/// A login note during a turn: a warning for the user, as the reference's `note` notifies the
-/// app. A keepwarm ping runs outside a turn: its notes go to the log.
+/// A login note during a turn: a `notify` notice at its level, as the reference's `note`
+/// notifies the app. A keepwarm ping runs outside a turn: its notes go to the log.
 fn login_note(native: *Native, mode: transport.Mode) Login.Note {
     return switch (mode) {
         .ping => .{ .note_fn = log_note },
@@ -1821,15 +1825,28 @@ fn login_note(native: *Native, mode: transport.Mode) Login.Note {
     };
 }
 
-fn push_note(context: ?*anyopaque, text: []const u8) void {
+fn push_note(context: ?*anyopaque, level: Login.Level, text: []const u8) void {
     const native: *Native = @ptrCast(@alignCast(context.?));
-    native.push_text(.warning, text) catch |err| {
+    native.push_level_text(level, text) catch |err| {
         std.log.warn("agent: login note lost ({t}): {s}", .{ err, text });
     };
 }
 
-fn log_note(_: ?*anyopaque, text: []const u8) void {
-    std.log.info("{s}", .{text});
+fn push_level_text(
+    native: *Native,
+    level: Login.Level,
+    text: []const u8,
+) error{ OutOfMemory, QueueFull }!void {
+    // push takes the copy, also when it fails.
+    try native.push(.{ .kind = .note, .a = try native.gpa.dupe(u8, text), .note_level = level });
+    native.wake.call();
+}
+
+fn log_note(_: ?*anyopaque, level: Login.Level, text: []const u8) void {
+    switch (level) {
+        .info => std.log.info("{s}", .{text}),
+        .warning, .@"error" => std.log.warn("{s}", .{text}),
+    }
 }
 
 /// One provider call with the request's login, as the reference's request loop does it

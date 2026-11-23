@@ -182,6 +182,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
+            .note => |note| try w.print("note {t} {s}\n", .{ note.level, note.text }),
             .compaction => |item| try w.print("compaction {s}\n", .{item.summary}),
             .retry_start => |retry| try w.print("retry {d}/{d} {t}\n", .{
                 retry.attempt,
@@ -1816,7 +1817,7 @@ const TestLogin = struct {
     ) ?Credential {
         const test_login: *TestLogin = @ptrCast(@alignCast(context));
         test_login.renewals += 1;
-        note.send("renewing the test login");
+        note.send(.info, "renewing the test login");
         return .{ .secret = test_login.fresh };
     }
 };
@@ -1840,7 +1841,7 @@ test "agent login: a refused request renews once and sends the same body with th
     try pull(&h.native, &out, null);
     // The renewal's note reaches the user; the resend is quiet: no retry and no failure.
     try testing.expectEqualStrings(
-        "warning renewing the test login\nstart\ndelta finished the task\n" ++
+        "note info renewing the test login\nstart\ndelta finished the task\n" ++
             "end finished the task\ndone\n",
         out.written(),
     );

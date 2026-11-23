@@ -7,6 +7,7 @@ const Login = @This();
 
 const transport = @import("../providers/transport.zig");
 const adapter = @import("../providers/adapter.zig");
+const protocol = @import("../wire/protocol.zig");
 
 context: *anyopaque,
 /// Before the request: the credential to send. `buffer` (`adapter.CREDENTIAL_BYTES_MAX` bytes)
@@ -35,20 +36,23 @@ pub const Prepared = struct {
     renewed: bool = false,
 };
 
-/// Where a login's notes for the user go (a renewal that starts or fails). The text lives
-/// during the call only.
+/// The level of a note, as the client shows it.
+pub const Level = protocol.NoticeLevel;
+
+/// Where a login's notes for the user go, each at the reference's level: info for a renewal
+/// that starts, error for one that fails. The text lives during the call only.
 pub const Note = struct {
     context: ?*anyopaque = null,
-    note_fn: *const fn (context: ?*anyopaque, text: []const u8) void = drop,
+    note_fn: *const fn (context: ?*anyopaque, level: Level, text: []const u8) void = drop,
 
     /// Drops the notes (tests).
     pub const none: Note = .{};
 
-    pub fn send(note: Note, text: []const u8) void {
-        note.note_fn(note.context, text);
+    pub fn send(note: Note, level: Level, text: []const u8) void {
+        note.note_fn(note.context, level, text);
     }
 
-    fn drop(_: ?*anyopaque, _: []const u8) void {}
+    fn drop(_: ?*anyopaque, _: Level, _: []const u8) void {}
 };
 
 pub fn prepare(

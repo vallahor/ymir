@@ -161,7 +161,7 @@ fn copy(buffer: []u8, secret: []const u8) ?adapter.Credential {
 
 /// The reference notifies the user of a renewal's lock failure; the other failures stay quiet.
 fn note_failure(note: Login.Note, failure: Failure) void {
-    note.send(failure.text() orelse return);
+    note.send(.@"error", failure.text() orelse return);
 }
 
 pub fn now_s(io: std.Io) i64 {

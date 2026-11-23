@@ -1950,6 +1950,11 @@ pub fn step(runner: *Runner) !void {
         .tool_end => |end| try runner.tool_ended(end),
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
+        .note => |note| try runner.publish_notice(.{
+            .level = note.level,
+            .text = note.text,
+            .code = "notify",
+        }),
         .compaction => |compaction| try runner.publish_compaction(compaction),
         .retry_start => |retry| try runner.publish_retry(retry),
         .retry_end => |end| try runner.publish_retry_end(end),

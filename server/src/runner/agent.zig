@@ -22,6 +22,11 @@ pub const Notice = struct {
     skill: ?@import("../providers/types.zig").SkillProvenance = null,
 };
 
+pub const Note = struct {
+    level: protocol.NoticeLevel,
+    text: []const u8,
+};
+
 pub const UserItem = struct {
     id: []const u8,
     author: protocol.Author,
@@ -64,6 +69,9 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// A note for the user at its level (a login renewal): a `notice` item with code
+    /// `notify`; the turn goes on. Valid until the next call.
+    note: Note,
     /// The provider call waits, then sends the failed request again; the turn goes on. The
     /// text is valid until the next call.
     retry_start: provider_types.Retry,

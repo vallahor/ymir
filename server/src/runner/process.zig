@@ -1020,6 +1020,9 @@ pub fn run(
         else
             "";
     };
+    // The reference reads the connected providers' catalogs when the agent starts, not at
+    // each key change: the ChatGPT list is read here when its token is set.
+    _ = try models.chatgpt_listed();
     try models.select(start_model);
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
@@ -2102,12 +2105,9 @@ const Models = struct {
     chatgpt: ?*ChatgptLogin = null,
     /// The Claude Code login: the Claude subscription calls without a token of the user's own.
     claude_login: ?*ClaudeLogin = null,
-    /// The ChatGPT subscription's models from its `/models` (in `chatgpt_arena`), loaded at the
-    /// first use with a token and again after a key change; empty: none came.
-    chatgpt_models: []const agent_module.Model = &.{},
-    chatgpt_arena: std.heap.ArenaAllocator,
-    /// The keys generation of `chatgpt_models`; null: not loaded.
-    chatgpt_generation: ?u32 = null,
+    /// The ChatGPT subscription's models from its `/models`: read once, at the start or at
+    /// the first use with a token; a key change reads nothing again.
+    chatgpt_listing: chatgpt_models.Listing,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -2145,7 +2145,7 @@ const Models = struct {
             .base = base,
             .fake = .init(gpa),
             .model_arena = .init(gpa),
-            .chatgpt_arena = .init(gpa),
+            .chatgpt_listing = .init(gpa),
             .tools_stack = settings_layers.empty_stack(),
             .tools_arena = .init(gpa),
         };
@@ -2208,7 +2208,7 @@ const Models = struct {
         if (models.native_ready) models.native.deinit();
         models.fake.deinit();
         models.model_arena.deinit();
-        models.chatgpt_arena.deinit();
+        models.chatgpt_listing.deinit();
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -2533,18 +2533,14 @@ const Models = struct {
         return models.select(if (models.worker_model.len > 0) models.worker_model else model);
     }
 
-    /// The ChatGPT subscription's own models: loaded once per keys generation, when the
-    /// provider has its token, as the reference loads the models of each connected provider.
+    /// The ChatGPT subscription's own models: read once, when the provider has its token, as
+    /// the reference reads the catalog of each connected provider once.
     fn chatgpt_listed(models: *Models) error{OutOfMemory}![]const agent_module.Model {
-        const generation: u32 = if (models.keys) |keys| keys.generation else 0;
-        if (models.chatgpt_generation) |loaded| {
-            if (loaded == generation) return models.chatgpt_models;
-        }
-        models.chatgpt_generation = generation;
-        models.chatgpt_models = &.{};
-        _ = models.chatgpt_arena.reset(.retain_capacity);
+        if (models.chatgpt_listing.read) return models.chatgpt_listing.models;
         if (models.fake_only) return &.{};
-        const arena = models.chatgpt_arena.allocator();
+        var scratch: std.heap.ArenaAllocator = .init(models.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
         const entries: []const plugin.Registry.Entry = if (models.registry) |registry|
             registry.entries
         else
@@ -2554,9 +2550,7 @@ const Models = struct {
         if (!std.mem.eql(u8, config.descriptor.id, chatgpt_models.PROVIDER)) return &.{};
         if (config.secret.len == 0) return &.{};
         const base = config.descriptor.base_url;
-        const list = try chatgpt_models.load(models.gpa, models.io, arena, base, config.secret);
-        models.chatgpt_models = list;
-        return list;
+        return models.chatgpt_listing.get(models.gpa, models.io, base, config.secret);
     }
 
     fn vt_models(
