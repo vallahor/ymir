@@ -15,6 +15,7 @@ const adapter = @import("adapter.zig");
 const transport = @import("transport.zig");
 const fake = @import("fake.zig");
 const document = @import("../wire/document.zig");
+const lifeline = @import("../platform/lifeline.zig");
 
 const Writer = std.Io.Writer;
 
@@ -92,6 +93,11 @@ pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Wri
         }
     }
     if (replies.items.len == 0) try replies.append(arena, .{ .script = script });
+    // A test harness (`lifeline.HARNESS_ENV`) that is gone ends the fake provider too.
+    lifeline.watch(io, lifeline.owners_of(io, init.environ_map, false), harness_gone) catch {
+        try err.writeAll("ymir-server fake-provider: cannot start the lifeline thread\n");
+        return EXIT_FAILED;
+    };
     var server = try fake.Server.init(io, port, replies.items);
     defer server.deinit(io, gpa);
     server.frame_delay_ms = delay_ms;
@@ -101,6 +107,10 @@ pub fn fake_provider(init: std.process.Init, args: []const []const u8, out: *Wri
     try out.flush();
     try server.serve(io, gpa);
     return 0;
+}
+
+fn harness_gone() void {
+    std.process.exit(EXIT_FAILED);
 }
 
 const Collector = struct {
