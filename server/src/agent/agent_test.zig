@@ -2262,6 +2262,14 @@ test "image input: the runner sends prompt, steer and queue images and stores th
 }
 
 test "runner restart delivers a saved prompt once to the fake provider" {
+    try saved_prompt_after_restart(.queue);
+}
+
+test "runner restart delivers a saved steer once to the fake provider" {
+    try saved_prompt_after_restart(.steer);
+}
+
+fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").TurnMode) !void {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2295,7 +2303,8 @@ test "runner restart delivers a saved prompt once to the fake provider" {
         try runner.handle_line(start ++ "1,\"params\":{\"session\":\"s_test\"," ++
             "\"input\":{\"text\":\"first\"}}}");
         try runner.handle_line(start ++ "2,\"params\":{\"session\":\"s_test\"," ++
-            "\"mode\":\"queue\",\"input\":{\"text\":\"" ++ saved_text ++ "\",\"images\":[" ++
+            "\"mode\":\"" ++ @tagName(mode) ++ "\",\"input\":{\"text\":\"" ++
+            saved_text ++ "\",\"images\":[" ++
             image ++ "]}}}");
         try testing.expect(std.mem.find(u8, out.written(), "\"queued\":true") != null);
     }
