@@ -495,3 +495,100 @@ test "markdown: strike decorates only the closed inline span outside code" {
         try testing.expect(std.mem.find(u8, output, shown) != null);
     }
 }
+fn label_center(result: *const ymui.Frame, label: []const u8) !ymui.event.Point {
+    for (result.commands) |cmd| {
+        if (cmd.kind == .text and std.mem.eql(u8, result.bytes(cmd.kind.text.text), label)) {
+            const p = cmd.box.center();
+            return .{ .x = p.x, .y = p.y };
+        }
+    }
+    return error.LabelNotShown;
+}
+
+test "markdown web link: a matched pointer click sends the exact target once" {
+    const url = "https://docs.example:8443/a%20b?q=zig&n=1#part";
+    var f = try MarkdownFrame.init("[docs](" ++ url ++ ") [elsewhere](http://example.org)");
+    defer f.deinit();
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const here = try label_center(&result, "docs");
+    const other = try label_center(&result, "elsewhere");
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = here } });
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = here } });
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = other } });
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.press_key(.enter, .{});
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .press, .position = here } });
+    _ = try f.record();
+    try f.renderer.push(.{ .mouse = .{ .button = .left, .action = .release, .position = here } });
+    _ = try f.record();
+    try testing.expectEqualStrings(url, f.view.take_web_url() orelse return error.MissingWebUrl);
+    try testing.expect(f.view.take_web_url() == null);
+    // A link does not consume a keyboard selection or select its timeline row.
+    try testing.expect(f.view.cursor == null);
+    try f.renderer.click(other);
+    _ = try f.record();
+    try testing.expectEqualStrings("http://example.org", f.view.take_web_url().?);
+}
+
+test "markdown web link: stale presses do not survive reordering or session reset" {
+    var f = try MarkdownFrame.init("[one](https://a.test) [two](https://b.test)");
+    defer f.deinit();
+    const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+    const point = try label_center(&result, "one");
+    const press: ymui.event.Data = .{ .mouse = .{
+        .button = .left,
+        .action = .press,
+        .position = point,
+    } };
+    const release: ymui.event.Data = .{ .mouse = .{
+        .button = .left,
+        .action = .release,
+        .position = point,
+    } };
+    try f.renderer.push(press);
+    _ = try f.record();
+    try testing.expect(f.ctx.capture != .none);
+    try apply(&f.timeline, f.arena.allocator(),
+        \\{"session":"s","type":"item.delta","data":{"item":"a","field":"text","offset":0,
+        \\ "text":"[two](https://b.test) [one](https://a.test)"}}
+    );
+    try f.renderer.push(release);
+    const swapped = try f.record();
+    try testing.expect(std.mem.find(u8, swapped, "\"two\"") != null);
+    try testing.expect(f.view.take_web_url() == null);
+    try f.renderer.push(press);
+    _ = try f.record();
+    try testing.expect(f.ctx.capture != .none);
+    // App.set_current resets the view. Identical row ids and text must not reuse this press.
+    f.view.reset();
+    try f.renderer.push(release);
+    _ = try f.record();
+    try testing.expect(f.view.take_web_url() == null);
+}
+
+test "markdown web link: blocked targets and image labels stay inert" {
+    var f = try MarkdownFrame.init(
+        "[file](file:///tmp/a) [relative](doc.txt) [unsafe](javascript:bad)\n" ++
+            "[control](https://example.org/%0a) [tab](https://example.org/a\tb)\n" ++
+            "![image](https://example.org/image.png) [broken](https:///a)",
+    );
+    defer f.deinit();
+    const labels = [_][]const u8{
+        "file", "relative", "unsafe", "control", "tab", "image", "broken",
+    };
+    for (labels) |label| {
+        const result = try ymui.renderer.run_frame(f.ctx, &f.renderer, &f);
+        const point = try label_center(&result, label);
+        try f.renderer.click(point);
+        _ = try f.record();
+        try testing.expect(f.view.take_web_url() == null);
+    }
+}

@@ -203,6 +203,78 @@ pub fn table_cells(bytes: []const u8) TableCells {
     return cells;
 }
 
+/// An absolute ASCII web URL. Refuse ambiguous authorities and characters that a browser
+/// would fix up. Never truncate a target to fit the platform request.
+pub const WebUrl = struct {
+    pub const BYTES_MAX = 2048;
+    bytes: []const u8,
+
+    pub fn parse(bytes: []const u8) ?WebUrl {
+        if (bytes.len > BYTES_MAX) return null;
+        const scheme, const rest = std.mem.cut(u8, bytes, "://") orelse return null;
+        if (!std.ascii.eqlIgnoreCase(scheme, "http") and
+            !std.ascii.eqlIgnoreCase(scheme, "https")) return null;
+        const end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
+        const authority = rest[0..end];
+        if (authority.len == 0) return null;
+        const host_end = if (authority[0] == '[') ip: {
+            const close = std.mem.findScalar(u8, authority, ']') orelse return null;
+            switch (std.Io.net.Ip6Address.Unresolved.parse(authority[1..close])) {
+                .success => |parsed| if (parsed.interface_name != null) return null,
+                else => return null,
+            }
+            break :ip close + 1;
+        } else dns: {
+            const colon = std.mem.findScalar(u8, authority, ':') orelse authority.len;
+            std.Io.net.HostName.validate(authority[0..colon]) catch return null;
+            break :dns colon;
+        };
+        if (host_end < authority.len) {
+            if (authority[host_end] != ':') return null;
+            const port = authority[host_end + 1 ..];
+            for (port) |c| if (!std.ascii.isDigit(c)) return null;
+            _ = std.fmt.parseInt(u16, port, 10) catch return null;
+        }
+        var i: u32 = @intCast(end);
+        while (i < rest.len) : (i += 1) switch (rest[i]) {
+            'A'...'Z',
+            'a'...'z',
+            '0'...'9',
+            '-',
+            '.',
+            '_',
+            '~',
+            '/',
+            '?',
+            '#',
+            ':',
+            '@',
+            '!',
+            '$',
+            '&',
+            '\'',
+            '(',
+            ')',
+            '*',
+            '+',
+            ',',
+            ';',
+            '=',
+            => {},
+            '%' => {
+                if (rest.len - i < 3) return null;
+                const high = std.fmt.charToDigit(rest[i + 1], 16) catch return null;
+                const low = std.fmt.charToDigit(rest[i + 2], 16) catch return null;
+                const decoded = high * 16 + low;
+                if (decoded < 0x20 or decoded == 0x7f) return null;
+                i += 2;
+            },
+            else => return null,
+        };
+        return .{ .bytes = bytes };
+    }
+};
+
 pub const SpanKind = enum(u8) { text, code, path, bold, italic, strike, link };
 
 /// A part of a line's text: its shown bytes and, for a link, its target.
@@ -450,6 +522,21 @@ test "markdown: headings and list items; a mark with no space is text" {
     // A number of more than 9 digits is not a list marker.
     try testing.expectEqual(@as(?ListItem, null), list_item_of("1234567890. x"));
     try testing.expect(list_item_of("123456789. x") != null);
+}
+
+test "markdown web link: validate the authority, escaped bytes and length before use" {
+    const valid = "HTTP://[::1]:8080/a%20b";
+    try testing.expectEqualStrings(valid, WebUrl.parse(valid).?.bytes);
+    for ([_][]const u8{
+        "https://user@host/path",   "https://a:99999/", "https://a/%xy",
+        "https://host\\local/path", "https://a/\x00",   "https://a/%7F",
+        "https://a/\r\nInjected",   "https://a:/",      "data:text/plain,a",
+    }) |invalid| try testing.expect(WebUrl.parse(invalid) == null);
+    const prefix = "https://a/";
+    var full: [WebUrl.BYTES_MAX + 1]u8 = @splat('p');
+    @memcpy(full[0..prefix.len], prefix);
+    try testing.expect(WebUrl.parse(full[0..WebUrl.BYTES_MAX]) != null);
+    try testing.expect(WebUrl.parse(&full) == null);
 }
 
 const ExpectedSpan = struct { SpanKind, []const u8, []const u8 };
