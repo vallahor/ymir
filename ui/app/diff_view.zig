@@ -70,6 +70,7 @@ pub const Action = enum(u8) {
     maximize,
     /// "Restore layout": the cards come back.
     restore,
+    add_selection,
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
@@ -341,7 +342,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    if (try draw_files(view, ctx, sizes, options.code_font)) ctx.refresh(@src());
+    const files_action = try draw_files(view, ctx, sizes, options.code_font);
     if (view.tree) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
@@ -350,7 +351,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
         view.wants_refresh = false;
         return .refresh;
     }
-    return action;
+    return if (action == .none) files_action else action;
 }
 
 fn strip_begin(ctx: *Context, sizes: Sizes, tag: []const u8) Error!void {
@@ -764,7 +765,7 @@ fn draw_toolbar(
             const icon: Icon = if (open) .collapse_all else .expand_all;
             if (try square(ctx, @src(), icon, sizes.tool_button, false, false, "all")) {
                 for (view.files[0..view.count]) |*file| file.open = !open;
-                view.body.selection = null;
+                view.body.clear_selection();
             }
         }
         _ = try ymui.row_begin(ctx, @src(), .{
@@ -834,9 +835,7 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
     _ = try label_button(ctx, @src(), sizes, "base", view.base(), .small);
 }
 
-/// Draws the rows; true when a click changed a row.
-fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Error!bool {
-    var changed = false;
+fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Error!Action {
     const list = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_list",
         .width = .grow,
@@ -850,6 +849,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
     const g: body_file.Geometry = .of(ctx, code_font);
     const height = if (ctx.box_of(list)) |box| box.height else ctx.metrics.size.height;
     const body = &view.body;
+    const add_selection = try body.draw_selection(ctx, list, g);
     body.input(ctx, list, &view.rows, g);
     body.count = 0;
     // Work backwards in section-sized steps to find the last top row that fills the list.
@@ -885,7 +885,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
                 if (@backingInt(value.file) == index) value.percent else 0
             else
                 0;
-            if (try file_row(view, ctx, sizes, index, percent)) changed = true;
+            if (try file_row(view, ctx, sizes, index, percent)) ctx.refresh(@src());
             y += sizes.row;
         }
         if (!file.open) continue;
@@ -899,7 +899,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
         }
     }
     ymui.column_end(ctx);
-    return changed;
+    return if (add_selection) .add_selection else .none;
 }
 
 /// A file's row: the arrow, the file icon, the path, the copy and open buttons, the totals. A
@@ -999,7 +999,7 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
     if (hit.clicked and !copy_clicked and !open_clicked) {
         file.open = !file.open;
-        if (!file.open) view.body.selection = null;
+        if (!file.open) view.body.clear_selection();
     }
     return hit.clicked or copy_clicked;
 }

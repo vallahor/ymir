@@ -10,6 +10,8 @@ const Error = ymui.context.Error;
 const Color = ymui.command.ColorToken;
 const Context = ymui.Context;
 const VISIBLE_MAX = 256;
+const COMMENT_BYTES_MAX = 4096;
+const ADD_LABEL = "Add to prompt";
 /// Logical mono line advance, including leading. Keep the fractional part across rows.
 const HUNK_LINE_PT = 19.5;
 
@@ -60,6 +62,10 @@ pub const Body = struct {
     hits: [VISIBLE_MAX]Hit = undefined,
     count: u16 = 0,
     selection: ?sel.Selection = null,
+    comment_bytes: [COMMENT_BYTES_MAX]u8 = undefined,
+    comment_len: u32 = 0,
+    comment_open: bool = false,
+    comment_focus: bool = false,
     first: u32 = 0,
     wheel_remainder: f32 = 0,
 
@@ -71,6 +77,7 @@ pub const Body = struct {
         g: Geometry,
     ) void {
         const target = ctx.target_of(id) orelse return;
+        if (body.comment_open) return;
         for (ctx.frame_events()) |*event| {
             if (ctx.match(event, target, @src()) != .yes) continue;
             const position = switch (event.data) {
@@ -99,21 +106,27 @@ pub const Body = struct {
                         body.selection.?.file == hit.file)
                     {
                         body.selection.?.end = pos;
+                    } else if (body.selection) |s| {
+                        const same_line = s.anchor.row == hit.row and s.end.row == hit.row;
+                        if (x < 0 and s.lines and same_line) {
+                            body.clear_selection();
+                        } else {
+                            body.selection = new_selection(hit.file, pos, x, mouse.clicks);
+                        }
                     } else {
-                        body.selection = .{
-                            .file = hit.file,
-                            .anchor = pos,
-                            .end = pos,
-                            .lines = x < 0 or mouse.clicks >= 3,
-                            .dragging = mouse.clicks == 1,
-                        };
+                        body.selection = new_selection(hit.file, pos, x, mouse.clicks);
+                    }
+                    if (body.selection) |*s| {
                         if (mouse.clicks == 2 and x >= 0) {
                             const bounds = sel.word(source, pos.byte);
-                            body.selection.?.anchor.byte = bounds[0];
-                            body.selection.?.end.byte = bounds[1];
+                            s.anchor.byte = bounds[0];
+                            s.end.byte = bounds[1];
                         }
+                        ctx.capture_set(id);
                     }
-                    ctx.capture_set(id);
+                    ctx.handle(event, @src());
+                    ctx.refresh(@src());
+                    break;
                 } else if (body.selection) |*s| {
                     if (!s.dragging or s.file != hit.file) break;
                     s.end = pos;
@@ -125,8 +138,126 @@ pub const Body = struct {
             if (event.data == .mouse and event.data.mouse.action == .release) {
                 if (body.selection) |*s| s.dragging = false;
                 ctx.capture_release(id);
+                ctx.refresh(@src());
             }
         }
+    }
+
+    pub fn clear_selection(body: *Body) void {
+        body.selection = null;
+        body.close_comment();
+    }
+
+    fn close_comment(body: *Body) void {
+        body.comment_open = false;
+        body.comment_focus = false;
+        body.comment_len = 0;
+    }
+
+    pub fn comment(body: *const Body) []const u8 {
+        return std.mem.trim(u8, body.comment_bytes[0..body.comment_len], " \t\r\n");
+    }
+
+    /// The action stays by the last selected row and does not change the scroll position.
+    pub fn draw_selection(body: *Body, ctx: *Context, list: ymui.Id, g: Geometry) Error!bool {
+        const selection = body.selection orelse return false;
+        if (!selection.lines or ctx.metrics.unit != .pixel) return false;
+        var confirm = false;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.action != .press) continue;
+            if (key.code == .escape and key.mods.is_none()) {
+                if (body.comment_open) body.close_comment() else body.clear_selection();
+                ctx.handle(event, @src());
+                ctx.refresh(@src());
+                return false;
+            }
+            if (body.comment_open and key.code == .enter and key.mods.is_command()) {
+                ctx.handle(event, @src());
+                confirm = true;
+            }
+        }
+        if (selection.dragging) return false;
+        const box = ctx.box_of(list) orelse return false;
+        const last = @max(selection.anchor.row, selection.end.row);
+        for (body.hits[0..body.count]) |hit| {
+            if (hit.row != last or hit.y + g.pitch > box.height) continue;
+            const clicked = try body.draw_selection_card(ctx, hit.y, box.width, box.height, g.pitch);
+            return clicked or confirm;
+        }
+        return false;
+    }
+
+    fn draw_selection_card(
+        body: *Body,
+        ctx: *Context,
+        row_y: f32,
+        width: f32,
+        height: f32,
+        pitch: f32,
+    ) Error!bool {
+        const scale = ctx.metrics.line / 20;
+        const inset = 6 * scale;
+        const card_height = (if (body.comment_open) @as(f32, 112) else 36) * scale;
+        const preferred_width: f32 = if (body.comment_open) 450 else 160;
+        const card_width = @min(width - 2 * inset, preferred_width * scale);
+        if (card_width <= 0 or card_height > height) return false;
+        const below = row_y + pitch + inset;
+        const above = @max(0, row_y - card_height - inset);
+        const y = if (below + card_height <= height) below else above;
+        const id = try ctx.make_id(@src(), .none);
+        var declaration = ymui.element.box_declaration(ctx, .{
+            .direction = .column,
+            .width = .{ .fixed = card_width },
+            .height = .{ .fixed = card_height },
+            .padding = .xs,
+            .gap = .xs,
+            .border = .thin,
+            .radius = .round,
+            .fill = .raised,
+            .align_x = .end,
+        });
+        declaration.floating = .{
+            .offset = .{ .x = width - card_width - inset, .y = y },
+            .attach_to = .parent,
+            .clip_to = .attached_parent,
+            .z_index = ctx.layer.z() + 1,
+        };
+        try ctx.open(id, declaration, .{});
+        defer ctx.close();
+        if (body.comment_open) return body.draw_comment(ctx);
+        if (try ymui.button(ctx, @src(), ADD_LABEL, .{ .tag = "diff_selection_add" })) {
+            body.comment_open = true;
+            body.comment_focus = true;
+            ctx.refresh(@src());
+        }
+        return false;
+    }
+
+    fn draw_comment(body: *Body, ctx: *Context) Error!bool {
+        var buffer: ymui.text_input.TextBuffer = .{
+            .bytes = &body.comment_bytes,
+            .len = body.comment_len,
+        };
+        _ = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+            .tag = "diff_comment",
+            .placeholder = "Add a comment…",
+            .placeholder_focused = true,
+            .multiline = true,
+            .lines = 2,
+            .focus = if (body.comment_focus) true else null,
+        });
+        body.comment_focus = false;
+        body.comment_len = buffer.len;
+        _ = try ymui.row_begin(ctx, @src(), .{ .gap = .xs });
+        defer ymui.row_end(ctx);
+        if (try ymui.button(ctx, @src(), "Cancel", .{ .tag = "diff_comment_cancel" })) {
+            body.close_comment();
+            ctx.refresh(@src());
+            return false;
+        }
+        return ymui.button(ctx, @src(), ADD_LABEL, .{ .tag = "diff_comment_add" });
     }
 
     pub fn draw_line(
@@ -246,6 +377,16 @@ fn code(
     _ = try ymui.row_begin(ctx, @src(), .{ .key = .{ .number = at }, .fill = fill });
     try timeline_view.draw_code(.{}, ctx, bytes, 0, at, spans, .text);
     ymui.row_end(ctx);
+}
+
+fn new_selection(file: u32, point: sel.Position, x: f32, clicks: u8) sel.Selection {
+    return .{
+        .file = file,
+        .anchor = point,
+        .end = point,
+        .lines = x < 0 or clicks >= 3,
+        .dragging = clicks == 1,
+    };
 }
 
 fn stripe(ctx: *Context, src: std.lang.SourceLocation, w: f32, h: f32, fill: Color) Error!void {
