@@ -1,0 +1,509 @@
+//! The SQLite schemas of every database the server writes, each at its one known version.
+//!
+//! The text of each statement is exactly what SQLite keeps in `sqlite_schema.sql` for it, so a
+//! file made here and a file made by any other writer of the same schema compare equal row by
+//! row (type, name, tbl_name, sql in rowid order). Never reformat a statement: the whitespace is
+//! part of the contract. A schema change is a change of the on-disk contract; there is no
+//! upgrade path, and a file at another version is refused (see `store.zig`).
+
+/// One schema object: a table, index, trigger or virtual table, by the name SQLite gives it.
+pub const Object = struct {
+    name: []const u8,
+    sql: [:0]const u8,
+};
+
+pub const Kind = enum {
+    /// `<root>/.ymir/local/project.db`
+    project,
+    /// `<root>/.ymir/local/sessions/<id>/session.db`
+    session,
+    /// `<root>/.ymir/local/runs/<id>/session.db`: a worker run's conversation, no version.
+    run_session,
+    /// `<state>/planner.db`
+    planner,
+    /// `<state>/host.db`: made with the schema, no code reads or writes it.
+    host,
+    /// `<state>/trust.db`, `<state>/mcp.db`, `<state>/plugins.db`: consent, no version.
+    trust,
+    mcp,
+    plugins,
+    /// `<state>/ymir.db`: global values by key, the sessions' prompt queues, the answer log and
+    /// the model prices.
+    ymir,
+};
+
+pub const Schema = struct {
+    objects: []const Object,
+    /// The `PRAGMA user_version` of a file at this schema.
+    version: u32,
+    /// True: the file has a version, and its objects are made once on an empty file. False:
+    /// the file has no version (0), and each missing object is made on open.
+    versioned: bool,
+};
+
+pub fn of(kind: Kind) Schema {
+    return switch (kind) {
+        .project => .{ .objects = &project, .version = 6, .versioned = true },
+        .session => .{ .objects = &session, .version = 4, .versioned = true },
+        .run_session => .{ .objects = &run_session, .version = 0, .versioned = false },
+        .planner => .{ .objects = &planner, .version = 3, .versioned = true },
+        .host => .{ .objects = &host, .version = 1, .versioned = true },
+        .trust => .{ .objects = &trust, .version = 0, .versioned = false },
+        .mcp => .{ .objects = &mcp, .version = 0, .versioned = false },
+        .plugins => .{ .objects = &plugins, .version = 0, .versioned = false },
+        .ymir => .{ .objects = &ymir, .version = 4, .versioned = true },
+    };
+}
+
+const setting_table: Object = .{ .name = "setting", .sql =
+    \\CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL)
+};
+
+const policy_event_table: Object = .{ .name = "policy_event", .sql =
+    \\CREATE TABLE policy_event (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+    \\ run TEXT NOT NULL DEFAULT '', call_id TEXT NOT NULL, tool TEXT NOT NULL, action TEXT NOT NULL,
+    \\ decision TEXT NOT NULL CHECK(decision IN ('deny','ask','sandbox_deny')), rule TEXT NOT NULL DEFAULT '',
+    \\ layer TEXT NOT NULL DEFAULT '',
+    \\ answer TEXT NOT NULL DEFAULT '' CHECK(answer IN ('','allow_once','allow_session','allow_project','deny','timeout','unattended')),
+    \\ answered_by TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '')
+};
+
+const project = [_]Object{
+    .{ .name = "session", .sql =
+    \\CREATE TABLE session (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('user','run')), title TEXT NOT NULL DEFAULT '',
+    \\ parent TEXT NOT NULL DEFAULT '', backend TEXT NOT NULL DEFAULT 'ymir', created INTEGER NOT NULL,
+    \\ last_seq INTEGER NOT NULL DEFAULT 0, last_active INTEGER NOT NULL DEFAULT 0)
+    },
+    .{ .name = "session_active", .sql =
+    \\CREATE INDEX session_active ON session (last_active)
+    },
+    setting_table,
+    .{ .name = "share", .sql =
+    \\CREATE TABLE share (id TEXT PRIMARY KEY, session TEXT NOT NULL, level TEXT NOT NULL CHECK(level IN ('view','mail','drive','admin')),
+    \\ label TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
+    \\ revoked_at INTEGER NOT NULL DEFAULT 0, from_seq INTEGER NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0,
+    \\ last_used INTEGER NOT NULL DEFAULT 0, token_hash TEXT NOT NULL UNIQUE)
+    },
+    .{ .name = "share_session", .sql =
+    \\CREATE INDEX share_session ON share (session)
+    },
+    .{ .name = "request", .sql =
+    \\CREATE TABLE request (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, op TEXT NOT NULL, sender TEXT NOT NULL,
+    \\ run TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', reply TEXT NOT NULL DEFAULT '')
+    },
+    .{ .name = "reply", .sql =
+    \\CREATE TABLE reply (key TEXT PRIMARY KEY, at INTEGER NOT NULL, body TEXT NOT NULL)
+    },
+    .{ .name = "link", .sql =
+    \\CREATE TABLE link (a TEXT NOT NULL, b TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (a, b, kind))
+    },
+    .{ .name = "claim", .sql =
+    \\CREATE TABLE claim (owner TEXT NOT NULL, pattern TEXT NOT NULL, at INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+    \\ PRIMARY KEY (owner, pattern))
+    },
+    .{ .name = "plan", .sql =
+    \\CREATE TABLE plan (id TEXT PRIMARY KEY CHECK(id GLOB 'pl_[0-9a-z][0-9a-z][0-9a-z][0-9a-z][0-9a-z][0-9a-z][0-9a-z][0-9a-z]'),
+    \\ session TEXT NOT NULL DEFAULT '', owner_run TEXT NOT NULL DEFAULT '',
+    \\ title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+    \\ state INTEGER NOT NULL DEFAULT 0 CHECK(typeof(state)='integer' AND state BETWEEN 0 AND 2),
+    \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
+    },
+    .{ .name = "plan_state", .sql =
+    \\CREATE INDEX plan_state ON plan (state, updated)
+    },
+    .{ .name = "step", .sql =
+    \\CREATE TABLE step (plan TEXT NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+    \\ state INTEGER NOT NULL DEFAULT 0 CHECK(typeof(state)='integer' AND state BETWEEN 0 AND 4), who TEXT NOT NULL DEFAULT '',
+    \\ brief TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', skills TEXT NOT NULL DEFAULT '',
+    \\ PRIMARY KEY (plan, n))
+    },
+    .{ .name = "plan_link", .sql =
+    \\CREATE TABLE plan_link (plan TEXT NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL,
+    \\ kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 0 AND 1), PRIMARY KEY (plan, a, b, kind))
+    },
+    .{ .name = "criterion", .sql =
+    \\CREATE TABLE criterion (plan TEXT NOT NULL, n INTEGER NOT NULL, k INTEGER NOT NULL, text TEXT NOT NULL, pass INTEGER,
+    \\ note TEXT NOT NULL DEFAULT '', PRIMARY KEY (plan, n, k))
+    },
+    .{ .name = "entry", .sql =
+    \\CREATE TABLE entry (id INTEGER PRIMARY KEY AUTOINCREMENT, plan TEXT NOT NULL, n INTEGER NOT NULL CHECK(typeof(n)='integer' AND n>0),
+    \\ kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 0 AND 3),
+    \\ verdict INTEGER NOT NULL DEFAULT 0 CHECK(typeof(verdict)='integer' AND verdict BETWEEN 0 AND 2),
+    \\ body TEXT NOT NULL CHECK(typeof(body)='text' AND length(CAST(body AS BLOB)) BETWEEN 1 AND 65536),
+    \\ author TEXT NOT NULL, created INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '',
+    \\ CHECK((kind=2 AND verdict IN (1,2)) OR (kind!=2 AND verdict=0)))
+    },
+    .{ .name = "entry_step", .sql =
+    \\CREATE INDEX entry_step ON entry (plan, n, kind, id)
+    },
+    .{ .name = "entry_source", .sql =
+    \\CREATE UNIQUE INDEX entry_source ON entry (source) WHERE source!=''
+    },
+    .{ .name = "plan_delete", .sql =
+    \\CREATE TRIGGER plan_delete AFTER DELETE ON plan BEGIN
+    \\ DELETE FROM step WHERE plan=OLD.id; DELETE FROM plan_link WHERE plan=OLD.id;
+    \\ DELETE FROM criterion WHERE plan=OLD.id; DELETE FROM entry WHERE plan=OLD.id; END
+    },
+    .{ .name = "decision", .sql =
+    \\CREATE TABLE decision (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,
+    \\ question TEXT NOT NULL, answer TEXT NOT NULL)
+    },
+    .{ .name = "decision_key", .sql =
+    \\CREATE INDEX decision_key ON decision (key)
+    },
+    .{ .name = "summary", .sql =
+    \\CREATE TABLE summary (session TEXT PRIMARY KEY, at INTEGER NOT NULL, through_seq INTEGER NOT NULL, text TEXT NOT NULL)
+    },
+    .{ .name = "run_summary", .sql =
+    \\CREATE TABLE run_summary (run TEXT PRIMARY KEY, project_id TEXT NOT NULL, parent_session TEXT NOT NULL DEFAULT '',
+    \\ of TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', task_title TEXT NOT NULL DEFAULT '',
+    \\ plan TEXT NOT NULL DEFAULT '', step INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '',
+    \\ error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, started_ms INTEGER NOT NULL DEFAULT 0,
+    \\ ended_ms INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, restarts INTEGER NOT NULL DEFAULT 0,
+    \\ input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0, cache_read INTEGER NOT NULL DEFAULT 0,
+    \\ cache_write INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, branch TEXT NOT NULL DEFAULT '',
+    \\ base TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '', tip TEXT NOT NULL DEFAULT '',
+    \\ landed_commit TEXT NOT NULL DEFAULT '', commits_json TEXT NOT NULL DEFAULT '[]', retained_ref TEXT NOT NULL DEFAULT '',
+    \\ verdicts_json TEXT NOT NULL DEFAULT '[]', files_changed INTEGER NOT NULL DEFAULT 0, insertions INTEGER NOT NULL DEFAULT 0,
+    \\ deletions INTEGER NOT NULL DEFAULT 0, lessons_json TEXT NOT NULL DEFAULT '[]', cleanup_outcome TEXT NOT NULL DEFAULT '',
+    \\ cleanup_why TEXT NOT NULL DEFAULT '')
+    },
+    .{ .name = "run", .sql =
+    \\CREATE TABLE run (id TEXT PRIMARY KEY, parent TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+    \\ created INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
+    \\ metadata TEXT, session TEXT NOT NULL DEFAULT '', supervisor TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL DEFAULT '',
+    \\ step INTEGER NOT NULL DEFAULT 0)
+    },
+    .{ .name = "run_parent", .sql =
+    \\CREATE INDEX run_parent ON run (parent)
+    },
+    .{ .name = "run_supervisor", .sql =
+    \\CREATE INDEX run_supervisor ON run (supervisor)
+    },
+    .{ .name = "mail", .sql =
+    \\CREATE TABLE mail (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+    \\ text TEXT NOT NULL, urgent INTEGER NOT NULL DEFAULT 0, call INTEGER NOT NULL DEFAULT 0, reply_to INTEGER NOT NULL DEFAULT 0,
+    \\ read INTEGER NOT NULL DEFAULT 0, hops INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT '', delivered INTEGER NOT NULL DEFAULT 0, failed TEXT NOT NULL DEFAULT '')
+    },
+    .{ .name = "mail_to", .sql =
+    \\CREATE INDEX mail_to ON mail (recipient, read)
+    },
+    .{ .name = "mail_reply", .sql =
+    \\CREATE INDEX mail_reply ON mail (reply_to)
+    },
+    .{ .name = "kv", .sql =
+    \\CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)
+    },
+    .{ .name = "event", .sql =
+    \\CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, run TEXT NOT NULL, kind TEXT NOT NULL,
+    \\ text TEXT NOT NULL)
+    },
+    .{ .name = "bell", .sql =
+    \\CREATE TABLE bell (port INTEGER PRIMARY KEY, who TEXT NOT NULL, pid INTEGER NOT NULL)
+    },
+    .{ .name = "bell_who", .sql =
+    \\CREATE INDEX bell_who ON bell (who)
+    },
+    .{ .name = "search_doc", .sql =
+    \\CREATE TABLE search_doc (id INTEGER PRIMARY KEY, source INTEGER NOT NULL, unit TEXT NOT NULL,
+    \\ path TEXT NOT NULL, line INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)
+    },
+    .{ .name = "search_doc_unit", .sql =
+    \\CREATE INDEX search_doc_unit ON search_doc (source, unit)
+    },
+    .{ .name = "search_unit", .sql =
+    \\CREATE TABLE search_unit (source INTEGER NOT NULL, unit TEXT NOT NULL, stamp TEXT NOT NULL,
+    \\ PRIMARY KEY (source, unit))
+    },
+    .{ .name = "task_context_task", .sql =
+    \\CREATE TABLE task_context_task (
+    \\ id TEXT PRIMARY KEY, project_id TEXT NOT NULL, owner TEXT NOT NULL, publisher TEXT NOT NULL,
+    \\ generation INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 0,
+    \\ planner_store TEXT NOT NULL, planner_id TEXT NOT NULL,
+    \\ created INTEGER NOT NULL, expires INTEGER NOT NULL, hard_expires INTEGER NOT NULL,
+    \\ closed INTEGER NOT NULL DEFAULT 0)
+    },
+    .{ .name = "task_context_bundle", .sql =
+    \\CREATE TABLE task_context_bundle (
+    \\ task TEXT NOT NULL, generation INTEGER NOT NULL, version INTEGER NOT NULL,
+    \\ schema INTEGER NOT NULL DEFAULT 1, hash TEXT NOT NULL, idem TEXT NOT NULL,
+    \\ bytes INTEGER NOT NULL, created INTEGER NOT NULL,
+    \\ PRIMARY KEY(task,version), UNIQUE(task,generation,idem))
+    },
+    .{ .name = "task_context_record", .sql =
+    \\CREATE TABLE task_context_record (
+    \\ task TEXT NOT NULL, version INTEGER NOT NULL, position INTEGER NOT NULL,
+    \\ key TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, hash TEXT NOT NULL,
+    \\ data BLOB NOT NULL, bytes INTEGER NOT NULL,
+    \\ PRIMARY KEY(task,version,key), UNIQUE(task,version,position))
+    },
+    .{ .name = "task_context_expiry", .sql =
+    \\CREATE INDEX task_context_expiry ON task_context_task(expires)
+    },
+    .{ .name = "mail_sender", .sql =
+    \\CREATE INDEX mail_sender ON mail (sender, id)
+    },
+};
+
+const session = [_]Object{
+    .{ .name = "meta", .sql =
+    \\CREATE TABLE meta (k INTEGER PRIMARY KEY CHECK(k=0), id TEXT NOT NULL, parent TEXT NOT NULL DEFAULT '',
+    \\ fork_seq INTEGER NOT NULL DEFAULT 0, fork_item TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '')
+    },
+    .{ .name = "event", .sql =
+    \\CREATE TABLE event (seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL, turn TEXT NOT NULL DEFAULT '',
+    \\ item TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL, data TEXT NOT NULL)
+    },
+    .{ .name = "event_item", .sql =
+    \\CREATE INDEX event_item ON event (item)
+    },
+    .{ .name = "item", .sql =
+    \\CREATE TABLE item (id TEXT PRIMARY KEY, seq INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)
+    },
+    .{ .name = "item_seq", .sql =
+    \\CREATE INDEX item_seq ON item (seq)
+    },
+    .{ .name = "queue", .sql =
+    \\CREATE TABLE queue (id INTEGER PRIMARY KEY AUTOINCREMENT, pos INTEGER NOT NULL, mode TEXT NOT NULL DEFAULT 'queue'
+    \\ CHECK(mode IN ('queue','steer')), author TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, images TEXT NOT NULL DEFAULT '[]',
+    \\ at INTEGER NOT NULL)
+    },
+    .{ .name = "inbox", .sql =
+    \\CREATE TABLE inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL,
+    \\ urgent INTEGER NOT NULL DEFAULT 0, call INTEGER NOT NULL DEFAULT 0, reply_to INTEGER NOT NULL DEFAULT 0,
+    \\ read INTEGER NOT NULL DEFAULT 0, hops INTEGER NOT NULL DEFAULT 0, chain TEXT NOT NULL DEFAULT '')
+    },
+    .{ .name = "inbox_unread", .sql =
+    \\CREATE INDEX inbox_unread ON inbox (read, id)
+    },
+    setting_table,
+    .{ .name = "peer", .sql =
+    \\CREATE TABLE peer (link_id TEXT PRIMARY KEY, link TEXT NOT NULL, level TEXT NOT NULL CHECK(level IN ('view','mail','drive','admin')),
+    \\ label TEXT NOT NULL UNIQUE, added_by TEXT NOT NULL, added_at INTEGER NOT NULL)
+    },
+    policy_event_table,
+};
+
+const run_session = [_]Object{ in_place.agent_message, setting_table, policy_event_table };
+
+// The statements keep their tab indents: the text is what SQLite keeps for them.
+const ymir = [_]Object{
+    .{ .name = "kv", .sql = "CREATE TABLE kv (key TEXT PRIMARY KEY, " ++
+        "value BLOB NOT NULL, at INTEGER NOT NULL)" },
+    .{
+        .name = "queue",
+        .sql = "CREATE TABLE queue (session TEXT NOT NULL, " ++
+            "pos INTEGER NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL,\n" ++
+            "\tPRIMARY KEY (session, pos))",
+    },
+    .{
+        .name = "queue_image",
+        .sql = "CREATE TABLE queue_image (session TEXT NOT NULL, " ++
+            "pos INTEGER NOT NULL, k INTEGER NOT NULL, name TEXT NOT NULL,\n" ++
+            "\tdata BLOB NOT NULL, PRIMARY KEY (session, pos, k))",
+    },
+    .{ .name = "ask_log", .sql = "CREATE TABLE ask_log (at INTEGER NOT NULL, " ++
+        "cwd TEXT NOT NULL, session TEXT NOT NULL, key TEXT NOT NULL,\n" ++
+        "\tquestion TEXT NOT NULL, answer TEXT NOT NULL)" },
+    .{ .name = "ask_log_key", .sql = "CREATE INDEX ask_log_key ON ask_log (cwd, key)" },
+    .{ .name = "model_price", .sql = "CREATE TABLE model_price (\n" ++
+        "\tprovider TEXT NOT NULL, model TEXT NOT NULL,\n" ++
+        "\tkind TEXT NOT NULL CHECK(kind IN ('manual','fetched')),\n" ++
+        "\tsource_url TEXT NOT NULL, currency TEXT NOT NULL CHECK(currency='USD'),\n" ++
+        "\tunit TEXT NOT NULL CHECK(unit='per_million_tokens'), " ++
+        "fetched_at INTEGER NOT NULL CHECK(fetched_at>=0),\n" ++
+        "\tstate TEXT NOT NULL CHECK(state IN ('valid','estimated')), snapshot TEXT NOT NULL,\n" ++
+        "\tPRIMARY KEY(provider,model,kind,source_url),\n" ++
+        "\tCHECK((kind='manual' AND source_url='') OR (kind='fetched' AND source_url!='')))" },
+};
+
+const planner = [_]Object{
+    .{ .name = "plan", .sql =
+    \\CREATE TABLE plan (id INTEGER PRIMARY KEY, cwd TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
+    \\ title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', state INTEGER NOT NULL DEFAULT 0 CHECK(typeof(state)='integer' AND state BETWEEN 0 AND 2),
+    \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
+    },
+    .{ .name = "plan_cwd", .sql =
+    \\CREATE INDEX plan_cwd ON plan (cwd, state, updated)
+    },
+    .{ .name = "step", .sql =
+    \\CREATE TABLE step (plan INTEGER NOT NULL, n INTEGER NOT NULL, title TEXT NOT NULL,
+    \\ summary TEXT NOT NULL DEFAULT '', state INTEGER NOT NULL DEFAULT 0 CHECK(typeof(state)='integer' AND state BETWEEN 0 AND 4), who TEXT NOT NULL DEFAULT '',
+    \\ brief TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL, notes TEXT NOT NULL DEFAULT '', skills TEXT NOT NULL DEFAULT '', PRIMARY KEY (plan, n))
+    },
+    .{ .name = "link", .sql =
+    \\CREATE TABLE link (plan INTEGER NOT NULL, a INTEGER NOT NULL, b INTEGER NOT NULL, kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 0 AND 1),
+    \\ PRIMARY KEY (plan, a, b, kind))
+    },
+    .{ .name = "criterion", .sql =
+    \\CREATE TABLE criterion (plan INTEGER NOT NULL, n INTEGER NOT NULL, k INTEGER NOT NULL,
+    \\ text TEXT NOT NULL, pass INTEGER, note TEXT NOT NULL DEFAULT '', PRIMARY KEY (plan, n, k))
+    },
+    .{ .name = "plan_criterion_delete", .sql =
+    \\CREATE TRIGGER plan_criterion_delete AFTER DELETE ON plan BEGIN DELETE FROM criterion WHERE plan=OLD.id; END
+    },
+    .{ .name = "plan_seq", .sql =
+    \\CREATE TABLE plan_seq (k INTEGER PRIMARY KEY CHECK(k=0), last INTEGER NOT NULL)
+    },
+    .{ .name = "entry", .sql =
+    \\CREATE TABLE entry (
+    \\ id INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\ plan INTEGER NOT NULL CHECK(typeof(plan)='integer'),
+    \\ n INTEGER NOT NULL CHECK(typeof(n)='integer' AND n>0),
+    \\ kind INTEGER NOT NULL CHECK(typeof(kind)='integer' AND kind BETWEEN 0 AND 3),
+    \\ verdict INTEGER NOT NULL DEFAULT 0 CHECK(typeof(verdict)='integer' AND verdict BETWEEN 0 AND 2),
+    \\ body TEXT NOT NULL CHECK(typeof(body)='text' AND length(CAST(body AS BLOB)) BETWEEN 1 AND 65536),
+    \\ author TEXT NOT NULL CHECK(typeof(author)='text'),
+    \\ created INTEGER NOT NULL CHECK(typeof(created)='integer'),
+    \\ source TEXT NOT NULL DEFAULT '' CHECK(typeof(source)='text'),
+    \\ CHECK((kind=2 AND verdict IN (1,2)) OR (kind!=2 AND verdict=0)))
+    },
+    .{ .name = "entry_step", .sql =
+    \\CREATE INDEX entry_step ON entry(plan,n,kind,id)
+    },
+    .{ .name = "entry_source", .sql =
+    \\CREATE UNIQUE INDEX entry_source ON entry(source) WHERE source!=''
+    },
+    .{ .name = "plan_entry_delete", .sql =
+    \\CREATE TRIGGER plan_entry_delete AFTER DELETE ON plan BEGIN DELETE FROM entry WHERE plan=OLD.id; END
+    },
+    .{ .name = "run_verdict", .sql =
+    \\CREATE TABLE run_verdict (
+    \\ author TEXT PRIMARY KEY CHECK(typeof(author)='text' AND author!=''),
+    \\ verdict INTEGER NOT NULL CHECK(verdict IN (1,2)),
+    \\ body TEXT NOT NULL CHECK(typeof(body)='text' AND length(CAST(body AS BLOB)) BETWEEN 1 AND 65536),
+    \\ created INTEGER NOT NULL CHECK(typeof(created)='integer'))
+    },
+    .{ .name = "decision", .sql =
+    \\CREATE TABLE decision (
+    \\ id INTEGER PRIMARY KEY AUTOINCREMENT,
+    \\ plan INTEGER NOT NULL CHECK(typeof(plan)='integer'),
+    \\ n INTEGER NOT NULL DEFAULT 0 CHECK(typeof(n)='integer' AND n>=0),
+    \\ what TEXT NOT NULL CHECK(typeof(what)='text' AND what!=''),
+    \\ why TEXT NOT NULL CHECK(typeof(why)='text' AND why!=''),
+    \\ evidence TEXT NOT NULL CHECK(typeof(evidence)='text' AND evidence!=''),
+    \\ result TEXT NOT NULL DEFAULT '' CHECK(typeof(result)='text'),
+    \\ author TEXT NOT NULL CHECK(typeof(author)='text'),
+    \\ created INTEGER NOT NULL CHECK(typeof(created)='integer'),
+    \\ updated INTEGER NOT NULL CHECK(typeof(updated)='integer'))
+    },
+    .{ .name = "decision_plan", .sql =
+    \\CREATE INDEX decision_plan ON decision(plan,n,id)
+    },
+    .{ .name = "plan_decision_delete", .sql =
+    \\CREATE TRIGGER plan_decision_delete AFTER DELETE ON plan BEGIN DELETE FROM decision WHERE plan=OLD.id; END
+    },
+};
+
+const host = [_]Object{
+    .{ .name = "project", .sql =
+    \\CREATE TABLE project (id TEXT PRIMARY KEY, root TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL)
+    },
+    .{ .name = "device", .sql =
+    \\CREATE TABLE device (id TEXT PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, paired_at INTEGER NOT NULL,
+    \\ revoked_at INTEGER NOT NULL DEFAULT 0)
+    },
+    .{ .name = "host_key", .sql =
+    \\CREATE TABLE host_key (k INTEGER PRIMARY KEY CHECK(k=0), ref TEXT NOT NULL, hash TEXT NOT NULL)
+    },
+    .{ .name = "listener", .sql =
+    \\CREATE TABLE listener (name TEXT PRIMARY KEY, config TEXT NOT NULL, updated INTEGER NOT NULL)
+    },
+};
+
+const trust = [_]Object{
+    .{ .name = "trust_meta", .sql =
+    \\CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID
+    },
+    .{ .name = "trusted_root", .sql =
+    \\CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID
+    },
+    // The `net_allow` hosts of a trusted root's shared settings file that the user accepted.
+    .{ .name = "trusted_host", .sql =
+    \\CREATE TABLE trusted_host (root TEXT NOT NULL, host TEXT NOT NULL, PRIMARY KEY (root, host)) WITHOUT ROWID
+    },
+};
+
+const mcp = [_]Object{
+    .{ .name = "mcp_config", .sql =
+    \\CREATE TABLE mcp_config (
+    \\ root TEXT NOT NULL, id TEXT NOT NULL, config TEXT NOT NULL,
+    \\ trusted INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 0,
+    \\ PRIMARY KEY(root,id)) WITHOUT ROWID
+    },
+};
+
+const plugins = [_]Object{
+    .{ .name = "plugin_policy", .sql =
+    \\CREATE TABLE plugin_policy (
+    \\ project_root TEXT NOT NULL,
+    \\ plugin_id TEXT NOT NULL,
+    \\ policy TEXT NOT NULL,
+    \\ PRIMARY KEY (project_root, plugin_id)
+    \\) WITHOUT ROWID
+    },
+};
+
+/// Tables made on first use; the file's version stays. Pass them to `store.ensure`.
+pub const in_place = struct {
+    /// session.db: the conversation the session's agent sends to the model.
+    pub const agent_message: Object = .{ .name = "agent_message", .sql =
+        \\CREATE TABLE agent_message (n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+        \\ data TEXT NOT NULL, ctx_window INTEGER NOT NULL DEFAULT 0)
+    };
+    /// session.db: the audit of the user's `!!` shell lines, which bypass the policy check.
+    /// Made at the first `!!` line of a session; a file without it is valid.
+    pub const user_bypass: Object = .{ .name = "user_bypass", .sql =
+        \\CREATE TABLE user_bypass (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, item TEXT NOT NULL,
+        \\ author TEXT NOT NULL, client TEXT NOT NULL DEFAULT '', cwd TEXT NOT NULL, command TEXT NOT NULL,
+        \\ exit INTEGER, ended_at INTEGER NOT NULL DEFAULT 0)
+    };
+    /// project.db: worker approvals.
+    pub const approval: Object = .{ .name = "approval", .sql =
+        \\CREATE TABLE approval (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, origin TEXT NOT NULL, holder TEXT NOT NULL, nonce TEXT NOT NULL, body TEXT NOT NULL, taken INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', answered_by TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', answered_at INTEGER NOT NULL DEFAULT 0)
+    };
+    /// project.db: a worker's result.
+    pub const run_result: Object = .{ .name = "run_result", .sql =
+        \\CREATE TABLE run_result (run TEXT PRIMARY KEY, at INTEGER NOT NULL, data TEXT NOT NULL)
+    };
+    /// project.db: a worker's test record; `run_test_run` goes with it.
+    pub const run_test: Object = .{ .name = "run_test", .sql =
+        \\CREATE TABLE run_test (run TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL)
+    };
+    pub const run_test_run: Object = .{ .name = "run_test_run", .sql =
+        \\CREATE INDEX run_test_run ON run_test (run)
+    };
+    /// project.db: a plan's token profile at its end.
+    pub const plan_profile: Object = .{ .name = "plan_profile", .sql =
+        \\CREATE TABLE plan_profile (plan TEXT PRIMARY KEY, ended INTEGER NOT NULL,
+        \\ schema INTEGER NOT NULL, data TEXT NOT NULL)
+    };
+    /// project.db: the lesson index.
+    pub const lesson: Object = .{ .name = "lesson", .sql =
+        \\CREATE TABLE lesson (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, slug TEXT NOT NULL,
+        \\ title TEXT NOT NULL, symptom TEXT NOT NULL DEFAULT '', cause TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '',
+        \\ body TEXT NOT NULL DEFAULT '', paths TEXT NOT NULL DEFAULT '[]', symbols TEXT NOT NULL DEFAULT '[]',
+        \\ created INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, verified_commit TEXT NOT NULL DEFAULT '',
+        \\ md_path TEXT NOT NULL UNIQUE, md_hash TEXT NOT NULL DEFAULT '', md_stamp TEXT NOT NULL DEFAULT '', md_size INTEGER NOT NULL DEFAULT 0,
+        \\ written INTEGER NOT NULL DEFAULT 0, needs_trim INTEGER NOT NULL DEFAULT 0, missing_paths TEXT NOT NULL DEFAULT '[]',
+        \\ missing_symbols TEXT NOT NULL DEFAULT '[]', check_stamp TEXT NOT NULL DEFAULT '', checked INTEGER NOT NULL DEFAULT 0)
+    };
+    /// planner.db: the project's backlog (workers/backlog.zig). AUTOINCREMENT: a removed
+    /// item's id is never given again.
+    pub const backlog: Object = .{ .name = "backlog", .sql =
+        \\CREATE TABLE backlog (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL,
+        \\ kind TEXT NOT NULL CHECK(kind IN ('question','task')), text TEXT NOT NULL CHECK(text!=''),
+        \\ state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','approved','rejected','done','blocked')),
+        \\ answer TEXT NOT NULL DEFAULT '', answer_ref TEXT NOT NULL DEFAULT '',
+        \\ answer_by TEXT NOT NULL DEFAULT '' CHECK(answer_by IN ('','user','fold')),
+        \\ need TEXT NOT NULL DEFAULT '', done_ref TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+        \\ created INTEGER NOT NULL, updated INTEGER NOT NULL)
+    };
+    pub const backlog_project: Object = .{ .name = "backlog_project", .sql =
+        \\CREATE INDEX backlog_project ON backlog (project, state, id)
+    };
+    /// project.db: the search index; only when SQLite has FTS5.
+    pub const search_fts: Object = .{ .name = "search_fts", .sql =
+        \\CREATE VIRTUAL TABLE search_fts USING fts5(title, body, terms, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3')
+    };
+};

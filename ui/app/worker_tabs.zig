@@ -87,6 +87,14 @@ pub const Tabs = struct {
         return partial;
     }
 
+    pub fn restore(self: *Tabs, id: []const u8, pinned: bool) void {
+        const worker = self.find(id) orelse return;
+        for (self.opened[0..self.open_count]) |opened| if (opened == worker) return;
+        self.opened[self.open_count] = worker;
+        self.pinned[self.open_count] = pinned;
+        self.open_count += 1;
+    }
+
     pub fn open(self: *Tabs, index: u32) void {
         if (index >= self.count) return;
         const worker: Worker = @fromBackingInt(@intCast(index));

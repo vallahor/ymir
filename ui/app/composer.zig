@@ -399,7 +399,7 @@ pub const Composer = struct {
     }
 
     /// Adds the draft of `key` as the newest; at a limit the least recently left go.
-    fn put_draft(
+    pub fn put_draft(
         composer: *Composer,
         gpa: Allocator,
         key: []const u8,
