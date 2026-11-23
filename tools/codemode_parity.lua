@@ -169,10 +169,16 @@ add("harness", "scout_clone", {
   'local r = start{task = "parity clone child", name = "parity clone child", scout = {{clone = load("sid")}}}\n' ..
     'text(r.text)' },
   { child = { "parity clone child", "parse_args reads the flags" } })
+-- Keep the child's tree even if it ends before the count. A clean tree at the base can
+-- disappear as soon as the host's cleanup runs.
 add("harness", "start_worktree", {
-  'local r = start{task = "parity worktree child", name = "parity worktree child", scout_skip = "parity check"}\n' ..
-    'text(r.text)',
-  'text(tools.bash{command = "git worktree list --porcelain | grep -c ^worktree"})' }, { want = { "\n2" } })
+  'local r = start{task = "PARITY-WORKTREE: leave a file in your checkout", name = "parity worktree child", ' ..
+    'scout_skip = "parity check"}\ntext(r.text)',
+  'text(tools.bash{command = "git worktree list --porcelain | grep -c ^worktree"})' }, {
+  want = { "\n2" }, rules = { "user\tPARITY-WORKTREE\tcodemode\t" .. json.encode({
+    language = "lua", code = 'tools.write{path = "kept.txt", content = "keep this worktree\\n"}',
+  }) },
+})
 add("harness", "plan_fan_out", {
   'local r = plan{title = "parity fan", steps = {{title = "a", task = "task a", scout_skip = "parity"},\n' ..
     '  {title = "b", task = "task b", scout_skip = "parity"},\n' ..
@@ -349,8 +355,9 @@ end
 
 -- The provider texts of the codemode calls: each tool message, by its tool_call_id and text, in the order of the
 -- first logged request that has it. A fold drops earlier tool messages from the later requests, so the last request
--- alone does not hold them all. The fake provider may give each answer the same call id: the text tells them apart.
-local function provider_texts(log)
+-- alone does not hold them all. A request with one of the test prompts belongs to the parent;
+-- ignore the child's separate results. Call ids can repeat, so the text tells them apart.
+local function provider_texts(log, prompts)
   local data = fs.read(log)
   if not data then return nil, "the fake provider logged no request" end
   local found, slot = {}, {}
@@ -358,20 +365,29 @@ local function provider_texts(log)
     if line:find('"role":"tool"', 1, true) then
       local ok, body = pcall(json.decode, line)
       if ok and type(body) == "table" and type(body.messages) == "table" then
+        local parent = false
         for _, m in ipairs(body.messages) do
-          if type(m) == "table" and m.role == "tool" then
-            local text = content_text(m.content)
-            local key = tostring(m.tool_call_id) .. "\0" .. tostring(text)
-            if not slot[key] then
-              found[#found + 1] = text
-              slot[key] = #found
+          if type(m) == "table" and m.role == "user" and prompts[content_text(m.content)] then
+            parent = true
+            break
+          end
+        end
+        if parent then
+          for _, m in ipairs(body.messages) do
+            if type(m) == "table" and m.role == "tool" then
+              local text = content_text(m.content)
+              local key = tostring(m.tool_call_id) .. "\0" .. tostring(text)
+              if not slot[key] then
+                found[#found + 1] = text
+                slot[key] = #found
+              end
             end
           end
         end
       end
     end
   end
-  if #found == 0 then return nil, "no request holds the tool result" end
+  if #found == 0 then return nil, "no parent request holds the tool result" end
   return found
 end
 
@@ -508,9 +524,11 @@ local function run_arm(bin, case, dir)
   git(home, tmp, repo, "commit", "-q", "-m", "init")
 
   local codes = type(case.code) == "table" and case.code or { case.code }
-  local rule_lines = {}
+  local rule_lines, prompts = {}, {}
   for i, code in ipairs(codes) do
-    rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(mark(i), json.encode({ language = "lua", code = code }))
+    local prompt = mark(i)
+    prompts[prompt] = true
+    rule_lines[i] = ("user\t%s\tcodemode\t%s\n"):format(prompt, json.encode({ language = "lua", code = code }))
   end
   for _, line in ipairs(case.rules or {}) do rule_lines[#rule_lines + 1] = line .. "\n" end
   assert(fs.write(rules, table.concat(rule_lines)))
@@ -663,7 +681,7 @@ local function run_arm(bin, case, dir)
       if not text then return nil, missing end
       return { text = normal(text, { repo }), is_error = false, failed = {} }
     end
-    local texts, missing = provider_texts(log)
+    local texts, missing = provider_texts(log, prompts)
     if not texts then return nil, missing end
     if #texts ~= #items or #items ~= #codes then
       return nil, ("%d codes, %d codemode items, %d tool results"):format(#codes, #items, #texts)
