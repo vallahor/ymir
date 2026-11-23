@@ -88,6 +88,21 @@ fn git(io: std.Io, cwd: []const u8, args: []const []const u8) !void {
 /// Runs one case's code as the one codemode call of a batch and returns the text of the tool
 /// result message, normalized.
 fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_env: []const u8) !Got {
+    return run_configured_case(arena, tree, code, .{ .path_env = path_env, .double_slash = true });
+}
+
+const FixtureConfig = struct {
+    path_env: []const u8,
+    language_files: []const []const u8 = &.{},
+    double_slash: bool = false,
+};
+
+fn run_configured_case(
+    arena: Allocator,
+    tree: std.json.ObjectMap,
+    code: []const u8,
+    options: FixtureConfig,
+) !Got {
     const io = testing.io;
     const gpa = testing.allocator;
     var system_clock: SystemClock = .init(io);
@@ -97,7 +112,10 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
     try tmp.dir.createDirPath(io, "home");
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const clean_root = try std.fs.path.join(arena, &.{ base, "repo" });
-    const root = try std.mem.concat(arena, u8, &.{ base, "//repo" });
+    const root = if (options.double_slash)
+        try std.mem.concat(arena, u8, &.{ base, "//repo" })
+    else
+        clean_root;
     const home = try std.fs.path.join(arena, &.{ base, "home" });
     var entries = tree.iterator();
     while (entries.next()) |entry| {
@@ -114,7 +132,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
 
     const env = try arena.dupe(
         []const u8,
-        &.{ try arena.print("PATH={s}", .{path_env}), try arena.print("HOME={s}", .{home}) },
+        &.{ try arena.print("PATH={s}", .{options.path_env}), try arena.print("HOME={s}", .{home}) },
     );
     var harness: Harness = undefined;
     try harness.init(.{
@@ -141,7 +159,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
         .root = root,
         .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", "grammars" }),
         .env = env,
-        .path_env = path_env,
+        .path_env = options.path_env,
         .guard = .{ .kind = .passthrough, .available = false },
         .profile = null,
         .session = "s_golden",
@@ -151,7 +169,7 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
         } },
     });
     defer session_catalog.deinit();
-    const table = try @import("../settings/languages.zig").merge(arena, &.{});
+    const table = try @import("../settings/languages.zig").merge(arena, options.language_files);
     session_catalog.set_table(&table);
 
     var args: std.Io.Writer.Allocating = .init(arena);
@@ -441,6 +459,81 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
         \\typescript pkg: no problems (<seconds> s)
         \\0
     );
+}
+
+test "codemode check E27-E29: unanswered LSP files do not pass the check" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fake_lsp = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        @import("test_options").fake_lsp,
+        arena,
+    );
+    const fake_arg = std.json.fmt(fake_lsp, .{});
+    const language_file = try arena.print(
+        \\[{{"id":"early","extensions":[".early"],"lsp":{{"command":[{f},"invalid-mode"]}}}},
+        \\ {{"id":"late","extensions":[".late"],"lsp":{{"command":[{f},"end_on_open"]}}}},
+        \\ {{"id":"clean","extensions":[".fk"],"lsp":{{"command":[{f},"serve"]}}}}]
+    , .{ fake_arg, fake_arg, fake_arg });
+    const options: FixtureConfig = .{
+        .path_env = "/usr/bin:/bin:/usr/sbin:/sbin",
+        .language_files = &.{language_file},
+    };
+    var tree: std.json.ObjectMap = .empty;
+    try tree.put(arena, "first.early", .{ .string = "first\n" });
+    try tree.put(arena, "second.late", .{ .string = "second\n" });
+    for (1..11) |number| {
+        const path = try arena.print("{d}/clean.fk", .{number});
+        try tree.put(arena, path, .{ .string = "clean\n" });
+    }
+    const cases = [_]struct { path: []const u8, diagnostic: []const u8 }{
+        .{ .path = "first.early", .diagnostic = "lsp early: no diagnostics of first.early " ++
+            "(early did not start: the server ended; not a clean result)" },
+        .{ .path = "second.late", .diagnostic = "lsp late: no diagnostics of second.late " ++
+            "(the server ended; not a clean result)" },
+    };
+    for (cases) |case| {
+        const code = try arena.print(
+            "local ok, report = check{{paths={{'{s}'}}}}\ntext(tostring(ok)); text(report)",
+            .{case.path},
+        );
+        const got = try run_configured_case(arena, tree, code, options);
+        try testing.expectEqualStrings(case.diagnostic, try check_rows(got, false));
+    }
+    for ([_]u32{ 8, 9, 10 }) |count| {
+        var code: std.ArrayList(u8) = .empty;
+        try code.appendSlice(arena, "local ok, report = check{paths={'1/clean.fk'");
+        for (2..count + 1) |number| try code.print(arena, ",'{d}/clean.fk'", .{number});
+        try code.appendSlice(arena, "}}\ntext(tostring(ok)); text(report)");
+        const got = try run_configured_case(arena, tree, code.items, options);
+        var rows = std.mem.splitScalar(u8, try check_rows(got, count == 8), '\n');
+        for (1..9) |number| {
+            const expected = try arena.print("lsp clean: no problems in {d}/clean.fk (push, <seconds> s)", .{number});
+            try expect_check_report(rows.next() orelse return error.MissingDiagnostic, expected);
+        }
+        if (count > 8) {
+            const expected = try arena.print(
+                "lsp: {d} more {s} not asked (8 at most, or the call stopped; not a clean result)",
+                .{ count - 8, if (count == 9) "file" else "files" },
+            );
+            try testing.expectEqualStrings(expected, rows.next() orelse return error.MissingDiagnostic);
+        }
+        try testing.expectEqual(null, rows.next());
+    }
+}
+
+fn check_rows(got: Got, passed: bool) ![]const u8 {
+    try testing.expect(!got.is_error);
+    const flag, const report = std.mem.cutScalar(u8, got.text, '\n') orelse
+        return error.NoToolResult;
+    try testing.expectEqualStrings(if (passed) "true" else "false", flag);
+    const start = std.mem.find(u8, report, "\nlsp ") orelse return error.MissingDiagnostic;
+    const rows = report[start + 1 ..];
+    const end = std.mem.find(u8, rows, "\n\n[outcome]") orelse
+        std.mem.find(u8, rows, "\n\ntrace[") orelse rows.len;
+    return rows[0..end];
 }
 
 // Wall-clock time is the only variable in the reference report.

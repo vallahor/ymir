@@ -157,11 +157,9 @@ pub const Source = enum { server, finder, none };
 pub const Outcome = enum { answered, unavailable, startup, timeout, failed };
 
 pub const DiagnosticBatch = struct {
-    mode: enum { pull, push },
     received: bool = false,
     total: u32 = 0,
     errors: u32 = 0,
-    warnings: u32 = 0,
 };
 
 pub const Answer = struct {
@@ -373,7 +371,7 @@ pub const Client = struct {
             absolute,
             config.markers,
         );
-        var notes: std.ArrayList(u8) = .empty;
+        var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             config,
@@ -389,7 +387,12 @@ pub const Client = struct {
                 data orelse "",
                 "language servers do not run on Windows yet",
             );
-            return .{ .text = notes.items, .failed = true, .outcome = .startup };
+            return .{
+                .text = notes.text.items,
+                .failed = true,
+                .outcome = .startup,
+                .reason = if (request.kind == .diagnostics) notes.reason else "",
+            };
         };
         const position = if (is_positional(request.kind) and data != null)
             position_of(data.?, request.line, request.column, request.symbol)
@@ -411,12 +414,15 @@ pub const Client = struct {
                 return .{ .text = try std.mem.concat(
                     arena,
                     u8,
-                    &.{ notes.items, line },
-                ), .failed = true, .outcome = outcome };
+                    &.{ notes.text.items, line },
+                ), .failed = true, .outcome = outcome, .reason = if (request.kind == .diagnostics)
+                    (try request_failure(arena, broken_err, method, client.options.request_ns)) orelse ""
+                else
+                    "" };
             },
         };
-        if (notes.items.len > 0)
-            answer.text = try std.mem.concat(arena, u8, &.{ notes.items, answer.text });
+        if (notes.text.items.len > 0)
+            answer.text = try std.mem.concat(arena, u8, &.{ notes.text.items, answer.text });
         return answer;
     }
 
@@ -658,7 +664,7 @@ pub const Client = struct {
             absolute,
             probe.config.markers,
         );
-        var notes: std.ArrayList(u8) = .empty;
+        var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             probe.config,
@@ -666,7 +672,7 @@ pub const Client = struct {
             root,
             navigation_deadline,
             &notes,
-        ) orelse return .{ .text = notes.items, .failed = true, .outcome = .startup };
+        ) orelse return .{ .text = notes.text.items, .failed = true, .outcome = .startup };
         const params = try arena.print("{{\"query\":{f}}}", .{json_string(request.query)});
         const reply = client.call_reply(
             arena,
@@ -680,7 +686,7 @@ pub const Client = struct {
             else => |broken_err| {
                 const line = try client.broken(arena, index, broken_err, WORKSPACE_SYMBOL_METHOD, client.options.request_ns);
                 return .{
-                    .text = try std.mem.concat(arena, u8, &.{ notes.items, line }),
+                    .text = try std.mem.concat(arena, u8, &.{ notes.text.items, line }),
                     .failed = true,
                     .outcome = broken_outcome(broken_err),
                 };
@@ -691,8 +697,8 @@ pub const Client = struct {
             .result => |value| try rows.workspace_symbols(value, request.query),
             .rejected => |message| try rpc_rejected(arena, WORKSPACE_SYMBOL_METHOD, message),
         };
-        if (notes.items.len > 0)
-            answer.text = try std.mem.concat(arena, u8, &.{ notes.items, answer.text });
+        if (notes.text.items.len > 0)
+            answer.text = try std.mem.concat(arena, u8, &.{ notes.text.items, answer.text });
         return answer;
     }
 
@@ -762,6 +768,8 @@ pub const Client = struct {
         return absolute;
     }
 
+    const StartupNotes = struct { text: std.ArrayList(u8) = .empty, reason: []const u8 = "" };
+
     /// The session of (server, root), started and initialized when there is none. Null: it
     /// did not start; `notes` says why. A server that ended since the last call adds a line.
     fn session_of(
@@ -771,7 +779,7 @@ pub const Client = struct {
         program: []const u8,
         root: []const u8,
         navigation_deadline: u64,
-        notes: *std.ArrayList(u8),
+        notes: *StartupNotes,
     ) Allocator.Error!?usize {
         if (client.options.clock.monotonic_ns() >= navigation_deadline) return null;
         const servers = client.options.servers;
@@ -781,7 +789,7 @@ pub const Client = struct {
                 continue;
             if (servers.use(session.id)) return index;
             const state = servers.state(session.id);
-            try notes.print(
+            try notes.text.print(
                 arena,
                 "lsp: {s} ended since the last call ({f}); a fresh server starts.\n",
                 .{ config.server, EndText{ .end = state.end } },
@@ -795,11 +803,9 @@ pub const Client = struct {
         const launched = servers.launch(argv, root);
         const started = switch (launched) {
             .failure => |failure| {
-                try notes.print(
-                    arena,
-                    "lsp: {s} did not start: {f}\n",
-                    .{ config.server, FailureText{ .failure = failure } },
-                );
+                const detail: FailureText = .{ .failure = failure };
+                notes.reason = try arena.print("cannot start {s}: {f}", .{ config.command[0], detail });
+                try notes.text.print(arena, "lsp: {s} did not start: {f}\n", .{ config.server, detail });
                 return null;
             },
             .server => |started| started,
@@ -828,10 +834,10 @@ pub const Client = struct {
         client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => |broken_err| {
-                try notes.appendSlice(
-                    arena,
-                    try client.broken(arena, index, broken_err, "initialize", client.options.init_ns),
-                );
+                const line = try client.broken(arena, index, broken_err, "initialize", client.options.init_ns);
+                if (try request_failure(arena, broken_err, "initialize", client.options.init_ns)) |cause|
+                    notes.reason = try arena.print("{s} did not start: {s}", .{ config.server, cause });
+                try notes.text.appendSlice(arena, line);
                 return null;
             },
         };
@@ -973,6 +979,7 @@ pub const Client = struct {
                 client.drop(index);
                 return .{
                     .text = try arena.print("lsp {s}: {s} did not take {s}", .{ config.server, config.server, absolute }),
+                    .reason = try arena.print("{s} did not take {s}", .{ config.server, absolute }),
                     .outcome = .failed,
                     .failed = true,
                 };
@@ -983,6 +990,7 @@ pub const Client = struct {
                 client.drop(index);
                 return .{
                     .text = try arena.print("lsp {s}: the server ended", .{config.server}),
+                    .reason = "the server ended",
                     .outcome = .failed,
                     .failed = true,
                 };
@@ -1643,7 +1651,23 @@ fn last_part(name: []const u8) []const u8 {
 }
 
 fn navigation_timeout() Answer {
-    return .{ .text = "lsp: navigation deadline reached", .failed = true, .outcome = .timeout };
+    return .{
+        .text = "lsp: navigation deadline reached",
+        .reason = "navigation deadline reached",
+        .failed = true,
+        .outcome = .timeout,
+    };
+}
+
+fn request_failure(arena: Allocator, err: Broken, method: []const u8, wait_ns: u64) Allocator.Error!?[]const u8 {
+    return switch (err) {
+        error.Closed => "the server ended",
+        error.Timeout => try arena.print("{s}: no answer in {d} s", .{ method, @divFloor(wait_ns, std.time.ns_per_s) }),
+        error.WriteTimeout => "language server write deadline reached",
+        error.NonJson => "a reply that is not JSON",
+        error.MissingResult => "a reply without a result or error",
+        error.BadMessage => null,
+    };
 }
 
 fn broken_outcome(err: Broken) Outcome {
@@ -2672,7 +2696,7 @@ fn render_diagnostics(
 ) Allocator.Error!Answer {
     const mode: DiagnosticReport.ModeText = .{ .report = report };
     const elapsed: Seconds = .{ .ns = elapsed_ns };
-    var batch: DiagnosticBatch = .{ .mode = if (report == .pull) .pull else .push };
+    var batch: DiagnosticBatch = .{};
     if (report == .missing) return .{
         .text = try arena.print("lsp {s}: no diagnostics of {s} ({f}, {f}; not a clean result)", .{ server, path, mode, elapsed }),
         .diagnostics = batch,
@@ -2716,7 +2740,6 @@ fn render_diagnostics(
     if (count < diagnostics.len) try text.print(arena, "… {d} more\n", .{diagnostics.len - count});
     batch.total = @intCast(diagnostics.len);
     batch.errors = errors;
-    batch.warnings = warnings;
     return .{
         .text = std.mem.trimEnd(u8, text.items, &std.ascii.whitespace),
         .items = items,

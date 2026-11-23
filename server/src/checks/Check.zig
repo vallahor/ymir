@@ -32,6 +32,8 @@ const PATHS_MAX = 2048;
 const UNITS_AT_ONCE = 8;
 const DIR_ENTRIES_MAX = 8192;
 const LSP_FILES_MAX = 8;
+const LSP_WAIT_NS = 60 * std.time.ns_per_s;
+const LSP_NOT_CLEAN = "; not a clean result)";
 const SKIP_DIRS = std.StaticStringMap(void).initComptime(.{
     .{"vendor"}, .{"build"}, .{"node_modules"}, .{"dist"},  .{"target"},
     .{".git"},   .{".ymir"}, .{"__pycache__"},  .{".venv"},
@@ -535,7 +537,8 @@ fn diagnose(
     var left: u32 = 0;
     var unanswered = false;
     var answered = false;
-    const NOT_CLEAN = "; not a clean result)";
+    const started = Io.Timestamp.now(check.io, .awake);
+    const budget_ns = @min(remaining(check.io, began), LSP_WAIT_NS);
     for (skipped) |file| {
         if (check.file_kind(file) != .file) continue;
         const config_for_file = switch (try lsp_config.of_path(arena, check.lsp_tool.table, file)) {
@@ -543,55 +546,32 @@ fn diagnose(
             .config => |found| found,
         };
         if (try lsp_config.find_program(arena, check.io, check.path_env, config_for_file.command[0]) == null) continue;
-        const wait_ns = @min(remaining(check.io, began), 60 * std.time.ns_per_s);
+        const elapsed = started.untilNow(check.io, .awake).nanoseconds;
+        const wait_ns = budget_ns -| @as(u64, @intCast(@max(0, elapsed)));
         if (asked == LSP_FILES_MAX or wait_ns == 0 or stop.load(.acquire)) {
             left += 1;
             continue;
         }
         asked += 1;
         const shown = report.rel(file, cwd);
-        const started = Io.Timestamp.now(check.io, .awake);
         const answer = try check.lsp_tool.client.ask(arena, check.lsp_tool.table, .{
             .kind = .diagnostics,
             .path = shown,
             .within_ns = wait_ns,
         });
-        const seconds = seconds_since(check.io, started);
         if (answer.diagnostics) |batch| {
+            try writer.print(arena, "{s}\n", .{answer.text});
             if (batch.received) {
                 answered = true;
-                if (batch.total == 0) {
-                    try writer.print(arena, "lsp {s}: no problems in {s} ({t}, {d:.1} s)\n", .{
-                        config_for_file.server, shown, batch.mode, seconds,
-                    });
-                    continue;
-                }
-                if (outcome.* == .clean or outcome.* == .unknown) outcome.* = .diagnostics;
+                if (batch.total > 0 and (outcome.* == .clean or outcome.* == .unknown))
+                    outcome.* = .diagnostics;
                 bad.* = bad.* or batch.errors > 0;
-                try writer.print(arena, "lsp {s}: {d} errors, {d} warnings, {d} other ({t}, {d:.1} s)\n", .{
-                    config_for_file.server,                      batch.errors, batch.warnings,
-                    batch.total - batch.errors - batch.warnings, batch.mode,   seconds,
-                });
-                for (answer.items) |item| {
-                    const severity, const message = std.mem.cut(u8, item.text, ": ") orelse continue;
-                    const trimmed = std.mem.trim(u8, message, &std.ascii.whitespace);
-                    const first_line = std.mem.trimEnd(u8, trimmed[0..(std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len)], &std.ascii.whitespace);
-                    try writer.print(arena, "{s}:{d}:{d}: {s}: {s}\n", .{
-                        shown, item.line, item.column, severity, first_line[0..@min(300, first_line.len)],
-                    });
-                }
-                if (batch.total > answer.items.len) try writer.print(arena, "… {d} more\n", .{
-                    batch.total - answer.items.len,
-                });
                 continue;
             }
-            try writer.print(arena, "lsp {s}: no diagnostics of {s} ({t}, {d:.1} s{s}\n", .{
-                config_for_file.server, shown, batch.mode, seconds, NOT_CLEAN,
-            });
         } else {
             const why = if (answer.reason.len > 0) answer.reason else std.mem.trim(u8, answer.text, &std.ascii.whitespace);
             try writer.print(arena, "lsp {s}: no diagnostics of {s} ({s}{s}\n", .{
-                config_for_file.server, shown, why, NOT_CLEAN,
+                config_for_file.server, shown, why, LSP_NOT_CLEAN,
             });
         }
         unanswered = true;
@@ -599,13 +579,9 @@ fn diagnose(
     if (left > 0) {
         unanswered = true;
         try writer.print(arena, "lsp: {d} more {s} not asked ({d} at most, or the call stopped{s}\n", .{
-            left, if (left == 1) "file" else "files", LSP_FILES_MAX, NOT_CLEAN,
+            left, if (left == 1) "file" else "files", LSP_FILES_MAX, LSP_NOT_CLEAN,
         });
     }
     if (unanswered and outcome.* == .clean) outcome.* = .unknown;
     if (answered and !unanswered and outcome.* == .unknown) outcome.* = .clean;
-}
-
-fn seconds_since(io: Io, began: Io.Timestamp) f64 {
-    return @as(f64, @floatFromInt(began.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
 }
