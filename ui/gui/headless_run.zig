@@ -731,6 +731,7 @@ const Runner = struct {
             .write_setting,
             .load_diff,
             .find_files,
+            .list_paths,
             .find_symbols,
             .grammars_status,
             .grammars_install,
@@ -761,6 +762,7 @@ const Runner = struct {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             .write_setting, .interrupt, .load_diff => {},
             .palette_load => try app.palette.fill(runner.gpa, .{}, .{}, &.{}),
+            .list_paths => app.files.result = .{ .failed = .unavailable },
             .find_files => {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});

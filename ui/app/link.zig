@@ -219,6 +219,7 @@ fn perform_intent(
         .palette_load => try load_palette(app, client, arena),
         .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
+        .list_paths => |owner| try list_paths(app, client, arena, owner.text()),
         .find_symbols => try find_symbols(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
@@ -412,6 +413,24 @@ fn write_setting(
         .global => "for every project",
     };
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
+}
+
+/// Do not send a queued refresh after its pane or session changes. The synchronous call
+/// completes before another frame can change the owner of the reply.
+fn list_paths(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
+    if (app.diff.surface != .files or !app.panels.shown(.right)) return;
+    if (!app.files.owns(session) or app.files.result != .loading) return;
+    const current = app.files_session() orelse return;
+    if (!std.mem.eql(u8, current, session)) return;
+    const result = client.call(arena, .@"x-ymir/files/find", .{
+        .session = session,
+        .query = "",
+        .limit = @import("files_view.zig").PATHS_MAX,
+    }) catch |err| {
+        app.files.result = .{ .failed = if (err == error.Remote) .refused else .unavailable };
+        return err;
+    };
+    app.files.receive(result.paths);
 }
 
 /// `x-ymir/files/find` for the path of the composer's `@` mention. A refusal (a busy search)

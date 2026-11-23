@@ -170,6 +170,7 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     wants_refresh: bool = false,
+    surface: enum { diff, files } = .diff,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
     files: [FILES_MAX]File = undefined,
@@ -576,11 +577,11 @@ fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
-fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+pub fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
     try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
-    const icon: Icon = .file_diff;
+    const icon: Icon = if (view.surface == .files) .folder else .file_diff;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
         .icon = icon,
@@ -588,7 +589,8 @@ fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!A
         .wrap = .none,
     });
     try space(ctx, @src(), sizes.tab_gap);
-    _ = try ymui.label(ctx, @src(), "Diff", .{
+    const title = if (view.surface == .files) "Files" else "Diff";
+    _ = try ymui.label(ctx, @src(), title, .{
         .color = .text,
         .role = .small,
         .type_style = .caption,
@@ -660,8 +662,17 @@ fn view_launcher(
         .tag = "view_diff",
         .icon = .file_diff,
     });
-    const names = .{ "Files", "Plan", "Terminal", "Image", "/btw" };
-    const icons = .{ .folder, .file, .terminal, .file, .message_square };
+    if (try ymui.list_item(ctx, @src(), "Files", .{
+        .tag = "view_files",
+        .icon = .folder,
+        .disabled = owner != .right,
+    })) {
+        view.surface = .files;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
+    const names = .{ "Plan", "Terminal", "Image", "/btw" };
+    const icons = .{ .file, .terminal, .file, .message_square };
     inline for (names, icons) |name, icon| {
         _ = try ymui.list_item(ctx, @src(), name, .{
             .key = .{ .text = name },
@@ -683,6 +694,7 @@ fn view_launcher(
         }
     };
     if (picked) {
+        view.surface = .diff;
         view.launcher = .closed;
         ctx.refresh(@src());
     }

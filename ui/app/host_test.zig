@@ -487,6 +487,86 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
     }
 }
 
+fn files_label(ctx: *const Context, label: []const u8) bool {
+    const pane = ctx.box_of(ctx.find_tag("files_view") orelse return false) orelse return false;
+    for (ctx.commands.items) |command| {
+        if (command.kind != .text or !pane.contains(command.box.center())) continue;
+        const span = command.kind.text.text;
+        if (std.mem.eql(u8, ctx.text.items[span.start..][0..span.len], label)) return true;
+    }
+    return false;
+}
+
+fn files_click(t: *Testing, app: *App, ctx: *Context, tag: []const u8) !void {
+    try t.click_tag(ctx, tag);
+    _ = try t.settle(ctx, app);
+}
+
+test "Files list: Refresh finds a new path without closing the pane" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(gpa, io, &.{ "--text", "ok" });
+    var dir = try std.Io.Dir.cwd().openDir(io, fixture.project(), .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "alpha.zig", .data = "" });
+
+    var client: Client = try .init(gpa, io, .{ .name = "files-test", .timeout_ms = TIMEOUT_MS });
+    defer client.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try client.connect(fixture.host.?.socket_path());
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    const created = try client.call(arena, .@"session/create", .{ .project = project.id });
+    var app: App = .init(gpa);
+    defer app.deinit();
+    try link.load_sessions(&app, &client, arena, project);
+    try link.open(&app, &client, arena, created.session.id);
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var t: Testing = .init(gpa, .pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer t.deinit();
+    _ = try t.settle(ctx, &app);
+    try files_click(&t, &app, ctx, "surf_plus");
+    try files_click(&t, &app, ctx, "view_files");
+    try testing.expect(files_label(ctx, "Loading paths…"));
+    try testing.expect(!files_label(ctx, "No project files found"));
+    try link.perform(&app, &client, arena, project);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(files_label(ctx, "Up to 12 paths"));
+    try testing.expect(files_label(ctx, "alpha.zig"));
+    try testing.expect(!files_label(ctx, "later.txt"));
+    const pane = ctx.find_tag("files_view") orelse return error.RegionMissing;
+    try dir.writeFile(io, .{ .sub_path = "later.txt", .data = "" });
+    _ = try t.settle(ctx, &app);
+    try testing.expect(files_label(ctx, "alpha.zig"));
+    try testing.expect(!files_label(ctx, "later.txt"));
+    try files_click(&t, &app, ctx, "files_refresh");
+    try link.perform(&app, &client, arena, project);
+    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(pane, ctx.find_tag("files_view") orelse return error.RegionMissing);
+    try testing.expect(files_label(ctx, "later.txt"));
+    try testing.expect(files_label(ctx, "alpha.zig"));
+    // Check laid-out regions, not just the chosen view in app state.
+    const regions = [_][]const u8{
+        "title",     "side_search", "timeline", "status", "prompt", "files_refresh", "surf_plus",
+        "panel_max",
+    };
+    for (regions) |tag| {
+        const box = ctx.box_of(ctx.find_tag(tag) orelse return error.RegionMissing) orelse
+            return error.RegionMissing;
+        try testing.expect(box.width > 0 and box.height > 0);
+    }
+    try files_click(&t, &app, ctx, "surf_plus");
+    try files_click(&t, &app, ctx, "view_diff");
+    try testing.expect(ctx.find_tag("diff_toolbar") != null);
+    try testing.expect(ctx.find_tag("files_refresh") == null);
+}
+
 test "app: shell context at a real host in cells" {
     try shell_context(.cells(140, 45));
 }

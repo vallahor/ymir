@@ -93,6 +93,7 @@ pub const Intent = union(enum) {
     /// The files for the composer's `@` word: `x-ymir/files/find`.
     find_files,
     load_diff,
+    list_paths: @import("session_views.zig").Id,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
@@ -194,6 +195,7 @@ pub const App = struct {
     /// The right pane's Changes view, and the toasts at the frame's bottom right.
     diff: diff_view.DiffView,
     diff_pending: bool = false,
+    files: @import("files_view.zig") = .{},
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
@@ -216,6 +218,11 @@ pub const App = struct {
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
+    }
+
+    pub fn files_session(app: *const App) ?[]const u8 {
+        if (app.active_worker_tab()) |tab| return app.worker_tab_id(tab);
+        return app.current();
     }
 
     pub fn worker_count(app: *const App) u32 {
@@ -618,7 +625,7 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create, .worker_read => {},
+            .none, .open, .create, .worker_read, .list_paths => {},
             else => return .none,
         };
         return intent;
@@ -830,7 +837,25 @@ pub const App = struct {
             const zone = ctx.zone_begin(@src());
             defer ctx.zone_end(zone);
             try frame_layout.card_begin(ctx, @src(), .right, cards.right);
-            const pane_action = try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
+            const pane_action = switch (app.diff.surface) {
+                .diff => diff: {
+                    app.files.owner = null;
+                    break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, cards.right);
+                },
+                .files => files: {
+                    const strip = try diff_view.draw_strip(
+                        &app.diff,
+                        ctx,
+                        .of(frame_metrics),
+                        app.panel_maxed,
+                    );
+                    try app.files.draw(ctx, app.files_session());
+                    if (app.files.result == .loading and app.diff.surface == .files) {
+                        if (app.files.owner) |owner| app.ask(.{ .list_paths = owner });
+                    }
+                    break :files strip;
+                },
+            };
             if (pane_action != .none) ctx.refresh(@src());
             switch (pane_action) {
                 .none => {},
@@ -840,7 +865,7 @@ pub const App = struct {
                 .restore => app.panel_maxed = false,
             }
             frame_layout.card_end(ctx);
-        }
+        } else app.files.owner = null;
         frame_layout.cards_end(ctx);
         // The storage view comes with the settings.
         _ = try toasts_file.draw(&app.toasts, ctx);
@@ -1325,6 +1350,7 @@ pub const App = struct {
                     ctx.handle(event, @src());
                     if (key.action != .press) continue;
                     if (key.code == .enter or (key.code == .codepoint and key.codepoint == 'd')) {
+                        app.diff.surface = .diff;
                         if (!app.panels.shown(.right)) app.toggle_side(.right);
                     } else if (key.code != .escape) continue;
                 },
