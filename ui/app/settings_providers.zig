@@ -106,6 +106,24 @@ pub const Providers = struct {
         providers.outcome = .none;
     }
 
+    fn find(providers: *const Providers, provider_id: []const u8) ?*const Provider {
+        for (providers.providers[0..providers.count]) |*provider| {
+            if (std.mem.eql(u8, provider.id(), provider_id)) return provider;
+        }
+        return null;
+    }
+
+    /// The name the server gave the provider `provider_id`; null: not listed.
+    pub fn name_of(providers: *const Providers, provider_id: []const u8) ?[]const u8 {
+        return (providers.find(provider_id) orelse return null).name();
+    }
+
+    /// The provider takes a key, and neither the shell nor the env file sets it.
+    pub fn key_missing(providers: *const Providers, provider_id: []const u8) bool {
+        const provider = providers.find(provider_id) orelse return false;
+        return provider.key == .none and provider.env().len > 0;
+    }
+
     pub fn id(providers: *const Providers, index: u8) []const u8 {
         std.debug.assert(index < providers.count);
         return providers.providers[index].id();

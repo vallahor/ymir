@@ -734,21 +734,28 @@ pub const Palette = struct {
                 }
             },
         }
-        // A model's name matches as well as its provider/id.
-        return ranked_by(buffer, count, needle, level == .models);
+        // A model's name matches as well as its provider/id. The models stay in the list's
+        // order: grouped by their provider.
+        const order: Order = if (level == .models) .listed else .score;
+        return ranked_by(buffer, count, needle, order);
     }
 
     fn ranked(buffer: *[ROWS_MAX]Row, count: usize, needle: []const u8) []const Row {
-        return ranked_by(buffer, count, needle, false);
+        return ranked_by(buffer, count, needle, .score);
     }
 
-    /// The rows whose label (or detail, with `details`) `needle` matches, the better first.
+    /// The order of the matched rows: the better first, or the list's (the models: their
+    /// provider groups stay).
+    const Order = enum(u8) { score, listed };
+
+    /// The rows whose label `needle` matches; the models also by their detail (the name).
     fn ranked_by(
         buffer: *[ROWS_MAX]Row,
         count: usize,
         needle: []const u8,
-        details: bool,
+        order: Order,
     ) []const Row {
+        const details = order == .listed;
         assert(count <= ROWS_MAX);
         var kept: usize = 0;
         var runs: [FILTER_BYTES_MAX]Span = undefined;
@@ -767,7 +774,7 @@ pub const Palette = struct {
         }
         // Stable: rows of one score keep their order. A block sort: no quadratic cost at
         // ROWS_MAX rows.
-        std.mem.sort(Row, buffer[0..kept], {}, score_greater);
+        if (order == .score) std.mem.sort(Row, buffer[0..kept], {}, score_greater);
         return buffer[0..kept];
     }
 
@@ -1043,8 +1050,15 @@ pub const Palette = struct {
         assert(rows_shown > 0);
         const first = (palette.cursor + 1) -| rows_shown;
         const end = @min(listed.len, first + rows_shown);
+        const grouped = palette.level == .models and providers_count(listed) > 1;
         for (listed[first..end], first..) |row, index| {
             const selected = index == palette.cursor;
+            // A heading over each provider's models, and over the first row in view.
+            if (grouped) if (row_provider(row)) |provider| {
+                const before = if (index > first) row_provider(listed[index - 1]) else null;
+                const same = if (before) |other| std.mem.eql(u8, other, provider) else false;
+                if (!same) try palette.draw_heading(ctx, provider, @intCast(index), status);
+            };
             const row_id = try ymui.row_begin(ctx, @src(), .{
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "palette_selected" else "",
@@ -1077,6 +1091,45 @@ pub const Palette = struct {
         const action = picked orelse return null;
         ctx.refresh(@src());
         return palette.take(action, status);
+    }
+
+    /// A provider's heading in the models level: its name, a check on the provider of the
+    /// model in force, and the no-key mark of a provider whose key is not set.
+    fn draw_heading(
+        palette: *const Palette,
+        ctx: *Context,
+        provider: []const u8,
+        index: u32,
+        status: *const Status,
+    ) Error!void {
+        const model = status.model();
+        const active = model.len > provider.len and model[provider.len] == '/' and
+            std.mem.startsWith(u8, model, provider);
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = index },
+            .width = .grow,
+            .height = .{ .fixed = ctx.metrics.line },
+            .gap = .sm,
+        });
+        const name = palette.providers.name_of(provider) orelse provider_label(provider);
+        _ = try ymui.label(ctx, @src(), name, .{
+            .tag = "palette_provider",
+            .role = .small,
+            .color = if (active) .accent else .faint,
+            .wrap = .none,
+        });
+        if (active) {
+            _ = try ymui.label(ctx, @src(), "✓", .{ .color = .accent, .wrap = .none });
+        }
+        if (palette.providers.key_missing(provider)) {
+            _ = try ymui.label(ctx, @src(), NO_KEY_MARK, .{
+                .tag = "palette_no_key",
+                .role = .small,
+                .color = .warning,
+                .wrap = .none,
+            });
+        }
+        ymui.row_end(ctx);
     }
 
     fn has_models(palette: *const Palette) bool {
@@ -1201,6 +1254,37 @@ fn hint(level: Level) []const u8 {
 }
 
 /// The models level with no row: a model of a provider with a key is typed, not listed.
+/// The mark of a provider with no key: its models are listed, but a turn needs the key.
+pub const NO_KEY_MARK = "no key: connect it in Settings → Providers";
+
+/// The name of a provider that the server's provider list does not name.
+fn provider_label(provider: []const u8) []const u8 {
+    if (std.mem.eql(u8, provider, "claude-code")) return "Claude Code";
+    if (std.mem.eql(u8, provider, "claude-subscription")) return "Claude Subscription (native)";
+    return provider;
+}
+
+/// The provider part of a models-level row; null: a typed row.
+fn row_provider(row: Row) ?[]const u8 {
+    if (row.action != .chosen or row.action.chosen != .model) return null;
+    const slash = std.mem.findScalar(u8, row.label, '/') orelse return null;
+    return row.label[0..slash];
+}
+
+/// The providers of `rows`, counted up to 2.
+fn providers_count(rows: []const Row) u8 {
+    var first: ?[]const u8 = null;
+    for (rows) |row| {
+        const provider = row_provider(row) orelse continue;
+        const seen = first orelse {
+            first = provider;
+            continue;
+        };
+        if (!std.mem.eql(u8, seen, provider)) return 2;
+    }
+    return if (first == null) 0 else 1;
+}
+
 pub const NO_MODEL_TEXT = "No model listed: type provider/id, such as anthropic/MODEL";
 
 /// `provider/id`: a provider, a slash and an id, with no space or control byte.
@@ -1704,6 +1788,48 @@ test "palette: the model chip opens the models level; it lists the models with n
     const write = palette.write_of(listed[1].action.chosen).?;
     try testing.expectEqualStrings("model", write.key);
     try testing.expectEqualStrings("zai/glm-5.3", write.value.string);
+}
+
+test "palette: the models stay grouped by provider under a filter; a provider with no key is marked" {
+    const gpa = testing.allocator;
+    var palette: Palette = .{};
+    defer palette.deinit(gpa);
+    var status: Status = .{};
+    const models: wire.ModelListResult = .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus-5-5", .name = "Claude Opus 5.5" },
+        .{ .provider = "anthropic", .id = "claude-sonnet-4-6", .name = "Claude Sonnet 4.6" },
+        .{ .provider = "zai", .id = "glm-5.3", .name = "GLM 5.3" },
+    } };
+    try palette.fill(gpa, .{}, models, &.{});
+    const listed = [_]wire.ProviderInfo{
+        .{ .id = "anthropic", .name = "Anthropic", .key_env = "ANTHROPIC_API_KEY" },
+        .{ .id = "zai", .name = "Z.ai Coding Plan", .key_env = "ZAI_API_KEY", .key = .file },
+    };
+    palette.providers.fill(.{ .providers = &listed }, .list);
+    palette.open_footer(.model);
+    var buffer: [ROWS_MAX]Row = undefined;
+    // The list's order, not the best match first: "5" matches glm-5.3 sooner.
+    set_filter(&palette, "5");
+    const rows = palette.rows(&status, &buffer);
+    try labels_equal(&.{ "anthropic/claude-opus-5-5", "zai/glm-5.3" }, rows);
+    try testing.expectEqual(2, providers_count(rows));
+    try testing.expectEqualStrings("zai", row_provider(rows[1]).?);
+    try testing.expectEqual(1, providers_count(rows[0..1]));
+    set_filter(&palette, "");
+    try testing.expectEqual(3, palette.rows(&status, &buffer).len);
+    // The headings: the server's names, and the no-key mark of a provider with no key.
+    try testing.expectEqualStrings("Anthropic", palette.providers.name_of("anthropic").?);
+    try testing.expect(palette.providers.key_missing("anthropic"));
+    try testing.expect(!palette.providers.key_missing("zai"));
+    // A provider the list does not hold: its own label, no mark.
+    try testing.expect(!palette.providers.key_missing("claude-subscription"));
+    try testing.expectEqual(null, palette.providers.name_of("claude-subscription"));
+    const native = "Claude Subscription (native)";
+    try testing.expectEqualStrings(native, provider_label("claude-subscription"));
+    // A typed provider/id has no provider heading.
+    set_filter(&palette, "openai/gpt-x");
+    const typed = palette.rows(&status, &buffer);
+    try testing.expectEqual(null, row_provider(typed[typed.len - 1]));
 }
 
 test "palette: ⌘K: model shows the Model action; Enter opens the models, filtered by name or id" {
