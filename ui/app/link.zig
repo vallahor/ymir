@@ -66,26 +66,31 @@ pub fn load_sessions(app: *App, client: *Client, arena: Allocator, project: Proj
         .root => |root| .{ .root = root, .limit = SESSIONS_PAGE },
     };
     const listed = try client.call(arena, .@"project/sessions", params);
-    try app.set_sessions(listed.sessions);
-    app.side.background = .{};
-    app.side.folded_workers = @splat(false);
-    if (!client.serves(.@"workers/list")) return;
-    // Fetch the initial page when the session list changes, never from a draw call.
-    const limit = @min(listed.sessions.len, @TypeOf(app.side.background).OWNERS_MAX);
-    for (listed.sessions[0..limit]) |summary| {
+    const Background = @TypeOf(app.side.background);
+    var background: Background = .{};
+    var received: [Background.OWNERS_MAX]bool = @splat(false);
+    const limit = if (client.serves(.@"workers/list"))
+        @min(listed.sessions.len, Background.OWNERS_MAX)
+    else
+        0;
+    // The page and its rosters form one tree. A missing reply leaves the old tree intact.
+    for (listed.sessions[0..limit], 0..) |summary, index| {
         const rows = client.call(arena, .@"workers/list", .{ .session = summary.id }) catch |err|
             return report(app, client, "workers/list", err);
-        app.side.background.append(summary.id, rows.workers) catch {
+        background.append(summary.id, rows.workers) catch {
             app.composer.set_notice(.info, "Worker list is partial", .{});
             continue;
         };
-        if (app.current()) |current| {
-            if (std.mem.eql(u8, current, summary.id)) continue;
-        }
+        received[index] = true;
+    }
+    try app.set_sessions(listed.sessions);
+    app.side.background = background;
+    app.side.folded_workers = @splat(false);
+    for (listed.sessions[0..limit], 0..) |summary, index| {
+        if (!received[index] or app.is_current(@intCast(index))) continue;
         if (app.view_index(summary.id)) |view| {
-            const background = &app.side.background;
             const range = background.range(summary.id);
-            app.views.items[view].dismissed.load_background(background, range);
+            app.views.items[view].dismissed.load_background(&background, range);
         }
     }
 }
