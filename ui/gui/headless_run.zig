@@ -903,8 +903,14 @@ const Runner = struct {
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
         const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        const files_changed = @import("files_local.zig").perform(
+            runner.app,
+            runner.io,
+            runner.arena_state.allocator(),
+            runner.project_root,
+        );
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            export_request != null or image_opened;
+            export_request != null or image_opened or files_changed;
         try runner.perform();
         return busy;
     }
@@ -2300,6 +2306,7 @@ pub fn run(
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
     app.composer.image_io = io;
+    app.files.backend = .local;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks;
     app.view.rich_export_enabled = true;
     defer app.deinit();

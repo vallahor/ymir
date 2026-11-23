@@ -181,7 +181,6 @@ terminal_close: the reference start screen (Main, the project header and Setting
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-themes_diff: Files does not list the project source file in the fixture (line 32)
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
 themes_workers: needs host state: workers
 thinking: does not draw "0 tools" (line 12)
