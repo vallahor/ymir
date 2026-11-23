@@ -169,12 +169,15 @@ stop: std.atomic.Value(bool) = .init(false),
 steered: std.atomic.Value(bool) = .init(false),
 abort_call: transport.Abort = .{},
 answer_event: std.Io.Event = .unset,
+/// Set when the runner asks for output after the message boundary.
+boundary_event: std.Io.Event = .unset,
 answer_allow: bool = false,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
 /// The most steers and notices waiting for the next request.
 pub const STEERS_MAX: u32 = 64;
+const BOUNDARY_WAIT_MS_MAX = 1000;
 /// The most outputs waiting for the runner; deltas join, so a turn stays far below it.
 pub const QUEUE_MAX: u32 = 65_536;
 /// The context window when the model does not say.
@@ -631,6 +634,7 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     if (!native.running) return null;
     native.lock();
     if (native.queue.items.len == 0) {
+        native.boundary_event.set(native.io);
         native.unlock();
         return .pending;
     }
@@ -978,6 +982,7 @@ fn end_task(native: *Native) Task {
     native.stop.store(true, .release);
     native.abort_call.set(native.io);
     native.answer_event.set(native.io);
+    native.boundary_event.set(native.io);
     thread.join();
     native.thread = null;
     const task = native.task;
@@ -1345,7 +1350,18 @@ fn request_answer(native: *Native, call: *telemetry.Call) TurnError!?usize {
     }
     const blocks = try collect.blocks(arena);
     if (blocks.len > 0) try native.history.append(.{ .role = .assistant, .blocks = blocks });
-    if (collect.started) try native.push_text(.message_end, collect.text.items);
+    if (collect.started) {
+        try native.push_text(.message_end, collect.text.items);
+        // The runner delivers queued steers after it publishes the completed message.
+        if (collect.call_count == 0 and !native.stopped()) {
+            native.boundary_event.waitTimeout(native.io, .{
+                .duration = .{ .raw = .fromMilliseconds(BOUNDARY_WAIT_MS_MAX), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return null,
+            };
+        }
+    }
     if (collect.usage) |usage| {
         native.context_tokens = usage.input + usage.cache_read + usage.cache_write + usage.output;
         native.keepwarm.remember(
@@ -2112,6 +2128,7 @@ fn push(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!void {
         owned.free(native.gpa);
         return err;
     };
+    if (owned.kind == .message_end) native.boundary_event.reset();
 }
 
 // Keepwarm
