@@ -52,7 +52,13 @@ const OUTPUT_BYTES_MAX: u32 = 64 << 10;
 pub const BUILD_FOLDER = ".build";
 /// The environment keys that point the compile's caches and temporary files into
 /// `BUILD_FOLDER`.
-pub const COMPILE_ENV_KEYS = [_][]const u8{ "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "TMPDIR", "TMP", "TEMP" };
+pub const COMPILE_ENV_KEYS = [_][]const u8{
+    "ZIG_GLOBAL_CACHE_DIR",
+    "ZIG_LOCAL_CACHE_DIR",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+};
 
 /// What the policy's `net` rules say about a download host; null: no rule decides.
 pub const NetRules = struct {
@@ -182,14 +188,23 @@ fn run(
 }
 
 /// Records the reason line of a failed tool call and gives its error.
-fn failed(diagnostics: ?*installer.ToolDiagnostics, line: []const u8, err: installer.ToolError) installer.ToolError {
+fn failed(
+    diagnostics: ?*installer.ToolDiagnostics,
+    line: []const u8,
+    err: installer.ToolError,
+) installer.ToolError {
     if (diagnostics) |detail| detail.line = line;
     return err;
 }
 
 /// The curl command of one download: https only (redirects too), the fetch limits, at most
 /// `bytes_max` bytes, into `path`.
-pub fn fetch_argv(arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32) Allocator.Error![]const []const u8 {
+pub fn fetch_argv(
+    arena: Allocator,
+    url: []const u8,
+    path: []const u8,
+    bytes_max: u32,
+) Allocator.Error![]const []const u8 {
     const bytes = try arena.print("{d}", .{bytes_max});
     return arena.dupe([]const u8, &.{
         "curl",              "-fsSL",
@@ -206,7 +221,11 @@ pub fn fetch_argv(arena: Allocator, url: []const u8, path: []const u8, bytes_max
 
 /// The session's profile for one compile: the same denials, the network off, and `writable`
 /// (a real path) the only folder it may write. The cache keys stay in the environment.
-pub fn compile_profile(arena: Allocator, base: *const Profile, writable: []const u8) Allocator.Error!*const Profile {
+pub fn compile_profile(
+    arena: Allocator,
+    base: *const Profile,
+    writable: []const u8,
+) Allocator.Error!*const Profile {
     assert(writable.len > 0);
     const profile = try arena.create(Profile);
     profile.* = base.*;
@@ -214,12 +233,20 @@ pub fn compile_profile(arena: Allocator, base: *const Profile, writable: []const
     profile.write_rules = &.{};
     profile.own = &.{};
     profile.net = .{ .mode = .off };
-    if (base.env_allow) |keys| profile.env_allow = try std.mem.concat(arena, []const u8, &.{ keys, &COMPILE_ENV_KEYS });
+    if (base.env_allow) |keys| profile.env_allow = try std.mem.concat(
+        arena,
+        []const u8,
+        &.{ keys, &COMPILE_ENV_KEYS },
+    );
     return profile;
 }
 
 /// `env` without the cache keys, then each cache key set to `build`.
-pub fn compile_env(arena: Allocator, env: []const []const u8, build: []const u8) Allocator.Error![]const []const u8 {
+pub fn compile_env(
+    arena: Allocator,
+    env: []const []const u8,
+    build: []const u8,
+) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     next: for (env) |entry| {
         const equals = std.mem.findScalar(u8, entry, '=') orelse continue;
@@ -241,20 +268,36 @@ fn host_of(url: []const u8) []const u8 {
 
 /// Passes when the process ended with exit 0; else error.Failed with one line: its first
 /// output line, or how it ended.
-fn check_output(arena: Allocator, output: *const Output, program: []const u8, timeout_s: u32, diagnostics: ?*installer.ToolDiagnostics) installer.ToolCallError!void {
-    if (output.timed_out) return failed(diagnostics, try arena.print("{s} took longer than {d} s", .{ program, timeout_s }), error.Failed);
+fn check_output(
+    arena: Allocator,
+    output: *const Output,
+    program: []const u8,
+    timeout_s: u32,
+    diagnostics: ?*installer.ToolDiagnostics,
+) installer.ToolCallError!void {
+    if (output.timed_out) return failed(
+        diagnostics,
+        try arena.print("{s} took longer than {d} s", .{ program, timeout_s }),
+        error.Failed,
+    );
     const line = switch (output.end) {
         .exited => |code| line: {
             if (code == 0) return;
             for ([_][]const u8{ output.stderr, output.stdout }) |text| {
                 const trimmed = std.mem.trim(u8, text, " \t\r\n");
-                if (trimmed.len > 0) break :line try arena.dupe(u8, trimmed[0 .. std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len]);
+                if (trimmed.len > 0) break :line try arena.dupe(
+                    u8,
+                    trimmed[0 .. std.mem.findAny(u8, trimmed, "\r\n") orelse trimmed.len],
+                );
             }
             break :line try arena.print("{s} ended with exit {d}", .{ program, code });
         },
         .signaled => |signal| try arena.print("{s} ended by signal {d}", .{ program, signal }),
         .crashed => |code| try arena.print("{s} crashed (0x{x})", .{ program, code }),
-        .failed_start => |start| try arena.print("{s} did not start ({t})", .{ program, start.reason }),
+        .failed_start => |start| try arena.print(
+            "{s} did not start ({t})",
+            .{ program, start.reason },
+        ),
     };
     return failed(diagnostics, line, error.Failed);
 }
@@ -273,10 +316,29 @@ test "syntax install tools: a download is one curl with the fetch limits, to an 
     try testing.expect(std.mem.find(u8, line, "--max-time 120 ") != null);
     // https only, redirects too; the size bound; the file in the .download folder.
     try testing.expect(std.mem.find(u8, line, "--proto =https --proto-redir =https") != null);
-    try testing.expect(std.mem.find(u8, line, "--max-filesize 1024 -o /s/json/v.download/src/parser.c " ++ url) != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            line,
+            "--max-filesize 1024 -o /s/json/v.download/src/parser.c " ++ url,
+        ) != null,
+    );
     // A host off the allowlist is refused before any process.
-    var tools: InstallTools = .{ .gpa = testing.allocator, .io = testing.io, .clock = undefined, .guard = .{ .kind = .passthrough, .available = false }, .profile = null, .env = &.{}, .path_env = "" };
-    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is not on the network allowlist; add it to net_allow in Settings, or add an \"allow net raw.githubusercontent.com:443\" policy rule.", (try tools.refusal(arena, url)).?);
+    var tools: InstallTools = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = undefined,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .env = &.{},
+        .path_env = "",
+    };
+    try testing.expectEqualStrings(
+        "ymir sandbox: raw.githubusercontent.com:443 is not on the network allowlist; add it to " ++
+            "net_allow in Settings, or add an \"allow net raw.githubusercontent.com:443\" " ++
+            "policy rule.",
+        (try tools.refusal(arena, url)).?,
+    );
     // The default list allows it (*.githubusercontent.com).
     var list: net.Allowlist = try .init_default(testing.allocator);
     defer list.deinit(testing.allocator);
@@ -284,7 +346,11 @@ test "syntax install tools: a download is one curl with the fetch limits, to an 
     try testing.expectEqual(@as(?[]const u8, null), try tools.refusal(arena, url));
     // A closed network refuses every host.
     tools.net_mode = .off;
-    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused: the sandbox network is closed (sandbox_net).", (try tools.refusal(arena, url)).?);
+    try testing.expectEqualStrings(
+        "ymir sandbox: raw.githubusercontent.com:443 is refused: the sandbox network is closed " ++
+            "(sandbox_net).",
+        (try tools.refusal(arena, url)).?,
+    );
 }
 
 test "syntax install tools: a net policy rule decides a download host before the allowlist" {
@@ -302,12 +368,26 @@ test "syntax install tools: a net policy rule decides a download host before the
     var fake: Fake = .{ .decision = .deny };
     var list: net.Allowlist = try .init_default(testing.allocator);
     defer list.deinit(testing.allocator);
-    var tools: InstallTools = .{ .gpa = testing.allocator, .io = testing.io, .clock = undefined, .guard = .{ .kind = .passthrough, .available = false }, .profile = null, .env = &.{}, .path_env = "", .allowlist = &list, .rules = .{ .context = &fake, .decide = Fake.decide } };
+    var tools: InstallTools = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = undefined,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .env = &.{},
+        .path_env = "",
+        .allowlist = &list,
+        .rules = .{ .context = &fake, .decide = Fake.decide },
+    };
     // A deny rule refuses a host the list allows.
-    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try tools.refusal(arena, url)).?);
+    try testing.expectEqualStrings(
+        "ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.",
+        (try tools.refusal(arena, url)).?,
+    );
     // An ask rule refuses too: no card asks for a download.
     fake.decision = .ask;
-    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a net policy rule.", (try tools.refusal(arena, url)).?);
+    try testing.expectEqualStrings("ymir sandbox: raw.githubusercontent.com:443 is refused by a " ++
+        "net policy rule.", (try tools.refusal(arena, url)).?);
     // An allow rule passes a host off the list.
     fake.decision = .allow;
     tools.allowlist = null;
@@ -335,8 +415,15 @@ test "syntax install tools: the compile runs with the network off and writes onl
     // The session's denials stay.
     try testing.expectEqualStrings("/home/u/.ssh", profile.deny[0].path);
     // The cache keys pass the environment filter and point into the build folder.
-    try testing.expectEqualDeep(@as([]const []const u8, &(.{"PATH"} ++ COMPILE_ENV_KEYS)), profile.env_allow.?);
-    const env = try compile_env(arena, &.{ "PATH=/bin", "ZIG_GLOBAL_CACHE_DIR=/home/u/.cache/zig" }, "/s/json/v.tmp/.build");
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &(.{"PATH"} ++ COMPILE_ENV_KEYS)),
+        profile.env_allow.?,
+    );
+    const env = try compile_env(
+        arena,
+        &.{ "PATH=/bin", "ZIG_GLOBAL_CACHE_DIR=/home/u/.cache/zig" },
+        "/s/json/v.tmp/.build",
+    );
     try testing.expectEqualStrings("PATH=/bin", env[0]);
     try testing.expectEqualStrings("ZIG_GLOBAL_CACHE_DIR=/s/json/v.tmp/.build", env[1]);
     try testing.expectEqual(@as(usize, 1 + COMPILE_ENV_KEYS.len), env.len);
@@ -353,8 +440,13 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     const seatbelt = guard_module.detect(testing.allocator, io, .seatbelt);
     if (!seatbelt.available) return error.SkipZigTest;
     // The zig of this build first: a zig found on PATH can be a shim that needs HOME.
-    const zig_folder = std.fs.path.dirname(@import("build_options").zig_exe) orelse return error.SkipZigTest;
-    const path_env = try arena.print("{s}:{s}", .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" });
+    const zig_folder = std.fs.path.dirname(
+        @import("build_options").zig_exe,
+    ) orelse return error.SkipZigTest;
+    const path_env = try arena.print(
+        "{s}:{s}",
+        .{ zig_folder, testing.environ.getAlloc(arena, "PATH") catch "" },
+    );
     if (try lsp_config.find_program(arena, io, path_env, "zig") == null) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -364,9 +456,17 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     try Io.Dir.cwd().createDirPath(io, work);
     try Io.Dir.cwd().createDirPath(io, writable);
     const parser = try std.fs.path.join(arena, &.{ writable, "parser.c" });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = parser, .data = "int tree_sitter_x(void) { return 1; }\n" });
-    // The session profile writes the workspace and the shared temp folders; the compile gets none of them.
-    const session = try profile_module.build(arena, io, .{ .write = &.{work}, .temp = base, .net = .{ .mode = .allowlist } });
+    try Io.Dir.cwd().writeFile(
+        io,
+        .{ .sub_path = parser, .data = "int tree_sitter_x(void) { return 1; }\n" },
+    );
+    // The session profile writes the workspace and the shared temp folders; the compile gets none
+    // of them.
+    const session = try profile_module.build(
+        arena,
+        io,
+        .{ .write = &.{work}, .temp = base, .net = .{ .mode = .allowlist } },
+    );
     var tools: InstallTools = .{
         .gpa = testing.allocator,
         .io = io,
@@ -389,7 +489,10 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     }, writable, null);
     Io.Dir.cwd().access(io, library, .{}) catch return error.TestExpectedLibrary;
     // The caches went to the build folder, which is gone.
-    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER }), .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER }), .{}),
+    );
     // An output outside the writable folder (the workspace) is refused.
     const outside = try std.fs.path.join(arena, &.{ work, "grammar.dylib" });
     try testing.expectError(error.Failed, host_cc.vtable.run(

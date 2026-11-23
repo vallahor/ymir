@@ -7,10 +7,10 @@
 //!
 //! The network and the compiler are passed in. In the server the server runs them itself, not
 //! the agent's bash (`InstallTools`): a download goes only to a host the `net` policy rules
-//! and the network allowlist allow, and the compiler runs in the OS sandbox with the network off and only the install's
-//! `<version>.tmp` folder writable. With `auto_download` off (the default) nothing downloads or
-//! compiles by itself: a pinned grammar that is not installed stays missing, and its files get
-//! the line finder.
+//! and the network allowlist allow, and the compiler runs in the OS sandbox with the network off
+//! and only the install's `<version>.tmp` folder writable. With `auto_download` off (the default)
+//! nothing downloads or compiles by itself: a pinned grammar that is not installed stays missing,
+//! and its files get the line finder.
 
 const Store = @This();
 
@@ -74,7 +74,14 @@ pub const ToolDiagnostics = struct {
 pub const Network = struct {
     context: *anyopaque,
     /// Writes the bytes of `url` (at most `bytes_max`) into `path`.
-    fetch: *const fn (context: *anyopaque, arena: Allocator, url: []const u8, path: []const u8, bytes_max: u32, diagnostics: ?*ToolDiagnostics) ToolCallError!void,
+    fetch: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        url: []const u8,
+        path: []const u8,
+        bytes_max: u32,
+        diagnostics: ?*ToolDiagnostics,
+    ) ToolCallError!void,
 };
 
 /// The compiler side: whether a program is on the PATH, and one command run to its end.
@@ -83,10 +90,20 @@ pub const Compiler = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        found: *const fn (context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool,
+        found: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            program: []const u8,
+        ) Allocator.Error!bool,
         /// Runs the command; it must end with exit 0. `writable` is the one folder the compile
         /// may write; the output is in it.
-        run: *const fn (context: *anyopaque, arena: Allocator, argv: []const []const u8, writable: []const u8, diagnostics: ?*ToolDiagnostics) ToolCallError!void,
+        run: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            argv: []const []const u8,
+            writable: []const u8,
+            diagnostics: ?*ToolDiagnostics,
+        ) ToolCallError!void,
     };
 };
 
@@ -126,29 +143,60 @@ pub const Diagnostics = struct {
 };
 
 /// The one-line reason of an install failure.
-pub fn describe(arena: Allocator, err: InstallError, diagnostics: Diagnostics) Allocator.Error![]const u8 {
+pub fn describe(
+    arena: Allocator,
+    err: InstallError,
+    diagnostics: Diagnostics,
+) Allocator.Error![]const u8 {
     const subject = diagnostics.subject;
     const cause = diagnostics.cause;
     switch (err) {
         error.NoSource => return arena.print("local/ has no {s} and no src/parser.c", .{subject}),
         error.NoOutlineQuery => return "no outline query: add local/queries/outline.scm",
         error.CreateFailed => return arena.print("cannot create {s}: {s}", .{ subject, cause }),
-        error.DownloadFailed => return arena.print("download of {s} failed: {s}", .{ subject, cause }),
-        error.ReadFailed => return arena.print("cannot read the download of {s}: {s}", .{ subject, cause }),
-        error.HashMismatch => return arena.print("{s} does not match its sha256; it is not installed", .{subject}),
+        error.DownloadFailed => return arena.print(
+            "download of {s} failed: {s}",
+            .{ subject, cause },
+        ),
+        error.ReadFailed => return arena.print(
+            "cannot read the download of {s}: {s}",
+            .{ subject, cause },
+        ),
+        error.HashMismatch => return arena.print(
+            "{s} does not match its sha256; it is not installed",
+            .{subject},
+        ),
         error.WriteFailed => return arena.print("cannot write {s}: {s}", .{ subject, cause }),
-        error.NoCompiler => return arena.print("no C compiler found ({s}); install one to read these files with the grammar", .{subject}),
-        error.CompileFailed => return arena.print("compile with {s} failed: {s}", .{ subject, cause }),
+        error.NoCompiler => return arena.print(
+            "no C compiler found ({s}); install one to read these files with the grammar",
+            .{subject},
+        ),
+        error.CompileFailed => return arena.print(
+            "compile with {s} failed: {s}",
+            .{ subject, cause },
+        ),
         error.LoadFailed => return arena.print("cannot load {s}: {s}", .{ subject, cause }),
         error.NoSymbol => return arena.print("{s} has no {s}", .{ subject, cause }),
-        error.AbiOutside => return arena.print("ABI {d} is outside {d} to {d}", .{ diagnostics.number, ts.LANGUAGE_VERSION_MIN, ts.LANGUAGE_VERSION_MAX }),
-        error.QueryFailed => return arena.print("queries/outline.scm does not compile with the built parser ({s} error at byte {d}); it is not installed", .{ cause, diagnostics.number }),
+        error.AbiOutside => return arena.print(
+            "ABI {d} is outside {d} to {d}",
+            .{ diagnostics.number, ts.LANGUAGE_VERSION_MIN, ts.LANGUAGE_VERSION_MAX },
+        ),
+        error.QueryFailed => return arena.print(
+            "queries/outline.scm does not compile with the built parser ({s} error at byte " ++
+                "{d}); it is not installed",
+            .{ cause, diagnostics.number },
+        ),
         error.MoveFailed => return arena.print("cannot move {s}: {s}", .{ subject, cause }),
     }
 }
 
 /// Records the detail of a failure and gives its error.
-fn failure(diagnostics: *Diagnostics, subject: []const u8, cause: []const u8, err: InstallError) InstallError {
+fn failure(
+    diagnostics: *Diagnostics,
+    subject: []const u8,
+    cause: []const u8,
+    err: InstallError,
+) InstallError {
     diagnostics.* = .{ .subject = subject, .cause = cause };
     return err;
 }
@@ -184,7 +232,10 @@ const Library = if (builtin.os.tag == .windows) struct {
     handle: *anyopaque,
 
     extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(
+        module: *anyopaque,
+        name: [*:0]const u8,
+    ) callconv(.winapi) ?*anyopaque;
     extern "kernel32" fn FreeLibrary(module: *anyopaque) callconv(.winapi) c_int;
 
     fn open(arena: Allocator, path: []const u8) !@This() {
@@ -1024,11 +1075,24 @@ fn has_extension(extensions: []const []const u8, extension: []const u8) bool {
 
 /// Checks that the outline query compiles against `language`. A failure puts the query error
 /// kind and its byte in `diagnostics`.
-pub fn check_query(language: *const ts.Language, outline: []const u8, diagnostics: ?*Diagnostics) error{QueryFailed}!void {
+pub fn check_query(
+    language: *const ts.Language,
+    outline: []const u8,
+    diagnostics: ?*Diagnostics,
+) error{QueryFailed}!void {
     var offset: u32 = 0;
     var kind: ts.QueryError = .none;
-    const query = ts.ts_query_new(language, outline.ptr, @intCast(outline.len), &offset, &kind) orelse {
-        if (diagnostics) |detail| detail.* = .{ .cause = std.enums.tagName(ts.QueryError, kind) orelse "unknown", .number = offset };
+    const query = ts.ts_query_new(
+        language,
+        outline.ptr,
+        @intCast(outline.len),
+        &offset,
+        &kind,
+    ) orelse {
+        if (diagnostics) |detail| detail.* = .{
+            .cause = std.enums.tagName(ts.QueryError, kind) orelse "unknown",
+            .number = offset,
+        };
         return error.QueryFailed;
     };
     ts.ts_query_delete(query);
@@ -1044,7 +1108,11 @@ pub fn sha256_matches(data: []const u8, expected_hex: []const u8) bool {
 /// The line of a pinned grammar that is not installed (Odin `outline_missing`, the
 /// Missing_Install hint).
 fn missing_line(arena: Allocator, id: []const u8) Allocator.Error![]const u8 {
-    return arena.print("{s} grammar is not installed; fix: ask the user to press Install for {s} on the grammar notice above the composer; line-based guesses do not establish symbol absence", .{ id, id });
+    return arena.print(
+        "{s} grammar is not installed; fix: ask the user to press Install for {s} on the " ++
+            "grammar notice above the composer; line-based guesses do not establish symbol absence",
+        .{ id, id },
+    );
 }
 
 /// "grammar <id>: <reason>; the line finder reads its files", on one line.
