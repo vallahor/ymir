@@ -2472,6 +2472,7 @@ pub fn run(
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
+    app.set_project_root(project_root);
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }

@@ -171,7 +171,9 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     wants_refresh: bool = false,
-    no_git: bool = false,
+    source: enum { pending, git, recorded } = .pending,
+    probe_source: bool = false,
+    jump: ?u32 = null,
     surface: enum { diff, files } = .diff,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
@@ -229,7 +231,8 @@ pub const DiffView = struct {
         for (files) |file| bytes += file.path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
-        view.no_git = false;
+        view.source = .git;
+        view.jump = null;
         view.body = .{};
         view.paths_len = 0;
         for (files, 0..) |file, index| {
@@ -281,6 +284,24 @@ pub const DiffView = struct {
             if (std.mem.eql(u8, view.path(index), path_bytes)) return index;
         }
         return null;
+    }
+
+    /// The file chip opens at an exact or nearest new-side line.
+    pub fn focus_recorded(view: *DiffView, path_bytes: []const u8, line: ?u32) bool {
+        if (view.source != .recorded) return false;
+        const file = view.find_path(path_bytes) orelse return false;
+        var first: u32 = 0;
+        for (view.files[0..file], 0..) |other, i| {
+            first += 1;
+            if (other.open) first += view.rows.section(@intCast(i)).count;
+        }
+        view.files[file].open = true;
+        view.body.selection = null;
+        const row = if (line) |number| view.rows.line_row(file, number) else null;
+        view.body.revealed_row = row;
+        view.jump = first + if (row) |index| 1 + index - view.rows.section(file).first else 0;
+        view.surface = .diff;
+        return true;
     }
 
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
@@ -349,21 +370,24 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    const files_action: Action = if (view.no_git) empty: {
+    const files_action: Action = if (view.source == .recorded and view.count == 0) empty: {
         _ = try ymui.column_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,
             .align_x = .center,
             .align_y = .center,
+            .gap = .sm,
         });
-        _ = try ymui.label(ctx, @src(), "Not a git repository", .{
+        const icon: Icon = .file_diff;
+        _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
+        _ = try ymui.label(ctx, @src(), "No recorded patches.", .{
             .role = .small,
             .color = .faint,
         });
         ymui.column_end(ctx);
         break :empty .none;
     } else try draw_files(view, ctx, sizes, options.code_font);
-    if (view.tree and !view.no_git) try draw_tree(view, ctx, sizes);
+    if (view.tree and view.count > 0) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     ymui.column_end(ctx);
@@ -808,6 +832,7 @@ fn draw_toolbar(
     });
     const totals = view.totals();
     const key = view_key.hash(.{ .toolbar = .{
+        .recorded = view.source == .recorded,
         .width = width,
         .narrow = pane_width <= sizes.narrow,
         .head = view.head(),
@@ -819,9 +844,8 @@ fn draw_toolbar(
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the
-        // sources: the data gives the branch changes only.
-        _ = try label_button(ctx, @src(), sizes, "source", "Changes", .ui);
+        const source = if (view.source == .recorded) "All recorded edits" else "Changes";
+        _ = try label_button(ctx, @src(), sizes, "source", source, .ui);
         if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
         try ymui.spacer(ctx, @src(), .none);
         if (view.count > 0) {
@@ -946,6 +970,13 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
             tail += 1;
             left -= sizes.row;
         }
+    }
+    if (view.jump) |index| {
+        if (ctx.box_of(list) != null) {
+            const above: u32 = @intFromFloat(@max(0, @floor(height / (3 * g.pitch))));
+            body.first = index -| above;
+            view.jump = null;
+        } else ctx.refresh(@src());
     }
     body.first = @min(body.first, total -| @max(1, tail));
     var skip = body.first;
