@@ -158,6 +158,39 @@ test "worker breadcrumb: Escape cancels and an outside click does not activate t
     try testing.expectEqual(0, s.app.worker_tab_count());
 }
 
+test "worker breadcrumb: a new modal takes priority without taking the menu Enter" {
+    var s: Screen = undefined;
+    try s.init(&.{first});
+    defer s.deinit();
+    try s.click("crumb_worker");
+    try s.t.press_key(.down, .{});
+    try s.settle();
+    try s.expect_text("color=selection radius=none tag=crumb_pick_w_first");
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const request = try std.json.parseFromSliceLeaky(client.wire.Event, arena.allocator(),
+        \\{"seq":1,"session":"root","type":"request.opened","data":{"request":"r_1",
+        \\ "session":"root","kind":"tool","reason":"Check the file",
+        \\ "available_decisions":["once","deny"]}}
+    , .{});
+    const change = try link.apply(&s.app, arena.allocator(), .{ .event = request });
+    try testing.expectEqual(.applied, change);
+    try s.t.press_key(.enter, .{});
+    try s.settle();
+    try testing.expectEqual(null, s.app.active_worker_tab());
+    try testing.expectEqual(0, s.app.worker_tab_count());
+    try testing.expect(s.ctx.find_tag("crumb_choices") == null);
+    try testing.expect(s.ctx.find_tag("card_body") != null);
+    try testing.expect(s.app.modal_shown);
+    try testing.expectEqualStrings("r_1", s.app.card.request());
+    try testing.expectEqual(.none, s.app.take_intent());
+    // Only a fresh Enter, after the card was visible, may answer the request.
+    try s.t.press_key(.enter, .{});
+    try s.settle();
+    try testing.expect(s.app.take_intent() == .respond);
+}
+
 test "worker breadcrumb: a reordered roster does not give a captured press to another worker" {
     var s: Screen = undefined;
     try s.init(&.{ first, second });
