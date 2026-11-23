@@ -351,7 +351,11 @@ fn expect_patch(expected: []const u8, old: []const u8, new: []const u8) !void {
 }
 
 test "line diff: one changed line in the middle has 3 lines of context" {
-    try expect_patch("@@ -2,7 +2,7 @@\n b\n c\n d\n-e\n+E\n f\n g\n h\n", "a\nb\nc\nd\ne\nf\ng\nh\ni\n", "a\nb\nc\nd\nE\nf\ng\nh\ni\n");
+    try expect_patch(
+        "@@ -2,7 +2,7 @@\n b\n c\n d\n-e\n+E\n f\n g\n h\n",
+        "a\nb\nc\nd\ne\nf\ng\nh\ni\n",
+        "a\nb\nc\nd\nE\nf\ng\nh\ni\n",
+    );
 }
 
 test "line diff: a new file is all added lines; no change is no patch" {
@@ -367,7 +371,13 @@ test "line diff: lines kept between two changes are context; far changes are two
     const arena = arena_state.allocator();
     var old: std.ArrayList(u8) = .empty;
     for (0..20) |i| try old.print(arena, "l{d}\n", .{i});
-    const new = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, old.items, "l1\n", "x\n"), "l18\n", "y\n");
+    const new = try std.mem.replaceOwned(
+        u8,
+        arena,
+        try std.mem.replaceOwned(u8, arena, old.items, "l1\n", "x\n"),
+        "l18\n",
+        "y\n",
+    );
     const expected = "@@ -1,5 +1,5 @@\n l0\n-l1\n+x\n l2\n l3\n l4\n" ++
         "@@ -16,5 +16,5 @@\n l15\n l16\n l17\n-l18\n+y\n l19\n";
     try testing.expectEqualStrings(expected, (try patch(arena, old.items, new)).?.text);
@@ -397,7 +407,9 @@ test "line diff: a long patch is cut at PATCH_LINES_MAX lines with the mark" {
     for (0..PATCH_LINES_MAX + 10) |i| try new.print(arena, "n{d}\n", .{i});
     const text = (try patch(arena, "", new.items)).?.text;
     try testing.expect(std.mem.startsWith(u8, text, "@@ -0,0 +1,2000 @@\n+n0\n"));
-    try testing.expect(std.mem.endsWith(u8, text, "+n1999\n\\ patch cut: 10 more lines not shown\n"));
+    try testing.expect(
+        std.mem.endsWith(u8, text, "+n1999\n\\ patch cut: 10 more lines not shown\n"),
+    );
     try testing.expectEqual(@as(usize, PATCH_LINES_MAX + 2), std.mem.countScalar(u8, text, '\n'));
 }
 
@@ -447,7 +459,9 @@ test "line diff: past EDITS_MAX the middle is removed and added whole" {
     try testing.expectEqual(@as(usize, EDITS_MAX * 2 - 1), std.mem.count(u8, text, "\n-"));
     // The cut hunk's header counts the lines it shows: 1999 removed and 1 added.
     try testing.expect(std.mem.startsWith(u8, text, "@@ -1,1999 +1,1 @@\n-a0\n-k\n"));
-    try testing.expect(std.mem.endsWith(u8, text, "\n+b0\n\\ patch cut: 1999 more lines not shown\n"));
+    try testing.expect(
+        std.mem.endsWith(u8, text, "\n+b0\n\\ patch cut: 1999 more lines not shown\n"),
+    );
     // The interleaved changes stay in the compare budget.
     const searched = try script_of(arena, old.items, new.items, COMPARES_MAX);
     try testing.expect(searched.coarse);

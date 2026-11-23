@@ -138,7 +138,8 @@ comptime {
 /// trap writes `$PWD` to fd 3: the folder the command ended in. The shell's exit code is the
 /// command's.
 const WARM_SCRIPT = "cd -- \"$1\" || exit 125; set --; " ++
-    "IFS= read -r -d '' __ymir_streams || exit 125; IFS= read -r -d '' __ymir_command || exit 125; " ++
+    "IFS= read -r -d '' __ymir_streams || exit 125; IFS= read -r -d '' __ymir_command || exit " ++
+    "125; " ++
     "exec </dev/null; [ \"$__ymir_streams\" = split ] || exec 2>&1; " ++
     "trap 'printf %s \"$PWD\" 2>/dev/null >&3' EXIT; eval \"$__ymir_command\" 3>&-";
 
@@ -225,10 +226,21 @@ const Output = struct {
 
     fn open_spill(output: *Output, procs: *Procs) void {
         procs.spill_number += 1;
-        output.spill_path.print(procs.gpa, "{s}{c}bash-{d}-{d}.log", .{ procs.spill_dir, std.fs.path.sep, procs.spill_run, procs.spill_number }) catch return;
+        output.spill_path.print(
+            procs.gpa,
+            "{s}{c}bash-{d}-{d}.log",
+            .{ procs.spill_dir, std.fs.path.sep, procs.spill_run, procs.spill_number },
+        ) catch return;
         // A missing folder makes the createFile below fail, which marks the spill as lost.
-        Io.Dir.cwd().createDirPath(procs.io, procs.spill_dir) catch |err| std.log.debug("procs: spill folder: {t}", .{err});
-        output.spill_file = Io.Dir.cwd().createFile(procs.io, output.spill_path.items, .{}) catch |err| {
+        Io.Dir.cwd().createDirPath(
+            procs.io,
+            procs.spill_dir,
+        ) catch |err| std.log.debug("procs: spill folder: {t}", .{err});
+        output.spill_file = Io.Dir.cwd().createFile(
+            procs.io,
+            output.spill_path.items,
+            .{},
+        ) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
             output.spill_path.clearRetainingCapacity();
             output.spill_path.appendSlice(procs.gpa, "-") catch |append_err| switch (append_err) {
@@ -250,7 +262,13 @@ const Output = struct {
         if (room == 0) return;
         var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
         defer scratch.deinit();
-        const masked = output.mask.feed(procs.gpa, scratch.allocator(), bytes, procs.secrets, final) catch |err| switch (err) {
+        const masked = output.mask.feed(
+            procs.gpa,
+            scratch.allocator(),
+            bytes,
+            procs.secrets,
+            final,
+        ) catch |err| switch (err) {
             // Unmasked bytes must not reach the file: it ends here, like a failed write.
             error.OutOfMemory => {
                 file.close(procs.io);
@@ -297,7 +315,10 @@ const Output = struct {
     fn drop_spill(output: *Output, io: Io) void {
         output.close(io);
         if (output.has_spill()) {
-            Io.Dir.cwd().deleteFile(io, output.spill_path.items) catch |err| std.log.debug("procs: spill remove: {t}", .{err});
+            Io.Dir.cwd().deleteFile(
+                io,
+                output.spill_path.items,
+            ) catch |err| std.log.debug("procs: spill remove: {t}", .{err});
         }
         output.spill_path.clearRetainingCapacity();
     }
@@ -312,7 +333,8 @@ const Output = struct {
         if (err.total == 0) return;
         if (output.spill_path.items.len == 0) output.open_spill(procs);
         if (output.spill_file == null) return;
-        if (output.total > 0 and output.tail.items.len > 0 and output.tail.items[output.tail.items.len - 1] != '\n') output.spill(procs, "\n");
+        if (output.total > 0 and output.tail.items.len > 0 and
+            output.tail.items[output.tail.items.len - 1] != '\n') output.spill(procs, "\n");
         output.spill(procs, "[stderr]\n");
         if (!err.has_spill()) return output.spill(procs, err.head.items);
         // The held tail of stderr's mask goes to its file before the copy.
@@ -339,7 +361,10 @@ const Output = struct {
     /// The output as `take` gives it, in `arena`.
     fn stream(output: *const Output, arena: std.mem.Allocator) error{OutOfMemory}!Stream {
         const cut = output.total > output.head.items.len;
-        const bytes = if (cut) output.tail.items[output.tail.items.len -| TAIL_MAX..] else output.head.items;
+        const bytes = if (cut)
+            output.tail.items[output.tail.items.len -| TAIL_MAX..]
+        else
+            output.head.items;
         return .{
             .output = try arena.dupe(u8, bytes),
             .head = if (cut) try arena.dupe(u8, output.head.items) else "",
@@ -1360,7 +1385,9 @@ fn send_all(socket: Fd, parts: []const []const u8) bool {
                 switch (std.c.errno(n)) {
                     .INTR => continue,
                     .AGAIN => {
-                        var poll_fd = [1]std.c.pollfd{.{ .fd = socket, .events = std.c.POLL.OUT, .revents = 0 }};
+                        var poll_fd = [1]std.c.pollfd{
+                            .{ .fd = socket, .events = std.c.POLL.OUT, .revents = 0 },
+                        };
                         if (std.c.poll(&poll_fd, 1, SEND_TIMEOUT_S * 1000) <= 0) return false;
                         continue;
                     },
@@ -1406,7 +1433,10 @@ const PATH_DIRS_MAX = 256;
 fn env_value(env: []const []const u8, name: []const u8) ?[]const u8 {
     for (env) |entry| {
         if (entry.len <= name.len or entry[name.len] != '=') continue;
-        const same = if (IS_WINDOWS) std.ascii.eqlIgnoreCase(entry[0..name.len], name) else std.mem.eql(u8, entry[0..name.len], name);
+        const same = if (IS_WINDOWS) std.ascii.eqlIgnoreCase(
+            entry[0..name.len],
+            name,
+        ) else std.mem.eql(u8, entry[0..name.len], name);
         if (same) return entry[name.len + 1 ..];
     }
     return null;
@@ -1419,7 +1449,11 @@ fn is_wsl_launcher(path: []const u8) bool {
 
 /// The bash program: POSIX the usual places, then PATH; Windows Git Bash in its install
 /// folders, then PATH. Null: no bash here, and the bash tool says so.
-pub fn find_bash(arena: std.mem.Allocator, io: Io, env: []const []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn find_bash(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: []const []const u8,
+) error{OutOfMemory}!?[]const u8 {
     var candidates: std.ArrayList([]const u8) = .empty;
     const name = if (IS_WINDOWS) "bash.exe" else "bash";
     if (IS_WINDOWS) {
@@ -1434,7 +1468,10 @@ pub fn find_bash(arena: std.mem.Allocator, io: Io, env: []const []const u8) erro
             try candidates.append(arena, try std.fs.path.join(arena, &.{ value, root.sub }));
         }
     } else {
-        try candidates.appendSlice(arena, &.{ "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash" });
+        try candidates.appendSlice(
+            arena,
+            &.{ "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash" },
+        );
     }
     if (env_value(env, "PATH")) |path| {
         var folders = std.mem.tokenizeScalar(u8, path, std.fs.path.delimiter);
@@ -1454,12 +1491,19 @@ pub fn find_bash(arena: std.mem.Allocator, io: Io, env: []const []const u8) erro
 
 /// Git Bash on Windows: it starts in the working folder (CHERE_INVOKING) and its home is the
 /// user's profile folder.
-fn windows_env(arena: std.mem.Allocator, env: []const []const u8) error{OutOfMemory}![]const []const u8 {
+fn windows_env(
+    arena: std.mem.Allocator,
+    env: []const []const u8,
+) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var profile: []const u8 = "";
     for (env) |entry| {
-        if (std.ascii.startsWithIgnoreCase(entry, "USERPROFILE=")) profile = entry["USERPROFILE=".len..];
-        if (std.ascii.startsWithIgnoreCase(entry, "HOME=") or std.ascii.startsWithIgnoreCase(entry, "CHERE_INVOKING=")) continue;
+        if (std.ascii.startsWithIgnoreCase(entry, "USERPROFILE="))
+            profile = entry["USERPROFILE=".len..];
+        if (std.ascii.startsWithIgnoreCase(
+            entry,
+            "HOME=",
+        ) or std.ascii.startsWithIgnoreCase(entry, "CHERE_INVOKING=")) continue;
         try out.append(arena, entry);
     }
     try out.append(arena, "CHERE_INVOKING=1");
@@ -1489,6 +1533,10 @@ test "harness procs: find_bash finds a bash and never the WSL launcher" {
     try std.testing.expect(!is_wsl_launcher("C:\\Program Files\\Git\\bin\\bash.exe"));
     try std.testing.expectEqualStrings("a=b", env_value(&.{ "PATHX=1", "PATH=a=b" }, "PATH").?);
     if (IS_WINDOWS) return error.SkipZigTest;
-    const found = (try find_bash(arena_state.allocator(), std.testing.io, &.{"PATH=/usr/bin:/bin"})).?;
+    const found = (try find_bash(
+        arena_state.allocator(),
+        std.testing.io,
+        &.{"PATH=/usr/bin:/bin"},
+    )).?;
     try std.testing.expect(std.mem.endsWith(u8, found, "/bash"));
 }

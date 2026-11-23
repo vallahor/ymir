@@ -32,7 +32,11 @@ pub const Parts = struct {
     newlines: u64,
 
     pub fn of_text(text: []const u8) Parts {
-        return .{ .head = text, .tail = text, .total = text.len, .newlines = std.mem.count(u8, text, "\n") };
+        return .{ .head = text, .tail = text, .total = text.len, .newlines = std.mem.count(
+            u8,
+            text,
+            "\n",
+        ) };
     }
 
     fn tail_start(parts: Parts) u64 {
@@ -74,7 +78,15 @@ pub fn over(parts: Parts, max: u32, lines_max: u32) bool {
 /// (and their share of the lines) come from the head, the rest from the end; each side ends at
 /// a line end when one is near and never inside a UTF-8 sequence. `spill`: the file with the
 /// whole text ("": none). `line0`: the lines of that file before this text.
-pub fn cut(arena: std.mem.Allocator, parts: Parts, max: u32, head_max: u32, lines_max: u32, spill: []const u8, line0: u64) error{OutOfMemory}!?Cut {
+pub fn cut(
+    arena: std.mem.Allocator,
+    parts: Parts,
+    max: u32,
+    head_max: u32,
+    lines_max: u32,
+    spill: []const u8,
+    line0: u64,
+) error{OutOfMemory}!?Cut {
     if (!over(parts, max, lines_max)) return null;
     assert(head_max <= max);
     assert(parts.head.len <= parts.total and parts.tail.len <= parts.total);
@@ -90,7 +102,11 @@ pub fn cut(arena: std.mem.Allocator, parts: Parts, max: u32, head_max: u32, line
         if (newline >= head / 2) head = newline + 1;
     }
     while (head > 0 and head < parts.total and (parts.at(head) & 0xC0) == 0x80) head -= 1;
-    var from: u64 = std.math.clamp(@max(parts.total -| tail_max, parts.tail_start()), head, parts.total);
+    var from: u64 = std.math.clamp(
+        @max(parts.total -| tail_max, parts.tail_start()),
+        head,
+        parts.total,
+    );
     if (many) {
         const at = parts.total - tail_lines(parts.tail, lines_max - head_lines);
         if (at > from) from = at;
@@ -109,7 +125,14 @@ pub fn cut(arena: std.mem.Allocator, parts: Parts, max: u32, head_max: u32, line
     return .{ .head = kept_head, .note = note.written(), .tail = parts.from(from) };
 }
 
-fn write_note(writer: *std.Io.Writer, head: []const u8, bytes: u64, first: u64, last: u64, spill: []const u8) std.Io.Writer.Error!void {
+fn write_note(
+    writer: *std.Io.Writer,
+    head: []const u8,
+    bytes: u64,
+    first: u64,
+    last: u64,
+    spill: []const u8,
+) std.Io.Writer.Error!void {
     if (head.len > 0 and head[head.len - 1] != '\n') try writer.writeByte('\n');
     try writer.writeAll("[… ");
     try write_thousands(writer, bytes);
@@ -119,7 +142,11 @@ fn write_note(writer: *std.Io.Writer, head: []const u8, bytes: u64, first: u64, 
 }
 
 /// `text` cut to the tool limit, as one text; `text` itself when it fits.
-pub fn cap_text(arena: std.mem.Allocator, text: []const u8, spill: []const u8) error{OutOfMemory}![]const u8 {
+pub fn cap_text(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    spill: []const u8,
+) error{OutOfMemory}![]const u8 {
     const parts: Parts = .of_text(text);
     const result = try cut(arena, parts, CAP, CAP_HEAD, OUT_LINES, spill, 0) orelse return text;
     return std.mem.concat(arena, u8, &.{ result.head, result.note, result.tail });
@@ -178,7 +205,8 @@ test "harness cap: the byte cap keeps CAP_HEAD from the head and the rest from t
     // 38,400 bytes from the next line end (384 lines).
     try testing.expect(std.mem.startsWith(u8, out, text.items[0..12800]));
     try testing.expect(std.mem.endsWith(u8, out, text.items[text.items.len - 38400 ..]));
-    const note = "[… 48,800 bytes cut (lines 129–616); whole output: /tmp/spill.log — read/grep it]\n";
+    const note =
+        "[… 48,800 bytes cut (lines 129–616); whole output: /tmp/spill.log — read/grep it]\n";
     try testing.expectEqualStrings(note, out[12800..][0..note.len]);
     try testing.expectEqual(@as(usize, 12800 + note.len + 38400), out.len);
 }
