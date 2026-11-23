@@ -1304,7 +1304,15 @@ pub const App = struct {
         const images = &app.composer.images;
         const preview = &app.composer.image_preview;
         const steer = try pending.draw(
-            ctx, @src(), session, .remote, steers, steer_lines, .none, images, preview,
+            ctx,
+            @src(),
+            session,
+            .remote,
+            steers,
+            steer_lines,
+            .none,
+            images,
+            preview,
         );
         if (steer) |action| app.ask(.{ .queue_action = action });
         if (local) |q| {
@@ -1313,7 +1321,15 @@ pub const App = struct {
                 .queue, .steer => |key| key,
             };
             const action = try q.draw(
-                ctx, @src(), session, .local, rows, queue_lines, editing, images, preview,
+                ctx,
+                @src(),
+                session,
+                .local,
+                rows,
+                queue_lines,
+                editing,
+                images,
+                preview,
             );
             if (action) |picked| {
                 if (picked.kind == .cancel_edit) {

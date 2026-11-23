@@ -26,7 +26,8 @@ const Entry = struct { start: u32, len: u32, mime: Mime };
 comptime {
     assert(STORAGE_COUNT_MAX <= 1 << 12);
     assert(STORAGE_BYTES_MAX <= std.math.maxInt(u32));
-    assert(std.base64.standard.Encoder.calcSize(PROMPT_BYTES_MAX) < wire.MESSAGE_BYTES_MAX);
+    const base64_bytes = std.base64.standard.Encoder.calcSize(PROMPT_BYTES_MAX);
+    assert(base64_bytes + 64 * 1024 < wire.MESSAGE_BYTES_MAX);
 }
 
 const Mime = enum {
@@ -133,9 +134,8 @@ pub fn insert(
     if (images.entries.len == STORAGE_COUNT_MAX or
         chip.data.len > STORAGE_BYTES_MAX - images.bytes.items.len) return error.StorageFull;
     var name_buffer: [mention.LABEL_BYTES_MAX - ID_BYTES]u8 = undefined;
-    const name = if (chip.source) |source| sanitize(&name_buffer, source) else
-        std.mem.print(&name_buffer, "pasted-{d}.{t}", .{ images.pasted + 1, mime }) catch
-            unreachable; // The count never exceeds STORAGE_COUNT_MAX.
+    const name = if (chip.source) |source| sanitize(&name_buffer, source) else std.mem.print(&name_buffer, "pasted-{d}.{t}", .{ images.pasted + 1, mime }) catch
+        unreachable; // The count never exceeds STORAGE_COUNT_MAX.
     const id: ImageId = @fromBackingInt(@as(u16, @intCast(images.entries.len)));
     const lead = chip.caret > 0 and !std.ascii.isWhitespace(chip.text[chip.caret - 1]);
     const value = chip_text(scratch, .{ .lead = lead, .name = name, .id = id }) orelse
@@ -197,7 +197,15 @@ pub fn image_id(images: *const Images, token: []const u8) ?ImageId {
     return @fromBackingInt(id);
 }
 
-const Scan = struct { bytes: u32 = 0, count: u8 = 0 };
+const Scan = struct {
+    bytes: u32 = 0,
+    count: u8 = 0,
+    ids: [COUNT_MAX]ImageId = undefined,
+
+    fn index_of(scan_result: *const Scan, id: ImageId) ?usize {
+        return std.mem.findScalar(ImageId, scan_result.ids[0..scan_result.count], id);
+    }
+};
 const ScanError = error{ TooMany, TooLarge };
 
 fn scan(images: *const Images, text: []const u8) ScanError!Scan {
@@ -207,9 +215,11 @@ fn scan(images: *const Images, text: []const u8) ScanError!Scan {
         const token = mention.chip_next(text, from) orelse break;
         from = token.end;
         const id = images.image_id(text[token.start..token.end]) orelse continue;
+        if (result.index_of(id) != null) continue;
         if (result.count == COUNT_MAX) return error.TooMany;
         const len = images.entries.items(.len)[@backingInt(id)];
         if (len > PROMPT_BYTES_MAX - result.bytes) return error.TooLarge;
+        result.ids[result.count] = id;
         result.count += 1;
         result.bytes += len;
     }
@@ -221,36 +231,55 @@ pub const PayloadError = ScanError || Allocator.Error;
 /// Replace the chips with numbered text and encode images in the order of the chips.
 pub fn payload(images: *const Images, arena: Allocator, text: []const u8) PayloadError!wire.Input {
     if (images.entries.len == 0) return .{ .text = text };
-    const count = (try images.scan(text)).count;
-    if (count == 0) return .{ .text = text };
-    const attached = try arena.alloc(wire.Image, count);
+    const scanned = try images.scan(text);
+    if (scanned.count == 0) return .{ .text = text };
+    const attached = try arena.alloc(wire.Image, scanned.count);
+    const encoder = std.base64.standard.Encoder;
+    for (scanned.ids[0..scanned.count], attached) |id, *image| {
+        const row = images.entries.get(@backingInt(id));
+        const output = try arena.alloc(u8, encoder.calcSize(row.len));
+        image.* = .{
+            .mime_type = row.mime.name(),
+            .base64 = encoder.encode(output, images.content(id)),
+        };
+    }
+    // The reference trims ASCII space, leaving the no-break spaces in the chip intact.
+    const body = std.mem.trim(u8, text, " \t\r\n");
     var prose: std.Io.Writer.Allocating = .init(arena);
     var from: u32 = 0;
     var copied: u32 = 0;
-    var used: u8 = 0;
-    const encoder = std.base64.standard.Encoder;
-    for (0..text.len) |_| {
-        const token = mention.chip_next(text, from) orelse break;
+    for (0..body.len) |_| {
+        const token = mention.chip_next(body, from) orelse break;
         from = token.end;
-        const id = images.image_id(text[token.start..token.end]) orelse continue;
-        const row = images.entries.get(@backingInt(id));
-        const output = try arena.alloc(u8, encoder.calcSize(row.len));
-        attached[used] = .{
-            .mime_type = row.mime.name(),
-            .base64 = encoder.encode(output, images.bytes.items[row.start..][0..row.len]),
-        };
-        used += 1;
-        prose.writer.writeAll(text[copied..token.start]) catch return error.OutOfMemory;
-        prose.writer.print("[Image #{d}]", .{used}) catch return error.OutOfMemory;
+        const id = images.image_id(body[token.start..token.end]) orelse continue;
+        const index = scanned.index_of(id).?;
+        prose.writer.writeAll(body[copied..token.start]) catch return error.OutOfMemory;
+        prose.writer.print("[Image #{d}]", .{index + 1}) catch return error.OutOfMemory;
         copied = token.end;
     }
-    assert(used == attached.len);
-    // A chip leaves a space for subsequent typing, not a trailing byte in the prompt.
-    const rest = text[copied..];
-    if (!std.mem.eql(u8, rest, " ")) {
-        prose.writer.writeAll(rest) catch return error.OutOfMemory;
-    }
+    prose.writer.writeAll(body[copied..]) catch return error.OutOfMemory;
     return .{ .text = prose.written(), .images = attached };
+}
+
+pub const Draft = struct { text: []const u8, caret: u32 };
+
+/// The saved draft format is text only. An image ID is not valid in another GUI process.
+pub fn draft_text(images: *const Images, arena: Allocator, draft: Draft) Allocator.Error!Draft {
+    var from: u32 = 0;
+    var copied: u32 = 0;
+    var removed: u32 = 0;
+    var result: std.ArrayList(u8) = .empty;
+    for (0..draft.text.len) |_| {
+        const token = mention.chip_next(draft.text, from) orelse break;
+        from = token.end;
+        if (images.image_id(draft.text[token.start..token.end]) == null) continue;
+        try result.appendSlice(arena, draft.text[copied..token.start]);
+        removed += @min(token.end, draft.caret) -| token.start;
+        copied = token.end;
+    }
+    if (copied == 0) return draft;
+    try result.appendSlice(arena, draft.text[copied..]);
+    return .{ .text = result.items, .caret = draft.caret - removed };
 }
 
 pub fn content(images: *const Images, id: ImageId) []const u8 {
@@ -268,4 +297,98 @@ pub fn describe(err: Error) []const u8 {
         error.Unreadable => "Could not read the image",
         error.OutOfMemory => "Not enough memory for the image",
     };
+}
+
+const testing = std.testing;
+const PNG_TEST = "\x89PNG\r\n\x1a\n";
+const JPEG_TEST = "\xff\xd8\xff";
+
+fn test_chip(images: *Images, scratch: []u8, data: []const u8) Error![]const u8 {
+    return images.insert(testing.allocator, scratch, .{
+        .source = "same-name.png",
+        .data = data,
+        .text = "",
+        .caret = 0,
+    });
+}
+
+test "composer images: the reference numbers unique images in first-use order" {
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var first_buffer: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    var second_buffer: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const first = try test_chip(&images, &first_buffer, PNG_TEST);
+    const second = try test_chip(&images, &second_buffer, JPEG_TEST);
+    const text = try alloc.print("\tsee {s}and {s}or {s}\n", .{ second, first, second });
+    const input = try images.payload(alloc, text);
+    try testing.expectEqualStrings("see [Image #1] and [Image #2] or [Image #1]", input.text);
+    const packed_images = input.images orelse return error.ExpectedImages;
+    try testing.expectEqual(2, packed_images.len);
+    try testing.expectEqualStrings("image/jpeg", packed_images[0].mime_type);
+    try testing.expectEqualStrings("/9j/", packed_images[0].base64);
+    try testing.expectEqualStrings("image/png", packed_images[1].mime_type);
+    try testing.expectEqualStrings("iVBORw0KGgo=", packed_images[1].base64);
+    const after_delete = try images.payload(alloc, "see no image");
+    try testing.expectEqual(null, after_delete.images);
+    try testing.expectEqualStrings("see no image", after_delete.text);
+}
+
+test "composer images: a failed image does not enter the store" {
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    try testing.expectError(error.NotImage, test_chip(&images, &scratch, "not a PNG"));
+    try testing.expectError(error.Unreadable, test_chip(&images, &scratch, ""));
+    try testing.expectError(error.NoRoom, test_chip(&images, scratch[0..1], PNG_TEST));
+    try testing.expectEqual(0, images.entries.len);
+    try testing.expectEqual(0, images.bytes.items.len);
+}
+
+test "composer images: the count cap rejects a ninth image" {
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    const chip_bytes = mention.CHIP_BYTES_MAX + 2;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    var scratch: [chip_bytes]u8 = undefined;
+    for (0..COUNT_MAX) |_| {
+        const chip = try test_chip(&images, &scratch, PNG_TEST);
+        try text.appendSlice(testing.allocator, chip);
+    }
+    try testing.expectError(error.TooMany, images.insert(testing.allocator, &scratch, .{
+        .source = null,
+        .data = PNG_TEST,
+        .text = text.items,
+        .caret = @intCast(text.items.len),
+    }));
+    try testing.expectEqual(COUNT_MAX, images.entries.len);
+}
+
+test "composer images: image bytes over the prompt cap are refused" {
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    const data = try testing.allocator.alloc(u8, PROMPT_BYTES_MAX + 1);
+    defer testing.allocator.free(data);
+    @memcpy(data[0..PNG_TEST.len], PNG_TEST);
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    try testing.expectError(error.TooLarge, test_chip(&images, &scratch, data));
+}
+
+test "composer images: a persisted text draft does not refer to an in-memory image ID" {
+    var images: Images = .empty;
+    defer images.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var scratch: [mention.CHIP_BYTES_MAX + 2]u8 = undefined;
+    const token = try test_chip(&images, &scratch, PNG_TEST);
+    const text = try arena.allocator().print("{s}after", .{token});
+    const draft = try images.draft_text(arena.allocator(), .{
+        .text = text,
+        .caret = @intCast(text.len - 1),
+    });
+    try testing.expectEqualStrings(" after", draft.text);
+    try testing.expectEqual(5, draft.caret);
 }
