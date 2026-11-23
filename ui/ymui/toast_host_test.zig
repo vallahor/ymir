@@ -94,20 +94,29 @@ fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
     const inset = frame.gap(.xl);
     const gap = frame.gap(.md);
     const titled_height = height + frame.line;
-    const placements = [_]host.Placement{ .top_left, .top_right, .bottom_left, .bottom_right };
-    for (placements) |placement| {
+    const right = frame.size.width - inset - width;
+    const center = (frame.size.width - width) / 2;
+    const bottom = frame.size.height - inset - titled_height;
+    const middle = (frame.size.height - (titled_height + gap + height)) / 2;
+    for (std.enums.values(host.Placement)) |placement| {
         probe.model.options.placement = placement;
         _ = try probe.frame(0);
-        const left = placement == .top_left or placement == .bottom_left;
-        const top = placement == .top_left or placement == .top_right;
-        const x = if (left) inset else frame.size.width - inset - width;
-        const y = if (top) inset else frame.size.height - inset - titled_height;
+        const x: f32, const y: f32, const older_y: f32 = switch (placement) {
+            .top_left => .{ inset, inset, inset + titled_height + gap },
+            .top_right => .{ right, inset, inset + titled_height + gap },
+            .top_center => .{ center, inset, inset + titled_height + gap },
+            .bottom_left => .{ inset, bottom, bottom - height - gap },
+            .bottom_right => .{ right, bottom, bottom - height - gap },
+            .bottom_center => .{ center, bottom, bottom - height - gap },
+            .left_center => .{ inset, middle, middle + titled_height + gap },
+            .right_center => .{ right, middle, middle + titled_height + gap },
+        };
         const newest: metrics.Rect = .{ .x = x, .y = y, .width = width, .height = titled_height };
         try equal(newest, try probe.box("notice"));
         try expect_card(&probe, newest, "success");
         try expect_card(&probe, .{
             .x = x,
-            .y = if (top) y + titled_height + gap else y - height - gap,
+            .y = older_y,
             .width = width,
             .height = height,
         }, "warning");
@@ -119,12 +128,56 @@ fn geometry(frame: metrics.Metrics, width: f32, height: f32) !void {
     }
 }
 
-test "ymui toast_host: four corners and stacked commands in cells" {
+test "ymui toast_host: the reference placements stack in cells and pixels" {
     try geometry(CELLS, 40, 3);
+    for ([_]f32{ 1, 2 }) |density| try geometry(PIXELS.with_density(density), 380, 36);
 }
 
-test "ymui toast_host: four corners and stacked commands in pixels" {
-    try geometry(PIXELS, 380, 36);
+test "ymui toast_host: placement overrides stack separately but use one queue" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe = try Probe.init(PIXELS.with_density(density));
+        defer probe.deinit();
+        const first = try probe.model.toasts.push(.{ .text = "Default", .ms = 30 });
+        const second = try probe.model.toasts.push(.{
+            .text = "Override",
+            .placement = .top_center,
+            .tone = .warning,
+            .ms = 50,
+        });
+        const third = try probe.model.toasts.push(.{
+            .text = "Newest override",
+            .placement = .top_center,
+            .tone = .success,
+            .ms = null,
+        });
+        const start = try probe.frame(100);
+        try equal(130, start.wake_at_ms.?);
+        const newest: metrics.Rect = .{ .x = 60, .y = 16, .width = 380, .height = 36 };
+        try equal(newest, try probe.box("toast"));
+        try expect_card(&probe, newest, "success");
+        var older = newest;
+        older.y += 44;
+        try expect_card(&probe, older, "warning");
+        var base = newest;
+        base.x = 104;
+        base.y = 188;
+        try expect_card(&probe, base, "border_focus");
+        probe.model.options.placement = .bottom_left;
+        _ = try probe.frame(110);
+        base.x = 16;
+        try expect_card(&probe, base, "border_focus");
+        try equal(newest, try probe.box("toast"));
+        try probe.ui.press_key(.escape, .{});
+        _ = try probe.frame(120);
+        try probe.closed(third, .escape);
+        try expect_card(&probe, newest, "warning");
+        try expect_card(&probe, base, "border_focus");
+        _ = try probe.frame(150);
+        const closed = probe.model.result.closed();
+        try equal(2, closed.len);
+        try equal(host.Closed{ .id = first, .cause = .timeout }, closed[0]);
+        try equal(host.Closed{ .id = second, .cause = .timeout }, closed[1]);
+    }
 }
 
 test "ymui toast_host: hover pauses only its notice and resumes the remaining time" {
