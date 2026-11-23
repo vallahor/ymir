@@ -140,7 +140,7 @@ pub fn runner_for(
     // The session's coordination tools need the project's workers: project.db, made here when
     // it is missing, and the scheduler that serves its request rows. The runner opens its
     // coordination only when project.db exists, so this comes before the start.
-    _ = host.workers.open(h, index, true);
+    _ = host.workers.open(h, index, .create);
     const session_copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
         error.OutOfMemory => return null,
     };
