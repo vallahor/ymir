@@ -408,6 +408,7 @@ const Junit = struct {
                 var attributes: std.ArrayList(Attribute) = .empty;
                 var k = name_end;
                 var self_closing = false;
+                // Each pass takes one attribute or ends: bounded by the text.
                 while (true) {
                     k = skip_space(text, k);
                     if (k >= text.len) return error.UnexpectedEof;

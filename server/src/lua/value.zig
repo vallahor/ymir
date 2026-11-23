@@ -496,6 +496,7 @@ pub fn raw_set(o: *Objects, arena: Allocator, t: TableId, key: Value, v: Value) 
             _ = take_other(o, ti, hash_key(k));
             try arr.append(arena, v);
             // move the keys that follow from the hash part
+            // Each pass takes one key out of the hash part: bounded by its size.
             while (true) {
                 const next = int_value(@as(i64, @intCast(arr.items.len)) + 1);
                 const w = take_other(o, ti, hash_key(next)) orelse break;
@@ -841,6 +842,7 @@ const Fixture = struct {
 fn keys_of(o: *const Objects, t: TableId, buf: []Value) []Value {
     var n: usize = 0;
     var k = NIL;
+    // Each pass takes one key of t: bounded by its size.
     while (true) {
         const r = table_next(o, t, k).?;
         if (r.k.kind == .nil) break;

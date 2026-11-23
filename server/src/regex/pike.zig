@@ -174,6 +174,7 @@ fn scan_class(t: *Tokenizer) ScanError!?[]const u8 {
 /// A bad code point returns its error; this loop stops on it.
 fn scan_repeat(t: *Tokenizer) ScanError!?[]const u8 {
     const start = t.read_offset;
+    // bounded: each pass reads a code point or returns
     while (true) {
         try advance_code_point(t);
         if (t.ch == -1) return null;
@@ -190,6 +191,7 @@ fn scan_lazy(t: *Tokenizer) ScanError!bool {
 }
 
 fn scan_comment(t: *Tokenizer) ScanError!void {
+    // bounded: each pass reads a code point or returns
     while (true) {
         try advance_code_point(t); // a bad code point ends the reads
         switch (t.ch) {

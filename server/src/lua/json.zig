@@ -229,6 +229,7 @@ fn write_array(ev: *Eval, t: TableId) Error!bool {
     const n = ev.o.tables.items(.arr)[@backingInt(t)].items.len;
     var i: usize = 1;
     // the items are 1..count; the array part may not hold them all (keys set out of order)
+    // Bounded by the table's integer keys: the first absent one ends the loop.
     while (true) : (i += 1) {
         const item = value.raw_get(&ev.o, t, value.int_value(@intCast(i)));
         if (item.kind == .nil) break;

@@ -312,6 +312,7 @@ fn sort_partition(s: *const SortState, lo: i64, up: i64) Error!i64 {
     var i = lo;
     var j = up - 1;
     const p = sget(s, up - 1);
+    // i only grows and j only falls, and each stops at a range end: bounded by up - lo.
     while (true) {
         while (true) {
             i += 1;
