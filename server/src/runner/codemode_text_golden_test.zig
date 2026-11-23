@@ -101,7 +101,10 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
     const home = try std.fs.path.join(arena, &.{ base, "home" });
     var entries = tree.iterator();
     while (entries.next()) |entry| {
-        const sub_path = try std.fs.path.join(arena, &.{ "repo", entry.key_ptr.* });
+        const sub_path = if (std.mem.eql(u8, entry.key_ptr.*, "user-checks.json"))
+            "home/.ymir/checks.json"
+        else
+            try std.fs.path.join(arena, &.{ "repo", entry.key_ptr.* });
         if (std.fs.path.dirname(sub_path)) |folder| try tmp.dir.createDirPath(io, folder);
         try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = entry.value_ptr.string });
     }
@@ -142,7 +145,10 @@ fn run_case(arena: Allocator, tree: std.json.ObjectMap, code: []const u8, path_e
         .guard = .{ .kind = .passthrough, .available = false },
         .profile = null,
         .session = "s_golden",
-        .checks = .{ .files = &.{try std.fs.path.join(arena, &.{ clean_root, ".ymir/checks.json" })} },
+        .checks = .{ .io = io, .files = &.{
+            try std.fs.path.join(arena, &.{ home, ".ymir/checks.json" }),
+            try std.fs.path.join(arena, &.{ clean_root, ".ymir/checks.json" }),
+        } },
     });
     defer session_catalog.deinit();
     const table = try @import("../settings/languages.zig").merge(arena, &.{});
@@ -273,6 +279,34 @@ test "codemode check: the fake provider gets the report from a configured checke
     try expect_check_report(clean.text,
         \\true
         \\fixture pkg: no problems (<seconds> s)
+        \\0
+    );
+}
+
+test "codemode check: both helpers apply user and project overrides by id" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"user-checks.json":"{checks:[{id:'fixture', include:['*.fixture'], run:['false'], markers:['marker'], per:'root'}], runners:[{id:'tests',run:['sh','run-tests','{args}'],env:{ONLY:'{names}'},dirs:['src/{arg}'],timeout:20,format:'tap'}]}",
+        \\ ".ymir/checks.json":"{checks:[{id:'fixture',run:['cat','check-result']}], runners:[{id:'tests',format:'junit',report:'test-results.xml'}]}",
+        \\ "pkg/marker":"", "pkg/src/a.fixture":"", "pkg/check-result":"",
+        \\ "run-tests":"test \"$1\" = example && test \"$ONLY\" = case",
+        \\ "test-results.xml":"<testsuite tests=\"2\"><testcase name=\"one\"/><testcase name=\"two\"/></testsuite>"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\local ok, report = check{"pkg/src/a.fixture"}
+        \\text(tostring(ok)); text(report)
+        \\local r = tests{packages={"src/example"},names={"case"},seconds=0}
+        \\text(tostring(r.ok)); text(r.passed); text(r.failed)
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    try testing.expect(!got.is_error);
+    try expect_check_report(got.text,
+        \\true
+        \\fixture pkg: no problems (<seconds> s)
+        \\true
+        \\2
         \\0
     );
 }

@@ -42,7 +42,7 @@ path_env: []const u8,
 guard: guard_module.Guard,
 profile: ?*const @import("../sandbox/profile.zig"),
 gate: seam.Gate,
-files: []const []const u8,
+checks: *const @import("../codemode/checks_config.zig").Config,
 lsp_tool: *lsp.LspTool,
 
 const Unit = struct {
@@ -98,7 +98,7 @@ pub fn call(
         false,
         structured,
     );
-    const checkers = try config.load(arena, check.io, check.lsp_tool.table, check.files);
+    const checkers = try config.load(arena, check.io, check.lsp_tool.table, check.checks.files);
     var units: std.ArrayList(Unit) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
     for (paths.items) |path| {
@@ -234,7 +234,7 @@ fn run_units(
     if (outcome == .unknown) {
         outcome = if (state.diagnostics > 0) .diagnostics else if (state.bad) .failed else if (units.len > 0) .clean else .unknown;
     }
-    const user_file = if (check.files.len > 0) check.files[0] else "~/.ymir/checks.json";
+    const user_file = if (check.checks.files.len > 0) check.checks.files[0] else "~/.ymir/checks.json";
     try report.skipped_files(arena, &writer, skipped, cwd, user_file);
     if (!stop_launching) try check.diagnose(arena, &writer, skipped, cwd, &outcome, &state.bad, began, stop);
     return result(arena, std.mem.trimEnd(u8, writer.items, &std.ascii.whitespace), outcome, state.bad, structured);

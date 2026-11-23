@@ -1313,7 +1313,7 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         },
         .{
             .source = "return select(2, pcall(tests, {}))",
-            .text = "tests: the project has no tests runner in .ymir/checks.json: run the " ++
+            .text = "test_run: the project has no tests runner in .ymir/checks.json: run the " ++
                 "project's own test command with bash. A runner can be added there (formats: " ++
                 "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
         },
@@ -1325,7 +1325,7 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         },
         .{
             .source = "return select(2, pcall(headless, {}))",
-            .text = "headless: the project has no headless runner in .ymir/checks.json: run the " ++
+            .text = "test_run: the project has no headless runner in .ymir/checks.json: run the " ++
                 "project's own test command with bash. A runner can be added there (formats: " ++
                 "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
         },

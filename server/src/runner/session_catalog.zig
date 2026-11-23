@@ -217,7 +217,7 @@ pub const SessionCatalog = struct {
             .guard = inputs.guard,
             .profile = inputs.profile,
             .gate = inputs.gate,
-            .files = inputs.checks.files,
+            .checks = &session.codemode.checks,
             .lsp_tool = &session.lsp,
         };
         session.check_catalog = try .init(gpa, session.lsp_catalog.catalog(), &session.check);
@@ -300,6 +300,7 @@ pub const SessionCatalog = struct {
     /// The language table of the session's settings; it must outlive the catalog.
     pub fn set_table(session: *SessionCatalog, table: *const languages.Table) void {
         session.lsp.table = table;
+        session.codemode.checks.languages = table.*;
         session.probe.table = table;
     }
 
