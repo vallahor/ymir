@@ -218,7 +218,11 @@ fn handle_row(
                 row.sender,
                 how,
             ) catch |err| return cleanup.refusal_text(err);
-            try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
+            scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } }) catch |err|
+                switch (err) {
+                    error.CleanupBusy => return Scheduler.CLEANUP_BUSY,
+                    else => |rest| return rest,
+                };
             return "";
         },
     }
@@ -249,15 +253,22 @@ fn handle(
         },
         .cancel, .@"resume" => {
             // A live row that no entry holds is adopted first, not refused.
-            const index = (try scheduler.find_or_adopt(request.id)) orelse return .{
-                .ok = false,
-                .@"error" = "no such run",
-            };
+            const found = if (request.kind == .@"resume")
+                try scheduler.find_for_resume(request.id)
+            else
+                try scheduler.find_or_adopt(request.id);
+            const index = found orelse return .{ .ok = false, .@"error" = "no such run" };
             // A done run's held end notice goes at once: its waiters are released.
             if (request.kind == .cancel) {
                 _ = try risk_review.cancel(scheduler, arena, index);
                 try scheduler.send(.{ .cancel = .{ .run = index } });
-            } else try scheduler.send(.{ .@"resume" = .{ .run = index, .text = request.text } });
+            } else scheduler.send(.{ .@"resume" = .{
+                .run = index,
+                .text = request.text,
+            } }) catch |err| switch (err) {
+                error.CleanupBusy => return .{ .ok = false, .@"error" = Scheduler.CLEANUP_BUSY },
+                else => |rest| return rest,
+            };
             return .{ .ok = true, .id = request.id };
         },
         .model => {
@@ -288,7 +299,11 @@ fn handle(
                 sender,
                 how,
             ) catch |err| return .{ .ok = false, .@"error" = cleanup.refusal_text(err) };
-            try scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } });
+            scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } }) catch |err|
+                switch (err) {
+                    error.CleanupBusy => return .{ .ok = false, .@"error" = Scheduler.CLEANUP_BUSY },
+                    else => |rest| return rest,
+                };
             return .{ .ok = true, .id = request.id };
         },
         // A run reports for itself only: the sender is the run.

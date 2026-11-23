@@ -214,6 +214,7 @@ pub fn open(h: *Host, index: u32, create: bool) bool {
         .updated = .{ .context = project, .publish_fn = publish_update },
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
         .notice = risk_review.hook(),
+        .cleaner = &project.cleaner,
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -796,9 +797,12 @@ pub fn serve_action(
     const found = find_run(h, session) orelse
         return host.reply_error(h, ref, id, .not_found, "no such worker");
     const project = &h.workers[found.project];
-    const why = act(project, h.arena.allocator(), found.index, action) catch |err| {
-        std.log.warn("workers: {t} of run {s} failed: {t}", .{ action, session, err });
-        return host.reply_error(h, ref, id, .internal, "the worker did not change");
+    const why = act(project, h.arena.allocator(), found.index, action) catch |err| switch (err) {
+        error.CleanupBusy => return host.reply_error(h, ref, id, .conflict, Scheduler.CLEANUP_BUSY),
+        else => {
+            std.log.warn("workers: {t} of run {s} failed: {t}", .{ action, session, err });
+            return host.reply_error(h, ref, id, .internal, "the worker did not change");
+        },
     };
     start_pending(h);
     if (why) |text| return host.reply_error(h, ref, id, .conflict, text);
