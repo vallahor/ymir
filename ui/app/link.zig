@@ -14,6 +14,7 @@ const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
+const providers_file = @import("settings_providers.zig");
 
 const wire = ymir_client.wire;
 const queue_link = @import("queue_link.zig");
@@ -281,6 +282,7 @@ fn perform_intent(
         .grammars_never => try grammars_never(app, client, arena),
     }
     if (app.grammars.take_census_wanted()) try grammars_status(app, client, arena, .open);
+    if (app.palette.providers.take_wanted()) |call| try provider_call(app, client, arena, call);
 }
 
 /// The live working tree, including staged changes. `call` queues intervening events;
@@ -563,6 +565,34 @@ fn grammars_status(
         never = offer_never(read.settings);
     }
     app.grammars.fill(census, reason, never);
+}
+
+/// The Providers page's call: the list, or a key to set or remove. The reply is the new
+/// list; a refusal shows its reason on the page.
+fn provider_call(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    call: providers_file.Call,
+) Error!void {
+    const page = &app.palette.providers;
+    const current = app.current() orelse return page.refused("No open session");
+    const session = try arena.dupe(u8, current);
+    const result = switch (call) {
+        .list => client.call(arena, .@"x-ymir/providers/list", .{ .session = session }),
+        .set, .remove => |index| set: {
+            const params: wire.ProviderKeyParams = .{
+                .session = session,
+                .provider = try arena.dupe(u8, page.id(index)),
+                .key = if (call == .set) try arena.dupe(u8, page.key()) else null,
+            };
+            break :set client.call(arena, .@"x-ymir/providers/key", params);
+        },
+    } catch |err| switch (err) {
+        error.Remote => return page.refused(client.last_error.message()),
+        else => |other| return other,
+    };
+    page.fill(result, call);
 }
 
 /// The project said `never` to the grammar offer.
