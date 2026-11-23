@@ -777,6 +777,280 @@ test "app mention: a name after a colon asks for the declarations; Enter puts on
     try testing.expectEqual(Intent.none, app.take_intent());
 }
 
+/// Start with the same list request as the GUI. Only its reply is supplied by the test.
+fn more_screen(
+    screen: *Screen,
+    frame_metrics: Metrics,
+    commands: *const wire.CommandsListResult,
+) !void {
+    try screen.init(frame_metrics);
+    errdefer screen.deinit();
+    screen.app.palette.skill_rows = false;
+    try screen.settle();
+    try testing.expectEqual(Intent.palette_load, screen.app.take_intent());
+    try screen.app.palette.fill(gpa, commands.*, .{}, &.{});
+    try screen.settle();
+}
+
+const MORE_COMMANDS: wire.CommandsListResult = .{ .skills = &.{.{ .name = "lint", .on = true }} };
+
+fn open_more(screen: *Screen) !void {
+    try screen.t.click_tag(screen.ctx, "status_more");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+}
+
+test "status More: the ellipsis opens Skills for the session and the skill edits the draft" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try open_more(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(screen.ctx.find_tag("skills_body") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"lint\"") != null);
+    try screen.t.click_tag(screen.ctx, "skill_selected");
+    try screen.settle();
+    try testing.expectEqualStrings("/skill:lint ", screen.app.composer.text());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
+test "status More: Escape closes only More during a turn" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    screen.app.timeline.turn_status = .running;
+    try screen.settle();
+    try open_more(&screen);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expectEqual(Intent.interrupt, screen.app.take_intent());
+}
+
+test "status More: the outside press dismisses without sending the draft" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try screen.t.write_text("keep this");
+    try screen.settle();
+    try open_more(&screen);
+    const send = try Testing.center_of(screen.ctx, "send");
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = send } });
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = send } });
+    try screen.settle();
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+    try testing.expectEqualStrings("keep this", screen.app.composer.text());
+    try screen.t.click_tag(screen.ctx, "send");
+    try screen.settle();
+    try testing.expectEqual(Intent.submit, screen.app.take_intent());
+}
+
+test "status More: bare Tab cycles through panes without stopping on the ellipsis" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try testing.expect(screen.ctx.find_tag("status_more") != null);
+    for ([_]app_file.Pane{ .sidebar, .timeline, .composer }) |pane| {
+        try screen.t.press_key(.tab, .{});
+        try screen.settle();
+        try testing.expectEqual(pane, screen.app.focus);
+        try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    }
+}
+
+test "status More: widget traversal opens Skills without changing the draft" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try screen.t.write_text("keep this draft");
+    try screen.settle();
+    try screen.t.press_key(.tab, .{});
+    try screen.settle();
+    const opener = screen.ctx.find_tag("status_more") orelse return error.MissingMore;
+    const stops = screen.ctx.tabs.stops.items.len;
+    for (0..stops) |_| {
+        try screen.t.press_key(.tab, .{ .shift = true });
+        try screen.settle();
+        if (screen.ctx.focus == opener) break;
+    } else return error.MoreNotReachable;
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("skill_selected") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"lint\"") != null);
+    try testing.expectEqualStrings("keep this draft", screen.app.composer.text());
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
+test "status More: empty Skills gives a reason and accepts neither click nor Enter" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &.{});
+    defer screen.deinit();
+    try testing.expect(screen.ctx.find_tag("status_skills") == null);
+    try open_more(&screen);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try testing.expect(screen.ctx.find_tag("skills_body") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+}
+
+test "status More: the menu follows its opener and leaves status and prompt regions in place" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    screen.app.status.context_tokens = 10;
+    screen.app.status.context_window = 100;
+    screen.app.status.input = 30;
+    screen.app.status.output = 20;
+    screen.app.status.cost = 1;
+    screen.app.status.weekly_percent = 42;
+    try screen.settle();
+    try open_more(&screen);
+    const wide = try Testing.center_of(screen.ctx, "status_more");
+    screen.t.frame_metrics = .pixels(.{ .width = 520, .height = 420 }, 1);
+    try screen.settle();
+    const opener = screen.ctx.box_of(screen.ctx.find_tag("status_more").?).?;
+    const menu = screen.ctx.box_of(screen.ctx.find_tag("status_more_menu").?).?;
+    try testing.expect(!opener.contains(wide));
+    try testing.expectApproxEqAbs(opener.x, menu.x, 0.01);
+    try testing.expectApproxEqAbs(opener.y, menu.y + menu.height, 0.01);
+    const tags = [_][]const u8{ "timeline", "status", "status_more", "status_skills", "prompt" };
+    var centers: [tags.len]ymui.metrics.Point = undefined;
+    for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
+    for ([_][]const u8{ "10/100", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), field) != null);
+    }
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    for (tags, centers) |tag, center| {
+        try testing.expectEqual(center, try Testing.center_of(screen.ctx, tag));
+    }
+}
+
+test "status More: changing sessions drops the menu and requests the new skill list" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    try open_more(&screen);
+    try screen.app.set_current("s_beta");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expect(screen.ctx.find_tag("status_skills") == null);
+    try testing.expectEqual(Intent.palette_load, screen.app.take_intent());
+}
+
+/// Inspect the same command stream the painter receives, not a drawing of the menu in isolation.
+fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: bool) !void {
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    const ctx = screen.ctx;
+    const hit = ctx.box_of(ctx.find_tag("status_more").?).?;
+    const prompt = ctx.box_of(ctx.find_tag("prompt_card").?).?;
+    const face_tag = if (plain) "more_plain" else "more_tab";
+    const face = ctx.box_of(ctx.find_tag(face_tag).?).?;
+    const width: f32 = if (plain) 24 else 32;
+    try testing.expectApproxEqAbs(width * scale, hit.width, 0.01);
+    try testing.expectApproxEqAbs(hit.center().x, face.center().x, 0.01);
+    try testing.expectApproxEqAbs(prompt.y, hit.y + hit.height, 0.01);
+    if (plain) {
+        try testing.expect(hit.center().x > prompt.center().x + scale);
+        try testing.expectApproxEqAbs(24 * scale, face.height, 0.01);
+    } else {
+        try testing.expectApproxEqAbs(prompt.center().x, hit.center().x, 0.01);
+        try testing.expectApproxEqAbs(hit.center().y - 8 * scale, face.y, 0.01);
+        try testing.expectApproxEqAbs(prompt.y, face.y + face.height, 0.01);
+    }
+    var hills: usize = 0;
+    var dots: usize = 0;
+    var squares: usize = 0;
+    var hints: usize = 0;
+    for (frame.commands) |*cmd| switch (cmd.kind) {
+        .custom => |custom| if (custom == .composer_hill) {
+            try testing.expectEqual(face, cmd.box);
+            try testing.expectEqual(hot, custom.composer_hill.hot);
+            try testing.expectEqual(scale, custom.composer_hill.scale);
+            hills += 1;
+        },
+        .rectangle => if (std.meta.eql(face, cmd.box)) {
+            squares += 1;
+        },
+        .text => |label| {
+            const data = frame.user_data(cmd) orelse continue;
+            if (data.icon == .more and hit.contains(cmd.box.center())) {
+                const drop: f32 = if (plain) 0 else 3 * scale;
+                try testing.expectApproxEqAbs(14 * scale, cmd.box.width, 0.01);
+                try testing.expectApproxEqAbs(14 * scale, cmd.box.height, 0.01);
+                try testing.expectApproxEqAbs(hit.center().x, cmd.box.center().x, 0.01);
+                try testing.expectApproxEqAbs(hit.center().y + drop, cmd.box.center().y, 0.01);
+                try testing.expectEqual(if (hot) .text else .muted, data.color);
+                dots += 1;
+            } else if (std.mem.eql(u8, frame.bytes(label.text), "Skills, plugins")) {
+                try testing.expect(cmd.box.y + cmd.box.height < hit.y);
+                hints += 1;
+            }
+        },
+        else => {},
+    };
+    try testing.expectEqual(@intFromBool(!plain), hills);
+    try testing.expectEqual(1, dots);
+    try testing.expectEqual(@intFromBool(plain and hot), squares);
+    try testing.expectEqual(@intFromBool(tooltip), hints);
+}
+
+fn more_pixels(scale: f32) !void {
+    var screen: Screen = .{};
+    const size: ymui.metrics.Size = .{ .width = 900 * scale, .height = 500 * scale };
+    try more_screen(&screen, .pixels(size, scale), &MORE_COMMANDS);
+    defer screen.deinit();
+    try more_record(&screen, scale, false, false, false);
+    try screen.t.move_to(screen.ctx, "status_more");
+    try screen.settle();
+    screen.t.clock_ms += 501;
+    try more_record(&screen, scale, true, true, false);
+    try open_more(&screen);
+    try screen.t.move_to(screen.ctx, "prompt_card");
+    try screen.settle();
+    try more_record(&screen, scale, true, false, false);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    // The test font advance is fixed, even when icon and spacing metrics double.
+    screen.t.frame_metrics.size.width = 560;
+    screen.app.status.no_key = true;
+    screen.app.status.context_tokens = 123456;
+    screen.app.status.context_window = 200000;
+    screen.app.status.input = 123456;
+    screen.app.status.output = 123456;
+    screen.app.status.cost = 1234567.89;
+    try screen.settle();
+    try screen.t.move_to(screen.ctx, "status_more");
+    try screen.settle();
+    screen.t.clock_ms += 501;
+    try more_record(&screen, scale, true, true, true);
+}
+
+test "status More: idle, hot, open and crowded pixel records at s1" {
+    try more_pixels(1);
+}
+
+test "status More: idle, hot, open and crowded pixel records at s2" {
+    try more_pixels(2);
+}
+
 test "app skills menu: Skills (N) opens it; Available opens the others; Enter puts /skill:NAME" {
     var screen: Screen = .{};
     try screen.init(cells);

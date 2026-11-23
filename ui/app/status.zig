@@ -213,7 +213,10 @@ pub fn value_json(setting: *const Setting, index: u8) wire.Value {
 /// The window's "Skills (N)" button: N skills are in the context; `open`: its menu shows.
 pub const SkillsButton = struct { loaded: u32, open: bool };
 
+pub const StatusMore = @import("status_more.zig");
+
 pub const Status = struct {
+    more: StatusMore = .{},
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
@@ -327,13 +330,17 @@ pub const Status = struct {
     }
 
     /// The row, one line high. `running`: a turn of the open session runs. `skills`: the
-    /// "Skills (N)" button at the right end; true on its click.
+    /// "Skills (N)" button at the right end. Both entries use the same session catalog.
     pub fn draw(
-        status: *const Status,
+        status: *Status,
         ctx: *Context,
         running: bool,
         skills: ?SkillsButton,
-    ) Error!bool {
+        width: f32,
+        more_skills: ?StatusMore.Skills,
+    ) Error!StatusMore.Action {
+        var leading: f32 = 0;
+        const gap: f32 = @floatFromInt(ctx.metrics.space(.sm));
         const line = ctx.metrics.line;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
@@ -351,6 +358,7 @@ pub const Status = struct {
                 .wrap = .none,
             };
             _ = try ymui.label(ctx, @src(), glyph, spinner);
+            if (more_skills != null) leading += ctx.text_size(.ui, glyph).width + gap;
         }
         if (status.no_key) {
             const options: ymui.element.LabelOptions = .{
@@ -359,6 +367,7 @@ pub const Status = struct {
                 .wrap = .none,
             };
             _ = try ymui.label(ctx, @src(), "no key", options);
+            if (more_skills != null) leading += ctx.text_size(.ui, "no key").width + gap;
         }
         const small: ymui.element.LabelOptions = .{
             .role = .small,
@@ -369,6 +378,7 @@ pub const Status = struct {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             const tokens = format_tokens(&buffer, status.context_tokens, status.context_window);
             _ = try ymui.label(ctx, @src(), tokens, small);
+            if (more_skills != null) leading += ctx.text_size(.small, tokens).width + gap;
         }
         const counts = [_]i64{ status.input, status.output };
         for (counts, [_][]const u8{ "↑", "↓" }, 0..) |count, arrow, index| {
@@ -380,15 +390,22 @@ pub const Status = struct {
             var part = small;
             part.key = .{ .number = @intCast(index) };
             _ = try ymui.label(ctx, @src(), w.buffered(), part);
+            if (more_skills != null) leading += ctx.text_size(.small, w.buffered()).width + gap;
         }
         if (status.cost) |amount| {
             var buffer: [PART_BYTES_MAX]u8 = undefined;
             const cost = std.mem.print(&buffer, "${d:.2}", .{amount}) catch "$?";
             _ = try ymui.label(ctx, @src(), cost, small);
+            if (more_skills != null) leading += ctx.text_size(.small, cost).width + gap;
         }
-        _ = try ymui.label(ctx, @src(), "…", small);
+        var action: StatusMore.Action = .none;
+        if (more_skills) |availability| {
+            action = try status.more.draw(ctx, availability, width, leading);
+        } else {
+            status.more = .{};
+            _ = try ymui.label(ctx, @src(), "…", small);
+        }
         try ymui.spacer(ctx, @src(), .none);
-        var clicked = false;
         if (skills) |button| {
             var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
             const skills_text = std.mem.print(
@@ -396,18 +413,18 @@ pub const Status = struct {
                 "Skills ({d})",
                 .{button.loaded},
             ) catch "Skills";
-            clicked = try ymui.button(ctx, @src(), skills_text, .{
+            if (try ymui.button(ctx, @src(), skills_text, .{
                 .tag = "status_skills",
                 .style = .subtle,
                 .on = button.open,
-            });
+            })) action = .skills;
         }
         if (status.weekly_percent) |percent| {
-            const width = ctx.metrics.line * 3;
+            const meter_width = ctx.metrics.line * 3;
             const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
             _ = try ymui.label(ctx, @src(), "wk", small);
             _ = try ymui.row_begin(ctx, @src(), .{
-                .width = .{ .fixed = width },
+                .width = .{ .fixed = meter_width },
                 .height = .{ .fixed = height },
                 .fill = .border,
                 .radius = .round,
@@ -425,7 +442,7 @@ pub const Status = struct {
             _ = try ymui.label(ctx, @src(), percent_text, small);
         }
         ymui.row_end(ctx);
-        return clicked;
+        return action;
     }
 };
 
