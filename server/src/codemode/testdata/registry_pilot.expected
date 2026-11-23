@@ -1,0 +1,33 @@
+1 a:1 text=x col=3
+b text=y col=nil | json.array | {"items":[{"col":3,"line":1,"path":"a","text":"x"},{"path":"b","text":"y"}],"shown":2,"text":"a:1 text=x col=3\nb text=y col=nil","total":9,"truncated":false}
+2 a:2 n=1.5 t=[1,2] o={"k":"v"} | json.array | {"items":[{"line":2,"n":1.5,"o":{"k":"v"},"path":"a","t":[1,2]}],"shown":1,"text":"a:2 n=1.5 t=[1,2] o={\"k\":\"v\"}","total":1,"truncated":false}
+3 ok=true passed=3 | json.array | {"items":[{"ok":true,"passed":3}],"shown":1,"text":"ok=true passed=3","total":1,"truncated":false}
+4  | json.array | {"items":[],"shown":0,"text":"","truncated":true}
+5 a=1
+a=2
+[1 more: max=2] | json.array | {"items":[{"a":1},{"a":2}],"shown":2,"text":"a=1\na=2\n[1 more: max=2]","total":3,"truncated":true}
+6 p:3 a=null b=false | json.array | {"items":[{"a":null,"b":false,"line":3,"path":"p"}],"path":"r","shown":1,"text":"p:3 a=null b=false","truncated":true}
+7 4 a=9.007199254741e+15 | json.array | {"items":[{"a":9007199254740992.0,"line":4}],"shown":1,"text":"4 a=9.007199254741e+15","total":1,"truncated":false}
+8 q a=s | json.array | {"items":[{"a":"s","path":"q"}],"shown":1,"text":"q a=s","truncated":true}
+9  | json.array | {"items":[],"shown":0,"text":"","total":0,"truncated":false}
+10 error: pick(r, {"path","line"}, max?): r is a structured result, a list of item tables or one record
+11 error: pick(r, {"path","line"}, max?): r is a structured result, a list of item tables or one record; give the fields to keep
+12 error: pick(r, {"path","line"}, max?): r is a structured result, a list of item tables or one record; give the fields to keep
+13 error: pick: max is an integer from 1
+14 error: pick: max is an integer from 1
+15 error: pick: unknown field zz, yy; fields: a, after, before, col, def, depth, kind, label, last, line, parent, path, signature, source, symbol, symbol_kind, text
+16 error: pick(r, {"path","line"}, max?): r is a structured result, a list of item tables or one record; item 1 is a number
+17 string null
+18 string {"a":[1,2,null],"b":1,"c":[],"d":{}}
+19 error: [string "codemode"]:29: json.encode: function is not a JSON value
+20 string "s"
+21 json.object | nil | {"a":[1,2.5,null],"b":true}
+22 error: [string "codemode"]:32: json.decode: [ymir: output cut here; this text is incomplete: 4 of 9 bytes]
+23 error: [string "codemode"]:33: json.decode: db{} cut this cell at 4000 bytes, so it is no whole JSON. Select the part you need in SQL: json_extract(data,'$.path'), json_each(data,'$.list') or substr(x, from, n)
+24 json.array | nil | [1]
+25 error: JSON decode failed
+26 error: [string "codemode"]:36: json.decode: the text has tools.read's line numbers ("     1\t..."): read_all(path) gives the bytes, read_json(path) and jsonl(path) the values
+27 error: JSON decode failed
+28 error: bad argument #1 to '?' (string expected, got nil)
+29 error: bad argument #1 to '?' (string expected, got number)
+30 error: bad argument #1 to '?' (string expected, got table)

@@ -1,8 +1,9 @@
 //! The recorded codemode golden: 60 scripts with the text and the calls the codemode
-//! evaluator must give on one fake catalog. A case that calls a helper this server does not
-//! have yet counts as not run, not as a failure. The diffs and the counts go to the metric file
-//! (metric.zig). A case whose recording depends on the old evaluator's internals keeps its
-//! number and has the expected value of this server, with the reason in its `reason` field.
+//! evaluator must give on one fake catalog. Every case runs, and any other text or calls is a
+//! failure: a helper that is missing fails its case, nothing is skipped. The diffs and the
+//! counts go to the metric file (metric.zig). A case whose recording depends on the old
+//! evaluator's internals keeps its number and has the expected value of this server, with the
+//! reason in its `reason` field: an intended difference is that exact text, not a kind of error.
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -11,12 +12,32 @@ const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 
 const GOLDEN = @embedFile("testdata/vm_golden.jsonl");
+
+/// The recordings ran without the expect piece: a failure a script does not read does not
+/// stop them. The runs here take the same pieces.
+const RECORDED_OUTCOME: outcome_pieces.Pieces = blk: {
+    var pieces = outcome_pieces.DEFAULT;
+    pieces.remove(.expect);
+    break :blk pieces;
+};
+
+/// The options of a run on a fake and its desk, with the recorded outcome pieces.
+fn golden_options(stop: *std.atomic.Value(bool), desk: *Desk) codemode.Options {
+    return .{
+        .stop = stop,
+        .coordination = desk.coordination(),
+        .checks = if (desk.fake.process) PROCESS_CHECKS else CHECKS,
+        .log_dir = LOG_DIR,
+        .outcome = RECORDED_OUTCOME,
+    };
+}
 
 const Row = struct {
     code: []const u8,
@@ -27,8 +48,6 @@ const Row = struct {
     reason: []const u8 = "",
     /// The exact bytes of the files of this case, by path, over the ones of FILES.
     files: ?std.json.Value = null,
-    /// The later step that builds what this case needs ("": this one); such a case is not run.
-    later: []const u8 = "",
 };
 
 /// The tools of the golden catalog when a case gives none: the public tools of this server.
@@ -64,6 +83,7 @@ const Fake = struct {
     arena: Allocator,
     tools: []const Tool,
     files: ?std.json.Value = null,
+    process: bool = false,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
 
@@ -81,7 +101,10 @@ const Fake = struct {
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const number = fake.results.items.len + 1;
-        const result = try answer(fake.arena, name, args_json, number, structured, fake.files);
+        const result = if (fake.process and std.mem.eql(u8, name, "bash"))
+            try process_answer(fake.arena, args_json)
+        else
+            try answer(fake.arena, name, args_json, number, structured, fake.files);
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         try fake.results.append(fake.arena, result);
         return id;
@@ -112,6 +135,21 @@ const Desk = struct {
 };
 
 const DB_ROWS = "{\"columns\":[\"n\",\"role\",\"tool\",\"text\",\"at\"],\"rows\":[{\"n\":1,\"role\":\"user\",\"tool\":\"\",\"text\":\"hi\\nthere\",\"at\":null},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"count\":2,\"more\":false,\"text\":\"n role\\n1 user\"}";
+
+fn no_hits(comptime query: []const u8) Result {
+    return .{
+        .text = "No hit for \"" ++ query ++ "\".\n",
+        .details_json = "{\"items\":[],\"fts\":true,\"text\":\"No hit for \\\"" ++ query ++
+            "\\\".\\n\"}",
+    };
+}
+
+fn missing_lesson(comptime id: []const u8) Result {
+    return .{
+        .text = "lessons: no lesson " ++ id ++ " in this tree (lessons{} lists them)",
+        .failed = true,
+    };
+}
 
 fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
     return switch (helper) {
@@ -152,9 +190,28 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .decisions => .{ .text = "No earlier answers match." },
         .consult => .{ .text = "Use the bell." },
         .ask_user => .{ .text = "ask_user: the user's question card is not built in this server yet; ask in your final answer.", .failed = true },
-        .search => .{ .text = "2 hits", .details_json = "{\"items\":[1,2],\"text\":\"search hits\"}" },
-        .lessons => .{ .text = "lesson 7 [t] x", .details_json = "{\"items\":[1,2],\"text\":\"lesson 7 [t] x\"}" },
-        .lesson => .{ .text = "lesson 3 saved: docs/lessons/t/x.md", .details_json = "{\"id\":3,\"text\":\"lesson 3 saved: docs/lessons/t/x.md\"}" },
+        .search => if (has(args, "\"query\":\"q\"")) no_hits("q") else no_hits("x"),
+        .lessons => if (has(args, "\"id\":7"))
+            missing_lesson("7")
+        else if (has(args, "\"id\":2"))
+            missing_lesson("2")
+        else if (has(args, "\"about\":\"about\""))
+            .{ .text = "no lesson about about" }
+        else if (has(args, "\"about\":\"w\""))
+            .{ .text = "no lesson about w" }
+        else
+            .{
+                .text = "lesson 7 [t] x",
+                .details_json = "{\"items\":[1,2],\"text\":\"lesson 7 [t] x\"}",
+            },
+        .lesson => if (std.mem.eql(u8, args, "{}")) .{
+            .text = "lesson: topic, title, symptom, cause, fix and cites are the fields " ++
+                "(id=N updates one)",
+            .failed = true,
+        } else .{
+            .text = "lesson 3 saved: docs/lessons/t/x.md",
+            .details_json = "{\"id\":3,\"text\":\"lesson 3 saved: docs/lessons/t/x.md\"}",
+        },
         .transcript => .{ .text = "#1 user: hi there\n#2 assistant [read,bash]: ok", .details_json = "{\"items\":[{\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"},{\"n\":2,\"role\":\"assistant\",\"tool\":\"read,bash\",\"text\":\"ok\",\"at\":5}],\"more\":false}" },
         else => .{ .text = "not a coordination helper", .failed = true },
     };
@@ -171,6 +228,87 @@ const CHECKS: checks_config.Config = .{
     },
     .gate = &.{ "./build.sh", "tests", "sh tools/names_check.sh" },
 };
+
+/// The test command takes no filters. The headless runner selects a script.
+const PROCESS_CHECKS: checks_config.Config = .{
+    .runners = &.{
+        .{ .id = "tests", .run = &.{ "./test.sh", "pkg" }, .format = "zig", .timeout_s = 60 },
+        .{ .id = "headless", .run = &.{ "./headless.sh", "{args}" }, .timeout_s = 60 },
+    },
+    .gate = CHECKS.gate,
+};
+
+const RUNNER_LOG =
+    \\error: 'pkg.test.t1' failed:
+    \\    FAIL t1
+    \\error: 'pkg.test.t2' failed:
+    \\    mismatch
+    \\    a.zig:7:1: 0x1000 in test.t2 (test)
+    \\3 passed; 0 skipped; 2 failed.
+;
+
+/// The whole-job spill name from the recording, independent of the runner's own log.
+const PROCESS_SPILL =
+    \\@@ymir-gate 1 command - build
+    \\building
+    \\
+    \\@@ymir-gate-end 1 0 3
+    \\@@ymir-gate 2 tests /tmp/t.log tests
+    \\running
+    \\
+    \\@@ymir-gate-end 2 1 4
+    \\@@ymir-gate 3 command - names
+    \\checking
+;
+
+/// Bash replies from process_test.odin. A completed call can report a nonzero exit.
+fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
+    if (has(args, "fail")) return .{ .text = "bash failed\nstack of 42: frame", .failed = true };
+    if (has(args, "\"background\"")) return .{
+        .text = "started g1",
+        .details_json = "{\"exit\":0,\"ms\":1,\"job\":\"g1\",\"state\":\"running\"}",
+    };
+    const ended = has(args, "\"job\":\"g1\"");
+    if (ended or has(args, "\"job\":\"g2\"")) {
+        const details = .{
+            .exit = @as(u8, if (ended) 1 else 0),
+            .ms = @as(u32, if (ended) 9000 else 2500),
+            .job = @as([]const u8, if (ended) "g1" else "g2"),
+            .state = @as([]const u8, if (ended) "ended" else "running"),
+            .spill = PROCESS_SPILL,
+        };
+        return .{
+            .text = if (ended) "g1 ended" else "g2 runs",
+            .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}),
+        };
+    }
+    if (has(args, "\"command\":\"./test.sh pkg\"")) {
+        const details = .{ .exit = @as(u8, 1), .ms = @as(u32, 40), .output = RUNNER_LOG };
+        return .{
+            .text = RUNNER_LOG,
+            .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}),
+            .failed = true,
+        };
+    }
+    if (has(args, "./headless.sh noparse")) return .{
+        .text = "no log at /tmp/t.log",
+        .failed = true,
+    };
+    if (has(args, "./headless.sh ")) return .{
+        .text = "FAIL testdata/headless/a.txt\nok   0 of 1 scripts",
+        .details_json = "{\"exit\":1,\"ms\":40,\"output\":\"FAIL testdata/headless/a.txt\\n" ++
+            "ok   0 of 1 scripts\"}",
+        .failed = true,
+    };
+    if (has(args, "make test")) return .{
+        .text = "err1\nerr2",
+        .details_json = "{\"exit\":2,\"ms\":1200,\"lines\":2,\"tail\":\"err1\\nerr2\"}",
+    };
+    return .{
+        .text = "built",
+        .details_json = "{\"exit\":0,\"ms\":40,\"lines\":1,\"tail\":\"built\"}",
+    };
+}
 
 /// A structured bash answer: an ended command with its exit, its milliseconds and its output.
 fn ran(exit: u8, ms: u32, output: []const u8) Result {
@@ -219,6 +357,28 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8, number: usize, s
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{ .text = "bash failed", .failed = true };
     if (eql(u8, name, "read") and has(args, "\"raw\":true")) return raw(arena, args, files);
     if (eql(u8, name, "read") and structured and has(args, "\"a.txt\"")) return .{ .text = "a.txt: 10 lines", .details_json = "{\"path\":\"a.txt\",\"first\":1,\"last\":10,\"total\":10,\"lines\":[\"l1\",\"l2\",\"l3\",\"l4\",\"l5\",\"l6\",\"l7\",\"l8\",\"l9\",\"l10\"]}" };
+    if (eql(u8, name, "bash") and structured) {
+        if (has(args, "merge-base")) return .{
+            .text = "main\nabc1234\nabc1234abc\n0\t0\n\n__ymir_git_section__\n" ++
+                "\n__ymir_git_section__\n\n__ymir_git_section__\n" ++
+                "\n__ymir_git_section__\n\n__ymir_git_section__\n\n__ymir_git_end__",
+        };
+        if (has(args, "--abbrev-ref")) return .{
+            .text = "main\nabc1234\n\n__ymir_git_section__\n\n__ymir_git_section__" ++
+                "\nabc1234\tinit\n\n__ymir_git_section__\n\n__ymir_git_section__\n" ++
+                "\n__ymir_git_end__",
+        };
+        if (has(args, "git -C 'd' rev-parse")) return .{
+            .text = "git status failed in ROOT/d (exit 128): not a git repository?",
+            .failed = true,
+            .details_json = "{\"exit\":121}",
+        };
+        if (has(args, "--end-of-options 'r'")) return .{
+            .text = "",
+            .failed = true,
+            .details_json = "{\"exit\":122}",
+        };
+    }
     if (eql(u8, name, "bash") and has(args, "__FOUND__")) return .{ .text = "__FOUND__ 2\n__LINE__ 7:ready now\nlog a\nlog b" };
     if (eql(u8, name, "bash") and has(args, "awk 'END") and has(args, "'run.log'")) return .{ .text = "12\nalpha\nbeta" };
     if (eql(u8, name, "bash") and has(args, "grep -n") and has(args, "run.log")) return .{ .text = "4:foo one\n9:foo two" };
@@ -285,6 +445,9 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
 
 /// The exact bytes a raw read (`raw=true`) gives, by path.
 const FILES = [_]struct { []const u8, []const u8 }{
+    .{ PROCESS_SPILL, "@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n" ++
+        "@@ymir-gate 2 tests - tests\n" ++ RUNNER_LOG ++ "\n\n@@ymir-gate-end 2 1 4\n" ++
+        "@@ymir-gate 3 command - names\nchecking" },
     .{ "a.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n" },
     .{ "l.txt", "x\r\ny\nz" },
     .{ "k.jsonl", "\"x\"\n\n" },
@@ -403,17 +566,9 @@ fn tools_of(arena: Allocator, catalog_json: []const u8) ![]const Tool {
     return out;
 }
 
-/// The texts a case gives when it calls a helper or tool this server does not have yet.
-fn not_run(text: []const u8) bool {
-    const MISSING = [_][]const u8{
-        "not available in this server yet",
-        "attempt to call a nil value (global '",
-        "bad argument #1 to 'pcall' (function expected, got nil)",
-    };
-    for (MISSING) |m| {
-        if (has(text, m)) return true;
-    }
-    return false;
+/// A case passes only with the recorded text and calls; there is no other outcome.
+fn case_passes(row: Row, text: []const u8, calls: []const u8) bool {
+    return std.mem.eql(u8, row.text, text) and std.mem.eql(u8, row.calls, calls);
 }
 
 /// The bytes of a diff line: an escaped window fits a metric line.
@@ -438,7 +593,6 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     var got_buffer: [DIFF_BYTES_MAX]u8 = undefined;
     var passed: u32 = 0;
     var failed: u32 = 0;
-    var skipped: u32 = 0;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
     var number: u32 = 0;
     while (lines.next()) |line| {
@@ -449,16 +603,31 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         const arena = arena_state.allocator();
         const row = try std.json.parseFromSliceLeaky(Row, arena, line, .{ .ignore_unknown_fields = true });
         var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, row.catalog), .files = row.files };
+        fake.process = number >= 57 and number <= 59;
         var desk: Desk = .{ .fake = &fake };
         var stop: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            row.code,
+            golden_options(&stop, &desk),
+        );
+        if (number == 43) {
+            // The wrapper checks also pin the result type. The public git helpers use bash.
+            for ([_][]const u8{
+                "o2 true string read result",
+                "g2 false string git status failed in ROOT/d (exit 128): not a git repository?",
+                "g4 true string (took bse as base)\nmain @ abc1234, base main (fork " ++
+                    "abc1234): 0 ahead, 0 behind",
+                "d1 false string unknown commit \"r\"",
+                "l5 true table table | [1,2]",
+                "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
+            }) |want| try testing.expect(has(result.text, want));
+        }
         const same_text = std.mem.eql(u8, row.text, result.text);
-        const same_calls = std.mem.eql(u8, row.calls, fake.calls.items);
-        if (same_text and same_calls) {
+        if (case_passes(row, result.text, fake.calls.items)) {
             passed += 1;
-        } else if (row.later.len > 0 or not_run(result.text)) {
-            skipped += 1;
-            try metric.line("vm_golden {d}: not run", .{number});
         } else {
             failed += 1;
             const want = if (!same_text) row.text else row.calls;
@@ -469,9 +638,53 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             try metric.line("  got:  {s}", .{escaped(&got_buffer, window(got, at))});
         }
     }
-    try metric.line("vm_golden: {d} passed, {d} failed, {d} not run, of {d}", .{ passed, failed, skipped, number });
+    try metric.line("vm_golden: {d} passed, {d} failed, of {d}", .{ passed, failed, number });
     try testing.expectEqual(@as(u32, 60), number);
     try testing.expectEqual(@as(u32, 0), failed);
+    try testing.expectEqual(number, passed);
+}
+
+test "codemode vm_golden: a missing helper fails; only an intended difference's own text passes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    // A row that needs a helper the run does not have: its nil-global error is a failure.
+    const row: Row = .{ .code = "text(no_such_helper{})", .text = "ok", .calls = "" };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .coordination = desk.coordination(),
+        .checks = CHECKS,
+        .log_dir = LOG_DIR,
+        .outcome = RECORDED_OUTCOME,
+    };
+    const missing = try codemode.run(testing.allocator, arena, fake.catalog(), row.code, options);
+    try testing.expect(has(missing.text, "no_such_helper"));
+    try testing.expect(!case_passes(row, missing.text, fake.calls.items));
+    // Case 17: `parallel` is an unknown name by decision; the recorded text is the one exemption.
+    var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
+    for (0..16) |_| _ = lines.next();
+    const parsing: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const parallel = try std.json.parseFromSliceLeaky(Row, arena, lines.next().?, parsing);
+    const b5 = "B5: this server has no parallel helper";
+    try testing.expect(std.mem.startsWith(u8, parallel.reason, b5));
+    var fake_17: Fake = .{
+        .arena = arena,
+        .tools = try tools_of(arena, parallel.catalog),
+        .files = parallel.files,
+    };
+    var desk_17: Desk = .{ .fake = &fake_17 };
+    var options_17 = options;
+    options_17.coordination = desk_17.coordination();
+    const got =
+        try codemode.run(testing.allocator, arena, fake_17.catalog(), parallel.code, options_17);
+    try testing.expect(case_passes(parallel, got.text, fake_17.calls.items));
+    try testing.expect(has(got.text, "attempt to call a nil value (global 'parallel')"));
+    // Another nil global in the same case is no exemption.
+    const other = try std.mem.replaceOwned(u8, arena, got.text, "'parallel'", "'edit_files'");
+    try testing.expect(!case_passes(parallel, other, fake_17.calls.items));
 }
 
 test "codemode vm_golden: gate names a job that did not start and the state of a job that did not end" {
@@ -482,7 +695,13 @@ test "codemode vm_golden: gate names a job that did not start and the state of a
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "text(select(2, pcall(gate, {seconds = 7}))) text(gate{job = 'g3'}.text)";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     try testing.expect(std.mem.startsWith(u8, result.text, "gate: the background job did not start: bash is busy\n"));
     try testing.expect(std.mem.find(u8, result.text, "\ngate: FAIL at build (1 of 3 steps ran)\nthe job g3: timeout\nbuild FAIL") != null);
 }
@@ -495,7 +714,13 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "tests{packages={'src'}, names={'t1'}} gate{job = 'g2'} gate{job = 'g1'}";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     const nested = result.nested;
     try testing.expectEqual(@as(usize, 3), nested.len);
     // tests{} records its packages and names, and its report.
@@ -518,7 +743,13 @@ fn run_desk(arena: Allocator, code: []const u8) ![]const u8 {
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
     return result.text;
 }
 
@@ -544,7 +775,7 @@ test "codemode vm_golden: a filed report gives its line in place of no output, e
     try testing.expectEqualStrings("pass · s", try run_desk(arena, "text(done{status = 'pass', summary = 's'}.line)"));
 }
 
-test "codemode vm_golden: a gate runner step reads its report from the log its start line names" {
+test "codemode vm_golden: a gate marker does not grant a read of the named path" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -553,10 +784,16 @@ test "codemode vm_golden: a gate runner step reads its report from the log its s
     var desk: Desk = .{ .fake = &fake };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local s = gate{job = 'g4'}.steps[1] text(s.spill) text(s.exit) text(s.tail)";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
-    try testing.expect(std.mem.startsWith(u8, result.text, "/tmp/g4.log\n1\n"));
-    try testing.expect(std.mem.find(u8, result.text, "t9") != null);
-    try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") != null);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        code,
+        golden_options(&stop, &desk),
+    );
+    try testing.expect(has(result.text, "FAIL 1 of 1 tests\nt1: FAIL t1"));
+    try testing.expect(!has(result.text, "t9"));
+    try testing.expect(std.mem.find(u8, fake.calls.items, "/tmp/g4.log") == null);
     // The log stays in the spill folder: gate removes nothing.
     try testing.expect(std.mem.find(u8, fake.calls.items, "rm ") == null);
 }
@@ -568,9 +805,16 @@ test "codemode vm_golden: the gate script makes each runner step's log in the lo
     var stop: std.atomic.Value(bool) = .init(false);
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
-    _ = try codemode.run(testing.allocator, arena, fake.catalog(), "text(gate{wait = 0}.text)", .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    _ = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(gate{wait = 0}.text)",
+        golden_options(&stop, &desk),
+    );
     const prelude = "\"command\":\"mkdir -p -m 700 '/s/spill' && log2=$(mktemp '/s/spill/gate-XXXXXX') || { echo 'test_run: no private folder for the log'; exit 1; }\\necho '@@ymir-gate 1 command - build'";
     try testing.expect(std.mem.find(u8, fake.calls.items, prelude) != null);
+    try testing.expect(has(fake.calls.items, "echo '@@ymir-gate 2 tests - tests'"));
     // A runner whose exit file is missing ends its step with 127.
     try testing.expect(std.mem.find(u8, fake.calls.items, "rc=$(cat \\\"$log2.rc\\\" 2>/dev/null || echo 127)") != null);
 }
@@ -589,7 +833,13 @@ test "codemode vm_golden: with no private folder for the log the whole gate fail
     // The folder did not open when the job ran: the job ran no step, and gate fails the same way.
     var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
     var desk: Desk = .{ .fake = &fake };
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), "text(select(2, pcall(gate, {job = 'g5'})))", .{ .stop = &stop, .coordination = desk.coordination(), .checks = CHECKS, .log_dir = LOG_DIR });
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(select(2, pcall(gate, {job = 'g5'})))",
+        golden_options(&stop, &desk),
+    );
     try testing.expect(std.mem.find(u8, result.text, "test_run: no private folder for the log") != null);
     try testing.expect(std.mem.find(u8, result.text, "steps ran") == null);
 }

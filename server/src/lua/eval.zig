@@ -175,6 +175,8 @@ pub const Eval = struct {
     /// Called before each top-level statement of the main chunk runs (codemode's record of
     /// the statements as they ran).
     on_stmt: ?*const fn (ev: *Eval) Error!void = null,
+    /// Set by `on_stmt`: the statement does not run; the chunk goes on at the next one.
+    skip_stmt: bool = false,
     /// A kept run (codemode's resume): when the main chunk fails, `kept_slots` gets the values
     /// of its frame's slots (a captured local's slot names its cell).
     keep: bool = false,
@@ -194,6 +196,10 @@ pub const Eval = struct {
     notes: bool = false,
     /// The note of the last type error outside pcall.
     note: origin.Note = .{},
+    /// A table whose reads the embedder watches (codemode: the result of a failed helper):
+    /// an index of it calls `on_watch` with the key. none: no watch.
+    watch: TableId = .none,
+    on_watch: ?*const fn (ev: *Eval, key: Value) void = null,
     cs: CallStack = .{},
     ret: []const Value = &.{},
     /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
@@ -516,6 +522,7 @@ fn make_closure(ev: *Eval, pid: ast.ProtoId) Error!Value {
 pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
     switch (t.kind) {
         .table => {
+            if (t.u.t == ev.watch) watched(ev, k);
             const v = value.raw_get(&ev.o, t.u.t, k);
             if (v.kind != .nil) return v;
             if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(ev, t, k, site);
@@ -532,10 +539,17 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
     return index_error(ev, t, site);
 }
 
+/// A read of the watched table: the embedder sees the key.
+fn watched(ev: *Eval, k: Value) void {
+    @branchHint(.cold);
+    if (ev.on_watch) |on_watch| on_watch(ev, k);
+}
+
 /// index_value for a constant string key, hashed once (eval_ast.Code).
 fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
     switch (t.kind) {
         .table => {
+            if (t.u.t == ev.watch) watched(ev, value.str_value(key.s));
             const v = value.raw_get_key(&ev.o, t.u.t, key);
             if (v.kind != .nil) return v;
             if (ev.o.tables.items(.mt)[@backingInt(t.u.t)] != .none) return meta.index_meta(ev, t, value.str_value(key.s), site);
@@ -1080,6 +1094,16 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
     return close.tbc_end(ev, r orelse &.{}, false);
 }
 
+/// The first instruction of the top-level statement after statement `index`, whose
+/// instructions go on at `from`: the chunk's end after the last one.
+fn next_top(f: ir.Fn, from: u32, index: u32) u32 {
+    if (index + 1 < f.top_pcs.len) return f.top_pcs[index + 1];
+    // A streamed batch: the next statement is the next `top`, else the batch's end.
+    var at = from;
+    while (at < f.tags.len and f.tags[at] != .top) at += 1;
+    return at;
+}
+
 /// The lowered main chunk from its statement `start`: its returned values.
 fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
     if (start >= f.top_pcs.len) return null;
@@ -1290,6 +1314,10 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
                 ev.stmt_index = a;
                 ev.stmt_line = @intCast(@max(lines[src], 0));
                 if (ev.on_stmt) |on_stmt| try on_stmt(ev);
+                if (ev.skip_stmt) {
+                    ev.skip_stmt = false;
+                    pc = next_top(f, pc, a);
+                }
             },
             .close_vars => {
                 var n: usize = 0;

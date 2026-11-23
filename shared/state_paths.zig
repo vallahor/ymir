@@ -150,6 +150,26 @@ pub fn folders_from_env(os: Os, env: *const std.process.Environ.Map) Error!Folde
     return .{ .home = home, .local_app_data = local };
 }
 
+/// The account root for hard locks. A private session HOME must not move this root.
+pub fn account_home(gpa: std.mem.Allocator) Error![]u8 {
+    if (Os.native == .windows) return windows_folders.profile(gpa);
+    const uid = std.c.getuid();
+    const record_bytes_max = 1024 * 1024;
+    var size: usize = 4096;
+    while (size <= record_bytes_max) : (size *= 2) {
+        const buffer = try gpa.alloc(u8, size);
+        defer gpa.free(buffer);
+        var record: std.c.passwd = undefined;
+        var result: ?*std.c.passwd = null;
+        const status = std.c.getpwuid_r(uid, &record, buffer.ptr, buffer.len, &result);
+        if (status == @backingInt(std.c.E.RANGE)) continue;
+        if (status != 0 or result == null) return error.NoHome;
+        const dir = std.mem.span(record.dir orelse return error.NoHome);
+        return normalize(gpa, Os.native, dir);
+    }
+    return error.NoHome;
+}
+
 /// The user's folders of this process: the environment first (tests set it), then on Windows
 /// the known folders of the shell (FOLDERID_Profile, FOLDERID_LocalAppData). Free with
 /// `free_folders`.

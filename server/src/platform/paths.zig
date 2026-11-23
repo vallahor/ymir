@@ -21,6 +21,7 @@ pub const absolute = shared.absolute;
 pub const join = shared.join;
 pub const Folders = shared.Folders;
 pub const folders_from_env = shared.folders_from_env;
+pub const account_home = shared.account_home;
 pub const native_folders = shared.native_folders;
 pub const free_folders = shared.free_folders;
 pub const state_override = shared.state_override;
@@ -172,6 +173,24 @@ pub fn project_root(gpa: std.mem.Allocator, os: Os, working_folder: []const u8, 
         folder = parent(os, folder) orelse return gpa.dupe(u8, working_folder);
     }
     return error.TooManyComponents;
+}
+
+/// The path a file tool opens, before any symlink resolution. Relative names start at `root`.
+/// Only `~` expands. Bash variable and substitution spellings are literal folder names.
+pub fn tool_path(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    home: []const u8,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const trimmed = std.mem.trim(u8, path, " \t\r\n\x0b\x0c");
+    if (home.len != 0 and trimmed.len != 0 and trimmed[0] == '~') {
+        if (trimmed.len == 1 or trimmed[1] == '/') {
+            const expanded = try std.mem.concat(arena, u8, &.{ home, trimmed[1..] });
+            return std.fs.path.resolveAlloc(arena, &.{expanded});
+        }
+    }
+    return std.fs.path.resolveAlloc(arena, &.{ root, trimmed });
 }
 
 /// The final path of an existing file or folder, links resolved: policy rules and sandbox
@@ -419,6 +438,16 @@ test "paths: real path and display form" {
         defer testing.allocator.free(shown);
         try testing.expectEqualStrings(case[0], shown);
     }
+}
+
+test "account home: missing HOME does not change the default POSIX startup rule" {
+    if (Os.native == .windows) return error.SkipZigTest;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectError(error.NoHome, native_folders(testing.allocator, &env));
+    const account = try account_home(testing.allocator);
+    defer testing.allocator.free(account);
+    try testing.expect(is_absolute(.native, account));
 }
 
 test "paths: folders and state layout" {

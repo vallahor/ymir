@@ -246,7 +246,8 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         .{ .source = "return type(_G['TOOL_CATALOG'])", .text = "table" },
         // A tool the script may not call: its signature says why.
         .{ .source = "return signature('tools.plan')", .text = "plan: plan is a direct call only" },
-        // Not caught: the text has no position and no excerpt.
+        // Case 56: read is listed here. A miss still has no position or excerpt.
+        .{ .source = "return signature('read')", .text = "tools.read{...}" },
         .{ .source = "signature('nope')", .text = "[script error]\nunknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
     };
     for (cases) |c| {
@@ -359,6 +360,26 @@ test "codemode: the script library's fs.zip is not there" {
     try testing.expectEqualStrings("true", r.result.text);
 }
 
+test "codemode: discovery follows the helper binding in the tools table" {
+    var r: Run = .init();
+    defer r.deinit();
+    // No check tool: tools.check is the helper. A catalog wait does not hide tools.wait.
+    const catalog = Fake.TOOLS ++ [_]Tool{
+        .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
+    };
+    r.fake.tools = &catalog;
+    try r.go("return tostring(tools.check == check and tools.wait == wait)", r.opts());
+    try testing.expectEqualStrings("true", r.result.text);
+    try r.go("return signature('tools.check')", r.opts());
+    try testing.expectEqualStrings(
+        "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items",
+        r.result.text,
+    );
+    try r.go("return contract('tools.check').name..' '..contract('tools.wait').name", r.opts());
+    try testing.expectEqualStrings("check wait", r.result.text);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     var r: Run = .init();
     defer r.deinit();
@@ -433,7 +454,23 @@ test "codemode: an unread structured failure stops the next call with an effect;
     , r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
-    try testing.expect(std.mem.startsWith(u8, r.result.text, "[tool error: bash]\nline 1: bash failed (expected ok); tools.write not run"));
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
+        "line 1: bash failed (expected ok); print(pcall(tools.write, {path=\"b\"})) not run"));
+}
+
+test "codemode: after an outcome stop only the statements that hold always=true run" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\tools.write{path="skipped"}
+        \\tools.write{path="restored", always=true}
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[1], "restored") != null);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
+        "line 1: bash failed (expected ok); tools.write{path=\"skipped\"} not run"));
 }
 
 test "codemode: a read outcome field handles the failure; expect fail and any" {
@@ -492,6 +529,34 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     try r.go("print(tools.bash{command='ls', expect='any'}) tools.read{path='a'}", options);
     try testing.expectEqualStrings("refused by rule \"deny exec *\"", r.result.text);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode: a refused nested test runner never reaches its handler" {
+    const Probe = struct {
+        fn refuse(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            name: []const u8,
+            _: []const u8,
+        ) std.mem.Allocator.Error![]const u8 {
+            return if (std.mem.eql(u8, name, "test_run")) "Blocked by the test probe." else "";
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "test_run",
+        .description = "",
+        .schema_json = "{}",
+        .effect = .process,
+    }};
+    var context: u8 = 0;
+    var options = r.opts();
+    options.gate = .{ .context = &context, .check = Probe.refuse };
+    try r.go("return tools.test_run{}", options);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, "Blocked by the test probe.") != null);
+    try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
 test "codemode: a stop ends the run; a nested refusal and bad arguments raise" {
@@ -1134,6 +1199,24 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
         \\calls[1]{n,status,tool,arg:raw}:
         \\  1,ok,write,b.txt
     , result.text);
+}
+
+test "codemode streamed run: an unread failure stops before a later statement with effects" {
+    var r: Run = .init();
+    defer r.deinit();
+    const first = "local b = tools.bash({command='t', fail=true}, {structured=true})\n" ++
+        "print('one')\n";
+    const text = first ++ "tools.write{path='b.txt', content='x'}\n";
+    var pieces: Pieces = .{ .text = text, .ends = &.{ first.len, text.len }, .fake = &r.fake };
+    var s: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    const catalog = r.fake.catalog();
+    try codemode.stream_run(testing.allocator, arena, catalog, pieces.source(), r.opts(), null, &s);
+    const result = try codemode.stream_report(&s, r.arena.allocator(), text);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(result.failed);
+    try testing.expect(std.mem.startsWith(u8, result.text, "one\n\n[script error]\n" ++
+        "line 1: bash failed (expected ok); tools.write{path='b.txt', content='x'} not run"));
 }
 
 test "codemode: same_args leaves out expect, always and nulls, and compares numbers by value" {
@@ -1922,6 +2005,51 @@ const SlowWaits = struct {
     }
 };
 const helpers_module = @import("helpers.zig");
+
+test "codemode case 35: the transcript page keeps its continuation flag and refuses a bad field" {
+    // The source page is 65c4b63, vm_golden.jsonl:35, result 50. The public call takes last=1.
+    const Page = struct {
+        calls: u32 = 0,
+        fn call(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            helper: helpers_module.Helper,
+            args: []const u8,
+            _: *const std.atomic.Value(bool),
+        ) std.mem.Allocator.Error!Result {
+            const page: *@This() = @ptrCast(@alignCast(context));
+            page.calls += 1;
+            if (helper != .transcript or !std.mem.eql(u8, args, "{\"last\":1}")) {
+                return .{ .text = "unexpected transcript call", .failed = true };
+            }
+            return .{
+                .text = "#1 user: hi there",
+                .details_json = "{\"items\":[{\"n\":1,\"at\":null,\"role\":\"user\"," ++
+                    "\"text\":\"hi\\nthere\"}],\"more\":true,\"text\":\"#1 user: hi there\"}",
+            };
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    var page: Page = .{};
+    var options = r.opts();
+    options.coordination = .{ .context = &page, .call = Page.call };
+    try r.go("return json.encode(transcript{last=1})", options);
+    try testing.expectEqualStrings(
+        "{\"items\":[{\"at\":null,\"n\":1,\"role\":\"user\",\"text\":\"hi\\nthere\"}]," ++
+            "\"more\":true,\"text\":\"#1 user: hi there\"}",
+        r.result.text,
+    );
+    try r.go(
+        \\local ok, err = pcall(transcript, {bogus=1})
+        \\return tostring(ok)..' '..err:match('(transcript:.*)$')
+    , options);
+    try testing.expectEqualStrings(
+        "false transcript: unknown field bogus; fields: id, role, tool, grep, from, last, limit",
+        r.result.text,
+    );
+    try testing.expectEqual(1, page.calls);
+}
 
 test "codemode wait cap: the waits of one script stop at the cap; the next script waits again" {
     var r: Run = .init();

@@ -54,7 +54,7 @@ const RULES = [_]Rule{
         .text = "gone: no such file or folder",
         .failed = true,
     },
-    .{ .name = "grep", .has = "near", .text = "2 hits", .details = "{\"items\":[{\"path\":\"a.zig\",\"line\":5,\"text\":\"x\"},{\"path\":\"a.zig\",\"line\":30,\"text\":\"y\"}]}" },
+    .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
     .{ .name = "read", .has = "\"region\":6", .text = "function alpha · a.zig:5-7 · 3 lines", .details = "{\"path\":\"a.zig\",\"items\":[{\"path\":\"a.zig\",\"name\":\"alpha\",\"kind\":\"function\",\"first\":5,\"last\":7,\"depth\":0}]}" },
     .{ .name = "read", .has = "\"region\":90", .text = "a.zig:90 is outside every definition", .failed = true },
@@ -120,6 +120,43 @@ const RULES = [_]Rule{
         .details = "{\"exit\":2,\"output\":\"no such file: gone.log\\n\"}",
         .failed = true,
     },
+    .{
+        .name = "bash",
+        .has = "'cut-preview'",
+        .text = "preview",
+        .details = "{\"exit\":0,\"truncated\":true}",
+    },
+    .{ .name = "bash", .has = "'no-access'", .text = "access denied", .failed = true },
+    .{
+        .name = "bash",
+        .has = "'stop-read'",
+        .text = "cancelled",
+        .details = "{\"exit\":122,\"state\":\"interrupted\",\"output\":\"\"}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "'read-error'",
+        .text = "cannot read object",
+        .details = "{\"exit\":128}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "merge-base",
+        .text = "main\nabc1234\nabc1234abc\n0\t0\n\n__ymir_git_section__\n" ++
+            "\n__ymir_git_section__\n\n__ymir_git_section__\n" ++
+            "\n__ymir_git_section__\n\n__ymir_git_end__",
+        .details = "{\"exit\":0}",
+    },
+    .{
+        .name = "bash",
+        .has = "--abbrev-ref",
+        .text = "main\nabc1234\n\n__ymir_git_section__\n\n__ymir_git_section__" ++
+            "\nabc1234\tinit\n\n__ymir_git_section__\n\n__ymir_git_section__\n" ++
+            "\n__ymir_git_end__",
+        .details = "{\"exit\":0}",
+    },
     .{ .name = "bash", .has = "awk", .text = "12\nalpha\nbeta", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "grep -n", .text = "4:foo one\n9:foo two", .details = "{\"exit\":0}" },
     .{ .name = "bash", .has = "ps -eo", .text = "  101     1 01:02:03  2048 /usr/bin/ymir --serve\n  202   101    00:05   512 sleep 30\n  303   101    00:01    64 ps -eo pid=,ppid=,etime=,rss=,args=", .details = "{\"exit\":0}" },
@@ -158,6 +195,7 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
 
 const Fake = struct {
     arena: Allocator,
+    git_root: ?[]const u8 = null,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
 
@@ -170,12 +208,24 @@ const Fake = struct {
     }
 
     fn start(context: *anyopaque, name: []const u8, args_json: []const u8, structured: bool, stop: *const std.atomic.Value(bool)) catalog_module.StartError!CallId {
-        _ = structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
-        try fake.results.append(fake.arena, try answer(fake.arena, name, args_json));
+        const result = if (fake.git_root) |root| blk: {
+            if (!structured or !std.mem.eql(u8, name, "bash")) return error.UnknownTool;
+            const args = std.json.parseFromSliceLeaky(
+                struct { command: []const u8 },
+                fake.arena,
+                args_json,
+                .{},
+            ) catch return error.UnknownTool;
+            break :blk private_shell(fake.arena, root, args.command) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.UnknownTool,
+            };
+        } else try answer(fake.arena, name, args_json);
+        try fake.results.append(fake.arena, result);
         return id;
     }
 
@@ -203,6 +253,10 @@ const Desk = struct {
             if (std.mem.find(u8, args_json, "closed") != null) return .{ .text = try arena.dupe(u8, "the claim store is closed"), .details_json = "" };
             return .{ .text = try arena.dupe(u8, "granted"), .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}") };
         }
+        if (helper == .search) return .{
+            .text = "sent",
+            .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
+        };
         return .{ .text = try arena.dupe(u8, "sent"), .details_json = try arena.dupe(u8, "{\"id\":3,\"state\":\"queued\"}") };
     }
 };
@@ -373,7 +427,9 @@ test "codemode helpers: around reads a window around each match" {
         .{
             .source = "return around{path='a.zig', pattern='near', before=1, after=2}",
             .text = "read {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n…\nread {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}",
-            .calls = "grep {\"limit\":20,\"path\":\"a.zig\",\"pattern\":\"near\"}\nread {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\nread {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}\n",
+            .calls = "grep {\"expand\":\"none\",\"limit\":20,\"list\":true,\"path\":\"a.zig\"," ++
+                "\"pattern\":\"near\"}\nread {\"limit\":4,\"offset\":4,\"path\":\"a.zig\"}\n" ++
+                "read {\"limit\":4,\"offset\":29,\"path\":\"a.zig\"}\n",
         },
         .{ .source = "return around{path='a.zig', pattern='none'}", .text = "No matches" },
         // a failed grep is the grep's own error, as read_lines gives a failed read
@@ -387,29 +443,53 @@ test "codemode helpers: around reads a window around each match" {
                 "(line 1): grep gone; 0 ok; 0 not run",
         },
         .{ .source = "return select(2, pcall(around, 5))", .text = "around{path=\"src/a.odin\", pattern=[=[name]=], before=3, after=12, max=20}" },
-        .{ .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))", .text = "around: before is a count of lines (3)" },
-        // called from Lua code, a helper's error names the line of the call
-        .{ .source = "local ok, e = pcall(function()\n  return around{path='a.zig', pattern='near', max='x'}\nend) return e", .text = "[string \"codemode\"]:2: around: max is a count of lines (20)" },
+        .{
+            .source = "return select(2, pcall(around, {path='a.zig', pattern='near', before={}}))",
+            .text = "[string \"codemode\"]:1: attempt to perform arithmetic on a table value " ++
+                "(local 'before')",
+        },
+        .{
+            .source = "local ok, e = pcall(function()\n" ++
+                "  return around{path='a.zig', pattern='near', after='x'}\nend) return e",
+            .text = "[string \"codemode\"]:2: attempt to add a 'number' with a 'string'",
+        },
+        .{
+            .source = "return around{path='a.zig', pattern='none', after={}}",
+            .text = "No matches",
+        },
     });
 }
 
-test "codemode helpers: region reads the definition that holds the line" {
+test "codemode helpers: region forwards the line and returns read text" {
     try expect_cases(&.{
-        .{ .source = "local r = region{path='a.zig', line=6} return tostring(r)..' | '..r.items[1].name", .text = "function alpha · a.zig:5-7 · 3 lines | alpha", .calls = "read {\"path\":\"a.zig\",\"region\":6}\n" },
-        .{ .source = "return select(2, pcall(region, {path='a.zig', line=90}))", .text = "region: a.zig:90 is outside every definition" },
-        .{ .source = "return select(2, pcall(region, {path='a.zig', line=0}))", .text = "region: line is a line number from 1; region{path=\"src/a.odin\", line=120}" },
-        .{ .source = "return select(2, pcall(region, 'a.zig'))", .text = "region{path=\"src/a.odin\", line=120}" },
+        .{
+            .source = "return region{path='a.zig', line=6}",
+            .text = "function alpha · a.zig:5-7 · 3 lines",
+            .calls = "read {\"path\":\"a.zig\",\"region\":6}\n",
+        },
+        .{
+            .source = "return select(2, pcall(region, {path='a.zig', line=90}))",
+            .text = "a.zig:90 is outside every definition",
+        },
+        .{
+            .source = "return select(2, pcall(region, 'a.zig'))",
+            .text = "region{path=\"src/a.odin\", line=120}",
+        },
     });
 }
 
-test "codemode helpers: outline lists the definitions and keeps the kinds asked for" {
+test "codemode helpers: outline accepts a path and sends kinds to read" {
     try expect_cases(&.{
-        .{ .source = "local r = outline{path='a.zig'} return tostring(r)..' | '..#r.items", .text = "summary: 3 definitions in a.zig (7 lines, zig) | 3", .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n" },
-        .{ .source = "local r = outline{path='a.zig', kinds={'function','method'}} return tostring(r)..'|'..#r.items", .text = "\"a.zig\"[2]{lines,kind,name}:\n  2-2,method,go\n  5-7,function,alpha\n|2" },
-        .{ .source = "return tostring(outline{path='a.zig', kinds='test'})", .text = "a.zig: no definition of those kinds\n" },
-        // Only the first group has the field header.
-        .{ .source = "return tostring(outline{path='src', kinds='function'})", .text = "\"src/a.zig\"[1]{lines,kind,name}:\n  5-7,function,alpha\n\"src/b.zig\"[1]:\n  1-3,function,beta\n" },
-        .{ .source = "return select(2, pcall(outline, {path='a.zig', kinds='fn'}))", .text = "outline: unknown kind fn; kinds: function, method, procedure, type, class, constant, test, module, macro, heading, struct, enum, union, interface, variable, section" },
+        .{
+            .source = "return outline('a.zig')",
+            .text = "summary: 3 definitions in a.zig (7 lines, zig)",
+            .calls = "read {\"outline\":true,\"path\":\"a.zig\"}\n",
+        },
+        .{
+            .source = "return outline{path='src', kinds={'proc'}}",
+            .text = "summary: 2 definitions in 2 files under src",
+            .calls = "read {\"kinds\":[\"proc\"],\"outline\":true,\"path\":\"src\"}\n",
+        },
     });
 }
 
@@ -520,7 +600,30 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
         .{ .source = "return signature('async.read')", .text = "tools.read{offset?:integer, path:string}: Read a file." },
         .{ .source = "return select(2, pcall(signature, 'tools.nope'))", .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
-        .{ .source = "return select(2, pcall(signature, 'tools.pick'))", .text = "unknown tool: pick; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
+        .{ .source = "return signature('tools.pick') == signature('pick')", .text = "true" },
+        .{ .source = "return contract('tools.pick').name", .text = "pick" },
+        .{ .source = "return contract('tools.check').kind", .text = "tool" },
+        .{
+            .source = "return type(wait_mail)..' '..select(2, pcall(contract, 'wait_mail'))",
+            .text = "nil contract: unknown tool or helper wait_mail; " ++
+                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+        },
+        .{
+            .source = "return type(wait_workers)..' '..select(2, pcall(contract, 'wait_workers'))",
+            .text = "nil contract: unknown tool or helper wait_workers; " ++
+                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+        },
+        .{
+            .source = "return type(step_done)..' '..select(2, pcall(contract, 'step_done'))",
+            .text = "nil contract: unknown tool or helper step_done; " ++
+                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+        },
+        .{
+            .source = "return select(2, pcall(signature, 'async.pick'))",
+            .text = "unknown tool: pick; ALL_TOOLS lists available tool names and " ++
+                "TOOL_CATALOG has their schemas. This is a runtime discovery miss; do " ++
+                "not replay earlier effects.",
+        },
         // A value that is no string shows as tostring gives it.
         .{ .source = "return select(2, pcall(signature))", .text = "unknown tool: nil; ALL_TOOLS lists available tool names and TOOL_CATALOG has their schemas. This is a runtime discovery miss; do not replay earlier effects." },
         // A name with "model" in it, in any case, adds the models sentence.
@@ -533,11 +636,27 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
     });
 }
 
+/// check's false that no outcome field read: the note at the end of the run.
+const CHECK_MISS = "\n\n[outcome] line 1: check failed (expected ok)";
+
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
-        .{ .source = "local ok, t, items = check{paths={'a.zig'}} return tostring(ok)..' '..t..' '..#items", .text = "false 1 error 1", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
-        .{ .source = "local ok = check('a.zig') return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\"]}\n" },
-        .{ .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)", .text = "false", .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n" },
+        .{
+            .source = "local ok, t, items = check{paths={'a.zig'}} " ++
+                "return tostring(ok)..' '..t..' '..#items",
+            .text = "false 1 error 1" ++ CHECK_MISS,
+            .calls = "check {\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "local ok = check('a.zig') return tostring(ok)",
+            .text = "false" ++ CHECK_MISS,
+            .calls = "check {\"paths\":[\"a.zig\"]}\n",
+        },
+        .{
+            .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)",
+            .text = "false" ++ CHECK_MISS,
+            .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
+        },
         .{ .source = "return select(2, pcall(check, 5))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(check, true))", .text = "check{...}: give a table with fields paths", .calls = "" },
         .{ .source = "return select(2, pcall(tests, {}))", .text = "tests: the project has no tests runner in .ymir/checks.json: run the project's own test command with bash. A runner can be added there (formats: tap, junit, lines, headless, cargo, gotest, odin, pytest, zig)." },
@@ -566,6 +685,85 @@ test "codemode helpers: steps runs each command until one fails" {
         .{ .source = "return select(2, pcall(steps, {{name='x'}}))", .text = "steps: step 1 has no command; " ++ STEPS_USAGE },
         .{ .source = "return select(2, pcall(steps, {5}))", .text = STEPS_USAGE },
     });
+}
+
+/// One run of `source` on a fresh fake: its result and its calls.
+fn run_once(arena: Allocator, source: []const u8) !struct { Result, []const u8 } {
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result =
+        try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
+    return .{ result, fake.calls.items };
+}
+
+test "codemode helpers: an unread failed steps stops the next call; a read one does not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const make_fail = "bash {\"command\":\"make fail\"}\n";
+    // Unread: the second steps does not start, pcall does not catch the stop, the run fails.
+    const unread, const unread_calls = try run_once(arena,
+        \\steps{'make fail'}
+        \\print(pcall(steps, {'make'}))
+    );
+    try testing.expect(unread.failed);
+    try testing.expectEqualStrings(make_fail, unread_calls);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        unread.text,
+        "[script error]\nline 1: steps failed (expected ok); print(pcall(steps, {'make'})) not run",
+    ));
+    // A helper called inside a script function: the line is the statement's, not the function's.
+    const inside, const inside_calls = try run_once(arena,
+        \\local function try(f, ...) return pcall(f, ...) end
+        \\try(steps, {'make fail'})
+        \\try(steps, {'make'})
+    );
+    try testing.expect(inside.failed);
+    try testing.expectEqualStrings(make_fail, inside_calls);
+    // The stop comes before the statement with effects; it names it and the helper's last call.
+    const inside_head = "[script error]\nline 2: steps failed (expected ok); " ++
+        "try(steps, {'make'}) not run";
+    try testing.expect(std.mem.startsWith(u8, inside.text, inside_head));
+    const summary = "\nsummary: call 1 failed (line 2): bash";
+    try testing.expect(std.mem.find(u8, inside.text, summary) != null);
+    // Read: r.ok handles the failure; the next steps runs and the run does not fail.
+    const read, const read_calls = try run_once(arena,
+        \\local r = steps{'make fail'}
+        \\print(r.ok)
+        \\steps{'make'}
+    );
+    try testing.expect(!read.failed);
+    try testing.expectEqualStrings("false", read.text);
+    try testing.expectEqualStrings(make_fail ++ "bash {\"command\":\"make\"}\n", read_calls);
+    // expect="fail" and "any" take the failure; expect="fail" of a step that passes is a miss.
+    const fail, _ = try run_once(arena,
+        \\steps{'make fail', expect='fail'}
+        \\steps{'make', expect='any'}
+    );
+    try testing.expect(!fail.failed);
+    const passed, _ = try run_once(arena, "steps{'make', expect='fail'}");
+    try testing.expectEqualStrings("[outcome] line 1: steps passed (expected fail)", passed.text);
+    // check's false is its outcome: a read of the local that holds it handles it.
+    const unread_check, const unread_check_calls = try run_once(arena,
+        \\local ok = check('a.zig')
+        \\steps{'make'}
+    );
+    try testing.expect(unread_check.failed);
+    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n", unread_check_calls);
+    try testing.expect(std.mem.startsWith(u8, unread_check.text, "[script error]\n" ++
+        "line 1: check failed (expected ok); steps{'make'} not run"));
+    const read_check, const read_check_calls = try run_once(arena,
+        \\local ok = check('a.zig')
+        \\if not ok then print('bad') end
+        \\steps{'make'}
+    );
+    try testing.expect(!read_check.failed);
+    try testing.expectEqualStrings("check {\"paths\":[\"a.zig\"]}\n" ++
+        "bash {\"command\":\"make\"}\n", read_check_calls);
+    const bad, _ = try run_once(arena, "steps{'make', expect='maybe'}");
+    try testing.expect(std.mem.find(u8, bad.text, "steps: expect is \"ok\", \"fail\" or " ++
+        "\"any\", not \"maybe\"") != null);
 }
 
 test "codemode helpers: tail, wait_for and procs read a log and the processes" {
@@ -683,7 +881,9 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // msg is a tool of the fake: it serves the helper (below).
         if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
-        const source = try std.fmt.allocPrint(arena, "return select(2, pcall({s}, {{}}))", .{name});
+        // A valid db request reaches the binding, not the missing-SQL check.
+        const args = if (std.mem.eql(u8, name, "db")) "{schema=true}" else "{}";
+        const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
         const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{ .stop = &stop });
         // a coordination helper's error has no position; the arguments are checked before the
         // call (the fields, then the tool)
@@ -709,17 +909,17 @@ test "codemode helpers: the coordination helpers bind through the interface pass
     try testing.expectEqualStrings("start {\"lessons\":\"off\",\"model\":\"m/x\",\"name\":\"builder\",\"task\":\"build it\",\"worktree\":false}", desk.seen);
 }
 
-test "codemode helpers: tools.wait and tools.read_mail wait for runs or mail through the wait helper" {
+test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
-        // Its own function: not the wait global; the prefix form names no helper.
+        // Only the unprefixed helper name resolves.
         .{
             .source = "return tostring(tools.wait == wait)..' '..type(tools.read_mail)..' " ++
                 "'..type(tools.mcp__ymir__wait)",
-            .text = "false function nil",
+            .text = "true nil nil",
             .seen = "",
         },
         .{
@@ -727,19 +927,23 @@ test "codemode helpers: tools.wait and tools.read_mail wait for runs or mail thr
             .text = "(no output)",
             .seen = "wait {\"seconds\":1}",
         },
-        .{ .source = "tools.read_mail(5)", .text = "(no output)", .seen = "wait {\"seconds\":5}" },
+        .{
+            .source = "tools.wait{seconds=5}",
+            .text = "(no output)",
+            .seen = "wait {\"seconds\":5}",
+        },
         .{
             .source = "tools.wait{mail=true, call=9}",
             .text = "(no output)",
-            .seen = "wait {\"call\":9}",
+            .seen = "wait {\"call\":9,\"mail\":true}",
         },
         .{
-            .source = "tools.wait{id='w1', seconds=3}",
+            .source = "tools.wait{ids={'w1'}, seconds=3}",
             .text = "(no output)",
             .seen = "wait {\"ids\":[\"w1\"],\"seconds\":3}",
         },
         .{
-            .source = "tools.wait{run='w2'}",
+            .source = "tools.wait{ids={'w2'}}",
             .text = "(no output)",
             .seen = "wait {\"ids\":[\"w2\"]}",
         },
@@ -811,21 +1015,206 @@ test "codemode helpers: stacks of this server's own process reads the stack thro
     try expect_cases(&.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }});
 }
 
+/// No inherited Git directory, config, hooks, author, or user home.
+fn private_shell(arena: Allocator, root: []const u8, command: []const u8) !Result {
+    const r = try std.process.run(arena, testing.io, .{
+        .argv = &.{
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "LC_ALL=C",
+            try arena.print("HOME={s}", .{root}),
+            "/bin/sh",
+            "-c",
+            command,
+        },
+        .cwd = .{ .path = root },
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } },
+    });
+    const exit = switch (r.term) {
+        .exited => |n| n,
+        else => return error.ShellFailed,
+    };
+    const output = try std.mem.concat(arena, u8, &.{ r.stdout, r.stderr });
+    return .{
+        .text = output,
+        .failed = exit != 0,
+        .details_json = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .exit = exit, .output = output },
+            .{},
+        ),
+    };
+}
+
+test "codemode helpers: git case 43 reads one private repository through public bash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && printf 'one\\n' > a && git add a && " ++
+            "GIT_AUTHOR_DATE=2000-01-01T00:00:00Z " ++
+            "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z git -c user.name=test -c " ++
+            "user.email=test@example.org commit -qm init && git rev-parse --short " ++
+            "HEAD",
+    );
+    try testing.expect(!init.failed);
+    const hash = std.mem.trimEnd(u8, init.text, "\r\n");
+    var cell: std.Io.Writer.Allocating = .init(arena);
+    try @import("../harness/model_text.zig").cell(&cell.writer, hash);
+    const clean = try arena.print(
+        "main @ {s}\nstatus: 0\ncommits[1]{{hash,subject}}:\n  {s},init\ndiff " ++
+            "(uncommitted): 0 files, +0 -0\ncheck: clean",
+        .{ hash, cell.written() },
+    );
+    const base = try arena.print(
+        "main @ {s}, base main (fork {s}): 0 ahead, 0 behind",
+        .{ hash, hash },
+    );
+    const g4 = try arena.print(
+        "(took bse as base)\n{s}\nstatus: 0\ndiff (vs fork point): 0 files, +0 " ++
+            "-0\ncheck: clean\nhunks: 0",
+        .{base},
+    );
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    for ([_]Case{
+        .{ .source = "return git()", .text = clean },
+        .{ .source = "return git(false)", .text = clean },
+        .{ .source = "return git{hunks=true,bse='main'}", .text = g4 },
+        .{
+            .source = "return select(2,pcall(git,{cwd='d',show='HEAD'}))",
+            .text = try arena.print(
+                "git status failed in {s}/d (exit 128): not a git repository?",
+                .{root},
+            ),
+        },
+        .{
+            .source = "return select(2,pcall(git_data,{rev='r',paths={'a','b'}}))",
+            .text = "unknown commit \"r\"",
+        },
+    }, 0..) |case, i| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqual(i + 1, fake.results.items.len);
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a", .data = "two\n" });
+    const dirty = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return git_data{base='main',hunks=true}.text",
+        .{ .stop = &stop },
+    );
+    try testing.expectEqualStrings(
+        try arena.print("{s}\nstatus: 1: M a\ndiff (vs fork point): 1 file, +1 -1: a +1 " ++
+            "-1\ncheck: clean\nhunks: 1\na @@ -1 +1 @@\n-one\n+two", .{base}),
+        dirty.text,
+    );
+}
+
+test "codemode helpers: git rejects invalid fields before bash" {
+    const fields = "; fields: base, rev, range, show, from, dir, paths, names, hunks, " ++
+        "log, files, context, blame, audit, symbols";
+    inline for (.{ "git", "git_data" }) |name| {
+        try expect_cases(&.{
+            .{
+                .source = "local arg = {base='main', bse='HEAD'}; return select(2, pcall(" ++
+                    name ++ ", arg))",
+                .text = name ++
+                    ": unknown field bse (did you mean base? it is given too)" ++ fields,
+                .calls = "",
+            },
+            .{
+                .source = "return select(2, pcall(" ++
+                    name ++ ", {show='HEAD:a', rev='r', dir='x', cwd='y'}))",
+                .text = name ++ ": unknown field cwd" ++ fields,
+                .calls = "",
+            },
+            .{
+                .source = "return select(2, pcall(" ++ name ++ ", {range='a..b', zzz=1}))",
+                .text = name ++ ": unknown field zzz" ++ fields,
+                .calls = "",
+            },
+        });
+    }
+}
+
 test "codemode helpers: git and git_data run git through bash" {
-    const DEFAULT = "git status --short --branch && git log --oneline -n 5 && git diff --stat HEAD && { git diff --check HEAD || true; }";
     try expect_cases(&.{
         // no fields, nil or false: the uncommitted work against HEAD
-        .{ .source = "return git()", .text = "built", .calls = "bash {\"command\":\"" ++ DEFAULT ++ "\"}\n" },
-        .{ .source = "return git(false)", .text = "built", .calls = "bash {\"command\":\"" ++ DEFAULT ++ "\"}\n" },
+        .{
+            .source = "return git()",
+            .text = "main @ abc1234\nstatus: 0\ncommits[1]{hash,subject}:\n  " ++
+                "abc1234,init\ndiff (uncommitted): 0 files, +0 -0\ncheck: clean",
+            .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
+                "--short HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git status " ++
+                "--porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && git log " ++
+                "--format='%h%x09%s' -n 5 && printf '\\\\n__ymir_git_section__\\\\n' " ++
+                "&& git diff --numstat HEAD && printf '\\\\n__ymir_git_section__\\\\n' " ++
+                "&& { git diff --check HEAD || test $? -eq 2; } && printf " ++
+                "'\\\\n__ymir_git_end__'\"}\n",
+        },
+        .{
+            .source = "return git(false)",
+            .text = "main @ abc1234\nstatus: 0\ncommits[1]{hash,subject}:\n  " ++
+                "abc1234,init\ndiff (uncommitted): 0 files, +0 -0\ncheck: clean",
+            .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
+                "--short HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git status " ++
+                "--porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && git log " ++
+                "--format='%h%x09%s' -n 5 && printf '\\\\n__ymir_git_section__\\\\n' " ++
+                "&& git diff --numstat HEAD && printf '\\\\n__ymir_git_section__\\\\n' " ++
+                "&& { git diff --check HEAD || test $? -eq 2; } && printf " ++
+                "'\\\\n__ymir_git_end__'\"}\n",
+        },
         // cwd= is dir= and show="REV" is rev= when those are not given
-        .{ .source = "return git{cwd='d', show='HEAD'}", .text = "built", .calls = "bash {\"command\":\"git -C 'd' show --stat --format=medium 'HEAD'\"}\n" },
+        .{
+            .source = "return git{cwd='d', show='HEAD'}",
+            .text = "built",
+            .calls = "bash {\"command\":\"why=$(LC_ALL=C git -C 'd' rev-parse --git-dir " ++
+                "2>&1) || { code=$?; case \\\"$why\\\" in *'No such file or " ++
+                "directory'|*'not a git repository'*) printf 'git status failed in %s " ++
+                "(exit %s): not a git repository?' \\\"$PWD\\\"/'d' \\\"$code\\\"; " ++
+                "exit 121;; *) printf '%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; " ++
+                "commit=$(git -C 'd' rev-parse --verify --quiet --end-of-options " ++
+                "'HEAD''^{commit}') || { code=$?; test \\\"$code\\\" -ne 1 || exit " ++
+                "122; exit \\\"$code\\\"; }; git -C 'd' show --stat --format=medium " ++
+                "\\\"$commit\\\"\"}\n",
+        },
         .{ .source = "return select(2, pcall(git, {cwd='y', dir='x'}))", .text = "git: unknown field cwd; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
         // show="REV:PATH": 400 numbered lines from from=
         .{ .source = "return git{show='HEAD:a', from=3}", .text = "12\nalpha\nbeta", .calls = "bash {\"command\":\"git show 'HEAD:a' | awk -v f=3 'NR>=f && NR<f+400 {printf \\\"%6d\\\\t%s\\\\n\\\", NR, $0}'\"}\n" },
         // range, paths, log, context and hunks
         .{ .source = "return git{range='a..b', paths={'s'}, log=2, context=1, hunks=true}", .text = "built", .calls = "bash {\"command\":\"git log --oneline -n 2 'a..b' -- 's' && git diff --stat 'a..b' -- 's' && git diff -U1 'a..b' -- 's' | head -n 2000\"}\n" },
         // base: the work since the fork point
-        .{ .source = "return git{base='main'}", .text = "built", .calls = "bash {\"command\":\"fork=$(git merge-base 'main' HEAD) && git log --oneline -n 5 \\\"$fork\\\"..HEAD && git diff --stat \\\"$fork\\\" && { git diff --check \\\"$fork\\\" || true; }\"}\n" },
+        .{
+            .source = "return git{base='main'}",
+            .text = "main @ abc1234, base main (fork abc1234): 0 ahead, 0 behind\nstatus: " ++
+                "0\ndiff (vs fork point): 0 files, +0 -0\ncheck: clean",
+            .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
+                "--short HEAD && fork=$(git merge-base 'main' HEAD) && printf " ++
+                "'%s\\\\n' \\\"$fork\\\" && git rev-list --left-right --count " ++
+                "'main'...HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git " ++
+                "status --porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && " ++
+                "git log --format='%h%x09%s' -n 5 \\\"$fork\\\"..HEAD && printf " ++
+                "'\\\\n__ymir_git_section__\\\\n' && git diff --numstat \\\"$fork\\\" " ++
+                "&& printf '\\\\n__ymir_git_section__\\\\n' && { git diff --check " ++
+                "\\\"$fork\\\" || test $? -eq 2; } && printf " ++
+                "'\\\\n__ymir_git_end__'\"}\n",
+        },
         .{ .source = "return git{blame={path='a', from=2, to=4}}", .text = "built", .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n" },
         .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "git: blame={path, from?, to?} needs a path", .calls = "" },
         .{ .source = "return select(2, pcall(git, {log=-1}))", .text = "git: log is a whole number", .calls = "" },
@@ -834,9 +1223,40 @@ test "codemode helpers: git and git_data run git through bash" {
         .{ .source = "return select(2, pcall(git, {audit=true, rev='x'}))", .text = "git: audit takes base= or nothing (the worktree), not rev=", .calls = "" },
         .{ .source = "return select(2, pcall(git, {names={'f'}}))", .text = "git: names= is not available in this server yet", .calls = "" },
         .{ .source = "return select(2, pcall(git, 'x'))", .text = "git{...}: give a table with fields base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
+        .{
+            .source = "return select(2,pcall(git,{dir='cut-preview'}))",
+            .text = "git: incomplete git report",
+        },
+        .{
+            .source = "return select(2,pcall(git_data,{rev='no-access'}))",
+            .text = "access denied",
+        },
+        .{ .source = "return select(2,pcall(git,{rev='stop-read'}))", .text = "cancelled" },
+        .{
+            .source = "return select(2,pcall(git,{rev='read-error'}))",
+            .text = "git: cannot read object",
+        },
         // a failed git raises its output
         .{ .source = "return select(2, pcall(git, {rev='make fail'}))", .text = "git: err1\nerr2" },
-        .{ .source = "return json.encode(git_data{rev='r'})", .text = "{\"command\":\"git show --stat --format=medium 'r'\",\"text\":\"built\"}" },
+        .{
+            .source = "return json.encode(git_data{rev='r'})",
+            .text = "{\"command\":\"why=$(LC_ALL=C git rev-parse --git-dir 2>&1) || { " ++
+                "code=$?; case \\\"$why\\\" in *'No such file or directory'|*'not a " ++
+                "git repository'*) printf 'git status failed in %s (exit %s): not a " ++
+                "git repository?' \\\"$PWD\\\" \\\"$code\\\"; exit 121;; *) printf " ++
+                "'%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; commit=$(git " ++
+                "rev-parse --verify --quiet --end-of-options 'r''^{commit}') || { " ++
+                "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
+                "git show --stat --format=medium \\\"$commit\\\"\",\"text\":\"built\"}",
+            .calls = "bash {\"command\":\"why=$(LC_ALL=C git rev-parse --git-dir 2>&1) || { " ++
+                "code=$?; case \\\"$why\\\" in *'No such file or directory'|*'not a " ++
+                "git repository'*) printf 'git status failed in %s (exit %s): not a " ++
+                "git repository?' \\\"$PWD\\\" \\\"$code\\\"; exit 121;; *) printf " ++
+                "'%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; commit=$(git " ++
+                "rev-parse --verify --quiet --end-of-options 'r''^{commit}') || { " ++
+                "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
+                "git show --stat --format=medium \\\"$commit\\\"\"}\n",
+        },
         .{ .source = "return select(2, pcall(git_data, {zzz=1}))", .text = "git_data: unknown field zzz; fields: base, rev, range, show, from, dir, paths, names, hunks, log, files, context, blame, audit, symbols", .calls = "" },
     });
 }
@@ -868,10 +1288,22 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
         .{ .source = "return lessons{path='a', since=3, q='w'}", .text = "sent", .seen = "lessons {\"about\":\"w\",\"file\":\"a\",\"since\":\"3d\"}" },
         .{ .source = "return lessons{id=2, full=true, about='x'}", .text = "sent", .seen = "lessons {\"full\":true,\"id\":2}" },
-        // a typo taken as a field: its note follows the text, as a tool call's does
-        .{ .source = "return lessons{abuot='x'}", .text = "sent\n(took abuot as about)", .seen = "lessons {\"about\":\"x\"}" },
-        .{ .source = "return search{qeury='x'}.note", .text = "(took qeury as query)", .seen = "search {\"query\":\"x\"}" },
-        .{ .source = "return lesson{topic='t', symtpom='s'}", .text = "sent\n(took symtpom as symptom)", .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}" },
+        // A helper puts its correction before the result.
+        .{
+            .source = "return lessons{abuot='x'}",
+            .text = "(took abuot as about)\nsent",
+            .seen = "lessons {\"about\":\"x\"}",
+        },
+        .{
+            .source = "return search{qeury='x'}.text",
+            .text = "(took qeury as query)\nsent",
+            .seen = "search {\"query\":\"x\"}",
+        },
+        .{
+            .source = "return lesson{topic='t', symtpom='s'}",
+            .text = "(took symtpom as symptom)\nsent",
+            .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}",
+        },
         // lessons{items=true}: the items of the details
         .{ .source = "return tostring(lessons{about='x', items=true})", .text = "nil", .seen = "lessons {\"about\":\"x\"}" },
         // lesson: problem= is symptom, a rule= list its lines, files= a string is a list of one
@@ -898,7 +1330,11 @@ test "codemode helpers: claim sends its paths through the coordination interface
         .{ .source = "return tostring(claim{'a', 'b'})", .text = "true", .seen = "claim {\"paths\":[\"a\",\"b\"]}" },
         .{ .source = "return tostring(claim{paths='a', priority=1})", .text = "true", .seen = "claim {\"paths\":[\"a\"],\"priority\":1}" },
         // busy: only the busy lines raise
-        .{ .source = "return select(2, pcall(claim, {paths={'busy'}}))", .text = "[string \"codemode\"]:1: busy: a held by w1\nbusy: b held by w2", .seen = "claim {\"paths\":[\"busy\"]}" },
+        .{
+            .source = "return select(2, pcall(claim, {paths={'busy'}}))",
+            .text = "busy: a held by w1\nbusy: b held by w2",
+            .seen = "claim {\"paths\":[\"busy\"]}",
+        },
         // not granted and no busy line: the text raises
         .{ .source = "return select(2, pcall(claim, {paths={'closed'}}))", .text = "[string \"codemode\"]:1: the claim store is closed", .seen = "claim {\"paths\":[\"closed\"]}" },
         // no paths: the usage, and no call

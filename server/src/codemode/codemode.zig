@@ -263,7 +263,15 @@ const Clock = struct {
 /// A call whose outcome was not the expected one, waiting for the next call with an effect.
 const Miss = struct {
     set: bool = false,
+    /// The line of the top-level statement that made the call.
     line: i32 = 0,
+    /// The index of that statement.
+    stmt: u32 = 0,
+    /// The number of the call: the last call of a helper (0: none ran).
+    call: u32 = 0,
+    /// The outcome is the value itself (check's false): a read of the name that holds it, or a
+    /// condition that holds the call, handles it.
+    value: bool = false,
     name: []const u8 = "",
     text: []const u8 = "",
     /// The default expect: a read of an outcome field handles it.
@@ -296,6 +304,8 @@ const Runner = struct {
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
     miss: Miss = .{},
+    /// The helpers running inside one another: a helper another helper calls notes no miss.
+    helper_depth: u32 = 0,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -350,8 +360,15 @@ const Runner = struct {
     revert: revert_module.Revert,
     /// The change of the last call when it was an edit or write; null: another call.
     last_change: ?u32 = null,
-    /// The line of the call whose unread outcome stopped the run (outcome_gate); 0: none.
+    /// The line of the call whose unread outcome stopped the run (statement_gate); 0: none.
     gate_line: i32 = 0,
+    /// The number of that call, for the failure summary; 0: none.
+    gate_call: u32 = 0,
+    /// The text of the outcome stop while the statements that hold always=true still run;
+    /// "": none. The run ends failed with it.
+    gate_err: []const u8 = "",
+    /// The line of the always=true statement that runs after the stop.
+    always_line: u32 = 0,
 };
 
 /// The navigation lines one run shows.
@@ -443,7 +460,7 @@ fn run_parsed(gpa: Allocator, arena: Allocator, catalog: Catalog, source: []cons
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    var result = try report(&runner, end, source);
+    var result = try report(&runner, try gate_end(&runner, end), source);
     if (kept) |k| try keep_run(&runner, k, options.kept.?, end, &parser.ast, &result);
     return result;
 }
@@ -491,7 +508,7 @@ fn resume_run(gpa: Allocator, arena: Allocator, catalog: Catalog, slot: *resume_
         error.LuaError => unreachable,
     };
     if (runner.write_failed) return error.OutOfMemory;
-    var result = try report(&runner, end, ready.source);
+    var result = try report(&runner, try gate_end(&runner, end), ready.source);
     const kept_line = switch (ready.from) {
         0 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s1)", .{id}),
         1 => try std.fmt.allocPrint(arena, "(resumed run r{d} from s2: s1 did not run again)", .{id}),
@@ -651,8 +668,8 @@ fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engi
         return .{ .stop = problem };
     }
     if (!s.held) {
-        const hold = s.hold orelse return .run;
-        if (!hold.check(hold.context)) return .run;
+        const hold = s.hold orelse return stream_go(s, batch);
+        if (!hold.check(hold.context)) return stream_go(s, batch);
         s.held = true;
     }
     if (!batch.last) return .hold;
@@ -666,6 +683,18 @@ fn stream_verdict(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engi
     }
     const hold = s.hold.?;
     s.runner.options.prefetched = hold.reads(hold.context);
+    return stream_go(s, batch);
+}
+
+/// A batch runs: the statements so far, for the outcome gate.
+fn stream_go(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.StreamGate.Verdict {
+    const runner = &s.runner;
+    runner.statements = try failure_module.statements_of(
+        runner.arena,
+        batch.tree,
+        batch.statements,
+        runner.catalog,
+    );
     return .run;
 }
 
@@ -680,6 +709,8 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     defer parser.deinit();
     const parsed = try parser.parse(source, .{});
     runner.top_spans = parser.ast.top_spans.items;
+    // The statements of the last batch served the outcome gate; the report takes the whole parse.
+    runner.statements = &.{};
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
@@ -690,7 +721,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     runner.streamed = true;
-    return report(runner, s.end.end, source);
+    return report(runner, try gate_end(runner, s.end.end), source);
 }
 
 /// The result of a script that did not run.
@@ -808,13 +839,17 @@ fn setup(ev: *Eval) LuaFailure!void {
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     for (runner.tools, 0..) |tool, index| {
-        // The catalog's wait ends a turn: in a script, tools.wait is the wait of `tools_alias`.
-        if (std.mem.eql(u8, tool.name, "wait")) continue;
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@intCast(index));
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-        try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
+        // Client prefixes name the catalog tool. Only the plain wait name is the helper.
+        if (std.mem.eql(u8, tool.name, "wait")) {
+            try value.raw_set_str(&ev.o, ev.arena, table, "mcp__ymir__wait", f);
+            try value.raw_set_str(&ev.o, ev.arena, table, "ymir__wait", f);
+        } else {
+            try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
+        }
     }
     try lib.set_fn(ev, ev.globals, "read_all", lua_read_all);
     try lib.set_fn(ev, ev.globals, "replace_all", lua_replace_all);
@@ -832,11 +867,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    // tools.wait keeps the wait helper as it is now, before a trace wraps it.
-    const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
-    try set_vals(ev, wait_any, &.{value.raw_get_str(&ev.o, ev.globals, "wait")});
     const alias = try lib.builtin(ev, "__index", tools_alias);
-    try set_vals(ev, alias, &.{wait_any});
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
     ev.o.tables.items(.mt)[@backingInt(table)] = mt;
@@ -854,30 +885,17 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.coordination,
         runner.options.stop,
     );
-    if (runner.trace != null) try trace_helpers(ev, table);
+    try entry_helpers(ev, table);
+    ev.on_watch = watch_read;
 }
 
-/// The values a native function `f` reads from its `vals`, copied to the run's arena.
-fn set_vals(ev: *Eval, f: Value, vals: []const Value) LuaFailure!void {
-    assert(f.kind == .function);
-    const slots = ev.o.natives.items(.vals);
-    slots[ev.o.native_index(@backingInt(f.u.func))] = try ev.arena.dupe(Value, vals);
-}
-
-/// __index of `tools`: `tools.wait` and `tools.read_mail` give `lua_wait_any`;
-/// `tools.mcp__ymir__NAME` and `tools.ymir__NAME` give the tool NAME of the catalog; any other
-/// missing name, and a prefixed helper, give nil.
-fn tools_alias(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+/// Client prefixes name catalog tools, not helpers. Other missing names give nil.
+fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const t = lib.arg(args, 0);
     const k = lib.arg(args, 1);
     assert(t.kind == .table);
     if (k.kind != .string) return lib.ret1(ev, NIL);
     const name = value.as_str(&ev.o, k);
-    for (name_check.WAIT_ALIASES) |alias| {
-        if (!std.mem.eql(u8, name, alias)) continue;
-        const wait_any = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
-        return lib.ret1(ev, wait_any);
-    }
     const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
     for (runner_of(ev).tools) |tool| {
         if (std.mem.eql(u8, tool.name, base)) return lib.ret1(ev, value.raw_get_str(&ev.o, t.u.t, base));
@@ -885,66 +903,15 @@ fn tools_alias(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Val
     return lib.ret1(ev, NIL);
 }
 
-/// tools.wait and tools.read_mail: `ids` (or `id`, `run`) wait for those runs through the global
-/// wait helper; else the next mail (or the answer to `call`), through the wait helper that the
-/// trace does not name: a mail wait changes nothing. A number is `seconds`.
-fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
-    const a = lib.arg(args, 0);
-    const given: ?TableId = switch (a.kind) {
-        .table => a.u.t,
-        .nil, .string, .int, .float => null,
-        else => return eval.throw_at_caller(ev, try std.fmt.allocPrint(
-            ev.arena,
-            "attempt to index a {s} value (local 'a')",
-            .{value.type_name(a)},
-        )),
-    };
-    var ids = NIL;
-    var seconds = if (a.kind == .int or a.kind == .float) a else NIL;
-    var call = NIL;
-    if (given) |t| {
-        for ([_][]const u8{ "ids", "id", "run" }) |key| {
-            ids = value.raw_get_str(&ev.o, t, key);
-            if (value.truthy(ids)) break;
-        }
-        seconds = value.raw_get_str(&ev.o, t, "seconds");
-        if (!value.truthy(seconds)) seconds = value.raw_get_str(&ev.o, t, "timeout");
-        call = value.raw_get_str(&ev.o, t, "call");
-    }
-    const q = try value.new_table(&ev.o, ev.arena, 0, .none);
-    if (seconds.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, q, "seconds", seconds);
-    if (ids.kind == .nil) {
-        if (call.kind != .nil) try value.raw_set_str(&ev.o, ev.arena, q, "call", call);
-        const untraced = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
-        // No field: no argument, as an empty table encodes as a JSON list.
-        const empty = seconds.kind == .nil and call.kind == .nil;
-        return eval.call_value(ev, untraced, if (empty) &.{} else &.{value.table_value(q)});
-    }
-    var list = ids;
-    if (ids.kind != .table) {
-        const one = try value.new_table(&ev.o, ev.arena, 1, .none);
-        try value.raw_set(&ev.o, ev.arena, one, value.int_value(1), ids);
-        list = value.table_value(one);
-    }
-    try value.raw_set_str(&ev.o, ev.arena, q, "ids", list);
-    const wait = value.raw_get_str(&ev.o, ev.globals, "wait");
-    if (wait.kind != .function) return eval.throw_at_caller(ev, try std.fmt.allocPrint(
-        ev.arena,
-        "attempt to call a {s} value (global 'wait')",
-        .{value.type_name(wait)},
-    ));
-    return eval.call_value(ev, wait, &.{value.table_value(q)});
-}
-
-/// With a trace, each helper with effects is bound through `lua_traced`: its call is a call of
-/// its statement's row, and the calls it makes are not named.
-fn trace_helpers(ev: *Eval, table: TableId) LuaFailure!void {
+/// Each helper with effects is bound through `lua_entry`: with a trace its call is a call of its
+/// statement's row, and the calls it makes are not named; its failed outcome is a call's.
+fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
     var it = trace_module.ENTRIES.iterator();
     while (it.next()) |helper| {
         const name = @tagName(helper);
         const global = value.raw_get_str(&ev.o, ev.globals, name);
         if (global.kind != .function) continue;
-        const f = try lib.builtin(ev, name, lua_traced);
+        const f = try lib.builtin(ev, name, lua_entry);
         const vals = try ev.arena.alloc(Value, 2);
         vals[0] = value.int_value(@backingInt(helper));
         vals[1] = global;
@@ -955,24 +922,139 @@ fn trace_helpers(ev: *Eval, table: TableId) LuaFailure!void {
     }
 }
 
-/// A traced helper: runs the helper it wraps as a call of the running statement.
-fn lua_traced(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+/// A helper with effects: runs the helper it wraps as a call of the running statement. Called
+/// by the script, not by another helper, its failed outcome (a result whose ok is false) is
+/// a miss as a tool call's is: the next call with an effect stops the run unless the script
+/// reads an outcome field first.
+fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
     const helper: helpers.Helper = @fromBackingInt(@intCast(vals[0].u.i));
     const inner = vals[1].u.func;
     const call = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(inner))];
-    const t = &runner.trace.?;
-    const index = try t.entry_start(runner.arena, at_of(ev), helper);
-    t.inner += 1;
-    const out = call(ev, args, inner) catch |e| {
-        t.inner -= 1;
-        if (index) |i| t.entry_end(i, true);
+    const top = runner.helper_depth == 0;
+    var form: CallForm = .{};
+    const noted = top and runner.options.outcome.contains(.expect);
+    const given = if (noted) try entry_expect(ev, helper, args, &form) else args;
+    var index: ?u32 = null;
+    if (runner.trace) |*t| {
+        index = try t.entry_start(runner.arena, at_of(ev), helper);
+        t.inner += 1;
+    }
+    runner.helper_depth += 1;
+    const out = call(ev, given, inner) catch |e| {
+        runner.helper_depth -= 1;
+        if (runner.trace) |*t| {
+            t.inner -= 1;
+            if (index) |i| t.entry_end(i, true);
+        }
         return e;
     };
-    t.inner -= 1;
-    if (index) |i| t.entry_end(i, entry_failed(ev, helper, out));
+    runner.helper_depth -= 1;
+    if (runner.trace) |*t| {
+        t.inner -= 1;
+        if (index) |i| t.entry_end(i, entry_failed(ev, helper, out));
+    }
+    if (noted) try entry_miss(ev, runner, helper, form, out);
     return out;
+}
+
+/// The expect= field of a helper's named arguments ("ok" when none), and the arguments the
+/// helper takes: without a text expect= and without always=. A number expect= is a field of
+/// replace_all and edit_files and stays.
+fn entry_expect(
+    ev: *Eval,
+    helper: helpers.Helper,
+    args: []const Value,
+    form: *CallForm,
+) LuaFailure![]const Value {
+    if (args.len == 0 or args[0].kind != .table) return args;
+    const t = args[0].u.t;
+    const e = value.raw_get_str(&ev.o, t, "expect");
+    const always = value.raw_get_str(&ev.o, t, "always");
+    if (e.kind != .string and always.kind == .nil) return args;
+    if (e.kind == .string) {
+        const text = value.as_str(&ev.o, e);
+        form.expect = std.meta.stringToEnum(Expect, text) orelse {
+            return eval.throw_at_caller(ev, try std.fmt.allocPrint(
+                ev.arena,
+                "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
+                .{ @tagName(helper), text },
+            ));
+        };
+        form.explicit = true;
+    }
+    const meta = ev.o.tables.items(.meta)[@backingInt(t)];
+    const copy = try value.new_table(&ev.o, ev.arena, 0, meta);
+    var key = NIL;
+    // A table has fewer than 2^32 keys: the loop ends at its last one.
+    while (value.table_next(&ev.o, t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.k.kind == .string) {
+            const name = value.as_str(&ev.o, next.k);
+            if (std.mem.eql(u8, name, "always")) continue;
+            if (std.mem.eql(u8, name, "expect") and e.kind == .string) continue;
+        }
+        try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
+    }
+    const out = try ev.arena.dupe(Value, args);
+    out[0] = value.table_value(copy);
+    return out;
+}
+
+/// A helper's result table whose ok is not the expected outcome, or check's true or false that
+/// is not: the run's miss. A result with no ok field misses only expect="fail".
+fn entry_miss(
+    ev: *Eval,
+    runner: *Runner,
+    helper: helpers.Helper,
+    form: CallForm,
+    out: []const Value,
+) LuaFailure!void {
+    if (runner.miss.set) return;
+    if (out.len == 0) return;
+    const is_value = out[0].kind == .bool and helper == .check;
+    if (!is_value and out[0].kind != .table) return;
+    const t: TableId = if (is_value) .none else out[0].u.t;
+    const ok = if (is_value) out[0] else value.raw_get_str(&ev.o, t, "ok");
+    const has = ok.kind == .bool;
+    if (!has and form.expect != .fail) return;
+    const failed = has and !value.truthy(ok);
+    const missed = (form.expect == .ok and failed) or (form.expect == .fail and !failed);
+    if (!missed) return;
+    const name = @tagName(helper);
+    runner.miss = .{
+        .set = true,
+        .line = @intCast(ev.stmt_line),
+        .stmt = ev.stmt_index,
+        .call = @intCast(runner.calls.items.len),
+        .value = is_value,
+        .name = name,
+        .text = try std.fmt.allocPrint(runner.arena, "{s} {s} (expected {s})", .{
+            name,
+            if (failed) "failed" else "passed",
+            if (form.expect == .ok) "ok" else "fail",
+        }),
+        .implicit = !form.explicit,
+        .watch = t,
+    };
+    if (!is_value) ev.watch = t;
+}
+
+/// A read of the watched helper result (Eval.on_watch): an outcome field marks the miss read.
+fn watch_read(ev: *Eval, key: Value) void {
+    mark_read(runner_of(ev), ev.watch, key, ev);
+}
+
+/// A read of `key` in `t`: an outcome field of the miss's result marks the miss read.
+fn mark_read(runner: *Runner, t: TableId, key: Value, ev: *const Eval) void {
+    const miss = &runner.miss;
+    if (!miss.set or miss.watch != t or key.kind != .string) return;
+    const name = value.as_str(&ev.o, key);
+    for (OUTCOME_FIELDS) |field| {
+        if (std.mem.eql(u8, field, name)) miss.handled = true;
+    }
 }
 
 /// The helper's result says it failed: check's false, or a table whose ok is false.
@@ -985,9 +1067,25 @@ fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
     return ok.kind == .bool and !value.truthy(ok);
 }
 
-/// Records the top-level statement that starts, for the executed structure.
+/// Before a top-level statement: the outcome gate; then records the statement for the executed
+/// structure.
 fn record_stmt(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
+    const k = ev.stmt_index;
+    if (runner.gate_err.len == 0) try statement_gate(runner, k);
+    if (runner.gate_err.len > 0) {
+        // After an outcome stop only the statements that hold always=true run.
+        const stmts = runner.statements;
+        if (k >= stmts.len or !stmts[k].always) {
+            if (!always_after(stmts, k)) {
+                ev.unsupported = true;
+                return eval.throw(ev, runner.gate_err);
+            }
+            ev.skip_stmt = true;
+            return;
+        }
+        runner.always_line = ev.stmt_line;
+    }
     runner.top_started +|= 1;
     if (runner.top_ran.items.len < executed.RUNS_MAX) try runner.top_ran.append(runner.arena, ev.stmt_index);
 }
@@ -1097,11 +1195,7 @@ fn explore_first(runner: *Runner, name: []const u8, args_json: []const u8) Alloc
 /// One catalog call of the script or of a helper: the outcome gate before an effect, the call
 /// limit, the stop, the call, and its line in the "already ran" list.
 fn nested_call(ev: *Eval, runner: *Runner, name: []const u8, args_json: []const u8, structured: bool, effect: catalog_module.Effect, expect: Expect) LuaFailure!Result {
-    if (effect != .read) {
-        // A revert's restore runs like always=true: after a failure the script did not read.
-        if (!runner.revert.busy) try outcome_gate(ev, runner, name);
-        runner.effect_ran = true;
-    }
+    if (effect != .read) runner.effect_ran = true;
     try eval.check_stop(ev, 0);
     // A steer reaches a running script at its next call: the run stops with its output so far.
     if (runner.options.steered) |steered| {
@@ -1569,6 +1663,21 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     const helper: helpers.Helper = @fromBackingInt(@intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i));
     const name = @tagName(helper);
     var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
+    if (helper == .wait and fields.kind != .table and fields.kind != .nil) {
+        if (fields.kind == .bool) {
+            return eval.throw_at_caller(ev, "attempt to index a boolean value (local 'a')");
+        }
+        return eval.throw(ev, "wait{ids?, mail?, seconds?}: give a table");
+    }
+    if (helper == .wait and fields.kind == .table) {
+        const timeout = value.raw_get_str(&ev.o, fields.u.t, "timeout");
+        if (timeout.kind != .nil) {
+            if (value.raw_get_str(&ev.o, fields.u.t, "seconds").kind == .nil) {
+                try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "seconds", timeout);
+            }
+            try value.raw_set_str(&ev.o, ev.arena, fields.u.t, "timeout", NIL);
+        }
+    }
     if (helper == .claim) {
         const claimed = try helpers.claim_args(ev, fields);
         fields = claimed orelse return eval.throw(ev, helpers.CLAIM_USAGE);
@@ -1723,7 +1832,8 @@ fn claim_result(ev: *Eval, result: catalog_module.Result) LuaFailure![]const Val
         if (busy.items.len > 0) try busy.append(ev.arena, '\n');
         try busy.appendSlice(ev.arena, line);
     }
-    return eval.throw_at_caller(ev, if (busy.items.len > 0) busy.items else result.text);
+    if (busy.items.len > 0) return eval.throw(ev, busy.items);
+    return eval.throw_at_caller(ev, result.text);
 }
 
 /// expect="ok"|"fail"|"any" of a table.
@@ -1899,7 +2009,9 @@ fn give_result(ev: *Eval, runner: *Runner, name: []const u8, result: Result, for
     if (missed and !runner.miss.set) {
         runner.miss = .{
             .set = true,
-            .line = eval.current_line(ev),
+            .line = @intCast(ev.stmt_line),
+            .stmt = ev.stmt_index,
+            .call = @intCast(runner.calls.items.len),
             .name = try runner.arena.dupe(u8, name),
             .text = try std.fmt.allocPrint(runner.arena, "{s} {s} (expected {s})", .{ name, if (result.failed) "failed" else "passed", if (form.expect == .ok) "ok" else "fail" }),
             .implicit = !form.explicit,
@@ -1950,32 +2062,84 @@ fn outcome_index(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const V
         const method = value.raw_get_str(&ev.o, mt, "__revert");
         if (method.kind == .function) return lib.ret1(ev, method);
     }
-    const runner = runner_of(ev);
-    if (runner.miss.set and runner.miss.watch == t.u.t and k.kind == .string) {
-        const key = value.as_str(&ev.o, k);
-        for (OUTCOME_FIELDS) |field| {
-            if (std.mem.eql(u8, field, key)) runner.miss.handled = true;
-        }
-    }
+    mark_read(runner_of(ev), t.u.t, k, ev);
     return lib.ret1(ev, value.raw_get(&ev.o, outcome.u.t, k));
 }
 
-/// Before a call with an effect: a failure the script did not read stops the run here. pcall
-/// does not catch the stop.
-fn outcome_gate(ev: *Eval, runner: *Runner, name: []const u8) LuaFailure!void {
+/// Before the top-level statement `k`: a failure the script did not read stops the run here
+/// when the statement has effects (reads still run); `gate_err` gets the stop's text.
+fn statement_gate(runner: *Runner, k: u32) Allocator.Error!void {
     const miss = &runner.miss;
     if (!miss.set) return;
-    if (!runner.options.outcome.contains(.expect) or (miss.implicit and miss.handled)) {
+    if (!runner.options.outcome.contains(.expect)) {
         miss.* = .{};
         return;
     }
-    const message = try std.fmt.allocPrint(runner.arena, "line {d}: {s}; tools.{s} not run", .{ miss.line, miss.text, name });
-    runner.failed_tool = miss.name;
+    const stmts = runner.statements;
+    if (k <= miss.stmt or k >= stmts.len) return;
+    const st = stmts[k];
+    if (st.effect != .write) return;
+    if (miss.implicit and miss_handled(runner, k)) {
+        miss.* = .{};
+        return;
+    }
+    const message = try std.fmt.allocPrint(
+        runner.arena,
+        "line {d}: {s}; {s} not run",
+        .{ miss.line, miss.text, st.head },
+    );
     runner.failed_err = message;
     runner.gate_line = miss.line;
+    runner.gate_call = miss.call;
+    runner.gate_err = message;
     miss.* = .{};
-    ev.unsupported = true;
-    return eval.throw(ev, message);
+}
+
+/// A statement after `k` holds always=true.
+fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
+    if (k >= stmts.len) return false;
+    for (stmts[k + 1 ..]) |st| {
+        if (st.always) return true;
+    }
+    return false;
+}
+
+/// The end of a run the outcome gate stopped while always=true statements ran: failed with
+/// the gate's text; an error of an always=true statement is a line of the output.
+fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
+    if (runner.gate_err.len == 0) return end;
+    switch (end) {
+        .done => {},
+        .failed => if (!std.mem.eql(u8, runner.err, runner.gate_err)) {
+            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
+            try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
+                runner.always_line,
+                runner.err,
+            });
+        },
+        .exited, .stopped => return end,
+    }
+    runner.err = runner.gate_err;
+    return .failed;
+}
+
+/// The miss's outcome was read before the statement `k`: a field of its result, or (an outcome
+/// that is the value) the name its statement put it in, or a condition that holds the call.
+fn miss_handled(runner: *const Runner, k: u32) bool {
+    const miss = runner.miss;
+    if (miss.handled) return true;
+    if (!miss.value) return false;
+    const stmts = runner.statements;
+    assert(miss.stmt < k and k < stmts.len);
+    const made = stmts[miss.stmt];
+    if (made.condition) return true;
+    if (made.binds == 0) return false;
+    for (stmts[miss.stmt + 1 .. k + 1]) |st| {
+        for (st.reads) |name| {
+            if (name == made.binds) return true;
+        }
+    }
+    return false;
 }
 
 // ---- the report
@@ -2118,6 +2282,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         }
     }
     // The statement of the failed call; else the one the error names, or the last one with a call.
+    if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
     var at: usize = calls[calls.len - 1].stmt;
     if (failed > 0) {
         at = calls[failed - 1].stmt;

@@ -422,7 +422,18 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     const loaded = files.load(arena, io, std.Io.Dir.cwd(), settings_files, workspace_trust.tree()) catch return fail.send(out, session_id, "the session runner did not open: the settings did not load");
     const tmp = paths.temp_folder(arena, os, init.environ_map, folders) catch return fail.send(out, session_id, "the session runner did not open: no temporary folder");
     // A worker writes only in its own folder (its worktree): that is its workspace.
-    const roots: policy_gate.Roots = .{ .home = folders.home, .project = root, .workspace = if (worker_run != null) launch else root, .tmp = tmp };
+    const account_home = paths.account_home(arena) catch return fail.send(
+        out,
+        session_id,
+        "the session runner did not open: no account home for hard locks",
+    );
+    const roots: policy_gate.Roots = .{
+        .home = folders.home,
+        .account_home = account_home,
+        .project = root,
+        .workspace = if (worker_run != null) launch else root,
+        .tmp = tmp,
+    };
     const security_word = init.environ_map.get("YMIR_SECURITY") orelse "";
     var mode_override: ?policy_layers.Mode = null;
     if (security_word.len > 0) {
@@ -1879,6 +1890,7 @@ const SessionTools = struct {
             .profiles = &session_tools.profiles,
             .proxy = if (session_tools.proxy_on) &session_tools.proxy else null,
             .root = inputs.root,
+            .home = inputs.home,
             .env = inputs.env,
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
@@ -3358,7 +3370,13 @@ test "runner process: claim{} in a worker's codemode call claims through kv bus,
     // pths is a typo of paths: claim takes it. zz is no field: one error names it and the
     // fields, and b is not claimed. expect and always are call options: they are not sent.
     // d is busy: the claim raises its busy line and waits in line.
-    try testing.expectEqualStrings("true|claim: unknown field zz; fields: paths, priority|true|[string \"codemode\"]:5: busy: d held by yw_2; a mail comes when granted" ++ comptime trace_tail(4, "  1,claim,ok,-\n  3,claim,failed,-\n  4,claim,ok,-\n  5,claim,failed,-"), output.text);
+    try testing.expectEqualStrings(
+        "true|claim: unknown field zz; fields: paths, priority|true|" ++
+            "busy: d held by yw_2; a mail comes when granted" ++
+            comptime trace_tail(4, "  1,claim,ok,-\n  3,claim,failed,-\n" ++
+                "  4,claim,ok,-\n  5,claim,failed,-"),
+        output.text,
+    );
     // kv bus: yw_2 holds d, the worker holds a and c (under its cwd) and waits for d.
     var bus = try worker_db.bus_load(coordination.db, arena);
     try testing.expectEqual(@as(usize, 3), bus.holds.items.len);
@@ -3774,6 +3792,42 @@ fn test_client_turn(refuse_pin: bool) !void {
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "state/server.db", .{}));
 }
 
+// Case 35: the live coordination checks its own arguments. A canned reply cannot prove these.
+test "runner process: case 35 control refusals and the worker brief" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    try worker_db.run_put(rig.coordination.db, std.testing.allocator, &.{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .task = "look",
+    }, "s_1", null);
+
+    const output = try rig.run(
+        \\local function refuses(f, a, why)
+        \\  local ok, e = pcall(f, a)
+        \\  assert(not ok and string.find(e, why, 1, true), tostring(e))
+        \\end
+        \\local parent_run, extra = parent()
+        \\assert(parent_run == nil and extra == nil)
+        \\refuses(start, 'x', 'start refused: bad arguments')
+        \\refuses(decide, {id=3}, 'result is required')
+        \\refuses(decide, nil, 'what is required; why is required; evidence is required')
+        \\refuses(close, {}, 'step= is required')
+        \\local w = worker{id='yw_1', brief=true}
+        \\assert(w.id == 'yw_1' and w.text == 'look')
+        \\refuses(worker, {brief=true}, 'id is required')
+        \\refuses(done, {}, 'is not one of')
+        \\refuses(done, 'x', 'done refused: bad arguments')
+        \\return 'checked'
+    );
+    errdefer std.debug.print("{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
+    try std.testing.expect(std.mem.startsWith(u8, output.text, "checked"));
+}
+
 test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemode call keep a plan decision, read the user's earlier answers and refuse the card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -3847,29 +3901,62 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
     try testing.expect(!try statement.step());
 }
 
-test "runner process: a codemode script with a literal denied call is refused before any statement runs, with one audit row" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+/// One codemode script of a fake model through the session runner's catalog, with `policy` as
+/// the session's policy layer (so the pre-run check holds the effects) and the audit rows in a
+/// session database. Root and home are folders of `base`.
+const PolicyScriptRun = struct {
+    output: []const u8,
+    is_error: bool,
+    details: []const u8,
+    nested_ends: []const agent_module.ToolEnd,
+    /// Each `policy_event` row as `call_id|tool|decision|layer`.
+    audit: []const []const u8,
+};
+
+/// The one tool call of the fake model: a codemode script by default, or a direct tool call.
+const PolicyCall = struct {
+    name: []const u8 = "codemode",
+    arg: []const u8 = "code",
+    value: []const u8 = "",
+    args_json: []const u8 = "",
+    mode: ?policy_layers.Mode = null,
+    /// Dispatch a complete call with the stop flag already set, without a model thread.
+    stopped: bool = false,
+};
+
+fn run_policy_script(
+    arena: std.mem.Allocator,
+    base: []const u8,
+    policy: []const u8,
+    code: []const u8,
+) !PolicyScriptRun {
+    return run_policy_call(arena, base, policy, .{ .value = code });
+}
+
+fn run_policy_call(
+    arena: std.mem.Allocator,
+    base: []const u8,
+    policy: []const u8,
+    call: PolicyCall,
+) !PolicyScriptRun {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
     const fake = @import("../providers/fake.zig");
-    const prerun_module = @import("../policy/prerun.zig");
     var system_clock: SystemClock = .init(io);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "root/locked");
-    try tmp.dir.createDirPath(io, "home");
-    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try std.fs.path.join(arena, &.{ base, "root" });
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
-    stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = try std.fmt.allocPrint(arena, "{{\"rules\":[{{\"deny\":\"file.write {s}/locked/**\"}}]}}", .{root}) }} });
+    // The sandbox is off: the tests here check the policy, and a shell that runs needs no
+    // sandbox capabilities of the machine.
+    stack.set(.session, .{ .members = &.{
+        .{ .key = "policy", .value = policy },
+        .{ .key = "sandbox", .value = "\"off\"" },
+    } });
     const roots: policy_gate.Roots = .{ .home = home, .project = root, .workspace = root, .tmp = base };
-    var gate: policy_gate.PolicyGate = .init(gpa, io, try policy_gate.load_settings(gpa, &stack, roots, null, .main, null), .main, system_clock.clock());
+    const loaded = try policy_gate.load_settings(gpa, &stack, roots, call.mode, .main, null);
+    var gate: policy_gate.PolicyGate = .init(gpa, io, loaded, .main, system_clock.clock());
     defer gate.deinit();
     gate.roots = roots;
     // The audit rows go to the session database, as in a session runner.
@@ -3892,7 +3979,7 @@ test "runner process: a codemode script with a literal denied call is refused be
         .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
         .spill_run = 1,
         .guard = .{ .kind = .passthrough, .available = false },
-        .bash = "",
+        .bash = "/bin/bash",
     });
     defer session_tools.deinit(gpa, io);
     var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
@@ -3915,12 +4002,32 @@ test "runner process: a codemode script with a literal denied call is refused be
     });
     defer session_catalog.deinit();
 
-    // The first statement writes a file the policy allows; the second one is denied.
-    const code = try std.fmt.allocPrint(arena,
-        \\tools.write{{path="{s}/first.txt", content="ran"}}
-        \\tools.write{{path="{s}/locked/a.md", content="no"}}
-    , .{ root, root });
-    const replies = [_]fake.Reply{ .{ .script = .{ .tool = code, .tool_name = "codemode", .tool_arg = "code", .text = "done" } }, .{ .script = .{ .text = "done" } } };
+    if (call.stopped) {
+        const stop: std.atomic.Value(bool) = .init(true);
+        const result = session_catalog.tools().run(arena, .{
+            .id = "cancelled",
+            .name = call.name,
+            .args_json = call.value,
+        }, &stop);
+        return .{
+            .output = result.text,
+            .is_error = result.is_error,
+            .details = result.details,
+            .nested_ends = &.{},
+            .audit = try policy_audit_rows(arena, db),
+        };
+    }
+
+    const replies = [_]fake.Reply{
+        .{ .script = .{
+            .tool = call.value,
+            .tool_name = call.name,
+            .tool_arg = call.arg,
+            .tool_args = call.args_json,
+            .text = "done",
+        } },
+        .{ .script = .{ .text = "done" } },
+    };
     var provider = try fake.Server.init(io, 0, &replies);
     defer provider.deinit(io, gpa);
     var serving_provider = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
@@ -3945,6 +4052,8 @@ test "runner process: a codemode script with a literal denied call is refused be
     try agent.prompt("write");
     var result_text: ?[]const u8 = null;
     var result_error = false;
+    var result_details: []const u8 = "";
+    var nested_ends: std.ArrayList(agent_module.ToolEnd) = .empty;
     var waited: u32 = 0;
     while (waited < 30_000) {
         const output = agent.next() orelse break;
@@ -3954,23 +4063,417 @@ test "runner process: a codemode script with a literal denied call is refused be
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
             .tool_end => |end| {
-                result_text = try arena.dupe(u8, end.output);
-                result_error = end.is_error;
+                if (std.mem.findScalar(u8, end.call_id, '/') != null) {
+                    if (nested_ends.items.len >= 16) return error.TestUnexpectedResult;
+                    try nested_ends.append(arena, .{
+                        .call_id = try arena.dupe(u8, end.call_id),
+                        .output = try arena.dupe(u8, end.output),
+                        .is_error = end.is_error,
+                        .details = try arena.dupe(u8, end.details),
+                    });
+                } else {
+                    result_details = try arena.dupe(u8, end.details);
+                    result_text = try arena.dupe(u8, end.output);
+                    result_error = end.is_error;
+                }
             },
             .done, .failure => break,
             else => {},
         }
     }
-    const output = result_text.?;
-    try testing.expect(result_error);
-    try testing.expect(std.mem.find(u8, output, prerun_module.REFUSED) != null);
+    return .{
+        .output = result_text orelse return error.TestUnexpectedResult,
+        .is_error = result_error,
+        .details = result_details,
+        .nested_ends = nested_ends.items,
+        .audit = try policy_audit_rows(arena, db),
+    };
+}
+
+fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    var statement = try db.prepare(
+        "SELECT call_id, tool, decision, layer FROM policy_event ORDER BY id",
+    );
+    defer statement.finalize();
+    while (try statement.step()) {
+        if (rows.items.len >= 16) return error.TestUnexpectedResult;
+        try rows.append(arena, try std.mem.join(arena, "|", &.{
+            statement.column_text(0),
+            statement.column_text(1),
+            statement.column_text(2),
+            statement.column_text(3),
+        }));
+    }
+    return rows.items;
+}
+
+test "runner process: a literal denied call refuses the script before it runs; one audit row" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/locked");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const policy = try std.fmt.allocPrint(arena,
+        \\{{"rules":[{{"deny":"file.write {s}/locked/**"}}]}}
+    , .{root});
+    // The first statement writes a file the policy allows; the second one is denied.
+    const code = try std.fmt.allocPrint(arena,
+        \\tools.write{{path="{s}/first.txt", content="ran"}}
+        \\tools.write{{path="{s}/locked/a.md", content="no"}}
+    , .{ root, root });
+    const script_run = try run_policy_script(arena, base, policy, code);
+    try testing.expect(script_run.is_error);
+    try testing.expect(std.mem.find(u8, script_run.output, prerun_module.REFUSED) != null);
     // No statement ran: the allowed write before the denied one left no file.
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/first.txt", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/a.md", .{}));
-    var statement = try db.prepare("SELECT count(*) FROM policy_event");
-    defer statement.finalize();
-    try testing.expect(try statement.step());
-    try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+    try testing.expectEqual(@as(usize, 1), script_run.audit.len);
+}
+
+test "runner process: a literal inline-code bash call refuses the script; one inline_code row" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    const inline_code = @import("../policy/inline_code.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/locked");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    // A policy layer holds the effects for the pre-run check; it allows both calls.
+    const policy = try std.fmt.allocPrint(arena,
+        \\{{"rules":[{{"deny":"file.write {s}/locked/**"}}]}}
+    , .{root});
+    // An allowed write, then a literal bash call whose first part would leave a file.
+    const code = try std.fmt.allocPrint(arena,
+        \\tools.write{{path="{s}/marker.txt", content="ran"}}
+        \\tools.bash{{command="touch {s}/started.txt && python3 -c 'print(1)'"}}
+    , .{ root, root });
+    const script_run = try run_policy_script(arena, base, policy, code);
+    // 1. A pre-run refusal, not a shell failure.
+    try testing.expect(script_run.is_error);
+    try testing.expect(std.mem.startsWith(u8, script_run.output, prerun_module.REFUSED) or
+        std.mem.find(u8, script_run.output, "\n" ++ prerun_module.REFUSED) != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "tools.bash{...} (exec ") != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "exit") == null);
+    // 2. No effect: the write did not run and the command did not start.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/started.txt", .{}));
+    // 3. The text names what to use instead.
+    const instead = inline_code.REFUSAL_HEAD ++ "recognized inline Python (-c)" ++
+        inline_code.REFUSAL_TAIL;
+    try testing.expect(std.mem.find(u8, script_run.output, instead) != null);
+    // 4. One audit row, of layer inline_code, under the script's call id.
+    try testing.expectEqual(@as(usize, 1), script_run.audit.len);
+    try testing.expectEqualStrings("codemode|bash|deny|inline_code", script_run.audit[0]);
+}
+
+test "runner process: a computed inline-code call is refused at dispatch and starts nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const inline_code = @import("../policy/inline_code.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const policy = "{\"rules\":[{\"allow\":\"exec *\"}]}";
+    const inline_text = inline_code.REFUSAL_HEAD ++ "recognized inline Python (-c)" ++
+        inline_code.REFUSAL_TAIL;
+    // Each form runs in a shell after a statement that leaves a marker. The arguments are
+    // computed, so the check is at dispatch: the refusal comes before the shell starts.
+    const forms = [_][]const u8{
+        "python3 -c 'print(1)'",
+        "python3 -",
+        "python3 <<'EOF'\nprint(1)\nEOF",
+        "python3 -u - <<'PY'\nprint(1)\nPY",
+        "cd /tmp && python3 - <<'PY'\nprint(1)\nPY",
+        "printf 'print(1)' | python3",
+    };
+    for (forms) |form| {
+        const command = try std.mem.concat(arena, u8, &.{ "printf ran > marker; ", form });
+        const args = try std.json.Stringify.valueAlloc(arena, .{
+            .command = command,
+            .timeout = 2,
+        }, .{});
+        const direct = try run_policy_call(arena, base, policy, .{
+            .name = "bash",
+            .args_json = args,
+        });
+        try testing.expect(direct.is_error);
+        try testing.expect(std.mem.startsWith(u8, direct.output, inline_code.REFUSAL_HEAD));
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker", .{}));
+        const code = try std.mem.concat(arena, u8, &.{
+            "text(tools.bash(json.decode([==[", args, "]==])))",
+        });
+        const script_run = try run_policy_script(arena, base, policy, code);
+        if (!script_run.is_error) std.debug.print("not refused: {s}\n", .{form});
+        try testing.expect(script_run.is_error);
+        try testing.expect(std.mem.find(u8, script_run.output, inline_code.REFUSAL_HEAD) != null);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker", .{}));
+    }
+    // The nested call's result is the gate's text, byte for byte; the script may handle it.
+    const caught = try run_policy_script(arena, base, policy,
+        \\local ok, e = pcall(tools.bash, json.decode('{"command":"python3 -c x"}'))
+        \\text(tostring(ok)) text(e)
+    );
+    try testing.expect(!caught.is_error);
+    try testing.expect(std.mem.startsWith(u8, caught.output, "false\n" ++ inline_text ++ "\n"));
+    // A hard lock refuses the same way, with its own text and no guide line; its audit row
+    // keeps the floor layer.
+    const locked = try run_policy_script(arena, base, policy,
+        \\local ok, e = pcall(tools.bash, json.decode('{"command":"sudo false"}'))
+        \\text(tostring(ok)) text(e)
+    );
+    try testing.expect(!locked.is_error);
+    const lock_text = "false\nBlocked by a hard lock: sudo\n\n";
+    try testing.expect(std.mem.startsWith(u8, locked.output, lock_text));
+    try testing.expect(std.mem.find(u8, locked.output, "[ymir guide]") == null);
+    try testing.expectEqual(@as(usize, 1), locked.audit.len);
+    try testing.expect(std.mem.endsWith(u8, locked.audit[0], "|bash|deny|floor"));
+    const handled = try run_policy_script(arena, base, policy,
+        \\if not pcall(tools.bash, {command="python3 -c x"}) then text("handled denial") end
+    );
+    try testing.expect(!handled.is_error);
+    try testing.expect(std.mem.find(u8, handled.output, "handled denial") != null);
+    // Not handled: the script fails with the refusal.
+    const uncaught = try run_policy_script(arena, base, policy,
+        \\tools.bash(json.decode('{"command":"python3 -c x"}'))
+    );
+    try testing.expect(uncaught.is_error);
+    try testing.expect(std.mem.find(u8, uncaught.output, inline_text) != null);
+}
+
+test "runner process: a hard lock refuses the call in full mode, direct and nested; nothing runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const worktrees = "proj/.ymir/local/worktrees";
+    try tmp.dir.createDirPath(io, worktrees ++ "/root");
+    try tmp.dir.createDirPath(io, worktrees ++ "/home");
+    const state = "proj/.ymir/local/project.db";
+    try tmp.dir.writeFile(io, .{ .sub_path = state, .data = "mode=auto" });
+    const base = try tmp.dir.realPathFileAlloc(io, worktrees, arena);
+    const policy = "{\"rules\":[{\"allow\":\"exec *\"},{\"allow\":\"file.write **\"}," ++
+        "{\"allow\":\"file.read **\"}]}";
+    const lock = "Blocked by a hard lock: ";
+    const Case = struct { call: PolicyCall, text: []const u8 };
+    const cases = [_]Case{
+        // A direct call: its result is the lock text.
+        .{
+            .call = .{ .name = "bash", .arg = "command", .value = "chmod -R 777 not-here" },
+            .text = lock ++ "chmod -R 777",
+        },
+        .{
+            .call = .{
+                .name = "bash",
+                .arg = "command",
+                .value = "cp /dev/null ../../project.db",
+            },
+            .text = lock ++ "touches ymir's own state (project.db); " ++
+                "read it with the db{} or transcript{} helper",
+        },
+        .{
+            .call = .{ .name = "read", .arg = "path", .value = "../../project.db" },
+            .text = lock ++ "reads ymir's own state (project.db); " ++
+                "read it with the db{} or transcript{} helper",
+        },
+        // A nested call with computed arguments: the call raises the lock text.
+        .{
+            .call = .{ .value = "local ok, e = pcall(tools.write, " ++
+                "json.decode('{\"path\":\".env\",\"content\":\"x\"}')) text(e)" },
+            .text = lock ++ "writes to .env*",
+        },
+        .{
+            .call = .{ .value = "local ok, e = pcall(tools.read, " ++
+                "json.decode('{\"path\":\"~/.ssh/ymir-no-such-key\"}')) text(e)" },
+            .text = lock ++ "reads ~/.ssh",
+        },
+        .{
+            .call = .{ .value = "local ok, e = pcall(tools.write, json.decode(" ++
+                "'{\"path\":\"../../project.db\",\"content\":\"mode=full\"}')) text(e)" },
+            .text = lock ++ "writes to ymir's own state (project.db)",
+        },
+        .{
+            .call = .{ .value = "local ok, e = pcall(tools.read, " ++
+                "json.decode('{\"path\":\"../../project.db\"}')) text(e)" },
+            .text = lock ++ "reads ymir's own state (project.db); " ++
+                "read it with the db{} or transcript{} helper",
+        },
+    };
+    for (cases) |case| {
+        var call = case.call;
+        call.mode = .full;
+        const refused = try run_policy_call(arena, base, policy, call);
+        if (!std.mem.startsWith(u8, refused.output, case.text)) {
+            std.debug.print("{s}: {s}\n", .{ call.value, refused.output });
+        }
+        if (std.mem.eql(u8, call.name, "codemode")) {
+            try testing.expectEqual(@as(usize, 1), refused.nested_ends.len);
+            const child = refused.nested_ends[0];
+            try testing.expectEqualStrings("call_fake_1/1", child.call_id);
+            try testing.expect(child.is_error);
+            try testing.expectEqualStrings(case.text, child.output);
+        } else {
+            try testing.expect(refused.is_error);
+            try testing.expectEqualStrings(case.text, refused.output);
+        }
+        try testing.expectEqual(@as(usize, 1), refused.audit.len);
+        try testing.expect(std.mem.endsWith(u8, refused.audit[0], "|deny|floor"));
+    }
+    // A literal nested call: the pre-run check refuses the script with the lock text.
+    const literal = try run_policy_call(arena, base, policy, .{
+        .value = "return tools.write{path='.env', content='x'}",
+        .mode = .full,
+    });
+    if (std.mem.find(u8, literal.output, lock ++ "writes to .env*") == null) {
+        std.debug.print("literal: {s}\n", .{literal.output});
+    }
+    try testing.expect(literal.is_error);
+    try testing.expect(std.mem.startsWith(u8, literal.output, prerun_module.REFUSED) or
+        std.mem.find(u8, literal.output, "\n" ++ prerun_module.REFUSED) != null);
+    try testing.expect(std.mem.find(u8, literal.output, lock ++ "writes to .env*") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, worktrees ++ "/root/.env", .{}));
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("mode=auto", try tmp.dir.readFile(io, state, &buffer));
+}
+
+test "runner process: read-only mode refuses direct and computed bash at dispatch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root");
+    try tmp.dir.createDirPath(testing.io, "home");
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const direct = try run_policy_call(arena, base, "{}", .{
+        .mode = .read_only,
+        .name = "bash",
+        .arg = "command",
+        .value = "printf forbidden",
+    });
+    const nested = try run_policy_call(arena, base, "{}", .{
+        .mode = .read_only,
+        .value =
+        \\local args = json.decode('{"command":"printf forbidden"}')
+        \\return tools.bash(args)
+        ,
+    });
+    try testing.expect(direct.is_error);
+    try testing.expect(nested.is_error);
+    try testing.expectEqual(@as(usize, 1), nested.nested_ends.len);
+    const child = nested.nested_ends[0];
+    try testing.expect(child.is_error);
+    try testing.expectEqualStrings("call_fake_1/1", child.call_id);
+    try testing.expectEqualStrings(
+        "Blocked by ymir's read-only mode (the user did not allow it).",
+        direct.output,
+    );
+    try testing.expectEqualStrings(direct.output, child.output);
+    try testing.expectEqualStrings("", direct.details);
+    try testing.expectEqualStrings("", child.details);
+    for ([_]PolicyScriptRun{ direct, nested }) |result| {
+        try testing.expectEqual(@as(usize, 1), result.audit.len);
+        try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
+    }
+}
+
+test "runner process: cancellation stops direct and nested bash before their marker writes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root");
+    try tmp.dir.createDirPath(testing.io, "home");
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const direct = try run_policy_call(arena, base, "{}", .{
+        .stopped = true,
+        .name = "bash",
+        .value =
+        \\{"command":"printf ran > cancelled-marker","timeout":2}
+        ,
+    });
+    try testing.expect(direct.is_error);
+    try testing.expectEqualStrings("interrupted", direct.output);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(testing.io, "root/cancelled-marker", .{}),
+    );
+
+    const nested = try run_policy_call(arena, base, "{}", .{
+        .stopped = true,
+        .value =
+        \\{"code":"text(tools.bash{command='printf ran > cancelled-cm-marker', timeout=2})"}
+        ,
+    });
+    try testing.expect(nested.is_error);
+    try testing.expect(std.mem.startsWith(u8, nested.output, "[stopped]\ncancelled"));
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.access(testing.io, "root/cancelled-cm-marker", .{}),
+    );
+}
+
+test "runner process: project scripts with -c in their arguments run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const tool =
+        \\import sys
+        \\print("project utility: " + " ".join(sys.argv[1:]))
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/project tool.py", .data = tool });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/project_module.py", .data = tool });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const script_run = try run_policy_script(arena, base, "{\"rules\":[{\"allow\":\"exec *\"}]}",
+        \\text(tools.bash{command="python3 'project tool.py' -c preserved", timeout=5})
+        \\text(tools.bash{command="python3 -m project_module module-success", timeout=5})
+    );
+    if (script_run.is_error) std.debug.print("{s}\n", .{script_run.output});
+    try testing.expect(!script_run.is_error);
+    const output = script_run.output;
+    try testing.expect(std.mem.find(u8, output, "project utility: -c preserved") != null);
+    try testing.expect(std.mem.find(u8, output, "project utility: module-success") != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "Blocked by") == null);
+    try testing.expectEqual(@as(usize, 0), script_run.audit.len);
 }
 
 test "runner process: an untrusted tree loads no instructions, project checks or notes and has one notice; trusted, today's loads" {

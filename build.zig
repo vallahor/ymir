@@ -196,6 +196,11 @@ pub fn build(b: *std.Build) void {
     // The doc check builds the C plugin example of docs/plugins.md with this zig.
     doc_check.addArg(b.graph.zig_exe);
     b.step("doc_check", "Check the public docs").dependOn(&doc_check.step);
+    // `zig build parity_ledger -- --scope AREA,...`: the reference parity ledger check.
+    const parity_ledger = script_step(b, exe, "tools/parity_ledger.lua");
+    parity_ledger.addPassthruArgs();
+    b.step("parity_ledger", "Check the parity ledger (--scope AREA,... after --)")
+        .dependOn(&parity_ledger.step);
     // `zig build state_conformance -- --writer BIN --reader BIN`: no binary argument is added.
     const state_conformance = b.addRunArtifact(exe);
     state_conformance.setCwd(b.path("."));

@@ -487,6 +487,8 @@ pub const Options = struct {
     proxy: ?*Proxy = null,
     /// The working folder of every shell.
     root: []const u8,
+    /// The user's home: a file tool's `~`. "": `~` is a folder name.
+    home: []const u8 = "",
     /// The environment every shell gets (the sandbox keeps the keys its profile allows).
     env: []const []const u8,
     /// Where cut outputs go.

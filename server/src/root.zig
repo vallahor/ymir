@@ -232,6 +232,7 @@ test {
     _ = @import("codemode/file_helpers_test.zig");
     _ = @import("codemode/stream.zig");
     _ = @import("codemode/tooling.zig");
+    _ = @import("codemode/native_eval_test.zig");
     _ = @import("codemode/vm_golden_test.zig");
     _ = @import("codemode/helpers.zig");
     _ = @import("codemode/helpers_test.zig");

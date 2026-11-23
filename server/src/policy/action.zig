@@ -109,6 +109,8 @@ pub const Layer = enum(u8) {
     worker_chain,
     role,
     mode,
+    /// The inline-code policy (`inline_code.zig`): a refusal before any rule.
+    inline_code,
 };
 
 /// The layer names of the audit log and the texts.
@@ -121,6 +123,7 @@ pub const LAYER_NAMES = std.EnumArray(Layer, []const u8).init(.{
     .worker_chain = "worker",
     .role = "role",
     .mode = "mode",
+    .inline_code = "inline_code",
 });
 
 pub fn layer_name(layer: Layer) []const u8 {
@@ -134,7 +137,7 @@ pub const TEXT_LAYERS = [_]Layer{ .global, .project_shared, .project_local, .ses
 pub fn is_user_owned(layer: Layer) bool {
     return switch (layer) {
         .global, .project_local, .session => true,
-        .floor, .project_shared, .worker_chain, .role, .mode => false,
+        .floor, .project_shared, .worker_chain, .role, .mode, .inline_code => false,
     };
 }
 
@@ -142,6 +145,8 @@ pub fn is_user_owned(layer: Layer) bool {
 /// nothing. `workspace` is the worker's worktree, else the project.
 pub const Roots = struct {
     home: []const u8 = "",
+    /// An additional lock root, never used to expand a tool argument.
+    account_home: []const u8 = "",
     project: []const u8 = "",
     workspace: []const u8 = "",
     tmp: []const u8 = "",
