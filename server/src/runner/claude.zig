@@ -182,6 +182,7 @@ pub fn route_of(entries: []const Registry.Entry) Route {
         const strategy = entry.descriptor.provider.credential_strategy orelse continue;
         switch (strategy) {
             .@"claude-subscription" => return .native,
+            .@"chatgpt-oauth" => {},
         }
     }
     return .child;
@@ -326,11 +327,13 @@ pub const BackendAgent = struct {
     /// The runner gives the model at the start of each turn: the route settles first.
     fn forward_select_model(context: *anyopaque, model: []const u8) error{OutOfMemory}!void {
         const backend_agent = from(context);
+        const generation = if (backend_agent.registry) |registry| registry.generation else null;
+        if (generation != backend_agent.generation) try backend_agent.refresh();
         try backend_agent.current().select_model(model);
         return backend_agent.refresh();
     }
 
-    /// A claude-code session lists Claude's models on both routes.
+    /// The native route lists native providers; the child keeps its own aliases.
     fn forward_models(
         context: *anyopaque,
         arena: std.mem.Allocator,
@@ -338,7 +341,10 @@ pub const BackendAgent = struct {
         const backend_agent = from(context);
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native.models(arena),
-            .@"claude-code" => &MODELS,
+            .@"claude-code" => switch (backend_agent.route) {
+                .native => backend_agent.native.models(arena),
+                .child => &MODELS,
+            },
         };
     }
 
@@ -350,7 +356,10 @@ pub const BackendAgent = struct {
         const backend_agent = from(context);
         return switch (backend_agent.backend) {
             .ymir, .fake => backend_agent.native.usable(arena, model),
-            .@"claude-code" => agent_module.listed(&MODELS, model),
+            .@"claude-code" => switch (backend_agent.route) {
+                .native => backend_agent.native.usable(arena, model),
+                .child => agent_module.listed(&MODELS, model),
+            },
         };
     }
 

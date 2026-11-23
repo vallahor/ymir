@@ -109,9 +109,10 @@ pub fn draw(
     var action: Action = .none;
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
+    const name = status.model_chip_name();
     const key = view_key.hash(.{ .composer = .{
         .width = width,
-        .model = status.model(),
+        .model = name,
         .mode = status.current[status_file.MODE_SETTING],
         .sandbox = status.current[status_file.SANDBOX_SETTING],
         .thinking = @as([]const u8, level orelse ""),
@@ -132,7 +133,6 @@ pub fn draw(
         const mode = status.access_label();
         var access_buffer: [64]u8 = undefined;
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
-        const name = status.model_chip_name();
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         const model = if (name.len == 0)
             ""

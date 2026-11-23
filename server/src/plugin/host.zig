@@ -27,6 +27,7 @@ const Plugin = @import("invoke.zig");
 const LuaPlugin = @import("lua_plugin.zig");
 const service_module = @import("service.zig");
 const Outcome = Plugin.Outcome;
+const provider_hook = @import("provider_hook.zig");
 
 gpa: Allocator,
 io: Io,
@@ -713,6 +714,67 @@ pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
         .generation = host.registry.generation,
         .plugins = items,
     }, .{});
+}
+
+/// Called on the runner thread with an index from the current publication.
+pub fn provider_link(host: *Host, index: usize) provider_hook.Link {
+    return .{
+        .context = host,
+        .owner = .{
+            .entry = @fromBackingInt(@as(u32, @intCast(index))),
+            .generation = host.registry.generation,
+        },
+        .invoke_fn = invoke_provider,
+    };
+}
+
+fn invoke_provider(
+    context: *anyopaque,
+    arena: Allocator,
+    owner: provider_hook.Owner,
+    phase: provider_hook.Phase,
+    input: []const u8,
+) provider_hook.Error![]const u8 {
+    const host: *Host = @ptrCast(@alignCast(context));
+    if (!host.mutex.tryLock()) return error.ProviderHookRefused;
+    defer host.mutex.unlock(host.io);
+    const entry = host.provider_entry(owner) orelse return error.ProviderHookRefused;
+    const provider = entry.descriptor.provider;
+    const active = host.active_index(entry.plugin) orelse return error.ProviderHookRefused;
+    if (host.revoked.isSet(active)) return error.ProviderHookRefused;
+    const operation = switch (phase) {
+        .request, .response => operation: {
+            if (provider.hook != .response or provider.wire == .custom)
+                return error.ProviderHookRefused;
+            break :operation @tagName(phase);
+        },
+        .models_request, .models_response => operation: {
+            if (provider.models_origin == null or host.active[active].runtime != .native)
+                return error.ProviderHookRefused;
+            break :operation if (phase == .models_request) "models.request" else "models.response";
+        },
+    };
+    const name = try arena.print("provider.{s}.{s}", .{ provider.id, operation });
+    const outcome = try host.active[active].as_plugin().invoke(arena, name, input);
+    if (outcome.is_error or outcome.text.len > Plugin.PAYLOAD_BYTES_MAX)
+        return error.ProviderHookRefused;
+    return outcome.text;
+}
+
+pub fn provider_available(host: *Host, owner: provider_hook.Owner) bool {
+    if (!host.mutex.tryLock()) return false;
+    defer host.mutex.unlock(host.io);
+    const entry = host.provider_entry(owner) orelse return false;
+    const active = host.active_index(entry.plugin) orelse return false;
+    return !host.revoked.isSet(active);
+}
+
+fn provider_entry(host: *const Host, owner: provider_hook.Owner) ?Registry.Entry {
+    if (owner.generation != host.registry.generation) return null;
+    const index = @backingInt(owner.entry);
+    if (index >= host.registry.entries.len) return null;
+    const entry = host.registry.entries[index];
+    return if (entry.descriptor == .provider) entry else null;
 }
 
 pub const UsageEntry = enum(u32) { _ };

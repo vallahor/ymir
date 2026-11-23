@@ -258,6 +258,9 @@ pub const Status = struct {
     row_id: ymui.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
+    model_label: [MODEL_BYTES_MAX]u8 = undefined,
+    model_label_len: u8 = 0,
+    model_catalog_due: bool = false,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
     no_key: bool = false,
     /// The session's working tree is not trusted: `x-ymir/state` gives `workspaceTrust` with
@@ -361,8 +364,22 @@ pub const Status = struct {
         return status.model_bytes[0..status.model_len];
     }
 
-    /// The chip shows the model ID; writes and effort lookup use the qualified name.
+    /// Only the active provider and id select a name. The setting still holds the id.
+    pub fn set_model_catalog(status: *Status, models: []const wire.ModelInfo) void {
+        status.model_label_len = 0;
+        const provider, const id = std.mem.cutScalar(u8, status.model(), '/') orelse return;
+        for (models[0..@min(models.len, 65_536)]) |row| {
+            if (!std.mem.eql(u8, row.provider, provider)) continue;
+            if (!std.mem.eql(u8, row.id, id)) continue;
+            const label = markdown.clip_utf8(row.name, MODEL_BYTES_MAX);
+            @memcpy(status.model_label[0..label.len], label);
+            status.model_label_len = @intCast(label.len);
+            return;
+        }
+    }
+
     pub fn model_chip_name(status: *const Status) []const u8 {
+        if (status.model_label_len != 0) return status.model_label[0..status.model_label_len];
         _, const id = std.mem.cutScalar(u8, status.model(), '/') orelse
             return status.model();
         return id;
@@ -413,7 +430,10 @@ pub const Status = struct {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
                 else => "",
             };
-            if (!std.mem.eql(u8, status.model(), name)) status.usage.source_changed();
+            if (!std.mem.eql(u8, status.model(), name)) {
+                status.model_label_len = 0;
+                status.usage.source_changed();
+            }
             @memcpy(status.model_bytes[0..name.len], name);
             status.model_len = @intCast(name.len);
             return;

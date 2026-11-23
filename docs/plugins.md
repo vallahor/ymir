@@ -134,7 +134,7 @@ emit of JSON text.
 
 A provider descriptor has `kind: "provider"`, `id`, `wire` and `base`. Optional fields are
 `key_env`, `credential_strategy`, `models` (rows with `id`, `name` and `window`), `hook`,
-`provider_api`, `framing`, `description`, `override`, `usage_api` and `usage_origin`.
+`provider_api`, `framing`, `description`, `override`, `models_api`, `usage_api` and `usage_origin`.
 `wire` is `anthropic`, `responses`, `openai` or `custom`. With `custom`, the plugin builds the request and reads the
 frames, and the descriptor has `"provider_api":1`; the server owns HTTP, framing (`ndjson` or `sse`) and
 cancellation.
@@ -164,6 +164,30 @@ tool starts that the request did not offer, when an event comes after `stop` or 
 without one of them. Counts are nonnegative integers. `examples/plugins/custom_wire_lua/plugin.lua` and
 `examples/plugins/custom_wire_native/plugin.zig` are the same provider in Lua and in Zig; the tests in
 `server/src/plugin/custom_wire_test.zig` stream both through the server's runner.
+
+On a known wire, `"hook":"response"` enables the request hook and the response hook. The server
+keeps the mapped request for a login resend and changes only its authorization header. The response
+hook gets `{"message":{"role":"assistant","content":[...]},"tools":[...]}` after the answer is
+assembled. Tools have `name`, `description` and `parameters` (a JSON Schema object). The hook
+returns the assistant message. It can restore tool names to names offered in `tools`; the server
+keeps the original call ids, arguments, text and thinking. No tool runs before this check.
+
+### Provider model catalog
+
+A native provider on a known wire can declare `"models_api":1`. Its `base` must use HTTPS.
+Only the enabled owner of the published provider gets the catalog calls.
+
+1. `provider.<id>.models.request` gets `{"version":1}`. It emits `{"method":"GET","path":TEXT}`.
+   The path starts with one `/` and has at most 2048 bytes. The host chooses the origin from
+   `base` and supplies credentials and headers. It does not follow redirects.
+2. On HTTP 200, `provider.<id>.models.response` gets `{"version":1,"status":200,"body":TEXT}`.
+   The body is UTF-8, at most 128 KiB before encoding. The hook emits
+   `{"version":1,"models":[{"id":TEXT,"name":TEXT,"window":UINT32}]}`. A window of zero is
+   unknown. At most 256 distinct rows are accepted.
+
+The callbacks do no I/O and receive no credential. `model/list` uses validated live rows in
+place of the descriptor rows. On a failed refresh it keeps the last good rows for the same
+credential and publication, or uses the descriptor rows if no read has succeeded.
 
 ### Provider account usage
 

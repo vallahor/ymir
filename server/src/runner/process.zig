@@ -1508,11 +1508,16 @@ fn wake_loop(context: ?*anyopaque) void {
     };
 }
 
+const provider_catalog = @import("../plugin/provider_catalog.zig");
+const provider_hook = @import("../plugin/provider_hook.zig");
+
 const ModelConfig = struct {
     descriptor: descriptor_module.Descriptor,
     model: []const u8,
     secret: []const u8,
     window: u64 = Native.WINDOW_DEFAULT,
+    credential_strategy: ?plugin.descriptor.CredentialStrategy = null,
+    hooked: bool = false,
 };
 
 /// The bench runner's context size in tokens: a main session folds past it, over the `context`
@@ -1537,6 +1542,13 @@ fn login_of(
     entries: []const plugin.Registry.Entry,
     config: ModelConfig,
 ) ?Native.Login {
+    if (config.credential_strategy) |strategy| return switch (strategy) {
+        .@"chatgpt-oauth" => if (chatgpt) |login| login.login() else null,
+        .@"claude-subscription" => if (config.secret.len == 0)
+            (if (claude_login) |login| login.login() else null)
+        else
+            null,
+    };
     const descriptor = config.descriptor;
     if (std.mem.eql(u8, descriptor.id, ChatgptLogin.PROVIDER)) {
         // An overriding plugin uses its own credential, not the built-in login.
@@ -1609,6 +1621,7 @@ const WorkerModelControl = struct {
                     entries,
                     stored,
                 );
+                native.config.transport.provider = hook_of(native.fold_plugins, stored);
                 native.use_model(.{
                     .descriptor = descriptor,
                     .credential = .{ .secret = stored.secret },
@@ -1882,13 +1895,11 @@ fn model_usable(
         return agent_module.listed(chatgpt, full);
     }
     const config = try model_of(arena, full, env, entries) orelse return false;
-    // The Claude subscription can read its login on the first request.
-    if (std.mem.eql(u8, config.descriptor.id, ClaudeLogin.PROVIDER)) return true;
-    return config.descriptor.key_env.len == 0 or config.secret.len > 0;
+    // A host login can provide its token on the first request.
+    return can_use(config);
 }
 
-/// The environment variable of a Claude login token (`claude setup-token`): a
-/// claude-subscription provider reads its credential there; its `key_env` is not read.
+/// A Claude Code token from the environment is a fallback to the explicit Ymir token.
 const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The published provider plugin `id`. `claude-code` names the first claude-subscription
@@ -1907,6 +1918,7 @@ fn plugin_provider_of(
             .@"claude-subscription" => if (subscription == null) {
                 subscription = provider;
             },
+            .@"chatgpt-oauth" => {},
         }
     }
     if (std.mem.eql(u8, id, claude_module.PROVIDER)) return subscription;
@@ -1935,10 +1947,16 @@ fn plugin_model_of(
         .anthropic => .api_key_header,
         .responses, .chat, .custom => .bearer,
     };
+    var quirks: descriptor_module.Quirks = .{};
     if (provider.credential_strategy) |strategy| switch (strategy) {
         .@"claude-subscription" => {
             auth = .subscription;
-            key_env = CLAUDE_TOKEN_ENV;
+            key_env = ClaudeLogin.TOKEN_ENV;
+        },
+        .@"chatgpt-oauth" => {
+            auth = .subscription;
+            key_env = ChatgptLogin.ACCESS_ENV;
+            quirks = descriptor_module.find(ChatgptLogin.PROVIDER).?.quirks;
         },
     };
     const window = for (provider.models) |listed| {
@@ -1948,8 +1966,16 @@ fn plugin_model_of(
     // history and explicit cache marks.
     const flags: descriptor_module.Flags = switch (wire) {
         .anthropic => descriptor_module.find("anthropic").?.flags,
-        .responses, .chat, .custom => .{},
+        .responses => if (provider.credential_strategy == .@"chatgpt-oauth")
+            descriptor_module.find(ChatgptLogin.PROVIDER).?.flags
+        else
+            .{},
+        .chat, .custom => .{},
     };
+    var secret = if (key_env.len > 0) env.get(key_env) orelse "" else "";
+    if (secret.len == 0 and provider.credential_strategy == .@"claude-subscription") {
+        secret = env.get(CLAUDE_TOKEN_ENV) orelse "";
+    }
     return .{
         .descriptor = .{
             .id = try arena.dupe(u8, provider.id),
@@ -1958,11 +1984,25 @@ fn plugin_model_of(
             .wire = wire,
             .key_env = try arena.dupe(u8, key_env),
             .flags = flags,
+            .quirks = quirks,
         },
+        .credential_strategy = provider.credential_strategy,
+        .hooked = provider.hook == .response,
         .model = model,
-        .secret = if (key_env.len > 0) env.get(key_env) orelse "" else "",
+        .secret = secret,
         .window = window,
     };
+}
+
+fn hook_of(host_maybe: ?*plugin.Host, config: ModelConfig) ?provider_hook.Link {
+    if (!config.hooked) return null;
+    const host = host_maybe orelse return null;
+    for (host.registry.entries, 0..) |entry, index| {
+        if (entry.descriptor != .provider) continue;
+        if (std.mem.eql(u8, entry.descriptor.provider.id, config.descriptor.id))
+            return host.provider_link(index);
+    }
+    return null;
 }
 
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
@@ -2172,6 +2212,8 @@ const Models = struct {
     /// The ChatGPT subscription's models from its `/models`: read once, at the start or at
     /// the first use with a token; a key change reads nothing again.
     chatgpt_listing: chatgpt_models.Listing,
+    provider_catalogs: [plugin.descriptor.DESCRIPTORS_MAX]?provider_catalog.Cache.Slot =
+        @splat(null),
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -2273,6 +2315,7 @@ const Models = struct {
         models.fake.deinit();
         models.model_arena.deinit();
         models.chatgpt_listing.deinit();
+        models.clear_provider_catalogs();
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -2391,6 +2434,7 @@ const Models = struct {
             .model = found.model,
             .credential = .{ .secret = found.secret },
             .login = login,
+            .provider = hook_of(models.fold_plugins, found),
             .thinking = std.meta.stringToEnum(Native.thinking_module.Level, level),
         };
     }
@@ -2403,7 +2447,9 @@ const Models = struct {
             // A plugin reload published a new set: the same setting may name another provider.
             if (models.generation != registry.generation) {
                 models.generation = registry.generation;
+                models.clear_provider_catalogs();
                 models.selected.clearRetainingCapacity();
+                models.selected_once = false;
             }
         }
         if (models.keys) |keys| {
@@ -2500,6 +2546,7 @@ const Models = struct {
         }
         models.native.config.window = config.window;
         models.native.config.login = login_of(models.chatgpt, models.claude_login, entries, config);
+        models.native.config.transport.provider = hook_of(models.fold_plugins, config);
         models.native.config.fallback = fallback;
         models.native.config.prewalk = prewalk;
         models.put_tools_mode(tools_mode);
@@ -2600,7 +2647,6 @@ const Models = struct {
     /// The ChatGPT subscription's own models: read once, when the provider has its token, as
     /// the reference reads the catalog of each connected provider once.
     fn chatgpt_listed(models: *Models) error{OutOfMemory}![]const agent_module.Model {
-        if (models.chatgpt_listing.read) return models.chatgpt_listing.models;
         if (models.fake_only) return &.{};
         var scratch: std.heap.ArenaAllocator = .init(models.gpa);
         defer scratch.deinit();
@@ -2611,6 +2657,8 @@ const Models = struct {
             &.{};
         const full = chatgpt_models.PROVIDER ++ "/models";
         const config = try model_of(arena, full, models.env, entries) orelse return &.{};
+        if (plugin_provider_of(entries, chatgpt_models.PROVIDER) != null) return &.{};
+        if (models.chatgpt_listing.read) return models.chatgpt_listing.models;
         if (!std.mem.eql(u8, config.descriptor.id, chatgpt_models.PROVIDER)) return &.{};
         if (config.secret.len == 0) return &.{};
         const base = config.descriptor.base_url;
@@ -2622,7 +2670,86 @@ const Models = struct {
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Model {
         const models = from(context);
-        return listed_models(arena, models.env, try models.chatgpt_listed());
+        const builtins = try listed_models(arena, models.env, try models.chatgpt_listed());
+        const host = models.fold_plugins orelse return builtins;
+        var list: std.ArrayList(agent_module.Model) = .empty;
+        for (builtins) |row| {
+            if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
+            try list.append(arena, row);
+        }
+        var budget: u8 = 1;
+        for (host.registry.entries, 0..) |entry, index| {
+            if (entry.descriptor != .provider) continue;
+            const provider = entry.descriptor.provider;
+            if (provider.wire == .custom) continue;
+            const link = host.provider_link(index);
+            if (!host.provider_available(link.owner)) continue;
+            const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse
+                provider.models;
+            for (rows, 0..) |row, row_index| {
+                for (rows[0..row_index]) |prior| {
+                    if (std.mem.eql(u8, prior.id, row.id)) break;
+                } else try append_provider_model(arena, &list, provider.id, row);
+            }
+        }
+        return list.items;
+    }
+
+    fn clear_provider_catalogs(models: *Models) void {
+        for (&models.provider_catalogs) |*slot| {
+            if (slot.*) |*cache| cache.deinit();
+            slot.* = null;
+        }
+    }
+
+    fn live_catalog(
+        models: *Models,
+        arena: std.mem.Allocator,
+        provider: plugin.descriptor.Provider,
+        link: provider_hook.Link,
+        budget: *u8,
+    ) error{OutOfMemory}!?[]const plugin.descriptor.Model {
+        if (models.fake_only or provider.models_origin == null) return null;
+        const services = models.fold_plugins.?.services orelse return null;
+        const config = (try plugin_model_of(arena, provider, "", models.env)) orelse return null;
+        var credential = config.secret;
+        if (credential.len == 0 and provider.credential_strategy == .@"claude-subscription") {
+            // Optional metadata must not run the child or start sign-in just to renew.
+            if (models.claude_login) |login| switch (try login.read(arena)) {
+                .token => |token| credential = token,
+                .failure => {},
+            };
+        }
+        var token_buffer: [@import("../providers/adapter.zig").CREDENTIAL_BYTES_MAX]u8 = undefined;
+        if (provider.credential_strategy == .@"chatgpt-oauth") {
+            if (models.chatgpt) |login| {
+                credential = login.token_now(.{ .secret = credential }, &token_buffer).secret;
+            }
+        }
+        const slot = &models.provider_catalogs[@backingInt(link.owner.entry)];
+        const generation = if (models.keys) |keys| keys.generation else 0;
+        const cache = provider_catalog.Cache.Slot.prepare(slot, link.owner, generation, credential);
+        if (config.descriptor.key_env.len > 0 and credential.len == 0) return null;
+        const now = models.clock.wall_ms();
+        if (now >= cache.due_ms and budget.* > 0) {
+            budget.* -= 1;
+            try cache.refresh(models.gpa, now, link, services.transport, provider, credential);
+        }
+        return cache.rows;
+    }
+
+    fn append_provider_model(
+        arena: std.mem.Allocator,
+        list: *std.ArrayList(agent_module.Model),
+        provider: []const u8,
+        row: plugin.descriptor.Model,
+    ) error{OutOfMemory}!void {
+        try list.append(arena, .{
+            .provider = provider,
+            .id = try arena.dupe(u8, row.id),
+            .name = try arena.dupe(u8, row.name),
+            .context_window = if (row.window == 0) -1 else row.window,
+        });
     }
 
     fn vt_usable(
@@ -4033,6 +4160,156 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expect(try model_of(arena, "gone/x", &env, &.{}) == null);
 }
 
+const CatalogReceiver = struct {
+    calls: u8 = 0,
+    valid: bool = true,
+
+    fn send(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        request: plugin.service.Send,
+    ) plugin.service.Transport.Error!plugin.service.Response {
+        const receiver: *CatalogReceiver = @ptrCast(@alignCast(context));
+        receiver.calls +|= 1;
+        receiver.valid = receiver.valid and request.method == .GET and request.body == null and
+            request.headers.len == 0 and
+            std.mem.eql(u8, request.origin, "https://label.invalid") and
+            std.mem.eql(u8, request.url, "https://label.invalid/v1/models") and
+            std.mem.eql(u8, request.authorization, "Bearer label-key");
+        return switch (receiver.calls) {
+            1 => .{ .status = 503, .body = "unavailable" },
+            2 => .{ .status = 200, .body = "quartz" },
+            3 => .{ .status = 200, .body = "copper" },
+            else => error.Transport,
+        };
+    }
+};
+
+test "provider catalog: model/list uses the enabled native catalog and keeps the id on refresh" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("LABEL_KEY", "label-key");
+    var receiver: CatalogReceiver = .{};
+    var host: plugin.Host = try .init(gpa, io, .{
+        .root = root,
+        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
+        .services = .{
+            .transport = .{ .context = &receiver, .send_fn = CatalogReceiver.send },
+            .credentials = .of_environ(&env),
+        },
+    });
+    defer host.deinit();
+    try catalog_package(arena, tmp.dir, root, &host);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models = plugin_models(&env, &clock, &host.registry);
+    defer models.deinit();
+    models.fold_plugins = &host;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = models.agent(),
+        .clock = clock.clock(),
+        .plugins = &host,
+    });
+    defer runner.close();
+    try catalog_reply(&runner, &out);
+    try testing.expect(std.mem.find(u8, out.written(), "Offline Label") != null);
+    try testing.expectEqual(1, receiver.calls);
+    clock.advance_ns(10_000 * std.time.ns_per_ms);
+    try catalog_reply(&runner, &out);
+    const model_row = "\"provider\":\"label-fixture\",\"id\":\"new-route-42\",\"name\":";
+    try testing.expect(std.mem.find(u8, out.written(), model_row ++ "\"Quartz Finch\"") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Offline Label") == null);
+    try catalog_reply(&runner, &out);
+    try testing.expectEqual(2, receiver.calls);
+    clock.advance_ns(60_000 * std.time.ns_per_ms);
+    try catalog_reply(&runner, &out);
+    try testing.expect(std.mem.find(u8, out.written(), model_row ++ "\"Copper Kite\"") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "Quartz Finch") == null);
+    try testing.expectEqual(3, receiver.calls);
+    try testing.expect(receiver.valid);
+    try catalog_hooks(arena, &host);
+    try host.set(arena, "label-fixture", .disable, null);
+    try catalog_reply(&runner, &out);
+    try testing.expect(std.mem.find(u8, out.written(), "label-fixture") == null);
+    try testing.expectEqual(3, receiver.calls);
+}
+
+fn catalog_hooks(arena: std.mem.Allocator, host: *plugin.Host) !void {
+    const testing = std.testing;
+    const types = @import("../providers/types.zig");
+    try testing.expectEqual(1, host.registry.entries.len);
+    const link = host.provider_link(0);
+    const mapped = try provider_hook.request(link, arena, .{
+        .url = "https://label.invalid/v1/chat/completions",
+        .headers = &.{.{ .name = "authorization", .value = "Bearer label-key" }},
+        .body = "{\"input\":\"original\"}",
+        .model = "new-route-42",
+        .credential = "label-key",
+    });
+    try testing.expectEqualStrings("{}", mapped.body);
+    var blocks = [_]types.Block{.{ .tool_call = .{
+        .id = "call-1",
+        .name = "remote-name",
+        .args_json = "{\"preserve\":true}",
+    } }};
+    try provider_hook.response(link, arena, &blocks, &.{.{
+        .name = "local-name",
+        .description = "Use the local tool",
+        .schema = "{}",
+    }});
+    try testing.expectEqualStrings("local-name", blocks[0].tool_call.name);
+    try testing.expectEqualStrings("{\"preserve\":true}", blocks[0].tool_call.args_json);
+}
+
+fn catalog_package(
+    arena: std.mem.Allocator,
+    dir: std.Io.Dir,
+    root: []const u8,
+    host: *plugin.Host,
+) !void {
+    const io = std.testing.io;
+    try dir.createDirPath(io, "package");
+    try dir.writeFile(io, .{
+        .sub_path = "package/plugin.json",
+        .data = "{\"id\":\"label-fixture\",\"version\":\"0.1.0\",\"contract\":1," ++
+            "\"experimental\":true,\"runtime\":\"native\",\"entry\":\"plugin.so\"," ++
+            "\"roles\":\"server\"}",
+    });
+    try std.Io.Dir.cwd().copyFile(
+        @import("test_options").provider_fixture,
+        dir,
+        "package/plugin.so",
+        io,
+        .{},
+    );
+    try host.install(arena, try std.fs.path.join(arena, &.{ root, "package" }), null);
+    try host.set(arena, "label-fixture", .trust, null);
+    try host.set(arena, "label-fixture", .enable, null);
+    try host.reload(arena, null);
+}
+
+fn catalog_reply(runner: *Runner, out: *std.Io.Writer.Allocating) !void {
+    out.clearRetainingCapacity();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\",\"params\":" ++
+        "{\"session\":\"s_1\"}}");
+}
+
 /// Models with no model in force over the published plugin set `registry`.
 fn plugin_models(
     env: *const std.process.Environ.Map,
@@ -4107,9 +4384,16 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     const descriptor = models.descriptors[models.slot];
     try testing.expectEqualStrings("claude-subscription", descriptor.id);
     try testing.expectEqual(descriptor_module.Auth.subscription, descriptor.auth);
-    try testing.expectEqualStrings(CLAUDE_TOKEN_ENV, descriptor.key_env);
+    try testing.expectEqualStrings(ClaudeLogin.TOKEN_ENV, descriptor.key_env);
     try testing.expectEqualStrings("token-1", models.native.config.credential.secret);
     try testing.expectEqualStrings("opus", models.agent().stats().model);
+
+    try env.put(ClaudeLogin.TOKEN_ENV, "explicit-token");
+    var login = ClaudeLogin.init(testing.allocator, testing.io, &env);
+    models.claude_login = &login;
+    try models.agent().select_model("claude-code/sonnet");
+    try testing.expectEqualStrings("explicit-token", models.native.config.credential.secret);
+    try testing.expect(models.native.config.login == null);
 }
 
 test "runner process: claude-code native route: the session's provider is claude-subscription" {
