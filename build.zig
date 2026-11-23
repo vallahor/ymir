@@ -74,21 +74,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }).createModule();
-    // Two modules on the same sources: the exe and check use `server`, the test run uses
-    // `server_test`. Only their `test_options` differ; the C libraries are built once.
-    const server = b.addModule("ymir_server", .{
+    // The executables and tests share the server sources, imports and C libraries.
+    var server_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("server/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-    });
-    const server_test = b.createModule(.{
-        .root_source_file = b.path("server/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    const modules = [_]*std.Build.Module{ server, server_test };
+    };
+    const server = b.addModule("ymir_server", server_options);
+    const server_test = b.createModule(server_options);
+    server_options.optimize = .ReleaseSafe;
+    const conformance_server = b.createModule(server_options);
+    const modules = [_]*std.Build.Module{ server, server_test, conformance_server };
     for (modules) |module| {
         module.addOptions("build_options", options);
         // The settings doc test compares docs/configuration.md with the settings table.
@@ -124,6 +121,7 @@ pub fn build(b: *std.Build) void {
     }
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
+    conformance_server.addOptions("test_options", no_fixture_options);
     const state_paths = b.createModule(.{
         .root_source_file = b.path("shared/state_paths.zig"),
         .target = target,
@@ -216,8 +214,18 @@ pub fn build(b: *std.Build) void {
     const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
 
-    // The project scripts run on the binary just built, from the repository root, on every OS.
-    const conformance = script_step(b, exe, "tools/conformance.lua");
+    // The pattern step-limit case takes over four billion steps. Optimize this server
+    // so the case can reach the limit before the timeout, with safety checks still on.
+    const conformance_exe = b.addExecutable(.{
+        .name = "ymir-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "ymir_server", .module = conformance_server }},
+        }),
+    });
+    const conformance = script_step(b, conformance_exe, "tools/conformance.lua");
     conformance.addPassthruArgs();
     b.step(
         "conformance",
