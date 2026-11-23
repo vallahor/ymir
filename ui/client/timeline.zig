@@ -282,6 +282,7 @@ pub const Timeline = struct {
     turn: Span = .{},
     /// Null: no turn yet.
     turn_status: ?wire.TurnStatus = null,
+    running_compactions: u32 = 0,
     /// The seq of the last durable event applied, or of the loaded snapshot.
     last_seq: i64 = 0,
     /// Each change of a row and each clear takes the next revision (it wraps at maxInt).
@@ -314,6 +315,7 @@ pub const Timeline = struct {
         timeline.session_status = .idle;
         timeline.turn = .{};
         timeline.turn_status = null;
+        timeline.running_compactions = 0;
         timeline.last_seq = 0;
         // Every row of a reader's cache is gone.
         timeline.revision +%= 1;
@@ -357,6 +359,10 @@ pub const Timeline = struct {
         const change: RowChange = .{ .row = index, .revision = timeline.revision };
         timeline.change_log[timeline.change_next] = change;
         timeline.change_next = (timeline.change_next + 1) % CHANGES_MAX;
+    }
+
+    pub fn busy(timeline: *const Timeline) bool {
+        return timeline.turn_status == .running or timeline.running_compactions > 0;
     }
 
     pub fn row_count(timeline: *const Timeline) u32 {
@@ -504,8 +510,11 @@ pub const Timeline = struct {
             if (data.answer) |answer| _ = try timeline.resolve(scratch, answer);
             return;
         }
-        const index = timeline.find(item.id) orelse try timeline.append_row(item.id, item.kind);
+        const previous = timeline.find(item.id);
+        const index = previous orelse try timeline.append_row(item.id, item.kind);
         var data = timeline.rows.get(index);
+        const was_compacting = previous != null and data.kind == .compaction and
+            data.state == .running;
         try timeline.set(&data.turn, item.turn orelse "");
         data.kind = item.kind;
         data.automatic = false;
@@ -660,6 +669,9 @@ pub const Timeline = struct {
             timeline.drop(detail_old.tool.block);
             timeline.drop(detail_old.tool.patch);
         }
+        const is_compacting = data.kind == .compaction and data.state == .running;
+        if (was_compacting) timeline.running_compactions -= 1;
+        if (is_compacting) timeline.running_compactions += 1;
         timeline.rows.set(index, data);
         timeline.touch(index);
     }

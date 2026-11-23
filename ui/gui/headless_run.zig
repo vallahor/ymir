@@ -622,6 +622,16 @@ const Runner = struct {
         try runner.app.switch_session(id, kind);
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
         runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
+        // Restore the draft after the retained prompts, as a full host snapshot does.
+        const composer = &runner.app.composer;
+        const has_draft = composer.editing == .none and
+            std.mem.trim(u8, composer.text(), " \t\r\n").len != 0;
+        const exclude = composer.exclude;
+        if (has_draft) try composer.leave(runner.gpa, id);
+        defer if (has_draft) {
+            composer.arrive(id);
+            composer.exclude = exclude;
+        };
         try runner.apply_lines(runner.scripted.items(.lines)[index].items);
         runner.app.restore_worker_order();
     }

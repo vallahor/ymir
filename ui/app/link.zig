@@ -875,6 +875,8 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         return .applied;
     }
     const before = app.timeline.revision;
+    const was_compacting = app.timeline.running_compactions > 0;
+    const draft_item = new_draft_item(app, event);
     const change = try app.timeline.apply(scratch, event);
     const item_event = event.type == .@"item.started" or event.type == .@"item.completed";
     if (change == .applied and item_event) {
@@ -884,6 +886,10 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         if (app.local_queue()) |q| q.due = true;
     }
     if (change == .applied and event.type == .@"item.completed") {
+        if (was_compacting and !app.timeline.busy()) {
+            if (app.local_queue()) |q| q.due = true;
+        }
+        if (draft_item) |item| take_draft(app, item);
         if (event.item) |item| {
             if (std.mem.eql(u8, app.shell_item(), item)) {
                 if (app.local_queue()) |q| q.due = true;
@@ -933,6 +939,23 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         },
         else => return change,
     }
+}
+
+fn new_draft_item(app: *const App, event: wire.Event) ?[]const u8 {
+    if (event.type != .@"item.completed" or app.timeline.turn_status != .running) return null;
+    if (app.composer.editing != .none or app.composer.text().len == 0) return null;
+    const item = event.item orelse return null;
+    if (app.timeline.find(item)) |index| {
+        if (app.timeline.row(index).state == .completed) return null;
+    }
+    return item;
+}
+
+fn take_draft(app: *App, item: []const u8) void {
+    const index = app.timeline.find(item) orelse return;
+    const row = app.timeline.row(index);
+    if (row.kind != .user_message or row.state != .completed or row.automatic) return;
+    if (std.mem.eql(u8, app.composer.text(), row.body)) app.composer.sent(false);
 }
 
 /// Only sessions with pending work stay subscribed. These events must not touch the active
