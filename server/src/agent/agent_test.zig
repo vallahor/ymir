@@ -3414,6 +3414,128 @@ test "image input: the runner sends prompt, steer and queue images and stores th
     try testing.expectEqual(3, std.mem.count(u8, reopened, url));
 }
 
+test "runner restart restores saved answer usage for session stats and read" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var home = try ymir_db.TestHome.init();
+    defer home.deinit();
+    var db = try home.open_db();
+    defer db.close();
+    try prices.put_manual(db, gpa, .{
+        .provider = "fake",
+        .model = "m",
+        .kind = .manual,
+        .source_url = "",
+        .fetched_at = 0,
+        .snapshot = "{\"rates\":{\"input\":1000,\"output\":25000}}",
+    });
+    var pricer: prices.DbPricer = .{ .db = db, .gpa = gpa };
+    var first: Harness = undefined;
+    try first.start(&.{
+        .{ .script = .{ .text = "first", .prompt_tokens = 100 } },
+        .{ .script = .{
+            .text = "second",
+            .deltas = 2,
+            .prompt_tokens = 30,
+            .cached_tokens = 7,
+            .cost = 0.25,
+        } },
+    }, false);
+    defer first.close();
+    first.native.config.pricer = pricer.pricer();
+    var options: Runner.Options = .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = first.native.agent(),
+        .clock = first.clock.clock(),
+        .lock_wait_ms = 0,
+    };
+    const before = before: {
+        var runner = try Runner.open(gpa, testing.io, &out.writer, options);
+        defer runner.close();
+        const MessageLog = @import("../runner/message_log.zig");
+        var message_log: MessageLog = .{ .db = runner.writer.db };
+        first.native.log = message_log.log();
+        for (0..2) |_| {
+            try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+                "\"params\":{\"session\":\"s_test\",\"input\":{\"text\":\"answer\"}}}");
+            for (0..10_000) |_| {
+                if (runner.waits_for_agent()) {
+                    try testing.io.sleep(.fromMilliseconds(1), .awake);
+                    runner.agent_woke();
+                }
+                if (!runner.wants_step()) break;
+                try runner.step();
+            }
+            try testing.expect(!runner.busy());
+        }
+        break :before try read_usage_replies(&runner, &out);
+    };
+    try first.finish();
+    try testing.expectEqual(2, first.server.bodies.items.len);
+    try testing.expectEqual(2, before.turns);
+    try testing.expectEqual(133, before.tokens);
+    try testing.expectEqual(123, before.input);
+    try testing.expectEqual(3, before.output);
+    try testing.expectEqual(7, before.cache_read);
+    try testing.expectEqual(0, before.cache_write);
+    try testing.expectEqual(@as(?i64, 32), before.context_tokens);
+    try testing.expectEqual(0.375, before.cost);
+    const cost = before.cost_accounting orelse return error.MissingCostAccounting;
+    try testing.expectEqual(0.25, cost.reported);
+    try testing.expectEqual(0.125, cost.estimated);
+    try testing.expectEqual(1, cost.known);
+    try testing.expectEqual(1, cost.estimates);
+    try testing.expectEqual(0, cost.unknown);
+
+    // The new runner answers both reads before it sends any new prompt.
+    var restarted: Harness = undefined;
+    try restarted.start(&.{}, false);
+    defer restarted.close();
+    options.agent = restarted.native.agent();
+    var runner = try Runner.open(gpa, testing.io, &out.writer, options);
+    defer runner.close();
+    try testing.expectEqualDeep(before, try read_usage_replies(&runner, &out));
+}
+
+fn read_usage_replies(
+    runner: *Runner,
+    out: *std.Io.Writer.Allocating,
+) !@import("../wire/protocol.zig").SessionStats {
+    const codec = @import("../wire/codec.zig");
+    const protocol = @import("../wire/protocol.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const params = "\"params\":{\"session\":\"s_test\"}}";
+    out.clearRetainingCapacity();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/stats\"," ++ params);
+    const stats = try codec.decode(
+        struct { result: protocol.SessionStats },
+        arena,
+        out.written(),
+        null,
+    );
+    out.clearRetainingCapacity();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\"," ++ params);
+    const read = try codec.decode(
+        struct { result: protocol.SessionReadResult },
+        arena,
+        out.written(),
+        null,
+    );
+    try testing.expectEqualDeep(stats.result, read.result.stats);
+    return stats.result;
+}
+
 test "runner restart delivers a saved prompt once to the fake provider" {
     try saved_prompt_after_restart(.queue);
 }

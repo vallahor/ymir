@@ -39,6 +39,7 @@ const files = @import("../settings/files.zig");
 const languages_module = @import("../settings/languages.zig");
 const Clock = @import("../clock.zig").Clock;
 const agent_module = @import("agent.zig");
+const MessageLog = @import("message_log.zig");
 const provider_types = @import("../providers/types.zig");
 const Folders = @import("folders.zig");
 const audit = @import("../policy/audit.zig");
@@ -124,6 +125,8 @@ queue: Queue = .{},
 /// The running turn's id; empty when idle.
 turn: std.ArrayList(u8) = .empty,
 turns: i64 = 0,
+/// Only the answers saved before this runner opened. Live call counters start at zero.
+saved_usage: MessageLog.SavedUsage = .{},
 /// The session's agent backend, settled at open.
 backend: Backend = .ymir,
 /// The open agent message: its id (empty: none) and its text so far.
@@ -408,6 +411,8 @@ pub const Options = struct {
     /// session.db in another place than the session folder (a worker run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
+    /// Seeded answers in a worker log are the caller's spend.
+    worker: bool = false,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
     plugins: ?*Host = null,
@@ -730,6 +735,15 @@ pub fn open(
     runner.home = try gpa.dupe(u8, options.home);
     errdefer gpa.free(runner.home);
     runner.backend = try runner.settle_backend(options.backend);
+    if (runner.backend == .ymir and !options.worker) {
+        runner.saved_usage = MessageLog.restore_usage(gpa, runner.writer.db) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => no_usage: {
+                std.log.warn("session: saved answer usage is not available: {t}", .{err});
+                break :no_usage .{};
+            },
+        };
+    }
     runner.turns = runner.count_turns() catch return error.Session;
     runner.end_stale_turn() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2960,23 +2974,28 @@ fn count_of(of: agent_module.Stats) protocol.UsageCount {
 
 fn stats(runner: *const Runner) protocol.SessionStats {
     const of = runner.agent.stats();
+    const saved = &runner.saved_usage;
+    const input = of.input +| saved.input;
+    const output = of.output +| saved.output;
+    const cache_read = of.cache_read +| saved.cache_read;
+    const cache_write = of.cache_write +| saved.cache_write;
     var out: protocol.SessionStats = .{
-        .tokens = of.input + of.output + of.cache_read + of.cache_write,
-        .cost = of.cost,
-        .context_tokens = of.context_tokens,
-        .context_window = of.context_window,
-        .input = of.input,
-        .output = of.output,
-        .cache_read = of.cache_read,
-        .cache_write = of.cache_write,
+        .tokens = input +| output +| cache_read +| cache_write,
+        .cost = of.cost + (saved.cost.reported + saved.cost.estimated),
+        .context_tokens = of.context_tokens orelse saved.context_tokens,
+        .context_window = if (of.context_window > 0) of.context_window else saved.context_window,
+        .input = input,
+        .output = output,
+        .cache_read = cache_read,
+        .cache_write = cache_write,
         .turns = runner.turns,
     };
-    if (of.model.len > 0) out.cost_accounting = .{
-        .reported = of.cost - of.estimated,
-        .estimated = of.estimated,
-        .known = of.reported,
-        .estimates = of.estimates,
-        .unknown = of.unknown,
+    if (of.model.len > 0 or saved.context_tokens != null) out.cost_accounting = .{
+        .reported = of.cost - of.estimated + saved.cost.reported,
+        .estimated = of.estimated + saved.cost.estimated,
+        .known = of.reported +| saved.cost.known,
+        .estimates = of.estimates +| saved.cost.estimates,
+        .unknown = of.unknown +| saved.cost.unknown,
         .input_usd = 0,
         .output_usd = 0,
         .cache_read_usd = 0,

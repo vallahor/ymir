@@ -1107,6 +1107,7 @@ pub fn run(
         .policy = policy_feed.sink(),
         .trust = trust_feed.sink(),
         .db_path = session_db,
+        .worker = worker_run != null,
         .plugins = &plugins,
         .backend = backend orelse first_backend(
             if (start_model.len > 0) start_model else init.environ_map.get("YMIR_MODEL") orelse "",

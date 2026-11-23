@@ -87,6 +87,106 @@ fn rows(context: ?*anyopaque, visit: transcript.Visit, sql: [:0]const u8, limit:
     }
 }
 
+const SavedCost = struct {
+    reported: f64 = 0,
+    estimated: f64 = 0,
+    known: i64 = 0,
+    estimates: i64 = 0,
+    unknown: i64 = 0,
+
+    fn valid(cost: SavedCost) bool {
+        return std.math.isFinite(cost.reported) and cost.reported >= 0 and
+            std.math.isFinite(cost.estimated) and cost.estimated >= 0 and
+            cost.known >= 0 and cost.estimates >= 0 and cost.unknown >= 0 and
+            (cost.known > 0 or cost.estimates > 0 or cost.unknown > 0);
+    }
+};
+
+const SavedAnswer = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cacheRead: i64 = 0,
+    cacheWrite: i64 = 0,
+    costAccounting: ?SavedCost = null,
+    cost: ?struct { total: f64 = 0 } = null,
+
+    fn accounting(answer: SavedAnswer) SavedCost {
+        if (answer.costAccounting) |cost| return if (cost.valid()) cost else .{ .unknown = 1 };
+        // Before costAccounting, only a positive total was known to be reported.
+        if (answer.cost) |cost| {
+            if (std.math.isFinite(cost.total) and cost.total > 0)
+                return .{ .reported = cost.total, .known = 1 };
+        }
+        return .{ .unknown = 1 };
+    }
+};
+
+pub const SavedUsage = struct {
+    input: i64 = 0,
+    output: i64 = 0,
+    cache_read: i64 = 0,
+    cache_write: i64 = 0,
+    context_tokens: ?i64 = null,
+    context_window: i64 = 0,
+    cost: SavedCost = .{},
+
+    fn add(usage: *SavedUsage, answer: SavedAnswer, window: i64) void {
+        const input = @max(0, answer.input);
+        const output = @max(0, answer.output);
+        const cache_read = @max(0, answer.cacheRead);
+        const cache_write = @max(0, answer.cacheWrite);
+        usage.input +|= input;
+        usage.output +|= output;
+        usage.cache_read +|= cache_read;
+        usage.cache_write +|= cache_write;
+        usage.context_tokens = input +| output +| cache_read +| cache_write;
+        usage.context_window = @max(0, window);
+        const cost = answer.accounting();
+        usage.cost.reported += cost.reported;
+        usage.cost.estimated += cost.estimated;
+        usage.cost.known +|= cost.known;
+        usage.cost.estimates +|= cost.estimates;
+        usage.cost.unknown +|= cost.unknown;
+    }
+};
+
+/// Reads saved answer usage in order, including answers that a fold took out of the context.
+/// The saved amounts do not change when the model price changes.
+pub fn restore_usage(
+    gpa: std.mem.Allocator,
+    db: sqlite.Db,
+) (sqlite.Error || error{ UsageLimit, OutOfMemory })!SavedUsage {
+    if (!try has_table(db)) return .{};
+    var statement = try db.prepare(
+        \\SELECT json_extract(data, '$.usage'), ctx_window FROM agent_message
+        \\WHERE CASE WHEN json_valid(data) THEN json_extract(data, '$.role') = 'assistant'
+        \\  AND json_type(data, '$.usage') = 'object' ELSE 0 END ORDER BY n
+    );
+    defer statement.finalize();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var usage: SavedUsage = .{};
+    for (0..transcript.ROWS_MAX) |_| {
+        if (!try statement.step()) return usage;
+        const answer = std.json.parseFromSliceLeaky(
+            SavedAnswer,
+            arena_state.allocator(),
+            statement.column_text(0),
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                _ = arena_state.reset(.retain_capacity);
+                continue;
+            },
+        };
+        usage.add(answer, statement.column_int(1));
+        _ = arena_state.reset(.retain_capacity);
+    }
+    if (try statement.step()) return error.UsageLimit;
+    return usage;
+}
+
 fn has_table(db: sqlite.Db) sqlite.Error!bool {
     var statement = try db.prepare(
         "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'agent_message'",
@@ -122,6 +222,29 @@ test "message log: an empty or a missing table gives an empty history" {
         const loaded = try load(arena_state.allocator(), &message_log);
         try testing.expectEqual(@as(usize, 0), loaded.messages.len);
     }
+}
+
+test "message log: saved usage counts folded answers and ignores other rows" {
+    var db = try memory_db(true);
+    defer db.close();
+    var message_log: MessageLog = .{ .db = db };
+    const data = [_][]const u8{
+        "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":40,\"cost\":{\"total\":0.5}}}",
+        "{\"role\":\"user\",\"content\":[],\"ymirFoldKeep\":3,\"usage\":{\"input\":900}}",
+        "{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input\":6,\"output\":2,\"cacheWrite\":9," ++
+            "\"cost\":{\"total\":0},\"costAccounting\":{\"reported\":0,\"known\":1}}}",
+        "{\"role\":\"assistant\",\"content\":[]}",
+    };
+    for (data) |row| _ = (try message_log.insert(5, row, 100)) orelse return error.NotStored;
+    const saved = try restore_usage(testing.allocator, db);
+    try testing.expectEqual(46, saved.input);
+    try testing.expectEqual(2, saved.output);
+    try testing.expectEqual(9, saved.cache_write);
+    try testing.expectEqual(@as(?i64, 17), saved.context_tokens);
+    try testing.expectEqual(100, saved.context_window);
+    try testing.expectEqual(0.5, saved.cost.reported);
+    try testing.expectEqual(2, saved.cost.known);
+    try testing.expectEqual(0, saved.cost.unknown);
 }
 
 test "message log: the first append makes a missing table; the rows load again" {
