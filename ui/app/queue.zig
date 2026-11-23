@@ -44,6 +44,7 @@ pub const Queue = struct {
     ids: [ROWS_MAX]Span = undefined,
     texts: [ROWS_MAX]Span = undefined,
     modes: [ROWS_MAX]wire.TurnMode = undefined,
+    image_counts: [ROWS_MAX]u8 = undefined,
     expanded: [ROWS_MAX]bool = undefined,
     ranges: [ROWS_MAX]Span = undefined,
     bytes: std.ArrayList(u8) = .empty,
@@ -136,6 +137,7 @@ pub const Queue = struct {
             q.ids[i] = q.append(row.id);
             q.texts[i] = q.append(row.text);
             q.modes[i] = row.mode;
+            q.image_counts[i] = row.image_count;
         }
         q.count = @intCast(rows.len);
         q.next = next;
@@ -165,6 +167,7 @@ pub const Queue = struct {
         q.ids[i] = .{ .at = 0, .len = 0 };
         q.texts[i] = q.append(body);
         q.modes[i] = .queue;
+        q.image_counts[i] = 0;
         q.expanded[i] = false;
         q.count += 1;
         q.width = -1;
@@ -183,7 +186,7 @@ pub const Queue = struct {
         @memmove(q.bytes.items[start + size ..], q.bytes.items[start..end]);
         @memcpy(q.bytes.items[start..][0..size], body);
         for (q.texts[at..last]) |*span| span.at += size;
-        inline for (.{ "keys", "ids", "texts", "modes", "expanded" }) |field| {
+        inline for (.{ "keys", "ids", "texts", "modes", "expanded", "image_counts" }) |field| {
             const items = @field(q, field)[at..q.count];
             const inserted = items[items.len - 1];
             @memmove(items[1..], items[0 .. items.len - 1]);
@@ -219,7 +222,7 @@ pub const Queue = struct {
             q.bytes.items.len -= s.len;
             for (q.texts[i + 1 .. q.count]) |*later| later.at -= s.len;
         }
-        inline for (.{ "keys", "ids", "texts", "modes", "expanded" }) |field| {
+        inline for (.{ "keys", "ids", "texts", "modes", "expanded", "image_counts" }) |field| {
             const items = @field(q, field)[0..q.count];
             @memmove(items[i .. q.count - 1], items[i + 1 ..]);
         }
@@ -309,6 +312,14 @@ pub const Queue = struct {
                     .role = .small,
                     .color = .accent,
                 });
+                const image_count = q.image_counts[i];
+                if (image_count != 0) {
+                    var label_buffer: [16]u8 = undefined;
+                    const label = std.mem.print(&label_buffer, "{d} {s}", .{
+                        image_count, if (image_count == 1) "image" else "images",
+                    }) catch unreachable;
+                    _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .accent });
+                }
                 const edited = key != .none and key == editing;
                 if (edited) _ = try ymui.label(ctx, @src(), "Editing in the composer", .{
                     .role = .small,
