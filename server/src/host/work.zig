@@ -726,6 +726,194 @@ fn any_running(h: *Host) bool {
 }
 
 const testing = std.testing;
+const c = std.c;
+const FakeClock = @import("../clock.zig").FakeClock;
+
+/// A host with two client slots and two runner slots and no listener: the tests call the
+/// loop-side functions as the loop does, and read each client's lines at its socket peer.
+const TestHost = struct {
+    clock: FakeClock = .{},
+    loop: host.Loop,
+    pool: host.Pool,
+    h: Host,
+    clients: [2]host.Client = @splat(.{}),
+    runner_list: [2]runners.Runner = @splat(.{}),
+    client_peers: [2]c.fd_t = @splat(-1),
+    runner_peers: [2]c.fd_t = @splat(-1),
+    session_names: [2][2]u8 = @splat("s1".*),
+    out: std.ArrayList(u8) = .empty,
+
+    const no_starter = struct {
+        fn start(context: *anyopaque, request: host.StartRequest) ?host.Started {
+            _ = context;
+            _ = request;
+            return null;
+        }
+        const vtable: host.Starter.VTable = .{ .start = start };
+    };
+
+    fn create() !*TestHost {
+        const gpa = testing.allocator;
+        const t = try gpa.create(TestHost);
+        errdefer gpa.destroy(t);
+        t.* = .{ .loop = undefined, .pool = undefined, .h = undefined };
+        t.loop = try host.Loop.init(gpa, testing.io, t.clock.clock(), .{});
+        errdefer t.loop.deinit();
+        t.pool = try host.Pool.init(gpa, testing.io, &t.loop, host.token(.pool_signal, 0, 0, 0), .{ .threads = 1, .jobs_max = SNAPSHOT_JOBS });
+        t.h = .{
+            .gpa = gpa,
+            .io = testing.io,
+            .loop = &t.loop,
+            .pool = &t.pool,
+            .config = .{
+                .listen_dir = "",
+                .starter = .{ .context = t, .vtable = &no_starter.vtable },
+                .clock = t.clock.clock(),
+                .build = "",
+            },
+            .out = .init(gpa),
+            .arena = .init(gpa),
+            .clients = &t.clients,
+            .runners = &t.runner_list,
+        };
+        return t;
+    }
+
+    fn destroy(t: *TestHost) void {
+        const gpa = testing.allocator;
+        // Join the real reads before releasing their inputs. The loop does not need to
+        // publish replies during fixture cleanup.
+        t.pool.deinit();
+        for (&t.h.jobs) |*job| {
+            if (job.state == .free) continue;
+            job.state = .free;
+            job_free(&t.h, job);
+        }
+        for (&t.clients, &t.client_peers) |*entry, peer| {
+            if (entry.live) fd_close(entry.fd);
+            if (peer >= 0) fd_close(peer);
+            for (entry.subs.items) |sub| gpa.free(sub.session);
+            entry.subs.deinit(gpa);
+            if (entry.held) {
+                entry.reader.deinit(gpa);
+                entry.outbox.deinit(gpa);
+            }
+            entry.device.deinit(gpa);
+        }
+        for (&t.runner_list, &t.runner_peers) |*entry, peer| {
+            if (peer < 0) continue;
+            fd_close(entry.fd);
+            fd_close(peer);
+            entry.reader.deinit(gpa);
+            entry.outbox.deinit(gpa);
+        }
+        var asks = t.h.asks.valueIterator();
+        while (asks.next()) |entry| host.ask_free(&t.h, entry);
+        t.h.asks.deinit(gpa);
+        for (t.h.projects.items) |entry| {
+            gpa.free(entry.id);
+            gpa.free(entry.root);
+        }
+        t.h.projects.deinit(gpa);
+        t.h.out.deinit();
+        t.h.arena.deinit();
+        t.out.deinit(gpa);
+        t.loop.deinit();
+        gpa.destroy(t);
+    }
+
+    fn fd_close(fd: c.fd_t) void {
+        _ = c.close(fd);
+    }
+
+    /// A drive client that sent initialize and initialized, in `slot`.
+    fn open_client(t: *TestHost, slot: u32) !Ref {
+        const gpa = testing.allocator;
+        var pair: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.SystemResources;
+        if (t.client_peers[slot] >= 0) fd_close(t.client_peers[slot]);
+        t.client_peers[slot] = pair[1];
+        const entry = &t.clients[slot];
+        if (!entry.held) {
+            entry.reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
+            entry.outbox = .init(2 * frame.OUTPUT_BYTES_MAX);
+            entry.held = true;
+        }
+        entry.live = true;
+        entry.gen = host.next_gen(entry.gen);
+        entry.fd = pair[0];
+        entry.answered = true;
+        entry.initialized = true;
+        try t.loop.watch_fd(pair[0], .{ .read = true }, host.token(.client, slot, entry.gen, 0));
+        return t.h.client_ref(slot);
+    }
+
+    /// A live runner of s1 in `slot` for project 0.
+    fn open_runner(t: *TestHost, slot: u32, ready: bool) !void {
+        const gpa = testing.allocator;
+        var pair: [2]c.fd_t = undefined;
+        if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.SystemResources;
+        errdefer host.fd_module.close_pair(pair);
+        try host.fd_module.set_nonblock(pair[0]);
+        const entry = &t.runner_list[slot];
+        entry.* = .{
+            .state = .live,
+            .gen = 1,
+            .fd = pair[0],
+            .session = &t.session_names[slot],
+            .ready = ready,
+            .reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX),
+            .outbox = .init(frame.OUTPUT_BYTES_MAX),
+        };
+        t.runner_peers[slot] = pair[1];
+    }
+
+    /// The runner of `slot` sends `line`; the host reads it as on a readable event.
+    fn runner_says(t: *TestHost, slot: u32, line: []const u8) !void {
+        if (c.write(t.runner_peers[slot], line.ptr, line.len) != @as(isize, @intCast(line.len))) return error.WriteFailed;
+        runners.on_fd(&t.h, slot, t.runner_list[slot].gen, .{ .token = 0, .kind = .readable });
+    }
+
+    /// What the client of `slot` got since the last `clear`.
+    fn wire(t: *TestHost, slot: u32) ![]const u8 {
+        const gpa = testing.allocator;
+        host.flush(&t.h, slot);
+        var chunk: [4096]u8 = undefined;
+        var reads: u32 = 0;
+        while (reads < 1024) : (reads += 1) {
+            var poll_fd = [1]c.pollfd{.{ .fd = t.client_peers[slot], .events = c.POLL.IN, .revents = 0 }};
+            if (c.poll(&poll_fd, 1, 0) <= 0) break;
+            const n = c.read(t.client_peers[slot], &chunk, chunk.len);
+            if (n <= 0) break;
+            try t.out.appendSlice(gpa, chunk[0..@intCast(n)]);
+        }
+        return t.out.items;
+    }
+
+    fn clear(t: *TestHost, slot: u32) !void {
+        _ = try t.wire(slot);
+        t.out.clearRetainingCapacity();
+    }
+
+    /// A subscribe read of s1 for `ref` that a pool thread holds.
+    fn running_job(t: *TestHost, index: u32, ref: Ref, id: []const u8) !*SnapshotJob {
+        const gpa = testing.allocator;
+        const job = &t.h.jobs[index];
+        const session = try gpa.dupe(u8, "s1");
+        errdefer gpa.free(session);
+        job.* = .{ .state = .running, .pending = true, .gpa = gpa, .client = ref, .session = session, .id = try gpa.dupe(u8, id) };
+        return job;
+    }
+
+    fn result(job: *SnapshotJob, last: i64, snapshot: []const u8) !void {
+        job.result = .{ .failure = .none, .last_seq = last, .cursor = last, .snapshot = try testing.allocator.dupe(u8, snapshot) };
+        job.has_result = true;
+    }
+};
+
+fn has(text: []const u8, part: []const u8) bool {
+    return std.mem.find(u8, text, part) != null;
+}
 
 /// The count of the first column of `sql`'s first row.
 fn test_count(db: store.Db, sql: []const u8) !i64 {
@@ -864,4 +1052,310 @@ test "fork worker: a fork copies the parent's history under its own meta without
             "SELECT count(*) FROM meta WHERE id = 's_parent' AND parent = '' AND fork_seq = 0",
         ),
     );
+}
+
+test "host work: a client token resolves only its live generation, even after other slots fill" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const first = try t.open_client(0);
+    const second = try t.open_client(1);
+    t.clients[0].id = 1;
+    t.clients[1].id = 2;
+    const table = try testing.allocator.alloc(host.Client, 1002);
+    defer testing.allocator.free(table);
+    // The loop assigns slots from fixed storage. Other clients cannot move a live slot.
+    @memcpy(table[0..2], &t.clients);
+    {
+        t.h.clients = table;
+        defer t.h.clients = &t.clients;
+        const first_client = t.h.client(first) orelse return error.NoClient;
+        try testing.expectEqual(first, t.h.client_ref(first.slot));
+        try testing.expectEqual(1, first_client.id);
+        for (table[2..], 10..) |*slot, id| slot.* = .{ .live = true, .gen = 1, .id = id };
+        try testing.expect(t.h.client(first) == first_client);
+        try testing.expectEqual(2, t.h.client(second).?.id);
+    }
+    host.client_close(&t.h, first.slot);
+    try testing.expect(t.h.client(first) == null);
+    const fresh = try t.open_client(first.slot);
+    t.clients[fresh.slot].id = 3;
+    try testing.expectEqual(first.slot, fresh.slot);
+    try testing.expect(first.gen != fresh.gen);
+    try testing.expect(t.h.client(first) == null);
+    try testing.expectEqual(3, t.h.client(fresh).?.id);
+    try testing.expect(t.h.client(.{ .slot = 0, .gen = 0 }) == null);
+    const event = host.decode(host.token(.client, fresh.slot, fresh.gen, 0));
+    try testing.expectEqual(host.Kind.client, event.kind);
+    const from_event: Ref = .{ .slot = event.slot, .gen = event.gen };
+    try testing.expect(t.h.client(from_event) == t.h.client(fresh));
+    host.client_close(&t.h, fresh.slot);
+    try testing.expect(t.h.client(from_event) == null);
+}
+
+test "host work: a runner token survives other starts; a stale generation and its session never reach the replacement" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const table = try testing.allocator.alloc(runners.Runner, 1001);
+    defer testing.allocator.free(table);
+    @memset(table, .{});
+    t.h.runners = table;
+    defer t.h.runners = &t.runner_list;
+    var old_name = "s1".*;
+    table[0] = .{ .state = .live, .gen = 1, .session = &old_name };
+    const slot = runners.runner_of(&t.h, "s1") orelse return error.NoRunner;
+    const first = runners.runner_ref(&t.h, slot);
+    const original = runners.live_runner(&t.h, first) orelse return error.NoRunner;
+    try testing.expect(original == &table[0]);
+    for (table[1..]) |*other| other.* = .{ .state = .live, .gen = 1 };
+    try testing.expect(runners.live_runner(&t.h, first) == original);
+    table[slot].state = .free;
+    try testing.expect(runners.runner_of(&t.h, "s1") == null);
+    var new_name = "s2".*;
+    table[slot] = .{ .state = .live, .gen = host.next_gen(first.gen), .session = &new_name };
+    const fresh = runners.runner_ref(&t.h, runners.runner_of(&t.h, "s2").?);
+    try testing.expectEqual(first.slot, fresh.slot);
+    try testing.expect(runners.live_runner(&t.h, first) == null);
+    try testing.expect(runners.runner_of(&t.h, "s1") == null);
+    try testing.expect(runners.runner_of(&t.h, "nope") == null);
+    const event = host.decode(host.token(.runner_fd, fresh.slot, fresh.gen, 0));
+    try testing.expectEqual(host.Kind.runner_fd, event.kind);
+    try testing.expectEqual(fresh, Ref{ .slot = event.slot, .gen = event.gen });
+}
+
+test "host work: a pending read: unsubscribe, a runner change and a client close each end it; a late result goes nowhere" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const ref = try t.open_client(0);
+    var job = try t.running_job(0, ref, "\"request\\u0020A\"");
+    host.handle(&t.h, ref, "{\"id\":2,\"method\":\"session/unsubscribe\",\"params\":{\"session\":\"s1\"}}");
+    try testing.expect(!job.pending);
+    try testing.expect(job.cancelled.load(.acquire));
+    try testing.expect(has(try t.wire(0), "\"id\":\"request\\u0020A\",\"error\""));
+    try testing.expect(has(try t.wire(0), "\"id\":2,\"result\""));
+    // The cancel does not free a job a pool thread holds.
+    try testing.expectEqual(State.running, job.state);
+    try t.clear(0);
+    snapshot_done(&t.h, job);
+    try testing.expectEqual(0, (try t.wire(0)).len);
+    try testing.expectEqual(State.free, job.state);
+
+    // A runner that starts and ends while the read runs: the read fails, with no runner left.
+    job = try t.running_job(0, ref, "3");
+    snapshot_invalidate(&t.h, "s1", null);
+    try testing.expect(!job.pending);
+    try testing.expect(has(try t.wire(0), "\"id\":3,\"error\""));
+    try testing.expect(has(try t.wire(0), "\"kind\":\"overloaded\""));
+    try t.clear(0);
+    snapshot_done(&t.h, job);
+    try testing.expectEqual(0, (try t.wire(0)).len);
+
+    // A client that leaves, and a new client in its slot: the late result does not reach it.
+    job = try t.running_job(0, ref, "4");
+    host.client_close(&t.h, 0);
+    try testing.expect(!job.pending);
+    const fresh = try t.open_client(0);
+    try testing.expectEqual(ref.slot, fresh.slot);
+    try testing.expect(ref.gen != fresh.gen);
+    try TestHost.result(job, 0, "{}");
+    snapshot_done(&t.h, job);
+    try testing.expectEqual(0, (try t.wire(0)).len);
+    try testing.expectEqual(State.free, job.state);
+}
+
+test "host work: the live bridge goes out after the reply in order, without the duplicate; an ask waits for the reply; a gap fails the read" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const ref = try t.open_client(0);
+    try t.open_runner(0, true);
+    var job = try t.running_job(0, ref, "7");
+    job.runner = runners.runner_ref(&t.h, 0);
+    job.ready = true;
+    try TestHost.result(job, 5, "{\"snapshot_seq\":5}");
+    // These deltas follow the cutoff.
+    job.observed = 5;
+    const base = "{\"type\":\"item.delta\",\"data\":{\"offset\":0,\"delta\":\"é\"}}";
+    const append = "{\"type\":\"item.delta\",\"data\":{\"offset\":2,\"delta\":\"🎉\"}}";
+    const reset = "{\"type\":\"item.delta\",\"data\":{\"offset\":0,\"delta\":\"é\"}}";
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", base, null));
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", append, null));
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", "duplicate5", 5));
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", reset, null));
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", "completed6", 6));
+    // A pending client is not subscribed: an ask and presence do not overtake the reply.
+    try t.runner_says(0, "{\"jsonrpc\":\"2.0\",\"id\":\"approval\",\"method\":\"request/approval\",\"params\":{\"session\":\"s1\"}}\n");
+    host.presence_changed(&t.h, "s1");
+    try testing.expectEqual(0, (try t.wire(0)).len);
+    try testing.expect(bridge_valid(job));
+    snapshot_done(&t.h, job);
+    const out = try t.wire(0);
+    try testing.expect(has(out, base ++ "\n" ++ append ++ "\n" ++ reset ++ "\ncompleted6\n"));
+    try testing.expect(!has(out, "duplicate5"));
+    try testing.expect(std.mem.startsWith(u8, out, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\""));
+    try testing.expectEqual(1, std.mem.count(u8, out, "\"method\":\"request/approval\""));
+    try testing.expectEqual(6, host.find_sub(&t.h, 0, "s1").?.last);
+    try testing.expectEqual(0, t.h.live_bytes);
+    try testing.expectEqual(0, t.h.live_lines);
+
+    // A gap in the durable events fails the read before any snapshot goes out.
+    host.handle(&t.h, ref, "{\"id\":8,\"method\":\"session/unsubscribe\",\"params\":{\"session\":\"s1\"}}");
+    try t.clear(0);
+    job = try t.running_job(0, ref, "9");
+    job.runner = runners.runner_ref(&t.h, 0);
+    job.ready = true;
+    try TestHost.result(job, 6, "{\"snapshot_seq\":6}");
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", "event8", 8));
+    snapshot_done(&t.h, job);
+    try testing.expect(!has(try t.wire(0), "\"snapshot\""));
+    try testing.expect(has(try t.wire(0), "\"kind\":\"overloaded\""));
+}
+
+test "host work: partial output older than the snapshot's cutoff is dropped until the runner's events reach it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const ref = try t.open_client(0);
+    try t.open_runner(0, true);
+    const job = try t.running_job(0, ref, "10");
+    job.runner = runners.runner_ref(&t.h, 0);
+    job.ready = true;
+    try TestHost.result(job, 6, "{\"text\":\"part final\"}");
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", "old partial", null));
+    snapshot_done(&t.h, job);
+    try testing.expect(has(try t.wire(0), "part final"));
+    try testing.expect(!has(try t.wire(0), "old partial"));
+    try t.clear(0);
+    host.fan_out(&t.h, "s1", "late partial", null);
+    try testing.expectEqual(0, (try t.wire(0)).len);
+    host.fan_out(&t.h, "s1", "covered completion6", 6);
+    host.fan_out(&t.h, "s1", "new offset0", null);
+    host.fan_out(&t.h, "s1", "new offset2", null);
+    try testing.expectEqualStrings("new offset0\nnew offset2\n", try t.wire(0));
+    try testing.expect(host.find_sub(&t.h, 0, "s1").?.fence == null);
+}
+
+test "host work: a full live bridge fails the read; a full job table refuses a subscribe before it changes the subscription" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const ref = try t.open_client(0);
+    const job = try t.running_job(0, ref, "\"request\\u0020A\"");
+    for (0..LIVE_LINES) |_| try testing.expect(snapshot_buffer(&t.h, 0, "s1", "", null));
+    try testing.expectEqual(LIVE_LINES, t.h.live_lines);
+    try testing.expect(snapshot_buffer(&t.h, 0, "s1", "", null));
+    try testing.expect(!job.pending);
+    try testing.expect(job.cancelled.load(.acquire));
+    try testing.expectEqual(0, t.h.live_lines);
+    try testing.expect(has(try t.wire(0), "\"retry_after_ms\":200"));
+
+    // Every job is taken: the subscribe is refused before the session is looked up.
+    for (&t.h.jobs) |*slot| slot.state = .running;
+    try t.clear(0);
+    try testing.expect(host.set_sub(&t.h, 0, "s1", 6));
+    host.find_sub(&t.h, 0, "s1").?.fence = 6;
+    subscribe(&t.h, ref, "s1", "\"B\"", &.{}, null);
+    try testing.expect(has(try t.wire(0), "\"id\":\"B\",\"error\""));
+    try testing.expect(has(try t.wire(0), "\"kind\":\"overloaded\""));
+    try testing.expectEqual(6, host.find_sub(&t.h, 0, "s1").?.fence.?);
+    try t.clear(0);
+    host.fan_out(&t.h, "s1", "late stale partial", null);
+    try testing.expectEqual(0, (try t.wire(0)).len);
+}
+
+test "host work: a read that waits for its runner and overflows the bridge frees its slot at once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    defer t.destroy();
+    const ref = try t.open_client(0);
+    for (&t.h.jobs) |*job| {
+        job.* = .{ .state = .waiting_ready, .pending = true, .gpa = testing.allocator, .client = ref, .session = try testing.allocator.dupe(u8, "s1"), .id = try testing.allocator.dupe(u8, "1") };
+        for (0..LIVE_LINES) |_| try testing.expect(snapshot_buffer(&t.h, 0, "s1", "", null));
+        try testing.expect(snapshot_buffer(&t.h, 0, "s1", "", null));
+        try testing.expectEqual(State.free, job.state);
+        try testing.expect(!job.pending);
+    }
+    try testing.expectEqual(0, t.h.live_lines);
+    try testing.expectEqual(0, t.h.live_bytes);
+}
+
+test "host work: stopping cancels a running and a queued snapshot before their storage is released" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = try TestHost.create();
+    const ref: Ref = .{ .slot = 0, .gen = 1 };
+    const Gate = struct {
+        started: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        timed_out: std.atomic.Value(bool) = .init(false),
+        job: *SnapshotJob,
+
+        fn read(context: *anyopaque) void {
+            const gate: *@This() = @ptrCast(@alignCast(context));
+            gate.started.set(testing.io);
+            gate.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                gate.timed_out.store(true, .release);
+                return;
+            };
+            snapshot_run(gate.job);
+        }
+    };
+    var gate: Gate = .{ .job = &t.h.jobs[0] };
+    defer t.destroy();
+    defer gate.release.set(testing.io);
+    const first = try t.running_job(0, ref, "1");
+    const second = try t.running_job(1, ref, "2");
+    first.db_path = try t.h.gpa.dupeSentinel(u8, "missing", 0);
+    first.db_path_set = true;
+    second.db_path = try t.h.gpa.dupeSentinel(u8, "missing", 0);
+    second.db_path_set = true;
+    try t.pool.submit(.{ .run = Gate.read, .context = &gate, .token = host.token(.snapshot_job, 0, 0, 0) });
+    submit(&t.h, second);
+    try gate.started.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    // One reader owns its slot. The other waits in the single-thread pool.
+    t.pool.mutex.lockUncancelable(testing.io);
+    const running = t.pool.running;
+    const queued = t.pool.jobs_count;
+    t.pool.mutex.unlock(testing.io);
+    try testing.expectEqual(1, running);
+    try testing.expectEqual(1, queued);
+    t.h.stopping = true;
+    cancel_all(&t.h);
+    for (t.h.jobs[0..2]) |*job| {
+        try testing.expect(job.cancelled.load(.acquire));
+        try testing.expectEqual(State.running, job.state);
+        try testing.expectEqualStrings("s1", job.session);
+    }
+    gate.release.set(testing.io);
+    wait_all(&t.h);
+    try testing.expect(!gate.timed_out.load(.acquire));
+    for (t.h.jobs) |job| try testing.expectEqual(State.free, job.state);
+    try testing.expectEqual(0, t.pool.in_flight);
+}
+
+test "host work: a new subscribe replaces the pending one; it waits for runner/ready and takes the runner's cursor; the runner's end fails it" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const t = try TestHost.create();
+    defer t.destroy();
+    try t.h.projects.append(gpa, .{ .id = try gpa.dupe(u8, "p_1"), .root = try gpa.dupe(u8, "unused") });
+    const ref = try t.open_client(0);
+    const old = try t.running_job(0, ref, "\"request\\u0020A\"");
+    try t.open_runner(0, false);
+    subscribe(&t.h, ref, "s1", "\"replacement\"", &.{}, null);
+    try testing.expect(!old.pending);
+    try testing.expect(old.cancelled.load(.acquire));
+    try testing.expect(has(try t.wire(0), "\"id\":\"request\\u0020A\",\"error\""));
+    const job = &t.h.jobs[1];
+    try testing.expectEqual(State.waiting_ready, job.state);
+    try testing.expectEqualStrings("\"replacement\"", job.id);
+    t.runner_list[0].observed = 4;
+    t.runner_list[0].ready = true;
+    on_runner_ready(&t.h, 0);
+    try testing.expectEqual(State.running, job.state);
+    try testing.expectEqual(4, job.observed);
+    try testing.expect(job.ready);
+    snapshot_invalidate(&t.h, "s1", "the session runner exited");
+    try testing.expect(has(try t.wire(0), "\"id\":\"replacement\",\"error\":{\"code\":-32603"));
 }
