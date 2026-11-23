@@ -105,6 +105,11 @@ pub const Theme = struct {
     colors: std.EnumArray(ColorToken, Rgba),
     code: std.EnumArray(CodeRole, Rgba),
     source: ColorSource = .rgb,
+    panel_fill: ColorToken = .surface,
+    /// The visible title band, also used for the app’s grounded text fields.
+    title_fill: ColorToken = .background,
+    /// When unset, a selected Diff gutter takes the row selection color.
+    diff_selection_gutter: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
     /// The theme of a window: Targino.
@@ -393,6 +398,7 @@ pub const UserData = struct {
     fill_alpha_max: u8 = 255,
     /// Between hover endpoints, the fill lies between two theme colors.
     fill_override: ?Rgba = null,
+    border_override: ?Rgba = null,
     shine: ?Sweep = null,
     image: ?ImageLayout = null,
     contents: Span = .empty,

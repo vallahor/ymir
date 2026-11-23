@@ -661,6 +661,8 @@ pub const App = struct {
         theme.colors = chosen.colors;
         theme.code = chosen.code;
         theme.source = chosen.source;
+        theme.panel_fill = chosen.panel_fill;
+        theme.title_fill = chosen.title_fill;
     }
 
     /// Asks the server for `intent` unless the frame asked for another one first.

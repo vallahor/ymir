@@ -377,7 +377,7 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
         .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
-        .fill = if (ctx.metrics.unit == .pixel) .surface else .raised,
+        .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .raised,
         .radius = .round,
         .align_y = .center,
     });
@@ -403,7 +403,10 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
         .tag = tab.tag,
         .height = .{ .fixed = sizes.tab_height },
         .direction = .column,
-        .fill = if (tab.active) .surface else .none,
+        .fill = if (tab.active)
+            if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .surface
+        else
+            .none,
         .radius = .round,
         .square_bottom = true,
         .join = if (!tab.active) .none else if (!tab.worker) .flush_left else .curved,
@@ -903,11 +906,13 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
     const id = try ctx.make_id(@src(), .{ .number = index });
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
     const theme = &ctx.options.theme;
+    const pixels = ctx.metrics.unit == .pixel;
+    const fill: ColorToken = if (pixels) .code else .raised;
     try ymui.element.styled_open(ctx, id, .{
         .states = .{},
-        .look = .{ .fill = .raised },
+        .look = .{ .fill = fill },
         .fill_override = if (percent == 0) null else ymui.themes.mix(
-            theme.rgba(.raised),
+            theme.rgba(fill),
             theme.rgba(.accent),
             percent,
         ),
@@ -920,11 +925,15 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
         .padding_x = .md,
         .insets = .{ .right = if (ctx.metrics.unit == .pixel) .lg else null },
         .gap = .none,
-        .fill = .raised,
-        .snap_fill_origin = ctx.metrics.unit == .pixel,
+        .snap_fill_origin = pixels,
         .align_y = .center,
         .clip_x = true,
     });
+    if (pixels) {
+        if (ctx.target_of(id)) |target| {
+            if (ctx.hovered(target)) try header_hover(ctx, sizes.row);
+        }
+    }
     const arrow: Icon = if (file.open) .chevron_down else .chevron_right;
     try icon_cell(ctx, @src(), arrow, null, sizes.row_icon, .muted);
     try icon_cell(ctx, @src(), .file, file.icon, sizes.row_icon, .muted);
@@ -978,7 +987,6 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
         open_name,
     );
     try ymui.spacer(ctx, @src(), .none);
-    const pixels = ctx.metrics.unit == .pixel;
     const overhang = ctx.metrics.gap(.label_overhang);
     const gap = if (pixels) ctx.metrics.gap(.toolbar_pad) + overhang else 0;
     try counts(ctx, file.add, file.del, gap);
@@ -991,6 +999,19 @@ fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u
         if (!file.open) view.body.selection = null;
     }
     return hit.clicked or copy_clicked;
+}
+
+fn header_hover(ctx: *Context, height: f32) Error!void {
+    const width = 3 * ctx.metrics.line / 20;
+    var declaration = ymui.element.box_declaration(ctx, .{
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = height },
+        .fill = .text,
+    });
+    declaration.floating = .{ .attach_to = .parent, .pointer_capture_mode = .passthrough };
+    const id = try ctx.make_id(@src(), .none);
+    try ctx.open(id, declaration, .{ .color = .text, .fill_alpha_max = 61 });
+    ctx.close();
 }
 
 /// The file tree beside the list: `Files N`, then the file names.

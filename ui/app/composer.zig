@@ -105,6 +105,8 @@ const PasteChip = struct {
 const Drop = struct {
     composer: *Composer,
     gpa: Allocator,
+    ctx: *const Context,
+    width: f32,
     scratch: [mention_file.INSERT_BYTES_MAX + 2]u8 = undefined,
 
     fn format(
@@ -124,6 +126,8 @@ const Drop = struct {
                 .data = data,
                 .text = text,
                 .caret = caret,
+                .ctx = drop.ctx,
+                .width = drop.width,
             }),
             .pointer, .file_picker => selected: {
                 if (!Images.path_is_image(data)) {
@@ -138,6 +142,8 @@ const Drop = struct {
                     .data = bytes,
                     .text = text,
                     .caret = caret,
+                    .ctx = drop.ctx,
+                    .width = drop.width,
                 });
             },
         };
@@ -145,8 +151,10 @@ const Drop = struct {
             composer.set_notice(.failure, "{s}", .{Images.describe(err)});
             return null;
         };
-        if (source == .clipboard_image and text.len == 0) {
-            // A pasted image starts the draft. Put the prompt on the next line.
+        if (drop.ctx.metrics.unit == .pixel and
+            (source == .clipboard_image or caret == text.len))
+        {
+            // End an attachment line before the next part of the prompt.
             assert(inserted[inserted.len - 1] == ' ');
             out[inserted.len - 1] = '\n';
         }
@@ -157,6 +165,7 @@ const Drop = struct {
 pub const Composer = struct {
     images: Images = .empty,
     image_preview: @import("ImagePreview.zig") = .{},
+    remove_image: ?struct { id: ymui.Id, image: Images.ImageId, start: u32 } = null,
     image_io: ?std.Io = null,
     attach_open: bool = false,
     pick_files: bool = false,
@@ -323,10 +332,53 @@ pub const Composer = struct {
         return composer.tokens.expand(arena, composer.text());
     }
 
-    fn chip_draw(context: *anyopaque, chip: []const u8, id: ymui.Id) void {
+    fn chip_draw(
+        context: *anyopaque,
+        ctx: *Context,
+        chip: []const u8,
+        id: ymui.Id,
+        start: u32,
+        kind: ymui.metrics.LabelType,
+    ) ymui.context.Error!bool {
         const composer: *Composer = @ptrCast(@alignCast(context));
-        const image = composer.images.image_id(chip) orelse return;
+        const image = composer.images.image_id(chip) orelse return false;
         composer.image_preview.add(id, image);
+        if (ctx.metrics.unit != .pixel) return false;
+        const remove = if (ctx.target_of(id)) |target| hit: {
+            if (!ctx.hovered(target)) break :hit null;
+            const button = try ctx.make_id(@src(), .{ .number = start });
+            composer.remove_image = .{ .id = button, .image = image, .start = start };
+            break :hit button;
+        } else null;
+        try Images.draw_chip(ctx, id, Images.chip_label(chip), .{
+            .remove = remove,
+            .kind = kind,
+            .advance = ctx.text_size(kind.role, chip).width,
+            .lead = ctx.text_size(kind.role, mention_file.TOK_PAD).width,
+            .ink = .accent,
+        });
+        return true;
+    }
+
+    fn take_image_remove(composer: *Composer, ctx: *Context, gpa: Allocator) !void {
+        const remove = composer.remove_image orelse return;
+        composer.remove_image = null;
+        const hit = try ymui.element.interact(ctx, @src(), remove.id, .{ .tab = null });
+        if (!hit.clicked) return;
+        const draft = composer.text();
+        if (remove.start >= draft.len) return;
+        const chip = mention_file.chip_next(draft, remove.start) orelse return;
+        if (chip.start != remove.start) return;
+        const image = composer.images.image_id(draft[chip.start..chip.end]) orelse return;
+        if (image != remove.image) return;
+        var end = chip.end;
+        if (end < draft.len and std.ascii.isWhitespace(draft[end])) end += 1;
+        try composer.apply(gpa, .{
+            .caret = chip.start,
+            .count = 1,
+            .parts = .{ .{ .start = chip.start, .end = end }, undefined },
+        }, ctx.now_ms);
+        ctx.refresh(@src());
     }
 
     pub fn input_for(
@@ -765,6 +817,7 @@ pub const Composer = struct {
     ) (ymui.context.Error || Allocator.Error)!DrawResult {
         const frame_metrics = &ctx.metrics;
         const pixels = frame_metrics.unit == .pixel;
+        try composer.take_image_remove(ctx, gpa);
         if (options.height != composer.height_drawn) ctx.refresh(@src());
         composer.height_drawn = options.height;
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -821,7 +874,7 @@ pub const Composer = struct {
             .overlay_border = pixels,
             .border = if (editing) .focus else .thin,
             .border_color = if (editing) .focus else .border,
-            .fill = if (pixels) .input else .background,
+            .fill = if (pixels) ctx.options.theme.title_fill else .background,
             .radius = .pill,
             .clip_y = true,
         });
@@ -842,7 +895,12 @@ pub const Composer = struct {
             .caret_to = composer.caret_to,
             .undo_kept = composer.undo_kept,
         };
-        var drop: Drop = .{ .composer = composer, .gpa = gpa };
+        var drop: Drop = .{
+            .composer = composer,
+            .gpa = gpa,
+            .ctx = ctx,
+            .width = wrap_width(frame_metrics, options.width),
+        };
         const input = try composer.field_menu.draw(ctx, @src(), &buffer, options.can_find_files, .{
             .tag = "prompt",
             .embedded = true,
