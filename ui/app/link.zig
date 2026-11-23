@@ -272,6 +272,7 @@ fn perform_intent(
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
         .load_diff => try load_diff(app, client, arena),
+        .trust => try trust(app, client, arena),
         .palette_load => try load_palette(app, client, arena),
         .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
@@ -296,6 +297,17 @@ fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
         @import("diff_view.zig").FILES_MAX,
     );
     app.take_diff(files);
+}
+
+/// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.
+/// No turn and no item; the draft stays. The diff that waited for the trust loads next.
+fn trust(app: *App, client: *Client, arena: Allocator) Error!void {
+    const session = app.current() orelse return;
+    _ = try client.call(arena, .@"turn/start", .{
+        .session = session,
+        .input = .{ .text = "/ymir-trust" },
+    });
+    app.diff_pending = true;
 }
 
 fn create(app: *App, client: *Client, arena: Allocator, project: Project) Error!void {

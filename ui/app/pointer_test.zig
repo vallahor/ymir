@@ -567,7 +567,8 @@ test "app pointer: a press on an open popup stays in the popup, not in the pane 
     try screen.init(wide);
     defer screen.deinit();
     try testing.expectEqual(.modal, screen.app.popup_style);
-    try screen.t.click_tag(screen.ctx, "side_settings");
+    // The sidebar gear opens the settings window: the palette navigation is the popup here.
+    screen.app.palette.open_settings();
     try screen.settle();
     try testing.expect(screen.app.palette.shown);
     const focus = screen.app.focus;
@@ -593,7 +594,7 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     try screen.init(wide);
     defer screen.deinit();
     // Measure where the settings popup overlaps the timeline before reopening it.
-    try screen.t.click_tag(screen.ctx, "side_settings");
+    screen.app.palette.open_settings();
     try screen.settle();
     const palette = try screen.box("palette");
     const timeline = try screen.box("timeline");
@@ -613,6 +614,7 @@ test "app pointer: a press after the key that opens a popup, in one frame, stays
     screen.app.palette.skill_rows = false;
     try screen.app.palette.fill(gpa, .{ .skills = &.{.{ .name = "review" }} }, .{}, &.{});
     try screen.settle();
+    // In cells the status row keeps the Skills button; the window has it in the More bar.
     try screen.t.click_tag(screen.ctx, "status_skills");
     try screen.settle();
     try testing.expect(screen.app.skills.shown);
