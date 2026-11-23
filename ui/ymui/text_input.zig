@@ -308,10 +308,9 @@ const Edit = struct {
     previous_wrap_width: ?f32 = null,
     /// The first line in view (many lines).
     top_line: u32 = 0,
-    /// One line: the first byte in view, on a codepoint edge of the caret's line.
+    /// One line in cells: the first byte in view, on a codepoint edge of the caret's line.
     first: u32 = 0,
-    /// One line: the width of the text before `first`, in the frame's unit (cells in a
-    /// terminal). The view moves sideways by it so the caret stays in the box.
+    /// One line: the distance the viewport moves to keep the caret in the box.
     scroll_x: f32 = 0,
 
     fn selection(edit: Edit) struct { u32, u32 } {
@@ -691,9 +690,9 @@ const Follow = struct {
     caret_width: f32,
 };
 
-/// The view of one line after the caret moved: the first byte in view and the width before it.
-/// The caret stays inside `inner`; a view with room after the end of the text moves back to show
-/// more of its start. A line that fits has no offset.
+/// The view of one line after the caret moved: the first drawn byte and the scroll offset.
+/// The caret stays inside `inner`; extra room shows more of the start. A line that fits has
+/// no offset. In pixels, draw the whole line to keep its glyph positions when it scrolls.
 fn follow_caret(
     ctx: *Context,
     role: metrics.TextRole,
@@ -707,6 +706,7 @@ fn follow_caret(
     const lowest = @max(0, caret_x + follow.caret_width - follow.inner);
     const highest = @max(lowest, @min(caret_x, total + follow.caret_width - follow.inner));
     const wanted = std.math.clamp(follow.scroll_x, lowest, highest);
+    if (ctx.metrics.unit == .pixel) return .{ 0, wanted };
     // The first codepoint edge at or after `wanted`, not past the caret: a grapheme is never cut
     // at the left edge. Each step passes at least one byte.
     var at: u32 = 0;
@@ -754,6 +754,14 @@ fn draw_lines(
     options: InputOptions,
     line_height: f32,
 ) Error!void {
+    const shifted = ctx.metrics.unit == .pixel and !options.multiline and edit.scroll_x > 0;
+    if (shifted) {
+        const viewport = try ctx.make_id(@src(), .none);
+        var clip = element.box_declaration(ctx, .{ .width = .grow, .clip_x = true });
+        clip.clip.child_offset.x = -edit.scroll_x;
+        try ctx.open(viewport, clip, .{});
+    }
+    defer if (shifted) ctx.close();
     const selection_start, const selection_end = edit.selection();
     const composing = look.focused and look.composition.len > 0;
     const show_selection = look.focused and edit.selected() and !composing;
@@ -782,7 +790,7 @@ fn draw_lines(
             if (look.gutter > 0) {
                 try draw_line_number(ctx, source_line, look.gutter, options.role);
             }
-            // One line moved sideways starts at its first byte in view.
+            // In cells, a one-line view starts on a whole codepoint.
             const from = if (edit.first > start and edit.first <= end) edit.first else start;
             const caret_here = composing and line == look.caret_line;
             // With no selection the line is one text.

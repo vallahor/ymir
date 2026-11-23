@@ -46,6 +46,7 @@ const PIXEL_LINE: f32 = 20;
 const Sizes = struct {
     search: f32,
     icon_tile: f32,
+    worker: f32,
     /// A project's header and the Pinned header.
     folder: f32,
     row: f32,
@@ -69,6 +70,7 @@ const Sizes = struct {
     const PIXELS: Sizes = .{
         .search = 32,
         .icon_tile = 16,
+        .worker = 48,
         .folder = 32,
         .row = 30,
         .more = 30,
@@ -87,6 +89,7 @@ const Sizes = struct {
     const CELLS: Sizes = .{
         .search = 1,
         .icon_tile = 1,
+        .worker = 2,
         .folder = 1,
         .row = 1,
         .more = 1,
@@ -447,7 +450,8 @@ pub const Frame = struct {
 };
 
 pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
-    const sizes: Sizes = .of(&ctx.metrics);
+    var sizes: Sizes = .of(&ctx.metrics);
+    sizes.worker = app.spacing.worker_height(&ctx.metrics, sizes.worker);
     const cells = ctx.metrics.unit == .cell;
     plan(app);
     const padding: ymui.metrics.Space = if (cells) .none else .md;
@@ -568,7 +572,7 @@ fn line_height(sizes: Sizes, item: Item) f32 {
     const height = switch (item.line) {
         .pinned_head, .project => sizes.folder,
         .session => sizes.row,
-        .child => sizes.folder + sizes.icon_tile,
+        .child => sizes.worker,
         .more => sizes.more,
         .gap => |gap| switch (gap) {
             .folder => sizes.folder_gap,
@@ -947,7 +951,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
         .tag = std.mem.print(&tag, "child_{d}_{d}", .{ child.owner, i }) catch unreachable,
         .semantic = .button,
         .width = .{ .percent = 1 },
-        .height = .{ .fixed = sizes.folder + sizes.icon_tile },
+        .height = .{ .fixed = sizes.worker },
         .align_y = .center,
         .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
         .radius = .round,
