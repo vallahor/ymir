@@ -28,7 +28,6 @@ btw_tabs: needs host state: workers
 center_tabs: needs host state: workers
 claim_notices: does not draw "Working on it." (line 12)
 claude_subscription: the session … menu: does not draw "<Ellipsis>" (line 3)
-claude_subscription_models: needs the server: no native Claude subscription backend switch: does not draw "Claude Subscription (native)" (line 9)
 code_blocks: drawn 1 times, want none (line 18)
 code_checks: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 code_run: does not draw "<Play>" (line 11)
