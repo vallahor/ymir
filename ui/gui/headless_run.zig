@@ -1819,8 +1819,13 @@ const Runner = struct {
                 if (!item.from_file) return runner.paste(runner.text(item.text));
                 const path = runner.text(item.text);
                 const limit: std.Io.Limit = .limited(PASTE_FILE_BYTES_MAX);
-                const cwd = std.Io.Dir.cwd();
-                const bytes = cwd.readFileAlloc(runner.io, path, runner.gpa, limit) catch |err|
+                const file = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(runner.scratch(), &.{ runner.project_root, path });
+                const bytes = std.Io.Dir.cwd().readFileAlloc(
+                    runner.io,
+                    file,
+                    runner.gpa,
+                    limit,
+                ) catch |err|
                     return runner.fail(try runner.scratch().print(
                         "paste file {s}: {t}",
                         .{ path, err },

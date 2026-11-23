@@ -104,6 +104,7 @@ pub const Window = struct {
     cursor: u32 = 0,
     /// The search field's edit menu: Cut, Copy, Paste, Select All.
     field_menu: FieldMenu = .{ .prompt = false },
+    search_undo: ymui.text_input.Undo = .{},
     fff: settings_fff.State = .{},
 
     pub fn shortcut(key: ymui.event.Key) bool {
@@ -115,13 +116,25 @@ pub const Window = struct {
             key.codepoint == ',' and key.mods.eql(command);
     }
 
+    pub fn deinit(window: *Window, gpa: std.mem.Allocator) void {
+        window.search_undo.deinit(gpa);
+        window.* = undefined;
+    }
+
+    pub fn reset(window: *Window) void {
+        window.search_undo.clear();
+        window.* = .{ .search_undo = window.search_undo };
+    }
+
     pub fn open(window: *Window) void {
-        window.* = .{ .shown = true };
+        window.reset();
+        window.shown = true;
     }
 
     /// Opens Settings at `page` (the command palette's "Settings: PAGE" rows).
     pub fn open_page(window: *Window, page: Page) void {
-        window.* = .{ .shown = true, .schema_page = page };
+        window.open();
+        window.schema_page = page;
     }
 
     fn close(window: *Window, ctx: *Context, palette: *Palette) void {
@@ -139,6 +152,7 @@ pub const Window = struct {
         window.reveal = REVEAL_FRAMES;
         window.select = .{};
         window.restoring = null;
+        window.search_undo.clear();
         window.len = 0;
         window.cursor = 0;
         ctx.focus = .none;
@@ -149,6 +163,7 @@ pub const Window = struct {
     /// consumes the returned action.
     pub fn draw(
         window: *Window,
+        gpa: std.mem.Allocator,
         ctx: *Context,
         palette: *Palette,
         status: *const Status,
@@ -156,6 +171,7 @@ pub const Window = struct {
         shadows: *bool,
     ) Error!?Action {
         std.debug.assert(window.shown);
+        try window.search_undo.reserve(gpa);
         if (window.revision != palette.schema_revision) {
             window.revision = palette.schema_revision;
             window.anchor = null;
@@ -368,6 +384,7 @@ pub const Window = struct {
                         .escape => if (window.select.open != .none) {
                             continue;
                         } else if (focused and window.len > 0) {
+                            window.search_undo.clear();
                             window.len = 0;
                             window.cursor = 0;
                         } else if (focused) {
@@ -428,6 +445,7 @@ pub const Window = struct {
         const line = ctx.label_size(.{ .role = .ui }, " ").height;
         const typed = try window.field_menu.draw(ctx, @src(), &buffer, false, .{
             .tag = "settings_search_input",
+            .undo = &window.search_undo,
             .accessible_label = "Search settings",
             .placeholder = "Search settings",
             .placeholder_focused = pixels,

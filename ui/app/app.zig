@@ -238,6 +238,7 @@ pub const App = struct {
         app.queues.deinit(app.gpa);
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
+        app.settings_window.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
         app.* = undefined;
@@ -679,7 +680,7 @@ pub const App = struct {
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
         app.status.clear();
-        app.settings_window = .{};
+        app.settings_window.reset();
         app.palette.forget();
         app.skills.close();
     }
@@ -885,7 +886,7 @@ pub const App = struct {
             null;
         if (app.settings_window.shown) {
             if (card_row != null or worker_view or app.current() == null) {
-                app.settings_window = .{};
+                app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
             } else {
@@ -906,6 +907,7 @@ pub const App = struct {
                 }
                 const rich_before = app.view.chat_rich_blocks;
                 const action = try app.settings_window.draw(
+                    app.gpa,
                     ctx,
                     &app.palette,
                     &app.status,
@@ -916,7 +918,7 @@ pub const App = struct {
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
                 if (action) |chosen| app.palette_action(chosen);
                 if (app.intent == .open) {
-                    app.settings_window = .{};
+                    app.settings_window.reset();
                     app.palette.close();
                 }
                 return;
