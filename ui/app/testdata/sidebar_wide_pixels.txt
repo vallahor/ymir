@@ -11,29 +11,29 @@ rectangle 973,7 20x20 color=selection radius=inner tag=toggle_diff
 text 975,9 16x16 role=ui color=strong "◨" icon=panel_right
 scissor_start 2,32 256x166
 rectangle 2,34 256x164 color=surface radius=card
-text 19,43 14x14 role=ui color=muted "⌕" icon=oct_search
-text 42,42 48x16 role=ui color=muted "Search"
-text 159,43 14x14 role=ui color=muted "◉" icon=eye
-text 193,43 14x14 role=ui color=muted "⊞" icon=folder_plus
-text 227,43 14x14 role=ui color=muted "✎" icon=square_pen
-scissor_start 10,72 240x82
-rectangle 10,72 240x94 color=hover radius=card
-text 33,80 14x14 role=ui color=accent "△" icon=pyramid
-scissor_start 58,79 121x16
-text 58,79 112x16 role=medium color=text "Fix the parser"
+text 25,55 14x14 role=ui color=muted "⌕" icon=oct_search
+text 48,54 48x16 role=ui color=muted "Search"
+text 155,55 14x14 role=ui color=muted "◉" icon=eye
+text 189,55 14x14 role=ui color=muted "⊞" icon=folder_plus
+text 223,55 14x14 role=ui color=muted "✎" icon=square_pen
+scissor_start 10,84 240x70
+rectangle 10,84 240x94 color=hover radius=card
+text 33,92 14x14 role=ui color=accent "△" icon=pyramid
+scissor_start 58,91 121x16
+text 58,91 112x16 role=medium color=text "Fix the parser"
 scissor_end 0,0 0x0
-text 189,80 49x14 role=small color=accent "running"
-rectangle 14,102 232x30 color=selection radius=round tag=session_1
-text 32,109 8x16 role=ui color=focus "●"
-scissor_start 50,109 150x16
-text 50,109 48x16 role=medium color=strong "s_beta"
+text 189,92 49x14 role=small color=accent "running"
+rectangle 14,114 232x30 color=selection radius=round tag=session_1
+text 32,121 8x16 role=ui color=focus "●"
+scissor_start 50,121 150x16
+text 50,121 48x16 role=medium color=strong "s_beta"
 scissor_end 0,0 0x0
-text 210,110 28x14 role=small color=faint "idle"
-text 33,140 14x14 role=ui color=warning "△" icon=pyramid
-scissor_start 58,139 93x16
-text 58,139 88x16 role=medium color=text "Write the …"
+text 210,122 28x14 role=small color=faint "idle"
+text 33,152 14x14 role=ui color=warning "△" icon=pyramid
+scissor_start 58,151 93x16
+text 58,151 88x16 role=medium color=text "Write the …"
 scissor_end 0,0 0x0
-text 161,140 77x14 role=small color=warning "interrupted"
+text 161,152 77x14 role=small color=warning "interrupted"
 scissor_end 0,0 0x0
 text 19,169 14x14 role=ui color=muted "⚙" icon=oct_gear
 scissor_end 0,0 0x0

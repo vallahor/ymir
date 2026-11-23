@@ -464,10 +464,13 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
         .height = .grow,
         .padding_x = padding,
     });
+    // The search row starts as far below the card's top as the list's rows are from its sides.
+    const top: f32 = if (cells) 0 else pad + @as(f32, @floatFromInt(ctx.metrics.space(.sm)));
+    try gap_box(ctx, @src(), top);
     try draw_search(app, ctx, sizes, frame.width - 2 * pad);
     const search_gap: f32 = if (cells) 0 else @floatFromInt(ctx.metrics.space(.toolbar_pad));
     try gap_box(ctx, @src(), search_gap);
-    const list_height = frame.height - search_gap - sizes.search - sizes.foot;
+    const list_height = frame.height - top - search_gap - sizes.search - sizes.foot;
     if (list_height > 0) {
         try draw_list(app, ctx, sizes, .{
             .width = frame.width - 2 * pad - border,
@@ -480,20 +483,26 @@ pub fn draw(app: *App, ctx: *Context, frame: Frame) Error!void {
     ymui.column_end(ctx);
 }
 
-/// The Search field, then the eye, open a folder and a new session.
+/// The Search field, then the eye, open a folder and a new session. In the window the row has
+/// the list's edges: the search icon starts where a project's folder does, and the last
+/// button's icon ends where a project's chevron does.
 fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     const pixels = ctx.metrics.unit == .pixel;
     const button_count = 3;
     const row_gap: f32 = @floatFromInt(ctx.metrics.space(.xs));
     const field_pad: f32 = @floatFromInt(ctx.metrics.space(.md));
+    // A project card's side padding, and a project header's room before its folder.
+    const inset: f32 = if (pixels) @floatFromInt(ctx.metrics.space(.sm)) else 0;
+    const field_left: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     // Reserve the field's two insets, its icon and its gap before the caption. The buttons
     // keep their targets even when the surrounding card clips the end of the toolbar.
-    const field_min = 2 * field_pad + sizes.icon_tile + field_pad;
-    const row_min = field_min + button_count * (sizes.search + row_gap);
+    const field_min = field_left + sizes.icon_tile + 2 * field_pad;
+    const row_min = 2 * inset + field_min + button_count * (sizes.search + row_gap);
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "side_search_row",
         .width = if (pixels) .{ .fixed = @max(width, row_min) } else .grow,
         .height = .{ .fixed = sizes.search },
+        .padding_x = if (pixels) .sm else .none,
         .gap = .xs,
         .align_y = .center,
     });
@@ -508,7 +517,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
         try ymui.element.box_open(ctx, id, .{
             .tag = "side_search",
             .semantic = .button,
-            .padding_x = if (pixels) .md else .none,
+            .insets = if (pixels) .{ .left = .row_gap, .right = .md } else .{},
             .width = .grow,
             .height = .{ .fixed = sizes.search },
             .gap = .md,
