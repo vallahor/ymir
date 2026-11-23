@@ -2751,7 +2751,7 @@ fn program_digest(result: Error!Program) u64 {
 
 /// One digest per pattern of "the compiler gives the programs of the reference compiler",
 /// made by the compiler of commit 600c0b8 (before the compile speed work).
-const COMPILE_GOLDEN = @embedFile("COMPILE_GOLDEN.txt");
+const COMPILE_GOLDEN = @embedFile("compile_golden.txt");
 const GOLDEN_PATTERNS = 3000;
 
 test "the compiler gives the programs of the reference compiler" {
