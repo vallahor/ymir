@@ -169,14 +169,14 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     const refused = try rig.go("return tools.start({task=\"build it\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, refused.text, "without a step needs a name") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
-    const ok = try rig.go("return tools.start{task=\"build it\", name=\"builder\"}");
+    const ok = try rig.go("return tools.start{task='build it', name='builder', scout_skip='no files'}");
     try testing.expect(!ok.failed);
-    try testing.expect(std.mem.find(u8, ok.text, "as builder") != null);
+    try testing.expect(std.mem.find(u8, ok.text, "Scout skipped:") != null);
     const run = rig.scheduler.actor.get(0);
     try testing.expectEqualStrings("builder", run.name);
     try testing.expectEqual(run_module.State.running, run.state);
     // An unknown field is dropped with a note that names the fields; the call runs.
-    const unknown = try rig.go("return tools.start{task=\"x\", name=\"y\", budget=3}");
+    const unknown = try rig.go("return tools.start{task=\"x\", name='y', scout_skip='no files', budget=3}");
     try testing.expect(!unknown.failed);
     try testing.expect(std.mem.find(
         u8,
@@ -186,7 +186,7 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
     // start has no copy field: the worktree-include files name the copies.
     const copier = try rig.go(
-        "return tools.start{task=\"x\", name=\"copier\", worktree=true, copy={\"local.env\"}}",
+        "return tools.start{task=\"x\", name='copier', scout_skip='no files', worktree=true, copy={'local.env'}}",
     );
     try testing.expect(std.mem.find(u8, copier.text, "(ignored unknown field copy;") != null);
 }
@@ -317,9 +317,9 @@ test "workers tools: start, worker_start and plan steps pass the same policy; th
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
     _ = try rig.go(
-        \\tools.start{task="a", name="one", policy={rules={{deny="exec git push *"}}}}
-        \\tools.worker_start{task="b", name="two", policy={rules={{deny="exec git push *"}}}}
-        \\tools.plan{title="P", steps={{title="s1", task="c", policy={rules={{deny="exec git push *"}}}}}}
+        \\tools.start{task="a", name="one", scout_skip="no files", policy={rules={{deny="exec git push *"}}}}
+        \\tools.worker_start{task="b", name="two", scout_skip="no files", policy={rules={{deny="exec git push *"}}}}
+        \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files", policy={rules={{deny="exec git push *"}}}}}}
     );
     try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
     const roots: policy_module.Roots = .{
@@ -385,7 +385,7 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return tools.start{task=\"build it\", name=\"builder\"}");
+    _ = try rig.go("return tools.start{task='build it', name='builder', scout_skip='no files'}");
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     const script = try rig.arena.allocator().print(
         "return tools.msg{{to=\"{s}\", text=\"one more line\"}}",
@@ -446,8 +446,8 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expectEqualStrings("worker", waited.text);
     const rows = try rig.go("return tools.query{from=\"mail\"}");
     try testing.expect(std.mem.find(u8, rows.text, "2 rows") != null);
-    const bad = try rig.go("return tools.query({from=\"steps\"}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, bad.text, "runs, mail or plans") != null);
+    const bad = try rig.go("return tools.query({from=\"unknown\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
 }
 
 test "workers tools: approval: msg refuses the wake prefix and a reply to a wake mail" {
@@ -519,4 +519,142 @@ test "workers tools: approval: only the holder answers an item handed to its mod
     try testing.expectEqual(approval_module.Answer.deny, got.answer);
     try testing.expectEqualStrings("sup:s1", got.by);
     try testing.expectEqualStrings("not now", got.note);
+}
+
+fn query(rig: *Rig, args: []const u8) !catalog_module.Result {
+    return rig.coordinator.call(rig.arena.allocator(), .query, args);
+}
+
+test "workers tools: query projects typed fields and scopes related rows" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.db.exec(
+        \\INSERT INTO run(id,parent,name,state,created,data,supervisor,plan,step) VALUES
+        \\ ('yw_ours','sup:s1','build','done',41,'{}','s1','1',1),
+        \\ ('yw_other','sup:s2','private','done',42,'{}','s2','2',1)
+    );
+    try rig.planner_db.exec(
+        \\INSERT INTO plan(id,cwd,session,title,created,updated) VALUES
+        \\ (1,'/p','s1','ship',1,1),(2,'/p','s2','private plan',1,1);
+        \\INSERT INTO step(plan,n,title,state,who,updated) VALUES
+        \\ (1,1,'build',1,'yw_ours',1),(1,2,'review',0,'yw_other',1)
+    );
+    const runs = try query(&rig,
+        \\{"from":"runs","select":["id","created"],"where":{"created":{"gt":40},"state":"done"}}
+    );
+    try testing.expectEqualStrings(
+        "scope: your session tree\nid\tcreated\nyw_ours\t41\n(1 row)",
+        runs.text,
+    );
+    const related = try query(&rig,
+        \\{"from":"steps","select":["state","plan.title","who.name"]}
+    );
+    try testing.expectEqualStrings(
+        "scope: your session tree\nstate\tplan.title\twho.name\n" ++
+            "active\tship\tbuild\ntodo\tship\tNULL\n(2 rows)",
+        related.text,
+    );
+    const bad = try query(&rig,
+        \\{"from":"runs","where":{"created":"41"}}
+    );
+    try testing.expect(bad.failed);
+    const outside = try query(&rig,
+        \\{"from":"messages","of":"yw_other"}
+    );
+    try testing.expectEqualStrings(
+        "query: of=yw_other is not of your session tree (your session and its runs)",
+        outside.text,
+    );
+    const grouped = try query(&rig,
+        \\{"from":"steps","group":"plan.title"}
+    );
+    try testing.expectEqualStrings(
+        "scope: your session tree\nplan.title\tcount\nship\t2\n(1 row)",
+        grouped.text,
+    );
+    const membership = try query(&rig,
+        \\{"from":"plan_runs","where":{"run":"yw_other"},"select":["role","at","run.name"]}
+    );
+    try testing.expectEqualStrings(
+        "scope: your session tree\nrole\tat\trun.name\nassignee\tNULL\tNULL\n(1 row)",
+        membership.text,
+    );
+}
+
+test "workers tools: query caps the visible rows at 200" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.db.exec(
+        \\WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<201)
+        \\INSERT INTO kv(key,value) SELECT printf('test%03d',n),'v' FROM rows
+    );
+    const rows = try query(&rig,
+        \\{"from":"kv","select":"key","limit":200}
+    );
+    const details = try std.json.parseFromSliceLeaky(
+        struct { count: u32, more: bool },
+        rig.arena.allocator(),
+        rows.details_json,
+        .{ .ignore_unknown_fields = true },
+    );
+    try testing.expectEqual(200, details.count);
+    try testing.expect(details.more);
+    const too_many = try query(&rig,
+        \\{"from":"kv","limit":201}
+    );
+    try testing.expectEqualStrings("query: limit is an integer from 1 to 200", too_many.text);
+}
+
+test "workers tools: plan starts every eligible task and reports each refusal" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const created = try rig.coordinator.call(rig.arena.allocator(), .plan,
+        \\{"title":"P","steps":[
+        \\ {"title":"one","task":"A","scout_skip":"no files"},
+        \\ {"title":"blocked","task":"B","scout_skip":"no files","needs":[1]},
+        \\ {"title":"no evidence","task":"C"},
+        \\ {"title":"four","task":"D","scout_skip":"no files","model":"m/x"},
+        \\ {"title":"no task"}]}
+    );
+    const items = try std.json.parseFromSliceLeaky(
+        []const Coordinator.PlanStart,
+        rig.arena.allocator(),
+        created.details_json,
+        .{},
+    );
+    try testing.expectEqual(4, items.len);
+    try testing.expect(items[0].run != null);
+    try testing.expect(items[1].@"error" != null);
+    try testing.expect(items[2].@"error" != null);
+    try testing.expect(items[3].run != null);
+    try testing.expectEqualStrings("m/x", rig.scheduler.actor.get(1).model);
+}
+
+test "workers tools: start defaults to a managed tree only in a checkout with a commit" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const io = testing.io;
+    const arena = rig.arena.allocator();
+    const root = try rig.tmp.dir.realPathFileAlloc(io, ".", arena);
+    rig.coordinator.io = io;
+    rig.coordinator.caller.cwd = root;
+    const git = @import("risk_review.zig").git;
+    if (try git(arena, io, root, &.{ "init", "-q", "-b", "seed" }) == null) {
+        return error.TestUnexpectedResult;
+    }
+    _ = try rig.go("return tools.start{task='a',name='unborn',scout_skip='no files'}");
+    try testing.expect(!rig.scheduler.actor.get(0).worktree);
+    if (try git(arena, io, root, &.{ "-c", "user.name=test", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "seed" }) == null) {
+        return error.TestUnexpectedResult;
+    }
+    _ = try rig.go("return tools.start{task='a',name='default tree',scout_skip='no files'}");
+    try testing.expect(rig.scheduler.actor.get(1).worktree);
+    _ = try rig.go(
+        "return tools.start{task='a',name='shared tree',worktree=false,scout_skip='no files'}",
+    );
+    try testing.expect(!rig.scheduler.actor.get(2).worktree);
 }

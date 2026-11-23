@@ -1158,7 +1158,15 @@ pub fn run(
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
         const text = try worker_start_prompt(arena, root, run_row, &session_catalog.codemode);
-        return worker_turn(gpa, &runner, &loop, session_id, text, out);
+        const evidence = if (run_row.resume_text.len == 0) try @import(
+            "../workers/start_scout.zig",
+        ).receive(arena, .{ .scout = &session_catalog.scout, .gate = gate.agent_gate() }, run_row.scout_seed) else "";
+        const first_prompt = if (evidence.len == 0) text else try std.mem.concat(
+            arena,
+            u8,
+            &.{ text, evidence },
+        );
+        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);

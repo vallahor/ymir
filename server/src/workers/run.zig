@@ -539,6 +539,7 @@ pub const Run = struct {
     cwd: []const u8 = "",
     task: []const u8 = "",
     lessons: []const u8 = "",
+    scout_seed: []const u8 = "",
     agent: Agent = .worker,
     model: []const u8 = "",
     thinking: Thinking = .unset,
@@ -551,6 +552,7 @@ pub const Run = struct {
     /// The security mode of its agent.
     security: Security = .default,
     worktree: bool = false,
+    worktree_base: []const u8 = "",
     /// What the worktree-include copy skipped or could not do; its first prompt says it. Empty: all
     /// copied.
     wt_notice: []const u8 = "",

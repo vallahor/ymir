@@ -40,6 +40,7 @@ const c = struct {
         vfs: ?[*:0]const u8,
     ) c_int;
     extern fn sqlite3_close_v2(db: *sqlite3) c_int;
+    extern fn sqlite3_db_filename(*sqlite3, [*:0]const u8) ?[*:0]const u8;
     extern fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
     extern fn sqlite3_busy_timeout(db: *sqlite3, ms: c_int) c_int;
     extern fn sqlite3_sleep(ms: c_int) c_int;
@@ -225,6 +226,11 @@ pub const Db = struct {
         const code = c.sqlite3_close_v2(db.handle);
         assert(code == c.OK);
         db.* = undefined;
+    }
+
+    /// The main database's file name, or an empty slice for an in-memory database.
+    pub fn filename(db: Db) []const u8 {
+        return if (c.sqlite3_db_filename(db.handle, "main")) |name| std.mem.span(name) else "";
     }
 
     /// The message of the last failed call on this connection. Valid until the next call.

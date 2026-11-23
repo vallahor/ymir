@@ -19,6 +19,9 @@ const requests = @import("requests.zig");
 const Scheduler = @import("scheduler.zig");
 const store = @import("../store/store.zig");
 const paths = @import("../platform/paths.zig");
+const start_scout = @import("start_scout.zig");
+const git = @import("risk_review.zig").git;
+const query_module = @import("query.zig");
 const approval_module = @import("../policy/approval.zig");
 
 const Catalog = catalog_module.Catalog;
@@ -29,6 +32,9 @@ const Run = run_module.Run;
 
 db: db_module.Db,
 planner_db: db_module.Db,
+session_db: []const u8 = "",
+io: ?std.Io = null,
+scout: ?start_scout.Context = null,
 control: Control,
 clock: clock_module.Clock,
 caller: Caller,
@@ -132,10 +138,10 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "query",
-        .description = "Read runs, mail or plans.",
-        .schema_json = schema_of(Coordinator.QueryArgs),
+        .description = "Read Ymir's data by entity and field, with no SQL.",
+        .schema_json = schema_of(query_module.Args),
         .effect = .read,
-        .fields = &.{ "from", "limit" },
+        .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
         .strict = true,
     },
     .{
@@ -324,7 +330,11 @@ fn dispatch(
         .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
         .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
         .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
-        .query => coordinator.query(arena, try parse(QueryArgs, arena, args_json)),
+        .query => query_module.run(
+            coordinator.query_place(),
+            arena,
+            try parse(query_module.Args, arena, args_json),
+        ),
         .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
     };
@@ -462,10 +472,10 @@ const StartArgs = struct {
     policy: ?std.json.Value = null,
     model: []const u8 = "",
     effort: std.json.Value = .{ .number_string = "" },
-    worktree: bool = false,
+    worktree: ?bool = null,
     group: []const u8 = "",
     scout: ?std.json.Value = null,
-    scout_skip: []const u8 = "",
+    scout_skip: ?[]const u8 = null,
     lessons: []const u8 = "",
 };
 
@@ -522,13 +532,22 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         u8,
         args.task,
         " \t\r\n",
-    ).len == 0) return coordinator.refuse(arena, "start needs a task", .{});
-    if (args.step == 0 and args.name.len == 0)
+    ).len == 0) return coordinator.refuse(arena, "worker start: the task is empty", .{});
+    if (args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
         return coordinator.refuse(
             arena,
             "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}",
             .{},
         );
+    const scout = try start_scout.prepare(arena, coordinator.scout, args.scout, args.scout_skip);
+    if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
+    var name = args.name;
+    if (args.step != 0) {
+        const message = try coordinator.check_start_step(arena, args.step, &name);
+        if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
+    }
+    const check_base = args.worktree orelse (args.of.len == 0);
+    const base = if (check_base) try coordinator.worktree_base(arena) else null;
     const policy_text = if (args.policy) |value| try std.json.Stringify.valueAlloc(
         arena,
         value,
@@ -543,10 +562,11 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
     const run: Run = .{
         .id = id,
         .parent = coordinator.caller.id,
-        .name = args.name,
+        .name = name,
         .cwd = coordinator.caller.cwd,
         .task = args.task,
         .lessons = args.lessons,
+        .scout_seed = scout.text,
         .model = args.model,
         .thinking = @import("run.zig").Thinking.from(thinking),
         .thinking_from = if (explicit != null) .worker_start else if (thinking != null)
@@ -555,7 +575,8 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
             .unset,
         .skills = inherited,
         .policy = chain,
-        .worktree = args.worktree,
+        .worktree = args.worktree orelse (base != null),
+        .worktree_base = base orelse "",
         .group = args.group,
         .of = args.of,
         .agent = if (args.of.len != 0) .reviewer else .worker,
@@ -571,18 +592,48 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
             arena,
             coordinator.caller.plan,
             args.step,
-            .{ .who = id },
+            .{ .state = .active, .who = id },
             coordinator.clock.wall_ms(),
         );
     }
+    const tree = if (run.worktree)
+        try arena.print("in its own git worktree (branch ymir/{s}; status shows its path)", .{id})
+    else
+        try arena.print("in {s}, with no worktree of its own", .{run.cwd});
+    const note = if (args.scout_skip) |reason|
+        try arena.print(" Scout skipped: {f}.", .{std.json.fmt(reason, .{})})
+    else
+        "";
     return .{
-        .text = try arena.print("started {s}{s}{s}", .{
-            id,
-            if (args.name.len != 0) " as " else "",
-            args.name,
-        }),
+        .text = try arena.print("Started {s} ({t}) {s}. " ++
+            "You get a message when it ends; keep working meanwhile.{s}", .{ id, run.agent, tree, note }),
         .details_json = try arena.print("{{\"run\":\"{s}\"}}", .{id}),
     };
+}
+
+fn check_start_step(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    n: u32,
+    name: *[]const u8,
+) planner.Error!?[]const u8 {
+    const current = (try planner.load(coordinator.planner_db, arena, coordinator.caller.plan)) orelse return "no open plan: the step was not given to it";
+    if (current.state != .open) return "the plan is not open";
+    if (n > current.steps.len) return "there is no such step";
+    const step = current.steps[n - 1];
+    if (planner.ended(step.state)) return "the step already ended";
+    if (current.waits_for(n) != 0) return "the step still needs other steps";
+    if (name.*.len == 0) name.* = step.title;
+    return null;
+}
+
+fn worktree_base(coordinator: *Coordinator, arena: Allocator) Allocator.Error!?[]const u8 {
+    const io = coordinator.io orelse return null;
+    const output = (try git(arena, io, coordinator.caller.cwd, &.{ "rev-parse", "--verify", "HEAD^{commit}" })) orelse return null;
+    const hash = std.mem.trim(u8, output, "\r\n");
+    if (hash.len != 40 and hash.len != 64) return null;
+    for (hash) |byte| if (!std.ascii.isHex(byte)) return null;
+    return hash;
 }
 
 const StepArg = struct {
@@ -590,9 +641,19 @@ const StepArg = struct {
     summary: []const u8 = "",
     accept: []const []const u8 = &.{},
     needs: []const u32 = &.{},
-    task: []const u8 = "",
+    task: ?[]const u8 = null,
     name: []const u8 = "",
+    model: []const u8 = "",
+    effort: ?std.json.Value = null,
+    scout: ?std.json.Value = null,
+    scout_skip: ?[]const u8 = null,
     policy: ?std.json.Value = null,
+};
+
+pub const PlanStart = struct {
+    step: u32,
+    run: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
 };
 
 const PlanArgs = struct {
@@ -608,6 +669,9 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
     const now = coordinator.clock.wall_ms();
     if (args.steps.len != 0) {
         try coordinator.may_start(arena);
+        if (args.steps.len > planner.PLAN_STEPS_MAX) {
+            return coordinator.refuse(arena, "plan refused: too_many_steps", .{});
+        }
         const steps = try arena.alloc(planner.StepIn, args.steps.len);
         for (args.steps, steps) |in, *out| out.* = .{
             .title = in.title,
@@ -628,23 +692,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        var started: std.ArrayList(u8) = .empty;
-        // The first step starts now when it has a task; the others start when they are active.
-        const first = args.steps[0];
-        if (first.task.len != 0 and first.needs.len == 0) {
-            const result = try coordinator.start(arena, .{
-                .task = first.task,
-                .name = first.name,
-                .step = 1,
-                .policy = first.policy,
-            });
-            try started.appendSlice(arena, "; ");
-            try started.appendSlice(arena, result.text);
-        }
-        return .{ .text = try arena.print(
-            "created P{d} with {d} steps{s}",
-            .{ id, steps.len, started.items },
-        ) };
+        return coordinator.start_steps(arena, id, args.steps);
     }
     const id = coordinator.caller.plan;
     if (id == 0) return coordinator.refuse(
@@ -700,6 +748,52 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
 }
 
 const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
+fn start_steps(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    steps: []const StepArg,
+) CallError!Result {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try text.writer.print("created P{d} with {d} steps", .{ id, steps.len });
+    var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
+    var len: u32 = 0;
+    for (steps, 1..) |input, index| {
+        const task = input.task orelse continue;
+        const n: u32 = @intCast(index);
+        const result = coordinator.start(arena, .{
+            .task = task,
+            .step = n,
+            .name = input.name,
+            .model = input.model,
+            .effort = input.effort orelse .{ .number_string = "" },
+            .scout = input.scout,
+            .scout_skip = input.scout_skip,
+            .policy = input.policy,
+        }) catch |err| switch (err) {
+            error.Refused => Result{ .text = coordinator.last_refusal, .failed = true },
+            else => return err,
+        };
+        if (result.failed) {
+            items[len] = .{ .step = n, .@"error" = result.text };
+        } else {
+            const started = try std.json.parseFromSliceLeaky(
+                struct { run: []const u8 },
+                arena,
+                result.details_json,
+                .{},
+            );
+            items[len] = .{ .step = n, .run = started.run };
+        }
+        len += 1;
+        try text.writer.print("\nstep {d}: {s}", .{ n, result.text });
+    }
+    return .{
+        .text = text.written(),
+        .details_json = try std.json.Stringify.valueAlloc(arena, items[0..len], .{ .emit_null_optional_fields = false }),
+    };
+}
+
 const CloseArgs = struct { step: u32, checks: []const CheckArg = &.{} };
 
 fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError!Result {
@@ -911,104 +1005,13 @@ fn approval(coordinator: *Coordinator, arena: Allocator, args: ApprovalArgs) Cal
     return .{ .text = try arena.print("approval #{d}: {t}", .{ args.id, given }) };
 }
 
-const From = enum { runs, mail, plans };
-const QueryArgs = struct { from: []const u8, limit: u32 = 20 };
-
-fn query(coordinator: *Coordinator, arena: Allocator, args: QueryArgs) CallError!Result {
-    const from = std.meta.stringToEnum(
-        From,
-        args.from,
-    ) orelse return coordinator.refuse(arena, "from is runs, mail or plans", .{});
-    const limit = @min(args.limit, 200);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    var rows: std.Io.Writer.Allocating = .init(arena);
-    var count: u32 = 0;
-    // One row past the limit tells whether more rows match.
-    var more = false;
-    const columns: []const []const u8 = switch (from) {
-        .runs => &.{ "id", "name", "state", "parent" },
-        .mail => &.{ "id", "sender", "recipient", "read", "text" },
-        .plans => &.{ "id", "title", "state" },
+pub fn query_place(coordinator: Coordinator) query_module.Place {
+    return .{
+        .project = coordinator.db,
+        .planner = coordinator.planner_db,
+        .session = coordinator.session_db,
+        .caller = coordinator.caller,
     };
-    var statement = switch (from) {
-        .runs => try coordinator.db.prepare(
-            "SELECT id, name, state, parent FROM run WHERE parent = ?1 OR id = ?1 ORDER BY " ++
-                "created DESC LIMIT ?2",
-        ),
-        .mail => try coordinator.db.prepare(
-            "SELECT id, sender, recipient, read, text FROM mail WHERE sender = ?1 OR " ++
-                "recipient = ?1 ORDER BY id DESC LIMIT ?2",
-        ),
-        .plans => try coordinator.planner_db.prepare(
-            "SELECT id, title, state FROM plan WHERE cwd = ?1 ORDER BY id DESC LIMIT ?2",
-        ),
-    };
-    defer statement.finalize();
-    try statement.bind_text(
-        1,
-        if (from == .plans) coordinator.caller.cwd else coordinator.caller.id,
-    );
-    try statement.bind_int(2, limit + 1);
-    while (try statement.step()) : (count += 1) {
-        if (count == limit) {
-            more = true;
-            break;
-        }
-        if (count > 0) try rows.writer.writeByte(',');
-        switch (from) {
-            .runs => {
-                const row = .{
-                    .id = statement.column_text(0),
-                    .name = statement.column_text(1),
-                    .state = statement.column_text(2),
-                    .parent = statement.column_text(3),
-                };
-                try out.writer.print(
-                    "{s} {s} {s} parent={s}\n",
-                    .{ row.id, row.name, row.state, row.parent },
-                );
-                try std.json.Stringify.value(row, .{}, &rows.writer);
-            },
-            .mail => {
-                const row = .{
-                    .id = statement.column_int(0),
-                    .sender = statement.column_text(1),
-                    .recipient = statement.column_text(2),
-                    .read = statement.column_int(3) != 0,
-                    .text = statement.column_text(4),
-                };
-                try out.writer.print("{d} {s} -> {s} read={d}: {s}\n", .{
-                    row.id,
-                    row.sender,
-                    row.recipient,
-                    @intFromBool(row.read),
-                    row.text,
-                });
-                try std.json.Stringify.value(row, .{}, &rows.writer);
-            },
-            .plans => {
-                const row = .{
-                    .id = statement.column_int(0),
-                    .title = statement.column_text(1),
-                    .state = statement.column_int(2),
-                };
-                try out.writer.print("P{d} {s} state={d}\n", .{ row.id, row.title, row.state });
-                try std.json.Stringify.value(row, .{}, &rows.writer);
-            },
-        }
-    }
-    try out.writer.print("{d} rows", .{count});
-    const details = try arena.print(
-        "{{\"columns\":{f},\"rows\":[{s}],\"count\":{d},\"more\":{},\"text\":{f}}}",
-        .{
-            std.json.fmt(columns, .{}),
-            rows.written(),
-            count,
-            more,
-            std.json.fmt(out.written(), .{}),
-        },
-    );
-    return .{ .text = out.written(), .details_json = details };
 }
 
 const Call = struct { sender: []const u8, text: []const u8 };

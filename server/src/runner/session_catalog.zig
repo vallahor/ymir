@@ -217,10 +217,10 @@ pub const SessionCatalog = struct {
         try session.plugin_catalog.set_skills(inputs.skills);
         const inner = session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
-        const top = if (inputs.coordination) |coordination|
-            try coordination.catalog(inner)
-        else
-            inner;
+        const top = if (inputs.coordination) |coordination| top: {
+            coordination.coordinator.scout = .{ .scout = &session.scout, .gate = inputs.gate };
+            break :top try coordination.catalog(inner);
+        } else inner;
         session.codemode = .{
             .gpa = gpa,
             .io = io,

@@ -120,6 +120,8 @@ pub fn open(
         .coordinator = .{
             .db = db,
             .planner_db = planner_db,
+            .session_db = options.session_db,
+            .io = io,
             .control = .{
                 .context = coordination,
                 .request_fn = request,
@@ -430,12 +432,12 @@ const ForwardArgs = union(enum) {
         step: u32,
         of: []const u8,
         scout: ?std.json.Value,
-        scout_skip: []const u8,
+        scout_skip: ?[]const u8,
         name: []const u8,
         model: []const u8,
         effort: ?std.json.Value,
         policy: ?std.json.Value,
-        worktree: bool,
+        worktree: ?bool,
         lessons: []const u8,
     },
     plan_create: struct { title: []const u8, summary: []const u8, steps: []const StepOut },
@@ -443,7 +445,6 @@ const ForwardArgs = union(enum) {
     plan_show: struct {},
     close: struct { step: u32, checks: []const CheckOut },
     review: struct { verdict: Verdict, text: []const u8, step: u32 },
-    query: struct { from: []const u8, limit: u32 },
 
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
@@ -460,7 +461,7 @@ fn forward(
     args: ForwardArgs,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (args) {
-        .start => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{
+        inline .start, .plan_create => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{
             .emit_null_optional_fields = false,
         }),
         inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
@@ -470,7 +471,7 @@ fn forward(
 
 const ForwardDetails = union(enum) {
     started: struct { run: []const u8, text: []const u8 },
-    plan: struct { plan: i64, text: []const u8 },
+    plan: struct { plan: i64, starts: []const Coordinator.PlanStart, text: []const u8 },
     text: struct { text: []const u8 },
     closed: struct { plan: i64, ended: bool, text: []const u8 },
     reviewed: struct { verdict: Verdict, text: []const u8 },
@@ -525,12 +526,12 @@ const StartArgs = struct {
     plan: i64 = 0,
     of: []const u8 = "",
     scout: ?std.json.Value = null,
-    scout_skip: []const u8 = "",
+    scout_skip: ?[]const u8 = null,
     name: []const u8 = "",
     model: []const u8 = "",
     effort: std.json.Value = .{ .number_string = "" },
     policy: ?std.json.Value = null,
-    worktree: bool = false,
+    worktree: ?bool = null,
     lessons: []const u8 = "",
 };
 
@@ -576,17 +577,31 @@ fn start(
     return with_text(arena, result, .{ .started = .{ .run = started.run, .text = result.text } });
 }
 
-const StepIn = struct { title: []const u8 = "", summary: []const u8 = "", accept: ?std.json.Value =
-    null,
-    needs: []const u32 = &.{}, task: []const u8 = "", name: []const u8 = "" };
+const StepIn = struct {
+    title: []const u8 = "",
+    summary: []const u8 = "",
+    accept: ?std.json.Value =
+        null,
+    needs: []const u32 = &.{},
+    task: ?[]const u8 = null,
+    name: []const u8 = "",
+    model: []const u8 = "",
+    effort: ?std.json.Value = null,
+    scout: ?std.json.Value = null,
+    scout_skip: ?[]const u8 = null,
+};
 const StepOut =
     struct {
         title: []const u8,
         summary: []const u8,
         accept: []const []const u8,
         needs: []const u32,
-        task: []const u8,
+        task: ?[]const u8,
         name: []const u8,
+        model: []const u8,
+        effort: ?std.json.Value,
+        scout: ?std.json.Value,
+        scout_skip: ?[]const u8,
     };
 const PlanArgs = struct { title: ?[]const u8 = null, summary: []const u8 =
     "",
@@ -595,7 +610,7 @@ const PlanArgs = struct { title: ?[]const u8 = null, summary: []const u8 =
     brief: []const u8 = "" };
 
 /// plan{title, steps} creates a plan (one accept text is one criterion) and starts its
-/// first step when it has a task: details {plan, text}. plan{step=N, state?, brief?}
+/// eligible tasks: details {plan, starts, text}. plan{step=N, state?, brief?}
 /// changes a step (a step closes with close{}); plan{} shows the plan: details {text}.
 fn plan(
     coordination: *Coordination,
@@ -616,6 +631,10 @@ fn plan(
                 .needs = in.needs,
                 .task = in.task,
                 .name = in.name,
+                .model = in.model,
+                .effort = in.effort,
+                .scout = in.scout,
+                .scout_skip = in.scout_skip,
             };
             const accept = in.accept orelse continue;
             out.accept = switch (accept) {
@@ -641,7 +660,13 @@ fn plan(
             .steps = steps,
         } });
         if (result.failed) return result;
+        const starts = try read_details(
+            []const Coordinator.PlanStart,
+            arena,
+            result.details_json,
+        );
         return with_text(arena, result, .{ .plan = .{
+            .starts = starts orelse &.{},
             .plan = coordination.coordinator.caller.plan,
             .text = result.text,
         } });
@@ -901,35 +926,12 @@ fn wait_helper(
     return .{ .text = text.written(), .details_json = out.written() };
 }
 
-const QueryArgs = struct {
-    from: []const u8 = "",
-    limit: u32 = 20,
-    where: ?std.json.Value = null,
-    select: ?std.json.Value = null,
-    order: ?std.json.Value = null,
-    count: ?std.json.Value = null,
-    group: ?std.json.Value = null,
-    of: ?std.json.Value = null,
-};
-
-/// query{from, limit?}: the caller's runs, its mail or the plans of its folder, as
-/// {columns, rows, count, more, text}. The other fields of the query map are not built.
 fn query(
     coordination: *Coordination,
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    const args = parse_args(QueryArgs, arena, args_json) catch |err|
-        return bad_args(arena, .query, err);
-    if (args.from.len == 0) return .{
-        .text = "query: from is required: query{from=\"runs\", limit=20}",
-        .failed = true,
-    };
-    inline for (.{ "where", "select", "order", "count", "group", "of" }) |name| {
-        if (@field(args, name) != null) return .{ .text = "query: " ++ name ++
-            " is not built in this server yet; fields: from, limit", .failed = true };
-    }
-    return coordination.forward(arena, .{ .query = .{ .from = args.from, .limit = args.limit } });
+    return coordination.coordinator.call(arena, .query, args_json);
 }
 
 /// me(), parent(), children(), siblings(): the caller's run, its parent run (each a
@@ -2310,7 +2312,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.start({task=\"t\", name=\"late\"}, {expect=\"fail\"})",
+        "return tools.start({task='t', name='late', scout_skip='no files'}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);
@@ -2327,7 +2329,8 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return start{task=\"build it\", name=\"builder\", effort=\"max\", " ++
+        "return start{task=\"build it\", name=\"builder\", effort='max', " ++
+            "scout_skip='no files', " ++
             "policy={rules={{deny=\"exec git push *\"}}}}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
@@ -2348,7 +2351,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return start{task='default',name='default worker'}",
+        "return start{task='default',name='default worker',scout_skip='no files'}",
         .{ .stop = &stop, .coordination = coordination.helpers() },
     );
     try testing.expect(!default.failed);
@@ -2356,7 +2359,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     thread.join();
     joined = true;
     try testing.expect(!started.failed);
-    try testing.expect(std.mem.find(u8, started.text, "as builder") != null);
+    try testing.expect(std.mem.find(u8, started.text, "Scout skipped:") != null);
 
     // The row that came too late still starts its run. The helper forwards effort to the host.
     try testing.expectEqual(@as(usize, 3), host.scheduler.actor.entries.items.len);
