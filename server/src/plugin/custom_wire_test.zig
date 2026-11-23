@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const test_options = @import("test_options");
 const custom_wire = @import("custom_wire.zig");
-const lua_plugin = @import("lua_plugin.zig");
+const LuaPlugin = @import("lua_plugin.zig");
 const native_plugin = @import("native_plugin.zig");
 const descriptor = @import("descriptor.zig");
 const invoke_module = @import("invoke.zig");
@@ -16,7 +16,7 @@ const Runtime = enum { lua, native };
 const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     runtime: Runtime,
-    lua: lua_plugin.LuaPlugin = undefined,
+    lua: LuaPlugin = undefined,
     native: native_plugin.NativePlugin = undefined,
 
     fn init(fixture: *Fixture, runtime: Runtime, config: []const u8) !void {

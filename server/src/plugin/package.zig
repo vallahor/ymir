@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const manifest_module = @import("manifest.zig");
 const descriptor_module = @import("descriptor.zig");
 const invoke_module = @import("invoke.zig");
-const lua_plugin = @import("lua_plugin.zig");
+const LuaPlugin = @import("lua_plugin.zig");
 const native_plugin = @import("native_plugin.zig");
 
 /// Owns the manifest's strings.
@@ -27,7 +27,7 @@ pub const SOURCE_BYTES_MAX: u32 = 1 << 20;
 const PATH_PARTS_MAX: u32 = 32;
 
 pub const Runtime = union(manifest_module.Runtime) {
-    lua: lua_plugin.LuaPlugin,
+    lua: LuaPlugin,
     native: native_plugin.NativePlugin,
 };
 
@@ -42,7 +42,7 @@ pub fn load(
     dir: std.Io.Dir,
     root: []const u8,
     config: []const u8,
-    harness: ?lua_plugin.Harness,
+    harness: ?LuaPlugin.Harness,
     diagnostics: ?*Diagnostics,
 ) (LoadError || Allocator.Error)!void {
     if (builtin.os.tag == .windows) {
@@ -66,7 +66,7 @@ pub fn load(
                     .entry = entry,
                 }, error.EntryUnreadable);
             package.runtime = .{ .lua = undefined };
-            var refused: lua_plugin.Diagnostics = .{};
+            var refused: LuaPlugin.Diagnostics = .{};
             package.runtime.lua.load(
                 gpa,
                 scratch,
@@ -115,7 +115,7 @@ pub fn as_plugin(package: *Package) invoke_module {
 }
 
 /// Why a package does not load.
-pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } || lua_plugin.LoadError || native_plugin.LoadError;
+pub const LoadError = error{ WindowsUnsupported, ManifestRefused, EntryUnreadable } || LuaPlugin.LoadError || native_plugin.LoadError;
 
 /// The detail of a refused package.
 pub const Diagnostics = struct {
@@ -123,7 +123,7 @@ pub const Diagnostics = struct {
     entry: []const u8 = "",
     /// The refusal line of the manifest.
     manifest: []const u8 = "",
-    lua: lua_plugin.Diagnostics = .{},
+    lua: LuaPlugin.Diagnostics = .{},
     native: native_plugin.Diagnostics = .{},
 };
 
@@ -134,7 +134,16 @@ pub fn describe(arena: Allocator, err: LoadError, diagnostics: Diagnostics) Allo
         error.WindowsUnsupported => "plugin packages do not load on Windows yet",
         error.ManifestRefused => d.manifest,
         error.EntryUnreadable => std.fmt.allocPrint(arena, "{s}: entry {s} is not readable or over 1 MiB", .{ d.root, d.entry }),
-        error.EntryTooLarge, error.EntryParse, error.RemovedGlobal, error.NodesMax, error.InstsMax => |lua_error| lua_plugin.describe(arena, lua_error, d.lua),
+        error.EntryTooLarge,
+        error.EntryParse,
+        error.RemovedGlobal,
+        error.NodesMax,
+        error.InstsMax,
+        => |lua_error| LuaPlugin.describe(
+            arena,
+            lua_error,
+            d.lua,
+        ),
         else => |native_error| native_plugin.describe(arena, native_error, d.native),
     };
 }
