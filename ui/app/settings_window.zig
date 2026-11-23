@@ -147,7 +147,7 @@ pub const Window = struct {
         window.schema_page = page;
     }
 
-    fn close(window: *Window, ctx: *Context, palette: *Palette) void {
+    pub fn close(window: *Window, ctx: *Context, palette: *Palette) void {
         window.shown = false;
         window.select = .{};
         palette.close();

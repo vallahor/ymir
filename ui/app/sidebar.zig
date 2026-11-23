@@ -552,7 +552,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     ymui.row_end(ctx);
 }
 
-/// The settings gear at the bottom left: it opens the settings navigation.
+/// The settings gear at the bottom left: it shows or hides Settings.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "side_foot",
@@ -562,7 +562,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     const button = @min(sizes.foot, sizes.search);
     if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
-        app.open_settings_window(ctx);
+        app.toggle_settings_window(ctx);
     }
     ymui.row_end(ctx);
 }

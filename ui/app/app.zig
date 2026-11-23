@@ -930,12 +930,16 @@ pub const App = struct {
                     0;
                 if (side > 0) {
                     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+                }
+                defer if (side > 0) ymui.row_end(ctx);
+                if (side > 0) {
                     try sidebar.draw(app, ctx, .{
                         .width = side,
                         .height = frame_metrics.size.height,
                         .focused = false,
                     });
                 }
+                if (!app.settings_window.shown) return;
                 const rich_before = app.view.chat_rich_blocks;
                 var motion: settings_file.Motion = .{
                     .enabled = ctx.reduce_motion,
@@ -959,7 +963,6 @@ pub const App = struct {
                     app.reduce_motion_changed = true;
                     ctx.refresh(@src());
                 }
-                if (side > 0) ymui.row_end(ctx);
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
                 if (action) |chosen| app.palette_action(chosen);
                 if (app.intent == .open) {
@@ -1959,6 +1962,18 @@ pub const App = struct {
 
     pub fn open_settings_window(app: *App, ctx: *Context) void {
         app.show_settings_window(ctx, null);
+    }
+
+    /// The sidebar gear closes Settings or returns to its last page.
+    pub fn toggle_settings_window(app: *App, ctx: *Context) void {
+        if (ctx.metrics.unit != .pixel) return app.open_settings_window(ctx);
+        if (app.settings_window.shown) {
+            app.settings_window.close(ctx, &app.palette);
+            return;
+        }
+        const previous = app.settings_window.schema_page;
+        app.open_settings_window(ctx);
+        if (app.settings_window.shown) app.settings_window.schema_page = previous;
     }
 
     fn show_settings_window(

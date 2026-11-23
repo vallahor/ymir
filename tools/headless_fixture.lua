@@ -426,6 +426,11 @@ function builders.themes_custom(fx)
     ui = { canvas = "#21192b" }, code = { string = "#ff99cc" } }) .. "\n"))
   assert(fs.write(path.join(dir, "fixture-broken.json"), json.encode({ version = 1,
     name = "Broken Fixture", ui = { unknown = "#ffffff" } }) .. "\n"))
+  builders.themes_matrix(fx)
+end
+
+-- Start with the same two palette choices as the matrix, not the window's own defaults.
+function builders.themes_matrix(fx)
   write(fx, "state.json", json.encode({ version = 1,
     settings = { theme_ui = "amp", theme_code = "amp" } }) .. "\n")
 end
@@ -450,6 +455,7 @@ local USES = {
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models" },
   themes_custom = { "themes_custom" },
+  themes_matrix = { "themes_matrix" },
 }
 
 local builder_of = {}
