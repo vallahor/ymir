@@ -91,10 +91,12 @@ pub fn button(
     }));
     const icon_size = progress.icon_size_of(options.size);
     if (options.loading) {
-        _ = try element.label(ctx, src, progress.spin_glyph(ctx, src), .{
+        const face = progress.spin_face(ctx, src);
+        _ = try element.label(ctx, src, face.glyph, .{
             .key = .{ .text = "leading" },
             .color = resolved.text(),
             .icon = .loader_circle,
+            .rotation = face.rotation,
             .icon_size = icon_size,
             .wrap = .none,
         });

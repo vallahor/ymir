@@ -74,6 +74,15 @@ fn to_pixel(value: f32, density: f32) i32 {
     return @intFromFloat(@round(std.math.clamp(value * density, -COORDINATE_MAX, COORDINATE_MAX)));
 }
 
+/// The nearest turn step of the atlas to a clockwise rotation in radians.
+pub fn turn_of(rotation: f32) u5 {
+    if (!std.math.isFinite(rotation)) return 0;
+    const steps = @as(f32, font.TURN_STEPS);
+    const turns = @mod(@round(rotation / (2 * std.math.pi) * steps), steps);
+    assert(turns >= 0 and turns < steps);
+    return @intFromFloat(turns);
+}
+
 /// Round the baseline, not the slot edges. An odd spare pixel goes below the capitals.
 fn label_baseline(box: Rect, density: f32, sized: font.Sized) i32 {
     const y = box.y * density;
@@ -508,7 +517,7 @@ pub fn Painter(comptime Backend: type) type {
                     for (span.first..@as(usize, span.first) + span.count) |k| {
                         const rgba = layers.COLORS[k];
                         const cp = layers.FIRST + @as(u21, @intCast(k));
-                        try p.icon_layer(command.box, .files, cp, px, 0, .{
+                        try p.icon_layer(command.box, .files, cp, px, 0, 0, .{
                             .r = @truncate(rgba >> 24),
                             .g = @truncate(rgba >> 16),
                             .b = @truncate(rgba >> 8),
@@ -521,7 +530,8 @@ pub fn Painter(comptime Backend: type) type {
                         break :bias @max(0, small.cap - small.x_height) / 4;
                     } else 0;
                     const cp = @import("icon.zig").codepoint(item.icon);
-                    try p.icon_layer(command.box, .lucide, cp, px, bias, payload.color);
+                    const turn = turn_of(item.rotation);
+                    try p.icon_layer(command.box, .lucide, cp, px, bias, turn, payload.color);
                 }
                 return;
             };
@@ -579,14 +589,23 @@ pub fn Painter(comptime Backend: type) type {
             codepoint: u21,
             px: u16,
             bias: f32,
+            /// Of font.TURN_STEPS, clockwise; only a thin icon turns.
+            turn: u5,
             color: Rgba,
         ) Error!void {
+            if (turn != 0) assert(face == .lucide);
             const density = p.scale.density;
             const em: f32 = @floatFromInt(px);
             const x = (slot.x + slot.width / 2) * density - em / 2;
             const pen = font.GlyphPen.at(std.math.clamp(x, -COORDINATE_MAX, COORDINATE_MAX));
             const fonts = p.resources.fonts;
-            const entry = p.resources.atlas.icon_at(fonts, face, codepoint, px, pen.phase);
+            const atlas = p.resources.atlas;
+            // A turned bitmap has no subpixel phases: it starts at the nearest pixel.
+            const entry = if (turn == 0)
+                atlas.icon_at(fonts, face, codepoint, px, pen.phase)
+            else
+                atlas.icon_turned(fonts, codepoint, px, turn);
+            const pen_x = if (turn == 0) pen.x else pen.nearest;
             if (entry.area.is_empty()) return;
             const middle = (slot.y + slot.height / 2) * density;
             const y = switch (face) {
@@ -596,7 +615,7 @@ pub fn Painter(comptime Backend: type) type {
             const origin: i32 = @intFromFloat(std.math.clamp(y, -COORDINATE_MAX, COORDINATE_MAX));
             try p.upload();
             try p.backend.image(entry.area, .{
-                .x = pen.x + entry.offset_x,
+                .x = pen_x + entry.offset_x,
                 .y = origin + entry.offset_y,
                 .width = entry.area.width,
                 .height = entry.area.height,
