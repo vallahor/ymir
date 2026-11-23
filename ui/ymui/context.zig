@@ -19,6 +19,7 @@ const zones_file = @import("zones.zig");
 const tips = @import("tooltip.zig");
 const Layer = @import("layer.zig").Layer;
 const view = @import("view.zig");
+const Canvas = @import("canvas.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.ymui);
@@ -272,6 +273,7 @@ pub const Context = struct {
     text: std.ArrayList(u8),
     data: std.ArrayList(UserData),
     commands: std.ArrayList(Command),
+    canvas: Canvas.FrameStorage,
     /// Indexed by the element's DataIndex. Only live during surface pairing.
     surfaces: []PendingSurface,
     surface_clips: []u32,
@@ -381,6 +383,7 @@ pub const Context = struct {
             .text = text,
             .data = data,
             .commands = commands,
+            .canvas = .{ .gpa = gpa },
             .surfaces = surfaces,
             .surface_clips = surface_clips,
             .ids = ids,
@@ -413,6 +416,7 @@ pub const Context = struct {
         gpa.free(ctx.surface_clips);
         gpa.free(ctx.surfaces);
         ctx.commands.deinit(gpa);
+        ctx.canvas.deinit();
         ctx.data.deinit(gpa);
         ctx.text.deinit(gpa);
         ctx.events.deinit(gpa);
@@ -954,6 +958,7 @@ pub fn begin(ctx: *Context, input: Input) Error!void {
     ctx.text.clearRetainingCapacity();
     ctx.data.clearRetainingCapacity();
     ctx.commands.clearRetainingCapacity();
+    ctx.canvas.reset();
     ctx.ids.clearRetainingCapacity();
     ctx.scope.clearRetainingCapacity();
     ctx.duplicate_ids = 0;
@@ -1069,6 +1074,7 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     for (0..length) |index| {
         const source = &clay_commands.internal_array.?[index];
         if (try view.draw_marker(ctx, source)) continue;
+        if (try Canvas.draw_marker(ctx, source)) continue;
         const item = convert(ctx, source) orelse continue;
         if (item.kind == .rectangle and item.data != .none and
             ctx.data.items[@backingInt(item.data)].popup_shadow)
@@ -1115,6 +1121,8 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
     return .{
         .metrics = ctx.metrics,
         .commands = ctx.commands.items,
+        .shapes = ctx.canvas.shapes.items,
+        .shape_points = ctx.canvas.points.items,
         .data = ctx.data.items,
         .text = ctx.text.items,
         .extras = ctx.extras,
