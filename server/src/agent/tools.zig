@@ -71,7 +71,12 @@ pub const Tools = struct {
         lane: *const fn (context: *anyopaque, kind: catalog.Kind) Lane,
         /// Runs one call. `stop` turns true on a cancel: a long call ends with INTERRUPTED.
         /// Reads may run on several threads at once.
-        run: *const fn (context: *anyopaque, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result,
+        run: *const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            call: Call,
+            stop: *const std.atomic.Value(bool),
+        ) Result,
         /// One delta of a call's arguments while the answer streams (`call.args_json` is the
         /// delta). Null: the tool waits for the end. The deltas of one answer come before
         /// any `run` of its calls.
@@ -92,7 +97,12 @@ pub const Tools = struct {
         return tools.vtable.lane(tools.context, kind);
     }
 
-    pub fn run(tools: Tools, arena: std.mem.Allocator, call: Call, stop: *const std.atomic.Value(bool)) Result {
+    pub fn run(
+        tools: Tools,
+        arena: std.mem.Allocator,
+        call: Call,
+        stop: *const std.atomic.Value(bool),
+    ) Result {
         return tools.vtable.run(tools.context, arena, call, stop);
     }
 
@@ -109,7 +119,10 @@ pub const Tools = struct {
     }
 
     /// No tools: the request sends none, and a call the model makes anyway gets an error.
-    pub const none: Tools = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .vtable = &none_vtable };
+    pub const none: Tools = .{
+        .context = @ptrCast(@constCast(&NONE_STATE)),
+        .vtable = &none_vtable,
+    };
 };
 
 const NONE_STATE: u8 = 0;
@@ -150,13 +163,25 @@ pub const Hooks = struct {
         /// A rewind with files: puts back the files changed since the checkpoint (`force`:
         /// also over changes made outside ymir). Returns the line that says what it did, in
         /// `arena`. Null: no file snapshots.
-        rewind_files: ?*const fn (context: *anyopaque, arena: std.mem.Allocator, force: bool) []const u8 = null,
+        rewind_files: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            force: bool,
+        ) []const u8 = null,
     };
 
-    pub const none: Hooks = .{ .context = @ptrCast(@constCast(&NONE_STATE)), .vtable = &hooks_none_vtable };
+    pub const none: Hooks = .{
+        .context = @ptrCast(@constCast(&NONE_STATE)),
+        .vtable = &hooks_none_vtable,
+    };
 };
 
-const hooks_none_vtable: Hooks.VTable = .{ .before_writes = hooks_none_calls, .after_writes = hooks_none_calls, .turn_end = hooks_none_end, .idle = hooks_none_idle };
+const hooks_none_vtable: Hooks.VTable = .{
+    .before_writes = hooks_none_calls,
+    .after_writes = hooks_none_calls,
+    .turn_end = hooks_none_end,
+    .idle = hooks_none_idle,
+};
 
 fn hooks_none_calls(_: *anyopaque, _: []const Call) void {}
 fn hooks_none_end(_: *anyopaque) void {}
@@ -205,7 +230,9 @@ pub fn plan_of(lanes: []const Lane) Plan {
             .bash => add(&plan, .bash, placed),
             .write => {
                 const last = if (plan.step_count > 0) &plan.steps[plan.step_count - 1] else null;
-                if (last != null and last.?.kind == .writes and last.?.first + last.?.count == placed) {
+                if (last != null and last.?.kind == .writes and
+                    last.?.first + last.?.count == placed)
+                {
                     last.?.count += 1;
                 } else add(&plan, .writes, placed);
             },
@@ -220,7 +247,11 @@ pub fn plan_of(lanes: []const Lane) Plan {
         placed += 1;
     }
     if (placed > reads_first) {
-        plan.steps[plan.step_count] = .{ .kind = .reads, .first = reads_first, .count = placed - reads_first };
+        plan.steps[plan.step_count] = .{
+            .kind = .reads,
+            .first = reads_first,
+            .count = placed - reads_first,
+        };
         plan.step_count += 1;
     }
     assert(placed == lanes.len);

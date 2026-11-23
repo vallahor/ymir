@@ -90,7 +90,12 @@ pub fn snap_wanted(agent: Agent) bool {
 
 /// The root of the snapshot store: the git root above the working folder `cwd` (absolute, normal
 /// form), else `cwd` itself. So a package folder inside a repository gets no `.ymir` of its own.
-pub fn snap_root(gpa: std.mem.Allocator, os: paths.Os, cwd: []const u8, probe: paths.Probe) paths.Error![]u8 {
+pub fn snap_root(
+    gpa: std.mem.Allocator,
+    os: paths.Os,
+    cwd: []const u8,
+    probe: paths.Probe,
+) paths.Error![]u8 {
     assert(cwd.len > 0);
     return paths.project_root(gpa, os, cwd, probe);
 }
@@ -100,7 +105,8 @@ const TURN_FILES_MAX: u32 = Store.TAKE_FILES_MAX;
 /// The first record of a turn's files blob.
 const FILES_HEADER = "ymir-files 1";
 const CHECKPOINT_NONE = "Files: the checkpoint has no snapshot; nothing was restored.";
-const LEFT_TEXT = "Left as they are (uncertain: a background job ran while the turn changed them, or a change outside ymir mixed in): {s}. /ymir-undo FILE puts one back too.";
+const LEFT_TEXT = "Left as they are (uncertain: a background job ran while the turn changed " ++
+    "them, or a change outside ymir mixed in): {s}. /ymir-undo FILE puts one back too.";
 
 const TreeId = Store.TreeId;
 const Kind = Store.Kind;
@@ -168,8 +174,12 @@ pub const Outcome = union(enum) {
             .no_turn => "no turn to undo",
             .no_undo => "redo: no undo to undo",
             .redo_with_files => "redo takes no file names",
-            .not_uncertain => |names| arena.print("not an uncertain file of the last turn: {s}", .{try join(arena, names)}),
-            .changed_outside => |conflict| arena.print("Files not restored: changed outside ymir after its last write: {s}. {s} puts them back anyway.", .{
+            .not_uncertain => |names| arena.print(
+                "not an uncertain file of the last turn: {s}",
+                .{try join(arena, names)},
+            ),
+            .changed_outside => |conflict| arena.print("Files not restored: changed outside " ++
+                "ymir after its last write: {s}. {s} puts them back anyway.", .{
                 try join(arena, conflict.files),
                 if (conflict.redo) "/ymir-undo redo force" else "/ymir-undo force",
             }),
@@ -799,7 +809,10 @@ const Group = struct {
         var entries = refs.iterator();
         while (entries.next()) |entry| {
             const tree = entry.value.* orelse continue;
-            try list.append(arena, .{ .key = "", .group_ns = group.group_ns, .kind = entry.key, .tree = tree });
+            try list.append(
+                arena,
+                .{ .key = "", .group_ns = group.group_ns, .kind = entry.key, .tree = tree },
+            );
         }
         return list.items;
     }
@@ -811,15 +824,21 @@ fn groups_of(arena: std.mem.Allocator, snapshots: []const Store.Snapshot) error{
 }![]Group {
     var groups: std.ArrayList(Group) = .empty;
     for (snapshots) |snapshot| {
-        const fresh = groups.items.len == 0 or groups.items[groups.items.len - 1].group_ns != snapshot.group_ns;
-        if (fresh) try groups.append(arena, .{ .group_ns = snapshot.group_ns, .refs = .initFill(null) });
+        const fresh = groups.items.len == 0 or
+            groups.items[groups.items.len - 1].group_ns != snapshot.group_ns;
+        if (fresh)
+            try groups.append(arena, .{ .group_ns = snapshot.group_ns, .refs = .initFill(null) });
         groups.items[groups.items.len - 1].refs.set(snapshot.kind, snapshot.tree);
     }
     return groups.items;
 }
 
 /// The names that are no uncertain file of `files`, sorted; null: all are.
-fn not_uncertain(arena: std.mem.Allocator, files: *const FileMap, names: []const []const u8) error{OutOfMemory}!?[]const []const u8 {
+fn not_uncertain(
+    arena: std.mem.Allocator,
+    files: *const FileMap,
+    names: []const []const u8,
+) error{OutOfMemory}!?[]const []const u8 {
     var bad: std.ArrayList([]const u8) = .empty;
     for (names, 0..) |name, index| {
         if (named(names[0..index], name)) continue;
@@ -866,14 +885,24 @@ fn status_byte(status: Status) u8 {
 
 /// The files blob: the header, then `<base> <status><u|c> <path>` records, each ending in NUL,
 /// sorted by path.
-fn files_text(arena: std.mem.Allocator, turn: *const std.StringArrayHashMapUnmanaged(TurnFile)) error{OutOfMemory}![]const u8 {
+fn files_text(
+    arena: std.mem.Allocator,
+    turn: *const std.StringArrayHashMapUnmanaged(TurnFile),
+) error{OutOfMemory}![]const u8 {
     const keys = try arena.dupe([]const u8, turn.keys());
     std.mem.sort([]const u8, keys, {}, path_less);
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, FILES_HEADER ++ "\x00");
     for (keys) |path| {
         const file = turn.get(path).?;
-        try text.print(arena, "{s} {c}{c} {s}\x00", .{ &file.base, status_byte(file.status), @as(u8, if (file.uncertain) 'u' else 'c'), path });
+        try text.print(
+            arena,
+            "{s} {c}{c} {s}\x00",
+            .{ &file.base, status_byte(file.status), @as(u8, if (file.uncertain)
+                'u'
+            else
+                'c'), path },
+        );
     }
     return text.items;
 }
@@ -895,7 +924,11 @@ fn parse_files(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?F
             'M' => .modified,
             else => continue,
         };
-        try files.put(arena, record[sep + 4 ..], .{ .base = record[0..sep].*, .status = status, .uncertain = record[sep + 2] == 'u' });
+        try files.put(
+            arena,
+            record[sep + 4 ..],
+            .{ .base = record[0..sep].*, .status = status, .uncertain = record[sep + 2] == 'u' },
+        );
     }
     return files;
 }
@@ -934,7 +967,13 @@ test "file undo: snap_writes is false for reads, other tools and an empty batch"
     try testing.expect(!snap_writes(&.{}));
 }
 
-const MAIN: Agent = .{ .worker = false, .oracle = false, .cwd = "/code/repo", .home = "/home/u", .snapshots = null };
+const MAIN: Agent = .{
+    .worker = false,
+    .oracle = false,
+    .cwd = "/code/repo",
+    .home = "/home/u",
+    .snapshots = null,
+};
 
 test "file undo: snap_wanted for the main session in a project folder" {
     try testing.expect(snap_wanted(MAIN));
@@ -1013,14 +1052,22 @@ const UndoFixture = struct {
     file_system: paths.FileSystemProbe = .{ .io = testing.io },
 
     fn init(fixture: *UndoFixture) !void {
-        const version = std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "git", "--version" } }) catch return error.SkipZigTest;
+        const version = std.process.run(
+            testing.allocator,
+            testing.io,
+            .{ .argv = &.{ "git", "--version" } },
+        ) catch return error.SkipZigTest;
         testing.allocator.free(version.stdout);
         testing.allocator.free(version.stderr);
         fixture.tmp = testing.tmpDir(.{});
         errdefer fixture.tmp.cleanup();
         fixture.arena_state = .init(testing.allocator);
         errdefer fixture.arena_state.deinit();
-        fixture.root = try fixture.tmp.dir.realPathFileAlloc(testing.io, ".", fixture.arena_state.allocator());
+        fixture.root = try fixture.tmp.dir.realPathFileAlloc(
+            testing.io,
+            ".",
+            fixture.arena_state.allocator(),
+        );
         // A `.git` entry makes the temporary folder the store's root, not a repository above it.
         try fixture.tmp.dir.createDir(testing.io, ".git", .default_dir);
         fixture.env = try testing.environ.createMap(testing.allocator);
@@ -1034,11 +1081,24 @@ const UndoFixture = struct {
     }
 
     fn agent(fixture: *const UndoFixture) Agent {
-        return .{ .worker = false, .oracle = false, .cwd = fixture.root, .home = null, .snapshots = null };
+        return .{
+            .worker = false,
+            .oracle = false,
+            .cwd = fixture.root,
+            .home = null,
+            .snapshots = null,
+        };
     }
 
     fn undo(fixture: *UndoFixture, agent_value: Agent) !Undo {
-        return Undo.init(testing.allocator, testing.io, agent_value, fixture.file_system.probe(), "s_1", &fixture.env);
+        return Undo.init(
+            testing.allocator,
+            testing.io,
+            agent_value,
+            fixture.file_system.probe(),
+            "s_1",
+            &fixture.env,
+        );
     }
 
     fn put(fixture: *UndoFixture, path: []const u8, data: []const u8) !void {
@@ -1051,7 +1111,12 @@ const UndoFixture = struct {
     }
 
     fn get(fixture: *UndoFixture, path: []const u8) ![]u8 {
-        return fixture.tmp.dir.readFileAlloc(testing.io, path, fixture.arena_state.allocator(), .limited(1 << 16));
+        return fixture.tmp.dir.readFileAlloc(
+            testing.io,
+            path,
+            fixture.arena_state.allocator(),
+            .limited(1 << 16),
+        );
     }
 
     fn arena(fixture: *UndoFixture) std.mem.Allocator {
@@ -1142,7 +1207,10 @@ test "file undo: a main session's hooks take a state before and after each writi
     // The first turn's before state puts back its files: the edit and the new file.
     const result = try store.restore(arena, snapshots[0].tree, snapshots[1].tree, false);
     try testing.expectEqual(2, result.restored.len);
-    try testing.expectEqualStrings("one\n", try f.tmp.dir.readFileAlloc(testing.io, "a.txt", arena, .limited(64)));
+    try testing.expectEqualStrings(
+        "one\n",
+        try f.tmp.dir.readFileAlloc(testing.io, "a.txt", arena, .limited(64)),
+    );
     try testing.expect(!f.exists("b.txt"));
 }
 
@@ -1281,8 +1349,16 @@ test "file undo: an undo puts the turn's certain files back and leaves its uncer
     try testing.expectEqualStrings("1\n", try f.get("b.txt"));
     try testing.expectEqualStrings("outside\n", try f.get("a.txt"));
     try testing.expectEqualStrings("2\n", try f.get("c.txt"));
-    try testing.expect(std.mem.startsWith(u8, done.text, "Files restored (1): b.txt\nLeft as they are (uncertain: "));
-    try testing.expect(std.mem.endsWith(u8, done.text, "): a.txt, c.txt. /ymir-undo FILE puts one back too."));
+    try testing.expect(
+        std.mem.startsWith(
+            u8,
+            done.text,
+            "Files restored (1): b.txt\nLeft as they are (uncertain: ",
+        ),
+    );
+    try testing.expect(
+        std.mem.endsWith(u8, done.text, "): a.txt, c.txt. /ymir-undo FILE puts one back too."),
+    );
 }
 
 test "file undo: a named uncertain file goes back with the turn's certain files" {
@@ -1377,7 +1453,8 @@ test "file undo: a file changed outside after the turn stops the undo unless for
     try f.put("a.txt", "outside\n");
     const outcome = try undo.undo_files(f.arena(), .{});
     try expect_names(&.{"a.txt"}, outcome.changed_outside.files);
-    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last write: a.txt. /ymir-undo force puts them back anyway.", try outcome.refusal(f.arena()));
+    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last " ++
+        "write: a.txt. /ymir-undo force puts them back anyway.", try outcome.refusal(f.arena()));
     try testing.expectEqualStrings("2\n", try f.get("b.txt"));
     const done = (try undo.undo_files(f.arena(), .{ .force = true })).done;
     try expect_names(&.{ "a.txt", "b.txt" }, done.restored);
@@ -1405,7 +1482,10 @@ test "file undo: a rewind with files puts back what changed since the checkpoint
     try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
     checkpoint_now(&undo);
     try write_batch(&f, &undo, &.{ .{ "a.txt", "3\n" }, .{ "c.txt", "new\n" } });
-    try testing.expectEqualStrings("Files restored (2): a.txt, c.txt", rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings(
+        "Files restored (2): a.txt, c.txt",
+        rewind_now(&undo, f.arena(), false),
+    );
     try testing.expectEqualStrings("2\n", try f.get("a.txt"));
     try testing.expectEqualStrings("1\n", try f.get("b.txt"));
     try testing.expect(!f.exists("c.txt"));
@@ -1414,8 +1494,14 @@ test "file undo: a rewind with files puts back what changed since the checkpoint
     for (undo.turn.values()) |file| try testing.expect(!file.uncertain);
     // Nothing changed since: a second rewind restores nothing new but b.
     end_turn(&undo);
-    try testing.expectEqualStrings("Files restored (1): b.txt", rewind_now(&undo, f.arena(), false));
-    try testing.expectEqualStrings("Files: nothing to restore.", rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings(
+        "Files restored (1): b.txt",
+        rewind_now(&undo, f.arena(), false),
+    );
+    try testing.expectEqualStrings(
+        "Files: nothing to restore.",
+        rewind_now(&undo, f.arena(), false),
+    );
 }
 
 test "file undo: a change outside since the checkpoint stops a rewind with files unless forced" {
@@ -1429,7 +1515,12 @@ test "file undo: a change outside since the checkpoint stops a rewind with files
     try write_batch(&f, &undo, &.{.{ "a.txt", "2\n" }});
     end_turn(&undo);
     try f.put("a.txt", "outside\n");
-    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last write: a.txt. rewind with force: true puts them back anyway.", rewind_now(&undo, f.arena(), false));
+    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last " ++
+        "write: a.txt. rewind with force: true puts them back anyway.", rewind_now(
+        &undo,
+        f.arena(),
+        false,
+    ));
     try testing.expectEqualStrings("outside\n", try f.get("a.txt"));
     try testing.expectEqualStrings("Files restored (1): a.txt", rewind_now(&undo, f.arena(), true));
     try testing.expectEqualStrings("1\n", try f.get("a.txt"));
@@ -1485,10 +1576,15 @@ test "file undo: redo with files and a name that is not an uncertain file are re
     defer undo.deinit();
     var running = false;
     try uncertain_turn(&f, &undo, &running);
-    try testing.expect(try undo.undo_files(f.arena(), .{ .redo = true, .files = &.{"a.txt"} }) == .redo_with_files);
+    try testing.expect(
+        try undo.undo_files(f.arena(), .{ .redo = true, .files = &.{"a.txt"} }) == .redo_with_files,
+    );
     const outcome = try undo.undo_files(f.arena(), .{ .files = &.{ "zz.txt", "b.txt", "a.txt" } });
     try expect_names(&.{ "b.txt", "zz.txt" }, outcome.not_uncertain);
-    try testing.expectEqualStrings("not an uncertain file of the last turn: b.txt, zz.txt", try outcome.refusal(f.arena()));
+    try testing.expectEqualStrings(
+        "not an uncertain file of the last turn: b.txt, zz.txt",
+        try outcome.refusal(f.arena()),
+    );
     try testing.expectEqualStrings("2\n", try f.get("b.txt"));
 }
 
@@ -1504,7 +1600,9 @@ test "file undo: a store failure restores nothing and gives the reason" {
     try f.tmp.dir.deleteTree(testing.io, ".ymir/local/snapshots/git/objects");
     const outcome = try undo.undo_files(f.arena(), .{});
     try testing.expect(outcome == .failed);
-    try testing.expect(std.mem.startsWith(u8, try outcome.refusal(f.arena()), "Files not restored: git "));
+    try testing.expect(
+        std.mem.startsWith(u8, try outcome.refusal(f.arena()), "Files not restored: git "),
+    );
     try testing.expectEqualStrings("2\n", try f.get("a.txt"));
 }
 
@@ -1548,10 +1646,26 @@ test "file undo: the refusal texts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("file snapshots are off in this session", try Outcome.refusal(.off, arena));
+    try testing.expectEqualStrings(
+        "file snapshots are off in this session",
+        try Outcome.refusal(.off, arena),
+    );
     try testing.expectEqualStrings("no turn to undo", try Outcome.refusal(.no_turn, arena));
     try testing.expectEqualStrings("redo: no undo to undo", try Outcome.refusal(.no_undo, arena));
-    try testing.expectEqualStrings("redo takes no file names", try Outcome.refusal(.redo_with_files, arena));
-    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last write: a, b. /ymir-undo redo force puts them back anyway.", try Outcome.refusal(.{ .changed_outside = .{ .files = &.{ "a", "b" }, .redo = true } }, arena));
-    try testing.expectEqualStrings("Files not restored: no tree", try Outcome.refusal(.{ .failed = "no tree" }, arena));
+    try testing.expectEqualStrings(
+        "redo takes no file names",
+        try Outcome.refusal(.redo_with_files, arena),
+    );
+    try testing.expectEqualStrings(
+        "Files not restored: changed outside ymir after its last write: a, b. /ymir-undo redo " ++
+            "force puts them back anyway.",
+        try Outcome.refusal(
+            .{ .changed_outside = .{ .files = &.{ "a", "b" }, .redo = true } },
+            arena,
+        ),
+    );
+    try testing.expectEqualStrings(
+        "Files not restored: no tree",
+        try Outcome.refusal(.{ .failed = "no tree" }, arena),
+    );
 }

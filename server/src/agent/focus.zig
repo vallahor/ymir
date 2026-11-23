@@ -60,7 +60,22 @@ const ALWAYS = [_][]const u8{"AGENTS.md"};
 /// Words of a task that make outside uses its work.
 const EXTERNAL_ASKS = [_][]const u8{ "/tmp", "http", "clone", "web", "upstream" };
 /// Parts of a shell command that build, test or commit.
-const PROGRESS_WORDS = [_][]const u8{ ".sh", "zig build", "zig test", "odin check", "odin test", "odin build", "odin run", "cargo build", "cargo test", "go build", "go test", "npm test", "pytest", "git commit" };
+const PROGRESS_WORDS = [_][]const u8{
+    ".sh",
+    "zig build",
+    "zig test",
+    "odin check",
+    "odin test",
+    "odin build",
+    "odin run",
+    "cargo build",
+    "cargo test",
+    "go build",
+    "go test",
+    "npm test",
+    "pytest",
+    "git commit",
+};
 /// Parts of a shell command that fetch from outside.
 const EXTERNAL_WORDS = [_][]const u8{ "curl ", "wget " };
 /// Folders of the system's own temporary files: never outside.
@@ -72,7 +87,22 @@ pub const Role = enum { off, worker, reviewer };
 pub const Signal = enum { idle, off_brief, reread, external };
 
 /// The calls a round reads; another name counts as nothing, unless it is a web call.
-const CallKind = enum { edit, write, check, tests, headless, replace_all, edit_files, bash, read, grep, find, ls, fetch, codemode };
+const CallKind = enum {
+    edit,
+    write,
+    check,
+    tests,
+    headless,
+    replace_all,
+    edit_files,
+    bash,
+    read,
+    grep,
+    find,
+    ls,
+    fetch,
+    codemode,
+};
 
 /// The first level of `signal` for `role`; 0: not watched.
 fn limit(role: Role, signal: Signal) u32 {
@@ -106,7 +136,8 @@ fn idle_ms_min(level: u2) i64 {
 pub const Cross = struct { signal: Signal, level: u2, count: u32, active_ms: i64 };
 
 /// A plan step's anchor: its title and its criteria.
-pub const StepAnchor = struct { plan: i64, step: u32, title: []const u8, accept: []const []const u8 = &.{} };
+pub const StepAnchor =
+    struct { plan: i64, step: u32, title: []const u8, accept: []const []const u8 = &.{} };
 
 /// The anchor of a task: its plan step's title and criteria, else the task's first line that
 /// is not blank. At most ANCHOR_MAX bytes.
@@ -117,8 +148,14 @@ pub fn anchor_of(
 ) Allocator.Error![]const u8 {
     var text: []const u8 = "";
     if (anchor_step) |anchor| {
-        text = try arena.print("Plan P{d} step {d}: {s}", .{ anchor.plan, anchor.step, anchor.title });
-        if (anchor.accept.len > 0) text = try arena.print("{s} (accept: {s})", .{ text, try std.mem.join(arena, "; ", anchor.accept) });
+        text = try arena.print(
+            "Plan P{d} step {d}: {s}",
+            .{ anchor.plan, anchor.step, anchor.title },
+        );
+        if (anchor.accept.len > 0) text = try arena.print(
+            "{s} (accept: {s})",
+            .{ text, try std.mem.join(arena, "; ", anchor.accept) },
+        );
     } else {
         var lines = std.mem.splitScalar(u8, task, '\n');
         while (lines.next()) |line| {
@@ -148,16 +185,26 @@ fn age_text(arena: Allocator, seconds: i64) Allocator.Error![]const u8 {
     const s = @max(seconds, 0);
     if (s < 60) return arena.print("{d} s", .{s});
     if (s < 3600) return arena.print("{d} min", .{@divFloor(s, 60)});
-    if (s < 86400) return arena.print("{d} h {d} min", .{ @divFloor(s, 3600), @divFloor(@mod(s, 3600), 60) });
+    if (s < 86400)
+        return arena.print("{d} h {d} min", .{ @divFloor(s, 3600), @divFloor(@mod(s, 3600), 60) });
     return arena.print("{d} d", .{@divFloor(s, 86400)});
 }
 
 fn signal_text(arena: Allocator, cross: Cross) Allocator.Error![]const u8 {
     return switch (cross.signal) {
-        .idle => arena.print("{d} tool rounds and {s} active without a detected edit, check, test or commit call", .{ cross.count, try age_text(arena, @divFloor(cross.active_ms, 1000)) }),
-        .off_brief => arena.print("{d} reads outside the files your task names since your last edit, test or commit", .{cross.count}),
+        .idle => arena.print(
+            "{d} tool rounds and {s} active without a detected edit, check, test or commit call",
+            .{ cross.count, try age_text(arena, @divFloor(cross.active_ms, 1000)) },
+        ),
+        .off_brief => arena.print(
+            "{d} reads outside the files your task names since your last edit, test or commit",
+            .{cross.count},
+        ),
         .reread => arena.print("{d} rereads of ranges you already read", .{cross.count}),
-        .external => arena.print("{d} uses outside this project (other repositories, /tmp clones, the web)", .{cross.count}),
+        .external => arena.print(
+            "{d} uses outside this project (other repositories, /tmp clones, the web)",
+            .{cross.count},
+        ),
     };
 }
 
@@ -168,8 +215,13 @@ fn next_action(role: Role, signal: Signal) []const u8 {
         .off_brief, .external => return "",
     }
     return switch (role) {
-        .reviewer => "Use the evidence already collected to produce a bounded finding or name the specific missing fact for one targeted lookup. Read-only work stays read-only.",
-        .worker, .off => "Choose one small deliverable and its check now. Use the evidence already collected to implement/test it, or name the specific missing fact for one targeted lookup. For read-only work, produce a bounded finding or concrete blocker. Do not edit just to reset this heuristic.",
+        .reviewer => "Use the evidence already collected to produce a bounded finding or name " ++
+            "the specific missing fact for one targeted lookup. Read-only work stays " ++
+            "read-only.",
+        .worker, .off => "Choose one small deliverable and its check now. Use the evidence " ++
+            "already collected to implement/test it, or name the specific missing fact for " ++
+            "one targeted lookup. For read-only work, produce a bounded finding or concrete " ++
+            "blocker. Do not edit just to reset this heuristic.",
     };
 }
 
@@ -213,7 +265,8 @@ fn tmp_top(path: []const u8) []const u8 {
 /// `path` relative to `cwd` when it is in it.
 fn relative(cwd: []const u8, path: []const u8) []const u8 {
     const s = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
-    if (cwd.len > 0 and s.len > cwd.len and std.mem.startsWith(u8, s, cwd) and s[cwd.len] == '/') return s[cwd.len + 1 ..];
+    if (cwd.len > 0 and s.len > cwd.len and std.mem.startsWith(u8, s, cwd) and s[cwd.len] == '/')
+        return s[cwd.len + 1 ..];
     return s;
 }
 
@@ -230,7 +283,12 @@ const Args = struct {
     value: ?std.json.ObjectMap,
 
     fn parse(arena: Allocator, args_json: []const u8) Allocator.Error!Args {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        const value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            args_json,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .value = null },
         };
@@ -573,7 +631,11 @@ fn external(focus: *const Focus, cwd: []const u8, path: []const u8) bool {
 }
 
 /// Adds a copy of `path` once; past PATHS_MAX nothing is added.
-fn add_path(gpa: Allocator, list: *std.ArrayList([]const u8), path: []const u8) Allocator.Error!void {
+fn add_path(
+    gpa: Allocator,
+    list: *std.ArrayList([]const u8),
+    path: []const u8,
+) Allocator.Error!void {
     if (path.len == 0 or list.items.len >= PATHS_MAX) return;
     for (list.items) |item| {
         if (std.mem.eql(u8, item, path)) return;
@@ -601,7 +663,11 @@ const Fixture = struct {
     now_ms: i64 = 1_000_000,
 
     fn init(role: Role, task: []const u8) !Fixture {
-        var fixture: Fixture = .{ .arena_state = .init(testing.allocator), .focus = .init(testing.allocator, role, 1_000_000) };
+        var fixture: Fixture = .{ .arena_state = .init(testing.allocator), .focus = .init(
+            testing.allocator,
+            role,
+            1_000_000,
+        ) };
         errdefer fixture.deinit();
         try fixture.focus.brief(task);
         try fixture.focus.set_anchor(try anchor_of(fixture.arena_state.allocator(), task, null));
@@ -616,7 +682,13 @@ const Fixture = struct {
     /// One round of `calls`, `gap_ms` after the last.
     fn round(fixture: *Fixture, calls: []const notes.Call, gap_ms: i64) ![]const u8 {
         fixture.now_ms += gap_ms;
-        return fixture.focus.note(fixture.arena_state.allocator(), CWD, calls, &.{}, fixture.now_ms);
+        return fixture.focus.note(
+            fixture.arena_state.allocator(),
+            CWD,
+            calls,
+            &.{},
+            fixture.now_ms,
+        );
     }
 };
 
@@ -624,12 +696,20 @@ test "focus: reads outside the task's files give one note with the task at the l
     var t = try Fixture.init(.worker, "Fix the parser in src/parse/lexer.zig.\nMore text.");
     defer t.deinit();
     // The task's file, its folder, the agent guide: on the task.
-    for ([_][]const u8{ "{\"path\":\"src/parse/lexer.zig\"}", "{\"path\":\"src/parse/token.zig\"}", "{\"path\":\"AGENTS.md\"}" }) |args| {
+    for ([_][]const u8{
+        "{\"path\":\"src/parse/lexer.zig\"}",
+        "{\"path\":\"src/parse/token.zig\"}",
+        "{\"path\":\"AGENTS.md\"}",
+    }) |args| {
         try testing.expectEqualStrings("", try t.round(&.{test_call("read", args)}, 0));
     }
-    for (0..23) |_| try testing.expectEqualStrings("", try t.round(&.{test_call("grep", "{\"path\":\"src/other\"}")}, 0));
+    for (0..23) |_| try testing.expectEqualStrings(
+        "",
+        try t.round(&.{test_call("grep", "{\"path\":\"src/other\"}")}, 0),
+    );
     try testing.expectEqualStrings(
-        "[ymir focus] 24 reads outside the files your task names since your last edit, test or commit; task: Fix the parser in src/parse/lexer.zig.",
+        "[ymir focus] 24 reads outside the files your task names since your last edit, test or " ++
+            "commit; task: Fix the parser in src/parse/lexer.zig.",
         try t.round(&.{test_call("grep", "{\"path\":\"src/other\"}")}, 0),
     );
 }
@@ -642,7 +722,13 @@ test "focus: an edit, a check, a build or a commit resets the reads outside the 
         test_call("check", "{}"),
         test_call("bash", "{\"command\":\"zig build test\"}"),
         test_call("bash", "{\"command\":\"git commit -m x\"}"),
-        .{ .name = "codemode", .args_json = "{}", .text = "", .is_error = false, .nested = &.{.{ .name = "tests", .args_json = "{}" }} },
+        .{
+            .name = "codemode",
+            .args_json = "{}",
+            .text = "",
+            .is_error = false,
+            .nested = &.{.{ .name = "tests", .args_json = "{}" }},
+        },
     };
     for (resets) |reset| {
         for (0..23) |_| _ = try t.round(&.{test_call("ls", "{\"path\":\"lib\"}")}, 0);
@@ -654,15 +740,25 @@ test "focus: an edit, a check, a build or a commit resets the reads outside the 
 test "focus: a second note waits NOTE_GAP rounds and does not name the task again" {
     var t = try Fixture.init(.worker, "Fix src/a.zig.");
     defer t.deinit();
-    const read_b: notes.Call = test_call("read", "{\"path\":\"lib/b.zig\",\"offset\":1,\"limit\":9}");
+    const read_b: notes.Call = test_call(
+        "read",
+        "{\"path\":\"lib/b.zig\",\"offset\":1,\"limit\":9}",
+    );
     _ = try t.round(&.{read_b}, 0);
     for (0..3) |_| _ = try t.round(&.{read_b}, 0);
-    try testing.expect(std.mem.startsWith(u8, try t.round(&.{read_b}, 0), "[ymir focus] 4 rereads of ranges you already read; task: Fix src/a.zig.. Choose one small deliverable"));
+    try testing.expect(std.mem.startsWith(u8, try t.round(&.{read_b}, 0), "[ymir focus] 4 " ++
+        "rereads of ranges you already read; task: Fix src/a.zig.. Choose one small " ++
+        "deliverable"));
     // Off the task passes 24 reads 19 rounds later: the gap has passed, the task is not repeated.
     var line: []const u8 = "";
     var rounds: u32 = 0;
-    while (line.len == 0 and rounds < 40) : (rounds += 1) line = try t.round(&.{test_call("grep", "{\"path\":\"lib\"}")}, 0);
-    try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names since your last edit, test or commit", line);
+    while (line.len == 0 and rounds < 40) : (rounds += 1)
+        line = try t.round(&.{test_call("grep", "{\"path\":\"lib\"}")}, 0);
+    try testing.expectEqualStrings(
+        "[ymir focus] 24 reads outside the files your task names since your last edit, test or " ++
+            "commit",
+        line,
+    );
     try testing.expectEqual(19, rounds);
     // The second level of rereads crosses within the gap: no line.
     for (0..4) |_| try testing.expectEqualStrings("", try t.round(&.{read_b}, 0));
@@ -672,7 +768,10 @@ test "focus: a second note waits NOTE_GAP rounds and does not name the task agai
 test "focus: an edit of a file starts its reads again" {
     var t = try Fixture.init(.worker, "Fix src/a.zig.");
     defer t.deinit();
-    const read_a: notes.Call = test_call("read", "{\"path\":\"" ++ CWD ++ "/src/a.zig\",\"offset\":1}");
+    const read_a: notes.Call = test_call(
+        "read",
+        "{\"path\":\"" ++ CWD ++ "/src/a.zig\",\"offset\":1}",
+    );
     _ = try t.round(&.{read_a}, 0);
     _ = try t.round(&.{test_call("write", "{\"path\":\"src/a.zig\"}")}, 0);
     _ = try t.round(&.{read_a}, 0);
@@ -689,14 +788,21 @@ test "focus: uses outside the project count; the agent's own /tmp folder and a t
     _ = try t.round(&.{test_call("read", "{\"path\":\"/tmp/mine/out.txt\"}")}, 0);
     _ = try t.round(&.{test_call("read", "{\"path\":\"/var/folders/x/y.txt\"}")}, 0);
     try testing.expectEqual(0, t.focus.count.get(.external));
-    try testing.expectEqualStrings("", try t.round(&.{test_call("read", "{\"path\":\"/Users/dev/other/x.zig\"}")}, 0));
     try testing.expectEqualStrings(
-        "[ymir focus] 2 uses outside this project (other repositories, /tmp clones, the web); task: Fix src/a.zig.",
+        "",
+        try t.round(&.{test_call("read", "{\"path\":\"/Users/dev/other/x.zig\"}")}, 0),
+    );
+    try testing.expectEqualStrings(
+        "[ymir focus] 2 uses outside this project (other repositories, /tmp clones, the web); " ++
+            "task: Fix src/a.zig.",
         try t.round(&.{test_call("bash", "{\"command\":\"curl https://example.com\"}")}, 0),
     );
     var asks = try Fixture.init(.worker, "Compare with the upstream repository.");
     defer asks.deinit();
-    _ = try asks.round(&.{ test_call("web_fetch", "{}"), test_call("read", "{\"path\":\"/tmp/clone/x\"}") }, 0);
+    _ = try asks.round(
+        &.{ test_call("web_fetch", "{}"), test_call("read", "{\"path\":\"/tmp/clone/x\"}") },
+        0,
+    );
     try testing.expectEqual(0, asks.focus.count.get(.external));
 }
 
@@ -707,7 +813,9 @@ test "focus: idle needs rounds and active time; a worker before its first check 
     // Many quick rounds are not idle.
     for (0..FIRST_CHECK) |_| try testing.expectEqualStrings("", try t.round(&.{look}, 1000));
     // A long gap is a wait: it adds GAP_MS_MAX, and the active time passes its limit.
-    try testing.expect(std.mem.startsWith(u8, try t.round(&.{look}, 60 * MIN), "[ymir focus] 13 tool rounds and 5 min active without a detected edit, check, test or commit call; task: Fix src/a.zig.. Choose one"));
+    try testing.expect(std.mem.startsWith(u8, try t.round(&.{look}, 60 * MIN), "[ymir focus] 13 " ++
+        "tool rounds and 5 min active without a detected edit, check, test or commit call; " ++
+        "task: Fix src/a.zig.. Choose one"));
     try testing.expectEqual(GAP_MS_MAX + FIRST_CHECK * 1000, t.focus.idle_ms);
     // After progress, a worker has the role's limit.
     _ = try t.round(&.{test_call("check", "{}")}, 0);
@@ -718,9 +826,14 @@ test "focus: idle needs rounds and active time; a worker before its first check 
 test "focus: a reviewer gets the read-only advice; an agent with focus off gets no note" {
     var reviewer = try Fixture.init(.reviewer, "Review src/a.zig.");
     defer reviewer.deinit();
-    const read_b: notes.Call = test_call("read", "{\"path\":\"src/a.zig\",\"offset\":1,\"limit\":9}");
+    const read_b: notes.Call = test_call(
+        "read",
+        "{\"path\":\"src/a.zig\",\"offset\":1,\"limit\":9}",
+    );
     for (0..4) |_| _ = try reviewer.round(&.{read_b}, 0);
-    try testing.expect(std.mem.endsWith(u8, try reviewer.round(&.{read_b}, 0), "Read-only work stays read-only."));
+    try testing.expect(
+        std.mem.endsWith(u8, try reviewer.round(&.{read_b}, 0), "Read-only work stays read-only."),
+    );
     var off = try Fixture.init(.off, "Fix src/a.zig.");
     defer off.deinit();
     for (0..8) |_| try testing.expectEqualStrings("", try off.round(&.{read_b}, 0));
@@ -730,9 +843,23 @@ test "focus: the anchor is the plan step with its criteria, else the task's firs
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("Plan P3 step 2: Parse (accept: tests pass; no leaks)", try anchor_of(arena, "task", .{ .plan = 3, .step = 2, .title = "Parse", .accept = &.{ "tests pass", "no leaks" } }));
-    try testing.expectEqualStrings("Plan P3 step 2: Parse", try anchor_of(arena, "task", .{ .plan = 3, .step = 2, .title = "Parse" }));
-    try testing.expectEqualStrings("First line.", try anchor_of(arena, "\n  \n  First line.  \nSecond.", null));
+    try testing.expectEqualStrings(
+        "Plan P3 step 2: Parse (accept: tests pass; no leaks)",
+        try anchor_of(arena, "task", .{
+            .plan = 3,
+            .step = 2,
+            .title = "Parse",
+            .accept = &.{ "tests pass", "no leaks" },
+        }),
+    );
+    try testing.expectEqualStrings(
+        "Plan P3 step 2: Parse",
+        try anchor_of(arena, "task", .{ .plan = 3, .step = 2, .title = "Parse" }),
+    );
+    try testing.expectEqualStrings(
+        "First line.",
+        try anchor_of(arena, "\n  \n  First line.  \nSecond.", null),
+    );
     var long: [400]u8 = undefined;
     for (0..200) |index| long[2 * index ..][0..2].* = "\xc3\xa9".*;
     const anchor = try anchor_of(arena, &long, null);
