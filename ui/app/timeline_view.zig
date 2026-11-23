@@ -2333,6 +2333,9 @@ fn draw_line(
         },
         .output => {
             try app_file.blank(ctx, @src(), indent(depth_of(row) + 1));
+            const width = view.wrap_width - lead_width(ctx, line, row);
+            const first = marks.output_start(ctx, part, width);
+            const shown = if (first > 0) clip(part[first..]) else visible;
             const spans = code_of(line, row);
             if (spans.len == 0) {
                 const options: ymui.element.LabelOptions = .{
@@ -2340,15 +2343,15 @@ fn draw_line(
                     .color = .muted,
                     .wrap = .none,
                 };
-                try marks.label(ctx, @src(), visible, options);
+                try marks.label(ctx, @src(), shown, options);
             } else {
-                const text = clip(part);
+                const skipped: u32 = @intCast(shown.ptr - part.ptr);
                 try draw_code(
                     marks,
                     ctx,
-                    text,
-                    @intCast(text.len - visible.len),
-                    line.start,
+                    shown,
+                    0,
+                    line.start + skipped,
                     spans,
                     .muted,
                 );

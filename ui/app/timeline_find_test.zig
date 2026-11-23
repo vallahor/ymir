@@ -18,7 +18,7 @@ const items =
     \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"One one"}},
     \\{"id":"a","kind":"agent_message","status":"running","data":{"text":"**O**ne [link](secret)"}},
     \\{"id":"b","kind":"tool_call","status":"completed","data":{"tool":"read","output":"
-++ repeat("line\\n", 45) ++ "ONE at end\"}}";
+++ repeat("line\\n", 45) ++ repeat("long column ", 100) ++ "ONE at end\"}}";
 const prefix =
     \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
 ;
