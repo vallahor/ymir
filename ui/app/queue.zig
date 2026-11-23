@@ -22,7 +22,7 @@ pub const Error = Allocator.Error ||
 /// When a mutation reply is lost the host may already have applied it. Keep the known
 /// text outside the runnable list until the user checks the session. Never retry on timeout.
 const Hold = struct {
-    kind: enum { none, send, cancel, clear, gap } = .none,
+    kind: enum { none, send, draft_send, cancel, clear, gap } = .none,
     bytes: std.ArrayList(u8) = .empty,
     request: [32]u8 = undefined,
     continuing: bool = false,
