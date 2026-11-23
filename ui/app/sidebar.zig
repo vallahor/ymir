@@ -544,7 +544,7 @@ fn scroll_first(app: *App, ctx: *Context, sizes: Sizes, id: ymui.Id, height: f32
                 .wheel => |wheel| wheel,
                 else => continue,
             };
-            if (ctx.match(event, target) != .yes) continue;
+            if (ctx.match(event, target, @src()) != .yes) continue;
             ctx.handle(event, @src());
             const down, _ = ymui.scroll.wheel_axes(wheel);
             if (down == 0) continue;

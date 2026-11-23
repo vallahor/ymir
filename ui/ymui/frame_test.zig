@@ -269,25 +269,25 @@ test "ymui frame: G2, the match rules" {
     };
     const inside: metrics.Point = .{ .x = 1, .y = 1 };
     const press: Event = .{ .data = .{ .mouse = .{ .button = .left, .action = .press, .position = inside } } };
-    try std.testing.expectEqual(context.Match.yes, ctx.match(&press, target));
+    try std.testing.expectEqual(context.Match.yes, ctx.match(&press, target, @src()));
     var handled = press;
     handled.handled = true;
-    try std.testing.expectEqual(context.Match.handled, ctx.match(&handled, target));
+    try std.testing.expectEqual(context.Match.handled, ctx.match(&handled, target, @src()));
     const key: Event = .{ .data = .{ .key = .{ .code = .enter } } };
-    try std.testing.expectEqual(context.Match.not_focused, ctx.match(&key, target));
+    try std.testing.expectEqual(context.Match.not_focused, ctx.match(&key, target, @src()));
     ctx.focus = a;
-    try std.testing.expectEqual(context.Match.yes, ctx.match(&key, target));
+    try std.testing.expectEqual(context.Match.yes, ctx.match(&key, target, @src()));
     const outside: Event = .{ .data = .{ .motion = .{ .position = .{ .x = 9, .y = 9 } } } };
-    try std.testing.expectEqual(context.Match.outside, ctx.match(&outside, target));
+    try std.testing.expectEqual(context.Match.outside, ctx.match(&outside, target, @src()));
     const clipped: Event = .{ .data = .{ .motion = .{ .position = .{ .x = 3, .y = 1 } } } };
-    try std.testing.expectEqual(context.Match.clipped, ctx.match(&clipped, target));
+    try std.testing.expectEqual(context.Match.clipped, ctx.match(&clipped, target, @src()));
     // The holder of the capture gets the pointer outside its box, but not the wheel.
     ctx.capture = a;
-    try std.testing.expectEqual(context.Match.yes, ctx.match(&outside, target));
+    try std.testing.expectEqual(context.Match.yes, ctx.match(&outside, target, @src()));
     const wheel: Event = .{ .data = .{ .wheel = .{ .position = .{ .x = 9, .y = 9 }, .delta = .{ .x = 0, .y = 1 } } } };
-    try std.testing.expectEqual(context.Match.outside, ctx.match(&wheel, target));
+    try std.testing.expectEqual(context.Match.outside, ctx.match(&wheel, target, @src()));
     ctx.capture = b;
-    try std.testing.expectEqual(context.Match.captured, ctx.match(&press, target));
+    try std.testing.expectEqual(context.Match.captured, ctx.match(&press, target, @src()));
 }
 
 const Loop = struct {
@@ -308,6 +308,9 @@ test "ymui frame: G1, a call in a loop needs a key" {
     defer t.deinit();
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = false });
     try std.testing.expectEqual(2, ctx.duplicate_ids);
+    var snapshot = try @import("capture.zig").Capture.take(gpa, ctx);
+    defer snapshot.deinit(gpa);
+    try std.testing.expect(std.mem.find(u8, snapshot.json, "\"duplicate_ids\":2") != null);
     _ = try renderer.run_frame(ctx, &t, Loop{ .keyed = true });
     try std.testing.expectEqual(0, ctx.duplicate_ids);
 }
@@ -351,4 +354,5 @@ test "ymui frame: settle stops at its limit" {
     var t: Testing = .init(gpa, .cells(20, 5));
     defer t.deinit();
     try std.testing.expectError(error.NotSettled, t.settle(ctx, Forever{}));
+    try std.testing.expectEqual(100, t.frames);
 }

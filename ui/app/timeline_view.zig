@@ -1409,7 +1409,7 @@ fn list_press(
             else => continue,
         };
         if (mouse.button != .left or mouse.action != .press) continue;
-        if (ctx.match(event, target) != .yes) continue;
+        if (ctx.match(event, target, @src()) != .yes) continue;
         var offset = mouse.position.y - target.box.y;
         var index = first;
         while (index < view.line_count()) : (index += 1) {
@@ -1448,7 +1448,7 @@ fn chevron_press(view: *View, ctx: *Context, chevron: ymui.Id, row: u32) void {
             else => continue,
         };
         if (mouse.button != .left or mouse.action != .press) continue;
-        if (ctx.match(event, target) != .yes) continue;
+        if (ctx.match(event, target, @src()) != .yes) continue;
         ctx.handle(event, @src());
         view.point(row);
         if (mouse.clicks == 1) view.set_open(row, !view.open.isSet(row));

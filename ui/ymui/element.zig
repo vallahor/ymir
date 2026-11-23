@@ -56,6 +56,8 @@ pub const BoxOptions = struct {
     tag: []const u8 = "",
     /// What the box is to a screen reader; the components set it.
     semantic: command.Semantic = .none,
+    accessible_label: []const u8 = "",
+    states: States = .{},
     direction: Direction = .row,
     width: Sizing = .fit,
     height: Sizing = .fit,
@@ -86,6 +88,7 @@ pub const BoxOptions = struct {
 pub const Wrap = enum(u8) { words, newlines, none };
 
 pub const LabelOptions = struct {
+    accessible_label: []const u8 = "",
     key: Key = .none,
     tag: []const u8 = "",
     role: metrics.TextRole = .ui,
@@ -201,6 +204,8 @@ pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
     const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, box_declaration(ctx, options), .{
         .semantic = options.semantic,
+        .label = try ctx.add_text(options.accessible_label),
+        .states = options.states,
         .color = options.fill,
         .border_color = options.border_color,
         .border = options.border,
@@ -236,6 +241,8 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
             .none => .none,
         },
     }, .{
+        .semantic = if (link.len > 0) .link else .text,
+        .label = try ctx.add_text(options.accessible_label),
         .role = options.role,
         .mods = options.mods,
         .text_width = options.text_width,
@@ -317,6 +324,7 @@ pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOpt
 
 /// The colors and the border of an element in `states`.
 pub const Resolved = struct {
+    states: States,
     look: style_file.Look,
     border: metrics.BorderKind,
     radius: metrics.Radius,
@@ -330,6 +338,7 @@ pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, s
     const style = ctx.options.theme.style_of(style_id);
     const look = style.resolve(states);
     return .{
+        .states = states,
         .look = look,
         .border = style.border_kind(&ctx.metrics, padding, states),
         .radius = style.radius,
@@ -339,6 +348,7 @@ pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, s
 /// A box with the look of `resolved`; the rest of `options` as given.
 pub fn styled_open(ctx: *Context, id: Id, resolved: Resolved, options: BoxOptions) Error!void {
     var with_style = options;
+    with_style.states = resolved.states;
     with_style.fill = resolved.look.fill;
     with_style.border = resolved.border;
     with_style.border_color = if (resolved.look.border == .none) .border else resolved.look.border;
@@ -367,6 +377,7 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
         .padding = .xs,
         .tag = options.tag,
         .semantic = .button,
+        .accessible_label = text,
     });
     _ = try label(ctx, src, text, .{ .role = options.role, .color = resolved.text() });
     ctx.close();
@@ -384,7 +395,7 @@ pub fn clicked(ctx: *Context, src: SourceLocation, target: context.Target) bool 
             else => continue,
         };
         if (mouse.button != .left) continue;
-        if (ctx.match(event, target) != .yes) continue;
+        if (ctx.match(event, target, @src()) != .yes) continue;
         ctx.handle(event, src);
         switch (mouse.action) {
             .press => ctx.capture_set(target.id),

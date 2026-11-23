@@ -41,6 +41,8 @@ pub const Script = struct {
 
     /// A left press and its release at `position`.
     pub fn click(s: *Script, position: Point) event.Error!void {
+        const before = s.events.events.items.len;
+        errdefer s.events.events.shrinkRetainingCapacity(before);
         try s.push(.{ .mouse = .{ .button = .left, .action = .press, .position = position } });
         try s.push(.{ .mouse = .{ .button = .left, .action = .release, .position = position } });
     }
@@ -59,7 +61,12 @@ pub const Script = struct {
     }
 
     /// Keys that type `text`, one per codepoint.
-    pub fn write_text(s: *Script, text: []const u8) !void {
+    pub fn write_text(s: *Script, text: []const u8) (event.Error || error{InvalidUtf8})!void {
+        if (text.len > event.EventList.bytes_max - s.events.bytes.items.len) return error.EventTextFull;
+        const event_start = s.events.events.items.len;
+        const byte_start = s.events.bytes.items.len;
+        errdefer s.events.events.shrinkRetainingCapacity(event_start);
+        errdefer s.events.bytes.shrinkRetainingCapacity(byte_start);
         const view = try std.unicode.Utf8View.init(text);
         var codepoints = view.iterator();
         while (codepoints.nextCodepoint()) |codepoint| try s.type_char(codepoint);
@@ -79,12 +86,12 @@ pub const Script = struct {
     }
 
     /// A click on the center of the element with `tag` in the last frame (G9).
-    pub fn click_tag(s: *Script, ctx: *const context.Context, tag: []const u8) !void {
+    pub fn click_tag(s: *Script, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
         try s.click(try center_of(ctx, tag));
     }
 
     /// The pointer moves to the center of the element with `tag` (G9).
-    pub fn move_to(s: *Script, ctx: *const context.Context, tag: []const u8) !void {
+    pub fn move_to(s: *Script, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
         try s.push(.{ .motion = .{ .position = try center_of(ctx, tag) } });
     }
 };
@@ -273,6 +280,11 @@ pub const Testing = struct {
         _ = text;
     }
 
+    /// The hash includes elements with no paint commands, their state and their names.
+    pub fn snapshot_hash(_: *const Testing, ctx: *const context.Context) u64 {
+        return @import("capture.zig").snapshot_hash(ctx);
+    }
+
     /// The record of the last frame.
     pub fn recorded(t: *Testing) []const u8 {
         return t.output.written();
@@ -298,7 +310,7 @@ pub const Testing = struct {
     }
 
     /// Keys that type `text`, one per codepoint, in the next frame.
-    pub fn write_text(t: *Testing, text: []const u8) !void {
+    pub fn write_text(t: *Testing, text: []const u8) (event.Error || error{InvalidUtf8})!void {
         try t.script.write_text(text);
     }
 
@@ -311,12 +323,12 @@ pub const Testing = struct {
     pub const center_of = Script.center_of;
 
     /// A click on the center of the element with `tag` in the last frame (G9).
-    pub fn click_tag(t: *Testing, ctx: *const context.Context, tag: []const u8) !void {
+    pub fn click_tag(t: *Testing, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
         try t.script.click_tag(ctx, tag);
     }
 
     /// The pointer moves to the center of the element with `tag` (G9).
-    pub fn move_to(t: *Testing, ctx: *const context.Context, tag: []const u8) !void {
+    pub fn move_to(t: *Testing, ctx: *const context.Context, tag: []const u8) (event.Error || error{TagNotFound})!void {
         try t.script.move_to(ctx, tag);
     }
 

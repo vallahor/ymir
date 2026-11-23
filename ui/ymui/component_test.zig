@@ -122,25 +122,25 @@ const Semantics = struct {
     pub fn run(screen: Semantics, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{ .tag = "column" });
         _ = try element.button(ctx, @src(), "go", .{ .tag = "go" });
-        _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "close" });
+        _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "close", .accessible_label = "Dismiss" });
         _ = try component.list_item(ctx, @src(), "inbox", .{ .tag = "inbox" });
         _ = try component.toggle(ctx, @src(), "wrap", screen.on, .{ .tag = "wrap" });
         const choices: []const []const u8 = &.{ "a", "b" };
-        _ = try component.segmented(ctx, @src(), choices, screen.selected, .{ .tag = "choice" });
-        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field" });
+        _ = try component.segmented(ctx, @src(), choices, screen.selected, .{ .tag = "choice", .accessible_label = "Mode" });
+        _ = try text_input.text_input(ctx, @src(), screen.buffer, .{ .tag = "field", .placeholder = "Name" });
         _ = try element.label(ctx, @src(), "note", .{ .tag = "note" });
         component.column_end(ctx);
     }
 };
 
-fn semantic_of(ctx: *const Context, id: Id) ?@import("command.zig").Semantic {
+fn data_of(ctx: *const Context, id: Id) ?@import("command.zig").UserData {
     for (ctx.data.items) |data| {
-        if (data.id == id) return data.semantic;
+        if (data.id == id) return data;
     }
     return null;
 }
 
-test "ymui component: each interactive element keeps its semantic; layout and text have none" {
+test "ymui component: each interactive element keeps its semantic; text has its own role" {
     var probe: Probe = try .init(.cells(30, 12), .{});
     defer probe.deinit();
     var on = false;
@@ -150,19 +150,21 @@ test "ymui component: each interactive element keeps its semantic; layout and te
     const screen: Semantics = .{ .on = &on, .selected = &selected, .buffer = &buffer };
     _ = try probe.settle(screen);
     const Semantic = @import("command.zig").Semantic;
-    const expected = [_]struct { []const u8, Semantic }{
-        .{ "go", .button },
-        .{ "close", .button },
-        .{ "inbox", .list_item },
-        .{ "wrap", .toggle },
-        .{ "choice", .segmented },
-        .{ "field", .text_field },
-        .{ "column", .none },
-        .{ "note", .none },
+    const expected = [_]struct { []const u8, Semantic, []const u8 }{
+        .{ "go", .button, "go" },
+        .{ "close", .button, "Dismiss" },
+        .{ "inbox", .list_item, "inbox" },
+        .{ "wrap", .toggle, "wrap" },
+        .{ "choice", .segmented, "Mode" },
+        .{ "field", .text_field, "Name" },
+        .{ "column", .none, "" },
+        .{ "note", .text, "note" },
     };
     for (expected) |item| {
-        const tag, const semantic = item;
-        try std.testing.expectEqual(semantic, semantic_of(probe.ctx, try probe.id_of(tag)).?);
+        const tag, const semantic, const name = item;
+        const data = data_of(probe.ctx, try probe.id_of(tag)).?;
+        try std.testing.expectEqual(semantic, data.semantic);
+        try std.testing.expectEqualStrings(name, probe.ctx.event_text(data.label));
     }
 }
 

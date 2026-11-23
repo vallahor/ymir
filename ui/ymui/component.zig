@@ -71,6 +71,7 @@ pub fn divider(ctx: *Context, src: SourceLocation, options: DividerOptions) Erro
 }
 
 pub const IconButtonOptions = struct {
+    accessible_label: ?[]const u8 = null,
     key: Key = .none,
     tag: []const u8 = "",
     on: bool = false,
@@ -88,6 +89,7 @@ pub fn icon_button(ctx: *Context, src: SourceLocation, icon: command.Icon, optio
         .padding = .xs,
         .tag = options.tag,
         .semantic = .button,
+        .accessible_label = options.accessible_label orelse @tagName(icon),
     });
     _ = try element.label(ctx, src, icon.glyph(), .{ .color = resolved.text(), .icon = icon, .wrap = .none });
     ctx.close();
@@ -115,6 +117,7 @@ pub fn list_item(ctx: *Context, src: SourceLocation, text: []const u8, options: 
         .width = .grow,
         .tag = options.tag,
         .semantic = .list_item,
+        .accessible_label = text,
     });
     if (options.icon != .none) {
         _ = try element.label(ctx, src, options.icon.glyph(), .{
@@ -146,12 +149,15 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
     const hit = try element.interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
     const flipped = hit.fired();
     if (flipped) on.* = !on.*;
-    const row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
+    var row = element.resolve(ctx, .subtle, .xs, hit.states(false, options.disabled));
+    // The track paints the checked look; the switch owns the checked state.
+    row.states.on = on.*;
     try element.styled_open(ctx, id, row, .{
         .padding = .xs,
         .gap = .sm,
         .tag = options.tag,
         .semantic = .toggle,
+        .accessible_label = text,
     });
     const track = element.resolve(ctx, .toggle, .none, .{
         .hover = hit.hovered,
@@ -168,6 +174,7 @@ pub fn toggle(ctx: *Context, src: SourceLocation, text: []const u8, on: *bool, o
 }
 
 pub const SegmentedOptions = struct {
+    accessible_label: []const u8 = "",
     key: Key = .none,
     tag: []const u8 = "",
     disabled: bool = false,
@@ -206,14 +213,14 @@ pub fn segmented(
         }
     }
     const frame = element.resolve(ctx, .segmented, .none, hit.states(false, options.disabled));
-    try element.styled_open(ctx, id, frame, .{ .tag = options.tag, .semantic = .segmented });
+    try element.styled_open(ctx, id, frame, .{ .tag = options.tag, .semantic = .segmented, .accessible_label = options.accessible_label });
     for (options_text, 0..) |text, index| {
         const option_id = try ctx.make_id(src, .{ .number = index });
         const option_hit = try element.interact(ctx, src, option_id, .{ .tab = null, .disabled = options.disabled });
         if (option_hit.clicked) selected.* = @intCast(index);
         const chosen = selected.* == index;
         const look = element.resolve(ctx, .segment, .xs, option_hit.states(chosen, options.disabled));
-        try element.styled_open(ctx, option_id, look, .{ .padding = .xs });
+        try element.styled_open(ctx, option_id, look, .{ .padding = .xs, .semantic = .choice, .accessible_label = text });
         _ = try element.label(ctx, src, text, .{ .color = look.text(), .wrap = .none });
         ctx.close();
     }
