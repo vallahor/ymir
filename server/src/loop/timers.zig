@@ -3,8 +3,15 @@
 //! next kernel wait. A cancel only frees a slot, so a cancel during dispatch, or of a timer
 //! that already fired, can never free memory that the kernel still uses.
 
+const Timers = @This();
+
 const std = @import("std");
 const assert = std.debug.assert;
+
+slots: std.ArrayList(Slot) = .empty,
+free: std.ArrayList(u32) = .empty,
+heap: std.ArrayList(u32) = .empty,
+count_max: u32,
 
 pub const TimerId = packed struct(u64) {
     index: u32,
@@ -26,139 +33,132 @@ const Slot = struct {
     heap_index: u32,
 };
 
-pub const Timers = struct {
-    slots: std.ArrayList(Slot) = .empty,
-    free: std.ArrayList(u32) = .empty,
-    heap: std.ArrayList(u32) = .empty,
-    count_max: u32,
+pub fn init(count_max: u32) Timers {
+    assert(count_max > 0);
+    return .{ .count_max = count_max };
+}
 
-    pub fn init(count_max: u32) Timers {
-        assert(count_max > 0);
-        return .{ .count_max = count_max };
-    }
+pub fn deinit(self: *Timers, gpa: std.mem.Allocator) void {
+    self.slots.deinit(gpa);
+    self.free.deinit(gpa);
+    self.heap.deinit(gpa);
+    self.* = undefined;
+}
 
-    pub fn deinit(self: *Timers, gpa: std.mem.Allocator) void {
-        self.slots.deinit(gpa);
-        self.free.deinit(gpa);
-        self.heap.deinit(gpa);
-        self.* = undefined;
-    }
+pub fn count(self: *const Timers) u32 {
+    return @intCast(self.heap.items.len);
+}
 
-    pub fn count(self: *const Timers) u32 {
-        return @intCast(self.heap.items.len);
-    }
+pub fn add(
+    self: *Timers,
+    gpa: std.mem.Allocator,
+    deadline_ns: u64,
+    token: u64,
+) error{ OutOfMemory, TooManyTimers }!TimerId {
+    if (self.heap.items.len >= self.count_max) return error.TooManyTimers;
+    try self.heap.ensureUnusedCapacity(gpa, 1);
+    const index: u32 = if (self.free.pop()) |reused| reused else blk: {
+        try self.slots.ensureUnusedCapacity(gpa, 1);
+        try self.free.ensureTotalCapacity(gpa, self.slots.items.len + 1);
+        const fresh: u32 = @intCast(self.slots.items.len);
+        self.slots.appendAssumeCapacity(.{
+            .deadline_ns = 0,
+            .token = 0,
+            .generation = 0,
+            .heap_index = HEAP_NONE,
+        });
+        break :blk fresh;
+    };
+    errdefer comptime unreachable;
+    const slot = &self.slots.items[index];
+    assert(slot.heap_index == HEAP_NONE);
+    slot.deadline_ns = deadline_ns;
+    slot.token = token;
+    slot.heap_index = @intCast(self.heap.items.len);
+    self.heap.appendAssumeCapacity(index);
+    self.sift_up(slot.heap_index);
+    return .{ .index = index, .generation = slot.generation };
+}
 
-    pub fn add(
-        self: *Timers,
-        gpa: std.mem.Allocator,
-        deadline_ns: u64,
-        token: u64,
-    ) error{ OutOfMemory, TooManyTimers }!TimerId {
-        if (self.heap.items.len >= self.count_max) return error.TooManyTimers;
-        try self.heap.ensureUnusedCapacity(gpa, 1);
-        const index: u32 = if (self.free.pop()) |reused| reused else blk: {
-            try self.slots.ensureUnusedCapacity(gpa, 1);
-            try self.free.ensureTotalCapacity(gpa, self.slots.items.len + 1);
-            const fresh: u32 = @intCast(self.slots.items.len);
-            self.slots.appendAssumeCapacity(.{
-                .deadline_ns = 0,
-                .token = 0,
-                .generation = 0,
-                .heap_index = HEAP_NONE,
-            });
-            break :blk fresh;
-        };
-        errdefer comptime unreachable;
-        const slot = &self.slots.items[index];
-        assert(slot.heap_index == HEAP_NONE);
-        slot.deadline_ns = deadline_ns;
-        slot.token = token;
-        slot.heap_index = @intCast(self.heap.items.len);
-        self.heap.appendAssumeCapacity(index);
-        self.sift_up(slot.heap_index);
-        return .{ .index = index, .generation = slot.generation };
-    }
+/// Returns false when the timer already fired or was cancelled.
+pub fn cancel(self: *Timers, id: TimerId) bool {
+    if (id.index >= self.slots.items.len) return false;
+    const slot = self.slots.items[id.index];
+    if (slot.generation != id.generation) return false;
+    if (slot.heap_index == HEAP_NONE) return false;
+    self.remove_at(slot.heap_index);
+    return true;
+}
 
-    /// Returns false when the timer already fired or was cancelled.
-    pub fn cancel(self: *Timers, id: TimerId) bool {
-        if (id.index >= self.slots.items.len) return false;
-        const slot = self.slots.items[id.index];
-        if (slot.generation != id.generation) return false;
-        if (slot.heap_index == HEAP_NONE) return false;
-        self.remove_at(slot.heap_index);
-        return true;
-    }
+pub fn next_deadline(self: *const Timers) ?u64 {
+    if (self.heap.items.len == 0) return null;
+    return self.slots.items[self.heap.items[0]].deadline_ns;
+}
 
-    pub fn next_deadline(self: *const Timers) ?u64 {
-        if (self.heap.items.len == 0) return null;
-        return self.slots.items[self.heap.items[0]].deadline_ns;
-    }
+/// Removes and returns the earliest timer when its deadline is at or before `limit_ns`.
+pub fn pop_due(self: *Timers, limit_ns: u64) ?Due {
+    if (self.heap.items.len == 0) return null;
+    const slot = self.slots.items[self.heap.items[0]];
+    if (slot.deadline_ns > limit_ns) return null;
+    const due: Due = .{ .token = slot.token, .deadline_ns = slot.deadline_ns };
+    self.remove_at(0);
+    return due;
+}
 
-    /// Removes and returns the earliest timer when its deadline is at or before `limit_ns`.
-    pub fn pop_due(self: *Timers, limit_ns: u64) ?Due {
-        if (self.heap.items.len == 0) return null;
-        const slot = self.slots.items[self.heap.items[0]];
-        if (slot.deadline_ns > limit_ns) return null;
-        const due: Due = .{ .token = slot.token, .deadline_ns = slot.deadline_ns };
-        self.remove_at(0);
-        return due;
+fn remove_at(self: *Timers, position: u32) void {
+    const index = self.heap.items[position];
+    const last = self.heap.items.len - 1;
+    if (position != last) {
+        self.heap.items[position] = self.heap.items[last];
+        self.slots.items[self.heap.items[position]].heap_index = position;
     }
+    self.heap.items.len = last;
+    if (position < last) {
+        self.sift_down(position);
+        self.sift_up(position);
+    }
+    const slot = &self.slots.items[index];
+    slot.heap_index = HEAP_NONE;
+    slot.generation +%= 1;
+    // Capacity for every slot index was reserved when the slot was made.
+    self.free.appendAssumeCapacity(index);
+}
 
-    fn remove_at(self: *Timers, position: u32) void {
-        const index = self.heap.items[position];
-        const last = self.heap.items.len - 1;
-        if (position != last) {
-            self.heap.items[position] = self.heap.items[last];
-            self.slots.items[self.heap.items[position]].heap_index = position;
-        }
-        self.heap.items.len = last;
-        if (position < last) {
-            self.sift_down(position);
-            self.sift_up(position);
-        }
-        const slot = &self.slots.items[index];
-        slot.heap_index = HEAP_NONE;
-        slot.generation +%= 1;
-        // Capacity for every slot index was reserved when the slot was made.
-        self.free.appendAssumeCapacity(index);
-    }
+fn less(self: *const Timers, a: u32, b: u32) bool {
+    return self.slots.items[self.heap.items[a]].deadline_ns <
+        self.slots.items[self.heap.items[b]].deadline_ns;
+}
 
-    fn less(self: *const Timers, a: u32, b: u32) bool {
-        return self.slots.items[self.heap.items[a]].deadline_ns <
-            self.slots.items[self.heap.items[b]].deadline_ns;
-    }
+fn swap(self: *Timers, a: u32, b: u32) void {
+    const items = self.heap.items;
+    std.mem.swap(u32, &items[a], &items[b]);
+    self.slots.items[items[a]].heap_index = a;
+    self.slots.items[items[b]].heap_index = b;
+}
 
-    fn swap(self: *Timers, a: u32, b: u32) void {
-        const items = self.heap.items;
-        std.mem.swap(u32, &items[a], &items[b]);
-        self.slots.items[items[a]].heap_index = a;
-        self.slots.items[items[b]].heap_index = b;
+fn sift_up(self: *Timers, start: u32) void {
+    var position = start;
+    while (position > 0) {
+        const parent = (position - 1) / 2;
+        if (!self.less(position, parent)) break;
+        self.swap(position, parent);
+        position = parent;
     }
+}
 
-    fn sift_up(self: *Timers, start: u32) void {
-        var position = start;
-        while (position > 0) {
-            const parent = (position - 1) / 2;
-            if (!self.less(position, parent)) break;
-            self.swap(position, parent);
-            position = parent;
-        }
+fn sift_down(self: *Timers, start: u32) void {
+    const len: u32 = @intCast(self.heap.items.len);
+    var position = start;
+    while (true) {
+        const left = position * 2 + 1;
+        if (left >= len) break;
+        var child = left;
+        if (left + 1 < len and self.less(left + 1, left)) child = left + 1;
+        if (!self.less(child, position)) break;
+        self.swap(position, child);
+        position = child;
     }
-
-    fn sift_down(self: *Timers, start: u32) void {
-        const len: u32 = @intCast(self.heap.items.len);
-        var position = start;
-        while (true) {
-            const left = position * 2 + 1;
-            if (left >= len) break;
-            var child = left;
-            if (left + 1 < len and self.less(left + 1, left)) child = left + 1;
-            if (!self.less(child, position)) break;
-            self.swap(position, child);
-            position = child;
-        }
-    }
-};
+}
 
 test "loop timers: due timers come out in deadline order" {
     const gpa = std.testing.allocator;

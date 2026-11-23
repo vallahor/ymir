@@ -75,7 +75,7 @@ pub const Loop = struct {
     io: std.Io,
     clock: Clock,
     backend: Backend,
-    timers: timers_module.Timers,
+    timers: timers_module,
     owner: std.Thread.Id,
     coalesce_ns: u64,
     stats: Stats = .{},
