@@ -765,15 +765,14 @@ pub const UsageData = struct {
 };
 
 /// `worker.updated`: a worker session of this session and its run state.
-pub const WorkerUpdatedData = struct {
-    session: []const u8,
-    state: []const u8,
-};
+pub const WorkerUpdatedData = WorkerInfo;
 
 /// One worker of `workers/list`: its own session (the run id) and its run state.
 pub const WorkerInfo = struct {
     session: []const u8,
     state: []const u8,
+    plan: ?i64 = null,
+    step: ?i64 = null,
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.

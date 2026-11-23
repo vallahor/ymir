@@ -790,7 +790,10 @@ fn draw_session(
     }
     const title = app.session_title(index);
     var title_buffer: [TEXT_BYTES_MAX]u8 = undefined;
-    const title_or_id = if (title.len > 0) title else app.session_id(index);
+    const session_id = app.session_id(index);
+    const title_or_id = if (app.workers.find(session_id)) |worker|
+        app.worker_label(@backingInt(worker))
+    else if (title.len > 0) title else session_id;
     const shown = fit_text(ctx, .ui, title_or_id, room, &title_buffer);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
     const strong = cursor or current or status == .unread or hit.hovered;
