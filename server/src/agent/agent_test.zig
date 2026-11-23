@@ -4049,6 +4049,8 @@ fn scaled_fold(log: *MemoryLog, forced: bool, reload: bool) ![]u8 {
     if (!reload) {
         try agent.prompt(.{ .text = &large });
         try pull(&h.native, &out, null);
+        try testing.expectStringEndsWith(out.written(), "done\n");
+        out.clearRetainingCapacity();
     }
     if (forced) {
         var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4059,8 +4061,8 @@ fn scaled_fold(log: *MemoryLog, forced: bool, reload: bool) ![]u8 {
     }
     try agent.prompt(.{ .text = "Next." });
     try pull(&h.native, &out, null);
-    try h.finish();
-    const bodies = h.server.bodies.items;
+    try testing.expectStringEndsWith(out.written(), "done\n");
+    const bodies = try h.finish_recovery();
     try testing.expectEqual(@as(usize, if (reload) 2 else 3), bodies.len);
     const summary = bodies[bodies.len - 2];
     const conversation = try std.mem.concat(testing.allocator, u8, &.{
