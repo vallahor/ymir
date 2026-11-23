@@ -17,9 +17,15 @@ const APPOINTMENT_PRESETS: []const picker.Preset = &.{
 };
 const TRIP_PRESETS: []const picker.Preset = &.{.{
     .label = "First week of December",
-    .value = .{ .range = .{
-        .start = .{ .year = 2026, .month = 12, .day = 1 },
-        .end = .{ .year = 2026, .month = 12, .day = 7 },
+    .value = .{ .date_time_range = .{
+        .start = .{
+            .date = .{ .year = 2026, .month = 12, .day = 1 },
+            .time = .{ .hour = 9 },
+        },
+        .end = .{
+            .date = .{ .year = 2026, .month = 12, .day = 7 },
+            .time = .{ .hour = 17, .minute = 30 },
+        },
     } },
 }};
 
@@ -27,7 +33,7 @@ calendar_range: ?calendar.DateRange = .{
     .start = NOVEMBER,
     .end = .{ .year = 2026, .month = 12, .day = 4 },
 },
-trip: ?calendar.DateRange = null,
+trip: ?picker.DateTimeRange = null,
 appointment: ?calendar.Date = NOVEMBER,
 start: time_field.Time = .{ .hour = 14, .minute = 30 },
 meeting: ?picker.DateTime = null,
@@ -56,12 +62,18 @@ pub fn draw(page: *Wave7Dates, ctx: *Context) Error!void {
         },
         .time = .{ .format = .hour_12, .default_time = .{ .hour = 14, .minute = 30 } },
     });
-    _ = try picker.date_picker_range(ctx, @src(), &page.trip, .{
-        .tag = "wave8_trip_picker",
-        .placeholder = "Trip dates",
-        .cleanable = true,
-        .calendar = view,
-        .presets = TRIP_PRESETS,
+    _ = try picker.date_time_picker_range(ctx, @src(), &page.trip, .{
+        .date = .{
+            .tag = "wave8_trip_picker",
+            .placeholder = "Trip dates and times",
+            .cleanable = true,
+            .calendar = view,
+            .presets = TRIP_PRESETS,
+        },
+        .time = .{
+            .start = .{ .default_time = .{ .hour = 9 } },
+            .default_end = .{ .hour = 17, .minute = 30 },
+        },
     });
     {
         _ = try element.box_begin(ctx, @src(), .{ .padding_bottom = .md });
