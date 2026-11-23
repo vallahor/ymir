@@ -619,6 +619,27 @@ test "codemode helpers: each tests{} call reads checks.json again" {
     );
     try testing.expect(std.mem.find(u8, fake.calls.items, "second-runner") != null);
     try testing.expect(std.mem.find(u8, fake.calls.items, "first-runner") == null);
+
+    const source = "return type(tests{}.log)";
+    const inline_log = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .checks = checks },
+    );
+    try testing.expectEqualStrings("string", inline_log.text);
+
+    const spill = try std.fs.path.join(arena, &.{ root, "spill" });
+    const saved = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "return tests{}.log",
+        .{ .stop = &stop, .checks = checks, .log_dir = spill },
+    );
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, saved.text, arena, .limited(128));
+    try testing.expectEqualStrings("built", bytes);
 }
 
 test "codemode helpers: a tests{} failure lists its stack frames" {
@@ -1991,6 +2012,32 @@ test "codemode helpers: git case 43 reads one private repository through public 
             "-1\ncheck: clean\nhunks: 1\na @@ -1 +1 @@\n-one\n+two", .{base}),
         dirty.text,
     );
+    for ([_]Case{
+        .{ .source = "return git_data{}.status.items[1].code", .text = "M" },
+        .{ .source = "return git_data{log=0}.log.more", .text = "true" },
+        .{ .source = "return git_data{}.diff.items[1].add", .text = "1" },
+        .{ .source = "return git_data{}.check.total", .text = "0" },
+        .{ .source = "return git_data{names={'two'}}.hunks.items[1].text", .text = "-one\n+two" },
+        .{ .source = "return git_data{names={'t.o'}}.hunks.total", .text = "0" },
+        .{ .source = "return git_data{names='TWO',hunks=true}.hunks.total", .text = "0" },
+        .{ .source = "return git_data{names={'absent','@@'}}.hunks.total", .text = "1" },
+        .{ .source = "return git{names='two'}:find('+two',1,true) ~= nil", .text = "true" },
+        .{ .source = "return git_data{rev='HEAD'}.message", .text = "init" },
+        .{ .source = "return git_data{rev='HEAD',names='one'}.hunks.total", .text = "1" },
+        .{ .source = "return git_data{range='HEAD..HEAD'}.diff.files", .text = "0" },
+        .{ .source = "return git_data{show='HEAD:a'}.show.total", .text = "1" },
+        .{ .source = "return git_data{blame={path='a',from=1}}.blame.items[1].line", .text = "1" },
+    }) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
 }
 
 test "codemode helpers: git rejects invalid fields before bash" {
@@ -2130,11 +2177,6 @@ test "codemode helpers: git and git_data run git through bash" {
             .calls = "",
         },
         .{
-            .source = "return select(2, pcall(git, {names={'f'}}))",
-            .text = "git: names= is not available in this server yet",
-            .calls = "",
-        },
-        .{
             .source = "return select(2, pcall(git, 'x'))",
             .text = "git{...}: give a table with fields base, rev, range, show, from, dir, " ++
                 "paths, names, hunks, log, files, context, blame, audit, symbols",
@@ -2156,23 +2198,8 @@ test "codemode helpers: git and git_data run git through bash" {
         // a failed git raises its output
         .{ .source = "return select(2, pcall(git, {rev='make fail'}))", .text = "git: err1\nerr2" },
         .{
-            .source = "return json.encode(git_data{rev='r'})",
-            .text = "{\"command\":\"why=$(LC_ALL=C git rev-parse --git-dir 2>&1) || { " ++
-                "code=$?; case \\\"$why\\\" in *'No such file or directory'|*'not a " ++
-                "git repository'*) printf 'git status failed in %s (exit %s): not a " ++
-                "git repository?' \\\"$PWD\\\" \\\"$code\\\"; exit 121;; *) printf " ++
-                "'%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; commit=$(git " ++
-                "rev-parse --verify --quiet --end-of-options 'r''^{commit}') || { " ++
-                "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
-                "git show --stat --format=medium \\\"$commit\\\"\",\"text\":\"built\"}",
-            .calls = "bash {\"command\":\"why=$(LC_ALL=C git rev-parse --git-dir 2>&1) || { " ++
-                "code=$?; case \\\"$why\\\" in *'No such file or directory'|*'not a " ++
-                "git repository'*) printf 'git status failed in %s (exit %s): not a " ++
-                "git repository?' \\\"$PWD\\\" \\\"$code\\\"; exit 121;; *) printf " ++
-                "'%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; commit=$(git " ++
-                "rev-parse --verify --quiet --end-of-options 'r''^{commit}') || { " ++
-                "code=$?; test \\\"$code\\\" -ne 1 || exit 122; exit \\\"$code\\\"; }; " ++
-                "git show --stat --format=medium \\\"$commit\\\"\"}\n",
+            .source = "return select(2, pcall(git_data, {rev='r'}))",
+            .text = "git_data: incomplete git report",
         },
         .{
             .source = "return select(2, pcall(git_data, {zzz=1}))",

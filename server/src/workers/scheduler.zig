@@ -894,6 +894,84 @@ fn adopt_due(scheduler: *Scheduler) void {
     );
 }
 
+pub const ModelChange = struct {
+    model: []const u8,
+    thinking: ?@import("../agent/thinking.zig").Level,
+};
+
+/// The request sender can command its descendants, but not a peer or another session's run.
+fn commands(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    id: []const u8,
+) Error!bool {
+    if (sender.len == 0) return false;
+    var current = id;
+    for (0..actor_module.DEPTH_MAX) |_| {
+        var row = try scheduler.db.prepare("SELECT parent FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, current);
+        if (!try row.step()) return false;
+        const parent = row.column_text(0);
+        if (std.mem.eql(u8, sender, parent)) return true;
+        if (parent.len == 0 or std.mem.startsWith(u8, parent, "sup:")) return false;
+        current = try arena.dupe(u8, parent);
+    }
+    return false;
+}
+
+/// A worker reads its committed picks before the next request. There is no process restart.
+pub fn change_model(
+    scheduler: *Scheduler,
+    arena: std.mem.Allocator,
+    sender: []const u8,
+    id: []const u8,
+    change: ModelChange,
+) Error![]const u8 {
+    if (!try scheduler.commands(arena, sender, id))
+        return "only the parent or a supervisor of the worker can change its model or effort";
+    if (scheduler.actor.find(id)) |index| {
+        const run = scheduler.actor.get(index);
+        const next = try changed_run(run, scheduler.gpa, change);
+        const old = run.*;
+        run.* = next;
+        scheduler.persist(index) catch |err| {
+            run.* = old;
+            if (change.model.len > 0) scheduler.gpa.free(next.model);
+            return err;
+        };
+        if (change.model.len > 0) scheduler.gpa.free(old.model);
+        if (scheduler.options.updated) |sink|
+            sink.publish(run, scheduler.actor.session_of(index));
+    } else {
+        // Do not adopt an ended run or change its answer, tree, or session.
+        var row = try scheduler.db.prepare("SELECT data, session FROM run WHERE id = ?1");
+        defer row.finalize();
+        try row.bind_text(1, id);
+        if (!try row.step()) return "no such run";
+        const old = try Run.decode(arena, row.column_text(0));
+        const session = try arena.dupe(u8, row.column_text(1));
+        const next = try changed_run(&old, arena, change);
+        try db_module.run_put(scheduler.db, arena, &next, session, null);
+    }
+    return "";
+}
+
+fn changed_run(
+    run: *const Run,
+    gpa: std.mem.Allocator,
+    change: ModelChange,
+) error{OutOfMemory}!Run {
+    var next = run.*;
+    if (change.model.len > 0) next.model = try gpa.dupe(u8, change.model);
+    if (change.thinking) |level| {
+        next.thinking = .from(level);
+        next.thinking_from = .worker_start;
+    }
+    return next;
+}
+
 /// The entry of run `id`. A live row that no entry holds is adopted first, so a cancel or
 /// a resume finds it. Null: no live run has this id.
 pub fn find_or_adopt(scheduler: *Scheduler, id: []const u8) Error!?u32 {

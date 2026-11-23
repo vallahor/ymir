@@ -172,9 +172,13 @@ pub const Eval = struct {
     /// The running top-level statement of the main chunk: its index in the chunk and its line.
     stmt_index: u32 = 0,
     stmt_line: u32 = 0,
+    stmt_close_base: usize = 0,
     /// Called before each top-level statement of the main chunk runs (codemode's record of
     /// the statements as they ran).
     on_stmt: ?*const fn (ev: *Eval) Error!void = null,
+    /// An embedder can restrict the rest of the chunk to cleanup after a runtime error.
+    on_stmt_error: ?*const fn (ev: *Eval) Error!bool = null,
+    chunk_error: ?ChunkError = null,
     /// Set by `on_stmt`: the statement does not run; the chunk goes on at the next one.
     skip_stmt: bool = false,
     /// A kept run (codemode's resume): when the main chunk fails, `kept_slots` gets the values
@@ -1248,7 +1252,7 @@ pub fn exec_chunk(ev: *Eval, f: FuncId) Error![]const Value {
         if (e != error.LuaError or ev.unsupported) return e;
         return close.tbc_end(ev, &.{}, true);
     };
-    return close.tbc_end(ev, r orelse &.{}, false);
+    return finish_chunk(ev, r orelse &.{});
 }
 
 /// The first instruction of the top-level statement after statement `index`, whose
@@ -1261,13 +1265,43 @@ fn next_top(f: ir.Fn, from: u32, index: u32) u32 {
     return at;
 }
 
+const ChunkError = struct { value: Value, note: origin.Note };
+
 /// The lowered main chunk from its statement `start`: its returned values.
 fn chunk_ir(ev: *Eval, f: ir.Fn, start: usize) Error!?[]const Value {
     if (start >= f.top_pcs.len) return null;
-    // a streamed batch's instructions run to their end
-    const out = try run_ir(ev, f, f.top_pcs[start], true) orelse return null;
-    // the values may be above the value stack's top: the run's end calls Lua again
-    return try ev.arena.dupe(Value, out);
+    var next = start;
+    for (start..f.top_pcs.len) |_| {
+        if (next >= f.top_pcs.len) break;
+        const out = run_ir(ev, f, f.top_pcs[next], true) catch |err| {
+            if (err != error.LuaError) return err;
+            if (ev.unsupported or ev.exit_code != null) return err;
+            if (ev.stmt_index < next) return err;
+            const admit = ev.on_stmt_error orelse return err;
+            if (!try admit(ev)) return err;
+            if (ev.chunk_error == null) ev.chunk_error = .{ .value = ev.err, .note = ev.note };
+            // Close values from the failed block, but keep main-chunk locals for cleanup.
+            const base = @min(ev.stmt_close_base, ev.cs.tbc.items.len);
+            _ = try close.tbc_close(ev, base, ev.err, true);
+            ev.err = NIL;
+            ev.note = .{};
+            next = @as(usize, ev.stmt_index) + 1;
+            continue;
+        } orelse return null;
+        // The values may be above the stack top: the run's end calls Lua again.
+        return try ev.arena.dupe(Value, out);
+    }
+    return null;
+}
+
+fn finish_chunk(ev: *Eval, ret: []const Value) Error![]const Value {
+    if (ev.chunk_error) |original| {
+        ev.chunk_error = null;
+        ev.err = original.value;
+        ev.note = original.note;
+        return close.tbc_end(ev, &.{}, true);
+    }
+    return close.tbc_end(ev, ret, false);
 }
 
 /// A main chunk that grows while it runs (engine.zig `run_streamed`): `stream_open` pushes its
@@ -1310,7 +1344,7 @@ pub fn stream_capture(ev: *Eval, slot: u32) Error!void {
 /// The end of a streamed chunk that returned `ret` (or ran to its end).
 pub fn stream_close(ev: *Eval, ret: []const Value) Error![]const Value {
     defer pop_frame(ev);
-    return close.tbc_end(ev, ret, false);
+    return finish_chunk(ev, ret);
 }
 
 /// The end of a streamed chunk that failed with `ev.err`: the `<close>` values left get it.
@@ -1524,6 +1558,7 @@ fn run_ir(ev: *Eval, f: ir.Fn, start: u32, chunk: bool) Error!?[]const Value {
             .top => if (chunk) {
                 ev.stmt_index = a;
                 ev.stmt_line = @intCast(@max(lines[src], 0));
+                ev.stmt_close_base = cs.tbc.items.len;
                 if (ev.on_stmt) |on_stmt| try on_stmt(ev);
                 if (ev.skip_stmt) {
                     ev.skip_stmt = false;

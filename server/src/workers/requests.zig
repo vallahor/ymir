@@ -27,7 +27,18 @@ pub const SCHEDULER_BELL = "scheduler";
 /// Requests one serve call takes at most.
 pub const SERVE_MAX: u32 = 64;
 
-pub const Kind = enum { start, cancel, @"resume", cleanup, report };
+pub const Kind = enum { start, cancel, @"resume", cleanup, report, model };
+const ThinkingLevel = @import("../agent/thinking.zig").Level;
+
+pub const MODEL_BYTES_MAX = 512;
+
+pub fn valid_model(model: []const u8) bool {
+    if (model.len > MODEL_BYTES_MAX) return false;
+    const slash = std.mem.findScalar(u8, model, '/') orelse return false;
+    if (slash == 0 or slash + 1 == model.len) return false;
+    for (model) |byte| if (byte <= ' ' or byte == 127) return false;
+    return true;
+}
 
 /// The ops of the `request` table that the scheduler serves.
 pub const RowOp = enum { cleanup_resolve };
@@ -55,6 +66,9 @@ pub const Request = struct {
     review: []const u8 = "",
     /// report: the git facts of the sender's checkout; null: none were read.
     git: ?git_facts.GitFacts = null,
+    /// model: the new provider/id and effort; absent fields leave the run's picks alone.
+    model: []const u8 = "",
+    thinking: ?ThinkingLevel = null,
 };
 
 pub const Reply = struct {
@@ -200,6 +214,20 @@ fn handle(
             } else try scheduler.send(.{ .@"resume" = .{ .run = index, .text = request.text } });
             return .{ .ok = true, .id = request.id };
         },
+        .model => {
+            if (request.model.len > 0) {
+                if (!valid_model(request.model))
+                    return .{ .ok = false, .@"error" = "bad model: use provider/id" };
+            } else if (request.thinking == null) {
+                return .{ .ok = false, .@"error" = "give model, effort or both" };
+            }
+            const why = try scheduler.change_model(arena, sender, request.id, .{
+                .model = request.model,
+                .thinking = request.thinking,
+            });
+            if (why.len > 0) return .{ .ok = false, .@"error" = why };
+            return .{ .ok = true, .id = request.id };
+        },
         .cleanup => {
             const how = request.how orelse return .{
                 .ok = false,
@@ -339,6 +367,53 @@ test "workers requests: a cancel or a resume of a live row that no entry holds a
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("{\"ok\":true,\"id\":\"yw_s\",\"error\":\"\"}", reply.text);
     try testing.expectEqual(run_module.State.running, s.actor.get(s.actor.find("yw_s").?).state);
+}
+
+test "worker model change: scheduler rejects another session and keeps the run" {
+    const gpa = testing.allocator;
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var scheduler: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer scheduler.deinit();
+    const worker: Run = .{
+        .id = "yw_1",
+        .parent = "sup:s_1",
+        .state = .running,
+        .model = "fake/old",
+    };
+    try scheduler.actor.entries.ensureUnusedCapacity(gpa, 1);
+    scheduler.actor.entries.appendAssumeCapacity(.{ .run = try worker.clone(gpa) });
+    try db_module.run_put(t.db, gpa, &worker, "s_1", "keep this answer");
+    const pick =
+        "{\"kind\":\"model\",\"id\":\"yw_1\",\"model\":\"fake/new\",\"thinking\":\"high\"}";
+    const refused = try handle(&scheduler, arena, "sup:s_2", pick);
+    try testing.expect(!refused.ok);
+    try testing.expectEqualStrings("fake/old", scheduler.actor.get(0).model);
+    const accepted = try handle(&scheduler, arena, "sup:s_1", pick);
+    try testing.expect(accepted.ok);
+    const rows = try db_module.run_load(t.db, arena, false);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqualStrings("fake/new", rows[0].model);
+    try testing.expectEqual(.high, rows[0].thinking);
+    try testing.expectEqual(.worker_start, rows[0].thinking_from);
+    try testing.expectEqual(.running, rows[0].state);
+    try testing.expectEqualStrings("sup:s_1", rows[0].parent);
+    try testing.expectEqualStrings("keep this answer", (try db_module.run_answer(
+        t.db,
+        arena,
+        "yw_1",
+    )).?);
 }
 
 test "workers requests: a start request survives until served and gets a reply row" {

@@ -257,7 +257,19 @@ pub const ModelRoute = struct {
     login: ?transport.Login = null,
 };
 
+pub const ModelPick = struct {
+    descriptor: *const Descriptor,
+    credential: adapter.Credential,
+    model: []const u8,
+};
+
+pub const ModelControl = struct {
+    context: *anyopaque,
+    read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
+};
+
 pub const Config = struct {
+    model_control: ?ModelControl = null,
     skills: ?*@import("../runner/skill_session.zig") = null,
     descriptor: *const Descriptor,
     credential: adapter.Credential = .{},
@@ -751,27 +763,24 @@ pub fn set_model(
 ) void {
     assert(!native.running);
     _ = native.end_task();
-    native.apply_model(descriptor, credential, model);
-    native.active_route = null;
+    native.use_model(.{ .descriptor = descriptor, .credential = credential, .model = model });
 }
 
-fn apply_model(
-    native: *Native,
-    descriptor: *const Descriptor,
-    credential: adapter.Credential,
-    model: []const u8,
-) void {
-    native.config.descriptor = descriptor;
-    native.config.credential = credential;
-    native.config.model = model;
+/// Called on the agent thread at its request boundary, or with no task running.
+/// The pick's descriptor and strings must outlive all stats snapshots that use them.
+pub fn use_model(native: *Native, pick: ModelPick) void {
+    native.config.descriptor = pick.descriptor;
+    native.config.credential = pick.credential;
+    native.config.model = pick.model;
     native.history.model_changed();
-    native.keepwarm = .{ .enabled = native.config.keepwarm and descriptor.flags.keepwarm };
+    native.keepwarm = .{ .enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm };
     native.effort.up = false;
     native.rewritten = true;
+    native.active_route = null;
     native.lock();
     defer native.unlock();
-    native.totals.model = model;
-    native.totals.provider = descriptor.id;
+    native.totals.model = pick.model;
+    native.totals.provider = pick.descriptor.id;
 }
 
 const Handoff = enum {
@@ -805,7 +814,11 @@ fn handoff(native: *Native, route: ModelRoute, reason: Handoff) TurnError!void {
         reason.cause(),
     });
     try native.push_text(.notice, note);
-    native.apply_model(route.descriptor, route.credential, route.model);
+    native.use_model(.{
+        .descriptor = route.descriptor,
+        .credential = route.credential,
+        .model = route.model,
+    });
     native.active_route = route;
 }
 
@@ -1237,6 +1250,7 @@ fn turn(native: *Native) TurnError!TurnResult {
     while (step < STEPS_MAX) : (step += 1) {
         if (native.stopped()) return .ended;
         try native.take_steers();
+        if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
         if (native.stopped()) return .ended;
         const answer = try native.request(reminder);
@@ -1380,9 +1394,7 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     }
     var tail: Writer.Allocating = .init(arena);
     prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
-    // The tools give their descriptions of now: the preference and the tooling in force.
-    // Checkpoint and rewind go last: the agent runs them itself.
-    // In codemode the agent's own checkpoint and rewind stay: no script can call them.
+    // In codemode-only mode, checkpoint and rewind are only callable from the script.
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
     const own = schemas_for(offered, mode);
@@ -1392,7 +1404,18 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         own[0].name,
         CODEMODE_NAME,
     )) mode else .all;
-    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, &rewind_module.SCHEMAS });
+    const direct: []const types.ToolSchema = if (native.sent_tools_mode == .codemode)
+        &.{}
+    else
+        &rewind_module.SCHEMAS;
+    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, direct });
+    for (schemas) |*schema| {
+        if (!std.mem.eql(u8, schema.name, CODEMODE_NAME)) continue;
+        schema.description = try std.mem.concat(arena, u8, &.{
+            schema.description, seam.RewindTools.DESCRIPTION,
+        });
+        break;
+    }
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .user = prompt.user_digest(native.config.parts),
@@ -1704,7 +1727,7 @@ fn keep_payload(native: *Native, arena: Allocator, sent: *const types.Request) e
 /// Adds the call's tokens and cost to the totals; returns where the cost came from.
 fn count(native: *Native, usage: ?types.Usage) ?telemetry.Cost {
     const got = usage orelse return null;
-    // Outside the lock: the pricer reads ymir.db. The model changes only between turns.
+    // Outside the lock: the pricer reads ymir.db. The request keeps its model until it ends.
     const estimate: ?f64 = if (got.cost == null)
         native.config.pricer.cost(native.config.descriptor.id, native.config.model, .{
             .input = got.input,
@@ -2321,17 +2344,34 @@ const ScriptCalls = struct {
 
 /// Runs one call: checkpoint and rewind here, any other name with the tools.
 fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
-    const name = rewind_module.name_of(
-        call.name,
-    ) orelse return native.tools.run(arena, call, &native.stop);
-    const result = native.rewind.call(native.gpa, arena, name, call.args_json) catch return .{
+    if (rewind_module.name_of(call.name)) |name| {
+        const result = run_rewind(native, arena, name, call.args_json);
+        return .{ .text = result.text, .is_error = result.is_error };
+    }
+    var nested = call;
+    if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
+    return native.tools.run(arena, nested, &native.stop);
+}
+
+fn rewind_tools(native: *Native) seam.RewindTools {
+    return .{ .context = native, .call = run_rewind };
+}
+
+fn run_rewind(
+    context: *anyopaque,
+    arena: Allocator,
+    name: rewind_module.Name,
+    args_json: []const u8,
+) rewind_module.Result {
+    const native: *Native = @ptrCast(@alignCast(context));
+    const result = native.rewind.call(native.gpa, arena, name, args_json) catch return .{
         .text = "out of memory",
         .is_error = true,
     };
     if (name == .checkpoint) {
         if (native.hooks.vtable.checkpoint) |checkpoint| checkpoint(native.hooks.context);
     }
-    return .{ .text = result.text, .is_error = result.is_error };
+    return result;
 }
 
 /// The lines the last result of a batch ends with: the status lines, the focus note and
@@ -2383,7 +2423,7 @@ fn result_notes(
 /// and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
-    if (native.sent_tools_mode == .codemode and direct_refused(slot.call.name)) {
+    if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,
             .{ slot.call.name, slot.call.name },
@@ -2449,7 +2489,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
-        slot.result = native.tools.run(slot.arena.allocator(), call, &native.stop);
+        slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
     }
     try native.push_tool_end(slot);
@@ -2831,13 +2871,6 @@ fn copy_approval(gpa: Allocator) !void {
     const approval = item.output().approval;
     try std.testing.expectEqualStrings("out.txt", approval.what);
     try std.testing.expectEqualStrings("file.write out.txt\x00", approval.asked);
-}
-
-/// A direct call that the `codemode` tools mode refuses: any tool but codemode and the agent's
-/// own checkpoint and rewind.
-fn direct_refused(name: []const u8) bool {
-    if (std.mem.eql(u8, name, CODEMODE_NAME)) return false;
-    return rewind_module.name_of(name) == null;
 }
 
 /// The tools offer codemode, whose scripts have mark{} and revert(m): the guide's C1 and C4

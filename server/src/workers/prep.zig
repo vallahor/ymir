@@ -95,6 +95,8 @@ const Job = struct {
     root: []const u8 = "",
     /// The private copy list; empty: none.
     private_list: []const u8 = "",
+    base_buffer: [64]u8 = undefined,
+    base_len: u8 = 0,
     id_buffer: [ID_MAX]u8 = undefined,
     id_len: u8 = 0,
     path_buffer: [PATH_MAX]u8 = undefined,
@@ -151,11 +153,12 @@ pub fn preparer(prep: *Prep) scheduler_module.Preparer {
 
 fn begin_fn(context: *anyopaque, index: u32, run: *const Run) void {
     const prep: *Prep = @ptrCast(@alignCast(context));
-    prep.begin(index, run.id);
+    prep.begin(index, run);
 }
 
 /// Takes a job for run `index`, else puts the run in the wait list.
-fn begin(prep: *Prep, index: u32, id: []const u8) void {
+fn begin(prep: *Prep, index: u32, run: *const Run) void {
+    const id = run.id;
     const slot = for (&prep.jobs, 0..) |*job, i| {
         if (!job.used) break i;
     } else {
@@ -178,6 +181,10 @@ fn begin(prep: *Prep, index: u32, id: []const u8) void {
         comptime std.debug.assert(ID_MAX <= std.math.maxInt(u8));
         job.id_len = @intCast(id.len);
         @memcpy(job.id_buffer[0..job.id_len], id);
+    }
+    if (run.worktree_base.len <= job.base_buffer.len) {
+        job.base_len = @intCast(run.worktree_base.len);
+        @memcpy(job.base_buffer[0..job.base_len], run.worktree_base);
     }
     prep.executor.submit(.{
         .run = run_job,
@@ -231,7 +238,7 @@ pub fn retry(prep: *Prep, scheduler: *Scheduler) void {
         const index = prep.waiting.orderedRemove(0);
         const run = scheduler.actor.get(index);
         if (run.state != .queued or run.wt_path.len != 0) continue;
-        prep.begin(index, run.id);
+        prep.begin(index, run);
     }
 }
 
@@ -287,7 +294,8 @@ fn run_job(context: *anyopaque) void {
 /// outcome has its first line.
 fn worktree_add(job: *Job) std.process.RunError!bool {
     var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
-    const args = [_][]const u8{ "worktree", "add", "-b", job.branch, job.path, "HEAD" };
+    const base = if (job.base_len == 0) "HEAD" else job.base_buffer[0..job.base_len];
+    const args = [_][]const u8{ "worktree", "add", "-b", job.branch, job.path, base };
     switch (try git_run(job.io, fixed.allocator(), job.root, &args, OUTPUT_MAX)) {
         .succeeded => return true,
         .failed => |stderr| {

@@ -188,6 +188,10 @@ pub const Options = struct {
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// The session's stored values. Null keeps values only for this script.
+    session_store: ?*SessionStore = null,
+    /// The session's allocator; required with session_store.
+    store_allocator: ?Allocator = null,
     /// The session's kept run (resume.zig): a failed run may stay for a resume{} call. Null:
     /// no run is kept.
     kept: ?*resume_module.Slot = null,
@@ -346,10 +350,7 @@ const Runner = struct {
     last_details: ?[]const u8 = null,
     /// The head of an error that ended the run and is no tool's.
     failure_head: []const u8 = "script error",
-    /// The values of store(key, v) as JSON, for load(key) in this run.
-    stored: std.StringHashMapUnmanaged([]const u8) = .empty,
-    /// The bytes of the keys and values store took in this run.
-    stored_bytes: usize = 0,
+    local_store: SessionStore = .{},
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
@@ -399,6 +400,8 @@ const Runner = struct {
     gate_err: []const u8 = "",
     /// The line of the always=true statement that runs after the stop.
     always_line: u32 = 0,
+    /// The first cleanup error can also be the engine's final error; show it once.
+    cleanup_error: []const u8 = "",
 };
 
 /// The navigation lines one run shows.
@@ -410,8 +413,52 @@ const MAIL_KEPT_MAX: usize = 16;
 /// The head of the line that confirms a filed report.
 pub const REPORT_FILED = "report filed: ";
 
-/// The bytes store takes in one run, keys and values.
+/// The bytes store keeps in one session, keys and values.
 const STORE_BYTES_MAX: usize = 4 << 20;
+
+/// Stores JSON outside the Lua heap. Concurrent streamed calls share the session's store.
+pub const SessionStore = struct {
+    mutex: std.Io.Mutex = .init,
+    values: std.StringHashMapUnmanaged([]const u8) = .empty,
+    bytes: usize = 0,
+
+    pub fn deinit(store: *SessionStore, gpa: Allocator) void {
+        var entries = store.values.iterator();
+        while (entries.next()) |entry| {
+            gpa.free(entry.key_ptr.*);
+            gpa.free(entry.value_ptr.*);
+        }
+        store.values.deinit(gpa);
+        store.* = undefined;
+    }
+
+    fn put(
+        store: *SessionStore,
+        gpa: Allocator,
+        key: []const u8,
+        json_text: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (store.values.getPtr(key)) |previous| {
+            const base = store.bytes - previous.len;
+            if (json_text.len > STORE_BYTES_MAX - base) return "store budget exceeded";
+            const kept = try gpa.dupe(u8, json_text);
+            gpa.free(previous.*);
+            previous.* = kept;
+            store.bytes = base + kept.len;
+            return "";
+        }
+        if (key.len + json_text.len > STORE_BYTES_MAX - store.bytes) {
+            return "store budget exceeded";
+        }
+        const kept_key = try gpa.dupe(u8, key);
+        errdefer gpa.free(kept_key);
+        const kept = try gpa.dupe(u8, json_text);
+        errdefer gpa.free(kept);
+        try store.values.put(gpa, kept_key, kept);
+        store.bytes += kept_key.len + kept.len;
+        return "";
+    }
+};
 /// A longer key is kept as its first STORE_KEY_PREFIX bytes and a hash of the whole key.
 const STORE_KEY_MAX: usize = 1024;
 const STORE_KEY_PREFIX: usize = 900;
@@ -836,6 +883,7 @@ pub fn stream_run(
             .trace = trace_of(options),
             .clock = .start(options),
             .revert = .{ .gpa = gpa, .files = options.files },
+            .streamed = true,
         },
         .hold = hold,
         .names = names,
@@ -950,10 +998,9 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try arena.print("{s}\nhint: {s}", .{ body, hint });
-    } else if (s.end.end == .failed and parsed) {
+    } else if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
-    runner.streamed = true;
     return report(runner, try gate_end(runner, s.end.end), source);
 }
 
@@ -1080,14 +1127,17 @@ fn host_stop(context: *anyopaque) bool {
     return false;
 }
 
-/// load(key): the JSON text store kept under key in this run.
 fn host_load(context: *anyopaque, key: []const u8, arena: Allocator) Allocator.Error!?[]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
-    const kept = runner.stored.get(try store_key(arena, key)) orelse return null;
+    const shared = runner.options.session_store;
+    const store = shared orelse &runner.local_store;
+    const io = if (shared != null) runner.options.io.? else null;
+    if (io) |clock| store.mutex.lockUncancelable(clock);
+    defer if (io) |clock| store.mutex.unlock(clock);
+    const kept = store.values.get(try store_key(arena, key)) orelse return null;
     return try arena.dupe(u8, kept);
 }
 
-/// store(key, v): keeps the JSON text for this run, within STORE_BYTES_MAX.
 fn host_store(
     context: *anyopaque,
     key: []const u8,
@@ -1095,11 +1145,13 @@ fn host_store(
 ) Allocator.Error![]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
     const kept_key = try store_key(runner.arena, key);
-    if (runner.stored_bytes + kept_key.len + json_text.len > STORE_BYTES_MAX) return "store " ++
-        "budget exceeded";
-    runner.stored_bytes += kept_key.len + json_text.len;
-    try runner.stored.put(runner.arena, kept_key, try runner.arena.dupe(u8, json_text));
-    return "";
+    const shared = runner.options.session_store orelse {
+        return runner.local_store.put(runner.arena, kept_key, json_text);
+    };
+    const io = runner.options.io.?;
+    shared.mutex.lockUncancelable(io);
+    defer shared.mutex.unlock(io);
+    return shared.put(runner.options.store_allocator.?, kept_key, json_text);
 }
 
 fn runner_of(ev: *Eval) *Runner {
@@ -1112,6 +1164,7 @@ fn runner_of(ev: *Eval) *Runner {
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
+    if (runner.options.outcome.contains(.expect)) ev.on_stmt_error = recover_cleanup;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     for (runner.tools, 0..) |tool, index| {
@@ -1182,65 +1235,74 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
     return lib.ret1(ev, NIL);
 }
 
-/// Each helper with effects is bound through `lua_entry`: with a trace its call is a call of its
-/// statement's row, and the calls it makes are not named; its failed outcome is a call's.
+/// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
 fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
-    var it = Trace.ENTRIES.iterator();
-    while (it.next()) |helper| {
-        const name = @tagName(helper);
-        const global = value.raw_get_str(&ev.o, ev.globals, name);
-        if (global.kind != .function) continue;
-        const f = try lib.builtin(ev, name, lua_entry);
-        const vals = try ev.arena.alloc(Value, 2);
-        vals[0] = value.int_value(@backingInt(helper));
-        vals[1] = global;
-        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
-        try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
-        const listed = value.raw_get_str(&ev.o, table, name);
-        if (listed.kind == .function and listed.u.func == global.u.func) try value.raw_set_str(
-            &ev.o,
-            ev.arena,
-            table,
-            name,
-            f,
-        );
+    const enabled = runner_of(ev).options.outcome.contains(.expect);
+    for (std.enums.values(helpers.Helper)) |helper| {
+        if (enabled or Trace.ENTRIES.contains(helper)) {
+            try bind_entry(ev, table, @tagName(helper));
+        }
+    }
+    if (enabled) {
+        const Extra = enum { lsp, mark, revert };
+        for (std.enums.values(Extra)) |extra| try bind_entry(ev, table, @tagName(extra));
     }
 }
 
-/// A helper with effects: runs the helper it wraps as a call of the running statement. Called
-/// by the script, not by another helper, its failed outcome (a result whose ok is false) is
-/// a miss as a tool call's is: the next call with an effect stops the run unless the script
-/// reads an outcome field first.
+fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
+    const global = value.raw_get_str(&ev.o, ev.globals, name);
+    if (global.kind != .function) return;
+    const f = try lib.builtin(ev, name, lua_entry);
+    const vals = try ev.arena.alloc(Value, 2);
+    vals[0] = try value.str_copy(&ev.o, ev.arena, name);
+    vals[1] = global;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+    try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
+    const listed = value.raw_get_str(&ev.o, table, name);
+    if (listed.kind == .function and listed.u.func == global.u.func) {
+        try value.raw_set_str(&ev.o, ev.arena, table, name, f);
+    }
+}
+
+/// Report the helper's own outcome, not those of the calls it uses to make its result.
 fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const runner = runner_of(ev);
     const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    const helper: helpers.Helper = @fromBackingInt(@intCast(vals[0].u.i));
+    const name = value.as_str(&ev.o, vals[0]);
+    const helper = helpers.helper_of(name);
     const inner = vals[1].u.func;
     const call = ev.o.natives.items(.builtin)[ev.o.native_index(@backingInt(inner))];
     const top = runner.helper_depth == 0;
     var form: CallForm = .{};
-    const noted = top and runner.options.outcome.contains(.expect);
-    const given = if (noted) try entry_expect(ev, helper, args, &form) else args;
+    const enabled = runner.options.outcome.contains(.expect);
+    const given = if (enabled) try entry_expect(ev, name, args, &form) else args;
     var index: ?u32 = null;
-    if (runner.trace) |*t| {
-        index = try t.entry_start(runner.arena, at_of(ev), helper);
-        t.inner += 1;
+    const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
+    if (traced) {
+        if (runner.trace) |*t| {
+            index = try t.entry_start(runner.arena, at_of(ev), helper.?);
+            t.inner += 1;
+        }
     }
     runner.helper_depth += 1;
-    const out = call(ev, given, inner) catch |e| {
-        runner.helper_depth -= 1;
+    const result = call(ev, given, inner);
+    runner.helper_depth -= 1;
+    if (traced) {
         if (runner.trace) |*t| {
             t.inner -= 1;
-            if (index) |i| t.entry_end(i, true);
+            if (index) |i| {
+                t.entry_end(i, if (result) |out| entry_failed(ev, helper, out) else |_| true);
+            }
         }
-        return e;
-    };
-    runner.helper_depth -= 1;
-    if (runner.trace) |*t| {
-        t.inner -= 1;
-        if (index) |i| t.entry_end(i, entry_failed(ev, helper, out));
     }
-    if (noted) try entry_miss(ev, runner, helper, form, out);
+    const out = result catch |err| {
+        if (err != error.LuaError or ev.unsupported or runner.stop != null or !enabled) return err;
+        if (form.expect == .ok) return err;
+        const message = ev.err;
+        ev.err = NIL;
+        return lib.ret1(ev, message);
+    };
+    if (top and enabled) try entry_miss(ev, runner, name, helper, form, out);
     return out;
 }
 
@@ -1249,7 +1311,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 /// replace_all and edit_files and stays.
 fn entry_expect(
     ev: *Eval,
-    helper: helpers.Helper,
+    name: []const u8,
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
@@ -1263,7 +1325,7 @@ fn entry_expect(
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
             return eval.throw_at_caller(ev, try ev.arena.print(
                 "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
-                .{ @tagName(helper), text },
+                .{ name, text },
             ));
         };
         form.explicit = true;
@@ -1276,13 +1338,13 @@ fn entry_expect(
         if (next.k.kind == .nil) break;
         key = next.k;
         if (next.k.kind == .string) {
-            const name = value.as_str(&ev.o, next.k);
+            const key_name = value.as_str(&ev.o, next.k);
             const Field = enum { always, expect };
             const fields = std.StaticStringMap(Field).initComptime(.{
                 .{ "always", .always },
                 .{ "expect", .expect },
             });
-            if (fields.get(name)) |field| switch (field) {
+            if (fields.get(key_name)) |field| switch (field) {
                 .always => continue,
                 .expect => if (e.kind == .string) continue,
             };
@@ -1299,22 +1361,18 @@ fn entry_expect(
 fn entry_miss(
     ev: *Eval,
     runner: *Runner,
-    helper: helpers.Helper,
+    name: []const u8,
+    helper: ?helpers.Helper,
     form: CallForm,
     out: []const Value,
 ) LuaFailure!void {
     if (runner.miss.set) return;
-    if (out.len == 0) return;
-    const is_value = out[0].kind == .bool and helper == .check;
-    if (!is_value and out[0].kind != .table) return;
-    const t: TableId = if (is_value) .none else out[0].u.t;
-    const ok = if (is_value) out[0] else value.raw_get_str(&ev.o, t, "ok");
-    const has = ok.kind == .bool;
-    if (!has and form.expect != .fail) return;
-    const failed = has and !value.truthy(ok);
+    const first = lib.arg(out, 0);
+    const is_value = first.kind == .bool and helper == .check;
+    const t = if (first.kind == .table) first.u.t else .none;
+    const failed = entry_failed(ev, helper, out);
     const missed = (form.expect == .ok and failed) or (form.expect == .fail and !failed);
     if (!missed) return;
-    const name = @tagName(helper);
     runner.miss = .{
         .set = true,
         .line = @intCast(ev.stmt_line),
@@ -1349,7 +1407,7 @@ fn mark_read(runner: *Runner, t: TableId, key: Value, ev: *const Eval) void {
 }
 
 /// The helper's result says it failed: check's false, or a table whose ok is false.
-fn entry_failed(ev: *Eval, helper: helpers.Helper, out: []const Value) bool {
+fn entry_failed(ev: *Eval, helper: ?helpers.Helper, out: []const Value) bool {
     if (out.len == 0) return false;
     const v = out[0];
     if (v.kind == .bool and helper == .check) return !value.truthy(v);
@@ -1368,10 +1426,6 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         // After an outcome stop only the statements that hold always=true run.
         const stmts = runner.statements;
         if (k >= stmts.len or !stmts[k].always) {
-            if (!always_after(stmts, k)) {
-                ev.unsupported = true;
-                return eval.throw(ev, runner.gate_err);
-            }
             ev.skip_stmt = true;
             return;
         }
@@ -1382,6 +1436,31 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
         runner.arena,
         ev.stmt_index,
     );
+}
+
+/// Keep the first error and admit only later cleanup statements. A stream may not have
+/// the next cleanup in its current batch.
+fn recover_cleanup(ev: *Eval) LuaFailure!bool {
+    const runner = runner_of(ev);
+    if (host_stop(runner)) return false;
+    if (runner.gate_err.len == 0 and !runner.streamed) {
+        if (!always_after(runner.statements, ev.stmt_index)) return false;
+    }
+    const failure = if (ev.err.kind == .string)
+        try @import("../lua/origin.zig").with_note(ev, value.as_str(&ev.o, ev.err))
+    else
+        "Lua failed";
+    if (runner.gate_err.len == 0) {
+        runner.gate_err = try runner.arena.dupe(u8, failure);
+        runner.gate_line = @intCast(ev.stmt_line);
+        runner.miss = .{};
+    } else {
+        if (runner.cleanup_error.len == 0) {
+            runner.cleanup_error = try runner.arena.dupe(u8, failure);
+        }
+        try append_cleanup_error(runner, failure);
+    }
+    return true;
 }
 
 fn at_of(ev: *const Eval) Trace.At {
@@ -2698,7 +2777,7 @@ fn give_result(
     }
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
-    if (missed and !runner.miss.set) {
+    if (missed and runner.helper_depth == 0 and !runner.miss.set) {
         runner.miss = .{
             .set = true,
             .line = @intCast(ev.stmt_line),
@@ -2823,17 +2902,24 @@ fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
     if (runner.gate_err.len == 0) return end;
     switch (end) {
         .done => {},
-        .failed => if (!std.mem.eql(u8, runner.err, runner.gate_err)) {
-            if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
-            try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
-                runner.always_line,
-                runner.err,
-            });
+        .failed => {
+            if (!std.mem.eql(u8, runner.err, runner.gate_err) and
+                !std.mem.eql(u8, runner.err, runner.cleanup_error))
+            {
+                try append_cleanup_error(runner, runner.err);
+            }
         },
         .exited, .stopped => return end,
     }
     runner.err = runner.gate_err;
     return .failed;
+}
+
+fn append_cleanup_error(runner: *Runner, failure: []const u8) Allocator.Error!void {
+    if (runner.texts.items.len > 0) try runner.texts.append(runner.arena, '\n');
+    try runner.texts.print(runner.arena, "[always] line {d} failed: {s}", .{
+        runner.always_line, failure,
+    });
 }
 
 /// The miss's outcome was read before the statement `k`: a field of its result, or (an outcome

@@ -651,6 +651,51 @@ test "codemode: a read outcome field handles the failure; expect fail and any" {
     );
 }
 
+test "codemode: a successful read helper misses expect=fail" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.pick({expect='fail'},'path')\ntools.write{path='skipped'}", r.opts());
+    try testing.expect(std.mem.find(u8, r.result.text, "pick passed (expected fail)") != null);
+}
+
+test "codemode: a helper that raises returns its error under expect=any" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("return type(pick{expect='any'})", r.opts());
+    try testing.expectEqualStrings("string", r.result.text);
+}
+
+test "codemode: a read helper accepts always=true after an outcome stop" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\tools.bash({command="x",fail=true}, {structured=true})
+        \\tools.write{path="skipped"}
+        \\print(type(pick({items={}, always=true}, "path")))
+    , r.opts());
+    errdefer std.debug.print("codemode output:\n{s}\n", .{r.result.text});
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "table\n\n[script error]"));
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode: cleanup after an uncaught error keeps the first error" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\error("first failure")
+        \\tools.write{path="skip"}
+        \\do local opts = {always=true}; error("cleanup failure") end
+        \\tools.write{path="restore", always=true}
+    , r.opts());
+    errdefer std.debug.print("codemode output:\n{s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.find(u8, r.result.text, ":1: first failure") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "[always] line 3 failed:") != null);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expectEqualStrings("write {\"path\":\"restore\"}", r.fake.calls.items[0]);
+}
+
 test "codemode: an explicit expect=ok failure stops even when read" {
     var r: Run = .init();
     defer r.deinit();
@@ -1005,6 +1050,32 @@ test "codemode agent tool: one schema under the payload ceiling, the bash lane, 
     , result.text);
     // Only the read passed the gate.
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode agent tool: a fold keeps stored values but drops the kept run" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const arena = r.arena.allocator();
+    const saved = tools.run(arena, .{
+        .id = "store-one",
+        .name = "codemode",
+        .args_json = "{\"code\":\"store('sample', 7)\"}",
+    }, &r.stop);
+    try testing.expect(!saved.is_error);
+    tools.folded();
+    const kept = tools.run(arena, .{
+        .id = "load-two",
+        .name = "codemode",
+        .args_json = "{\"code\":\"return load('sample')\"}",
+    }, &r.stop);
+    try testing.expectEqualStrings("7", kept.text);
 }
 
 test "codemode: each run of bytes that are not UTF-8 becomes one U+FFFD in the text, the print lines and the return" {
