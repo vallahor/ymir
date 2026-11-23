@@ -44,6 +44,7 @@ const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
+const ChatgptLogin = @import("../runner/chatgpt_login.zig");
 const session = @import("../session/session.zig");
 
 const ServeFuture = std.Io.Future(@typeInfo(@TypeOf(fake.Server.serve)).@"fn".return_type.?);
@@ -181,6 +182,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
+            .note => |note| try w.print("note {t} {s}\n", .{ note.level, note.text }),
             .compaction => |item| try w.print("compaction {s}\n", .{item.summary}),
             .retry_start => |retry| try w.print("retry {d}/{d} {t}\n", .{
                 retry.attempt,
@@ -1811,31 +1813,178 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     try testing.expectEqual(1, tools.ends);
 }
 
+/// A host-managed login that counts its calls; its renewal gives `fresh` with one note.
+const TestLogin = struct {
+    prepared: u32 = 0,
+    renewals: u32 = 0,
+    /// The prepare step renews: the request gets no second renewal.
+    prepare_renews: bool = false,
+    /// The prepare step finds no credential.
+    failure: ?[]const u8 = null,
+    fresh: []const u8 = "renewed-token",
+
+    fn login(test_login: *TestLogin) Native.Login {
+        return .{ .context = test_login, .prepare_fn = prepare, .renew_fn = renew };
+    }
+
+    fn prepare(
+        context: *anyopaque,
+        _: transport.Link,
+        current: Credential,
+        _: []u8,
+        _: Native.Login.Note,
+    ) Native.Login.Prepared {
+        const test_login: *TestLogin = @ptrCast(@alignCast(context));
+        test_login.prepared += 1;
+        return .{
+            .credential = current,
+            .renewed = test_login.prepare_renews,
+            .failure = test_login.failure,
+        };
+    }
+
+    fn renew(
+        context: *anyopaque,
+        _: transport.Link,
+        _: Credential,
+        _: []u8,
+        note: Native.Login.Note,
+    ) ?Credential {
+        const test_login: *TestLogin = @ptrCast(@alignCast(context));
+        test_login.renewals += 1;
+        note.send(.info, "renewing the test login");
+        return .{ .secret = test_login.fresh };
+    }
+};
+
+const LOGIN_REFUSED: fake.Reply = .{
+    .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
+};
+
+test "agent login: a refused request renews once and sends the same body with the new token" {
+    const replies = [_]fake.Reply{ LOGIN_REFUSED, HANDOFF_FINAL, RECOVERY_SPARE };
+    var login: TestLogin = .{};
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Renew and send again." });
+    try pull(&h.native, &out, null);
+    // The renewal's note reaches the user; the resend is quiet: no retry and no failure.
+    try testing.expectEqualStrings(
+        "note info renewing the test login\nstart\ndelta finished the task\n" ++
+            "end finished the task\ndone\n",
+        out.written(),
+    );
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    try testing.expectEqualStrings(bodies[0], bodies[1]);
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
+    try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
+    try testing.expectEqual(1, login.prepared);
+    try testing.expectEqual(1, login.renewals);
+}
+
+test "agent login: a login with no credential fails the request before a send" {
+    const replies = [_]fake.Reply{RECOVERY_SPARE};
+    var login: TestLogin = .{ .failure = "No Claude subscription login found" };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "No login." });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("failure No Claude subscription login found\n", out.written());
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(0, bodies.len);
+    try testing.expectEqual(0, login.renewals);
+}
+
+test "agent login: a login renewed before the request gets no second renewal" {
+    const refusals: [recover.AUTH_RETRIES + 1]fake.Reply = @splat(LOGIN_REFUSED);
+    const replies = refusals ++ [_]fake.Reply{RECOVERY_SPARE};
+    var login: TestLogin = .{ .prepare_renews = true };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Renewed already." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "failure HTTP 401: token expired");
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(refusals.len, bodies.len);
+    try testing.expectEqual(0, login.renewals);
+}
+
+test "agent login: a refused ChatGPT token is renewed at the token endpoint, then sent again" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The env file lives in a private folder: no HOME and no user file is read.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "env", .data = "CHATGPT_ACCESS_TOKEN=test-key\n" ++
+        "CHATGPT_REFRESH_TOKEN=old-refresh\nCHATGPT_CLIENT_ID=fake-client\n" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const env_path = try std.fs.path.join(arena, &.{ base, "env" });
+    // One fake server is the provider and the token endpoint: the requests come in order.
+    const tokens: fake.Reply = .{ .status = .{
+        .code = 200,
+        .body = "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\"," ++
+            "\"expires_in\":3600}",
+    } };
+    const replies = [_]fake.Reply{ LOGIN_REFUSED, tokens, HANDOFF_FINAL, RECOVERY_SPARE };
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(gpa);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    var chatgpt: ChatgptLogin = .init(gpa, io, env_path);
+    chatgpt.token_url = try arena.print("http://127.0.0.1:{d}/oauth/token", .{h.server.port});
+    h.native.config.login = chatgpt.login();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Renew the ChatGPT login." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "end finished the task\ndone\n");
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(3, bodies.len);
+    try testing.expectEqualStrings(
+        "grant_type=refresh_token&client_id=fake-client&refresh_token=old-refresh",
+        bodies[1],
+    );
+    try testing.expectEqualStrings(bodies[0], bodies[2]);
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
+    try testing.expectEqualStrings("Bearer new-access", routes[2].authorization);
+    const saved = try tmp.dir.readFileAlloc(io, "env", arena, .limited(4096));
+    try expect_body(saved, "CHATGPT_ACCESS_TOKEN=new-access\n");
+    try expect_body(saved, "CHATGPT_REFRESH_TOKEN=new-refresh\n");
+}
+
 test "agent handoff: a refused managed login can use fallback only once" {
     const refused: fake.Reply = .{ .status = .{ .code = 401, .body = "login refused" } };
-    const attempt_count = recover.AUTH_RETRIES + 1;
+    // The first refusal, the resend after the renewal, then the transport's retries.
+    const attempt_count = recover.AUTH_RETRIES + 2;
     const primary: [attempt_count]fake.Reply = @splat(refused);
     const replies = primary ++ [_]fake.Reply{HANDOFF_FINAL} ++ primary ++
         [_]fake.Reply{RECOVERY_SPARE};
-    const Login = struct {
-        renewals: u32 = 0,
-
-        fn prepare(
-            _: *anyopaque,
-            _: transport.Link,
-            current: Credential,
-            _: []u8,
-        ) transport.Login.Prepared {
-            return .{ .credential = current };
-        }
-
-        fn renew(context: *anyopaque, _: transport.Link, _: Credential, _: []u8) ?Credential {
-            const login: *@This() = @ptrCast(@alignCast(context));
-            login.renewals += 1;
-            return .{ .secret = "renewed-primary" };
-        }
-    };
-    var login: Login = .{};
+    var login: TestLogin = .{ .fresh = "renewed-primary" };
     var tools: TestTools = .{};
     defer tools.runs.deinit(testing.allocator);
     var h: Harness = undefined;
@@ -1844,11 +1993,7 @@ test "agent handoff: a refused managed login can use fallback only once" {
     handoff_main(&h);
     const worker = handoff_worker(&h);
     h.descriptor.auth = .subscription;
-    h.native.config.transport.login = .{
-        .context = &login,
-        .prepare_fn = Login.prepare,
-        .renew_fn = Login.renew,
-    };
+    h.native.config.login = login.login();
     h.native.config.fallback = .{
         .descriptor = &worker,
         .model = "backup",

@@ -2034,6 +2034,29 @@ test "runner: context/compact publishes the deferred fold on the active turn" {
     try run_turn(&runner);
 }
 
+test "runner: a login note reaches the client as a notify notice at its level" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const refused = "The Claude Code login was refused: asking Claude Code to renew it…";
+    const failed = "OAuth refresh: could not open the env lock";
+    const outputs = [_]agent_seam.Output{
+        .{ .note = .{ .level = .info, .text = refused } },
+        .{ .note = .{ .level = .@"error", .text = failed } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    const info = "{\"level\":\"info\",\"text\":\"" ++ refused ++ "\",\"code\":\"notify\"}";
+    const @"error" = "{\"level\":\"error\",\"text\":\"" ++ failed ++ "\",\"code\":\"notify\"}";
+    try testing.expect(std.mem.find(u8, lines, info) != null);
+    try testing.expect(std.mem.find(u8, lines, @"error") != null);
+}
+
 test "runner: nested script call: a script's call is its own tool item under the script's item" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
