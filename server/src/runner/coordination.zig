@@ -3030,7 +3030,7 @@ test "runner coordination: consult{} with context=full seeds the consultant with
         gpa,
         arena,
         tools_catalog,
-        "return consult{question='how do runners wake?', context='full'}",
+        "return consult{question='how do runners wake?', handoff='see bell.zig', context='full'}",
         options,
     );
     host.stop.store(true, .release);
@@ -3045,7 +3045,8 @@ test "runner coordination: consult{} with context=full seeds the consultant with
     const run = host.scheduler.actor.get(0);
     try testing.expectEqual(run_module.Agent.consultant, run.agent);
     try testing.expect(std.mem.find(u8, run.task, " Your context above is the caller's own " ++
-        "context up to this question.\n\nQuestion:\nhow do runners wake?") != null);
+        "context up to this question.\n\nQuestion:\nhow do runners wake?\n\n" ++
+        "Handoff from the caller:\nsee bell.zig") != null);
     // Its session.db in its run folder holds the caller's paired history: the consult call's
     // own assistant message is left out.
     const seeded = try arena.printSentinel(

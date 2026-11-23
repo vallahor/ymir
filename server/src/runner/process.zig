@@ -4151,6 +4151,140 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     try testing.expect(std.mem.find(u8, output, explore.HEAD) == null);
 }
 
+// The coordination tests cover creation of the run and its seed. Start here at the
+// receiver's task and history, and drive them through the worker turn and chat wire.
+test "runner process: consult first input carries handoff and only full restores caller history" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const fake = @import("../providers/fake.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.createDirPath(io, "home");
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    var clock: SystemClock = .init(io);
+
+    const replies = [_]fake.Reply{ .{ .script = .{ .text = "handoff answer" } }, .{
+        .script = .{ .text = "full answer" },
+    } };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url_buffer: [64]u8 = undefined;
+    const descriptor: descriptor_module.Descriptor = .{
+        .id = "fake",
+        .base_url = provider.url(&url_buffer),
+        .auth = .bearer,
+        .wire = .chat,
+    };
+
+    for ([_]bool{ false, true }) |full| {
+        const run: WorkerRun = .{
+            .id = if (full) "yw_full" else "yw_handoff",
+            .agent = .consultant,
+            .task = if (full)
+                "Your context above is the caller's own context up to this question.\n\n" ++
+                    "Question:\nWhich bell?\n\nHandoff from the caller:\nCheck the runner."
+            else
+                "You are a read-only consultant.\n\n" ++
+                    "Question:\nWhich bell?\n\nHandoff from the caller:\nCheck the runner.",
+        };
+        var native: Native = .init(gpa, io, clock.clock(), .{
+            .descriptor = &descriptor,
+            .credential = .{ .secret = "test" },
+            .model = "m",
+            .session = run.id,
+            .parts = .{ .cwd = root, .date = "2026-11-23" },
+            .keepwarm = false,
+            .transport = .{ .retry_max = 0 },
+        });
+        defer native.deinit();
+        var discarded: [256]u8 = undefined;
+        var discard: std.Io.Writer.Discarding = .init(&discarded);
+        var runner = try Runner.open(gpa, io, &discard.writer, .{
+            .root = root,
+            .session = run.id,
+            .launch_folder = root,
+            .settings_files = .{},
+            .agent = native.agent(),
+            .clock = clock.clock(),
+            .home = home,
+            .lock_wait_ms = 0,
+        });
+        defer runner.close();
+        var log: MessageLog = .{ .db = runner.writer.db };
+        if (full) try seed_consult_test_history(arena, runner.writer.db);
+        native.log = log.log();
+
+        // This scope tests the task/history handoff, not workspace evidence or tools.
+        var tool: AgentTool = .{ .gpa = gpa, .io = io, .catalog = undefined, .notes = false };
+        defer tool.deinit();
+        const input = try worker_start_prompt(arena, root, run, &tool);
+        try testing.expectEqualStrings(run.task, input);
+        var loop = try Loop.init(gpa, io, clock.clock(), .{});
+        defer loop.deinit();
+        native.wake = .{ .context = &loop, .function = wake_loop };
+        defer native.halt();
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try testing.expectEqual(@as(u8, 0), try worker_turn(gpa, &runner, &loop, run.id, input, &out.writer));
+        const end = worker_wire.find_end(arena, out.written()) orelse return error.NoWorkerEnd;
+        try testing.expectEqual(worker_wire.Status.completed, end.status);
+        try testing.expectEqualStrings(if (full) "full answer" else "handoff answer", end.text);
+    }
+    try serving.await(io);
+    try testing.expectEqual(@as(usize, 2), provider.bodies.items.len);
+    for (provider.bodies.items, 0..) |body, index| {
+        const full = index == 1;
+        const prompt_index = std.mem.find(u8, body, "Question:\\nWhich bell?\\n\\nHandoff from the caller:\\nCheck the runner.") orelse
+            return error.NoConsultInput;
+        try testing.expectEqual(full, std.mem.find(u8, body, "Your context above") != null);
+        try testing.expect(std.mem.find(u8, body, "unpaired_consult_call") == null);
+        const prior = std.mem.find(u8, body, "prior caller question");
+        const answer = std.mem.find(u8, body, "prior caller answer");
+        if (full) {
+            try testing.expect((prior orelse return error.NoSeedQuestion) <
+                (answer orelse return error.NoSeedAnswer));
+            try testing.expect(answer.? < prompt_index);
+        } else {
+            try testing.expect(prior == null);
+            try testing.expect(answer == null);
+        }
+    }
+}
+
+fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void {
+    const schema = @import("../store/schema.zig");
+    var source = try sqlite.Db.open(":memory:", .read_write_create);
+    defer source.close();
+    var log: MessageLog = .{ .db = source };
+    const messages = [_]@import("../providers/types.zig").Message{
+        .{ .role = .user, .blocks = &.{.{ .text = "prior caller question" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .text = "prior caller answer" }} },
+        .{ .role = .user, .blocks = &.{.{ .text = "caller follow-up" }} },
+        .{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+            .id = "unpaired_consult_call",
+            .name = "codemode",
+            .args_json = "{}",
+        } }} },
+    };
+    for (messages) |message| {
+        for (try transcript.rows_of(arena, message, null, .{}, 1)) |row| {
+            _ = log.log().append_fn.?(&log, 1, row, 0) orelse return error.NotStored;
+        }
+    }
+    try target.exec(schema.in_place.agent_message.sql);
+    try target.begin_immediate();
+    errdefer target.rollback();
+    _ = try oracle_seed.write_context(arena, source, target, 1);
+    try target.commit();
+}
+
 /// A runner's codemode call through the production path: the session catalog gets the
 /// coordination that `open_coordination` opens for the run, and a fake provider asks for one
 /// codemode call. Must not move after `init`.

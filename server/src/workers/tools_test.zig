@@ -20,22 +20,26 @@ const Run = run_module.Run;
 /// The host-process control: a request goes straight to the scheduler.
 const DirectControl = struct {
     scheduler: *Scheduler,
-    /// What a running consultant answers when the caller waits.
-    answer: []const u8 = "",
+    /// How a running consultant ends when the caller waits. Null keeps it running.
+    end: ?@import("actor.zig").TurnEnd = .{ .done = "" },
+    advance_clock: ?*clock_module.FakeClock = null,
+    stop_caller: ?*std.atomic.Value(bool) = null,
 
     fn control(direct: *DirectControl) Coordinator.Control {
         return .{ .context = direct, .request_fn = request, .wait_fn = wait };
     }
 
-    /// A wait of the caller: each running consultant ends its turn with `answer`.
     fn wait(context: *anyopaque, _: i64) void {
         const direct: *DirectControl = @ptrCast(@alignCast(context));
+        if (direct.advance_clock) |clock| clock.advance_ns(2 * std.time.ns_per_hour);
+        if (direct.stop_caller) |stop| stop.store(true, .release);
+        const end = direct.end orelse return;
         for (direct.scheduler.actor.entries.items, 0..) |entry, index| {
             if (entry.run.agent != .consultant or entry.run.state != .running) continue;
             direct.scheduler.send(.{ .turn_ended = .{
                 .run = @intCast(index),
-                .end = .{ .done = direct.answer },
-            } }) catch {};
+                .end = end,
+            } }) catch |err| std.log.debug("test consultant end: {t}", .{err});
         }
     }
 
@@ -226,7 +230,7 @@ test "workers tools: consult starts a read-only consultant and returns its answe
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    rig.direct.answer = "Use the bell.";
+    rig.direct.end = .{ .done = "Use the bell." };
     const empty = try rig.go("return tools.consult({question=\" \"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, empty.text, "the question is empty") != null);
     const got = try rig.go(
@@ -247,9 +251,61 @@ test "workers tools: consult starts a read-only consultant and returns its answe
     // The end notice is read history: the answer already came as the tool result.
     try testing.expectEqual(@as(u32, 0), try db_module.mail_unread(rig.db, "sup:s1"));
     // A consultant that ends without an answer is a failed consult.
-    rig.direct.answer = "";
+    rig.direct.end = .{ .done = " \t\n" };
     const none = try rig.go("return tools.consult({question=\"again?\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, none.text, "ended done: it gave no answer") != null);
+}
+
+test "workers tools: consult timeout cancels the running child; an answer at the deadline wins" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.direct.advance_clock = &rig.fake_clock;
+    rig.direct.end = null;
+    const arena = rig.arena.allocator();
+    const args = "{\"question\":\"which?\"}";
+
+    const timed_out = try rig.coordinator.call(arena, .consult, args);
+    const child = rig.scheduler.actor.get(0);
+    try testing.expect(timed_out.failed);
+    try testing.expectEqualStrings(try arena.print(
+        "consult: the consultant {s} did not end in time",
+        .{child.id},
+    ), timed_out.text);
+    try testing.expectEqual(run_module.State.cancelled, child.state);
+    const rows = try db_module.run_load(rig.db, arena, false);
+    try testing.expectEqual(@as(usize, 1), rows.len);
+    try testing.expectEqual(run_module.State.cancelled, rows[0].state);
+
+    rig.direct.end = .{ .done = "on time" };
+    const answered = try rig.coordinator.call(arena, .consult, args);
+    try testing.expect(!answered.failed);
+    try testing.expect(std.mem.startsWith(u8, answered.text, "on time\n\n[consultant "));
+    try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(1).state);
+}
+
+test "workers tools: stopped consult cancels the child; a failed child returns its error" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const args = "{\"question\":\"which?\"}";
+
+    rig.direct.end = null;
+    rig.direct.stop_caller = &rig.stop;
+    rig.coordinator.stop = &rig.stop;
+    const stopped = try rig.coordinator.call(arena, .consult, args);
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.startsWith(u8, stopped.text, "consult: cancelled, the caller was stopped"));
+    try testing.expectEqual(run_module.State.cancelled, rig.scheduler.actor.get(0).state);
+
+    rig.stop.store(false, .release);
+    rig.direct.stop_caller = null;
+    rig.direct.end = .{ .failed = .{ .cause = .provider, .@"error" = "provider refused" } };
+    const failed = try rig.coordinator.call(arena, .consult, args);
+    try testing.expect(failed.failed);
+    try testing.expect(std.mem.find(u8, failed.text, "ended failed: provider refused\n[consultant ") != null);
+    try testing.expectEqual(run_module.State.failed, rig.scheduler.actor.get(1).state);
 }
 
 test "workers tools: a consultant and an oracle start no workers; an oracle's reply is told to main" {

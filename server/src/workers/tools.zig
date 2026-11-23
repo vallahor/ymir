@@ -239,7 +239,7 @@ const CONSULT_FULL = " Your context above is the caller's own context up to this
 /// What a consultant starts from: the handoff text only, or the caller's context too.
 const ConsultContext = enum { handoff, full };
 /// The longest a consult waits for its consultant, and the reads of its row at most.
-const CONSULT_WAIT_MS: i64 = 2 * 60 * 60 * 1000;
+const CONSULT_WAIT_NS: u64 = 2 * std.time.ns_per_hour;
 const CONSULT_ROUNDS_MAX: u32 = 100_000;
 const CONSULT_SLICE_MS: i64 = 500;
 /// The head of the notice that tells main what its oracle answered.
@@ -442,26 +442,36 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
         "consult: the consultant {s} did not start: {s}",
         .{ id, reply.@"error" },
     );
-    var round: u32 = 0;
-    while (round < CONSULT_ROUNDS_MAX and
-        coordinator.clock.wall_ms() - now < CONSULT_WAIT_MS) : (round += 1)
-    {
+    const started_ns = coordinator.clock.monotonic_ns();
+    for (0..CONSULT_ROUNDS_MAX + 1) |round| {
         if (coordinator.stop) |stop| if (stop.load(.acquire)) {
-            _ = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err|
-                std.log.warn(
-                    "coordination: the cancel of consultant {s} failed: {t}",
-                    .{ id, err },
-                );
+            coordinator.cancel_consultant(arena, id);
             return coordinator.refuse(
                 arena,
                 "consult: cancelled, the caller was stopped (consultant {s})",
                 .{id},
             );
         };
+        // The final wake can carry an answer at the deadline. Read before cancelling.
         if (try consult_end(coordinator.db, arena, id)) |result| return result;
+        if (round == CONSULT_ROUNDS_MAX) break;
+        if (coordinator.clock.monotonic_ns() - started_ns >= CONSULT_WAIT_NS) break;
         wait_fn(coordinator.control.context, CONSULT_SLICE_MS);
     }
+    coordinator.cancel_consultant(arena, id);
     return coordinator.refuse(arena, "consult: the consultant {s} did not end in time", .{id});
+}
+
+/// Both a caller stop and a wait limit end the child through the scheduler.
+fn cancel_consultant(coordinator: *Coordinator, arena: Allocator, id: []const u8) void {
+    const reply = coordinator.control.request(arena, .{ .kind = .cancel, .id = id }) catch |err| {
+        std.log.warn("coordination: the cancel of consultant {s} failed: {t}", .{ id, err });
+        return;
+    };
+    if (!reply.ok) std.log.warn(
+        "coordination: the cancel of consultant {s} was refused: {s}",
+        .{ id, reply.@"error" },
+    );
 }
 
 const StartArgs = struct {
