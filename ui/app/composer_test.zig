@@ -390,6 +390,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer) !void {
                 var color = theme.rgba(.accent);
                 color.a = 40;
                 try testing.expectEqual(color, fill.color);
+                try testing.expectEqual(0, cmd.surface_distance);
                 try testing.expectEqual(5, fill.radius);
                 try writer.print("chip {d},{d} {d}x{d} accent alpha=40 radius=5\n", .{
                     box.x - card.x, box.y - card.y, box.width, box.height,
@@ -400,6 +401,7 @@ fn record_image_chip(screen: *Screen, writer: *std.Io.Writer) !void {
                 var color = theme.rgba(.accent);
                 color.a = 90;
                 try testing.expectEqual(color, edge.color);
+                try testing.expectEqual(0, cmd.surface_distance);
                 edge_count += 1;
             },
             .text => |ink| {
