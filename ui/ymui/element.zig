@@ -95,6 +95,7 @@ pub const LabelOptions = struct {
     mods: metrics.Modifiers = .{},
     wrap: Wrap = .words,
     text_width: command.TextWidth = .label,
+    shine: ?command.Sweep = null,
     icon: command.Icon = .none,
     file_icon: ?command.FileIcon = null,
     /// The target of a link text; empty: not a link. A terminal gets it as OSC 8.
@@ -198,10 +199,15 @@ pub fn box_declaration(ctx: *const Context, options: BoxOptions) clay.ElementDec
 
 /// Opens a box with an id that the caller made.
 pub fn box_open(ctx: *Context, id: Id, options: BoxOptions) Error!void {
+    try box_open_fill(ctx, id, options, null);
+}
+
+fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba) Error!void {
     const tag = try ctx.add_tag(id, options.tag);
     try ctx.open(id, box_declaration(ctx, options), .{
         .semantic = options.semantic,
         .color = options.fill,
+        .fill_override = fill,
         .border_color = options.border_color,
         .border = options.border,
         .radius = options.radius,
@@ -241,6 +247,7 @@ pub fn label(ctx: *Context, src: SourceLocation, text: []const u8, options: Labe
         .text_width = options.text_width,
         .color = options.color,
         .code = options.code,
+        .shine = options.shine,
         .icon = options.icon,
         .file_icon = options.file_icon,
         .link = link,
@@ -318,6 +325,7 @@ pub fn interact(ctx: *Context, src: SourceLocation, id: Id, options: InteractOpt
 /// The colors and the border of an element in `states`.
 pub const Resolved = struct {
     look: style_file.Look,
+    fill_override: ?command.Rgba = null,
     border: metrics.BorderKind,
     radius: metrics.Radius,
 
@@ -336,6 +344,53 @@ pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, s
     };
 }
 
+const HOVER_FADE_MS: u32 = 120;
+const HOVER_FADE_KEY: u16 = 0xffff;
+
+/// Only the hover fill moves. Resolve both endpoints with the other states intact so
+/// selection, press, focus and disabled fills retain their normal precedence.
+pub fn resolve_hover(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    style_id: StyleId,
+    states: States,
+) Error!Resolved {
+    var result = resolve(ctx, style_id, .xs, states);
+    const theme = &ctx.options.theme;
+    const style = theme.style_of(style_id);
+    if (!style.hover_fade or theme.source == .terminal) return result;
+    var endpoint = states;
+    endpoint.hover = false;
+    const normal = style.resolve(endpoint).fill;
+    endpoint.hover = true;
+    const hovered = style.resolve(endpoint).fill;
+    if (normal == hovered) return result;
+    const part = try @import("animation.zig").fade(ctx, src, id, HOVER_FADE_KEY, states.hover, HOVER_FADE_MS);
+    result.look.fill = if (part == 0) normal else hovered;
+    if (part == 0 or part == 1) return result;
+
+    // Keep the hue of the visible endpoint when fading to or from no fill.
+    var from = theme.rgba(normal);
+    var to = theme.rgba(hovered);
+    if (normal == .none) from = .{ .r = to.r, .g = to.g, .b = to.b };
+    if (hovered == .none) to = .{ .r = from.r, .g = from.g, .b = from.b };
+    if (hovered == .none) result.look.fill = normal;
+    result.fill_override = .{
+        .r = blend_channel(from.r, to.r, part),
+        .g = blend_channel(from.g, to.g, part),
+        .b = blend_channel(from.b, to.b, part),
+        .a = blend_channel(from.a, to.a, part),
+    };
+    return result;
+}
+
+fn blend_channel(from: u8, to: u8, part: f32) u8 {
+    const start: f32 = @floatFromInt(from);
+    const end: f32 = @floatFromInt(to);
+    return @intFromFloat(@round(start + (end - start) * part));
+}
+
 /// A box with the look of `resolved`; the rest of `options` as given.
 pub fn styled_open(ctx: *Context, id: Id, resolved: Resolved, options: BoxOptions) Error!void {
     var with_style = options;
@@ -343,7 +398,7 @@ pub fn styled_open(ctx: *Context, id: Id, resolved: Resolved, options: BoxOption
     with_style.border = resolved.border;
     with_style.border_color = if (resolved.look.border == .none) .border else resolved.look.border;
     with_style.radius = resolved.radius;
-    try box_open(ctx, id, with_style);
+    try box_open_fill(ctx, id, with_style, resolved.fill_override);
 }
 
 pub const ButtonOptions = struct {
@@ -362,7 +417,7 @@ pub const ButtonOptions = struct {
 pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: ButtonOptions) Error!bool {
     const id = try ctx.make_id(src, options.key);
     const hit = try interact(ctx, src, id, .{ .disabled = options.disabled, .tab_index = options.tab_index });
-    const resolved = resolve(ctx, options.style, .xs, hit.states(options.on, options.disabled));
+    const resolved = try resolve_hover(ctx, src, id, options.style, hit.states(options.on, options.disabled));
     try styled_open(ctx, id, resolved, .{
         .padding = .xs,
         .tag = options.tag,

@@ -30,6 +30,10 @@ pub const PATH_BYTES_MAX: u32 = 32 << 10;
 pub const BRANCH_BYTES_MAX: u32 = 128;
 /// The copy button shows its check this long after a click.
 pub const COPIED_MS: u64 = 1500;
+const REVEAL_MS: u32 = 1200;
+const FileIndex = enum(u32) { _ };
+const Reveal = struct { file: FileIndex, chip: ymui.Id };
+const RevealTint = struct { file: FileIndex, percent: u8 };
 /// The bytes of a test tag with a row number (`copy_N`).
 const TAG_BYTES_MAX = 24;
 /// The bytes of a compact count with its sign (`+12.3k`).
@@ -172,6 +176,7 @@ pub const DiffView = struct {
     head_len: u8 = 0,
     base_bytes: [BRANCH_BYTES_MAX]u8 = undefined,
     base_len: u8 = 0,
+    reveal: ?Reveal = null,
     /// The toolbar's toggles.
     split: bool = false,
     wrap: bool = true,
@@ -214,6 +219,34 @@ pub const DiffView = struct {
         @memcpy(view.base_bytes[0..base_name.len], base_name);
         view.base_len = @intCast(base_name.len);
         view.copied = null;
+        view.reveal = null;
+    }
+
+    /// A timeline path chip opens its matching section even if it was already visible.
+    pub fn reveal_file(view: *DiffView, ctx: *Context, chip: ymui.Id, path_bytes: []const u8) Error!void {
+        for (0..view.count) |i| {
+            const index: u32 = @intCast(i);
+            if (!std.mem.eql(u8, view.path(index), path_bytes)) continue;
+            try ymui.animation.animate(ctx, @src(), chip, 0, .{
+                .from = 32,
+                .to = 0,
+                .duration_ms = REVEAL_MS,
+                .easing = .linear,
+                .pacing = .decorative,
+            });
+            view.files[index].open = true;
+            view.reveal = .{ .file = @fromBackingInt(index), .chip = chip };
+            ctx.refresh(@src());
+            return;
+        }
+    }
+
+    fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
+        const reveal = view.reveal orelse return null;
+        const value = try ymui.animation.animation_value(ctx, @src(), reveal.chip, 0) orelse 0;
+        if (value > 0) return .{ .file = reveal.file, .percent = @intFromFloat(@round(value)) };
+        view.reveal = null;
+        return null;
     }
 
     pub fn path(view: *const DiffView, index: u32) []const u8 {
@@ -704,9 +737,11 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
     });
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
+    const tint = try view.reveal_tint(ctx);
     for (0..view.count) |index_usize| {
         const index: u32 = @intCast(index_usize);
-        if (try file_row(view, ctx, sizes, index)) changed = true;
+        const percent = if (tint) |t| if (@backingInt(t.file) == index) t.percent else 0 else 0;
+        if (try file_row(view, ctx, sizes, index, percent)) changed = true;
     }
     ymui.column_end(ctx);
     return changed;
@@ -714,11 +749,21 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes) Error!bool {
 
 /// A file's row: the arrow, the file icon, the path, the copy and open buttons, the totals. A
 /// click on the row opens or closes its section; true when a click changed the row.
-fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32) Error!bool {
+fn file_row(view: *DiffView, ctx: *Context, sizes: Sizes, index: u32, percent: u8) Error!bool {
     const file = &view.files[index];
     const id = try ctx.make_id(@src(), .{ .number = index });
     var tag_buffer: [TAG_BYTES_MAX]u8 = undefined;
-    try ymui.element.box_open(ctx, id, .{
+    const theme = &ctx.options.theme;
+    try ymui.element.styled_open(ctx, id, .{
+        .look = .{ .fill = .raised },
+        .fill_override = if (percent == 0) null else ymui.themes.mix(
+            theme.rgba(.raised),
+            theme.rgba(.accent),
+            percent,
+        ),
+        .radius = .none,
+        .border = .none,
+    }, .{
         .tag = std.mem.print(&tag_buffer, "file_{d}", .{index}) catch unreachable,
         .width = .{ .percent = 1 },
         .height = .{ .fixed = sizes.row },
@@ -984,6 +1029,39 @@ fn space(ctx: *Context, src: SourceLocation, width: f32) Error!void {
     if (width <= 0) return;
     _ = try ymui.box_begin(ctx, src, .{ .width = .{ .fixed = width } });
     ymui.box_end(ctx);
+}
+
+test "diff view: only the revealed file pulses until its deadline" {
+    const gpa = std.testing.allocator;
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: DiffView = .{};
+    try view.load(&.{ .{ .path = "a" }, .{ .path = "b" } }, "main", "");
+    const chip = ymui.id.make(.none, @src(), .none);
+    view.files[1].open = false;
+    try view.reveal_file(ctx, chip, "missing");
+    try std.testing.expectEqual(null, try view.reveal_tint(ctx));
+    ctx.now_ms = 100;
+    try view.reveal_file(ctx, chip, "b");
+    try std.testing.expect(view.files[1].open);
+    const first = (try view.reveal_tint(ctx)).?;
+    try std.testing.expectEqual(1, @backingInt(first.file));
+    try std.testing.expectEqual(32, first.percent);
+    ctx.now_ms += REVEAL_MS / 2;
+    const halfway = (try view.reveal_tint(ctx)).?;
+    try std.testing.expect(halfway.percent < first.percent);
+    try std.testing.expect(halfway.percent > 0);
+    ctx.reduce_motion = true;
+    ctx.wake_at_ms = null;
+    try std.testing.expectEqual(null, try view.reveal_tint(ctx));
+    try std.testing.expectEqual(null, ctx.wake_at_ms);
+    ctx.reduce_motion = false;
+    try std.testing.expectEqual(null, try view.reveal_tint(ctx));
+    try view.reveal_file(ctx, chip, "a");
+    ctx.now_ms += REVEAL_MS;
+    ctx.wake_at_ms = null;
+    try std.testing.expectEqual(null, try view.reveal_tint(ctx));
+    try std.testing.expectEqual(null, ctx.wake_at_ms);
 }
 
 test "diff view: compact counts" {

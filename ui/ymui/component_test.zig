@@ -310,6 +310,82 @@ test "ymui component: the segmented control moves with the arrows while focused"
     try std.testing.expectEqual(1, selected);
 }
 
+const HoverControl = enum {
+    button,
+    icon_button,
+    list_row,
+
+    pub fn run(control: HoverControl, ctx: *Context) Error!void {
+        switch (control) {
+            .list_row => _ = try component.list_item(ctx, @src(), "row", .{ .tag = "control" }),
+            .icon_button => _ = try component.icon_button(ctx, @src(), .close, .{ .tag = "control" }),
+            .button => _ = try element.button(ctx, @src(), "button", .{ .tag = "control" }),
+        }
+    }
+};
+
+const Rgba = @import("command.zig").Rgba;
+
+fn control_fill(probe: *Probe) !Rgba {
+    const id = try probe.id_of("control");
+    for (probe.ctx.commands.items) |cmd| {
+        if (cmd.kind != .rectangle or cmd.data == .none) continue;
+        if (probe.ctx.data.items[@backingInt(cmd.data)].id == id) return cmd.kind.rectangle.color;
+    }
+    return .{};
+}
+
+const HoverMode = enum { default, animated, reduced };
+
+fn expect_hover(control: HoverControl, mode: HoverMode) !void {
+    var options: context.Options = .{ .reduce_motion = mode == .reduced };
+    const style = options.theme.styles.getPtr(switch (control) {
+        .button => .filled,
+        .icon_button => .icon,
+        .list_row => .list,
+    });
+    try std.testing.expect(!style.hover_fade);
+    if (mode != .default) style.hover_fade = true;
+    const normal = options.theme.rgba(style.resolve(.{}).fill);
+    const hovered = options.theme.rgba(style.resolve(.{ .hover = true }).fill);
+    var probe: Probe = try .init(pixels, options);
+    defer probe.deinit();
+    const outside = @import("metrics.zig").Point{ .x = -1, .y = -1 };
+    try probe.t.push(.{ .motion = .{ .position = outside } });
+    _ = try probe.settle(control);
+    try std.testing.expectEqual(normal, try control_fill(&probe));
+    for ([_]bool{ true, false }) |enter| {
+        if (enter) {
+            try probe.t.move_to(probe.ctx, "control");
+        } else {
+            try probe.t.push(.{ .motion = .{ .position = outside } });
+        }
+        const frame = try renderer.run_frame(probe.ctx, &probe.t, control);
+        try std.testing.expectEqual(mode == .animated, frame.refresh != null);
+        if (mode == .animated) {
+            try std.testing.expectEqual(if (enter) normal else hovered, try control_fill(&probe));
+            try probe.frame(control);
+            const between = try control_fill(&probe);
+            try std.testing.expect(!std.meta.eql(normal, between));
+            try std.testing.expect(!std.meta.eql(hovered, between));
+            _ = try probe.settle(control);
+        }
+        try std.testing.expectEqual(if (enter) hovered else normal, try control_fill(&probe));
+        try std.testing.expectEqual(1, try probe.settle(control));
+    }
+}
+
+test "ymui component: button hover fill enters, leaves and settles" {
+    for (std.enums.values(HoverMode)) |mode| try expect_hover(.button, mode);
+}
+
+test "ymui component: list and icon hover fills enter, leave and settle" {
+    for (std.enums.values(HoverMode)) |mode| {
+        try expect_hover(.list_row, mode);
+        try expect_hover(.icon_button, mode);
+    }
+}
+
 const Fader = struct {
     on: bool,
     value: *f32,

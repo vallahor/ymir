@@ -47,8 +47,9 @@ timeline of the open session. When no host runs, `ymir` starts the `ymir-server`
 | `--size WxH` | requests the initial window size in logical pixels (default 1200x800); the OS can constrain it |
 | `--font-scale PERCENT` | scales the text, from 50 to 300 |
 | `--reduce-motion` | ends every animation at once |
+| `--hover-fades` | fade button and list hover fills over 120 ms; off by default |
 
-`--font-scale` and `--reduce-motion` are the display flags: they go with the app screen, `--gallery` and
+`--font-scale`, `--reduce-motion` and `--hover-fades` are the display flags: they go with the app screen, `--gallery` and
 `--fixture`, in a window or in a capture.
 
 ## Checks with no display

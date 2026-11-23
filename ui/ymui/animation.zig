@@ -12,9 +12,41 @@ const Error = context.Error;
 const Id = id_file.Id;
 const SourceLocation = std.lang.SourceLocation;
 
+const DECOR_STEP_MS: u32 = 33;
+const BACKGROUND_STEP_MS: u32 = 3 * DECOR_STEP_MS;
+
+/// Sample one clock for all visible decorations. Extra input frames within a step neither
+/// advance its phase nor postpone its deadline. Call only while the decoration is visible.
+/// Null requests its static appearance and arms no deadline.
+pub fn anim_step(ctx: *Context, src: SourceLocation) ?u64 {
+    return step_at(ctx, src, DECOR_STEP_MS);
+}
+
+/// Coarse decorations (for example a glyph with a 100 ms hold) need no intervening frames.
+pub fn step_at(ctx: *Context, src: SourceLocation, hold_ms: u32) ?u64 {
+    std.debug.assert(hold_ms > 0);
+    if (ctx.reduce_motion) return null;
+    const quantum: u64 = @max(hold_ms, if (ctx.window_focused) DECOR_STEP_MS else BACKGROUND_STEP_MS);
+    const sample = ctx.now_ms - ctx.now_ms % quantum;
+    const due = sample +| quantum;
+    if (due > ctx.now_ms) ctx.wake_at(due, src);
+    return sample;
+}
+
+/// The clockwise angle in radians. Only visible spinners ask for a new sample.
+pub fn spin_angle(ctx: *Context, src: SourceLocation, period_ms: u32) f32 {
+    std.debug.assert(period_ms > 0);
+    const sample = anim_step(ctx, src) orelse return 0;
+    const phase: f32 = @floatFromInt(sample % period_ms);
+    return phase / @as(f32, @floatFromInt(period_ms)) * (2 * std.math.pi);
+}
+
 pub const Easing = enum(u8) { linear, out_cubic, in_out_cubic };
 
+pub const Pacing = enum(u8) { display, decorative };
+
 pub const Animation = struct {
+    pacing: Pacing = .display,
     start_ms: u64,
     end_ms: u64,
     from: f32,
@@ -45,6 +77,7 @@ pub fn ease(easing: Easing, t: f32) f32 {
 }
 
 pub const Spec = struct {
+    pacing: Pacing = .display,
     from: f32,
     to: f32,
     duration_ms: u32,
@@ -75,23 +108,37 @@ pub fn animate(ctx: *Context, src: SourceLocation, id: Id, key: u16, spec: Spec)
     const duration: u64 = if (ctx.reduce_motion) 0 else spec.duration_ms;
     const value: Animation = .{
         .start_ms = ctx.now_ms,
-        .end_ms = ctx.now_ms + duration,
+        .end_ms = ctx.now_ms +| duration,
+        .pacing = spec.pacing,
         .from = spec.from,
         .to = spec.to,
         .easing = spec.easing,
     };
     const slot = try ctx.state(Animation, id, slot_of(animation_slot, key), value);
     slot.* = value;
-    if (!value.done(ctx.now_ms)) ctx.refresh(src);
+    _ = sample_value(ctx, src, slot);
 }
 
 /// The value of the animation `key` of `id` now, or null when none started. While it runs it
 /// asks for the next frame.
 pub fn animation_value(ctx: *Context, src: SourceLocation, id: Id, key: u16) Error!?f32 {
     const slot = try ctx.store.find(Animation, .{ .id = id, .slot = slot_of(animation_slot, key) }) orelse return null;
+    return sample_value(ctx, src, slot);
+}
+
+fn sample_value(ctx: *Context, src: SourceLocation, slot: *Animation) f32 {
     if (ctx.reduce_motion) slot.end_ms = @min(slot.end_ms, ctx.now_ms);
-    if (!slot.done(ctx.now_ms)) ctx.refresh(src);
-    return slot.value(ctx.now_ms);
+    if (slot.done(ctx.now_ms)) return slot.to;
+    switch (slot.pacing) {
+        .display => {
+            ctx.refresh(src);
+            return slot.value(ctx.now_ms);
+        },
+        .decorative => {
+            ctx.wake_at(slot.end_ms, src);
+            return slot.value(anim_step(ctx, src).?);
+        },
+    }
 }
 
 /// A value from 0 to 1 that moves to 1 while `on` and to 0 while not (hover and selection
