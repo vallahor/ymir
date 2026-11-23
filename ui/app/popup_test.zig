@@ -316,12 +316,15 @@ test "app slash menu: the rows above the prompt, Manage skills opens the navigat
 
 /// Manage skills opens the settings navigation without changing the draft. The sidebar gear
 /// opens the settings window instead. The skills button shows only when skills are not
-/// palette rows.
+/// palette rows; the window has it in the More bar.
 fn open_settings(screen: *Screen) !void {
     screen.app.palette.skill_rows = false;
     defer screen.app.palette.skill_rows = true;
     try screen.settle();
-    try screen.t.click_tag(screen.ctx, "status_skills");
+    if (screen.t.frame_metrics.unit == .pixel) {
+        try open_more(screen);
+        try screen.t.click_tag(screen.ctx, "status_more_skills");
+    } else try screen.t.click_tag(screen.ctx, "status_skills");
     try screen.settle();
     try testing.expect(screen.app.skills.shown);
     try screen.t.press_key(.end, .{});
@@ -479,7 +482,7 @@ test "app palette: with no model listed the models level says to type provider/i
     defer screen.deinit();
     const app = &screen.app;
     try app.palette.fill(gpa, .{}, .{}, &.{});
-    try open_settings(&screen);
+    try open_navigation(&screen);
     try screen.t.write_text("model");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -503,7 +506,7 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
         .{ .key = "auto_download", .type = .boolean, .scopes = &.{ .global, .project } },
     };
     try app.palette.fill(gpa, .{}, .{}, &settings);
-    try open_settings(&screen);
+    try open_navigation(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -516,12 +519,21 @@ test "app palette: Enter on a boolean asks for one write at its scope; the palet
     try testing.expectEqual(wire.WriteScope.project, write.scope);
     // The written value shows beside the key; Enter on it again turns it off.
     app.take_setting(.{ .key = "auto_download", .value = .{ .bool = true } });
-    try open_settings(&screen);
+    try open_navigation(&screen);
     try screen.t.write_text("auto");
     try screen.t.press_key(.enter, .{});
     try screen.settle();
     const off: palette_file.Chosen = .{ .toggle = .{ .entry = 0, .on = false } };
     try testing.expectEqual(Intent{ .write_setting = off }, app.take_intent());
+}
+
+/// The settings navigation of a palette without skills: no opener shows, so the test opens the
+/// navigation itself. The tests that use it are about the palette, not about its opener.
+fn open_navigation(screen: *Screen) !void {
+    screen.app.palette.open_settings();
+    try screen.settle();
+    try testing.expect(screen.app.palette.shown);
+    try testing.expectEqual(.settings, screen.app.palette.level);
 }
 
 /// The theme setting opens the picker with the cursor on the theme in force.
@@ -863,6 +875,70 @@ test "status More: the ellipsis opens Skills for the session and the skill edits
     try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
 
+/// Opens the Skills list from the More bar: the bar, its Skills tab and the list.
+fn open_more_skills(screen: *Screen) ![3]ymui.metrics.Rect {
+    try open_more(screen);
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    const ctx = screen.ctx;
+    const tab = ctx.box_of(ctx.find_tag("status_more_skills").?).?;
+    const bar = ctx.box_of(screen.app.status.more.card).?;
+    const list = ctx.box_of(screen.app.status.more.list).?;
+    return .{ bar, tab, list };
+}
+
+test "status More: Skills sits above its tab; a press outside, Escape or the tab close it" {
+    var screen: Screen = .{};
+    try more_screen(&screen, pixels, &MORE_COMMANDS);
+    defer screen.deinit();
+    const bar, const tab, const list = try open_more_skills(&screen);
+    // The bar stays in sight under the list: a gap, no overlap. The list ends at the tab's
+    // right end unless the status row's left end stops it, as the reference does; either way
+    // it spans the tab.
+    try testing.expect(list.y + list.height + 4 <= bar.y + 0.01);
+    try testing.expect(list.x <= tab.x);
+    try testing.expect(list.x + list.width >= tab.x + tab.width - 0.01);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+
+    // A press elsewhere closes the list and the bar.
+    for ([_][]const u8{ "timeline", "prompt_card", "session_0" }, 0..) |tag, i| {
+        if (i > 0) _ = try open_more_skills(&screen);
+        try screen.t.click_tag(screen.ctx, tag);
+        try screen.settle();
+        try testing.expect(!screen.app.skills.shown);
+        try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    }
+
+    // Escape closes the list and the bar.
+    _ = try open_more_skills(&screen);
+    try screen.t.press_key(.escape, .{});
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") == null);
+    try testing.expectEqual(Intent.none, screen.app.take_intent());
+
+    // A second click on the tab closes the list; the bar stays.
+    _ = try open_more_skills(&screen);
+    try screen.t.click_tag(screen.ctx, "status_more_skills");
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+    try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
+    try testing.expect(screen.ctx.find_tag("skills_body") == null);
+}
+
+test "app skills menu: in cells a press outside the menu closes it" {
+    var screen: Screen = .{};
+    try more_screen(&screen, cells, &MORE_COMMANDS);
+    defer screen.deinit();
+    try screen.t.click_tag(screen.ctx, "status_skills");
+    try screen.settle();
+    try testing.expect(screen.app.skills.shown);
+    try screen.t.click_tag(screen.ctx, "timeline");
+    try screen.settle();
+    try testing.expect(!screen.app.skills.shown);
+}
+
 test "status More: Escape closes only More during a turn" {
     var screen: Screen = .{};
     try more_screen(&screen, pixels, &MORE_COMMANDS);
@@ -950,7 +1026,8 @@ test "status More: empty Skills gives a reason and accepts neither click nor Ent
     try screen.settle();
     screen.t.clock_ms += 600;
     try screen.settle();
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
+    const none_tip = "No skills found for this project";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), none_tip) != null);
     try screen.t.click_tag(screen.ctx, "status_more_skills");
     try screen.settle();
     try testing.expect(screen.ctx.find_tag("status_more_menu") != null);
@@ -979,10 +1056,9 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const opener = screen.ctx.box_of(screen.ctx.find_tag("status_more").?).?;
     const menu = screen.ctx.box_of(screen.ctx.find_tag("status_more_menu").?).?;
     try testing.expect(!opener.contains(wide));
-    const skill = screen.ctx.box_of(screen.ctx.find_tag("status_skills").?).?;
+    // The window's skills are in the More bar only, not on the row.
+    try testing.expect(screen.ctx.find_tag("status_skills") == null);
     const baseline = screen.ctx.box_of(screen.app.status.row_id).?;
-    try testing.expectEqual(baseline.y, skill.y);
-    try testing.expectEqual(baseline.height, skill.height);
     const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
     for (frame.commands) |cmd| {
         if (cmd.kind == .rectangle and baseline.contains(cmd.box.center()) and
@@ -998,7 +1074,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     const x = std.math.clamp(opener.center().x - menu.width / 2, row.x, x_max);
     try testing.expectApproxEqAbs(x, menu.x, 0.01);
     try testing.expectEqual(opener.y - 4, menu.y + menu.height);
-    const tags = [_][]const u8{ "timeline", "status", "status_more", "status_skills", "prompt" };
+    const tags = [_][]const u8{ "timeline", "status", "status_more", "prompt" };
     var centers: [tags.len]ymui.metrics.Point = undefined;
     for (tags, &centers) |tag, *center| center.* = try Testing.center_of(screen.ctx, tag);
     for ([_][]const u8{ "10/100", "↑30", "↓20", "$1.00", "Skills (1)", "wk", "42%" }) |field| {
@@ -1147,6 +1223,7 @@ fn more_pixels(scale: f32) !void {
     screen.app.status.input = 123456;
     screen.app.status.output = 123456;
     screen.app.status.cost = 1234567.89;
+    screen.app.status.weekly_percent = 42;
     try screen.settle();
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();
@@ -1261,7 +1338,8 @@ test "status More: the fresh composer has a centered handle and no session skill
     try screen.settle();
     screen.t.clock_ms += 600;
     try screen.settle();
-    try testing.expect(std.mem.find(u8, screen.t.recorded(), "No skills available") != null);
+    const none_tip = "No skills found for this project";
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), none_tip) != null);
     try testing.expectEqual(Intent.none, screen.app.take_intent());
 }
 

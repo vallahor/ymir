@@ -586,7 +586,8 @@ pub const Composer = struct {
         const editor = std.math.clamp(wanted, minimum, cap);
         const footer_height = footer.height(metrics);
         return .{
-            .height = editor + footer_height + composer.notice_lines() * metrics.line,
+            // The window draws the notice above the status row, not in the composer.
+            .height = editor + footer_height + composer.shell_lines() * metrics.line,
             .visible_lines = @intFromFloat(@max(1, @floor((editor - top - 2 * inner) / pitch))),
         };
     }
@@ -604,18 +605,26 @@ pub const Composer = struct {
     }
 
     fn notice_lines(composer: *const Composer) f32 {
-        return @floatFromInt(@as(u8, @intFromBool(composer.notice_len > 0)) +
-            @intFromBool(composer.shell() != null));
+        return @as(f32, @floatFromInt(@intFromBool(composer.notice_len > 0))) +
+            composer.shell_lines();
     }
 
-    fn draw_notice(composer: *Composer, ctx: *Context, width: f32) ymui.context.Error!void {
+    fn shell_lines(composer: *const Composer) f32 {
+        return @floatFromInt(@intFromBool(composer.shell() != null));
+    }
+
+    /// The notice and its close at the right, one line high. The terminal draws it on top of
+    /// the composer; the window draws it above the status row, so it never covers the row.
+    pub fn draw_notice(composer: *Composer, ctx: *Context, width: f32) ymui.context.Error!void {
         const pixels = ctx.metrics.unit == .pixel;
         _ = try ymui.row_begin(ctx, @src(), .{
             .width = .grow,
             .height = .{ .fixed = ctx.metrics.line },
             .gap = if (pixels) .toolbar_pad else .none,
             .align_y = .center,
-            .clip_x = true,
+            // A clipping row does not shrink its children: in pixels the text slot clips, so
+            // the close stays at the right end.
+            .clip_x = !pixels,
         });
         defer ymui.row_end(ctx);
         const text_slot = if (pixels) try ymui.row_begin(ctx, @src(), .{
@@ -668,7 +677,8 @@ pub const Composer = struct {
         return composer.exclude_id != .none and ctx.focus == composer.exclude_id;
     }
 
-    /// The notice line and the box. Up and Down that the box leaves step the history.
+    /// The box, under the notice line in cells. Up and Down that the box leaves step the
+    /// history.
     pub fn draw(
         composer: *Composer,
         gpa: Allocator,
@@ -685,7 +695,7 @@ pub const Composer = struct {
             .height = .{ .fixed = options.height },
             .align_y = .end,
         });
-        if (composer.notice_len > 0) try composer.draw_notice(ctx, options.width);
+        if (!pixels and composer.notice_len > 0) try composer.draw_notice(ctx, options.width);
         composer.exclude_id = .none;
         if (composer.shell()) |kind| {
             // The tag says what Enter does before the line goes.
