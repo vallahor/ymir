@@ -7,6 +7,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
 const layer = @import("layer.zig");
+const toast_card = @import("toast_card.zig");
 const measured_list = @import("measured_list.zig");
 const view = @import("view.zig");
 const scroll = @import("scroll.zig");
@@ -337,17 +338,33 @@ pub const Gallery = struct {
 
     fn layers(gallery: *Gallery, ctx: *Context) Error!void {
         if (gallery.toast) {
+            const pixel = ctx.metrics.unit == .pixel;
             _ = try layer.layer_begin(ctx, @src(), .{
                 .layer = .toast,
                 .occlusion = .except_scroll,
                 .placement = .bottom_right,
-                .card = .{ .tag = "toast", .direction = .row, .gap = .sm, .padding = .xs, .fill = .raised, .border = .thin, .radius = .round, .align_y = .center },
+                .card = if (pixel) .{ .padding = .xl } else .{
+                    .tag = "toast",
+                    .gap = .sm,
+                    .padding = .xs,
+                    .fill = .raised,
+                    .border = .thin,
+                    .radius = .round,
+                    .align_y = .center,
+                },
             });
-            _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
-            if (try component.icon_button(ctx, @src(), .close, .{ .tag = "toast_close" })) {
+            if (pixel) {
+                _ = try element.box_begin(ctx, @src(), toast_card.pixels(ctx, .none, .focus));
+                try toast_card.message(ctx, @src(), "Saved");
+            } else {
+                _ = try element.label(ctx, @src(), "Saved", .{ .wrap = .none });
+            }
+            if (try toast_card.button(ctx, @src(), .close, "toast_close")) {
                 gallery.toast = false;
                 gallery.act(.toast_close);
+                ctx.refresh(@src());
             }
+            if (pixel) element.box_end(ctx);
             layer.layer_end(ctx);
         }
         if (gallery.modal_open) {

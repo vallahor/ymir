@@ -23,10 +23,6 @@ pub const HOLD_MS: u64 = 1500;
 pub const FOREVER_MS: u64 = 1 << 62;
 /// A longer text shows its start.
 pub const TEXT_BYTES_MAX: u32 = 512;
-/// A toast's width and height at the ui scale 1, and the space at the frame's edge.
-const TOAST_WIDTH: f32 = 380;
-const TOAST_HEIGHT: f32 = 36;
-const PIXEL_LINE: f32 = 20;
 
 /// The free space under which the disk toast comes, and over which it can come again.
 pub const DISK_LOW: u64 = 20 << 30;
@@ -175,10 +171,7 @@ fn print_tenths(buffer: *[SIZE_BYTES_MAX]u8, bytes: u64, unit: u64, name: []cons
 pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     const now = ctx.now_ms;
     if (toasts.count == 0) return .none;
-    const scale: f32 = switch (ctx.metrics.unit) {
-        .cell => 0,
-        .pixel => ctx.metrics.line / PIXEL_LINE,
-    };
+    const pixel = ctx.metrics.unit == .pixel;
     // The stack's padding is its space from the frame's edges.
     const stack_id = try ymui.layer_begin(ctx, @src(), .{
         .layer = .toast,
@@ -187,7 +180,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
         .card = .{
             .tag = "toasts",
             .direction = .column,
-            .padding = if (scale > 0) .xl else .sm,
+            .padding = if (pixel) .xl else .sm,
             .gap = .md,
         },
     });
@@ -209,49 +202,36 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
     for (toasts.list[0..toasts.count], 0..) |*toast, index_usize| {
         const at: u32 = @intCast(index_usize);
         if (toast.until_ms < FOREVER_MS) ctx.wake_at(toast.until_ms, @src());
-        const width: ymui.element.Sizing = if (scale > 0)
-            .{ .fixed = TOAST_WIDTH * scale }
+        const border: ymui.command.ColorToken = switch (toast.kind) {
+            .failure => .danger,
+            .info => if (pixel) .focus else .border,
+            .disk => .focus,
+        };
+        const key: ymui.id.Key = .{ .number = at };
+        const card: ymui.element.BoxOptions = if (pixel)
+            ymui.toast_card.pixels(ctx, key, border)
         else
-            .{ .fixed = 40 };
-        const height: ymui.element.Sizing = if (scale > 0)
-            .{ .fixed = TOAST_HEIGHT * scale }
-        else
-            .fit;
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = at },
-            .tag = "toast",
-            .width = width,
-            .height = height,
-            .padding = if (scale > 0) .lg else .sm,
-            .gap = .lg,
-            .fill = .surface,
-            .border = .thin,
-            .border_color = switch (toast.kind) {
-                .failure => .danger,
-                .info => .border,
-                .disk => .focus,
-            },
-            .radius = .round,
-            .align_y = .center,
-        });
-        _ = try ymui.box_begin(ctx, @src(), .{
-            .key = .{ .number = at },
-            .width = .grow,
-            .clip_x = true,
-        });
-        _ = try ymui.label(ctx, @src(), toast.text(), .{ .key = .{ .number = at }, .wrap = .none });
-        ymui.box_end(ctx);
+            .{
+                .key = key,
+                .tag = "toast",
+                .width = .{ .fixed = 40 },
+                .padding = .sm,
+                .gap = .lg,
+                .fill = .surface,
+                .border = .thin,
+                .border_color = border,
+                .radius = .round,
+                .align_y = .center,
+            };
+        _ = try ymui.box_begin(ctx, @src(), card);
+        try ymui.toast_card.message(ctx, @src(), toast.text());
         const button_text: ?[]const u8 = switch (toast.kind) {
             .failure => if (toast.copied) "Copied" else "Copy",
             .disk => "See what takes it",
             .info => null,
         };
         if (button_text) |label| {
-            if (try ymui.button(ctx, @src(), label, .{
-                .key = .{ .number = at },
-                .tag = "toast_button",
-                .style = .subtle,
-            })) {
+            if (try ymui.toast_card.button(ctx, @src(), .{ .action = label }, "toast_button")) {
                 switch (toast.kind) {
                     .failure => {
                         try ctx.copy(toast.text());
@@ -262,10 +242,7 @@ pub fn draw(toasts: *Toasts, ctx: *Context) Error!Action {
                 }
             }
         }
-        if (try ymui.icon_button(ctx, @src(), .close, .{
-            .key = .{ .number = at },
-            .tag = "toast_x",
-        })) {
+        if (try ymui.toast_card.button(ctx, @src(), .close, "toast_x")) {
             removed = at;
         }
         ymui.box_end(ctx);

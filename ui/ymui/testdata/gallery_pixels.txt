@@ -40,7 +40,9 @@ text 6,209 48x16 role=ui color=text "Item 2"
 text 6,229 48x16 role=ui color=text "Item 3"
 text 6,249 48x16 role=ui color=text "Item 4"
 scissor_end 0,0 0x0
-rectangle 652,536 68x24 z=5 color=raised radius=round tag=toast
-text 654,540 40x16 z=5 role=ui color=text "Saved"
-text 700,540 16x16 z=5 role=ui color=muted "×" icon=close
-border 652,536 68x24 color=border kind=thin radius=round width=1,1,1,1 tag=toast
+rectangle 324,508 380x36 z=5 color=surface radius=card tag=toast
+scissor_start 336,518 324x16 z=5
+text 336,518 40x16 z=5 role=ui color=text "Saved"
+scissor_end 0,0 0x0
+text 674,518 16x16 z=5 role=ui color=faint "×" icon=close
+border 324,508 380x36 color=focus kind=thin radius=card width=1,1,1,1 tag=toast
