@@ -472,11 +472,11 @@ test "tui renderer: the selected range of a focused input has its own fill" {
     try run.r.event_list.append(gpa, shift_left);
     try run.r.event_list.append(gpa, shift_left);
     try run.frame(screen);
-    try expect_row(&run.r.front, 1, "┃hello     ┃");
+    try expect_row(&run.r.front, 1, "│hello     │");
     const theme = ymui.command.Theme.default;
     const selected = rgb(theme.rgba(.text_selection));
-    const surface = rgb(theme.rgba(.surface));
-    for (1..4) |x| try expectEqual(surface, run.r.front.cell(@intCast(x), 1).style.bg);
+    const field = rgb(theme.rgba(.input));
+    for (1..4) |x| try expectEqual(field, run.r.front.cell(@intCast(x), 1).style.bg);
     for (4..6) |x| try expectEqual(selected, run.r.front.cell(@intCast(x), 1).style.bg);
     try expectEqual(rgb(theme.rgba(.text)), run.r.front.cell(4, 1).style.fg);
     // The fill differs from the fills of a chosen, focused or hovered row around the input.
