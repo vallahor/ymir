@@ -30,7 +30,7 @@ pub const TimerId = timers_module.TimerId;
 pub const IS_WINDOWS = builtin.os.tag == .windows;
 
 const Backend = switch (builtin.os.tag) {
-    .linux => @import("epoll.zig").Backend,
+    .linux => @import("epoll.zig"),
     .windows => @import("iocp.zig").Backend,
     else => @import("kqueue.zig"),
 };
