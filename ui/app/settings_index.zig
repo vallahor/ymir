@@ -65,27 +65,26 @@ pub const Page = enum(u8) {
         };
     }
 
-    /// The nearest icon of the set that ymui has now; the reference icon is in the comment.
     pub fn icon(page: Page) ymui.command.Icon {
         return switch (page) {
-            .general => .oct_gear, // settings
-            .appearance => .eye, // layout_grid
+            .general => .settings,
+            .appearance => .layout_grid,
             .chat => .message_square,
-            .keyboard => .terminal, // keyboard
-            .providers => .arrow_right, // zap
-            .models => .pyramid, // cpu
-            .security => .eye_off, // shield
-            .workers => .square, // box
-            .code_checks => .check, // circle_check
-            .skills => .circle_dot, // sparkles
-            .plugins => .folder_plus, // package
+            .keyboard => .keyboard,
+            .providers => .zap,
+            .models => .cpu,
+            .security => .shield,
+            .workers => .box,
+            .code_checks => .circle_check,
+            .skills => .sparkles,
+            .plugins => .package,
             .voice => .mic,
-            .context => .stacked, // layers
-            .projects => .folder, // folders
-            .status_bar => .split, // rows_3
-            .github => .tree, // git_pull_request
-            .storage => .file, // archive
-            .advanced => .more, // wrench
+            .context => .layers,
+            .projects => .folders,
+            .status_bar => .stacked, // rows_3
+            .github => .git_pull_request,
+            .storage => .archive,
+            .advanced => .wrench,
         };
     }
 
@@ -108,8 +107,8 @@ pub const Page = enum(u8) {
     }
 };
 
-/// The icon of About in the navigation (reference: info).
-pub const ABOUT_ICON: ymui.command.Icon = .file;
+/// The icon of About in the navigation.
+pub const ABOUT_ICON: ymui.command.Icon = .info;
 
 /// The sections in page order: a page shows its sections in this order.
 const Section = enum(u8) {

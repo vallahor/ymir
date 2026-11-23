@@ -15,7 +15,7 @@ const Source = std.lang.SourceLocation;
 const assert = std.debug.assert;
 
 /// The glyph of a row's reset. The reference draws rotate_ccw; ymui gets that icon later.
-pub const RESET_ICON: ymui.command.Icon = .refresh;
+pub const RESET_ICON: ymui.command.Icon = .rotate_ccw;
 pub const RESET_TIP = "Reset to default";
 pub const PAGE_WIDTH_MAX: f32 = 720;
 /// The width of a select field.
@@ -46,8 +46,6 @@ const Exact = struct {
     top: ?u16 = null,
     bottom: ?u16 = null,
     gap: ?u16 = null,
-    height_min: ?f32 = null,
-    width_max: ?f32 = null,
     offset_y: f32 = 0,
 };
 
@@ -59,8 +57,6 @@ fn open_exact(ctx: *Context, id: Id, options: BoxOptions, exact: Exact) Error!vo
     if (exact.top) |top| declaration.layout.padding.top = top;
     if (exact.bottom) |bottom| declaration.layout.padding.bottom = bottom;
     if (exact.gap) |gap| declaration.layout.child_gap = gap;
-    if (exact.height_min) |least| declaration.layout.sizing.height.size.min_max.min = least;
-    if (exact.width_max) |most| declaration.layout.sizing.width.size.min_max.max = most;
     declaration.clip.child_offset.y = exact.offset_y;
     try ctx.open(id, declaration, .{
         .semantic = options.semantic,
@@ -134,10 +130,13 @@ pub fn page_column_begin(ctx: *Context, src: Source, options: PageOptions) Error
     const made = try ctx.make_id(content_src(), .none);
     assert(made == content);
     const widest = px(ctx, options.max_width, options.max_width);
-    try open_exact(ctx, made, .{ .direction = .column, .width = .grow }, .{
+    try open_exact(ctx, made, .{
+        .direction = .column,
+        .width = .grow,
+        .width_max = @max(0, widest - 2 * @as(f32, @floatFromInt(margin))),
+    }, .{
         .top = px_u16(ctx, 20, 0),
         .bottom = px_u16(ctx, 32, 1),
-        .width_max = @max(0, widest - 2 * @as(f32, @floatFromInt(margin))),
     });
     return viewport;
 }
@@ -221,11 +220,11 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
         .border = .thin,
         .border_color = .border,
         .border_sides = .{ .left = false, .right = false, .top = false },
+        .height_min = px(ctx, ROW_HEIGHT_MIN, 1),
     }, .{
         .top = px_u16(ctx, 10, 0),
         .bottom = px_u16(ctx, 10, 1),
         .gap = px_u16(ctx, if (stacked) STACK_GAP else CONTROL_GAP, if (stacked) 0 else 2),
-        .height_min = px(ctx, ROW_HEIGHT_MIN, 1),
     });
     var reset = false;
     if (options.title.len > 0) {
@@ -234,10 +233,11 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
             .gap = px_u16(ctx, 3, 0),
         });
         const line_id = try ctx.make_id(@src(), .none);
-        try open_exact(ctx, line_id, .{ .width = .grow, .align_y = .center }, .{
-            .gap = px_u16(ctx, 6, 1),
+        try open_exact(ctx, line_id, .{
+            .width = .grow,
+            .align_y = .center,
             .height_min = px(ctx, LINE_HEIGHT_MIN, 1),
-        });
+        }, .{ .gap = px_u16(ctx, 6, 1) });
         _ = try ymui.label(ctx, @src(), options.title, .{ .tag = options.title_tag });
         if (options.dirty) reset = try reset_button(ctx);
         ctx.close();
@@ -254,10 +254,8 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
     try open_exact(ctx, made, .{
         .width = if (options.title.len == 0) .grow else .fit,
         .align_y = .center,
-    }, .{
-        .gap = px_u16(ctx, 8, 1),
         .height_min = px(ctx, LINE_HEIGHT_MIN, 1),
-    });
+    }, .{ .gap = px_u16(ctx, 8, 1) });
     return .{ .id = id, .reset = reset, .stacked = stacked };
 }
 
