@@ -1782,11 +1782,44 @@ fn worker(
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
+    const act_model = !args.cancel and (args.model != null or args.effort != null);
+    const Thinking = @import("../agent/thinking.zig").Level;
+    var model: []const u8 = "";
+    var level: ?Thinking = null;
+    if (act_model) {
+        switch (coordination.coordinator.caller.role) {
+            .consultant, .oracle => return .{
+                .text = "worker model: a consultant or oracle commands no workers",
+                .failed = true,
+            },
+            .main, .worker, .reviewer => {},
+        }
+        if (args.effort) |effort| {
+            level = Thinking.parse(effort) orelse return .{
+                .text = Coordinator.EFFORT_ERROR,
+                .failed = true,
+            };
+        }
+        if (args.model) |given| {
+            model = std.mem.trim(u8, given, " \t\r\n");
+            if (given.len > 0 and !requests.valid_model(model)) return refused(
+                arena,
+                "worker model: {s} is not provider/id",
+                .{try std.json.Stringify.valueAlloc(arena, given, .{})},
+            );
+        }
+        if (model.len == 0 and level == null) return .{
+            .text = "worker model: give model, effort or both",
+            .failed = true,
+        };
+    }
     const found = coordination.run_state(arena, id) catch |err|
         return failed(arena, "worker", err);
-    const state = found.state orelse return .{
-        .text = try arena.print("worker: no worker {s}", .{id}),
-        .failed = true,
+    const state = found.state orelse {
+        if (args.cancel) return refused(arena, "no worker {s}", .{
+            try std.json.Stringify.valueAlloc(arena, id, .{}),
+        });
+        return refused(arena, "worker: no worker {s}", .{id});
     };
     if (args.cancel) {
         if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err)))
@@ -1816,33 +1849,8 @@ fn worker(
             .{},
         ) };
     }
-    if (args.model != null or args.effort != null) {
-        switch (coordination.coordinator.caller.role) {
-            .consultant, .oracle => return .{
-                .text = "worker model: a consultant or oracle commands no workers",
-                .failed = true,
-            },
-            .main, .worker, .reviewer => {},
-        }
-        const model = if (args.model) |value| std.mem.trim(u8, value, " \t\r\n") else "";
-        const Thinking = @import("../agent/thinking.zig").Level;
-        const effort = args.effort orelse "";
-        const level: ?Thinking = if (effort.len > 0)
-            Thinking.parse(effort) orelse return .{
-                .text = Coordinator.EFFORT_ERROR,
-                .failed = true,
-            }
-        else
-            null;
-        if (model.len == 0 and level == null) return .{
-            .text = "worker model: give model, effort or both",
-            .failed = true,
-        };
+    if (act_model) {
         if (model.len > 0) {
-            if (!requests.valid_model(model)) return .{
-                .text = "worker model: use provider/id",
-                .failed = true,
-            };
             const agent = coordination.agent orelse return .{
                 .text = "worker model: no model catalog",
                 .failed = true,
@@ -3243,6 +3251,54 @@ fn own_pid() i64 {
         .windows => std.os.windows.GetCurrentProcessId(),
         else => std.c.getpid(),
     };
+}
+
+test "worker receiver validates model and effort before it looks up the worker" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = root,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    });
+    defer coordination.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const cases = [_]struct { args: []const u8, message: []const u8 }{
+        .{
+            .args = "{\"id\":\"w0\",\"model\":\"x\"}",
+            .message = "worker model: \"x\" is not provider/id",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"effort\":\"x\"}",
+            .message = Coordinator.EFFORT_ERROR,
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"effort\":\"\"}",
+            .message = Coordinator.EFFORT_ERROR,
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"model\":\"fake/m\",\"effort\":\"low\"}",
+            .message = "worker: no worker w0",
+        },
+        .{
+            .args = "{\"id\":\"w0\",\"cancel\":true}",
+            .message = "no worker \"w0\"",
+        },
+    };
+    for (cases) |case| {
+        const result = try Coordination.helper_call(&coordination, arena, .worker, case.args, &stop);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.message, result.text);
+    }
 }
 
 test "codemode helpers: worker look reads the stored task, mail, branch and children" {
