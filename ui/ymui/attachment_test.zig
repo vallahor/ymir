@@ -50,7 +50,7 @@ test "ymui attachment: file, size and progress in pixels" {
     try geometry(.pixels(.{ .width = 320, .height = 200 }, 1), 70, 40);
 }
 
-test "ymui attachment: the upload track and header share all four insets" {
+test "ymui attachment: three upload rows share insets and center the size" {
     const logical: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
     for ([_]f32{ 1, 2 }) |density| {
         const ctx = try context.Context.create(gpa, .{});
@@ -78,22 +78,33 @@ test "ymui attachment: the upload track and header share all four insets" {
         var media: ?metrics.Rect = null;
         var name: ?metrics.Rect = null;
         var size: ?metrics.Rect = null;
+        var unit: ?metrics.Rect = null;
         for (frame.commands) |item| {
             if (item.kind != .text) continue;
             const data = frame.user_data(&item) orelse continue;
             if (data.icon == .file) media = item.box;
             const bytes = frame.bytes(item.kind.text.text);
             if (std.mem.eql(u8, bytes, "a.txt")) name = item.box;
-            if (std.mem.eql(u8, bytes, "1024 B")) size = item.box;
+            if (std.mem.eql(u8, bytes, "1024")) size = item.box;
+            if (std.mem.eql(u8, bytes, "B")) unit = item.box;
         }
         const glyph = media orelse return error.LabelNotFound;
         const title = name orelse return error.LabelNotFound;
-        const caption = size orelse return error.LabelNotFound;
+        const amount = size orelse return error.LabelNotFound;
+        const measurement = unit orelse return error.LabelNotFound;
         try std.testing.expectEqual(inset, glyph.x - card.x);
-        const center = (title.y + caption.y + caption.height) / 2;
-        try std.testing.expectApproxEqAbs(center, glyph.center().y, 0.5);
-        try std.testing.expectEqual(inset, title.y - card.y);
-        try std.testing.expect(track.y >= caption.y + caption.height + ctx.metrics.gap(.sm));
+        try std.testing.expect(glyph.x + glyph.width < title.x);
+        try std.testing.expect(title.x + title.width < remove.x);
+        try std.testing.expectApproxEqAbs(remove.center().y, title.center().y, 1);
+        try std.testing.expectApproxEqAbs(remove.center().y, glyph.center().y, 1);
+        try std.testing.expect(amount.y >= remove.y + remove.height);
+        try std.testing.expectApproxEqAbs(amount.center().y, measurement.center().y, 1);
+        try std.testing.expect(amount.x + amount.width < measurement.x);
+        const left_gap = amount.x - track.x;
+        const right_gap = track.x + track.width - measurement.x - measurement.width;
+        try std.testing.expectApproxEqAbs(left_gap, right_gap, 1);
+        try std.testing.expect(track.y >= amount.y + amount.height + ctx.metrics.gap(.sm));
+        try std.testing.expect(track.y >= measurement.y + measurement.height);
     }
 }
 
