@@ -34,6 +34,7 @@ pub const Page = enum(u8) {
     plots,
     themes,
     overlays,
+    chat,
 };
 
 page: Page = .none,
@@ -99,6 +100,11 @@ overlay_checked: bool = true,
 overlay_radio: u8 = 0,
 overlay_toasts: @import("toast_host.zig").Toasts = .{},
 
+// chat: the demonstration log and attachment.
+chat_cache: @import("message_scroller.zig").Cache = .{},
+chat_count: u32 = 6,
+chat_attachment: bool = true,
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -128,6 +134,19 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .plots => try chart_gallery(ctx, &PLOT_EXAMPLES),
         .themes => try kit.themes_page(ctx),
         .overlays => try kit.overlays(ctx),
+        .chat => kit.chat(ctx) catch |err| switch (err) {
+            error.CacheFull,
+            error.WindowFull,
+            error.TooManyMessages,
+            error.TextViewLimit,
+            => return error.ElementsFull,
+            error.InvalidWidth,
+            error.InvalidHeight,
+            error.InvalidHistory,
+            error.InvalidTextView,
+            => unreachable,
+            else => |context_error| return context_error,
+        },
     }
     component.column_end(ctx);
 }
@@ -946,4 +965,106 @@ fn overlay_notice(kit: *GalleryKit, text: []const u8, tone: @import("toast_host.
         error.ToastsFull, error.ToastIdsExhausted => return,
         error.TextTooLong => unreachable,
     };
+}
+
+const chat_scroll = @import("message_scroller.zig");
+const chat_text = @import("text_view.zig");
+const ChatError = chat_scroll.Error || chat_text.Error;
+const CHAT_ROWS_MAX = 40;
+
+const ChatRows = struct {
+    model: chat_scroll.Model = .{ .key = key, .measure = measure },
+    line: f32,
+
+    fn key(model: *chat_scroll.Model, row: u32) @import("measured_list.zig").RowKey {
+        const rows: *ChatRows = @fieldParentPtr("model", model);
+        return .{
+            .view_id = @fromBackingInt(1),
+            .row_id = row,
+            .generation = @bitCast(@as(f64, rows.line)),
+        };
+    }
+
+    fn measure(model: *chat_scroll.Model, row: u32, _: f32) f32 {
+        const rows: *ChatRows = @fieldParentPtr("model", model);
+        return rows.line * if (row % 2 == 0) @as(f32, 5) else 6;
+    }
+};
+
+fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
+    const line = ctx.metrics.line;
+    const width = @max(1, ctx.metrics.size.width - 2 * ctx.metrics.gap(.md));
+    const height = @max(line * 2, @min(line * 15, ctx.metrics.size.height - line * 10));
+    if (try buttons.button(ctx, @src(), "Add message", .{
+        .icon = .plus,
+        .size = .compact,
+        .disabled = kit.chat_count == CHAT_ROWS_MAX,
+    })) kit.chat_count += 1;
+    var rows: ChatRows = .{ .line = line };
+    {
+        const view = try chat_scroll.message_scroller_begin(
+            ctx,
+            @src(),
+            &kit.chat_cache,
+            &rows.model,
+            kit.chat_count,
+            .{ .tag = "chat_scroller", .jump_tag = "chat_jump", .width = width, .height = height },
+        );
+        defer chat_scroll.message_scroller_end(ctx);
+        std.debug.assert(view.end - view.first <= chat_scroll.WINDOW_ROWS_MAX);
+        for (view.first..view.end) |index| {
+            const row: u32 = @intCast(index);
+            try chat_row(ctx, row, view.row_height(row), width);
+        }
+    }
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .width = .grow });
+    defer component.row_end(ctx);
+    _ = try @import("image.zig").image(ctx, @src(), .{ .tag = "chat_image", .alt = "Preview" });
+    if (kit.chat_attachment) {
+        const result = try @import("attachment.zig").attachment(ctx, @src(), "notes.txt", .{
+            .tag = "chat_attachment",
+            .size = 4096,
+            .state = .{ .uploading = 0.6 },
+            .removable = true,
+            .variant = .card,
+        });
+        if (result.removed) kit.chat_attachment = false;
+    }
+}
+
+fn chat_row(ctx: *Context, row: u32, height: f32, width: f32) ChatError!void {
+    const message = @import("message.zig");
+    const bubble = @import("bubble.zig");
+    const user = row % 2 == 0;
+    const side: bubble.Side = if (user) .user else .assistant;
+    const body = if (user) "Check the upload, please." else "The upload is in progress.";
+    _ = try component.column_begin(ctx, @src(), .{
+        .key = .{ .number = row },
+        .width = .grow,
+        .height = .{ .fixed = height },
+    });
+    defer component.column_end(ctx);
+    const frame = try message.message_begin(ctx, @src(), .{
+        .author = if (user) "You" else "Assistant",
+        .time = "09:42",
+        .side = side,
+        .avatar_width = if (user) null else ctx.metrics.line,
+        .status = if (user) .sent else .none,
+        .actions = &.{.{ .label = "Copy", .icon = .copy }},
+    });
+    if (frame.avatar) _ = try element.label(ctx, @src(), "A", .{ .role = .bold });
+    try message.message_body(ctx, frame);
+    const bubble_frame = try bubble.bubble_begin(ctx, @src(), .{
+        .side = side,
+        .variant = if (user) .filled else .ghost,
+        .tail = user and ctx.metrics.unit == .pixel,
+    });
+    const view_width = @max(1, @min(width * 0.7, 18 * ctx.metrics.line));
+    _ = try chat_text.text_view(ctx, @src(), &.{.{ .paragraph = .{ .text = body } }}, .{
+        .width = view_width,
+        .clamp_lines = 1,
+    });
+    if (!user) try @import("marker.zig").marker(ctx, @src(), "Uploading", .{ .tone = .accent });
+    try bubble.bubble_end(ctx, bubble_frame);
+    if (try message.message_end(ctx, frame) != null) try ctx.copy(body);
 }

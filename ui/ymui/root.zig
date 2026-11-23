@@ -127,6 +127,21 @@ pub const message_end = message.message_end;
 pub const bubble = @import("bubble.zig");
 pub const bubble_begin = bubble.bubble_begin;
 pub const bubble_end = bubble.bubble_end;
+pub const rich_text = @import("text_view.zig");
+pub const text_view = @import("text_view.zig").text_view;
+pub const TextViewOptions = @import("text_view.zig").TextViewOptions;
+pub const TextBlock = @import("text_view.zig").Block;
+pub const markers = @import("marker.zig");
+pub const marker = markers.marker;
+pub const marker_begin = markers.marker_begin;
+pub const marker_end = markers.marker_end;
+pub const message_scroller = @import("message_scroller.zig");
+pub const message_scroller_begin = message_scroller.message_scroller_begin;
+pub const message_scroller_end = message_scroller.message_scroller_end;
+pub const attachments = @import("attachment.zig");
+pub const attachment = attachments.attachment;
+pub const images = @import("image.zig");
+pub const image = images.image;
 
 test {
     std.testing.refAllDecls(@This());
@@ -156,4 +171,9 @@ test {
     _ = @import("toast_host_test.zig");
     _ = @import("message_test.zig");
     _ = @import("bubble_test.zig");
+    _ = @import("text_view_test.zig");
+    _ = @import("marker_test.zig");
+    _ = @import("message_scroller_test.zig");
+    _ = @import("attachment_test.zig");
+    _ = @import("image_test.zig");
 }
