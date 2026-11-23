@@ -39,6 +39,7 @@ pub const Page = enum(u8) {
     structure,
     images,
     data,
+    shell,
 };
 
 page: Page = .none,
@@ -142,6 +143,15 @@ data_palette_open: bool = false,
 data_palette_state: @import("command_palette.zig").State = .{},
 data_command: ?u32 = null,
 
+// shell: navigation and window state belong to the caller.
+shell_nav: ShellNav = .workspace,
+shell_collapsed: bool = false,
+shell_side: @import("sidebar.zig").Side = .left,
+shell_menu: bool = false,
+shell_details: bool = false,
+shell_maximized: bool = false,
+shell_action: @import("title_bar.zig").Action = .none,
+
 pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
     std.debug.assert(kit.page != .none);
     if (kit.page == .themes) ctx.options.theme = theme_presets.theme(kit.themes_active);
@@ -188,6 +198,7 @@ pub fn run(kit: *GalleryKit, ctx: *Context) Error!void {
         .structure => try kit.structure(ctx),
         .images => try kit.images_page(ctx),
         .data => try kit.data_page(ctx),
+        .shell => try kit.shell_page(ctx),
     }
     component.column_end(ctx);
 }
@@ -1476,4 +1487,206 @@ fn data_commands(kit: *GalleryKit, ctx: *Context) Error!void {
         .{ .tag = "data_palette", .groups = &.{ "File", "Settings" }, .open_on_shortcut = true },
     );
     if (result.picked) |index| kit.data_command = index;
+}
+
+const ShellNav = enum(u8) {
+    workspace,
+    tasks,
+    settings,
+
+    fn label(nav: ShellNav) []const u8 {
+        return switch (nav) {
+            .workspace => "Workspace",
+            .tasks => "Tasks",
+            .settings => "Settings",
+        };
+    }
+};
+
+fn shell_page(kit: *GalleryKit, ctx: *Context) Error!void {
+    try kit.shell_title(ctx);
+    {
+        _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+        defer component.row_end(ctx);
+        if (kit.shell_side == .left) try kit.shell_sidebar(ctx);
+        try kit.shell_body(ctx);
+        if (kit.shell_side == .right) try kit.shell_sidebar(ctx);
+    }
+    try kit.shell_status(ctx);
+}
+
+fn shell_title(kit: *GalleryKit, ctx: *Context) Error!void {
+    const title = @import("title_bar.zig");
+    const frame = try title.title_bar_begin(ctx, @src(), .{
+        .tag = "shell_title",
+        .controls = if (kit.shell_maximized) .maximized else .normal,
+    });
+    {
+        try title.title_slot_begin(ctx, @src(), .content, .{});
+        defer title.title_slot_end(ctx);
+        _ = try element.label(ctx, @src(), "Studio", .{ .role = .bold, .wrap = .none });
+        if (try title.breadcrumbs(ctx, @src(), frame, &.{
+            .{ .label = "Home", .tag = "shell_home" },
+            .{ .label = kit.shell_nav.label(), .current = true },
+        }, .{})) |_| {
+            kit.shell_nav = .workspace;
+            ctx.refresh(@src());
+        }
+    }
+    {
+        try title.title_slot_begin(ctx, @src(), .status, .{});
+        defer title.title_slot_end(ctx);
+        try badges.badge(ctx, @src(), "Online", .{ .tone = .success });
+    }
+    const action = try title.title_bar_end(ctx, @src(), frame);
+    if (action != .none) {
+        kit.shell_action = action;
+        if (action == .maximize) kit.shell_maximized = !kit.shell_maximized;
+        ctx.refresh(@src());
+    }
+}
+
+fn shell_sidebar(kit: *GalleryKit, ctx: *Context) Error!void {
+    const side = @import("sidebar.zig");
+    const menu = @import("menu.zig");
+    const frame = try side.sidebar_begin(ctx, @src(), .{
+        .tag = "shell_sidebar",
+        .side = kit.shell_side,
+        .collapsed = kit.shell_collapsed,
+    });
+    defer side.sidebar_end(ctx);
+    {
+        try side.sidebar_group_begin(ctx, @src(), "Project", .{});
+        defer side.sidebar_group_end(ctx);
+        {
+            try side.sidebar_header_begin(ctx, @src(), frame, "Project", .{});
+            defer side.sidebar_header_end(ctx);
+            if (try buttons.icon_only(ctx, @src(), .plus, .{ .tooltip_text = "Open tasks" })) {
+                kit.shell_nav = .tasks;
+                ctx.refresh(@src());
+            }
+        }
+        const workspace = try side.sidebar_item(ctx, @src(), frame, "Workspace", .{
+            .tag = "shell_workspace",
+            .icon = .folder,
+            .active = kit.shell_nav == .workspace,
+        });
+        const tasks = try side.sidebar_item(ctx, @src(), frame, "Tasks", .{
+            .tag = "shell_tasks",
+            .icon = .file,
+            .depth = 1,
+            .badge = "3",
+            .active = kit.shell_nav == .tasks,
+        });
+        const menu_result = try menu.context_menu(ctx, @src(), tasks.id, &kit.shell_menu, &.{
+            .{ .label = "Show task details" },
+        }, .{});
+        if (workspace.fired or tasks.fired or menu_result.picked != null) {
+            kit.shell_nav = if (workspace.fired) .workspace else .tasks;
+            if (menu_result.picked != null) kit.shell_details = true;
+            ctx.refresh(@src());
+        }
+    }
+    try side.sidebar_footer_begin(ctx, @src(), frame, .{ .tag = "shell_footer" });
+    defer side.sidebar_footer_end(ctx);
+    if (try buttons.icon_only(ctx, @src(), .settings, .{ .tooltip_text = "Settings" })) {
+        kit.shell_nav = .settings;
+        ctx.refresh(@src());
+    }
+}
+
+fn shell_body(kit: *GalleryKit, ctx: *Context) Error!void {
+    const toolbar = @import("toolbar.zig");
+    _ = try component.column_begin(ctx, @src(), .{
+        .width = .grow,
+        .height = .grow,
+        .padding = .sm,
+        .gap = .sm,
+    });
+    defer component.column_end(ctx);
+    const picked = try toolbar.toolbar_begin(ctx, @src(), .{
+        .tag = "shell_toolbar",
+        .size = .medium,
+        .commands = &.{
+            .{
+                .icon = if (kit.shell_side == .left) .panel_left else .panel_right,
+                .label = "Sidebar",
+                .tag = "shell_collapse",
+                .on = !kit.shell_collapsed,
+            },
+            .{ .icon = .split, .tag = "shell_move", .tooltip_text = "Move sidebar" },
+            .{ .icon = .copy, .disabled = true, .separator_before = true },
+        },
+    });
+    toolbar.toolbar_end(ctx);
+    if (picked) |index| {
+        switch (index) {
+            0 => kit.shell_collapsed = !kit.shell_collapsed,
+            1 => kit.shell_side = if (kit.shell_side == .left) .right else .left,
+            else => unreachable,
+        }
+        ctx.refresh(@src());
+    }
+    _ = try element.label(ctx, @src(), kit.shell_nav.label(), .{ .role = .h3 });
+    if (kit.shell_details) _ = try element.label(ctx, @src(), "3 tasks in this workspace", .{});
+}
+
+fn shell_status(kit: *GalleryKit, ctx: *Context) Error!void {
+    const status = @import("status_bar.zig");
+    const frame = try status.status_bar_begin(ctx, @src(), .{ .tag = "shell_status" });
+    defer status.status_bar_end(ctx);
+    {
+        try status.status_region_begin(ctx, @src(), .left, .{});
+        defer status.status_region_end(ctx);
+        try status.status_label(ctx, @src(), "Synced", .{ .color = .success });
+        try status.status_separator(ctx, @src(), .none);
+        try status.status_label(ctx, @src(), "Local", .{});
+    }
+    {
+        try status.status_region_begin(ctx, @src(), .center, .{});
+        defer status.status_region_end(ctx);
+        const message = switch (kit.shell_action) {
+            .none => "Ready",
+            .minimize => "Minimize requested",
+            .maximize => if (kit.shell_maximized) "Maximize requested" else "Restore requested",
+            .close => "Close requested",
+        };
+        try status.status_label(ctx, @src(), message, .{});
+    }
+    {
+        try status.status_region_begin(ctx, @src(), .right, .{});
+        defer status.status_region_end(ctx);
+        if (try status.status_button(ctx, @src(), frame, "Details", .{ .tag = "shell_info" })) {
+            kit.shell_details = !kit.shell_details;
+            ctx.refresh(@src());
+        }
+    }
+}
+
+test "ymui gallery: shell composes four kit components and keeps its state" {
+    const gpa = std.testing.allocator;
+    for ([_]metrics.Metrics{ .cells(76, 24), .pixels(.{ .width = 720, .height = 420 }, 1) }) |m| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: @import("testing.zig").Testing = .init(gpa, m);
+        defer t.deinit();
+        var kit: GalleryKit = .{ .page = .shell };
+        _ = try t.settle(ctx, &kit);
+        const tags = [_][]const u8{ "shell_title", "shell_sidebar", "shell_toolbar", "shell_status" };
+        for (tags) |tag| {
+            try std.testing.expect(ctx.find_tag(tag) != null);
+        }
+        try t.click_tag(ctx, "shell_tasks");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expectEqual(.tasks, kit.shell_nav);
+        try t.click_tag(ctx, "shell_collapse");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expect(kit.shell_collapsed);
+        try t.click_tag(ctx, "shell_move");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expectEqual(.right, kit.shell_side);
+        try t.click_tag(ctx, "shell_info");
+        _ = try t.settle(ctx, &kit);
+        try std.testing.expect(kit.shell_details);
+    }
 }
