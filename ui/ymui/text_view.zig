@@ -62,6 +62,25 @@ pub const CodeActionOptions = struct {
 /// Return the action for the current frame. The view does not retain the code or call the action.
 pub const CodeActions = *const fn (*Context, Code, CodeActionOptions) context.Error!?CodeAction;
 
+pub const CustomId = enum(u32) { _ };
+pub const CustomBlock = struct {
+    id: CustomId,
+    lines: u16,
+    fallback: []const u8 = "",
+};
+pub const CustomSlot = struct {
+    index: BlockIndex,
+    width: f32,
+    height: f32,
+    disabled: bool,
+    tab_index: u16,
+};
+/// Draw normal children in the clipped slot. Do not retain the slot or its text.
+/// The caller applies `disabled` and `tab_index` to interactive children.
+pub const CustomRenderer = struct {
+    draw: *const fn (*const CustomRenderer, *Context, CustomBlock, CustomSlot) context.Error!void,
+};
+
 pub const Block = union(enum) {
     paragraph: Inline,
     heading: struct { level: Heading, text: Inline },
@@ -69,6 +88,7 @@ pub const Block = union(enum) {
     list: []const Item,
     code: Code,
     image: image.ImageOptions,
+    custom: CustomBlock,
 };
 
 pub const TextViewOptions = struct {
@@ -81,6 +101,8 @@ pub const TextViewOptions = struct {
     shine: ?command.Sweep = null,
     /// Replace the language and Copy header with caller content, scoped to each code block.
     code_actions: ?CodeActions = null,
+    /// Borrowed for this call. Without a renderer the block shows its fallback text.
+    custom_renderer: ?*const CustomRenderer = null,
     disabled: bool = false,
     tab_index: u16 = 0,
 };
@@ -151,6 +173,7 @@ fn draw_block(ctx: *Context, view: *View, index: usize, block: Block) Error!void
         .accessible_label = if (block == .heading) block.heading.text.text else "",
     });
     defer element.box_end(ctx);
+    const block_index: BlockIndex = @fromBackingInt(@as(u16, @intCast(index)));
     switch (block) {
         .paragraph => |inline_text| try draw_inline(ctx, view, inline_text, width, .{}),
         .heading => |heading| try draw_inline(ctx, view, heading.text, width, .{
@@ -174,10 +197,8 @@ fn draw_block(ctx: *Context, view: *View, index: usize, block: Block) Error!void
                 try draw_item(ctx, view, item, item_index, width);
             }
         },
-        .code => |code| {
-            const block_index: BlockIndex = @fromBackingInt(@as(u16, @intCast(index)));
-            try draw_code(ctx, view, block_index, code, width);
-        },
+        .code => |code| try draw_code(ctx, view, block_index, code, width),
+        .custom => |custom| try draw_custom(ctx, view, block_index, custom, width),
         .image => |options| {
             var bounded = options;
             bounded.width = @min(@max(1, width), options.width orelse ctx.metrics.line * 8);
@@ -186,6 +207,46 @@ fn draw_block(ctx: *Context, view: *View, index: usize, block: Block) Error!void
             view.remaining -= 1;
         },
     }
+}
+
+fn draw_custom(
+    ctx: *Context,
+    view: *View,
+    index: BlockIndex,
+    custom: CustomBlock,
+    width: f32,
+) Error!void {
+    if (custom.lines == 0) return error.InvalidTextView;
+    if (custom.lines > LINES_MAX) return error.TextViewLimit;
+    if (custom.fallback.len > TEXT_BYTES_MAX) return error.TextViewLimit;
+    if (custom.lines > view.remaining) {
+        view.result.clamped = true;
+        view.remaining = 0;
+        return;
+    }
+    const height = @as(f32, @floatFromInt(custom.lines)) * ctx.metrics.line;
+    _ = try element.box_begin(ctx, @src(), .{
+        .direction = .column,
+        .width = .{ .fixed = width },
+        .height = .{ .fixed = height },
+        .clip_x = true,
+        .clip_y = true,
+    });
+    defer element.box_end(ctx);
+    const remaining = view.remaining - custom.lines;
+    if (view.options.custom_renderer) |renderer| {
+        try renderer.draw(renderer, ctx, custom, .{
+            .index = index,
+            .width = width,
+            .height = height,
+            .disabled = view.options.disabled,
+            .tab_index = view.options.tab_index,
+        });
+    } else if (custom.fallback.len != 0) {
+        view.remaining = custom.lines;
+        try draw_inline(ctx, view, .{ .text = custom.fallback }, width, .{});
+    }
+    view.remaining = remaining;
 }
 
 fn draw_item(ctx: *Context, view: *View, item: Item, index: usize, width: f32) Error!void {

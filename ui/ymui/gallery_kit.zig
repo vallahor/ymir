@@ -1199,19 +1199,35 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
 }
 
 const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
+const CHAT_BUILD_RESULT: chat_text.CustomId = @fromBackingInt(0);
+const CHAT_RENDERER: chat_text.CustomRenderer = .{ .draw = chat_build_result };
 
 fn chat_code_example(ctx: *Context, width: f32) ChatError!void {
     const code = "zig build check";
-    const result = try chat_text.text_view(ctx, @src(), &.{.{ .code = .{
-        .text = code,
-        .highlights = &.{.{ .start = 4, .end = 9 }},
-    } }}, .{
+    const result = try chat_text.text_view(ctx, @src(), &.{
+        .{ .code = .{ .text = code, .highlights = &.{.{ .start = 4, .end = 9 }} } },
+        .{ .custom = .{ .id = CHAT_BUILD_RESULT, .lines = 2, .fallback = "Build passed" } },
+    }, .{
         .width = @min(width, 22 * ctx.metrics.line),
         .code_actions = chat_code_actions,
+        .custom_renderer = &CHAT_RENDERER,
     });
     if (result.code_action) |activation| {
         if (activation.action == CHAT_COPY_COMMAND) try ctx.copy(code);
     }
+}
+
+fn chat_build_result(
+    _: *const chat_text.CustomRenderer,
+    ctx: *Context,
+    block: chat_text.CustomBlock,
+    slot: chat_text.CustomSlot,
+) Error!void {
+    std.debug.assert(block.id == CHAT_BUILD_RESULT);
+    _ = try component.row_begin(ctx, @src(), .{ .height = .{ .fixed = slot.height }, .gap = .sm });
+    defer component.row_end(ctx);
+    try badges.badge(ctx, @src(), "Success", .{ .tone = .success, .disabled = slot.disabled });
+    _ = try element.label(ctx, @src(), "Build passed", .{ .color = .muted, .wrap = .none });
 }
 
 fn chat_code_actions(
