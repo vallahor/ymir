@@ -11,8 +11,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const runner_module = @import("runner.zig");
-const Runner = runner_module.Runner;
+const Runner = @import("runner.zig");
 const agent_module = @import("agent.zig");
 const claude_module = @import("claude.zig");
 const claude_settings = @import("claude_settings.zig");
@@ -96,7 +95,7 @@ const AGENT_POLL_NS: u64 = 100 * std.time.ns_per_ms;
 /// How often a user's shell line sends its new output.
 const COMMAND_POLL_NS: u64 = 50 * std.time.ns_per_ms;
 /// The loop wakes this often while the runner has an oracle check to make.
-const ORACLE_CHECK_NS: u64 = @as(u64, runner_module.ORACLE_CHECK_MS) * std.time.ns_per_ms;
+const ORACLE_CHECK_NS: u64 = @as(u64, Runner.ORACLE_CHECK_MS) * std.time.ns_per_ms;
 const EVENTS_MAX = 16;
 /// The head of what the worktree copy skipped, in a worker's first prompt.
 const WORKTREE_NOTICE_PREFIX = "[ymir worktree] not copied: ";
@@ -350,7 +349,7 @@ fn oracle_source_of(arena: std.mem.Allocator, root: []const u8, session_id: []co
     // A path that does not form names no session.db: the session is no oracle yet.
     const db_path = session.db_path(arena, root, session_id) catch return null;
     const source = oracle_seed.source_of(arena, db_path) orelse return null;
-    if (!runner_module.valid_session_id(source)) return null;
+    if (!Runner.valid_session_id(source)) return null;
     return source;
 }
 
@@ -361,7 +360,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
         return 2;
     };
     const session_id = parsed.session.?;
-    if (!runner_module.valid_session_id(session_id)) {
+    if (!Runner.valid_session_id(session_id)) {
         try err_out.writeAll("ymir-server --run: the session id is 1 to 128 of A-Z a-z 0-9 _ -\n");
         return 2;
     }
@@ -377,7 +376,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     var message_buffer: [512]u8 = undefined;
     const fail = struct {
         fn send(o: *std.Io.Writer, id: []const u8, text: []const u8) !u8 {
-            try runner_module.write_failed(o, id, text);
+            try Runner.write_failed(o, id, text);
             try o.flush();
             return 1;
         }
@@ -404,7 +403,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
     // "ymir" (the default), "claude-code", or "fake": the agent with no model. Another name
     // ends the runner before session.db is made.
     const backend: ?Backend = if (parsed.backend) |text| claude_module.backend_of(text) catch {
-        _ = try fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, error.Backend, 0));
+        _ = try fail.send(
+            out,
+            session_id,
+            Runner.open_error_text(&message_buffer, session_id, error.Backend, 0),
+        );
         return 2;
     } else null;
 
@@ -776,7 +779,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *std.Io.Writer
                 holder = session.lock.holder(arena, io, db_path);
             } else |_| {}
         }
-        return fail.send(out, session_id, runner_module.open_error_text(&message_buffer, session_id, err, holder));
+        return fail.send(
+            out,
+            session_id,
+            Runner.open_error_text(&message_buffer, session_id, err, holder),
+        );
     };
     defer runner.close();
     // The backlog's project key: the runner's, so the wire methods and the agent see one list.
@@ -924,7 +931,8 @@ fn worker_turn(gpa: std.mem.Allocator, runner: *Runner, loop: *loop_module.Loop,
     try line.writer.writeAll(",\"input\":{\"text\":");
     try codec.write_string(&line.writer, prompt_text);
     // An agent wrote the task: a text that only the user may send is refused.
-    try line.writer.writeAll("},\"author\":{\"id\":\"" ++ runner_module.AGENT_VIA ++ "\",\"name\":\"\",\"via\":\"" ++ runner_module.AGENT_VIA ++ "\"}}}");
+    try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
+        "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]loop_module.Event = undefined;
     var sent: u32 = 0;
