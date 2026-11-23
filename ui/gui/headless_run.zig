@@ -903,6 +903,18 @@ const Runner = struct {
             try runner.out.print("export: {s}\n", .{shown orelse "no open session"});
         }
         const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
+        if (runner.app.files.take_reveal()) |relative| {
+            const path = @import("files_local.zig").reveal_path(
+                runner.io,
+                runner.arena_state.allocator(),
+                runner.project_root,
+                relative,
+            ) catch |err| blocked: {
+                log.warn("Cannot reveal project file: {t}", .{err});
+                break :blocked null;
+            };
+            if (path) |file| try runner.out.print("reveal {s}\n", .{file});
+        }
         const files_changed = @import("files_local.zig").perform(
             runner.app,
             runner.io,

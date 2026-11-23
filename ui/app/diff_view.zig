@@ -589,7 +589,17 @@ fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
-pub fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
+    return panel_strip(view, ctx, sizes, maxed, null);
+}
+
+pub fn panel_strip(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    maxed: bool,
+    files: ?*@import("files_view.zig"),
+) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
     try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
@@ -602,18 +612,40 @@ pub fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Err
     });
     try space(ctx, @src(), sizes.tab_gap);
     const title = if (view.surface == .files) "Files" else "Diff";
-    _ = try ymui.label(ctx, @src(), title, .{
-        .color = .text,
-        .role = .small,
-        .type_style = .caption,
-        .wrap = .none,
-    });
+    const opened = if (files) |state| state.open_path() else null;
+    if (opened != null) {
+        if (try ymui.button(ctx, @src(), title, .{
+            .style = .subtle,
+            .tag = "files_back",
+            .role = .small,
+        })) {
+            files.?.open_len = 0;
+            ctx.refresh(@src());
+        }
+    } else {
+        _ = try ymui.label(ctx, @src(), title, .{
+            .color = .text,
+            .role = .small,
+            .type_style = .caption,
+            .wrap = .none,
+        });
+    }
     try space(ctx, @src(), sizes.tab_gap);
     if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "tab_close")) {
         action = .close;
     }
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
+    if (opened) |name| {
+        try tab_begin(ctx, sizes, "open_file_tab", .{ .top = .xs, .bottom = .tab_gap });
+        _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
+            .color = .text,
+            .role = .small,
+            .type_style = .caption,
+            .wrap = .none,
+        });
+        ymui.row_end(ctx);
+    }
     try ymui.spacer(ctx, @src(), .none);
     _ = try view_launcher(view, ctx, sizes, .right, null);
     if (maxed) {
@@ -674,11 +706,11 @@ fn view_launcher(
         .tag = "view_diff",
         .icon = .file_diff,
     });
-    if (try ymui.list_item(ctx, @src(), "Files", .{
+    const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
-        .disabled = owner != .right,
-    })) {
+    });
+    if (files_picked) {
         view.surface = .files;
         view.launcher = .closed;
         ctx.refresh(@src());
@@ -710,7 +742,7 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    return picked;
+    return picked or files_picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.

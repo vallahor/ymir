@@ -5,6 +5,9 @@ const ymui = @import("ymui");
 const Session = @import("session_views.zig").Id;
 const frame_layout = @import("frame_layout.zig");
 const SourceTarget = @import("markdown.zig").SourceTarget;
+const Tree = @import("FileTree.zig");
+const palette = @import("palette.zig");
+const TREE_ROW_HEIGHT: f32 = 26;
 
 backend: enum { host, local } = .host,
 owner: ?Session = null,
@@ -12,6 +15,14 @@ result: Result = .loading,
 menu: ?Path = null,
 menu_id: ymui.Id = .none,
 mention: ?Path = null,
+reveal: ?Path = null,
+tree: Tree = .{},
+selected: ?Tree.Id = null,
+filter: Query = .{},
+finder: Query = .{},
+finder_shown: bool = false,
+finder_id: ymui.Id = .none,
+drag: ?Drag = null,
 open_len: u16 = 0,
 open_bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined,
 reveal_line: ?u32 = null,
@@ -22,14 +33,45 @@ lines: std.ArrayList(u32) = .empty,
 bytes: [PATH_BYTES_MAX]u8 = undefined,
 ends: [PATHS_MAX + 1]u32 = undefined,
 
-pub const PATHS_MAX: u32 = 12;
+pub const PATHS_MAX = Tree.FILES_MAX;
+comptime {
+    std.debug.assert(PATH_BYTES_MAX <= std.math.maxInt(u16));
+}
 const PATH_BYTES_MAX = 16 * 1024;
 pub const SOURCE_BYTES_MAX = 4 << 20;
 const LIMIT_LABEL = std.fmt.comptimePrint("Up to {d} paths", .{PATHS_MAX});
 const LINE_BYTES_MAX = 4096;
 const VISIBLE_ROWS_MAX = 128;
 const REVEAL_MS = 800;
-const Path = enum(u32) { _ };
+const Path = Tree.File;
+const Drag = struct { owner: ymui.Id, origin: ymui.event.Point, moved: bool = false };
+const Query = struct {
+    bytes: [palette.FILTER_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+
+    fn text(query: *const Query) []const u8 {
+        return query.bytes[0..query.len];
+    }
+
+    fn input(
+        query: *Query,
+        ctx: *ymui.Context,
+        tag: []const u8,
+        placeholder: []const u8,
+        focus: ?bool,
+    ) Error!ymui.text_input.InputResult {
+        var buffer: ymui.text_input.TextBuffer = .{ .bytes = &query.bytes, .len = query.len };
+        const result = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
+            .tag = tag,
+            .accessible_label = placeholder,
+            .placeholder = placeholder,
+            .placeholder_focused = true,
+            .focus = focus,
+        });
+        query.len = buffer.len;
+        return result;
+    }
+};
 const Error = ymui.context.Error;
 const Preview = union(enum) {
     loading,
@@ -42,6 +84,17 @@ pub fn deinit(files: *Files, gpa: std.mem.Allocator) void {
     files.lines.deinit(gpa);
     files.source.deinit(gpa);
     files.* = undefined;
+}
+
+pub fn open_path(files: *const Files) ?[]const u8 {
+    if (files.open_len == 0) return null;
+    return files.open_bytes[0..files.open_len];
+}
+
+pub fn take_reveal(files: *Files) ?[]const u8 {
+    const index = files.reveal orelse return null;
+    files.reveal = null;
+    return files.path(index);
 }
 
 pub fn wanted_path(files: *const Files) ?[]const u8 {
@@ -166,10 +219,14 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
         used += @intCast(name.len);
         files.ends[end] = used;
     }
+    if (files.backend == .local) {
+        if (!files.tree.populate(files.bytes[0..used], files.ends[0 .. paths.len + 1])) return;
+        files.selected = null;
+    }
     files.result = .{ .ready = @intCast(paths.len) };
 }
 
-pub fn draw(files: *Files, ctx: *ymui.Context, session: ?[]const u8, font: i32) Error!void {
+pub fn draw(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     _ = try ymui.column_begin(ctx, @src(), .{
@@ -183,7 +240,7 @@ pub fn draw(files: *Files, ctx: *ymui.Context, session: ?[]const u8, font: i32) 
     });
     defer ymui.column_end(ctx);
     if (files.backend == .host) {
-        const id = session orelse {
+        const id = options.session orelse {
             files.owner = null;
             _ = try ymui.label(ctx, @src(), "Open a session to list project files", .{});
             return;
@@ -193,13 +250,14 @@ pub fn draw(files: *Files, ctx: *ymui.Context, session: ?[]const u8, font: i32) 
             files.result = .loading;
         }
     }
-    if (files.open_len != 0) return files.draw_preview(ctx, font);
-    if (try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" })) {
-        files.menu = null;
-        files.result = .loading;
-        ctx.refresh(@src());
+    if (files.open_len != 0) return files.draw_preview(ctx, options.font);
+    if (files.backend == .host) {
+        if (try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" })) {
+            files.result = .loading;
+            ctx.refresh(@src());
+        }
+        _ = try ymui.label(ctx, @src(), LIMIT_LABEL, .{ .color = .muted });
     }
-    _ = try ymui.label(ctx, @src(), LIMIT_LABEL, .{ .color = .muted });
     switch (files.result) {
         .loading => _ = try ymui.label(ctx, @src(), "Loading paths…", .{}),
         .failed => |reason| {
@@ -211,40 +269,340 @@ pub fn draw(files: *Files, ctx: *ymui.Context, session: ?[]const u8, font: i32) 
             _ = try ymui.label(ctx, @src(), message, .{});
         },
         .ready => |count| {
+            if (files.backend == .local) return files.draw_tree(ctx, options);
             if (count == 0) _ = try ymui.label(ctx, @src(), "No project files found", .{});
             for (0..count) |i| {
                 const index: Path = @fromBackingInt(@as(u32, @intCast(i)));
-                const name = files.path(index);
-                if (files.backend == .host) {
-                    _ = try ymui.label(ctx, @src(), name, .{
-                        .key = .{ .number = @backingInt(index) },
-                        .wrap = .none,
-                    });
-                    continue;
-                }
-                try files.draw_path(ctx, index, name);
+                _ = try ymui.label(ctx, @src(), files.path(index), .{
+                    .key = .{ .number = i },
+                    .wrap = .none,
+                });
             }
         },
     }
 }
-fn draw_path(files: *Files, ctx: *ymui.Context, index: Path, name: []const u8) Error!void {
-    const row = try ymui.column_begin(ctx, @src(), .{
-        .key = .{ .number = @backingInt(index) },
-        .width = .grow,
-    });
-    defer ymui.column_end(ctx);
-    if (ctx.target_of(row)) |target| for (ctx.frame_events()) |*event| {
-        if (event.data != .mouse or ctx.match(event, target, @src()) != .yes) continue;
-        const mouse = event.data.mouse;
-        if (mouse.button != .right or mouse.action != .press) continue;
-        ctx.handle(event, @src());
-        files.menu = index;
+
+pub const Options = struct {
+    session: ?[]const u8,
+    font: i32,
+    focused: bool,
+    composer: ymui.Id,
+};
+
+fn draw_tree(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
+    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
+    const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
+    if (typed.changed) ctx.refresh(@src());
+    const refresh = try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
+    ymui.row_end(ctx);
+    if (refresh) {
+        files.menu = null;
+        files.result = .loading;
         ctx.refresh(@src());
-    };
-    if (try ymui.list_item(ctx, @src(), name, .{ .tag = "files_path", .icon = .file })) {
-        if (files.open(.{ .path = name })) ctx.refresh(@src());
+        return;
     }
+    if (files.filter.len != 0) {
+        return files.draw_matches(ctx, files.filter.text(), typed.submitted, false, options);
+    }
+    var buffer: [Tree.NODES_MAX]Tree.Id = undefined;
+    const visible = files.tree.visible(&buffer);
+    if (visible.len == 0) {
+        _ = try ymui.label(ctx, @src(), "No project files found", .{});
+        return;
+    }
+    if (options.focused and !typed.focused and files.menu == null and !files.finder_shown) {
+        files.tree_keys(ctx, visible);
+    }
+    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    const row_max = if (ctx.metrics.unit == .cell) 1 else height;
+    const area = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
+    defer ymui.column_end(ctx);
+    const room = if (ctx.box_of(area)) |box| box.height else ctx.metrics.size.height;
+    const rows: u16 = @intFromFloat(@max(1, @min(Tree.NODES_MAX, @floor(room / row_max))));
+    const selected = if (files.selected) |id| std.mem.findScalar(Tree.Id, visible, id) else null;
+    const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(visible.len), .{
+        .row_height = row_max,
+        .rows = rows,
+        .reveal = if (selected) |i| @intCast(i) else null,
+    });
+    defer ymui.scroll.scroll_list_end(ctx);
+    for (visible[window.first..window.end]) |id| {
+        const node = files.tree.at(id);
+        const name = files.bytes[node.start..node.end];
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = @backingInt(id) },
+            .width = .grow,
+        });
+        defer ymui.row_end(ctx);
+        if (node.depth != 0) {
+            const indent = @as(f32, @floatFromInt(node.depth)) * ctx.metrics.line / 2;
+            _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = indent } });
+            ymui.box_end(ctx);
+        }
+        switch (node.kind) {
+            .folder => |expanded| if (try ymui.list_item(ctx, @src(), name, .{
+                .tag = "files_folder",
+                .height = TREE_ROW_HEIGHT,
+                .selected = files.selected == id,
+                .icon = if (expanded) .chevron_down else .chevron_right,
+            })) files.activate(ctx, id),
+            .file => {
+                if (try files.draw_path(ctx, node.file, name, "", files.selected == id, options)) {
+                    files.selected = id;
+                    files.activate(ctx, id);
+                }
+            },
+        }
+    }
+}
+
+fn activate(files: *Files, ctx: *ymui.Context, id: Tree.Id) void {
+    files.selected = id;
+    const node = files.tree.at(id);
+    switch (node.kind) {
+        .folder => |expanded| files.tree.folder(id, !expanded),
+        .file => _ = files.open(.{ .path = files.path(node.file) }),
+    }
+    ctx.refresh(@src());
+}
+
+fn tree_keys(files: *Files, ctx: *ymui.Context, visible: []const Tree.Id) void {
+    for (ctx.frame_events()) |*event| {
+        if (event.handled or event.data != .key) continue;
+        const key = event.data.key;
+        if (!key.mods.is_none()) continue;
+        const position = if (files.selected) |id|
+            std.mem.findScalar(Tree.Id, visible, id)
+        else
+            null;
+        const at = position orelse 0;
+        const id = visible[at];
+        const node = files.tree.at(id);
+        switch (key.code) {
+            .up => files.selected = visible[at -| 1],
+            .down => files.selected = visible[
+                if (position == null) 0 else @min(at + 1, visible.len - 1)
+            ],
+            .left => if (node.kind == .folder and node.kind.folder) {
+                files.tree.folder(id, false);
+            } else if (node.parent) |parent| {
+                files.selected = parent;
+            },
+            .right => if (node.kind == .folder) {
+                if (!node.kind.folder) {
+                    files.tree.folder(id, true);
+                } else if (at + 1 < visible.len) {
+                    files.selected = visible[at + 1];
+                }
+            },
+            .enter => files.activate(ctx, id),
+            else => continue,
+        }
+        ctx.handle(event, @src());
+        ctx.refresh(@src());
+        if (key.code == .enter or key.code == .left or key.code == .right) break;
+    }
+}
+
+const Match = struct { index: Path, score: i32 };
+
+fn draw_matches(
+    files: *Files,
+    ctx: *ymui.Context,
+    query: []const u8,
+    submitted: bool,
+    finder: bool,
+    options: Options,
+) Error!void {
+    if (files.result != .ready) return;
+    var buffer: [PATHS_MAX]Match = undefined;
+    var matches = std.ArrayList(Match).initBuffer(&buffer);
+    var runs: [palette.FILTER_BYTES_MAX]palette.Span = undefined;
+    for (0..files.result.ready) |i| {
+        const index: Path = @fromBackingInt(@as(u32, @intCast(i)));
+        const path_text = files.path(index);
+        const found = palette.fuzzy_match(path_text, query, &runs) orelse continue;
+        const score = palette.match_score(path_text, found);
+        matches.appendAssumeCapacity(.{ .index = index, .score = score });
+    }
+    std.mem.sort(Match, matches.items, {}, struct {
+        fn less(_: void, left: Match, right: Match) bool {
+            return left.score > right.score;
+        }
+    }.less);
+    if (matches.items.len == 0) {
+        _ = try ymui.label(ctx, @src(), "No matching files", .{ .color = .muted });
+    }
+    for (matches.items, 0..) |match, i| {
+        const index = match.index;
+        const name = files.path(index);
+        const base = std.fs.path.basenamePosix(name);
+        const folder = std.fs.path.dirnamePosix(name) orelse "";
+        const clicked = try files.draw_path(ctx, index, base, folder, i == 0, options);
+        if (clicked or (submitted and i == 0)) {
+            if (files.open(.{ .path = name })) {
+                if (finder) files.close_finder(ctx);
+                ctx.refresh(@src());
+            }
+            return;
+        }
+    }
+}
+
+pub fn open_finder(files: *Files, ctx: *ymui.Context) void {
+    files.finder.len = 0;
+    files.finder_shown = true;
+    files.finder_id = .none;
+    files.menu = null;
+    ctx.refresh(@src());
+}
+
+fn close_finder(files: *Files, ctx: *ymui.Context) void {
+    files.finder_shown = false;
+    ctx.focus = .none;
+    ctx.refresh(@src());
+}
+
+pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
+    if (!files.finder_shown) return;
+    for (ctx.frame_events()) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .key => |key| if (key.action != .press or key.code != .escape or
+                !key.mods.is_none()) continue,
+            .mouse => |mouse| {
+                if (mouse.action != .press) continue;
+                const box = ctx.box_of(files.finder_id) orelse continue;
+                if (box.contains(mouse.position)) continue;
+            },
+            else => continue,
+        }
+        ctx.handle(event, @src());
+        return files.close_finder(ctx);
+    }
+    files.finder_id = try ymui.layer_begin(ctx, @src(), .{
+        .placement = .center,
+        .trap = true,
+        .card = .{
+            .tag = "files_finder",
+            .direction = .column,
+            .width = .{ .fixed = @min(ctx.metrics.size.width * 0.9, ctx.metrics.line * 26) },
+            .padding = .md,
+            .gap = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .radius = .round,
+        },
+    });
+    defer ymui.layer_end(ctx);
+    _ = try ymui.label(ctx, @src(), "Files", .{ .color = .strong });
+    const typed = try files.finder.input(ctx, "files_find", "Find project files", true);
+    try files.draw_matches(ctx, files.finder.text(), typed.submitted, true, .{
+        .session = null,
+        .font = 0,
+        .focused = false,
+        .composer = .none,
+    });
+}
+
+fn draw_path(
+    files: *Files,
+    ctx: *ymui.Context,
+    index: Path,
+    name: []const u8,
+    folder: []const u8,
+    selected: bool,
+    options: Options,
+) Error!bool {
+    const row = try ctx.make_id(@src(), .{ .number = @backingInt(index) });
+    const hit = try ymui.element.interact(ctx, @src(), row, .{ .click = false });
+    const states = hit.states(selected, false);
+    const look = try ymui.element.resolve_hover(ctx, @src(), row, .list, states);
+    const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
+    try ymui.element.styled_open(ctx, row, look, .{
+        .tag = "files_path",
+        .width = .grow,
+        .height = if (ctx.metrics.unit == .cell) .fit else .{ .fixed = height },
+        .semantic = .tree_item,
+        .accessible_label = files.path(index),
+        .align_y = .center,
+        .gap = .sm,
+        .padding_x = .sm,
+    });
+    defer ymui.row_end(ctx);
+    const icon: ymui.command.Icon = .file;
+    _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = look.text() });
+    _ = try ymui.label(ctx, @src(), name, .{ .color = look.text(), .wrap = .none });
+    if (folder.len > 0) {
+        _ = try ymui.label(ctx, @src(), folder, .{ .color = .muted, .wrap = .none });
+    }
+    const clicked = if (hit.target) |target|
+        files.path_pointer(ctx, target, index, options.composer)
+    else
+        false;
     if (files.menu == index) try files.draw_menu(ctx, index);
+    return clicked or hit.fired();
+}
+
+/// The row holds the pointer until release so a drag cannot also open the file.
+fn path_pointer(
+    files: *Files,
+    ctx: *ymui.Context,
+    target: ymui.context.Target,
+    index: Path,
+    composer: ymui.Id,
+) bool {
+    var clicked = false;
+    for (ctx.frame_events()) |*event| {
+        if (event.data == .focus_lost and ctx.capture == target.id) {
+            files.drag = null;
+            ctx.capture_release(target.id);
+            continue;
+        }
+        if (ctx.match(event, target, @src()) != .yes) continue;
+        switch (event.data) {
+            .mouse => |mouse| switch (mouse.button) {
+                .right => {
+                    if (mouse.action != .press or ctx.capture != .none) continue;
+                    files.menu = index;
+                },
+                .left => switch (mouse.action) {
+                    .press => {
+                        ctx.capture_set(target.id);
+                        files.drag = .{ .owner = target.id, .origin = mouse.position };
+                    },
+                    .release => {
+                        const drag = files.drag orelse continue;
+                        if (drag.owner != target.id or ctx.capture != target.id) continue;
+                        ctx.capture_release(target.id);
+                        files.drag = null;
+                        if (drag.moved or moved(drag, ctx, mouse.position)) {
+                            if (ctx.target_of(composer)) |destination| {
+                                if (ctx.match_point(mouse.position, destination) == .yes) {
+                                    files.mention = index;
+                                }
+                            }
+                        } else clicked = ctx.match_point(mouse.position, target) == .yes;
+                    },
+                },
+                else => continue,
+            },
+            .motion => |motion| {
+                const drag = if (files.drag) |*item| item else continue;
+                if (drag.owner != target.id or ctx.capture != target.id) continue;
+                drag.moved = drag.moved or moved(drag.*, ctx, motion.position);
+            },
+            else => continue,
+        }
+        ctx.handle(event, @src());
+        ctx.refresh(@src());
+    }
+    return clicked;
+}
+
+fn moved(drag: Drag, ctx: *const ymui.Context, point: ymui.event.Point) bool {
+    const distance = @max(@abs(point.x - drag.origin.x), @abs(point.y - drag.origin.y));
+    return distance > ctx.metrics.line / 5;
 }
 
 fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
@@ -260,8 +618,16 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
         },
     });
     defer ymui.layer_end(ctx);
-    if (try ymui.list_item(ctx, @src(), "Add to prompt", .{ .tag = "file_add_to_prompt" })) {
-        files.mention = index;
+    const copy = try ymui.list_item(ctx, @src(), "Copy relative path", .{ .tag = "file_copy" });
+    const reveal = if (@import("builtin").os.tag == .macos)
+        try ymui.list_item(ctx, @src(), "Reveal in Finder", .{ .tag = "file_reveal" })
+    else
+        false;
+    const add = try ymui.list_item(ctx, @src(), "Add to prompt", .{ .tag = "file_add_to_prompt" });
+    if (copy) try ctx.copy(files.path(index));
+    if (reveal) files.reveal = index;
+    if (add) files.mention = index;
+    if (copy or reveal or add) {
         files.menu = null;
         ctx.refresh(@src());
     }
@@ -269,17 +635,10 @@ fn draw_menu(files: *Files, ctx: *ymui.Context, index: Path) Error!void {
 
 fn draw_preview(files: *Files, ctx: *ymui.Context, font: i32) Error!void {
     const name = files.open_bytes[0..files.open_len];
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
-    const back = try ymui.button(ctx, @src(), "Back to files", .{ .tag = "files_back" });
-    _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
-        .color = .strong,
-        .wrap = .none,
-    });
-    ymui.row_end(ctx);
-    if (back) {
-        files.open_len = 0;
-        ctx.refresh(@src());
-        return;
+    if (std.fs.path.dirnamePosix(name)) |folder| {
+        var bytes: [SourceTarget.PATH_BYTES_MAX]u8 = undefined;
+        const prefix = std.mem.print(&bytes, "{s}/", .{folder}) catch unreachable;
+        _ = try ymui.label(ctx, @src(), prefix, .{ .color = .muted, .wrap = .none });
     }
     switch (files.preview) {
         .loading => _ = try ymui.label(ctx, @src(), "Loading file…", .{}),

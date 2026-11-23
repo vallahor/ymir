@@ -1029,6 +1029,8 @@ pub const App = struct {
             if (app.grammars.take_keys(ctx)) |answer| app.grammar_answer(answer);
         } else if (image_menu) {
             // The chip menu takes the frame input when it draws.
+        } else if (app.files.finder_shown) {
+            // The file finder takes its input when it draws.
         } else if (app.palette.shown) {
             if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
         } else {
@@ -1213,13 +1215,25 @@ pub const App = struct {
                     });
                 },
                 .files => files: {
-                    const strip = try diff_view.draw_strip(
+                    _ = try ymui.column_begin(ctx, @src(), .{
+                        .tag = "diff_view",
+                        .width = .grow,
+                        .height = .grow,
+                    });
+                    defer ymui.column_end(ctx);
+                    const strip = try diff_view.panel_strip(
                         &app.diff,
                         ctx,
                         .of(frame_metrics),
                         app.panel_maxed,
+                        &app.files,
                     );
-                    try app.files.draw(ctx, app.files_session(), app.code_font);
+                    try app.files.draw(ctx, .{
+                        .session = app.files_session(),
+                        .font = app.code_font,
+                        .focused = app.focus == .diff_view,
+                        .composer = ctx.find_tag("prompt_card") orelse .none,
+                    });
                     if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
                     if (app.files.backend == .host and app.files.result == .loading and
                         app.diff.surface == .files)
@@ -1241,6 +1255,7 @@ pub const App = struct {
             frame_layout.card_end(ctx);
         } else app.files.owner = null;
         frame_layout.cards_end(ctx);
+        try app.files.draw_finder(ctx);
         // The storage view comes with the settings.
         _ = try toasts_file.draw(&app.toasts, ctx);
         frame_layout.frame_end(ctx);
@@ -1510,10 +1525,7 @@ pub const App = struct {
             });
             if (app.view.take_source()) |target| {
                 if (app.files.open(target)) {
-                    app.diff.surface = .files;
-                    app.diff.launcher = .closed;
-                    app.composer.image_preview.shown = false;
-                    if (!app.panels.shown(.right)) app.toggle_side(.right);
+                    app.show_files();
                     ctx.refresh(@src());
                 }
             }
@@ -1633,7 +1645,8 @@ pub const App = struct {
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
-            .focused = !app.view.find.shown and app.focus == .composer and
+            .focused = !app.files.finder_shown and !app.view.find.shown and
+                app.focus == .composer and
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
                 app.status.more.card == .none and
                 (popup == .none or (above and popup != .palette)),
@@ -2092,6 +2105,13 @@ pub const App = struct {
         }
     }
 
+    fn show_files(app: *App) void {
+        app.diff.surface = .files;
+        app.diff.launcher = .closed;
+        app.composer.image_preview.shown = false;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+    }
+
     fn add_file_mention(app: *App, ctx: *Context, path: []const u8) Error!void {
         if (try app.composer.append_file(app.gpa, path, ctx.now_ms)) {
             app.panel_maxed = false;
@@ -2183,9 +2203,26 @@ pub const App = struct {
                 app.open_settings_window(ctx);
                 return;
             }
+            if (app.files.backend == .local and key.action == .press and key.code == .codepoint) {
+                var mods = key.mods;
+                mods.shift = false;
+                if (key.codepoint == 'e' and key.mods.shift and mods.is_command()) {
+                    ctx.handle(event, @src());
+                    app.show_files();
+                    app.files.open_len = 0;
+                    app.focus = .diff_view;
+                    ctx.focus = .none;
+                    ctx.refresh(@src());
+                    continue;
+                }
+            }
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());
-                app.open_command_palette(ctx);
+                if (app.files.backend == .local and app.diff.surface == .files and
+                    app.panels.shown(.right) and app.active_worker_tab() == null)
+                {
+                    app.files.open_finder(ctx);
+                } else app.open_command_palette(ctx);
                 return;
             }
             if (key.action == .press and key.code == .codepoint and key.codepoint == 'n') {

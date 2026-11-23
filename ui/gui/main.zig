@@ -743,6 +743,24 @@ const Loop = struct {
     project_folder: []const u8,
 };
 
+fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
+    if (builtin.os.tag != .macos) return;
+    const path = @import("files_local.zig").reveal_path(io, arena, root, relative) catch |err| {
+        std.log.warn("Cannot reveal project file: {t}", .{err});
+        return;
+    };
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/open", "-R", "--", path },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = @import("ymir_client").discover.timeout_of(io, 1000),
+    }) catch |err| {
+        std.log.warn("Cannot start Finder: {t}", .{err});
+        return;
+    };
+    if (!result.term.success()) std.log.warn("Finder did not reveal the project file", .{});
+}
+
 /// The frame loop of the app screen. It draws when an event came, a timer is due or the host
 /// changed the app; after each frame it does what the frame asked (`link.perform`); before each
 /// wait it reads what the host sent, with no wait. The host watch wakes the wait when the host
@@ -791,6 +809,9 @@ fn app_loop(
                 });
             }
             schedule = .after_frame(&frame, renderer.now_ms());
+            if (app.files.take_reveal()) |relative| {
+                reveal_file(renderer.io, arena, loop.project_folder, relative);
+            }
             const files_changed = @import("files_local.zig").perform(
                 app,
                 renderer.io,
