@@ -99,6 +99,8 @@ pub const Reply = union(enum) {
     script: Script,
     /// Recorded stream bytes, sent as they are.
     recorded: []const u8,
+    /// The frames before the connection closes without the final HTTP chunk.
+    disconnect: []const u8,
     /// A failure: the status and its body.
     status: struct { code: u16, body: []const u8 },
     /// No answer: the server reads the request, sets `hanging` and reads until the client
@@ -142,6 +144,8 @@ pub const Server = struct {
     forever: bool = false,
     /// The bodies of the requests served, in order (owned by `gpa`).
     bodies: std.ArrayList([]u8) = .empty,
+    /// The authorization and session headers for the same captured requests.
+    routes: std.ArrayList(Route) = .empty,
     served: u32 = 0,
     /// The connections accepted (each one is a TCP connect of the client).
     accepted: u32 = 0,
@@ -159,6 +163,36 @@ pub const Server = struct {
     /// Set when every reply went out or a task failed: `serve` ends the connections.
     finished: std.Io.Event = .unset,
 
+    pub const Route = struct {
+        authorization: []const u8,
+        session: []const u8,
+
+        fn from(
+            gpa: std.mem.Allocator,
+            request: *const std.http.Server.Request,
+        ) error{OutOfMemory}!Route {
+            var route: Route = .{ .authorization = "", .session = "" };
+            var headers = request.iterateHeaders();
+            while (headers.next()) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+                    route.authorization = header.value;
+                }
+                if (std.ascii.eqlIgnoreCase(header.name, "session_id")) {
+                    route.session = header.value;
+                }
+            }
+            route.authorization = try gpa.dupe(u8, route.authorization);
+            errdefer gpa.free(route.authorization);
+            route.session = try gpa.dupe(u8, route.session);
+            return route;
+        }
+
+        fn deinit(route: Route, gpa: std.mem.Allocator) void {
+            gpa.free(route.authorization);
+            gpa.free(route.session);
+        }
+    };
+
     /// Listens on 127.0.0.1 (port 0: any free port).
     pub fn init(io: std.Io, port: u16, replies: []const Reply) !Server {
         var address = try net.IpAddress.parseIp4("127.0.0.1", port);
@@ -171,6 +205,8 @@ pub const Server = struct {
     pub fn deinit(server: *Server, io: std.Io, gpa: std.mem.Allocator) void {
         for (server.bodies.items) |body| gpa.free(body);
         server.bodies.deinit(gpa);
+        for (server.routes.items) |route| route.deinit(gpa);
+        server.routes.deinit(gpa);
         server.listener.deinit(io);
         server.* = undefined;
     }
@@ -265,14 +301,18 @@ pub const Server = struct {
                 else => |other| return other,
             };
             var body_buffer: [4096]u8 = undefined;
+            var route = if (server.forever) null else try Route.from(gpa, &request);
+            defer if (route) |captured| captured.deinit(gpa);
             const body = if (body_reader(&request, &body_buffer)) |input|
                 try input.allocRemaining(gpa, .limited(REQUEST_BYTES_MAX))
             else
                 try gpa.alloc(u8, 0);
             const has_result = std.mem.find(u8, body, "\"role\":\"tool\"") != null;
-            const index = (try server.claim(io, gpa, body)) orelse return;
+            const index = (try server.claim(io, gpa, body, &route)) orelse return;
             defer server.responded(io);
-            try server.respond(io, gpa, &request, server.replies[index], has_result);
+            const reply = server.replies[index];
+            try server.respond(io, gpa, &request, reply, has_result);
+            if (reply == .disconnect) return;
         }
     }
 
@@ -283,16 +323,22 @@ pub const Server = struct {
         io: std.Io,
         gpa: std.mem.Allocator,
         body: []u8,
+        route: *?Route,
     ) error{OutOfMemory}!?u32 {
         server.mutex.lockUncancelable(io);
         defer server.mutex.unlock(io);
-        if (!server.more() or server.forever) gpa.free(body);
-        if (!server.more()) return null;
-        if (!server.forever) {
-            server.bodies.append(gpa, body) catch |err| {
-                gpa.free(body);
-                return err;
-            };
+        errdefer gpa.free(body);
+        if (!server.more()) {
+            gpa.free(body);
+            return null;
+        }
+        if (route.*) |captured| {
+            try server.routes.ensureUnusedCapacity(gpa, 1);
+            try server.bodies.append(gpa, body);
+            server.routes.appendAssumeCapacity(captured);
+            route.* = null;
+        } else {
+            gpa.free(body);
         }
         const index: u32 = @intCast(server.served % server.replies.len);
         server.served +%= 1;
@@ -348,11 +394,11 @@ pub const Server = struct {
                     error.ReadFailed => {},
                 };
             },
-            .script, .recorded => {
+            .script, .recorded, .disconnect => {
                 var stream_bytes: std.Io.Writer.Allocating = .init(gpa);
                 defer stream_bytes.deinit();
                 const bytes = switch (reply) {
-                    .recorded => |recorded| recorded,
+                    .recorded, .disconnect => |recorded| recorded,
                     .script => |script| blk: {
                         try write_script(&stream_bytes.writer, script, has_result);
                         break :blk stream_bytes.written();
@@ -376,6 +422,11 @@ pub const Server = struct {
                     if (server.frame_delay_ms > 0 and rest.len > 0) {
                         try io.sleep(.fromMilliseconds(server.frame_delay_ms), .awake);
                     }
+                }
+                if (reply == .disconnect) {
+                    // Flush the head even when the reply had no frames.
+                    try out.flush();
+                    return;
                 }
                 try out.end();
                 try request.server.out.flush();

@@ -2028,6 +2028,71 @@ const Models = struct {
         return if (models.use_native) models.native.agent() else models.fake.agent();
     }
 
+    const Route = enum {
+        fallback,
+        prewalk,
+
+        fn model_env(route: Route) []const u8 {
+            return switch (route) {
+                .fallback => "YMIR_MODEL_FALLBACK",
+                .prewalk => "YMIR_PREWALK",
+            };
+        }
+
+        fn effort_env(route: Route) []const u8 {
+            return switch (route) {
+                .fallback => "YMIR_FALLBACK_THINKING",
+                .prewalk => "YMIR_PREWALK_THINKING",
+            };
+        }
+    };
+
+    fn login_of(
+        models: *const Models,
+        entries: []const plugin.Registry.Entry,
+        config: ModelConfig,
+    ) ?@import("../providers/transport.zig").Login {
+        const descriptor = config.descriptor;
+        if (std.mem.eql(u8, descriptor.id, ChatgptLogin.PROVIDER)) {
+            // An overriding plugin uses its own credential, not the built-in login.
+            if (plugin_provider_of(entries, ChatgptLogin.PROVIDER) == null) {
+                return if (models.chatgpt) |login| login.login() else null;
+            }
+        }
+        if (descriptor.auth == .subscription and descriptor.wire == .anthropic) {
+            if (config.secret.len == 0) {
+                return if (models.claude_login) |login| login.login() else null;
+            }
+        }
+        return null;
+    }
+
+    /// Resolve only the named provider. Do not route an absent or unusable target elsewhere.
+    fn handoff_route(
+        models: *const Models,
+        arena: std.mem.Allocator,
+        entries: []const plugin.Registry.Entry,
+        route: Route,
+    ) error{OutOfMemory}!?Native.ModelRoute {
+        const setting = models.env.get(route.model_env()) orelse return null;
+        const full = std.mem.trim(u8, setting, " \t\r\n");
+        const found = try model_of(arena, full, models.env, entries) orelse return null;
+        const login = models.login_of(entries, found);
+        if (login == null and found.descriptor.auth != .none and found.secret.len == 0) {
+            return null;
+        }
+        const descriptor = try arena.create(descriptor_module.Descriptor);
+        descriptor.* = found.descriptor;
+        const level = models.env.get(route.effort_env()) orelse "";
+        return .{
+            .descriptor = descriptor,
+            .model = found.model,
+            .credential = .{ .secret = found.secret },
+            .login = login,
+            .thinking = std.meta.stringToEnum(Native.thinking_module.Level, level),
+        };
+    }
+
     /// Puts the model of `setting` in force (`provider/model`; empty: `YMIR_MODEL`). The agent
     /// is idle.
     fn select(models: *Models, setting: []const u8) error{OutOfMemory}!void {
@@ -2069,6 +2134,16 @@ const Models = struct {
             if (found) |config| config.descriptor.key_env else "",
             models.env,
         ));
+        const fallback = if (usable) try models.handoff_route(
+            next_arena.allocator(),
+            entries,
+            .fallback,
+        ) else null;
+        const prewalk = if (usable) try models.handoff_route(
+            next_arena.allocator(),
+            entries,
+            .prewalk,
+        ) else null;
         errdefer comptime unreachable;
         models.selected.clearRetainingCapacity();
         models.selected.appendSliceAssumeCapacity(full);
@@ -2111,19 +2186,9 @@ const Models = struct {
             if (models.tooling_source) |source| models.native.set_tooling_source(source);
             models.native_ready = true;
         }
-        // A plugin provider that overrides `openai-chatgpt` renews nothing.
-        const chatgpt = std.mem.eql(u8, config.descriptor.id, ChatgptLogin.PROVIDER) and
-            plugin_provider_of(entries, ChatgptLogin.PROVIDER) == null;
-        // The Claude subscription, built in or a plugin's with the credential strategy, reads
-        // Claude Code's login unless the user set a token of their own.
-        const claude_code = config.descriptor.auth == .subscription and
-            config.descriptor.wire == .anthropic and config.secret.len == 0;
-        models.native.config.transport.login = if (chatgpt)
-            (if (models.chatgpt) |login| login.login() else null)
-        else if (claude_code)
-            (if (models.claude_login) |login| login.login() else null)
-        else
-            null;
+        models.native.config.transport.login = models.login_of(entries, config);
+        models.native.config.fallback = fallback;
+        models.native.config.prewalk = prewalk;
         models.put_tools_mode(tools_mode);
         models.slot = slot;
         models.model_arena.deinit();
@@ -5815,4 +5880,18 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try testing.expect(sandbox.tree_trusted.load(.acquire));
     // The next Claude child reads all of Claude's setting sources.
     try testing.expect(claude.tree_trusted);
+}
+const HandoffProcess = struct {
+    pub const init_models = Models.init;
+    pub const deinit_models = Models.deinit;
+    pub const agent_of = Models.agent;
+    pub const turn = worker_turn;
+};
+
+test "handoff composition: fallback finishes the same worker after a read" {
+    try @import("handoff_composition_test.zig").run(HandoffProcess, .fallback);
+}
+
+test "handoff composition: prewalk carries its first edit into the worker request" {
+    try @import("handoff_composition_test.zig").run(HandoffProcess, .prewalk);
 }
